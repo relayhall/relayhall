@@ -1,0 +1,152 @@
+/* Notes and map-of-content Browse (knowledge views design v5 section 12, slice S4).
+   Theme tokens only, in the Notes tab's card language. */
+.knowledge-browse {
+  margin-top: var(--space-4);
+}
+.knowledge-browse h2 {
+  font-size: var(--text-xl);
+  margin: 0 0 var(--space-2);
+}
+.knowledge-browse-intro {
+  margin: 0 0 var(--space-4);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+.knowledge-browse-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+  padding: var(--space-4);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+.knowledge-browse-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.knowledge-browse-field label {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.knowledge-browse-state {
+  margin: var(--space-3) 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+.knowledge-browse-pending {
+  font-style: italic;
+}
+.knowledge-browse-error {
+  display: grid;
+  gap: var(--space-2);
+  justify-items: start;
+  border: 1px solid var(--danger-color);
+  padding: var(--space-4);
+  margin: var(--space-3) 0;
+  border-radius: var(--radius-md);
+}
+.knowledge-browse-error p {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+.knowledge-browse-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+.knowledge-browse-item {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border-default);
+  min-width: 0;
+}
+.knowledge-browse-item:last-child {
+  border-bottom: none;
+}
+.knowledge-browse-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.knowledge-browse-title {
+  color: var(--text-accent);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.knowledge-browse-graph-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--control-compact);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-decoration: none;
+  box-sizing: border-box;
+}
+.knowledge-browse-graph-link:hover {
+  background: var(--bg-surface-hover);
+}
+.knowledge-browse-graph-link:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.knowledge-browse-title:focus-visible {
+  outline: none;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--focus-ring);
+}
+.knowledge-browse-meta {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.knowledge-browse-snippet {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.knowledge-browse-end {
+  height: 1px;
+}
+.knowledge-browse .knowledge-restored-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+.knowledge-browse .knowledge-opened-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}

@@ -18,6 +18,12 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const SERVICE_ID = '11111111-2222-4333-8444-555555555555';
 const FINGERPRINT = '0123456789abcdef'.repeat(4);
 let registrations: unknown[] = [];

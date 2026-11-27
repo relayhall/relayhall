@@ -42,6 +42,7 @@ import { consumeDirectoryMembershipPermit } from './DirectoryCarriageService';
 import { auditService, type AuditActor } from './AuditService';
 import { principalService } from './PrincipalService';
 import { stepUpService, StepUpError, type StepUpChallenge } from './StepUpService';
+import { decisionEvidenceToken, type DecisionEvidence } from '../utils/decisionEvidence';
 // RH-LENSES-b (card 4287af8a): the home-group POINTER's dependency on a Group.
 // `ON DELETE RESTRICT` on `account_home_groups.group_id` needs a PATH, and this
 // is it — the count for the named refusal below (design 96f0bd3d s7.2).
@@ -77,6 +78,17 @@ export const GROUP_OWNERSHIP_STATUS_ACT = 'group.ownership_status';
 /** The four ownership columns clause 4 lets name a Group, counted by
  * GROUP_OWNS_OBJECTS: build 4's skills.owner_principal_id (M-c, migration 162,
  * card d67e6990) joined the first three. */
+/**
+ * THE DECISION'S TRANSACTION (the universal change request, design section 7.1,
+ * slice S7): an approved Group-plane change runs the direct act's own code on
+ * the decide transaction, its existing audit row carrying the decision's
+ * ledger. Absent, the act opens and commits its own transaction, as ever.
+ */
+export interface GroupActWithin {
+  transaction: PoolClient;
+  ledger: Record<string, unknown>;
+}
+
 export interface GroupOwnedCounts {
   projects: number;
   tasks: number;
@@ -289,12 +301,12 @@ export class GroupService {
     return result.rows.map(mapMember);
   }
 
-  async create(input: { name?: unknown; description?: unknown }, actor: AuditActor): Promise<GroupRecord> {
+  async create(input: { name?: unknown; description?: unknown }, actor: AuditActor, within?: GroupActWithin): Promise<GroupRecord> {
     const name = validateName(input.name);
     const description = validateDescription(input.description);
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       // AZ-A12 clause 2: ONE statement allocates the id, inserts the Group
       // principal (kind 'group', handle 'group:' || id built here from the
       // uuid, so it is always the canonical lowercase spelling) and then the
@@ -317,18 +329,18 @@ export class GroupService {
         actor,
         resourceType: 'group',
         resourceId: group.id,
-        metadata: { name: group.name },
+        metadata: { name: group.name, ...within?.ledger },
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
       return group;
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       if (isUniqueViolationOn(e, 'ux_groups_name_ci')) {
         throw err(409, 'GROUP_NAME_EXISTS', 'A group with that name already exists (names are case-insensitive)');
       }
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -342,6 +354,7 @@ export class GroupService {
       featured?: unknown;
     },
     actor: AuditActor,
+    within?: GroupActWithin,
   ): Promise<GroupRecord> {
     requireGroupId(id);
     const sets: string[] = [];
@@ -388,9 +401,9 @@ export class GroupService {
         'nothing to update: provide name, description or featured');
     }
     params.push(id);
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       // The OLD value, read under the row lock inside this transaction, so
       // `group.feature_set` records a transition and not a guess: an audit row
       // saying `to: true` with no `from` cannot tell a promotion from a no-op.
@@ -436,14 +449,14 @@ export class GroupService {
           actor,
           resourceType: 'group',
           resourceId: group.id,
-          metadata: changed,
+          metadata: { ...changed, ...within?.ledger },
         }, client);
       }
-      await client.query('COMMIT');
-      if (changed.name !== undefined) principalService.invalidatePrincipals([group.id]);
+      if (!within) await client.query('COMMIT');
+      if (!within && changed.name !== undefined) principalService.invalidatePrincipals([group.id]);
       return group;
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       // Two unique indexes can raise a duplicate key here, and reporting a
       // binding collision as a NAME collision would send an operator to fix
       // the wrong field. Each is matched BY NAME; any other duplicate key is
@@ -460,7 +473,7 @@ export class GroupService {
       }
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -468,11 +481,11 @@ export class GroupService {
    * are live configuration (070 doctrine), so authority dies with the
    * group, loudly and audited. Membership rows must be removed first: a
    * populated group is not silently disbanded. */
-  async remove(id: string, actor: AuditActor): Promise<GroupRecord> {
+  async remove(id: string, actor: AuditActor, within?: GroupActWithin): Promise<GroupRecord> {
     requireGroupId(id);
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       // RH-LENSES-b, round-1 review finding B2: the Group row is taken FOR
       // UPDATE before anything is counted. Every pointer-set path takes it FOR
       // SHARE, so a home pointer cannot arrive between the count below and this
@@ -592,16 +605,16 @@ export class GroupService {
         actor,
         resourceType: 'group',
         resourceId: group.id,
-        metadata: { name: group.name, revokedGrantRows: grants.rows.length, principalTerminated: true },
+        metadata: { name: group.name, revokedGrantRows: grants.rows.length, principalTerminated: true, ...within?.ledger },
       }, client);
-      await client.query('COMMIT');
-      principalService.invalidatePrincipals([group.id]);
+      if (!within) await client.query('COMMIT');
+      if (!within) principalService.invalidatePrincipals([group.id]);
       return group;
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -613,6 +626,7 @@ export class GroupService {
     groupId: string,
     input: { accountPrincipalId?: unknown; source?: unknown },
     actor: AuditActor,
+    within?: GroupActWithin,
   ): Promise<GroupMemberRecord> {
     await this.get(groupId);
     const principalId = input.accountPrincipalId;
@@ -652,9 +666,9 @@ export class GroupService {
     if (row.status !== 'active') {
       throw err(422, 'MEMBER_DISABLED', 'members must be active Accounts at add time', 'accountPrincipalId');
     }
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const result = await client.query(
         `INSERT INTO group_members (group_id, account_principal_id, source, added_by_principal_id)
          VALUES ($1, $2, 'local', $3) RETURNING *`,
@@ -665,18 +679,18 @@ export class GroupService {
         actor,
         resourceType: 'group',
         resourceId: groupId,
-        metadata: { accountPrincipalId: principalId, handle: row.handle, kind: row.kind, source },
+        metadata: { accountPrincipalId: principalId, handle: row.handle, kind: row.kind, source, ...within?.ledger },
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
       return mapMember({ ...result.rows[0], handle: row.handle, kind: row.kind, status: row.status });
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       if (e instanceof Error && e.message.includes('duplicate key')) {
         throw err(409, 'MEMBER_EXISTS', 'That Account is already a member of the group');
       }
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -721,14 +735,15 @@ export class GroupService {
     input: { enabled: boolean; reason: string },
     actor: AuditActor,
     stepUp: { token: string; principalId: string },
+    within?: GroupActWithin & { evidence: DecisionEvidence },
   ): Promise<{ group: GroupRecord; from: GroupOwnershipStatus; to: GroupOwnershipStatus; stepUpTokenId: string }> {
     const groupId = canonicalGroupId(id);
     const to: GroupOwnershipStatus = input.enabled ? 'active' : 'disabled';
     let from: GroupOwnershipStatus;
     let stepUpTokenId: string;
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const current = await client.query(
         `SELECT gp.status
            FROM groups gr
@@ -744,7 +759,7 @@ export class GroupService {
           `The group's ownership is already ${to === 'active' ? 'enabled' : 'disabled'}; nothing was changed and the step-up was not spent.`);
       }
       try {
-        const evidence = await stepUpService.consume(client, {
+        const evidence = within ? await decisionEvidenceToken(client, within.evidence) : await stepUpService.consume(client, {
           token: stepUp.token,
           principalId: stepUp.principalId,
           action: GROUP_OWNERSHIP_STATUS_ACT,
@@ -759,7 +774,7 @@ export class GroupService {
         `UPDATE principals SET status = $2, updated_at = NOW() WHERE id = $1 AND kind = 'group'`,
         [groupId, to],
       );
-      const metadata = { groupId, from, to, reason: input.reason, stepUpTokenId };
+      const metadata = { groupId, from, to, reason: input.reason, stepUpTokenId, ...within?.ledger };
       if (input.enabled) {
         await auditService.record({
           action: 'group.principal_enable', actor, resourceType: 'group', resourceId: groupId, metadata,
@@ -769,25 +784,29 @@ export class GroupService {
           action: 'group.principal_disable', actor, resourceType: 'group', resourceId: groupId, metadata,
         }, client);
       }
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
+    }
+    if (within) {
+      const current = (await client.query(`${GROUP_WITH_COUNT} WHERE gr.id = $1`, [groupId])).rows[0];
+      return { group: mapGroup(current), from, to, stepUpTokenId };
     }
     principalService.invalidatePrincipals([groupId]);
     return { group: await this.get(groupId), from, to, stepUpTokenId };
   }
 
-  async removeMember(groupId: string, principalId: string, actor: AuditActor): Promise<void> {
+  async removeMember(groupId: string, principalId: string, actor: AuditActor, within?: GroupActWithin): Promise<void> {
     requireGroupId(groupId);
     if (!UUID_PATTERN.test(principalId)) {
       throw err(400, 'INVALID_GROUP_VALUE', 'member id must be a principal UUID');
     }
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const result = await client.query(
         "DELETE FROM group_members WHERE group_id = $1 AND account_principal_id = $2 AND source = 'local' RETURNING source",
         [groupId, principalId],
@@ -800,14 +819,14 @@ export class GroupService {
         actor,
         resourceType: 'group',
         resourceId: groupId,
-        metadata: { accountPrincipalId: principalId, source: result.rows[0].source },
+        metadata: { accountPrincipalId: principalId, source: result.rows[0].source, ...within?.ledger },
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 

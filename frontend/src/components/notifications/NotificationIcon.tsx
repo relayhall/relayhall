@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  AlertTriangle, ArrowRight, BookOpen, FileText, Folder, Gavel, KeyRound, Layers, ListTodo, Pencil, ShieldCheck,
+  AlertTriangle, ArrowRight, BookOpen, FileText, Folder, Gavel, KeyRound, Layers, ListTodo, PauseCircle, Pencil, ShieldCheck,
 } from 'lucide-react';
 import type { ActionGroupKind } from './notifications';
 import type { TimelineType } from './timeline';
@@ -30,6 +30,7 @@ export const TimelineIcon: React.FC<{ kind: TimelineType }> = ({ kind }) => {
     case 'skill':
     case 'skill-version': return <BookOpen size={16} />;
     case 'approval': return <Gavel size={16} />;
+    case 'hold': return <PauseCircle size={16} />;
     case 'access': return <KeyRound size={16} />;
     default: return <ListTodo size={16} />;
   }

@@ -30,13 +30,16 @@ export const THINKING_LEVEL_OPTIONS: readonly string[] = ['', 'low', 'medium', '
 export const parseTagsInput = (value: string): string[] =>
   Array.from(new Set(value.split(',').map(tag => tag.trim()).filter(Boolean)));
 
-export function StatusSelect({ value, onChange, disabled = false, includeArchived = true }: {
+export function StatusSelect({ value, onChange, disabled = false, includeArchived = true, allowedStatuses }: {
   value: TaskStatus;
   onChange: (next: TaskStatus) => void;
   disabled?: boolean;
   includeArchived?: boolean;
+  allowedStatuses?: ReadonlyArray<TaskStatus>;
 }) {
-  const options = includeArchived ? TASK_STATUS_OPTIONS : TASK_STATUS_OPTIONS.filter(option => option.value !== 'archived');
+  const options = allowedStatuses
+    ? TASK_STATUS_OPTIONS.filter(option => allowedStatuses.includes(option.value))
+    : includeArchived ? TASK_STATUS_OPTIONS : TASK_STATUS_OPTIONS.filter(option => option.value !== 'archived');
   return (
     <Select aria-label="Status" value={value} disabled={disabled} onChange={event => onChange(event.target.value as TaskStatus)}>
       {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
@@ -45,36 +48,40 @@ export function StatusSelect({ value, onChange, disabled = false, includeArchive
 }
 
 export function PrioritySelect({ value, onChange, disabled = false }: {
-  value: TaskPriority;
+  value: TaskPriority | string;
   onChange: (next: TaskPriority) => void;
   disabled?: boolean;
 }) {
+  const known = TASK_PRIORITY_OPTIONS.includes(value as TaskPriority);
   return (
     <Select aria-label="Priority" value={value} disabled={disabled} onChange={event => onChange(event.target.value as TaskPriority)}>
       {TASK_PRIORITY_OPTIONS.map(option => <option key={option} value={option}>{option[0].toUpperCase() + option.slice(1)}</option>)}
+      {!known && value ? <option value={value}>Parameter {value}</option> : null}
     </Select>
   );
 }
 
-export function ProjectSelect({ projects, value, onChange }: {
+export function ProjectSelect({ projects, value, onChange, disabled = false }: {
   projects: ReadonlyArray<{ id: string; name: string }>;
   value: string;
   onChange: (projectId: string) => void;
+  disabled?: boolean;
 }) {
   return (
-    <Select aria-label="Project" value={value} onChange={event => onChange(event.target.value)}>
+    <Select aria-label="Project" value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
       <option value="">No Project</option>
       {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
     </Select>
   );
 }
 
-export function TagsInput({ id, value, onChange }: {
+export function TagsInput({ id, value, onChange, disabled = false }: {
   id?: string;
   value: string;
   onChange: (raw: string) => void;
+  disabled?: boolean;
 }) {
-  return <input id={id} aria-label="Tags" value={value} placeholder="comma, separated" onChange={event => onChange(event.target.value)} />;
+  return <input id={id} aria-label="Tags" value={value} disabled={disabled} placeholder="comma, separated" onChange={event => onChange(event.target.value)} />;
 }
 
 /**
@@ -242,33 +249,48 @@ export function DueAtInput({ id, value, onChange, refusal = null, disabled = fal
   );
 }
 
-export function PersonalitySelect({ personalities, value, onChange }: {
+export function PersonalitySelect({ personalities, value, onChange, disabled = false, valueKey = 'id' }: {
   personalities: ReadonlyArray<PersonalitySummary>;
   value: string;
   onChange: (personalityId: string) => void;
+  disabled?: boolean;
+  valueKey?: 'id' | 'slug';
 }) {
+  const known = !value || personalities.some(p => (valueKey === 'slug' ? p.slug : p.id) === value);
   return (
-    <Select aria-label="Personality" value={value} onChange={event => onChange(event.target.value)}>
+    <Select aria-label="Personality" value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
       <option value="">— Select personality —</option>
-      {personalities.map(personality => <option key={personality.id} value={personality.id}>{personality.name}</option>)}
+      {personalities.map(personality => {
+        const optionValue = valueKey === 'slug' ? personality.slug : personality.id;
+        return <option key={personality.id} value={optionValue}>{personality.name}</option>;
+      })}
+      {!known && value ? (
+        <option value={value}>
+          {/^\{\{[a-z][a-z0-9_]*\}\}$/.test(value) ? `Parameter ${value}` : value}
+        </option>
+      ) : null}
     </Select>
   );
 }
 
-export function ModelInput({ value, onChange }: {
+export function ModelInput({ value, onChange, disabled = false }: {
   value: string;
   onChange: (model: string) => void;
+  disabled?: boolean;
 }) {
-  return <input aria-label="Model" value={value} placeholder="Default model" onChange={event => onChange(event.target.value)} />;
+  return <input aria-label="Model" value={value} disabled={disabled} placeholder="Default model" onChange={event => onChange(event.target.value)} />;
 }
 
-export function ThinkingSelect({ value, onChange }: {
+export function ThinkingSelect({ value, onChange, disabled = false }: {
   value: string;
   onChange: (thinking: string) => void;
+  disabled?: boolean;
 }) {
+  const known = THINKING_LEVEL_OPTIONS.includes(value);
   return (
-    <Select aria-label="Thinking" value={value} onChange={event => onChange(event.target.value)}>
+    <Select aria-label="Thinking" value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
       {THINKING_LEVEL_OPTIONS.map(level => <option key={level} value={level}>{level || 'Default'}</option>)}
+      {!known && value ? <option value={value}>Parameter {value}</option> : null}
     </Select>
   );
 }

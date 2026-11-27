@@ -3,7 +3,7 @@
   display: flex;
   min-height: 100vh;
   max-width: 100vw;
-  overflow-x: hidden;
+  overflow-x: clip;
   background: var(--bg-app);
 }
 
@@ -14,7 +14,7 @@
   min-height: 100vh;
   min-width: 0; /* Allow flex child to shrink below content size */
   max-width: 100%;
-  overflow-x: hidden;
+  overflow-x: clip;
   background: transparent;
   color: var(--text-secondary);
   font-family: var(--font-body);
@@ -58,7 +58,8 @@
   --page-inset: var(--space-8);
   flex: 1;
   padding: var(--page-inset);
-  overflow-y: auto;
+  overflow-x: clip;
+  overflow-y: visible;
   min-width: 0;
   position: relative;
 }

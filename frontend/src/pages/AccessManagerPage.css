@@ -15,7 +15,7 @@
 .axm-section-intro { max-width: 82ch; margin: var(--space-2) 0 var(--space-4); color: var(--text-secondary); font-size: var(--text-sm); line-height: var(--leading-normal); }
 .axm-filter { display: flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--text-sm); }
 .axm-filter--wide { max-width: 480px; margin-bottom: var(--space-3); }
-.axm-filter--wide select { flex: 1; }
+.axm-filter--wide select, .axm-filter--wide .form-searchable-select { flex: 1; }
 
 .axm-state, .axm-empty { min-height: 90px; display: flex; align-items: center; justify-content: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--text-sm); }
 .axm-spin { animation: axm-spin var(--transition-slower) linear infinite; }
@@ -37,7 +37,7 @@
 
 .axm-status { width: max-content; padding: var(--space-1) var(--space-2); border-radius: var(--radius-full); font-family: var(--font-mono); font-size: var(--text-xs); }
 .axm-status--pending { border: 1px solid var(--status-warning); color: var(--status-warning); background: var(--status-warning-soft); }
-.axm-status--approved, .axm-status--active, .axm-status--collected { border: 1px solid var(--status-success); color: var(--text-success); background: var(--status-success-soft); }
+.axm-status--approved, .axm-status--active, .axm-status--collected, .axm-status--fulfilled { border: 1px solid var(--status-success); color: var(--text-success); background: var(--status-success-soft); }
 .axm-status--denied, .axm-status--revoked, .axm-status--suspended { border: 1px solid var(--status-danger); color: var(--text-error); background: var(--status-danger-soft); }
 .axm-status--lapsed, .axm-status--expired { border: 1px solid var(--border-default); color: var(--text-secondary); background: var(--bg-elevated); }
 
@@ -131,3 +131,55 @@
 .axm-preview-table caption { text-align: left; font-weight: 600; margin-bottom: var(--space-2); }
 .axm-preview-table th, .axm-preview-table td { padding: var(--space-2); border-bottom: 1px solid var(--border-subtle); vertical-align: top; }
 .axm-preview-table code { overflow-wrap: anywhere; font-size: var(--text-xs); }
+
+/* E802 item 1: the Identity providers table has its own column template.
+   The shared five-column template gave Declarations a 90px track, so the
+   badges spilled into Discovery. Here Declarations takes the widest track and
+   its badges wrap inside it; the three actions stack in their own track; and
+   the table answers its OWN width (a container), not the viewport, so a
+   narrow content area collapses the row instead of clipping it. */
+/* The five tracks carry content floors; the first collapse (below) must begin
+   at or above floors + gaps + row padding, so no cell is ever wider than its
+   track (the idp test derives that sum from this template). */
+.axm-table--idp { container-type: inline-size; }
+.axm-trow--idp { grid-template-columns: minmax(120px, 1.1fr) minmax(136px, .8fr) minmax(170px, 2fr) minmax(110px, 1fr) minmax(150px, auto); align-items: start; }
+/* The Status pill is width:max-content everywhere else; inside this template it
+   may never outgrow its track (it covered Declarations once the five-column
+   template applied), so it fits its track and wraps there. */
+.axm-trow--idp > .axm-status { width: fit-content; max-width: 100%; overflow-wrap: anywhere; }
+.axm-trow--idp.axm-trow--head { display: grid; align-items: center; }
+.axm-idp-declarations { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-1); }
+.axm-idp-declarations .axm-badge { width: auto; max-width: 100%; margin-right: 0; }
+.axm-idp-actions { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-2); }
+.axm-idp-actions .btn { width: 100%; }
+@container (max-width: 760px) {
+  .axm-trow--idp { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .axm-trow--idp.axm-trow--head { display: none; }
+  .axm-idp-actions { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; }
+  .axm-idp-actions .btn { width: auto; }
+}
+@container (max-width: 480px) {
+  .axm-trow--idp { grid-template-columns: minmax(0, 1fr); }
+  .axm-idp-actions { flex-direction: column; }
+  .axm-idp-actions .btn { width: 100%; }
+}
+
+/* The Group directory bindings table has its own four-column template, by the
+   same rules as the Identity providers table above. The shared five-column
+   template gave the External group reference a 90px track that the input
+   overran, and left a fifth track empty while the Bind button ran past the
+   table's edge. Every track carries a content floor, the reference input fills
+   its track instead of keeping its intrinsic width, and the table collapses on
+   its own width; the first collapse begins at or above floors + gaps + row
+   padding (the binding test derives that sum from this template). */
+.axm-table--binding { container-type: inline-size; }
+.axm-trow--binding { grid-template-columns: minmax(120px, 1fr) minmax(160px, 1.2fr) minmax(180px, 1.6fr) minmax(96px, auto); }
+.axm-trow--binding.axm-trow--head { display: grid; align-items: center; }
+.axm-binding-ref { width: 100%; }
+@container (max-width: 640px) {
+  .axm-trow--binding { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .axm-trow--binding.axm-trow--head { display: none; }
+}
+@container (max-width: 400px) {
+  .axm-trow--binding { grid-template-columns: minmax(0, 1fr); }
+}

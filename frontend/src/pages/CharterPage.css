@@ -21,7 +21,7 @@
   flex-wrap: wrap;
 }
 
-.charter-header h1 {
+.charter-header h2 {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -32,21 +32,10 @@
   flex: 1;
 }
 
-.charter-back {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-secondary);
-  text-decoration: none;
-  font-size: var(--text-sm);
-}
-
-.charter-back:hover {
-  color: var(--text-primary);
-}
-
 .charter-actions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-2);
 }
 
@@ -156,6 +145,43 @@
 .charter-content h2,
 .charter-content h3 {
   color: var(--text-primary);
+}
+
+/* E803: the rendered Markdown keeps its block rhythm and list indent. The
+   global reset zeroes every margin and padding, which put ordered-list
+   numbers on the card's left border and ran paragraphs together. */
+.charter-content p,
+.charter-content ul,
+.charter-content ol,
+.charter-content blockquote,
+.charter-content pre,
+.charter-content table {
+  margin: 0 0 var(--space-3);
+}
+
+.charter-content h1,
+.charter-content h2,
+.charter-content h3,
+.charter-content h4 {
+  margin: var(--space-4) 0 var(--space-2);
+}
+
+.charter-content > :first-child {
+  margin-top: 0;
+}
+
+.charter-content ul,
+.charter-content ol {
+  padding-left: var(--space-6);
+}
+
+.charter-content li {
+  margin: var(--space-1) 0;
+}
+
+.charter-content li > ul,
+.charter-content li > ol {
+  margin: var(--space-1) 0 0;
 }
 
 .charter-content code {

@@ -38,7 +38,7 @@ import { phaseService, PhaseError } from '../services/PhaseService';
 import { charterService } from '../services/CharterService';
 import { authorizationRepository } from '../services/AuthorizationRepository';
 import phasesRouter from '../routes/phases';
-import { BUILT_IN_WORKFLOW_GUIDANCE } from '../utils/workflowGuidance';
+import { BUILT_IN_WORKFLOW_GUIDANCE, WORKER_INFLOW_SENTENCE } from '../utils/workflowGuidance';
 
 const projectAuthorization = jest.spyOn(authorizationRepository, 'authorizedIds');
 
@@ -46,13 +46,16 @@ let server: http.Server;
 let baseUrl: string;
 /** Scopes the fake auth layer hands the next request. */
 let callerScopes: string[] | null = ['root'];
+let callerPrincipalExtra: Record<string, unknown> = {};
+let callerAuthMethod: string | undefined;
 
 beforeAll((done) => {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
     (req as any).scopes = callerScopes;
-    (req as any).principal = { id: '99999999-9999-4999-8999-999999999999', role: 'admin' };
+    (req as any).principal = { id: '99999999-9999-4999-8999-999999999999', role: 'admin', ...callerPrincipalExtra };
+    if (callerAuthMethod) (req as any).authMethod = callerAuthMethod;
     // Production reaches this router only after sharedAuthorizationMiddleware,
     // which materializes the actor. Keep this route-unit harness faithful so
     // its member/Brief list narrowing does not attempt an unmocked DB lookup.
@@ -77,6 +80,8 @@ beforeEach(() => {
   jest.clearAllMocks();
   projectAuthorization.mockResolvedValue(new Set([PHASE.projectId]));
   callerScopes = ['root'];
+  callerPrincipalExtra = {};
+  callerAuthMethod = undefined;
 });
 
 function call(
@@ -154,6 +159,33 @@ describe('explicit restricted-access policy', () => {
       reason: 'Deliberate blind security test',
       actorPrincipalId: '99999999-9999-4999-8999-999999999999',
     });
+  });
+
+  it('forwards authenticated actorHandle and audit without allowing body actorHandle', async () => {
+    callerPrincipalExtra = { handle: 'phase-admin' };
+    callerAuthMethod = 'session';
+    (phaseService.setRestrictedAccess as jest.Mock).mockResolvedValue({ ...PHASE, restrictedAccess: true });
+    const res = await call('PATCH', `/phases/${PHASE.id}/access`, {
+      revision: PHASE.revision, restricted: true, reason: 'Deliberate handle forwarding test',
+    });
+    expect(res.status).toBe(200);
+    expect(phaseService.setRestrictedAccess).toHaveBeenCalledWith(PHASE.id, {
+      revision: PHASE.revision,
+      restricted: true,
+      reason: 'Deliberate handle forwarding test',
+      actorPrincipalId: '99999999-9999-4999-8999-999999999999',
+      actorHandle: 'phase-admin',
+      audit: {
+        principalId: '99999999-9999-4999-8999-999999999999',
+        handle: 'phase-admin',
+        authMethod: 'session',
+        credentialId: null,
+      },
+    });
+    const forged = await call('PATCH', `/phases/${PHASE.id}/access`, {
+      revision: PHASE.revision, restricted: true, reason: 'Attempted forgery', actorHandle: 'spoofed',
+    });
+    expect(forged.status).toBe(400);
   });
 
   it('does not accept restrictedAccess through ordinary content update', async () => {
@@ -377,6 +409,7 @@ describe('the phase Brief', () => {
     const res = await call('POST', `/phases/${PHASE.id}/brief`, {});
     expect(res.status).toBe(200);
     expect(JSON.parse(res.text).brief).toContain(BUILT_IN_WORKFLOW_GUIDANCE);
+    expect(JSON.parse(res.text).brief).toContain(WORKER_INFLOW_SENTENCE);
   });
 
   it('carries the Charter when the project has one', async () => {

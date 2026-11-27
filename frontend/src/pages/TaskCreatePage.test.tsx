@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { authenticatedFetch } from '../utils/auth';
 import { TaskCreatePage } from './TaskCreatePage';
+import { clearConnectorOptionCaches } from '../hooks/useConnectorOptions';
 
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 // The Project list and the Phase options each test sees (card b13e5ac9).
@@ -325,14 +326,18 @@ describe('the inbox phase is the default placement (card b13e5ac9, Charter v5 §
 
 describe('shared field editors (review 52990b8e B1)', () => {
   test('both surfaces import the shared editors and neither declares a local status/priority vocabulary', async () => {
-    const [createSource, detailSource, editorsSource, textEditorSource] = await Promise.all([
+    const [createSource, formSource, detailSource, editorsSource, textEditorSource] = await Promise.all([
       import('./TaskCreatePage.tsx?raw'),
+      import('../components/tasks/TaskForm.tsx?raw'),
       import('./TaskDetailPage.tsx?raw'),
       import('../components/tasks/taskFieldEditors.tsx?raw'),
       import('../components/tasks/TaskTextSectionEditor.tsx?raw'),
     ]).then(modules => modules.map(module => (module as any).default as string));
-    for (const source of [createSource, detailSource]) {
-      expect(source).toContain("from '../components/tasks/taskFieldEditors'");
+    expect(createSource).toContain('<TaskForm');
+    expect(createSource).toContain("from '../components/tasks/taskFieldEditors'");
+    expect(createSource).toContain('parseTagsInput');
+    for (const source of [formSource, detailSource]) {
+      expect(source).toContain("taskFieldEditors");
       expect(source).toContain('StatusSelect');
       expect(source).toContain('PrioritySelect');
       expect(source).toContain('ProjectSelect');
@@ -345,12 +350,12 @@ describe('shared field editors (review 52990b8e B1)', () => {
       expect(source).not.toContain('const TASK_STATUSES');
       expect(source).not.toContain('const TASK_PRIORITIES');
     }
-    for (const source of [createSource, detailSource]) {
+    for (const source of [formSource, detailSource]) {
       expect(source).toContain('PersonalitySelect');
       expect(source).toContain('ModelInput');
       expect(source).toContain('ThinkingSelect');
-      expect(source).toContain('parseTagsInput');
     }
+    expect(detailSource).toContain('parseTagsInput');
     // One vocabulary, declared once.
     expect(editorsSource).toContain('TASK_STATUS_OPTIONS');
     expect(editorsSource).toContain('TASK_PRIORITY_OPTIONS');
@@ -403,3 +408,117 @@ test('the create response carries the server-selected offset to the destination 
   await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/tasks/99999999'));
   expect(JSON.parse(screen.getByTestId('resolution').textContent!)).toEqual(resolution);
 });
+
+// Card f3322b25 (E767): POST /tasks refuses a `report` entry in `links`, so a
+// chosen Report is linked through POST /tasks/{id}/report-links after create.
+test('a chosen Report is linked through the Report link door after create, never in the create body', async () => {
+  const REPORT = 'abcdef01-2345-4678-9abc-def012345678';
+  const linkPosts: Array<{ url: string; body: unknown }> = [];
+  const fallback = vi.mocked(authenticatedFetch).getMockImplementation()!;
+  vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/api/reports?')) return new Response(JSON.stringify({ success: true, reports: [{ id: REPORT, title: 'Night evidence' }] }), { status: 200 });
+    if (url.endsWith('/report-links') && init?.method === 'POST') {
+      linkPosts.push({ url, body: JSON.parse(String(init.body)) });
+      return new Response(JSON.stringify({ success: true, alreadyLinked: false }), { status: 201 });
+    }
+    return fallback(input, init);
+  });
+  renderCreate();
+  fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'With evidence' } });
+  fireEvent.change(screen.getByLabelText('Link title'), { target: { value: 'Runbook' } });
+  fireEvent.change(screen.getByLabelText('Link URL'), { target: { value: 'https://example.test/runbook' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Add link' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Link a Report' }));
+  fireEvent.change(screen.getByLabelText('Find a Report to link'), { target: { value: 'night' } });
+  fireEvent.click(await screen.findByRole('button', { name: 'Link Night evidence' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Create Task' }));
+  await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/tasks/99999999-9999-4999-8999-999999999999'));
+  expect(created).toHaveLength(1);
+  expect(created[0].links).toEqual([{ title: 'Runbook', url: 'https://example.test/runbook', type: 'reference' }]);
+  expect(linkPosts).toEqual([{ url: '/api/tasks/99999999-9999-4999-8999-999999999999/report-links', body: { reportId: REPORT } }]);
+});
+
+describe('People section on Task create (BP-FORM §4.1)', () => {
+  test('renders read-only Shepherd and offers only Project and Phase default Verifiers plus No verification', async () => {
+    fixtures.projects = [{ id: 'p1', name: 'RelayHall', defaultVerifierPrincipalId: 'prin-proj' }];
+    fixtures.phases = [
+      { id: 'phase-1', name: 'Phase one', status: 'in-progress', position: 1, restrictedAccess: false, defaultVerifierPrincipalId: 'prin-phase' },
+    ];
+    const fallback = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/principals')) {
+        return new Response(JSON.stringify({
+          success: true,
+          principals: [
+            { id: 'prin-proj', kind: 'human', handle: 'alice', displayName: 'Alice Project', status: 'active' },
+            { id: 'prin-phase', kind: 'human', handle: 'bob', displayName: 'Bob Phase', status: 'active' },
+            { id: 'prin-other', kind: 'human', handle: 'charlie', displayName: 'Charlie Random', status: 'active' },
+          ],
+        }), { status: 200 });
+      }
+      return fallback(input, init);
+    });
+
+    renderCreate('/tasks/new?project=RelayHall&phaseId=phase-1');
+    expect(await screen.findByText(/Set after creation by Shepherd or Administrator on the Task page/)).toBeInTheDocument();
+    const verifierSelect = screen.getByLabelText('Verifier') as HTMLSelectElement;
+    await waitFor(() => {
+      const optionTexts = Array.from(verifierSelect.options).map(o => o.textContent);
+      expect(optionTexts.some(t => t?.includes('Alice Project'))).toBe(true);
+      expect(optionTexts.some(t => t?.includes('Bob Phase'))).toBe(true);
+    });
+    const optionTexts = Array.from(verifierSelect.options).map(o => o.textContent);
+    expect(optionTexts.some(t => t?.includes('Charlie Random'))).toBe(false);
+    expect(optionTexts.some(t => t?.includes('No verification'))).toBe(true);
+
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Default verifier task' } });
+    fireEvent.change(verifierSelect, { target: { value: 'prin-proj' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Task' }));
+
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0].verifierPrincipalId).toBe('prin-proj');
+    expect(created[0].verificationNone).toBeUndefined();
+  });
+
+  test('choosing No verification sends verificationNone: true and omits verifierPrincipalId', async () => {
+    renderCreate('/tasks/new?project=RelayHall');
+    fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Unverified task' } });
+    fireEvent.change(screen.getByLabelText('Verifier'), { target: { value: '__none__' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Task' }));
+
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0].verificationNone).toBe(true);
+    expect('verifierPrincipalId' in created[0]).toBe(false);
+  });
+  test('inbox-phase default fetches warrant suggestions for the inbox phase and queries /services once (BP-FORM B1)', async () => {
+    clearConnectorOptionCaches();
+    fixtures.projects = [{ id: 'p1', name: 'RelayHall', inboxPhaseId: 'phase-inbox' }];
+    const warrantCalls: string[] = [];
+    let serviceListCalls = 0;
+    const fallback = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/services?')) {
+        serviceListCalls += 1;
+        return new Response(JSON.stringify({ success: true, services: [] }), { status: 200 });
+      }
+      if (url.includes('/warrants/suggestions')) {
+        warrantCalls.push(url);
+        return new Response(JSON.stringify({
+          success: true,
+          suggestions: [{ id: 'w-inbox', name: 'Inbox Warrant', status: 'active', expiresAt: null, holderHandle: 'runner' }],
+        }), { status: 200 });
+      }
+      return fallback(input, init);
+    });
+
+    renderCreate('/tasks/new?project=RelayHall');
+    await waitFor(() => expect((screen.getByLabelText('Phase') as HTMLSelectElement).value).toBe('phase-inbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Pick connector' }));
+    await waitFor(() => expect(screen.getByText(/Inbox Warrant/)).toBeInTheDocument());
+    expect(warrantCalls).toEqual(['/api/warrants/suggestions?phaseId=phase-inbox']);
+    expect(serviceListCalls).toBe(1);
+  });
+});
+

@@ -3,7 +3,8 @@
  * (RH-TW1b slice 1, card `dac2ca71`; TELEMETRY-DESIGN `7d5c0cdc` §3.1 item 1,
  * §3.3, §4.5, §8.1).
  *
- * THREE TRANSLATIONS, chosen per record, most specific first:
+ * FOUR TRANSLATIONS, chosen per record, most specific first (the product
+ * profiles 1 and 4, chosen by product, before the generic 2 and 3):
  *
  *   1. `otlp.claude-code` — a PRODUCT PROFILE for Claude Code's own OTLP export
  *      (`service.name = claude-code`). Its log EVENTS are the one channel it
@@ -20,6 +21,16 @@
  *   2. `otlp.openinference` — spans carrying `openinference.span.kind`.
  *   3. `otlp.genai` — spans carrying GenAI semantic-convention attributes
  *      (`gen_ai.*`), and the `gen_ai.client.token.usage` histogram.
+ *   4. `otlp.codex` — a PRODUCT PROFILE for Codex's own OTLP log export
+ *      (product `codex`; the recorded `codex exec` runs name themselves
+ *      `codex_exec`, aliased to `codex` where the product is first read). Only
+ *      the RECORDED shapes are translated: `codex.conversation_starts` (session
+ *      start, model, effort), `codex.user_prompt` (a turn; never the prompt) and
+ *      each counted `response.completed` SSE event (one model call with its
+ *      tokens). `codex.api_request` is a `/models` lookup in every recording,
+ *      never a model call, and is refused by name with every other event —
+ *      tool events and failure shapes included — until a recording shows them.
+ *      The start-up warm-up response is refused under `OTLP_CODEX_PREWARM`.
  *
  * Anything else is refused by name (`OTLP_NO_TRANSLATION`), and counted.
  *
@@ -47,6 +58,7 @@ import {
 } from '../../utils/telemetryEnvelopeValidator';
 import {
   TELEMETRY_ENVELOPE_SCHEMA_VERSION,
+  TELEMETRY_REASONING_EFFORTS,
   type TelemetryEnvelope,
   type TelemetryEnvelopeKind,
   type TelemetryModelOperation,
@@ -58,7 +70,7 @@ import type {
 } from '../../utils/otlp/otlpDecode';
 
 /** The closed set of translation ids. `session_adapter_health` keys never grow past it. */
-export const OTLP_TRANSLATIONS = ['otlp.claude-code', 'otlp.openinference', 'otlp.genai'] as const;
+export const OTLP_TRANSLATIONS = ['otlp.claude-code', 'otlp.openinference', 'otlp.genai', 'otlp.codex'] as const;
 export type OtlpTranslationId = (typeof OTLP_TRANSLATIONS)[number];
 
 /** Each translation's §8.2 rung. None is advertised beyond `experimental` in this slice. */
@@ -66,7 +78,20 @@ export const OTLP_TRANSLATION_SUPPORT: Readonly<Record<OtlpTranslationId, 'exper
   'otlp.claude-code': 'experimental',
   'otlp.openinference': 'experimental',
   'otlp.genai': 'experimental',
+  'otlp.codex': 'experimental',
 };
+
+/**
+ * The CLOSED product alias list: a recorded `service.name` → the product key
+ * descriptors declare. Applied ONCE, where the product is first read
+ * (`otlpProductOf`), so the declared-product check, the stored
+ * `source.product`, the dedupe key and every read all see the one key. An
+ * alias is added only from a recording: `codex_exec` is what every recorded
+ * `codex exec` run (Codex 0.167.0-alpha.3.2) names itself.
+ */
+export const OTLP_PRODUCT_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['codex_exec', 'codex'],
+]);
 
 /** Version of the translation rules; carried as nothing, reported on adapter health. */
 export const OTLP_TRANSLATION_VERSION = '1.0.0';
@@ -80,6 +105,9 @@ export const OTLP_REJECTION_CODES = [
   'OTLP_METRIC_NOT_TRANSLATED',
   'OTLP_TEMPORALITY_NOT_TRANSLATED',
   'OTLP_MEASUREMENT_NOT_EXACT',
+  // A Codex start-up warm-up `response.completed` (output 0, no
+  // `model_reasoning_effort`, no `ttft_ms`): Codex's own thread total leaves it out.
+  'OTLP_CODEX_PREWARM',
 ] as const;
 export type OtlpRejectionCode = (typeof OTLP_REJECTION_CODES)[number];
 
@@ -265,10 +293,14 @@ const MODEL_RE = /^[A-Za-z0-9._:+\-/]{1,80}$/;
 const CORRELATION_RE = /^[A-Za-z0-9._:@+\-]{1,128}$/;
 const INSTANCE_RE = /^[A-Za-z0-9._:@+\-]{1,200}$/;
 
-/** Common resource facts every translation carries the same way. */
-function sourceFacts(builder: EnvelopeBuilder, item: OtlpItem): void {
+/**
+ * Common resource facts every translation carries the same way. `product` is
+ * the key `otlpProductOf` read — the alias already applied — so the stored
+ * `source.product` is never the raw aliased name.
+ */
+function sourceFacts(builder: EnvelopeBuilder, item: OtlpItem, product: string): void {
   const resource = item.resource.attributes;
-  builder.map(resource.get('service.name'), ['source', 'product'], stringOf(resource.get('service.name')?.value));
+  builder.map(resource.get('service.name'), ['source', 'product'], product);
   builder.string(resource.get('service.version'), ['source', 'adapter_version'], VERSION_RE);
   builder.string(resource.get('service.instance.id'), ['source', 'instance_id'], INSTANCE_RE, ['source', 'instance_ref']);
 }
@@ -369,7 +401,7 @@ function translateClaudeCodeLog(item: OtlpLogItem, product: string): OtlpTransla
       'this Claude Code log event has no Tier-0 translation in this receiver');
   }
   const builder = new EnvelopeBuilder(product, CLAUDE_CODE, kind);
-  sourceFacts(builder, item);
+  sourceFacts(builder, item, product);
   builder.map(attrs.get('event.name'), ['kind'], kind);
   claudeCodeCommon(builder, attrs);
   const occurred = rfc3339FromNanos(item.timeNs ?? item.observedNs);
@@ -468,7 +500,7 @@ function translateOpenInference(item: OtlpSpanItem, product: string): OtlpTransl
   const mapping = spanKind ? OPENINFERENCE_KINDS[spanKind.toUpperCase()] : undefined;
   if (!mapping) return refuse(OPENINFERENCE, 'OTLP_NO_TRANSLATION', 'unknown OpenInference span kind');
   const builder = new EnvelopeBuilder(product, OPENINFERENCE, mapping.kind);
-  sourceFacts(builder, item);
+  sourceFacts(builder, item, product);
   builder.map(attrs.get('openinference.span.kind'), ['kind'], mapping.kind);
   spanFacts(builder, item, attrs);
   if (mapping.operation) builder.fixed(['model', 'operation'], mapping.operation);
@@ -518,7 +550,7 @@ function translateGenAiSpan(item: OtlpSpanItem, product: string): OtlpTranslatio
   if (!mapping && attrs.get('gen_ai.request.model')) mapping = { kind: 'model_call', operation: 'other' };
   if (!mapping) return refuse(GENAI, 'OTLP_NO_TRANSLATION', 'a GenAI span with no translatable operation');
   const builder = new EnvelopeBuilder(product, GENAI, mapping.kind);
-  sourceFacts(builder, item);
+  sourceFacts(builder, item, product);
   builder.map(attrs.get('gen_ai.operation.name'), ['kind'], mapping.kind);
   spanFacts(builder, item, attrs);
   if (mapping.operation) builder.fixed(['model', 'operation'], mapping.operation);
@@ -551,7 +583,7 @@ function translateGenAiMetric(item: OtlpMetricItem, product: string): OtlpTransl
   const field = tokenType === 'input' ? 'input_tokens' : tokenType === 'output' ? 'output_tokens' : null;
   if (!field) return refuse(GENAI, 'OTLP_METRIC_NOT_TRANSLATED', 'a token-usage point with no input/output token type');
   const builder = new EnvelopeBuilder(product, GENAI, 'usage');
-  sourceFacts(builder, item);
+  sourceFacts(builder, item, product);
   builder.map(attrs.get('gen_ai.token.type'), ['kind'], 'usage');
   genAiModelFacts(builder, attrs);
   const occurred = rfc3339FromNanos(item.timeNs);
@@ -568,6 +600,123 @@ function translateGenAiMetric(item: OtlpMetricItem, product: string): OtlpTransl
   return finish(builder, GENAI, item.timeNs);
 }
 
+// ─────────────────────────────── otlp.codex ─────────────────────────────────
+
+const CODEX = 'otlp.codex' as const;
+
+/**
+ * Codex log records carry `timeUnixNano` "0" (S-B0, every recorded record),
+ * so the event time falls back to the record's observed time whenever it is 0
+ * or missing. Without the fallback two Codex records alike in every other
+ * field would share one identity — the content-hash digest leaves the
+ * receiver's own clock out — and the second would be stored as a duplicate.
+ */
+function codexEventNs(item: OtlpLogItem): bigint | null {
+  if (item.timeNs !== null && item.timeNs > 0n) return item.timeNs;
+  return item.observedNs !== null && item.observedNs > 0n ? item.observedNs : null;
+}
+
+/**
+ * Effort as Codex states it: `reasoning_effort` on `codex.conversation_starts`,
+ * `model_reasoning_effort` on a real `response.completed`. Either is taken;
+ * when a record states it twice and the two differ, neither is mapped (both
+ * are dropped, and counted by the receiver's subtraction). A value outside the
+ * closed 1.1 list is never mapped.
+ */
+function codexEffort(builder: EnvelopeBuilder, attrs: Attrs): void {
+  const stated = [attrs.get('reasoning_effort'), attrs.get('model_reasoning_effort')]
+    .filter((attribute): attribute is OtlpAttribute => attribute !== undefined);
+  if (stated.length === 0) return;
+  const values = new Set(stated.map((attribute) => stringOf(attribute.value)));
+  if (values.size !== 1) return;
+  const [value] = [...values];
+  if (value === null || !(TELEMETRY_REASONING_EFFORTS as readonly string[]).includes(value)) return;
+  for (const attribute of stated) builder.map(attribute, ['model', 'reasoning_effort'], value);
+}
+
+/**
+ * The recorded start-up warm-up: a `response.completed` with output 0 that
+ * carries NEITHER `model_reasoning_effort` NOR `ttft_ms`. All three conditions
+ * must hold; a response that misses any one of them is counted. The shape is
+ * pinned against the recorded build only (S-B0); a Codex that changes it is
+ * caught when someone records it again, and until then the per-code refusal
+ * count on adapter health is the only sign.
+ */
+function isCodexPrewarm(attrs: Attrs): boolean {
+  const output = exactNumber(attrs.get('output_token_count')?.value);
+  return output.ok && output.value === 0
+    && attrs.get('model_reasoning_effort') === undefined
+    && attrs.get('ttft_ms') === undefined;
+}
+
+function translateCodexLog(item: OtlpLogItem, product: string): OtlpTranslationResult {
+  const attrs = new Attrs([item.attributes, item.scope.attributes, item.resource.attributes]);
+  const event = attrs.str('event.name');
+  const sseKind = event === 'codex.sse_event' ? attrs.str('event.kind') : null;
+  // Only the recorded shapes. `codex.api_request` (a `/models` lookup in every
+  // recording), the websocket, start-up and time-to-first-token records, tool
+  // events and every failure shape are refused by name, and counted.
+  let kind: TelemetryEnvelopeKind | null = null;
+  if (event === 'codex.conversation_starts') kind = 'session';
+  else if (event === 'codex.user_prompt') kind = 'turn';
+  else if (sseKind === 'response.completed') kind = 'model_call';
+  if (!kind) {
+    return refuse(CODEX, 'OTLP_EVENT_NOT_TRANSLATED',
+      'this Codex log event has no Tier-0 translation in this receiver');
+  }
+  if (kind === 'model_call' && isCodexPrewarm(attrs)) {
+    return refuse(CODEX, 'OTLP_CODEX_PREWARM',
+      'the Codex start-up warm-up response is not a model call of the run; Codex\'s own thread total leaves it out');
+  }
+
+  const builder = new EnvelopeBuilder(product, CODEX, kind);
+  sourceFacts(builder, item, product);
+  builder.map(attrs.get('event.name'), ['kind'], kind);
+  // One Codex thread is one Sessions row, across processes: a resumed thread
+  // sends `codex.conversation_starts` again under the same `conversation.id`.
+  builder.string(attrs.get('conversation.id'), ['correlation', 'session_id'], CORRELATION_RE);
+  const eventNs = codexEventNs(item);
+  const occurred = rfc3339FromNanos(eventNs);
+  if (occurred) builder.fixed(['occurred_at'], occurred);
+  if (item.traceId) builder.fixed(['correlation', 'trace_id'], item.traceId);
+  if (item.spanId) builder.fixed(['correlation', 'span_id'], item.spanId);
+
+  switch (kind) {
+    case 'session':
+      builder.fixed(['phase'], 'started')
+        .fixed(['model', 'provider'], 'openai')
+        .string(attrs.get('model'), ['model', 'resolved'], MODEL_RE);
+      codexEffort(builder, attrs);
+      break;
+    case 'turn':
+      // The prompt text is never mapped (and arrives redacted when prompt
+      // logging is off); the envelope has no field for its length.
+      builder.fixed(['phase'], 'started');
+      break;
+    case 'model_call':
+      // Counts arrive as text or as integers, field by field (S-B0); each is
+      // read through the one exact-number rule. `tool_token_count` is that
+      // response's input plus output, never a tool share: it is never mapped.
+      // No per-call duration is stated, so `timing.duration_ms` stays absent.
+      builder.fixed(['phase'], 'completed')
+        .fixed(['model', 'provider'], 'openai')
+        .string(attrs.get('model'), ['model', 'resolved'], MODEL_RE)
+        .measurement(attrs.get('input_token_count'), ['usage', 'input_tokens'], 'input_token_count')
+        .measurement(attrs.get('output_token_count'), ['usage', 'output_tokens'], 'output_token_count')
+        .measurement(attrs.get('cached_token_count'), ['usage', 'cached_read_tokens'], 'cached_token_count')
+        .measurement(attrs.get('cache_write_token_count'), ['usage', 'cached_write_tokens'], 'cache_write_token_count')
+        .measurement(attrs.get('reasoning_token_count'), ['usage', 'reasoning_tokens'], 'reasoning_token_count')
+        .fixed(['usage', 'requests'], 1)
+        // `ok` only for this recorded success shape; failures stay refused.
+        .fixed(['outcome', 'status'], 'ok');
+      codexEffort(builder, attrs);
+      break;
+    default:
+      break;
+  }
+  return finish(builder, CODEX, eventNs);
+}
+
 // ─────────────────────────────── dispatch ───────────────────────────────────
 
 /**
@@ -581,6 +730,7 @@ export function translateOtlpItem(item: OtlpItem, product: string): OtlpTranslat
       `Claude Code ${item.signal === 'metrics' ? 'metric points' : 'spans'} are not translated: its usage, cost and timing `
       + 'are carried by its log events, and storing them twice would double every rollup');
   }
+  if (product === 'codex' && item.signal === 'logs') return translateCodexLog(item, product);
   if (item.signal === 'traces') {
     const attrs = new Attrs([item.attributes]);
     if (attrs.get('openinference.span.kind')) return translateOpenInference(item, product);
@@ -596,11 +746,13 @@ export function translateOtlpItem(item: OtlpItem, product: string): OtlpTranslat
 
 /**
  * The producer's product key: the resource's `service.name`, when it is a
- * well-formed product key. Declared-ness is the receiver's check (§5.2).
+ * well-formed product key, with the closed alias list applied HERE — the one
+ * place the product is first read. Declared-ness is the receiver's check (§5.2).
  */
 export function otlpProductOf(item: OtlpItem): string | null {
   const name = stringOf(item.resource.attributes.get('service.name')?.value);
-  return name && PRODUCT_RE.test(name) ? name : null;
+  if (!name || !PRODUCT_RE.test(name)) return null;
+  return OTLP_PRODUCT_ALIASES.get(name) ?? name;
 }
 
 /** Read a path out of a stored record: present means non-null and, for arrays, non-empty. */

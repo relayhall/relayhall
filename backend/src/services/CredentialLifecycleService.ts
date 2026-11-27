@@ -1,3 +1,4 @@
+import type { PoolClient } from 'pg';
 // CredentialLifecycleService.ts — reveal and terminate (RH-P3.AZ-S3, card
 // 25e5fb92; AUTHZ design 4d961e37 §7.1/§7.2/§7.6, A17.10; T16/T20/T24/T30).
 //
@@ -249,70 +250,84 @@ export class CredentialLifecycleService {
     }
   }
 
+  /** Terminate a principal and its whole descendant subtree inside an open transaction (A17.10, T24, E716). */
+  async terminateWithin(
+    client: PoolClient,
+    principalId: string,
+    actor: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<{ terminated: string[]; newlyTerminated: string[]; revokedCredentials: number }> {
+    const subtree = await client.query(
+      `WITH RECURSIVE subtree AS (
+         SELECT id FROM principals WHERE id = $1
+         UNION ALL
+         SELECT p.id FROM principals p JOIN subtree s ON p.parent_principal_id = s.id
+       )
+       SELECT id FROM subtree`,
+      [principalId],
+    );
+    if (subtree.rows.length === 0) throw err(404, 'PRINCIPAL_NOT_FOUND', 'No such principal');
+    const ids = subtree.rows.map((row) => String(row.id));
+    const flipped = await client.query(
+      `UPDATE principals
+          SET status = 'terminated', terminated_at = COALESCE(terminated_at, NOW())
+        WHERE id = ANY($1::uuid[]) AND status <> 'terminated'
+        RETURNING id`,
+      [ids],
+    );
+    const revoked = await client.query(
+      `UPDATE principal_credentials
+          SET revoked_at = COALESCE(revoked_at, NOW()),
+              metadata = jsonb_set(metadata, '{revoke_reason}', to_jsonb('principal terminated (A17.10)'::text))
+        WHERE principal_id = ANY($1::uuid[]) AND revoked_at IS NULL
+        RETURNING id`,
+      [ids],
+    );
+    // AZ-31c (AZ-S4): every Approval bound to a credential this
+    // termination revoked lapses in the same transaction.
+    await invalidateApprovalsForCredentials(
+      client, revoked.rows.map((row) => String(row.id)), 'revoked', actor,
+    );
+    const { gatewayOboService } = await import('./gateway/GatewayOboService');
+    await gatewayOboService.revokeActiveOboBySubjectWithin(client, ids, 'principal terminated (A17.10)');
+    for (const id of ids) await accessVehicleService.detachRoleHolder(
+      client, id, actor, 'AZ-A10: role holder terminated');
+    // RH-LENSES-b, build obligation B-L7b: the home-pointer clear, wired
+    // into offboarding.
+    const homePointersCleared = await clearHomePointersForPrincipals(
+      client, ids, actor, 'principal.terminate');
+    const newlyTerminated = flipped.rows.map((row) => String(row.id));
+    await auditService.record({
+      action: 'principal.terminate', actor,
+      resourceType: 'principal', resourceId: principalId,
+      metadata: {
+        subtree: ids,
+        newlyTerminated,
+        revokedCredentials: revoked.rows.length,
+        homePointersCleared,
+        // §5.2 rule 8: the FULL resolved chain of the terminated root.
+        chain: await auditChainFor(client, principalId),
+        ...(decisionLedger ? { decisionLedger } : {}),
+      },
+    }, client);
+    return {
+      terminated: ids,
+      newlyTerminated,
+      revokedCredentials: revoked.rows.length,
+    };
+  }
+
   /** Terminate a principal and its whole descendant subtree (A17.10, T24). */
   async terminate(principalId: string, actor: AuditActor): Promise<{ terminated: string[]; revokedCredentials: number }> {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const subtree = await client.query(
-        `WITH RECURSIVE subtree AS (
-           SELECT id FROM principals WHERE id = $1
-           UNION ALL
-           SELECT p.id FROM principals p JOIN subtree s ON p.parent_principal_id = s.id
-         )
-         SELECT id FROM subtree`,
-        [principalId],
-      );
-      if (subtree.rows.length === 0) throw err(404, 'PRINCIPAL_NOT_FOUND', 'No such principal');
-      const ids = subtree.rows.map((row) => String(row.id));
-      const flipped = await client.query(
-        `UPDATE principals
-            SET status = 'terminated', terminated_at = COALESCE(terminated_at, NOW())
-          WHERE id = ANY($1::uuid[]) AND status <> 'terminated'
-          RETURNING id`,
-        [ids],
-      );
-      const revoked = await client.query(
-        `UPDATE principal_credentials
-            SET revoked_at = COALESCE(revoked_at, NOW()),
-                metadata = jsonb_set(metadata, '{revoke_reason}', to_jsonb('principal terminated (A17.10)'::text))
-          WHERE principal_id = ANY($1::uuid[]) AND revoked_at IS NULL
-          RETURNING id`,
-        [ids],
-      );
-      // AZ-31c (AZ-S4): every Approval bound to a credential this
-      // termination revoked lapses in the same transaction.
-      await invalidateApprovalsForCredentials(
-        client, revoked.rows.map((row) => String(row.id)), 'revoked', actor,
-      );
-      for (const id of ids) await accessVehicleService.detachRoleHolder(
-        client, id, actor, 'AZ-A10: role holder terminated');
-      // RH-LENSES-b, build obligation B-L7b: the home-pointer clear, wired
-      // into offboarding. Termination FLIPS `principals.status` rather than
-      // deleting the row, so `account_home_groups`' ON DELETE CASCADE never
-      // fires and a terminated Account's pointer would sit there holding
-      // ON DELETE RESTRICT over a Group nobody can now delete without
-      // hunting for who, exactly, still points at it. It goes with the
-      // termination, in THIS transaction, and each clear is audited.
-      const homePointersCleared = await clearHomePointersForPrincipals(
-        client, ids, actor, 'principal.terminate');
-      await auditService.record({
-        action: 'principal.terminate', actor,
-        resourceType: 'principal', resourceId: principalId,
-        metadata: {
-          subtree: ids,
-          newlyTerminated: flipped.rows.map((row) => String(row.id)),
-          revokedCredentials: revoked.rows.length,
-          homePointersCleared,
-          // §5.2 rule 8: the FULL resolved chain of the terminated root.
-          chain: await auditChainFor(client, principalId),
-        },
-      }, client);
+      const res = await this.terminateWithin(client, principalId, actor);
       await client.query('COMMIT');
       // A17.10/T24 (review ab857740 B5): a cached active row must not let
       // an already-authenticated login JWT outlive the termination.
-      principalService.invalidatePrincipals(ids);
-      return { terminated: ids, revokedCredentials: revoked.rows.length };
+      principalService.invalidatePrincipals(res.terminated);
+      return { terminated: res.terminated, revokedCredentials: res.revokedCredentials };
     } catch (e) {
       await client.query('ROLLBACK').catch(() => undefined);
       throw e;

@@ -79,7 +79,7 @@ describe('G3 — the fourth check at the Agent mint seam', () => {
   it('the excluded scope is MINTABLE — so the generic branch is not what refuses', () => {
     expect(ALL_SCOPES).toContain('knowledge-contents:read');
     expect(MINTABLE_SCOPES).toContain('knowledge-contents:read');
-    expect([...AGENT_EXCLUDED_SCOPES]).toEqual(['knowledge-contents:read']);
+    expect([...AGENT_EXCLUDED_SCOPES]).toEqual(['knowledge-contents:read', 'holds:write']);
   });
 
   it('the error code is unique across AgentMintService', () => {

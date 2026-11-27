@@ -60,6 +60,17 @@ vi.mock('../utils/auth', () => ({
     if (path === `/groups/${GROUP_ID}/grants`) {
       return reply(200, { success: true, grants: [{ id: 'g1', resourceType: 'project', resourceId: null, verb: 'read', expiresAt: null }] });
     }
+    if (path === `/groups/${GROUP_ID}/knowledge-writers`) {
+      return reply(200, {
+        success: true,
+        groupId: GROUP_ID,
+        groupName: 'Platform',
+        stewards: [{ accountId: OWNER_ID, handle: 'olivia', displayName: null, role: 'owner' }],
+        writers: [],
+        youAreSteward: true,
+        youCanWrite: true,
+      });
+    }
     return reply(404, {});
   }),
 }));
@@ -149,5 +160,49 @@ describe('gate (iii): an owner appoints and removes managers, with a step-up', (
     expect(screen.queryByLabelText('Member')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Remove/ })).not.toBeInTheDocument();
     expect(acts).toEqual([]);
+  });
+});
+
+describe('group knowledge space & writers (GQ2 A)', () => {
+  test('a live steward (owner or manager) can delegate knowledge-space write access to an active member with step-up', async () => {
+    role = 'manager';
+    lensRows = [{ id: GROUP_ID, name: 'Platform', memberCount: 3, featured: false, role }];
+    renderPage();
+    const writerSelect = (await screen.findByLabelText('Delegate knowledge writer')) as HTMLSelectElement;
+    const reasonInput = screen.getByLabelText('Reason for knowledge write access') as HTMLInputElement;
+    await userEvent.selectOptions(writerSelect, MEMBER_ID);
+    await userEvent.type(reasonInput, 'Maintains Platform team runbooks');
+    await userEvent.click(screen.getByRole('button', { name: 'Grant writer access' }));
+    await confirmInDialog();
+    await waitFor(() => expect(acts).toHaveLength(1));
+    expect(proofs[0]).toMatchObject({ action: 'group.knowledge_writer.add', targetId: GROUP_ID });
+    expect(acts[0]).toEqual({
+      method: 'POST',
+      path: `/groups/${GROUP_ID}/knowledge-writers`,
+      body: {
+        accountId: MEMBER_ID,
+        reason: 'Maintains Platform team runbooks',
+        stepUpToken: 'rhsu_team_1',
+      },
+    });
+    expect(await screen.findByRole('status')).toHaveTextContent('mia can now save to the Platform knowledge space.');
+    expect(writerSelect.value).toBe('');
+    expect(reasonInput.value).toBe('');
+  });
+
+  test('preserves delegated knowledge-writer form inputs when the server refuses the request', async () => {
+    actStatus = 422;
+    role = 'manager';
+    lensRows = [{ id: GROUP_ID, name: 'Platform', memberCount: 3, featured: false, role }];
+    renderPage();
+    const writerSelect = (await screen.findByLabelText('Delegate knowledge writer')) as HTMLSelectElement;
+    const reasonInput = screen.getByLabelText('Reason for knowledge write access') as HTMLInputElement;
+    await userEvent.selectOptions(writerSelect, MEMBER_ID);
+    await userEvent.type(reasonInput, 'Maintains Platform team runbooks');
+    await userEvent.click(screen.getByRole('button', { name: 'Grant writer access' }));
+    await confirmInDialog();
+    expect(await screen.findByRole('alert')).toHaveTextContent('That Account is not an active member');
+    expect(writerSelect.value).toBe(MEMBER_ID);
+    expect(reasonInput.value).toBe('Maintains Platform team runbooks');
   });
 });

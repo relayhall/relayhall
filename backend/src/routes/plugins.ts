@@ -10,6 +10,7 @@ import { PluginLoader } from '../services/PluginLoader';
 import type { AuthRequest } from '../middleware/auth';
 import { activePluginAccount } from '../services/PluginAccountScope';
 import { isPluginV1, pluginAccountCan, pluginCanWriteThroughProxy, pluginSettingReadOnly } from '../services/PluginHostContract';
+import { pluginAccessEntriesOfAccount, setPluginAccessLoader } from '../services/PluginAccessEntries';
 import { pluginAvailableTo, pluginSettingsService } from '../services/PluginSettingsService';
 
 const router = Router();
@@ -41,6 +42,7 @@ export function getPluginRegistry() { return pluginLoader?.getRegistry() ?? []; 
 
 export function setPluginLoader(loader: PluginLoader) {
   pluginLoader = loader;
+  setPluginAccessLoader(loader);
 }
 
 /**
@@ -62,9 +64,13 @@ router.get('/', async (req: Request, res: Response) => {
   // for v1 entries, never substituted for it; legacy entries are outside
   // policy and listed as before (C10). One statement reads every state.
   let availability: Awaited<ReturnType<typeof pluginSettingsService.availabilityFor>>;
+  // The Account's table capabilities (change-request design section 3), one statement for the list.
+  let accessEntries: Awaited<ReturnType<typeof pluginAccessEntriesOfAccount>>;
   try {
     availability = await pluginSettingsService.availabilityFor(listed.filter(entry =>
       isPluginV1(pluginLoader!.getPlugin(entry.name)?.manifest)).map(entry => entry.name), account);
+    accessEntries = listed.some(entry => isPluginV1(pluginLoader!.getPlugin(entry.name)?.manifest))
+      ? await pluginAccessEntriesOfAccount(account) : new Map();
   } catch { res.status(503).json({ code: 'PLUGIN_UNAVAILABLE' }); return; }
   const registry = listed.filter(entry => {
     const plugin = pluginLoader!.getPlugin(entry.name);
@@ -74,7 +80,7 @@ router.get('/', async (req: Request, res: Response) => {
   // Only disclose settings destinations granted to the active Account. The
   // proxy independently rechecks the same capability on every request. The
   // deployment view default reaches `view` entries only; every other entry
-  // needs the explicit per-Account capability (pluginAccountCan).
+  // needs the explicit capability, file or table (pluginAccountCan).
   const scopes = (req as AuthRequest).scopes ?? [];
   const proxyRoutes = pluginLoader.getProxyRoutes();
   res.json({ plugins: registry.map(entry => {
@@ -82,17 +88,18 @@ router.get('/', async (req: Request, res: Response) => {
     // Registry and manifest values are never trusted to assert caller access.
     const { hostProxyAccess: _ignored, ...visible } = entry;
     const v1 = plugin && isPluginV1(plugin.manifest);
+    const entries = accessEntries.get(entry.name);
     const baseRoute = v1 && proxyRoutes.find(route =>
       route.pluginName === entry.name && route.pathPrefix === entry.api_base);
     // Each visible settings entry says whether THIS caller can change it,
     // computed from the compiled base route's rules for the entry's own path
     // (a manifest-supplied readOnly is replaced). No base route: read-only.
     return { ...visible, settings: v1
-      ? (entry.settings ?? []).filter(setting => pluginAccountCan(plugin.config, account, setting.capability))
+      ? (entry.settings ?? []).filter(setting => pluginAccountCan(plugin.config, account, setting.capability, entries))
         .map(setting => ({ ...setting,
-          readOnly: pluginSettingReadOnly(plugin.config, account, scopes, baseRoute ? baseRoute.allow : [], setting.path) }))
+          readOnly: pluginSettingReadOnly(plugin.config, account, scopes, baseRoute ? baseRoute.allow : [], setting.path, entries) }))
       : [], ...(baseRoute && account ? { hostProxyAccess: {
-        writeCapable: pluginCanWriteThroughProxy(plugin.config, account, scopes, baseRoute.allow),
+        writeCapable: pluginCanWriteThroughProxy(plugin.config, account, scopes, baseRoute.allow, entries),
       } } : {}) };
   }) });
 });

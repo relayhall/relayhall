@@ -20,13 +20,14 @@
 // Attribution is server-written; grant changes join the board-wide audit
 // log when RH-P2.7 builds it (declared deferral, as in RH-P2.1).
 import { pool } from '../db/connection';
+import type { AssumedGroupMembership } from '../utils/liveStewardCondition';
 import type { PoolClient } from 'pg';
-import { scopesForRole } from '../utils/identityScopes';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import { authorizationService, type AuthorizationActor } from './AuthorizationService';
 import { principalService } from './PrincipalService';
 import { feedEventService, type FeedObjectType } from './FeedEventService';
 import { auditService, type AuditActor } from './AuditService';
+import type { StewardGrantContext } from './StewardGrantService';
 import {
   auditAuthorityMutationRefusal,
   authorityMutationRefusalMessage,
@@ -64,8 +65,9 @@ export interface GrantRecord {
    * RH-LENSES-b (design 96f0bd3d s7.3): how this row came to exist -
    * `manual` for every owner-plane act (this service is the only writer of
    * one), `creation-default` for a row `ProjectService.create` wrote inside
-   * a project's own transaction, and `steward` reserved, DORMANT and with no
-   * v1 writer at all.
+   * a project's own transaction, and `steward` for a row a live Group steward
+   * shared with its own Group (AZ-A8, the c2 arm: `StewardGrantService`,
+   * which writes it through `create` below and nowhere else).
    */
   origin: 'manual' | 'creation-default' | 'steward';
 }
@@ -85,6 +87,9 @@ export class GrantError extends Error {
 /** AZ-A12 clause 3(e): the refusal names the one representation a Group has as a grantee. */
 export const GROUP_GRANTEE_MESSAGE = "A Group is granted to with granteeType 'group' and its Group id; "
   + "a Group principal is never a granteeType 'principal' grantee (AZ-A12 clause 3e).";
+
+/** E744 (Option A1): parented non-legacy principals inherit object access through their owning Account. */
+export const CONNECTOR_GRANTEE_MESSAGE = 'Connectors inherit object access from their owning Account; grant the Account or Group instead (E744).';
 
 const err = (status: number, code: string, message: string, field?: string) =>
   new GrantError(status, code, message, field);
@@ -135,6 +140,9 @@ export interface GrantApprovalContext {
   kind: 'grant' | 'change';
 }
 
+/** The one row a new object's owner column may name: an active, non-legacy human Account. */
+const CREATION_ACCOUNT_SQL = "SELECT id FROM principals WHERE id=$1 AND kind='human' AND status='active' AND parent_principal_id IS NULL AND NOT legacy_identity";
+
 export class GrantService {
   /** Durable account ownership on NEW objects only. Caller supplies the
    * sponsor already verified under ordered principal locks; direct humans
@@ -143,9 +151,7 @@ export class GrantService {
     id: string, actor: AuthorizationActor, audit: AuditActor, sponsorId?: string): Promise<void> {
     const accountId = sponsorId ?? actor.principalId;
     if (!accountId) return;
-    const result = await client.query(
-      "SELECT id FROM principals WHERE id=$1 AND kind='human' AND status='active' AND parent_principal_id IS NULL AND NOT legacy_identity",
-      [accountId]);
+    const result = await client.query(CREATION_ACCOUNT_SQL, [accountId]);
     if (result.rows.length !== 1) return;
     const ownershipSql = {
       task: 'UPDATE tasks SET account_owner_principal_id=$2 WHERE id=$1 AND account_owner_principal_id IS NULL',
@@ -156,6 +162,35 @@ export class GrantService {
     await auditService.record({ action: `${type}.account_ownership`, actor: audit,
       resourceType: type, resourceId: id,
       metadata: { accountPrincipalId: accountId, basis: 'authenticated-creation', creatorPrincipalId: actor.principalId } }, client);
+  }
+
+  /** What `recordCreationAccount` would name for this caller's new Project, read
+   * and written nowhere else: the Blueprint preview evaluates its prospective
+   * Project with it, so preview and instantiate decide on the same owner. */
+  async prospectiveCreationAccount(actor: AuthorizationActor, queryable: Pick<PoolClient, 'query'>): Promise<string | null> {
+    const links = actor.delegation?.links;
+    const accountId = links && links.length >= 2 && links[links.length - 1].kind === 'human'
+      ? links[links.length - 1].principalId : actor.principalId;
+    if (!accountId) return null;
+    return (await queryable.query(CREATION_ACCOUNT_SQL, [accountId])).rows[0]?.id ?? null;
+  }
+
+  /** The chain test `createForProjectCreator` applies under its locks, read without
+   * them for a preview. Every identity in the chain is active and non-legacy. */
+  async projectCreatorChainUsable(actor: AuthorizationActor, queryable: Pick<PoolClient, 'query'>): Promise<boolean> {
+    if (!actor.principalId) return false;
+    const ids = [...new Set([actor.principalId, ...(actor.delegation?.links.map(link => link.principalId) ?? [])])];
+    const rows = (await queryable.query('SELECT id,status,legacy_identity FROM principals WHERE id=ANY($1::uuid[])', [ids])).rows;
+    return rows.length === ids.length && rows.every(row => row.status === 'active' && !row.legacy_identity);
+  }
+
+  private isParentedNonLegacyCreator(actor: AuthorizationActor): boolean {
+    return Boolean(
+      actor.delegation?.links
+      && actor.delegation.links.length > 1
+      && !actor.delegation.links[0].legacyIdentity
+      && actor.delegation.links[0].syntheticOboLink !== true,
+    );
   }
 
   /** Owner-approved creation policy: exactly read/write on a newly inserted
@@ -177,13 +212,22 @@ export class GrantService {
     }
     const sponsor = await this.creationSponsor(client, actor, audit, 'project');
     await this.recordCreationAccount(client, 'project', projectId, actor, audit, sponsor?.principalId);
-    for (const verb of ['read','write'] as const) {
-      const grant = await this.createUnlessHeld(client, { granteeId: actor.principalId,
-        resourceType: 'project', resourceId: projectId, verb }, audit);
-      await auditService.record({ action: 'project.creator_access', actor: audit,
-        resourceType: 'project', resourceId: projectId,
-        metadata: { policy: 'project-creator-read-write', grantId: grant?.id ?? null, granteePrincipalId: actor.principalId, verb,
-          ...heldMetadata(grant) } }, client);
+    const grantees = this.isParentedNonLegacyCreator(actor) ? (sponsor ? [sponsor.principalId] : []) : [actor.principalId];
+    for (const granteeId of grantees) {
+      for (const verb of ['read','write'] as const) {
+        const grant = await this.createUnlessHeld(client, { granteeId,
+          resourceType: 'project', resourceId: projectId, verb }, audit);
+        await auditService.record({ action: 'project.creator_access', actor: audit,
+          resourceType: 'project', resourceId: projectId,
+          metadata: { policy: 'project-creator-read-write', grantId: grant?.id ?? null, granteePrincipalId: granteeId, verb,
+            ...(sponsor && granteeId === sponsor.principalId ? {
+              creatorPrincipalId: actor.principalId,
+              sponsorPrincipalId: sponsor.principalId,
+              credentialId: audit.credentialId,
+              chain: sponsor.chain,
+            } : {}),
+            ...heldMetadata(grant) } }, client);
+      }
     }
   }
 
@@ -206,7 +250,8 @@ export class GrantService {
     // neither an idempotent replay nor a read ever calls this helper again.
     const sponsor = await this.creationSponsor(client, actor, audit, 'task');
     await this.recordCreationAccount(client, 'task', taskId, actor, audit, sponsor?.principalId);
-    for (const granteeId of [actor.principalId, ...(sponsor ? [sponsor.principalId] : [])]) {
+    const grantees = this.isParentedNonLegacyCreator(actor) ? (sponsor ? [sponsor.principalId] : []) : [actor.principalId];
+    for (const granteeId of grantees) {
       for (const verb of ['read', 'write'] as const) {
         const grant = await this.createUnlessHeld(client, { granteeId,
           resourceType: 'task', resourceId: taskId, verb }, audit);
@@ -244,7 +289,8 @@ export class GrantService {
     // neither an idempotent replay nor a read ever calls this helper again.
     const sponsor = await this.creationSponsor(client, actor, audit, 'report');
     await this.recordCreationAccount(client, 'report', reportId, actor, audit, sponsor?.principalId);
-    for (const granteeId of [actor.principalId, ...(sponsor ? [sponsor.principalId] : [])]) {
+    const grantees = this.isParentedNonLegacyCreator(actor) ? (sponsor ? [sponsor.principalId] : []) : [actor.principalId];
+    for (const granteeId of grantees) {
       for (const verb of ['read', 'write'] as const) {
         const grant = await this.createUnlessHeld(client, { granteeId,
           resourceType: 'report', resourceId: reportId, verb }, audit);
@@ -301,6 +347,14 @@ export class GrantService {
     Promise<{ principalId: string; chain: Array<{ principalId: string; kind: string; parentPrincipalId: string | null }> } | null> {
     const trusted = actor.delegation?.links;
     if (!trusted || trusted.length < 2 || trusted[trusted.length - 1].kind !== 'human') return null;
+    if (
+      trusted.length === 2
+      && trusted[0].syntheticOboLink === true
+      && trusted[1].principalId === actor.principalId
+      && !trusted[1].parentPrincipalId
+    ) {
+      return null;
+    }
     // Load the maintained evaluator after module initialization: it imports
     // AccessProfileService, which imports this module's Grant vocabulary.
     const { delegationService, MAX_CHAIN_DEPTH } = await import('./DelegationService');
@@ -326,7 +380,7 @@ export class GrantService {
     // Decision-time expiry, rather than transaction-start NOW(), closes a
     // credential expiring while this writer waits. Re-read its actual scopes.
     const credentials = await client.query(
-      `SELECT scopes FROM principal_credentials
+      `SELECT scopes, narrowed_scopes, metadata FROM principal_credentials
         WHERE id = $1 AND principal_id = $2 AND revoked_at IS NULL
           AND (expires_at IS NULL OR expires_at > clock_timestamp())
           AND (grace_until IS NULL OR grace_until > clock_timestamp())
@@ -347,11 +401,11 @@ export class GrantService {
       throw err(409, `${resource.toUpperCase()}_SPONSOR_UNAVAILABLE`, 'Current creator credential authority is required');
     }
     const account = current.links[current.links.length - 1];
+    const inForce = delegationService.scopesInForce(current, credentials.rows[0], account.role).scopes;
     const fresh: AuthorizationActor = {
       ...actor,
       role: resolveActorRole({ handle: actor.handle, principalRole: current.links[0].role }),
-      scopes: delegationService.effectiveScopes(current,
-        (actor.scopes ?? []).filter(scope => credentialScopes.includes(scope)), scopesForRole(account.role)),
+      scopes: (actor.scopes ?? []).filter(scope => inForce.includes(scope)),
       delegation: { links: current.links },
     };
     if (!authorizationService.authorizeRoute(fresh, resource === 'task' ? 'tasks:write' : resource === 'project' ? 'projects:write' : 'reports:write').allowed) {
@@ -485,6 +539,11 @@ export class GrantService {
     actorInput: AuditActor | string | null,
     transactionClient?: PoolClient,
     approval?: GrantApprovalContext,
+    // AZ-A8 (c2): the steward arm's context, a SEPARATE parameter like
+    // `approval`, so no request body handed to `create` (the /grants route
+    // passes its body through) can stamp a row as steward-written. Only
+    // `StewardGrantService.create` passes it, after its own predicate.
+    steward?: StewardGrantContext,
   ): Promise<GrantRecord> {
     const actor: AuditActor = typeof actorInput === 'object' && actorInput !== null
       ? actorInput
@@ -519,8 +578,13 @@ export class GrantService {
         });
         throw err(409, 'LEGACY_FROZEN', 'legacy identities are frozen out of new grants (§10, T37)', 'granteeId');
       }
+      if (principal.parentPrincipalId && !principal.legacyIdentity) {
+        throw err(422, 'CONNECTOR_OBJECT_GRANT_NOT_SUPPORTED', CONNECTOR_GRANTEE_MESSAGE, 'granteeId');
+      }
     } else {
-      const group = await pool.query('SELECT id FROM groups WHERE id = $1', [input.granteeId]);
+      // On the caller's transaction when it has one, so the Group row the
+      // act already holds is the one read here.
+      const group = await (transactionClient ?? pool).query('SELECT id FROM groups WHERE id = $1', [input.granteeId]);
       if (group.rows.length === 0) {
         throw err(422, 'GRANTEE_NOT_FOUND', 'granteeId resolves to no group', 'granteeId');
       }
@@ -531,8 +595,16 @@ export class GrantService {
     try {
       if (!transactionClient) await client.query('BEGIN');
       // AZ-A9 clause 12: an approval-made row names its Approval. Without an
-      // approval context this INSERT is the 078 one, byte for byte.
-      const result = approval
+      // approval or steward context this INSERT is the 078 one, byte for byte.
+      if (approval && steward) throw new Error('a grant row is approval-made or steward-written, never both');
+      const result = steward
+        ? await client.query(
+          `INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb, granted_by_principal_id, expires_at, origin)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 'steward')
+           RETURNING *`,
+          [granteeType, input.granteeId, input.resourceType, resourceId, input.verb, actor.principalId ?? null, expiresAt],
+        )
+        : approval
         ? await client.query(
           `INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb, granted_by_principal_id, expires_at, approval_id)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -559,11 +631,19 @@ export class GrantService {
           expiresAt: grant.expiresAt,
           // RH-LENSES-b: design s9 extends both existing grant acts with
           // `origin`, so a reader of the ledger can tell an owner-plane grant
-          // from one an act wrote. This service writes only `manual` rows.
+          // from one an act wrote. Only the steward context writes a row
+          // that is not `manual`.
           origin: grant.origin,
           // AZ-A9 clause 14: a row an approval wrote says which, for whom.
           ...(approval
             ? { approvalId: approval.approvalId, requesterPrincipalId: approval.requesterPrincipalId, kind: approval.kind }
+            : {}),
+          // AZ-A8: who shared it, under which standing and step-up, and what held it up.
+          ...(steward
+            ? {
+              groupId: steward.groupId, deciderStanding: steward.standing, stepUpTokenId: steward.stepUpTokenId,
+              horizon: steward.horizon, capSources: steward.sources, via: 'rest',
+            }
             : {}),
         },
       }, client);
@@ -705,13 +785,22 @@ export class GrantService {
    * Account loses every group-derived authority on its very next request
    * (T34); no denormalized membership cache exists to go stale.
    */
-  activeGrantCondition(paramOffset: number, options: { exactOnly?: boolean; excludeVehicleRole?: boolean } = {}): {
+  activeGrantCondition(
+    paramOffset: number,
+    options: { exactOnly?: boolean; excludeVehicleRole?: boolean; assumeMembership?: AssumedGroupMembership } = {},
+  ): {
     sql: string;
     bind: (principalId: string, resourceType: GrantResourceType, verb: GrantVerb) => unknown[];
   } {
     const p1 = `$${paramOffset}`;
     const p2 = `$${paramOffset + 1}`;
     const p3 = `$${paramOffset + 2}`;
+    const assumed = options.assumeMembership;
+    const p4 = assumed ? `$${paramOffset + 3}` : null;
+    const assumedUnion = assumed && p4
+      ? ` UNION ALL SELECT ${p4}::uuid WHERE EXISTS (SELECT 1 FROM principals gp_assumed WHERE gp_assumed.id = ${p4}::uuid AND gp_assumed.kind = 'group' AND gp_assumed.status = 'active')`
+        + (assumed.syntheticBlank ? '' : ` AND EXISTS (SELECT 1 FROM principals mp_assumed WHERE mp_assumed.id = ${p1} AND mp_assumed.status = 'active')`)
+      : '';
     return {
       sql:
         `EXISTS (SELECT 1 FROM grants g WHERE ` +
@@ -719,7 +808,7 @@ export class GrantService {
         `OR (g.grantee_type = 'group' AND g.grantee_id IN (` +
         `SELECT gm.group_id FROM group_members gm ` +
         `JOIN principals mp ON mp.id = gm.account_principal_id AND mp.status = 'active' ` +
-        `WHERE gm.account_principal_id = ${p1}))) ` +
+        `WHERE gm.account_principal_id = ${p1}${assumedUnion}))) ` +
         `AND g.resource_type = ${p2} AND g.verb = ${p3} ` +
         // The typed wildcard stays exactly as ratified for the eight object
         // types, and is IGNORED for `surface` (AZ-A5 clause 3, annex D19): a
@@ -738,7 +827,7 @@ export class GrantService {
             `AND role_l.target_id = g.id AND role_l.vehicle_kind = 'role' ` +
             `AND role_l.created_by_vehicle)) `
           : '') + `)`,
-      bind: (principalId, resourceType, verb) => [principalId, resourceType, verb],
+      bind: (principalId, resourceType, verb) => (assumed ? [principalId, resourceType, verb, assumed.groupId] : [principalId, resourceType, verb]),
     };
   }
 }

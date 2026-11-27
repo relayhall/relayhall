@@ -43,7 +43,7 @@ interface SelectSite {
 /** Every <select ...> / <Select ...> element with its full attribute region. */
 function selectSites(source: string): SelectSite[] {
   const sites: SelectSite[] = [];
-  const pattern = /<(select|Select)\b/g;
+  const pattern = /<(select|Select|SearchableSelect)\b/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(source)) !== null) {
     // The element's own closing '>' — brace-aware so `onChange={(e) => ...}`
@@ -190,5 +190,21 @@ describe('the gate itself stays red-capable (review 7fe57865 F1 fixtures)', () =
     const fixture = '<select className="reports-project-filter" value={activeProject} onChange={(e) => setActiveProject(e.target.value)}><option value="">All projects</option></select>';
     const result = auditSelects('fixture.tsx', fixture, false);
     expect(result.offenders).toHaveLength(1);
+  });
+
+  test('an unnamed <SearchableSelect> goes red while a labelled one passes', () => {
+    const unnamed = '<SearchableSelect value={v} options={opts} onChange={(next) => setV(next)} />';
+    expect(auditSelects('fixture.tsx', unnamed, false).offenders).toHaveLength(1);
+
+    const paired = [
+      '<label htmlFor="owner-select">Project owner</label>',
+      '<SearchableSelect id="owner-select" value={v} options={opts} onChange={(next) => setV(next)} />',
+    ].join('\n');
+    const pairedRes = auditSelects('fixture.tsx', paired, false);
+    expect(pairedRes.offenders).toHaveLength(0);
+    expect(pairedRes.covered).toHaveLength(1);
+
+    const ariaNamed = '<SearchableSelect aria-label="Identity to inspect" value={v} options={opts} onChange={setV} />';
+    expect(auditSelects('fixture.tsx', ariaNamed, false).offenders).toHaveLength(0);
   });
 });

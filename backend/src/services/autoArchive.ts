@@ -9,6 +9,7 @@
 
 import { taskManagerDB as taskManager } from './TaskManagerDB';
 import { pool } from '../db/connection';
+import { withPgAdvisoryLock } from '../db/migrate';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 
 const DEFAULT_ARCHIVE_AFTER_DAYS = 7;
@@ -57,14 +58,21 @@ export class AutoArchive {
   /**
    * Start the auto-archive timer
    */
+  private runLockedArchive(): void {
+    void withPgAdvisoryLock('relayhall.sweeper.autoArchive', () => this.runArchive()).catch((err) => {
+      logCaughtFailure('[AutoArchive] advisory-locked cycle failed', err);
+    });
+  }
+
   start(): void {
     console.log(`[AutoArchive] Starting — archive completed tasks after ${this.archiveAfterDays} days`);
     
     // Run immediately on start
-    this.runArchive();
+    this.runLockedArchive();
 
     // Then check periodically
-    this.timer = setInterval(() => this.runArchive(), CHECK_INTERVAL_MS);
+    this.timer = setInterval(() => this.runLockedArchive(), CHECK_INTERVAL_MS);
+    this.timer.unref?.();
   }
 
   /**

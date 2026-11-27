@@ -1,0 +1,60 @@
+{
+  "contract": "selector amendment v1.4, search ratings",
+  "rules": {
+    "barPercent": "round(clamp(explain.sourceScore / explain.sourceScoreMax, 0, 1) x 100), half up; null without the score triple",
+    "barLabel": "kf-weighted-rrf -> score; rank-agreement -> rank agreement; null without a bar",
+    "chips": "lexical -> Words, semantic -> Meaning, in that order",
+    "authority": "canonical -> Canonical, wrap-up -> Wrap-up, human-authored -> Human-authored, agent-derived -> Agent-derived",
+    "superseded": "link when superseded.by is present, word when superseded is present without it, null otherwise"
+  },
+  "cases": [
+    {
+      "name": "a canonical hit found first by both retrievers fills the bar",
+      "source": {"score": 0.01639344262295082, "explain": {"retrievers": ["semantic", "lexical"], "sourceScore": 0.039344, "sourceScoreMax": 0.03934426229508197, "scoreKind": "kf-weighted-rrf"}, "authorityClass": "canonical"},
+      "emitted": {"explain": {"retrievers": ["lexical", "semantic"], "sourceScore": 0.039344, "sourceScoreMax": 0.03934426229508197, "scoreKind": "kf-weighted-rrf"}, "authorityClass": "canonical"},
+      "view": {"barPercent": 100, "barLabel": "score", "chips": ["Words", "Meaning"], "authority": "Canonical", "superseded": null}
+    },
+    {
+      "name": "a canonical hit found first by one of two retrievers fills half the bar",
+      "source": {"score": 0.01639344262295082, "explain": {"retrievers": ["lexical"], "sourceScore": 0.019672, "sourceScoreMax": 0.03934426229508197, "scoreKind": "kf-weighted-rrf"}, "authorityClass": "canonical"},
+      "emitted": {"explain": {"retrievers": ["lexical"], "sourceScore": 0.019672, "sourceScoreMax": 0.03934426229508197, "scoreKind": "kf-weighted-rrf"}, "authorityClass": "canonical"},
+      "view": {"barPercent": 50, "barLabel": "score", "chips": ["Words"], "authority": "Canonical", "superseded": null}
+    },
+    {
+      "name": "a wrap-up found by meaning alone",
+      "source": {"score": 0.016129032258064516, "explain": {"retrievers": ["semantic"], "sourceScore": 0.013934, "sourceScoreMax": 0.03934426229508197, "scoreKind": "kf-weighted-rrf"}, "authorityClass": "wrap-up"},
+      "emitted": {"explain": {"retrievers": ["semantic"], "sourceScore": 0.013934, "sourceScoreMax": 0.03934426229508197, "scoreKind": "kf-weighted-rrf"}, "authorityClass": "wrap-up"},
+      "view": {"barPercent": 35, "barLabel": "score", "chips": ["Meaning"], "authority": "Wrap-up", "superseded": null}
+    },
+    {
+      "name": "a single-ranking source shows no bar, only the rank",
+      "source": {"score": 0.01639344262295082},
+      "emitted": {},
+      "view": {"barPercent": null, "barLabel": null, "chips": [], "authority": null, "superseded": null}
+    },
+    {
+      "name": "a lexical scan is not scored",
+      "source": {"score": 0.01639344262295082, "explain": {"retrievers": ["lexical"]}},
+      "emitted": {"explain": {"retrievers": ["lexical"]}},
+      "view": {"barPercent": null, "barLabel": null, "chips": ["Words"], "authority": null, "superseded": null}
+    },
+    {
+      "name": "fused legs are rank agreement, not quality",
+      "source": {"score": 0.03252247488101534, "explain": {"retrievers": ["lexical", "semantic"], "legs": {"semantic": 2, "lexical": 1}, "sourceScore": 0.03252247488101534, "sourceScoreMax": 0.03278688524590164, "scoreKind": "rank-agreement"}, "authorityClass": "human-authored"},
+      "emitted": {"explain": {"retrievers": ["lexical", "semantic"], "legs": {"lexical": 1, "semantic": 2}, "sourceScore": 0.03252247488101534, "sourceScoreMax": 0.03278688524590164, "scoreKind": "rank-agreement"}, "authorityClass": "human-authored"},
+      "view": {"barPercent": 99, "barLabel": "rank agreement", "chips": ["Words", "Meaning"], "authority": "Human-authored", "superseded": null}
+    },
+    {
+      "name": "superseded, and the newer version is readable: a link",
+      "source": {"score": 0.01639344262295082, "explain": {"retrievers": ["lexical"]}, "superseded": {"by": {"ref": "kf:knowledge/sources/newer.md", "compartment": {"id": "c2222222-2222-4222-8222-222222222222", "label": "newer"}}}},
+      "emitted": {"explain": {"retrievers": ["lexical"]}, "superseded": {"by": true}},
+      "view": {"barPercent": null, "barLabel": null, "chips": ["Words"], "authority": null, "superseded": "link"}
+    },
+    {
+      "name": "superseded, and the newer version is not readable: the word only",
+      "source": {"score": 0.01639344262295082, "explain": {"retrievers": ["lexical"]}, "superseded": {}, "authorityClass": "agent-derived"},
+      "emitted": {"explain": {"retrievers": ["lexical"]}, "superseded": {}, "authorityClass": "agent-derived"},
+      "view": {"barPercent": null, "barLabel": null, "chips": ["Words"], "authority": "Agent-derived", "superseded": "word"}
+    }
+  ]
+}

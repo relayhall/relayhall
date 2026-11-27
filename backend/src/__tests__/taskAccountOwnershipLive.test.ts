@@ -12,6 +12,7 @@ const {pool} = require('../db/connection');
 const {authMiddleware} = require('../middleware/auth');
 const {sharedAuthorizationMiddleware} = require('../middleware/sharedAuthorization');
 const {loginSessionService,SESSION_COOKIE_NAME} = require('../services/LoginSessionService');
+const {stepUpService} = require('../services/StepUpService');
 const {principalService} = require('../services/PrincipalService');
 const {apiErrorHandler} = require('../utils/apiErrors');
 jest.setTimeout(30000);
@@ -32,8 +33,14 @@ async function connector(parent:Caller):Promise<Caller>{
  return {id:row.id,headers:{Authorization:`Bearer ${credential.fullKey}`}};
 }
 async function call(who:Caller,method:string,path:string,body?:unknown,headers:Record<string,string>={}){
+ let payload = body as Record<string, unknown> | undefined;
+ const match = method === 'POST' ? /^\/principals\/([0-9a-f-]{36})\/owner-control$/i.exec(path) : null;
+ if (match && payload && payload.enabled === true && !('stepUpToken' in payload) && who.headers.Cookie) {
+  const minted = await stepUpService.mint(who.id, 'principal.owner_control', match[1].toLowerCase(), 'password');
+  payload = { ...payload, stepUpToken: minted.token };
+ }
  const res=await fetch(origin+path,{method,headers:{'Content-Type':'application/json',...who.headers,...headers},
- body:body===undefined?undefined:JSON.stringify(body)});
+ body:payload===undefined?undefined:JSON.stringify(payload)});
  return {status:res.status,body:await res.json() as any};
 }
 async function fixture(){

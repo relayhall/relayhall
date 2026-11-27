@@ -1,0 +1,163 @@
+/* CliHandoffPage - the CLI hand-off confirmation page (CLI step-up design
+   section 4.2; slice CS-3). One centred card, like the OAuth consent page: it
+   is a decision, and nothing else on screen competes with it. Semantic tokens
+   only. The pairing phrase and the typed-back code are the two things a
+   person must read against her terminal, so they are the largest text. */
+
+.cho-page {
+  width: min(100%, 52rem);
+  margin: 0 auto;
+  padding: var(--space-8) var(--space-4);
+}
+
+.cho-card {
+  padding: var(--space-6);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-1);
+  color: var(--text-primary);
+}
+
+.cho-card--problem {
+  display: flex;
+  gap: var(--space-4);
+  align-items: flex-start;
+  border-color: var(--status-danger);
+  color: var(--text-error);
+}
+
+.cho-card--problem p {
+  color: var(--text-primary);
+}
+
+.cho-header {
+  display: flex;
+  gap: var(--space-4);
+  align-items: flex-start;
+  margin-bottom: var(--space-5);
+}
+
+.cho-title {
+  margin: 0 0 var(--space-2);
+  color: var(--text-primary);
+  font-size: var(--text-xl);
+  font-weight: var(--font-semibold);
+}
+
+.cho-title:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.cho-lede {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.cho-muted {
+  color: var(--text-secondary);
+}
+
+.cho-pairing {
+  margin: 0 0 var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-hover);
+  text-align: center;
+}
+
+.cho-pairing-label {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-semibold);
+  text-transform: uppercase;
+}
+
+.cho-pairing-phrase {
+  margin: var(--space-2) 0;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xl);
+  font-weight: var(--font-semibold);
+  overflow-wrap: anywhere;
+}
+
+.cho-pairing-hint {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.cho-warning {
+  margin: 0 0 var(--space-4);
+  padding: var(--space-3);
+  border-left: 3px solid var(--status-warning);
+  background: var(--status-warning-soft);
+  color: var(--text-primary);
+}
+
+.cho-error {
+  margin: var(--space-4) 0 0;
+  color: var(--text-error);
+}
+
+.cho-section-title {
+  margin: var(--space-6) 0 var(--space-3);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+}
+
+.cho-facts {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-4);
+}
+
+.cho-facts div {
+  display: grid;
+  grid-template-columns: minmax(8rem, 12rem) 1fr;
+  gap: var(--space-3);
+}
+
+.cho-facts dt {
+  color: var(--text-secondary);
+}
+
+.cho-facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cho-code {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.cho-code-big {
+  margin: var(--space-4) 0;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xl);
+  font-weight: var(--font-semibold);
+  letter-spacing: 0.2em;
+  text-align: center;
+}
+
+.cho-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  justify-content: flex-end;
+  margin-top: var(--space-6);
+}
+
+@media (max-width: 40rem) {
+  .cho-facts div {
+    grid-template-columns: 1fr;
+    gap: var(--space-1);
+  }
+}

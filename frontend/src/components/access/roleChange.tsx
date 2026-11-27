@@ -12,7 +12,7 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 /**
  * THE ROLE ACT, SHARED BY ITS TWO DOORS (card caea70ef).
  *
- * The Access manager's Roles panel is the bulk view: pick any Account, give it
+ * The Roles section of Identities is the bulk view: pick any Account, give it
  * a role. The identity detail page offers the same act on the one identity it
  * shows. Both are the GUI seam onto `POST /principals/:id/role`, and both now
  * call the three pieces below, so they cannot come to offer different targets,

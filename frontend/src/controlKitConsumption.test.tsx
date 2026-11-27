@@ -32,13 +32,22 @@ import { dirname, resolve } from 'node:path';
 import { Button } from './components/Button';
 import { IconButton } from './components/ui/IconButton';
 import { Select } from './components/ui/Select';
+import { SearchableSelect } from './components/ui/SearchableSelect';
 import { ConfirmationModal } from './components/ConfirmationModal';
 import { SubtaskStatusSelect } from './components/tasks/SubtaskStatusSelect';
 import { SubtaskList } from './components/tasks/SubtaskList';
 import { TaskResourcesSection } from './components/tasks/TaskResourcesSection';
 import { FilterBar } from './components/tasks/FilterBar';
 import ExecutionProfileEditor from './components/tasks/ExecutionProfileEditor';
+import { TaskForm, type TaskFormValue } from './components/tasks/TaskForm';
 import { ContextPreview } from './components/projects/ContextPreview';
+import { MemoryRouter } from 'react-router-dom';
+import { BlueprintMap } from './components/blueprints/BlueprintMap';
+import { BlueprintGateInspector } from './components/blueprints/BlueprintGateInspector';
+import { BlueprintReportsEditor } from './components/blueprints/BlueprintReportsEditor';
+import { FieldMarkAdornment } from './components/blueprints/FieldMarkAdornment';
+import { BlueprintTile } from './components/blueprints/BlueprintTile';
+import { BlueprintUse } from './components/blueprints/BlueprintUse';
 
 const SRC = dirname(fileURLToPath(import.meta.url));
 const read = (rel: string) => readFileSync(resolve(SRC, rel), 'utf8');
@@ -53,7 +62,7 @@ vi.mock('./utils/auth', () => ({
 beforeEach(() => { vi.clearAllMocks(); });
 afterEach(cleanup);
 
-const KIT_CLASSES = ['btn', 'icon-btn', 'form-select'];
+const KIT_CLASSES = ['btn', 'icon-btn', 'form-select', 'form-searchable-select-trigger'];
 
 /**
  * The surfaces this suite promises to RENDER. Review 6005fc4a B2 showed that
@@ -67,6 +76,14 @@ const RENDERED_SURFACES = [
   'SubtaskList',
   'TaskResourcesSection',
   'ExecutionProfileEditor',
+  'TaskForm(task)',
+  'TaskForm(blueprint)',
+  'BlueprintMap',
+  'BlueprintGateInspector',
+  'BlueprintReportsEditor',
+  'FieldMarkAdornment',
+  'BlueprintTile',
+  'BlueprintUse',
   'ContextPreview',
   'FilterBar',
 ] as const;
@@ -146,6 +163,26 @@ describe('the kit itself renders what the surfaces are asserted against', () => 
   test('Select renders a native select wearing .form-select', () => {
     const { container } = render(<Select aria-label="Pick"><option value="a">A</option></Select>);
     expect(container.querySelector('select')).toHaveClass('form-select');
+  });
+
+  test('SearchableSelect renders a kit listbox trigger wearing .form-searchable-select-trigger with an accessible name', () => {
+    const { container } = render(
+      <div>
+        <label htmlFor="kit-ss">Project owner</label>
+        <SearchableSelect
+          id="kit-ss"
+          size="standard"
+          value="a"
+          options={[{ value: 'a', label: 'Ada' }]}
+          onChange={() => {}}
+        />
+      </div>,
+    );
+    const trigger = container.querySelector('button')!;
+    expect(trigger).toHaveClass('form-searchable-select-trigger', 'form-searchable-select-trigger--standard');
+    expect(trigger).toHaveAttribute('aria-haspopup', 'listbox');
+    expect(trigger).toHaveAccessibleName('Project owner Ada');
+    expect(hasAccessibleName(trigger)).toBe(true);
   });
 });
 
@@ -240,6 +277,233 @@ describe('converted surfaces render kit controls with accessible names', () => {
     expectKitControls(container, 'ExecutionProfileEditor');
   });
 
+  test('TaskForm(task) and TaskForm(blueprint) use kit controls with accessible names', () => {
+    const baseValue: TaskFormValue = {
+      title: 'Probe',
+      description: '',
+      definitionOfDone: '',
+      constraints: '',
+      status: 'todo',
+      priority: 'normal',
+      projectName: '',
+      phaseId: '',
+      tags: '',
+      dueAt: null,
+      personalityId: '',
+      model: '',
+      thinking: '',
+      executionProfile: null,
+      executionWarrantId: null,
+      verifierPrincipalId: null,
+      verificationNone: false,
+      shepherdHandle: '',
+      verifierHandle: '',
+      implementerServiceName: '',
+      subtasks: [],
+      links: [],
+      blockedReason: '',
+    };
+    const taskView = render(
+      <TaskForm
+        value={baseValue}
+        onChange={() => {}}
+        mode="task"
+        options={{ projects: [], phases: [], personalities: [], principals: [], connectors: [] }}
+      />,
+    );
+    expectKitControls(taskView.container, 'TaskForm(task)');
+
+    const bpView = render(
+      <TaskForm
+        value={baseValue}
+        onChange={() => {}}
+        mode="blueprint"
+        options={{ projects: [], phases: [], personalities: [], principals: [], connectors: [] }}
+      />,
+    );
+    expectKitControls(bpView.container, 'TaskForm(blueprint)');
+  });
+
+  test('BlueprintMap canvas and tile controls', () => {
+    const { container } = render(
+      <BlueprintMap
+        document={{
+          schemaVersion: 'rh.blueprint/1.0',
+          blueprint: { key: 'kit-check', version: 1, name: 'Kit Check', tags: [], provenance: 'human-authored' },
+          parameters: [],
+          references: [],
+          target: { mode: 'new-project', project: { name: 'Kit Project' } },
+          phases: [{ key: 'p1', name: 'Phase 1' }],
+          tasks: [{ key: 't1', title: 'Task 1', phase: 'p1', status: 'ideas', priority: 'normal', roles: {} }],
+          humanGates: [],
+          reports: [],
+          dependencies: [],
+        }}
+        selectedKey={null}
+        onSelectNode={() => {}}
+        onAddTask={() => {}}
+        onAddAfter={() => {}}
+        onAddDependency={() => {}}
+        onRemoveDependency={() => {}}
+        onMoveNodeToPhase={() => {}}
+        onAddPhase={() => {}}
+        onRenamePhase={() => {}}
+        onReorderPhase={() => {}}
+        onDeletePhase={() => {}}
+      />
+    );
+    expectKitControls(container, 'BlueprintMap');
+  });
+
+  test('BlueprintGateInspector and BlueprintReportsEditor use kit controls with accessible names', () => {
+    const doc = {
+      schemaVersion: 'rh.blueprint/1.0',
+      blueprint: { key: 'kit-gates', version: 1, name: 'Kit Gates', tags: [], provenance: 'human-authored' },
+      parameters: [],
+      references: [],
+      target: { mode: 'new-project' as const, project: { name: 'Kit Project' } },
+      phases: [{ key: 'p1', name: 'Phase 1' }],
+      tasks: [{ key: 't1', title: 'Task 1', phase: 'p1', status: 'ideas', priority: 'normal', roles: {} }],
+      humanGates: [
+        {
+          key: 'g1',
+          title: 'Gate 1',
+          decisionPrompt: 'Approve?',
+          decider: 'alice',
+          arms: [{ key: 'approve', label: 'Approve', tasks: ['t1'] }],
+        },
+      ],
+      reports: [{ key: 'r1', title: 'Summary', content: 'Body', tasks: ['t1', 'g1'] }],
+      dependencies: [],
+    };
+
+    const gateView = render(
+      <MemoryRouter>
+        <BlueprintGateInspector
+          document={doc}
+          gateIndex={0}
+          gate={doc.humanGates[0]}
+          principals={[{ id: 'p-1', kind: 'human', handle: 'alice', displayName: 'Alice', status: 'active' }]}
+          basePath="/blueprints/bp-1/versions/1/build"
+          readOnly={false}
+          cycleError={null}
+          pickingArmKey={null}
+          onChangeDocument={() => {}}
+          onRenameGateKey={() => ({ ok: true })}
+          onDeleteGate={() => {}}
+          onToggleDependency={() => {}}
+          onToggleMapPick={() => {}}
+          onArmError={() => {}}
+        />
+      </MemoryRouter>,
+    );
+    expectKitControls(gateView.container, 'BlueprintGateInspector');
+
+    const reportsView = render(
+      <BlueprintReportsEditor document={doc} onChangeDocument={() => {}} />,
+    );
+    expectKitControls(reportsView.container, 'BlueprintReportsEditor');
+  });
+
+  test('FieldMarkAdornment mark selector uses kit controls', () => {
+    const { container } = render(
+      <FieldMarkAdornment
+        document={{
+          schemaVersion: 'rh.blueprint/1.0',
+          blueprint: { key: 'kit-marks', version: 1, name: 'Kit Marks', tags: [], provenance: 'human-authored' },
+          parameters: [],
+          references: [],
+          target: { mode: 'new-project', project: { name: 'Kit Project' } },
+          phases: [],
+          tasks: [{ key: 't1', title: 'Task 1', status: 'ideas', priority: 'normal', roles: {} }],
+          humanGates: [],
+          reports: [],
+          dependencies: [],
+        }}
+        path={['tasks', 0, 'title']}
+        fieldLabel="Title"
+        onChangeDocument={() => {}}
+      />,
+    );
+    expectKitControls(container, 'FieldMarkAdornment');
+  });
+
+  test('BlueprintTile uses kit controls and accessible title', () => {
+    const { container } = render(
+      <BlueprintTile
+        blueprint={{
+          id: 'bp-1',
+          key: 'kit-tile',
+          version: 1,
+          name: 'Kit Tile',
+          summary: 'Summary',
+          tags: [],
+          status: 'published',
+          ownerDisplayName: 'Ada',
+          parameters: [],
+          references: [],
+          target: { mode: 'new-project', project: { name: 'Kit' } },
+          counts: { phases: 0, tasks: 1, humanGates: 0 },
+          projection: 'use',
+          document: {
+            schemaVersion: 'rh.blueprint/1.0',
+            blueprint: { key: 'kit-tile', version: 1, name: 'Kit Tile', tags: [] },
+            target: { mode: 'new-project', project: { name: 'Kit' } },
+            parameters: [],
+            references: [],
+            phases: [],
+            tasks: [{ key: 't1', title: 'Task 1', status: 'ideas', priority: 'normal', roles: {} }],
+            humanGates: [],
+            reports: [],
+            dependencies: [],
+          },
+        }}
+        onSelect={() => {}}
+      />,
+    );
+    expectKitControls(container, 'BlueprintTile');
+  });
+
+  test('BlueprintUse kit controls have accessible names', () => {
+    const { container } = render(
+      <MemoryRouter>
+        <BlueprintUse
+          blueprint={{
+            id: 'bp-1',
+            key: 'kit-use',
+            version: 1,
+            name: 'Kit Use',
+            summary: 'Summary',
+            tags: [],
+            status: 'published',
+            contentSha256: 'c',
+            identitySha256: 'i',
+            availableActions: ['instantiate'],
+            parameters: [{ key: 'name', label: 'Name', promptText: 'Name', type: 'string', required: true }],
+            references: [],
+            target: { mode: 'new-project', project: { name: '{{name}}' } },
+            counts: { phases: 0, tasks: 1, humanGates: 0 },
+            projection: 'use',
+            document: {
+              schemaVersion: 'rh.blueprint/1.0',
+              blueprint: { key: 'kit-use', version: 1, name: 'Kit Use', tags: [] },
+              target: { mode: 'new-project', project: { name: '{{name}}' } },
+              parameters: [],
+              references: [],
+              phases: [],
+              tasks: [{ key: 't1', title: 'Task 1', status: 'ideas', priority: 'normal', roles: {} }],
+              humanGates: [],
+              reports: [],
+              dependencies: [],
+            },
+          }}
+          onClose={() => {}}
+        />
+      </MemoryRouter>,
+    );
+    expectKitControls(container, 'BlueprintUse');
+  });
+
   test('ContextPreview action controls', () => {
     const { container } = render(<ContextPreview projectId="p1" />);
     expectKitControls(container, 'ContextPreview');
@@ -290,8 +554,8 @@ const EXCEPTIONS: Record<string, { count: number; why: string }> = {
     why: 'three role=menuitem entries and the Timeline toggle which needs a forwarded ref for focus return; stacked-region navigation uses native destination links',
   },
   'components/tasks/TaskCard.tsx': {
-    count: 5,
-    why: 'three structural controls (the opener and drag handle are ref-managed under the board roving-tabindex contract and carry the data-task-id/onFocus hooks the routed return depends on) plus TWO CHIPS — project badge and tag — exempted by OWNER RULING de70a6dd R7, amendment 7-A1 on design 77950a97. Retirement removes the unsupported session link; it adds no exemption',
+    count: 4,
+    why: 'two structural controls (the board opener and drag handle are ref-managed under the board roving-tabindex contract and carry the data-task-id/onFocus hooks the routed return depends on; the map card opener is a link since E795) plus TWO CHIPS — project badge and tag — exempted by OWNER RULING de70a6dd R7, amendment 7-A1 on design 77950a97. Retirement removes the unsupported session link; it adds no exemption',
   },
   'components/tasks/TaskCardMoveMenu.tsx': {
     count: 1,
@@ -300,7 +564,8 @@ const EXCEPTIONS: Record<string, { count: number; why: string }> = {
   'components/tasks/FilterBar.tsx': { count: 0, why: 'fully converted' },
   'components/projects/ProjectResourcesEditModal.tsx': { count: 0, why: 'fully converted' },
   'components/projects/ProjectResources.tsx': { count: 0, why: 'fully converted' },
-  'components/projects/ProjectDetailModal.tsx': { count: 0, why: 'fully converted' },
+  'components/projects/ProjectDetailView.tsx': { count: 0, why: 'fully converted' },
+  'components/objectPage/ObjectPageShell.tsx': { count: 0, why: 'fully converted' },
   'components/projects/ContextPreview.tsx': { count: 0, why: 'fully converted' },
   'components/tasks/TaskTimeline.tsx': { count: 0, why: 'fully converted' },
   'components/tasks/TaskColumn.tsx': { count: 0, why: 'fully converted' },
@@ -309,10 +574,24 @@ const EXCEPTIONS: Record<string, { count: number; why: string }> = {
   'components/tasks/TaskResourcesSection.tsx': { count: 0, why: 'fully converted' },
   'components/tasks/SubtaskStatusSelect.tsx': { count: 0, why: 'fully converted' },
   'components/tasks/ExecutionProfileEditor.tsx': { count: 0, why: 'fully converted' },
-  'components/skills/SkillDetailModal.tsx': { count: 0, why: 'fully converted' },
+  // Design SK-S2: the Skill pop-up's controls moved to the Skill page files.
+  'components/skills/SkillDraftEditor.tsx': { count: 0, why: 'fully converted' },
+  'components/skills/SkillOwnerPanel.tsx': { count: 0, why: 'fully converted' },
+  'components/skills/SkillVersionActions.tsx': { count: 0, why: 'fully converted' },
+  'pages/SkillDetailPage.tsx': { count: 0, why: 'fully converted' },
+  'pages/skill/SkillAccess.tsx': { count: 0, why: 'fully converted' },
+  'pages/skill/SkillVersions.tsx': { count: 0, why: 'fully converted' },
   'components/ConfirmationModal.tsx': { count: 0, why: 'fully converted' },
   'components/map/MapView.tsx': { count: 0, why: 'fully converted' },
   'pages/TaskCreatePage.tsx': { count: 0, why: 'fully converted' },
+  'components/tasks/TaskForm.tsx': { count: 0, why: 'fully converted' },
+  'components/blueprints/BlueprintTaskTile.tsx': { count: 0, why: 'fully converted' },
+  'components/blueprints/BlueprintMap.tsx': { count: 0, why: 'fully converted' },
+  'pages/BlueprintBuilderPage.tsx': { count: 0, why: 'fully converted' },
+  'components/blueprints/FieldMarkAdornment.tsx': { count: 0, why: 'fully converted' },
+  'components/blueprints/BlueprintReferencesPanel.tsx': { count: 0, why: 'read-only panel with zero raw controls' },
+  'components/blueprints/BlueprintTile.tsx': { count: 0, why: 'fully converted' },
+  'components/blueprints/BlueprintMapThumbnail.tsx': { count: 0, why: 'static SVG thumbnail with zero controls' },
 };
 
 describe('structural ratchet: the raw-control census (NOT the rendered proof)', () => {
@@ -335,7 +614,7 @@ describe('structural ratchet: the raw-control census (NOT the rendered proof)', 
   test('TaskCard retirement count rejects an additional raw JSX control',()=>{
     const file='components/tasks/TaskCard.tsx';
     const mutant=read(file)+'\nexport const CensusMutation = () => <button type="button">Extra control</button>;\n';
-    expect(()=>assertCount(mutant,file,EXCEPTIONS[file].count)).toThrow('has 6 raw');
+    expect(()=>assertCount(mutant,file,EXCEPTIONS[file].count)).toThrow('has 5 raw');
   });
 });
 

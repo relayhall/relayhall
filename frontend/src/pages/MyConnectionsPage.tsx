@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ChevronDown, ChevronRight, Loader2, Plug, RefreshCw, ShieldOff, Sliders,
+  ChevronDown, ChevronRight, Loader2, PauseCircle, Plug, RefreshCw, ShieldOff, Sliders,
 } from 'lucide-react';
 import { Button } from '../components/Button';
 import { authenticatedFetch } from '../utils/auth';
@@ -9,12 +9,19 @@ import { useMyConnections } from '../hooks/useMyConnections';
 import { CreateIdentityWizard } from '../components/identity/CreateIdentityWizard';
 import { BootstrapPane } from '../components/connections/BootstrapPane';
 import { CredentialPermissionsEditor } from '../components/connections/CredentialPermissionsEditor';
+import { useStepUpRetry } from '../components/access/useStepUpRetry';
+import { readStepUpChallenge } from '../utils/stepUpChallenge';
+import { BudgetsEnrolment } from '../components/connections/BudgetsEnrolment';
+import { LinkedChatIdentitiesPanel } from '../components/connections/LinkedChatIdentitiesPanel';
+import { CliHandoffRequesterControl } from '../components/connections/CliHandoffRequesterControl';
 import {
-  Connection, ConnectionCredential, ConnectionTransport,
-  REGENERATE_ADMIN_ONLY, kindLabelForDescription, lostCredentialRecovery,
+  Connection, ConnectionCredential, ConnectionObjectCap, ConnectionTransport,
+  REGENERATE_ADMIN_ONLY, isOauthConnection, kindLabelForConnection, lostCredentialRecovery,
   installLineFor, installNoteFor, mayRegenerateCredential, templateForDescription,
 } from '../types/connections';
 import '../components/connections/connections.css';
+// E803: scopes wear the product's scope chip (.axm-scope), owned there.
+import './AccessManagerPage.css';
 import './MyConnectionsPage.css';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -78,6 +85,15 @@ const REPLACE_GRACE_HOURS = 24;
 
 const credentialName = (item: ConnectionCredential): string => item.label || item.keyId || 'Unlabelled credential';
 
+/** E803: a scope list is a row of scope chips, the product's one scope mark. */
+const ScopeChips: React.FC<{ scopes: string[]; label: string }> = ({ scopes, label }) => (
+  scopes.length === 0
+    ? <span className="conn-scope-none">none</span>
+    : <ul className="conn-scope-chips" aria-label={label}>
+        {scopes.map((scope) => <li key={scope} className="axm-scope">{scope}</li>)}
+      </ul>
+);
+
 /**
  * What a row says about itself. An ENUMERATED set with its own label and its
  * own class — never a class name built by interpolation, which is how an
@@ -99,6 +115,243 @@ const ROW_STATE_LABEL: Record<RowState, string> = {
   revoked: 'revoked',
   none: 'no credential',
   disabled: 'disabled',
+};
+
+function resolvedObjectCap(connection: Connection): ConnectionObjectCap {
+  if (connection.objectCap) return connection.objectCap;
+  return isOauthConnection(connection)
+    ? { mode: 'none', rules: [], projectIds: [] }
+    : { mode: 'parent', rules: [], projectIds: [] };
+}
+
+function objectCapBadgeText(connection: Connection): string {
+  if (connection.ownerControl) return 'Object access: All Account items (Main)';
+  const cap = resolvedObjectCap(connection);
+  if (cap.mode === 'none') return 'Object access: No board objects';
+  if (cap.mode === 'projects') {
+    const count = cap.projectIds.length;
+    return `Object access: ${count} ${count === 1 ? 'Project' : 'Projects'}`;
+  }
+  if (cap.mode === 'custom') return 'Object access: Custom rules';
+  return 'Object access: All Account items';
+}
+
+function objectCapBadgeClass(connection: Connection): string {
+  if (connection.ownerControl) return 'conn-status conn-status--live';
+  const cap = resolvedObjectCap(connection);
+  if (cap.mode === 'parent') return 'conn-status conn-status--live';
+  if (cap.mode === 'none') return 'conn-status conn-status--graced';
+  return 'conn-status conn-status--none';
+}
+
+const ObjectCapEditor: React.FC<{
+  connection: Connection;
+  busy: boolean;
+  onBusyChange: (next: boolean) => void;
+  askForToken: (challenge: NonNullable<ReturnType<typeof readStepUpChallenge>>) => Promise<string | null>;
+  surface: (kind: 'notice' | 'error', text: string) => void;
+  onSaved: () => void;
+  onClose: () => void;
+}> = ({ connection, busy, onBusyChange, askForToken, surface, onSaved, onClose }) => {
+  const initial = resolvedObjectCap(connection);
+  const [mode, setMode] = useState<'none' | 'projects' | 'custom' | 'parent'>(initial.mode);
+  const [capProjectIds, setCapProjectIds] = useState<string[]>(initial.projectIds);
+  const [manualProjectUuids, setManualProjectUuids] = useState('');
+  const [customJson, setCustomJson] = useState(() =>
+    initial.rules.length > 0 ? JSON.stringify(initial.rules, null, 2) : '[]'
+  );
+  const [reason, setReason] = useState('');
+  const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await authenticatedFetch(`${API_BASE}/projects`);
+        if (!res.ok) return;
+        const data = await res.json().catch(() => ({}));
+        const rows = Array.isArray(data?.projects) ? data.projects : [];
+        if (active) {
+          setProjects(rows.map((p: any) => ({ id: String(p.id), name: String(p.name || p.id) })));
+        }
+      } catch {
+        // Project listing is convenience only; UUID entry remains available.
+      } finally {
+        if (active) setProjectsLoaded(true);
+      }
+    })();
+    return () => { active = false; };
+  }, [connection.principalId]);
+
+  const toggleProject = (id: string) => {
+    const lower = id.toLowerCase();
+    setCapProjectIds((prev) =>
+      prev.includes(lower) ? prev.filter((item) => item !== lower) : [...prev, lower]
+    );
+  };
+
+  const save = async () => {
+    let objectsPayload: unknown;
+    if (mode === 'parent') {
+      objectsPayload = 'parent';
+    } else if (mode === 'none') {
+      objectsPayload = [];
+    } else if (mode === 'projects') {
+      const extra = manualProjectUuids
+        .split(/[\s,]+/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      const merged = [...new Set([...capProjectIds.map((s) => s.toLowerCase()), ...extra])];
+      objectsPayload = { projectIds: merged };
+    } else {
+      try {
+        const parsed = JSON.parse(customJson);
+        if (!Array.isArray(parsed)) {
+          surface('error', 'Custom rules must be a JSON array.');
+          return;
+        }
+        objectsPayload = parsed;
+      } catch {
+        surface('error', 'Custom rules JSON could not be parsed.');
+        return;
+      }
+    }
+
+    onBusyChange(true);
+    try {
+      const sendPatch = (stepUpToken?: string) =>
+        authenticatedFetch(`${API_BASE}/principals/me/connectors/${connection.principalId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            objects: objectsPayload,
+            ...(reason.trim() ? { reason: reason.trim() } : {}),
+            ...(stepUpToken ? { stepUpToken } : {}),
+          }),
+        });
+      let response = await sendPatch();
+      let data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const challenge = readStepUpChallenge(response.status, data);
+        if (
+          challenge &&
+          challenge.action === 'connector.object_cap.widen' &&
+          challenge.targetId.toLowerCase() === connection.principalId.toLowerCase()
+        ) {
+          const token = await askForToken(challenge);
+          if (!token) return;
+          response = await sendPatch(token);
+          data = await response.json().catch(() => ({}));
+        }
+      }
+      if (!response.ok) {
+        surface('error', data?.message || data?.error || 'Could not update Connector object access.');
+        return;
+      }
+      surface('notice', `Updated object access on ${connection.service.name}.`);
+      onSaved();
+      onClose();
+    } catch {
+      surface('error', 'Could not reach the board.');
+    } finally {
+      onBusyChange(false);
+    }
+  };
+
+  return (
+    <section className="conn-adv-section" aria-labelledby={`conn-objcap-heading-${connection.principalId}`}>
+      <h3 id={`conn-objcap-heading-${connection.principalId}`}>Edit object access</h3>
+      <p className="conn-note">
+        Restrict this non-Main Connector by Project or rule without changing credentials. Widening or unlocking object access requires confirmation.
+      </p>
+      <div className="conn-objcap-modes" role="radiogroup" aria-labelledby={`conn-objcap-heading-${connection.principalId}`}>
+        <label className="conn-objcap-mode-option">
+          <input type="radio" name={`objcap-mode-${connection.principalId}`} value="none" checked={mode === 'none'} onChange={() => setMode('none')} />
+          <span>No board objects (fail-closed)</span>
+        </label>
+        <label className="conn-objcap-mode-option">
+          <input type="radio" name={`objcap-mode-${connection.principalId}`} value="projects" checked={mode === 'projects'} onChange={() => setMode('projects')} />
+          <span>Selected Projects</span>
+        </label>
+        <label className="conn-objcap-mode-option">
+          <input type="radio" name={`objcap-mode-${connection.principalId}`} value="custom" checked={mode === 'custom'} onChange={() => setMode('custom')} />
+          <span>Custom rules JSON</span>
+        </label>
+        <label className="conn-objcap-mode-option">
+          <input type="radio" name={`objcap-mode-${connection.principalId}`} value="parent" checked={mode === 'parent'} onChange={() => setMode('parent')} />
+          <span>All Account items (objects: &apos;parent&apos;)</span>
+        </label>
+      </div>
+      {mode === 'projects' && (
+        <div className="conn-credential-choice">
+          <span className="conn-note">
+            {projectsLoaded
+              ? projects.length > 0
+                ? 'Choose Projects this Connector may reach:'
+                : 'No readable Projects listed.'
+              : 'Loading readable Projects...'}
+          </span>
+          {projects.length > 0 && (
+            <div className="conn-objcap-projects">
+              {projects.map((p) => {
+                const lower = p.id.toLowerCase();
+                return (
+                  <label key={p.id} className="conn-objcap-project-row">
+                    <input
+                      type="checkbox"
+                      checked={capProjectIds.includes(lower)}
+                      onChange={() => toggleProject(p.id)}
+                    />
+                    <span>{p.name}</span>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+          <label htmlFor={`objcap-project-uuids-${connection.principalId}`}>Additional Project UUIDs (comma-separated)</label>
+          <input
+            id={`objcap-project-uuids-${connection.principalId}`}
+            className="form-input"
+            type="text"
+            value={manualProjectUuids}
+            onChange={(e) => setManualProjectUuids(e.target.value)}
+            placeholder="00000000-0000-4000-8000-000000000000"
+          />
+        </div>
+      )}
+      {mode === 'custom' && (
+        <div className="conn-credential-choice">
+          <label htmlFor={`objcap-json-${connection.principalId}`}>Custom ProfileRule[] JSON</label>
+          <textarea
+            id={`objcap-json-${connection.principalId}`}
+            className="form-input conn-objcap-json"
+            value={customJson}
+            onChange={(e) => setCustomJson(e.target.value)}
+          />
+        </div>
+      )}
+      <div className="conn-credential-choice">
+        <label htmlFor={`objcap-reason-${connection.principalId}`}>Reason (optional)</label>
+        <input
+          id={`objcap-reason-${connection.principalId}`}
+          className="form-input"
+          type="text"
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          placeholder="Why object access is being updated"
+        />
+      </div>
+      <div className="conn-item-tools">
+        <Button variant="primary" size="compact" disabled={busy} onClick={save}>
+          Save object access
+        </Button>
+        <Button variant="secondary" size="compact" disabled={busy} onClick={onClose}>
+          Cancel
+        </Button>
+      </div>
+    </section>
+  );
 };
 
 const ROW_STATE_CLASS: Record<RowState, string> = {
@@ -227,6 +480,69 @@ export const MyConnectionsPage: React.FC = () => {
           </>
         );
       })()}
+
+      {/* Budgets design 3.2 (E492, slice H2): the Account's hold connection is kept out of the list above; its enrolment is here. */}
+      {!creating && <BudgetsEnrolment />}
+      {!creating && <LinkedChatIdentitiesPanel />}
+    </div>
+  );
+};
+
+/**
+ * Holding a connection by hand (owner ruling E492, Budgets design section 3.2;
+ * slice H1). A hold stops the connection and its agents from starting or
+ * advancing work until a person releases it from the Action Center (signed in,
+ * with step-up); reads, recording where they stopped and finishing stay open.
+ * The board decides who may hold: this is the connection's own Account (or an
+ * administrator); it sends the one batch the REST route and `relayhall holds
+ * set` send, and says what the board answered.
+ */
+const ConnectionHoldForm: React.FC<{
+  connection: Connection;
+  surface: (kind: 'notice' | 'error', message: string) => void;
+  onDone: () => void;
+}> = ({ connection, surface, onDone }) => {
+  const [reason, setReason] = useState('');
+  const [agentsOnly, setAgentsOnly] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const reasonId = `conn-hold-reason-${connection.principalId}`;
+  const agentsId = `conn-hold-agents-${connection.principalId}`;
+  const valid = reason.trim().length > 0 && reason.trim().length <= 300;
+  const hold = async () => {
+    setBusy(true);
+    try {
+      const response = await authenticatedFetch(`${API_BASE}/connector-holds/batch-set`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ connectorIds: [connection.principalId], reasonCode: 'manual-hold', reasonText: reason.trim(), ...(agentsOnly ? { agentsOnly: true } : {}) }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || data.success === false) {
+        surface('error', data.message || data.error || `Could not hold the connection (${response.status})`);
+        return;
+      }
+      surface('notice', `Held ${connection.service.name}. It may read and finish, but not start or advance work, until a person releases the hold from the Action Center.`);
+      onDone();
+    } catch {
+      surface('error', 'Could not reach the board.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="conn-item-detail">
+      <div className="form-group">
+        <label htmlFor={reasonId}>Reason for the hold</label>
+        <input id={reasonId} className="form-input" type="text" maxLength={300} value={reason}
+          onChange={(event) => setReason(event.target.value)} />
+      </div>
+      <label htmlFor={agentsId}>
+        <input id={agentsId} type="checkbox" checked={agentsOnly} onChange={(event) => setAgentsOnly(event.target.checked)} />
+        {' '}Hold only its agents (its own credential keeps working)
+      </label>
+      <p className="conn-note">Only a person releases a hold, from the Action Center, signed in with step-up.</p>
+      <Button variant="danger" size="compact" icon={<PauseCircle size={16} />} disabled={busy || !valid} onClick={hold}>
+        {busy ? 'Working…' : 'Hold this connection'}
+      </Button>
     </div>
   );
 };
@@ -242,8 +558,42 @@ const ConnectionRow: React.FC<{
   onChanged: () => void;
   surface: (kind: 'notice' | 'error', message: string) => void;
 }> = ({ connection, instructions, isRoot, accountScopes, delegableScopes, mayLoosenCredentialTransport, accountId, onChanged, surface }) => {
-  const [open, setOpen] = useState<'none' | 'setup' | 'advanced'>('none');
+  const [open, setOpen] = useState<'none' | 'setup' | 'advanced' | 'objectCap'>('none');
+  const { askForToken: askForObjectCapToken, retryDialog: objectCapStepUpDialog } = useStepUpRetry(
+    'Confirm widening object access on this Connector.'
+  );
+  const [holdOpen, setHoldOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [oauthReview, setOauthReview] = useState<{
+    connectorId: string;
+    clientId: string;
+    client?: { clientId: string; clientName: string; clientUri: string | null };
+    accountPrincipalId: string;
+    accountRole: string | null;
+    account?: { id: string; handle: string; displayName: string | null; role: string | null };
+    liveCredentials: Array<{
+      id: string;
+      keyId: string | null;
+      label: string | null;
+      transport: string;
+      scopes: string[];
+      narrowedScopes: string[];
+      resultingScopes: string[];
+    }>;
+    consentScopes: string[];
+    narrowedScopes: string[];
+    resultingScopes: string[];
+    roleReach: string;
+    objectReach: string;
+    transport: string;
+    reviewToken: string;
+  } | null>(null);
+  const [oauthTransitionReason, setOauthTransitionReason] = useState(
+    'Reviewed and approved OAuth Main transition in My connections'
+  );
+  const { askForToken: askForOwnerControlToken, retryDialog: ownerControlStepUpDialog } = useStepUpRetry(
+    'Confirm appointing this connection as Main.'
+  );
   // Keep the exact choice across refreshes. If that credential disappears, do
   // not silently switch an open editor to another live credential.
   const [selectedCredentialId, setSelectedCredentialId] = useState(() => initialCredentialId(connection));
@@ -259,19 +609,129 @@ const ConnectionRow: React.FC<{
   const transport = (credential?.transport ?? template?.transport ?? 'any') as ConnectionTransport;
   const detailId = `conn-detail-${connection.principalId}`;
 
+  const loadOauthTransitionReview = async () => {
+    const revRes = await authenticatedFetch(
+      `${API_BASE}/principals/${connection.principalId}/owner-control/oauth-transition`
+    );
+    const revData = await revRes.json().catch(() => ({}));
+    if (!revRes.ok) {
+      surface('error', revData.message || revData.error || 'Could not load OAuth Main transition review.');
+      return null;
+    }
+    setOauthReview(revData);
+    return revData;
+  };
+
+  const approveOauthTransition = async () => {
+    if (!oauthReview) return;
+    const trimmedReason = oauthTransitionReason.trim();
+    if (!trimmedReason) {
+      surface('error', 'Enter a reason before approving the OAuth Main transition.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const sendTransition = (stepUpToken?: string) =>
+        authenticatedFetch(
+          `${API_BASE}/principals/${connection.principalId}/owner-control/oauth-transition`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              reviewToken: oauthReview.reviewToken,
+              reason: trimmedReason,
+              ...(stepUpToken ? { stepUpToken } : {}),
+            }),
+          }
+        );
+      let response = await sendTransition();
+      let data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const challenge = readStepUpChallenge(response.status, data);
+        if (
+          challenge &&
+          challenge.action === 'principal.oauth_main_transition' &&
+          challenge.targetId === connection.principalId
+        ) {
+          const token = await askForOwnerControlToken(challenge);
+          if (!token) return;
+          response = await sendTransition(token);
+          data = await response.json().catch(() => ({}));
+        }
+      }
+      if (response.status === 409 && data?.code === 'OAUTH_MAIN_TRANSITION_STALE') {
+        await loadOauthTransitionReview();
+        surface(
+          'error',
+          data.message ||
+            data.error ||
+            'The connection changed while you were reviewing. Review the updated state and approve again.'
+        );
+        return;
+      }
+      if (!response.ok) {
+        surface('error', data.message || data.error || 'The OAuth Main transition could not be approved.');
+        return;
+      }
+      setOauthReview(null);
+      surface(
+        'notice',
+        'OAuth Main transition approved. This OAuth connection now derives from your Account role.'
+      );
+      onChanged();
+    } catch {
+      surface('error', 'Could not reach the board.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const toggleOwnerControl = async () => {
     setBusy(true);
     try {
       const enabled = !connection.ownerControl;
-      const response = await authenticatedFetch(`${API_BASE}/principals/${connection.principalId}/owner-control`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled, reason: enabled
-          ? 'Appointed as Main by the account owner in My connections'
-          : 'Main appointment revoked by the account owner in My connections' }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) { surface('error', data.error || 'The Main appointment could not be changed.'); return; }
-      surface('notice', enabled ? 'Main appointed for your owned resources. Existing credential limits still apply.'
+      const reason = enabled
+        ? 'Appointed as Main by the account owner in My connections'
+        : 'Main appointment revoked by the account owner in My connections';
+      const sendOwnerControl = (stepUpToken?: string) =>
+        authenticatedFetch(`${API_BASE}/principals/${connection.principalId}/owner-control`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            enabled,
+            reason,
+            ...(stepUpToken ? { stepUpToken } : {}),
+          }),
+        });
+      let response = await sendOwnerControl();
+      let data = await response.json().catch(() => ({}));
+      if (response.status === 409 && data?.code === 'OAUTH_MAIN_TRANSITION_REQUIRED') {
+        await loadOauthTransitionReview();
+        return;
+      }
+      if (!response.ok && enabled) {
+        const challenge = readStepUpChallenge(response.status, data);
+        if (
+          challenge &&
+          challenge.action === 'principal.owner_control' &&
+          challenge.targetId === connection.principalId
+        ) {
+          const token = await askForOwnerControlToken(challenge);
+          if (!token) return;
+          response = await sendOwnerControl(token);
+          data = await response.json().catch(() => ({}));
+        }
+      }
+      if (!response.ok) {
+        surface('error', data.message || data.error || 'The Main appointment could not be changed.');
+        return;
+      }
+      setOauthReview(null);
+      const wasCapped = enabled && resolvedObjectCap(connection).mode !== 'parent';
+      surface('notice', enabled
+        ? wasCapped
+          ? 'Main appointed. MCP credentials derive your Account role; other credentials stay at their scopes recorded at issue unless lifted. Object access has been restored to All Account items (objects: \'parent\').'
+          : 'Main appointed. MCP credentials derive your Account role; other credentials stay at their scopes recorded at issue unless lifted.'
         : 'Main appointment removed. Delegated worker permissions are unchanged.');
       onChanged();
     } catch { surface('error', 'Could not reach the board.'); }
@@ -330,6 +790,8 @@ const ConnectionRow: React.FC<{
     }
   };
 
+  const liveKeys = connection.credentials.filter((item) => item.state === 'live');
+
   return (
     <li className="conn-item">
       <div className="conn-item-row">
@@ -338,14 +800,37 @@ const ConnectionRow: React.FC<{
             a level here the page would jump h1 -> h3 (axe heading-order). */}
         <div className="conn-item-title">
           <h2 className="conn-item-name">{connection.service.name}</h2>
-          <small>{kindLabelForDescription(connection.service.description)}</small>
+          <small>{kindLabelForConnection(connection)}</small>
         </div>
         <span className={ROW_STATE_CLASS[state]}>{ROW_STATE_LABEL[state]}</span>
+        <span className={`conn-item-cap ${objectCapBadgeClass(connection)}`}>{objectCapBadgeText(connection)}</span>
         <span className="conn-item-meta">Connection last seen {relative(connection.lastSeenAt)}</span>
         <div className="conn-item-tools">
           <Button variant="secondary" size="compact" disabled={busy || editorLocked || connection.status !== 'active'}
             onClick={toggleOwnerControl}>
             {connection.ownerControl ? 'Remove Main appointment' : 'Appoint as Main'}
+          </Button>
+          {!connection.ownerControl && (
+            <Button
+              variant="secondary"
+              size="compact"
+              ariaExpanded={open === 'objectCap'}
+              ariaControls={detailId}
+              disabled={busy || editorLocked || connection.status !== 'active'}
+              onClick={() => setOpen(open === 'objectCap' ? 'none' : 'objectCap')}
+            >
+              Edit object access
+            </Button>
+          )}
+          <Button
+            variant="secondary"
+            size="compact"
+            icon={<PauseCircle size={16} />}
+            ariaExpanded={holdOpen}
+            disabled={connection.status !== 'active'}
+            onClick={() => setHoldOpen(!holdOpen)}
+          >
+            Hold
           </Button>
           <Button
             variant="secondary"
@@ -370,13 +855,115 @@ const ConnectionRow: React.FC<{
           </Button>
         </div>
       </div>
+      {ownerControlStepUpDialog}
+      {objectCapStepUpDialog}
+      {!connection.ownerControl && resolvedObjectCap(connection).mode !== 'parent' && (
+        <p className="conn-note">
+          Appointing this Connector as Main restores object access to All Account items (objects: &apos;parent&apos;).
+        </p>
+      )}
+      {oauthReview && (
+        <section
+          className="conn-item-detail"
+          aria-labelledby={`oauth-transition-heading-${connection.principalId}`}
+        >
+          <h3 id={`oauth-transition-heading-${connection.principalId}`}>
+            Review OAuth Main transition
+          </h3>
+          <p className="conn-note">
+            Approving transitions this OAuth connection from its initial consent cap to deriving your Account role in full (minus any narrowing below).
+          </p>
+          <p className="conn-note">
+            Client: <strong>{oauthReview.client?.clientName ?? oauthReview.clientId}</strong> ({oauthReview.clientId}) · Account:{' '}
+            <strong>{oauthReview.account?.handle ?? oauthReview.accountPrincipalId}</strong> (role:{' '}
+            <strong>{oauthReview.accountRole ?? oauthReview.account?.role ?? 'user'}</strong>)
+          </p>
+          <p className="conn-note">
+            Live keys ({oauthReview.liveCredentials.length}):{' '}
+            {oauthReview.liveCredentials.length > 0
+              ? oauthReview.liveCredentials
+                  .map((k) => `${k.keyId ?? k.id} (${k.transport}: consented [${k.scopes.join(', ') || 'none'}])`)
+                  .join('; ')
+              : 'none'}
+          </p>
+          <p className="conn-note">
+            Consented scopes: <code>{oauthReview.consentScopes.join(', ') || 'none'}</code> → Resulting Account-derived scopes:{' '}
+            <code>{oauthReview.resultingScopes.join(', ') || 'none'}</code>
+          </p>
+          <p className="conn-note">
+            Role reach: <strong>{oauthReview.roleReach}</strong> · Object reach: <strong>{oauthReview.objectReach}</strong> · Transport pin:{' '}
+            <strong>{oauthReview.transport}</strong> · Narrowed scopes:{' '}
+            <code>{oauthReview.narrowedScopes.join(', ') || 'none'}</code>
+          </p>
+          <div className="conn-credential-choice">
+            <label htmlFor={`oauth-transition-reason-${connection.principalId}`}>
+              Reason for OAuth Main transition
+            </label>
+            <input
+              id={`oauth-transition-reason-${connection.principalId}`}
+              className="form-input"
+              type="text"
+              value={oauthTransitionReason}
+              disabled={busy}
+              onChange={(event) => setOauthTransitionReason(event.target.value)}
+            />
+          </div>
+          <div className="conn-item-tools">
+            <Button variant="primary" size="compact" disabled={busy} onClick={approveOauthTransition}>
+              Approve OAuth Main transition
+            </Button>
+            <Button variant="secondary" size="compact" disabled={busy} onClick={() => setOauthReview(null)}>
+              Cancel
+            </Button>
+          </div>
+        </section>
+      )}
+      {connection.ownerControl && connection.credentials.length > 0 && (
+        // E803: one padded block, one row per live key, scopes as chips.
+        <section className="conn-keys" aria-labelledby={`conn-keys-${connection.principalId}`}>
+          <h3 id={`conn-keys-${connection.principalId}`} className="conn-keys-title">Keys on this Main connection:</h3>
+          {liveKeys.length === 0 ? <p className="conn-note">No live keys.</p> : (
+            <ul className="conn-keys-list">
+              {liveKeys.map((item) => (
+                <li key={item.id} className="conn-key">
+                  <div className="conn-key-head">
+                    <span className="conn-key-name">{credentialName(item)}</span>
+                    <code className="conn-inline-code">{item.transport}</code>
+                  </div>
+                  {item.transport === 'mcp' ? (
+                    <p className="conn-key-note">Derives your Account role in full unless narrowed.</p>
+                  ) : (
+                    <>
+                      <p className="conn-key-note">Seeded to the scopes recorded at issue; lift per key in Advanced.</p>
+                      <ScopeChips scopes={item.scopes} label={`Scopes recorded at issue on ${credentialName(item)}`} />
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="conn-note">Re-appointing as Main seeds non-MCP keys again, so an earlier lift on a non-MCP key must be repeated.</p>
+        </section>
+      )}
+      {holdOpen && <ConnectionHoldForm connection={connection} surface={surface} onDone={() => setHoldOpen(false)} />}
 
       {open !== 'none' && (
         <div className="conn-item-detail" id={detailId}>
-          {(connection.credentials.length > 1 || (connection.credentials.length > 0 && !credential)) && (
+          {open === 'objectCap' && !connection.ownerControl && (
+            <ObjectCapEditor
+              connection={connection}
+              busy={busy}
+              onBusyChange={setBusy}
+              askForToken={askForObjectCapToken}
+              surface={surface}
+              onSaved={onChanged}
+              onClose={() => setOpen('none')}
+            />
+          )}
+          {(open === 'setup' || open === 'advanced') && (connection.credentials.length > 1 || (connection.credentials.length > 0 && !credential)) && (
             <div className="conn-credential-choice">
               <label htmlFor={`conn-credential-${connection.principalId}`}>Credential to edit</label>
-              <select id={`conn-credential-${connection.principalId}`} value={credential?.id ?? ''}
+              <select id={`conn-credential-${connection.principalId}`} className="form-select" value={credential?.id ?? ''}
                 disabled={busy || editorLocked}
                 onChange={(event) => setSelectedCredentialId(event.target.value)}>
                 {!credential && <option value="">Choose a credential…</option>}
@@ -619,6 +1206,23 @@ const AdvancedTab: React.FC<{
               These scopes belong to the credential shown, not the connection&rsquo;s effective authority.
               Access can also depend on current Account authority, grants, warrants and route policy.
             </p>
+            {/* E803: the scope lists are chips in a padded block, not one
+                comma-joined run of code. */}
+            <div className="conn-scope-block">
+              <p className="conn-scope-label">Scopes recorded at issue:</p>
+              <ScopeChips scopes={credential.scopes} label="Scopes recorded at issue" />
+              {credential.scopeSource ? (
+                <>
+                  <p className="conn-scope-label">
+                    Authority source: <code className="conn-inline-code">{credential.scopeSource}</code>; effective scopes:
+                  </p>
+                  <ScopeChips scopes={credential.effectiveScopes ?? credential.scopes} label="Effective scopes" />
+                  {Array.isArray(credential.narrowedScopes) && credential.narrowedScopes.length > 0 && (
+                    <p className="conn-note">(narrowed: {credential.narrowedScopes.join(', ')})</p>
+                  )}
+                </>
+              ) : null}
+            </div>
             <CredentialPermissionsEditor
               key={`${credential.id}:${credential.scopes.join(',')}:${credential.transport}:${credential.state}`}
               credential={credential} delegableScopes={delegableScopes}
@@ -640,9 +1244,18 @@ const AdvancedTab: React.FC<{
           <dt>Transport pin</dt><dd>{transportDescription}</dd>
           <dt>Expires</dt><dd>{credential ? credential.expiresAt ? new Date(credential.expiresAt).toLocaleString() : 'no expiry set' : 'No credential to describe.'}</dd>
           <dt>Credential last used</dt><dd>{credential ? relative(credential.lastUsedAt) : 'No credential to describe.'}</dd>
-          <dt>Board address</dt><dd><code className="conn-inline-code">{connection.service.slug}</code></dd>
+          {isOauthConnection(connection)
+            ? <><dt>OAuth client</dt><dd><code className="conn-inline-code">{connection.service.name}</code></dd></>
+            : <><dt>Board address</dt><dd><code className="conn-inline-code">{connection.service.slug}</code></dd></>}
           <dt>Times its secret has been re-revealed</dt><dd>{credential?.revealCount ?? 'No credential to describe.'}</dd>
         </dl>
+      </section>
+
+      <section className="conn-adv-section" aria-labelledby={`conn-adv-handoff-${connection.principalId}`}>
+        <h3 id={`conn-adv-handoff-${connection.principalId}`}>CLI hand-off requester</h3>
+        {credential
+          ? <CliHandoffRequesterControl key={credential.id} credential={credential} connectionName={connection.service.name} onChanged={onChanged} />
+          : <p className="conn-note">Choose a credential in the picker above to see whether it may ask for CLI hand-offs.</p>}
       </section>
 
       <section className="conn-adv-section" aria-labelledby={`conn-adv-agents-${connection.principalId}`}>

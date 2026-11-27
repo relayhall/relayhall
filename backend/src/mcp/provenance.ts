@@ -25,8 +25,13 @@
  */
 import type { Request, Response, NextFunction } from 'express';
 
-import { acceptPrincipalKey, type AuthRequest } from '../middleware/auth';
+import {
+  acceptPrincipalKey, acceptGatewayOboBearer, type AuthRequest,
+} from '../middleware/auth';
+import { GatewayError, gatewayClearanceRefusedBody } from '../services/gateway/GatewaySecurity';
+import { runInGatewayOboContext } from '../utils/gatewayOboContext';
 import type { TransportClass } from '../utils/transportMap';
+import { runWithIngressTransport } from '../utils/auditTransportContext';
 import { mcpWwwAuthenticate } from '../utils/oauthMetadata';
 import { boardEndpointFor } from '../utils/onboardingPack';
 
@@ -92,10 +97,48 @@ export const mcpAuthMiddleware = async (
   next: NextFunction,
 ): Promise<void> => {
   const mountedPath = `${req.baseUrl || ''}${req.path}`;
+  const authorization = req.headers.authorization;
+  if (authorization && authorization.startsWith('Bearer rhob_')) {
+    try {
+      const oboContext = await acceptGatewayOboBearer(
+        req, authorization.substring(7), MCP_TRANSPORT_STAMP as 'mcp',
+      );
+      runInGatewayOboContext(oboContext, () => {
+        runWithIngressTransport(MCP_TRANSPORT_STAMP as 'mcp', next);
+      });
+      return;
+    } catch (err) {
+      if (err instanceof GatewayError) {
+        if (err.code === 'GATEWAY_CLEARANCE_REFUSED') {
+          res.status(403).json(gatewayClearanceRefusedBody());
+          return;
+        }
+        if (err.status === 401) res.setHeader('WWW-Authenticate', mcpChallengeFor(req));
+        res.status(err.status).json({
+          error: err.status === 401 ? 'Unauthorized' : err.status === 503 ? 'Service Unavailable' : 'Forbidden',
+          code: err.code,
+          message: err.message,
+        });
+        return;
+      }
+      res.status(503).json({
+        error: 'Service Unavailable',
+        code: 'GATEWAY_OBO_AUTH_UNAVAILABLE',
+        message: 'Gateway OBO authentication failed closed',
+      });
+      return;
+    }
+  }
   const outcome = await acceptPrincipalKey(
     req, req.headers.authorization, mountedPath, MCP_TRANSPORT_STAMP,
   );
-  if (outcome.kind === 'ok') { next(); return; }
+  // CLI step-up §8: the rest of this dispatched request audits as transport
+  // `mcp`, stamped here at the seam that stamps MCP_TRANSPORT_STAMP.
+  // R2: a gateway key off the control routes is refused inside acceptPrincipalKey (denied branch below).
+  if (outcome.kind === 'ok') {
+    runWithIngressTransport(MCP_TRANSPORT_STAMP as 'mcp', next);
+    return;
+  }
   if (outcome.kind === 'denied') {
     if (outcome.status === 401) res.setHeader('WWW-Authenticate', mcpChallengeFor(req));
     res.status(outcome.status).json(outcome.body);

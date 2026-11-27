@@ -34,7 +34,7 @@ function routeMock({ principals = directory, meId = 'own-1', status = 200 }: { p
       const me = principals.find(p => p.id === meId);
       return me ? jsonResponse({ success: true, principal: me }) : jsonResponse({ success: false }, false, 404);
     }
-    if (String(url).endsWith('/principals')) {
+    if (/\/principals(\?[^/]*)?$/.test(String(url))) {
       if (status === 503) return jsonResponse({ success: false }, false, 503);
       if (status !== 200) return jsonResponse({ success: false }, false, status);
       return jsonResponse({ success: true, principals });
@@ -50,11 +50,42 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('PrincipalsPage', () => {
+  test('reads the directory through the server pages and follows nextCursor (card 419b1909)', async () => {
+    const [first, ...rest] = directory;
+    const urls: string[] = [];
+    mockFetch.mockImplementation(async (url: string) => {
+      const target = String(url);
+      urls.push(target);
+      if (target.endsWith('/principals/me')) return jsonResponse({ success: true, principal: directory.find(p => p.id === 'own-1') });
+      if (target.endsWith('/principals?limit=200')) {
+        return jsonResponse({ success: true, principals: [first], pagination: {
+          limit: 200, offset: 0, sort: 'kind', returned: 1, total: directory.length, hasMore: true, nextCursor: 'pc1.second',
+        } });
+      }
+      if (target.endsWith('/principals?limit=200&cursor=pc1.second')) {
+        return jsonResponse({ success: true, principals: rest, pagination: {
+          limit: 200, offset: 1, sort: 'kind', returned: rest.length, total: directory.length, hasMore: false, nextCursor: null,
+        } });
+      }
+      return jsonResponse({ success: false }, false, 404);
+    });
+    render(<PrincipalsPage />);
+    expect(await screen.findByText('build-agent')).toBeInTheDocument();
+    // The directory's avatar span (the role acts below it name `system` in prose too).
+    expect(screen.getByText(first.handle, { selector: 'span' })).toBeInTheDocument();
+    const listReads = urls.filter(u => /\/principals\?/.test(u));
+    expect(listReads.map(u => u.replace(/^.*\/principals/, '/principals'))).toEqual([
+      '/principals?limit=200', '/principals?limit=200&cursor=pc1.second',
+    ]);
+    expect(urls.some(u => u.endsWith('/principals'))).toBe(false);
+    expect(document.querySelector('.principals-count')?.textContent).toBe(String(directory.length));
+  });
+
   test('renders the directory grouped by kind', async () => {
     routeMock();
     render(<PrincipalsPage />);
     expect(await screen.findByText('build-agent')).toBeInTheDocument();
-    expect(screen.getByText('system')).toBeInTheDocument();
+    expect(screen.getByText('system', { selector: 'span' })).toBeInTheDocument();
   });
 
   test('protected principals show a disabled toggle with an explanation', async () => {

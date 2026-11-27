@@ -41,6 +41,9 @@ export const TASK_DETAIL_SECTION_REGISTRY: readonly TaskDetailSectionDescriptor[
   // Candidate A5: create mode's Links slot (edit mode renders links in the
   // Relations rail and provides no 'links' content section — the registry
   // returns null there; candidate A6 makes links editable on the page).
+  // Telemetry design v3 section 4.3 (plane 4): "Agent Sessions & Spend". Edit
+  // mode only; create mode provides no 'agent-sessions' section.
+  section('agent-sessions', 'content', 52),
   section('links', 'content', 55),
   section('reports-handovers', 'content', 60),
   section('timeline-rail', 'timeline', 10),

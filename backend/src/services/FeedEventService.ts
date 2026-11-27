@@ -23,6 +23,7 @@ import { authorizationService, AuthorizationActor } from './AuthorizationService
 import { authorizationRepository } from './AuthorizationRepository';
 import type { GrantResourceType } from './GrantService';
 import { groupOwnerCondition } from '../utils/groupOwnerCondition';
+import { applyGatewayFeedPayload } from '../utils/gatewayOboContext';
 
 /** A recorded owner value the Group-owner basis may test (the column is a uuid; a legacy text value never is a Group). */
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -88,6 +89,16 @@ export function feedActorFields(actor?: FeedActorRef | null): { actorPrincipalId
   return { actorPrincipalId: id, actorHandle: actor?.handle ?? null };
 }
 
+/** Resolve an explicit or audit actor handle, suppressing blank or `'unknown'` sentinels. */
+export function resolveFeedActorHandle(actorHandle?: unknown, auditHandle?: unknown): string | null {
+  for (const candidate of [actorHandle, auditHandle]) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim();
+    if (trimmed.length > 0 && trimmed !== 'unknown') return trimmed;
+  }
+  return null;
+}
+
 const DOTTED = /^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/;
 const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -139,6 +150,10 @@ export class FeedEventService {
       throw new Error(`Feed event name must be dotted <singular>.<past-tense>: ${event.name}`);
     }
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('feed_events'))`);
+    // 091_feed_events.sql (`feed_events_tombstones_content_free`) requires
+    // `payload = '{}'::jsonb` on `.deleted` tombstones and `.acl_changed` events.
+    const isContentFreeTransition = event.name.endsWith('.deleted') || event.name.endsWith('.acl_changed');
+    const payload = isContentFreeTransition ? (event.payload ?? {}) : applyGatewayFeedPayload(event.payload);
     await client.query(
       `INSERT INTO feed_events
          (name, object_type, object_id, actor_principal_id, actor_handle,
@@ -153,7 +168,7 @@ export class FeedEventService {
         event.projectId ?? null,
         event.ownerPrincipalId ?? null,
         event.globallyVisible === true,
-        JSON.stringify(event.payload ?? {}),
+        JSON.stringify(payload),
       ],
     );
   }

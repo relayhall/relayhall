@@ -1,6 +1,6 @@
-import { memo, useEffect, useState } from 'react';
+import { Suspense, lazy, memo, useEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { BrowserRouter as Router, Routes, Route, useLocation } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import './App.css';
 import { Sidebar } from './components/Sidebar';
 import { useWebSocket } from './hooks/useWebSocket';
@@ -9,17 +9,24 @@ import { TasksPage } from './pages/TasksPage';
 import { TaskDetailPage } from './pages/TaskDetailPage';
 import { TaskCreatePage } from './pages/TaskCreatePage';
 import { ProjectsPage } from './pages/ProjectsPage';
-import { CharterPage } from './pages/CharterPage';
-import { PhasesPage } from './pages/PhasesPage';
+import { projectDetailRoute } from './pages/ProjectDetailPage';
+import { routeTransitionKey } from './utils/projectRoutes';
 import { AuditPage } from './pages/AuditPage';
 import { StatsPage } from './pages/StatsPage';
 import { SkillsPage } from './pages/SkillsPage';
+import { skillDetailRoute } from './pages/SkillDetailPage';
+import { SkillCreatePage } from './pages/SkillCreatePage';
 import { BlueprintsPage } from './pages/BlueprintsPage';
+import { BlueprintBuilderPage } from './pages/BlueprintBuilderPage';
 import { ToolsPage } from './pages/ToolsPage';
 import { PersonalitiesPage } from './pages/PersonalitiesPage';
 import { PersonalityDetailPage } from './pages/PersonalityDetailPage';
 import { PrincipalsPage } from './pages/PrincipalsPage';
 import { KnowledgePage } from './pages/KnowledgePage';
+// The full-page knowledge reader (card d1063d31, slice S1) loads on first visit, off the main chunk.
+const KnowledgeReadPage = lazy(() => import('./pages/KnowledgeReadPage'));
+// Seeded local knowledge graph (slice G5, design v1 §3.7) loads on first visit, off the main chunk.
+const KnowledgeGraphPage = lazy(() => import('./pages/KnowledgeGraphPage'));
 import { ReportsPage } from './pages/ReportsPage';
 import { ReportDetailPage } from './pages/ReportDetailPage';
 import { LoginPage } from './pages/LoginPage';
@@ -29,10 +36,16 @@ import { AppearancePage } from './pages/AppearancePage';
 import { ServicesPage } from './pages/ServicesPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { GrantsPage } from './pages/GrantsPage';
-import { AccessManagerPage } from './pages/AccessManagerPage';
+import { AgentsAndWarrantsPage } from './pages/AccessManagerPage';
+import { AccessReviewPage } from './pages/AccessReviewPage';
+import { AccessMapPage } from './pages/AccessMapPage';
+import { AdminPluginsPage } from './pages/AdminPluginsPage';
 import { MyConnectionsPage } from './pages/MyConnectionsPage';
 import { AboutPage } from './pages/AboutPage';
 import { OAuthConsentPage } from './pages/OAuthConsentPage';
+import { CliHandoffPage, CLI_HANDOFF_ROUTE } from './pages/CliHandoffPage';
+import { GatewayVerifyPage, GATEWAY_VERIFY_ROUTE } from './pages/GatewayVerifyPage';
+import { ApprovalsBatchReviewPage, APPROVALS_BATCH_REVIEW_ROUTE } from './pages/ApprovalsBatchReviewPage';
 import { ApprovalsPage } from './pages/ApprovalsPage';
 import { ActionCenterAlias, NotificationsPage } from './pages/NotificationsPage';
 import { DirectoryPage } from './pages/DirectoryPage';
@@ -50,6 +63,9 @@ import { SettingsIndexRedirect, SettingsRouteAlias } from './pages/SettingsPage'
 import { SETTINGS_ROUTE_ALIASES } from './config/settingsRouteAliases';
 import { settingsChildRoutes } from './config/settingsRoutes';
 import type { SettingsNavEntryId } from './config/settingsNavigation';
+import { AdminOverview, AdminShell } from './pages/AdminPage';
+import { AdminUnavailable, adminChildRoutes } from './config/adminRoutes';
+import type { AdminPageId } from './config/adminNavigation';
 import type { ReactNode } from 'react';
 
 /**
@@ -67,16 +83,40 @@ const SETTINGS_PAGES: Record<SettingsNavEntryId, ReactNode> = {
   preferences: <PreferencesPage />,
   plugins: <PluginSettingsPage />,
   connections: <MyConnectionsPage />,
-  // The Access manager (AZ-S4, design 4d961e37 A17.9): approvals, warrants,
-  // inventory, reveals, remediation. Deep links land here (?approval=...) and
-  // carry no authority — the login wall and the per-act step-up still gate
-  // every decision.
-  'access-manager': <AccessManagerPage />,
-  'access-grants': <GrantsPage />,
+  // Card 94e78d19 (slice ADM-S3): the personal half of the old Access manager
+  // (AZ-S4, design 4d961e37 A17.9) — Mint an agent, the Warrant registry and
+  // Credential reveals. Its approvals queue is the hub; its stored deep links
+  // (?approval=...) land there through the alias and carry no authority — the
+  // login wall and the per-act step-up still gate every decision.
+  agents: <AgentsAndWarrantsPage />,
+};
+
+/**
+ * THE PAGE BEHIND EACH ADMINISTRATION ENTRY (card 5f1e5cdb, slice ADM-S1).
+ * Built like `SETTINGS_PAGES`: a `Record` over the ids mounted under `/admin`,
+ * so a moved page without an element does not compile. Each page reads only
+ * through routes that keep their own ceilings; the guard in front of it is
+ * the union of its panels' gates (design 5.1), and every old path remains as
+ * an alias in `config/settingsRouteAliases`.
+ */
+const ADMIN_PAGES: Record<AdminPageId, ReactNode> = {
+  // Card 94e78d19 (slice ADM-S2): the identity directory, with its
+  // `?identity=<id>` detail view, behind the one Identities gate it had in
+  // Settings.
   identities: <PrincipalsPage />,
-  appearance: <AppearancePage />,
+  groups: <GroupsPage />,
+  directory: <DirectoryPage />,
+  'access-grants': <GrantsPage />,
+  // Card 94e78d19 (slice ADM-S3): the inventory and remediation queues from
+  // the Access manager.
+  'access-review': <AccessReviewPage />,
+  'access-map': <AccessMapPage />,
   // Card 08792425 (member N6): knowledge source registration.
   services: <ServicesPage />,
+  // Card 94e78d19 (slice ADM-S4): plugin administration and, for a session at
+  // the floor, the deployment plugin settings (design Q-C option A).
+  plugins: <AdminPluginsPage />,
+  appearance: <AppearancePage />,
 };
 
 function App() {
@@ -169,12 +209,14 @@ function AuthenticatedApp() {
 }
 
 /**
- * CSS-only route transition — re-triggers fadeIn on path change
+ * CSS-only route transition — re-triggers fadeIn on path change. The sub-views
+ * of one Project share a key (utils/projectRoutes), so moving between them keeps
+ * the Project page mounted.
  */
 function RouteTransition({ children }: { children: React.ReactNode }) {
   const location = useLocation();
   return (
-    <div className="route-transition" key={location.pathname}>
+    <div className="route-transition" key={routeTransitionKey(location.pathname)}>
       {children}
     </div>
   );
@@ -196,17 +238,29 @@ function AppRoutes({ config }: { config: ReturnType<typeof useRelayHallConfig>['
       {config.features.taskBoard && <Route path="/tasks/new" element={<TaskCreatePage />} />}
       {config.features.taskBoard && <Route path="/tasks/:taskId" element={<TaskDetailPage />} />}
       {config.features.projects && <Route path="/projects" element={<ProjectsPage />} />}
-      {config.features.projects && <Route path="/projects/:id/charter" element={<CharterPage />} />}
-      {config.features.projects && <Route path="/projects/:id/phases" element={<PhasesPage />} />}
+      {/* E792: a Project is a full page at its own link; Charter, Phases and
+          the other sub-views are children under it (utils/projectRoutes). */}
+      {config.features.projects && projectDetailRoute()}
       {/* Owner ruling E453: Agent sessions is a tab of the Action Center now;
           the old path replaces itself with that tab, keeping a session link. */}
       <Route path="/sessions" element={<ActionCenterAlias from="sessions" />} />
       {config.features.auditLog && <Route path="/audit" element={<AuditPage />} />}
       <Route path="/knowledge" element={<KnowledgePage />} />
+      {/* Card d1063d31 (design v5 S1, Q2 A, Q11 A): a note at its own link; the link carries the sealed handle. */}
+      <Route path="/knowledge/read" element={<Suspense fallback={null}><KnowledgeReadPage /></Suspense>} />
+      <Route path="/knowledge/graph" element={<Suspense fallback={null}><KnowledgeGraphPage /></Suspense>} />
       <Route path="/reports" element={<ReportsPage />} />
       <Route path="/reports/:id" element={<ReportDetailPage />} />
       {config.features.skills && <Route path="/skills" element={<SkillsPage />} />}
+      {/* Design SK-S2: create registers BEFORE the :id matcher; a Skill is a
+          full page at its own link, sections and Versions under it (utils/skillRoutes). */}
+      {config.features.skills && <Route path="/skills/new" element={<SkillCreatePage />} />}
+      {config.features.skills && skillDetailRoute()}
       <Route path="/blueprints" element={<BlueprintsPage />} />
+      <Route path="/blueprints/:id/versions/:n/build" element={<BlueprintBuilderPage />} />
+      <Route path="/blueprints/:id/versions/:n/build/tasks/:key" element={<BlueprintBuilderPage />} />
+      <Route path="/blueprints/:id/versions/:n/build/gates/:key" element={<BlueprintBuilderPage />} />
+      <Route path="/blueprints/:id/versions/:n/build/settings" element={<BlueprintBuilderPage />} />
       <Route path="/tools" element={<ToolsPage />} />
       <Route path="/personalities" element={<PersonalitiesPage />} />
       <Route path="/personalities/:id" element={<PersonalityDetailPage />} />
@@ -217,6 +271,20 @@ function AppRoutes({ config }: { config: ReturnType<typeof useRelayHallConfig>['
           the app's own gate, and the request survives it because the URL
           does. */}
       <Route path="/oauth/consent" element={<OAuthConsentPage />} />
+      {/* CLI step-up design section 4.2 (owner ruling E560, slice CS-3): where a
+          person confirms one exact act her terminal asked for. LINK-ONLY: the
+          CLI prints the URL; signing in first is the app's own gate, and the
+          request survives it because the URL does. nginx serves this path with
+          frame-ancestors 'none' and X-Frame-Options DENY (section 9.2).
+          The route is case-sensitive: only the spelling nginx serves with
+          DENY renders the page. */}
+      <Route {...CLI_HANDOFF_ROUTE} element={<CliHandoffPage />} />
+      <Route {...GATEWAY_VERIFY_ROUTE} element={<GatewayVerifyPage />} />
+      {/* W95 (E988, design section 4.2): every request of an "Approve selected"
+          batch in full before one sign-in. LINK-ONLY: the hub's "Review N
+          selected" navigates here. nginx serves this path with
+          frame-ancestors 'none' and X-Frame-Options DENY, like the hand-off. */}
+      <Route {...APPROVALS_BATCH_REVIEW_ROUTE} element={<ApprovalsBatchReviewPage />} />
       {/* Card b1e3b16d, lane L1 (design B.1): the approvals hub and the
           notification centre. LINK-ONLY, like the routes above: the sidebar
           bell, the dashboard's decision notice and the Access manager panel
@@ -234,13 +302,9 @@ function AppRoutes({ config }: { config: ReturnType<typeof useRelayHallConfig>['
           other deep link the board has published). */}
       <Route path="/action-center" element={<NotificationsPage />} />
       <Route path="/notifications" element={<ActionCenterAlias from="notifications" />} />
-      {/* RH-LENSES-d (card 4e159741; design 96f0bd3d s8.4): the admin lens's
-          two sections with no other home. The sidebar OFFERS them to a session
-          the server names admin; each page reads only through routes that keep
-          their own ceilings, so a direct visit by anyone else shows the empty
-          answer those routes give it, never more. */}
-      <Route path="/directory" element={<DirectoryPage />} />
-      <Route path="/groups" element={<GroupsPage />} />
+      {/* RH-LENSES-d (card 4e159741): Directory and Groups moved into the
+          Administration shell below (card 5f1e5cdb, slice ADM-S1); their old
+          paths are aliases. My team stays where it is. */}
       <Route path="/team" element={<TeamPage />} />
       {/* RH-UI.SETTINGS.2 (card d0f030a9, contract 8dbc0b81) — ONE Settings
           shell. Every account-facing and administration surface is a child of
@@ -248,11 +312,19 @@ function AppRoutes({ config }: { config: ReturnType<typeof useRelayHallConfig>['
           grouping and Access-surface key are written down.
 
           THE CHILD PATHS ARE UNCHANGED except for Preferences, which moves in
-          from `/preferences`. Keeping `access`, `access-manager`, `principals`,
-          `appearance` and `connections` exactly where they were means every
-          published deep link — `?approval=…` above all — resolves without a
-          hop, and the alias table below is the short list of what actually
-          moved rather than a rewrite of the whole space.
+          from `/preferences`. Keeping `access-manager` and `connections`
+          exactly where they were means every published deep link —
+          `?approval=…` above all — resolves without a hop, and the alias
+          table below is the short list of what actually moved rather than a
+          rewrite of the whole space. Access grants, Identities, Appearance
+          and Services moved on to the Administration shell (card 94e78d19,
+          slice ADM-S2); their old paths are aliases. The Access manager was
+          split in slice ADM-S3: `/settings/access-manager` is an alias that
+          sends a stored `?approval=` link to the hub and any other visit to
+          Agents and warrants (`/settings/agents`). Slice ADM-S4 left Settings
+          with personal pages only: plugin administration is on
+          Administration -> Plugins, and Plugin settings sends a deployment
+          setting there, in place, for a session that sees it.
 
           THE CHILDREN ARE GENERATED (round-2 review P1). `settingsChildRoutes`
           mounts one guarded route per navigation entry, so "every mounted child
@@ -265,6 +337,23 @@ function AppRoutes({ config }: { config: ReturnType<typeof useRelayHallConfig>['
         <Route index element={<SettingsIndexRedirect />} />
         {settingsChildRoutes((entry) => SETTINGS_PAGES[entry.id])}
       </Route>
+
+      {/* Card 5f1e5cdb, slice ADM-S1 (design "One Administration area" v3,
+          ratified E988, Q-A option C) — ONE Administration shell. Built like
+          the Settings shell above: the children are GENERATED from
+          `config/adminNavigation` and each is wrapped in its guard, so none
+          can be mounted unguarded. The in-shell catch-all is the concealment
+          for a made-up `/admin/x`: it renders the unknown-path page, the same
+          output as a hidden page and as `/admin` with nothing visible
+          (design 5.3). Identities, Groups, Directory, Access grants, Access
+          review, Services and Appearance live here; Plugins still links to
+          its page's current path. */}
+      <Route path="/admin" element={<AdminShell />}>
+        <Route index element={<AdminOverview />} />
+        {adminChildRoutes((entry) => ADMIN_PAGES[entry.id])}
+        <Route path="*" element={<AdminUnavailable />} />
+      </Route>
+      <Route path="/access-map" element={<AccessMapAlias />} />
 
       {/* The compatibility aliases, from `config/settingsRouteAliases`. Each
           replaces itself in history and carries the query string and the
@@ -300,6 +389,11 @@ function AppRoutes({ config }: { config: ReturnType<typeof useRelayHallConfig>['
       <Route path="*" element={<RouteUnavailablePage pluginsLoading={pluginsLoading} />} />
     </Routes>
   );
+}
+
+function AccessMapAlias() {
+  const location = useLocation();
+  return <Navigate to={`/admin/access-map${location.search}${location.hash}`} replace />;
 }
 
 const MemoizedAppRoutes = memo(AppRoutes);

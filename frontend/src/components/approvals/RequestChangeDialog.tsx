@@ -19,10 +19,17 @@ const REASON_MIN = 20;
 const REASON_MAX = 2000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Where "Request a change" was opened (design section 9.4): a Project, or the Knowledge page. */
+/**
+ * Where "Request a change" was opened (design section 9.4): a Project, or the
+ * Knowledge page. F14-3b: the Knowledge page's Access tab opens it on one
+ * Project with `knowledgeSourceId`, so the dialog starts on that source's
+ * compartment; the person may still choose otherwise, and the preview decides.
+ */
 export type RequestChangeTarget =
-  | { kind: 'project'; projectId: string; projectName: string }
-  | { kind: 'knowledge'; sources: Array<{ id: string; name: string }>; serviceId?: string };
+  | { kind: 'project'; projectId: string; projectName: string; knowledgeSourceId?: string }
+  | { kind: 'knowledge'; sources: Array<{ id: string; name: string }>; serviceId?: string }
+  // KA-4 part C (owner ruling E622): ask an administrator for a new source, in words only.
+  | { kind: 'new-source' };
 
 /** One requestable entry of the preview (`GET /approvals/requests/preview`, design section 4.3). */
 interface Requestable {
@@ -31,6 +38,8 @@ interface Requestable {
   fields: string[];
   bound: { verbs?: string[]; operations?: string[] };
   deciders: Array<{ standing: string; rule: string }>;
+  /** Design section 5.4 (slice S6): the lifetimes this target admits and its natural one. */
+  lifetimes?: { options: string[]; preselected: string };
 }
 
 interface Preview { requestable: Requestable[]; refused: Array<{ targetType: string; code: string; hint?: string }> }
@@ -93,9 +102,11 @@ export function RequestChangeDialog({ target, onClose }: { target: RequestChange
   const headingId = `${idBase}-heading`;
   const { me } = useMyPrincipal();
   const { principals } = usePrincipals();
-  const [choice, setChoice] = useState<'grant' | 'knowledge'>(target.kind === 'knowledge' ? 'knowledge' : 'grant');
+  const startsOnCompartment = target.kind === 'knowledge' || (target.kind === 'project' && Boolean(target.knowledgeSourceId));
+  const [choice, setChoice] = useState<'grant' | 'knowledge'>(startsOnCompartment ? 'knowledge' : 'grant');
   const [sources, setSources] = useState<Array<{ id: string; name: string }>>(target.kind === 'knowledge' ? target.sources : []);
-  const [sourceId, setSourceId] = useState<string>(target.kind === 'knowledge' ? target.sources[0]?.id ?? '' : '');
+  const [sourceId, setSourceId] = useState<string>(target.kind === 'knowledge' ? target.sources[0]?.id ?? ''
+    : target.kind === 'project' ? target.knowledgeSourceId ?? '' : '');
   const [preview, setPreview] = useState<PreviewState>({ status: 'idle' });
   const [verbs, setVerbs] = useState<string[]>([]);
   const [operation, setOperation] = useState('read');
@@ -106,11 +117,16 @@ export function RequestChangeDialog({ target, onClose }: { target: RequestChange
   const [serviceId, setServiceId] = useState(target.kind === 'knowledge' ? target.serviceId ?? '' : '');
   const [expiryDate, setExpiryDate] = useState('');
   const [reason, setReason] = useState('');
+  const [lifetime, setLifetime] = useState<'' | 'until-date' | 'until-task'>('');
+  const [relatedTaskId, setRelatedTaskId] = useState('');
   const [result, setResult] = useState<Result>({ status: 'idle' });
   const [compartment, setCompartment] = useState<Record<string, CompartmentAnswer>>({});
   const asked = useRef(new Set<string>());
   const unmounted = useRef(new AbortController());
   const noSources = target.kind === 'knowledge' && target.sources.length === 0;
+  // KA-4 part C: a request for a new source is the reason alone (20 to 2,000
+  // characters); an administrator registers the source citing it.
+  const newSource = target.kind === 'new-source';
 
   useEffect(() => {
     const controller = new AbortController();
@@ -219,10 +235,21 @@ export function RequestChangeDialog({ target, onClose }: { target: RequestChange
     body = { targetType: 'knowledge.compartment', change: { sourceId, operation: 'read', projectIds } };
   } else if (noSources && UUID.test(serviceId.trim())) {
     body = { targetType: 'grant.rows', change: { rules: [{ resourceType: 'service', selectorForm: 'exact', selectorIds: [serviceId.trim()], verbs: ['read'] }] } };
+  } else if (newSource) {
+    body = { targetType: 'knowledge.source_register', change: {} };
   }
   if (body && expiresAt) body.change = { ...(body.change as Record<string, unknown>), expiresAt };
   if (body && mayNameOthers && grantee) body.granteePrincipalId = grantee;
-  const ready = body !== null && reasonOk && expiryOk && result.status !== 'sending';
+  // Design section 7.4 (slice S6): a row that expires lasts until its date, or
+  // also until a related task ends; the latter names that task.
+  const lifetimeOptions = (entry?.lifetimes?.options ?? ['until-date']).filter((choice) => choice === 'until-date' || choice === 'until-task');
+  const taskBound = lifetime === 'until-task' && lifetimeOptions.includes('until-task');
+  const relatedOk = !taskBound || UUID.test(relatedTaskId.trim());
+  if (body && taskBound) {
+    body.lifetime = { choice: 'until-task' };
+    body.relatedTaskId = relatedTaskId.trim();
+  }
+  const ready = body !== null && reasonOk && expiryOk && relatedOk && result.status !== 'sending';
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -257,16 +284,23 @@ export function RequestChangeDialog({ target, onClose }: { target: RequestChange
         onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); onClose(); } }}
       >
         <div className="change-request-dialog-head">
-          <h2 id={headingId}>Request a change</h2>
+          <h2 id={headingId}>{newSource ? 'Request a new source' : 'Request a change'}</h2>
           <IconButton icon={<X size={16} aria-hidden="true" />} ariaLabel="Close the change request" onClick={onClose} />
         </div>
-        <p className="change-request-muted">
-          A request changes nothing by itself. A person who may make the change decides it on the approvals hub,
-          after confirming it is them, and may approve less than you ask for.
-        </p>
+        {newSource ? (
+          <p className="change-request-muted">
+            Say which knowledge source you need, where it runs and why. A request changes nothing by itself: an
+            administrator registers the source citing it, and it then shows as fulfilled under My requests.
+          </p>
+        ) : (
+          <p className="change-request-muted">
+            A request changes nothing by itself. A person who may make the change decides it on the approvals hub,
+            after confirming it is them, and may approve less than you ask for.
+          </p>
+        )}
         {result.status === 'filed' ? (
           <div className="change-request-form" role="status">
-            <p>Filed. Request {result.id.slice(0, 8)} waits for a decision{result.rule ? `: ${result.rule}` : '.'}</p>
+            <p>Filed. Request {result.id.slice(0, 8)} {newSource ? 'waits for an administrator to register the source.' : `waits for a decision${result.rule ? `: ${result.rule}` : '.'}`}</p>
             <p><Link className="approval-drawer-link" to="/action-center?tab=requests">See it under My requests</Link></p>
             <div className="change-request-actions"><Button variant="secondary" size="compact" onClick={onClose}>Close</Button></div>
           </div>
@@ -364,13 +398,31 @@ export function RequestChangeDialog({ target, onClose }: { target: RequestChange
                 <input id={`${idBase}-service`} className="form-input" type="text" value={serviceId} onChange={(event) => setServiceId(event.target.value)} />
               </div>
             )}
+            {!newSource && (
+              <div className="form-group">
+                <label htmlFor={`${idBase}-expiry`}>Until (UTC) <span className="change-request-muted">optional; default 14 days, at most 90</span></label>
+                <input id={`${idBase}-expiry`} className="form-input" type="date" value={expiryDate}
+                  max={new Date(Date.now() + 90 * DAY_MS).toISOString().slice(0, 10)} onChange={(event) => setExpiryDate(event.target.value)} />
+              </div>
+            )}
+            {!newSource && lifetimeOptions.includes('until-task') && (
+              <div className="form-group">
+                <label htmlFor={`${idBase}-lifetime`}>Lifetime</label>
+                <Select id={`${idBase}-lifetime`} value={lifetime || 'until-date'} onChange={(event) => setLifetime(event.target.value as 'until-date' | 'until-task')}>
+                  <option value="until-date">Until the date above</option>
+                  <option value="until-task">Until a related task ends, or the date</option>
+                </Select>
+                {taskBound && (
+                  <>
+                    <label htmlFor={`${idBase}-related`}>Related task id</label>
+                    <input id={`${idBase}-related`} className="form-input" type="text" value={relatedTaskId}
+                      aria-invalid={relatedOk ? undefined : true} onChange={(event) => setRelatedTaskId(event.target.value)} />
+                  </>
+                )}
+              </div>
+            )}
             <div className="form-group">
-              <label htmlFor={`${idBase}-expiry`}>Until (UTC) <span className="change-request-muted">optional; default 14 days, at most 90</span></label>
-              <input id={`${idBase}-expiry`} className="form-input" type="date" value={expiryDate}
-                max={new Date(Date.now() + 90 * DAY_MS).toISOString().slice(0, 10)} onChange={(event) => setExpiryDate(event.target.value)} />
-            </div>
-            <div className="form-group">
-              <label htmlFor={`${idBase}-reason`}>Reason <span className="change-request-muted">{REASON_MIN} to {REASON_MAX} characters; the decider reads it</span></label>
+              <label htmlFor={`${idBase}-reason`}>{newSource ? 'Which source, and why' : 'Reason'} <span className="change-request-muted">{REASON_MIN} to {REASON_MAX} characters; the decider reads it</span></label>
               <textarea id={`${idBase}-reason`} className="form-input" value={reason} maxLength={REASON_MAX} onChange={(event) => setReason(event.target.value)} />
             </div>
             {result.status === 'refused' && <p role="alert">Refused ({result.code}): {result.message}</p>}
@@ -389,13 +441,15 @@ export function RequestChangeDialog({ target, onClose }: { target: RequestChange
 }
 
 /** The "Request a change" entry (design section 9.4): a button that opens the dialog. */
-export function RequestChangeButton({ target, intro }: { target: RequestChangeTarget; intro?: string }) {
+export function RequestChangeButton({ target, intro, label = 'Request a change', ariaLabel }: {
+  target: RequestChangeTarget; intro?: string; label?: string; ariaLabel?: string;
+}) {
   const [open, setOpen] = useState(false);
   return (
     <div className="change-request-entry">
       {intro && <span className="change-request-muted">{intro}</span>}
-      <Button variant="secondary" size="compact" icon={<FilePlus2 size={16} />} ariaHaspopup="dialog" onClick={() => setOpen(true)}>
-        Request a change
+      <Button variant="secondary" size="compact" icon={<FilePlus2 size={16} />} ariaHaspopup="dialog" ariaLabel={ariaLabel} onClick={() => setOpen(true)}>
+        {label}
       </Button>
       {open && <RequestChangeDialog target={target} onClose={() => setOpen(false)} />}
     </div>

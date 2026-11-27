@@ -1,4 +1,5 @@
 import { ContextPreview, ContextPreviewTrigger, ContextPreviewPanel } from '../components/BriefContextPreview';
+import { ShareButton } from '../components/access/ShareButton';
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { ArrowLeft, Check, Copy, Download, Folder, Link2, Pencil, Pin, X } from 'lucide-react';
@@ -7,6 +8,8 @@ import { renderMarkdownSafe } from '../utils/renderMarkdown';
 import './ReportsPage.css';
 import { isIntentionalAbort } from '../utils/fetchAbort';
 import { formatDate, formatDateTimeFull } from '../utils/dateFormat';
+import { projectPath } from '../utils/projectRoutes';
+import { RequestChangeDrawerButton } from '../components/approvals/RequestChangeDrawer';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -39,6 +42,10 @@ interface Report {
   pinned: boolean;
   created_at: string;
   updated_at: string;
+  via_gateway_service_id?: string | null;
+  via_gateway_slug?: string | null;
+  last_updated_via_gateway_service_id?: string | null;
+  last_updated_via_gateway_slug?: string | null;
 }
 
 function formatFullDate(dateStr: string): string {
@@ -228,6 +235,8 @@ export function ReportDetailPage() {
         {/* Action buttons */}
         <div className="report-detail-actions">
           <ContextPreviewTrigger />
+          <ShareButton objectType="report" objectId={report.id} objectTitle={report.title} />
+          <RequestChangeDrawerButton target={{ kind: 'report', reportId: report.id, reportTitle: report.title }} />
           <div className="report-detail-id-container">
             <code className="report-detail-id">{shortId}</code>
             <button
@@ -314,6 +323,20 @@ export function ReportDetailPage() {
               Updated {formatFullDate(report.updated_at)}
             </span>
           )}
+          {report.via_gateway_service_id && (
+            <span className="report-via-gateway-badge">
+              via gateway ({report.via_gateway_slug ?? 'gateway'})
+            </span>
+          )}
+          {report.last_updated_via_gateway_service_id && (
+            !report.via_gateway_service_id
+            || report.last_updated_via_gateway_service_id !== report.via_gateway_service_id
+            || report.updated_at !== report.created_at
+          ) && (
+            <span className="report-via-gateway-badge">
+              Edited via gateway ({report.last_updated_via_gateway_slug ?? 'gateway'})
+            </span>
+          )}
         </div>
 
         {/* Tags */}
@@ -334,7 +357,7 @@ export function ReportDetailPage() {
         {/* Project badge — links to project detail */}
         {report.project_name && (
           <Link
-            to={`/projects?open=${encodeURIComponent(report.project_name)}`}
+            to={report.project_id ? projectPath(report.project_id) : `/projects?open=${encodeURIComponent(report.project_name)}`}
             className="report-detail-project"
             title={`View project: ${report.project_name}`}
           >

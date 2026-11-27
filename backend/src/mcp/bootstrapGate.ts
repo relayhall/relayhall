@@ -44,7 +44,8 @@
  * longer authenticates, and a lookup that THREW. There is no arm that lets a
  * work-plane tool through on a shrug.
  */
-import { acceptPrincipalKey, type AuthRequest } from '../middleware/auth';
+import { acceptPrincipalKey, acceptGatewayOboBearer, type AuthRequest } from '../middleware/auth';
+import type { GatewayOboContext } from '../utils/gatewayOboContext';
 import { isBootstrapLive } from '../services/McpBootstrapService';
 import type { DelegationActorLink } from '../services/AuthorizationService';
 import { MCP_TRANSPORT_STAMP, MCP_ROUTE_PATH } from './provenance';
@@ -194,15 +195,24 @@ export interface McpCaller {
   credentialId: string;
   principalId: string | null;
   delegationLinks: DelegationActorLink[] | null;
+  isGatewayService?: boolean;
+  gatewayOboContext?: GatewayOboContext | null;
 }
 
 export async function resolveMcpCaller(ctx: McpCallContext): Promise<McpCaller | null> {
   const probe = {} as AuthRequest;
+  let gatewayOboContext: GatewayOboContext | null = null;
   try {
-    const outcome = await acceptPrincipalKey(
-      probe, ctx.authorization, MCP_ROUTE_PATH, MCP_TRANSPORT_STAMP,
-    );
-    if (outcome.kind !== 'ok') return null;
+    if (ctx.authorization.startsWith('Bearer rhob_')) {
+      gatewayOboContext = await acceptGatewayOboBearer(
+        probe, ctx.authorization.substring(7), MCP_TRANSPORT_STAMP as 'mcp',
+      );
+    } else {
+      const outcome = await acceptPrincipalKey(
+        probe, ctx.authorization, MCP_ROUTE_PATH, MCP_TRANSPORT_STAMP,
+      );
+      if (outcome.kind !== 'ok') return null;
+    }
   } catch {
     return null;
   }
@@ -211,6 +221,8 @@ export async function resolveMcpCaller(ctx: McpCallContext): Promise<McpCaller |
     credentialId: probe.credentialId,
     principalId: probe.principal?.id ?? null,
     delegationLinks: probe.delegationLinks ?? null,
+    isGatewayService: probe.isGatewayService === true,
+    gatewayOboContext,
   };
 }
 

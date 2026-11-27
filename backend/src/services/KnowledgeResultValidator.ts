@@ -69,6 +69,160 @@ export const KNOWLEDGE_RESPONSE_MAX_BYTES = 256 * 1024;
  * the fan-out executor, which owns the sealing keys, and §7.6's "never
  * emitted raw" is a property of what leaves core, not of this intermediate.
  */
+/**
+ * Search ratings (knowledge views S9, selector amendment v1.4): what a source
+ * says about one hit, beside its `score`, which keeps its meaning.
+ *
+ *   • `explain.retrievers` — which retrievers matched ("Words" = lexical,
+ *     "Meaning" = semantic); `legs` the hit's rank in each leg the source fused;
+ *   • `sourceScore` / `sourceScoreMax` / `scoreKind` — the source's own score
+ *     and the best possible in the mode that ran, together or not at all. The
+ *     planes draw the bar as their ratio; a source with one ranking sends none.
+ *   • `authorityClass` — canonical, wrap-up, human-authored or agent-derived;
+ *   • `superseded` — a newer version exists; `by` is that version's raw ref
+ *     and Compartment, which the source sends only when the caller may read it
+ *     and the core seals like any other ref.
+ *
+ * Each is OPTIONAL and validated on its own: an unknown key is dropped, a
+ * malformed or over-size value drops that field (the score triple drops as a
+ * unit, a malformed `by` drops to the word only), and none of it is ever a
+ * reason to drop the RESULT.
+ */
+export const KNOWLEDGE_RETRIEVERS = ['lexical', 'semantic'] as const;
+export type KnowledgeRetriever = typeof KNOWLEDGE_RETRIEVERS[number];
+export const KNOWLEDGE_SCORE_KINDS = ['kf-weighted-rrf', 'rank-agreement'] as const;
+export const KNOWLEDGE_AUTHORITY_CLASSES = ['canonical', 'wrap-up', 'human-authored', 'agent-derived'] as const;
+export type KnowledgeAuthorityClass = typeof KNOWLEDGE_AUTHORITY_CLASSES[number];
+/** The schema's bounds: a leg rank 1..1000, a best possible score in (0, 1000]. */
+export const KNOWLEDGE_LEG_RANK_MAX = 1000;
+export const KNOWLEDGE_SOURCE_SCORE_MAX = 1000;
+export const KNOWLEDGE_MATCH_STRENGTHS = ['strong', 'weak'] as const;
+export type KnowledgeMatchStrength = typeof KNOWLEDGE_MATCH_STRENGTHS[number];
+export const KNOWLEDGE_MATCH_RULES_MAX_ITEMS = 16;
+export const KNOWLEDGE_MATCH_RULE_MAX_LENGTH = 128;
+export const KNOWLEDGE_READING_LIST_MAX_ITEMS = 16;
+export const KNOWLEDGE_READING_ITEM_MAX_LENGTH = 64;
+export const KNOWLEDGE_READING_HINT_MAX_LENGTH = 256;
+export const KNOWLEDGE_READING_RERANKER_MAX_LENGTH = 64;
+export interface KnowledgeExplain {
+  retrievers: KnowledgeRetriever[];
+  legs?: Partial<Record<KnowledgeRetriever, number>>;
+  sourceScore?: number;
+  sourceScoreMax?: number;
+  scoreKind?: typeof KNOWLEDGE_SCORE_KINDS[number];
+}
+export interface ValidatedSuperseded {
+  by?: { ref: string; compartment: string; compartmentLabel?: string };
+}
+export interface KnowledgeMatch {
+  meaning?: number;
+  words: number;
+  strength?: KnowledgeMatchStrength;
+  wordScoreRaw?: number;
+  rules?: string[];
+}
+export interface KnowledgeReading {
+  kinds: string[];
+  rules: string[];
+  hint?: string;
+  reranker?: string;
+}
+
+function plainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** S9 `explain`: known keys only; malformed retrievers drop the field, a malformed part drops that part. */
+export function validateExplain(value: unknown): KnowledgeExplain | undefined {
+  if (!plainObject(value)) return undefined;
+  const named = value.retrievers;
+  if (!Array.isArray(named) || named.length > KNOWLEDGE_RETRIEVERS.length || new Set(named).size !== named.length
+    || !named.every((name) => (KNOWLEDGE_RETRIEVERS as readonly unknown[]).includes(name))) return undefined;
+  const explain: KnowledgeExplain = { retrievers: [...named as KnowledgeRetriever[]].sort() };
+  if (plainObject(value.legs)) {
+    const legs: Partial<Record<KnowledgeRetriever, number>> = {};
+    const entries = Object.entries(value.legs);
+    if (entries.every(([leg, rank]) => (KNOWLEDGE_RETRIEVERS as readonly string[]).includes(leg)
+      && Number.isInteger(rank) && (rank as number) >= 1 && (rank as number) <= KNOWLEDGE_LEG_RANK_MAX)) {
+      for (const leg of KNOWLEDGE_RETRIEVERS) if (value.legs[leg] !== undefined) legs[leg] = value.legs[leg] as number;
+      if (Object.keys(legs).length) explain.legs = legs;
+    }
+  }
+  const { sourceScore, sourceScoreMax, scoreKind } = value;
+  if (typeof sourceScore === 'number' && Number.isFinite(sourceScore) && sourceScore >= 0
+    && typeof sourceScoreMax === 'number' && Number.isFinite(sourceScoreMax) && sourceScoreMax > 0
+    && sourceScoreMax <= KNOWLEDGE_SOURCE_SCORE_MAX
+    && (KNOWLEDGE_SCORE_KINDS as readonly unknown[]).includes(scoreKind)) {
+    explain.sourceScore = sourceScore;
+    explain.sourceScoreMax = sourceScoreMax;
+    explain.scoreKind = scoreKind as KnowledgeExplain['scoreKind'];
+  }
+  return explain;
+}
+
+/** S9 `superseded`: the word survives a malformed `by`; a non-object is no marker at all. */
+export function validateSuperseded(value: unknown): ValidatedSuperseded | undefined {
+  if (!plainObject(value)) return undefined;
+  const by = value.by as { ref?: unknown; compartment?: { id?: unknown; label?: unknown } | null } | undefined;
+  if (!plainObject(by) || !validRef(by.ref) || !plainObject(by.compartment)
+    || typeof by.compartment.id !== 'string' || !OPAQUE_COMPARTMENT_PATTERN.test(by.compartment.id)
+    || (by.compartment.label !== undefined && (typeof by.compartment.label !== 'string' || Array.from(by.compartment.label).length > 128))) {
+    return {};
+  }
+  return { by: { ref: by.ref, compartment: by.compartment.id, ...(typeof by.compartment.label === 'string' ? { compartmentLabel: by.compartment.label } : {}) } };
+}
+
+function validBoundedString(value: unknown, maxCodePoints: number): value is string {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  const cp = Array.from(value).length;
+  return cp >= 1 && cp <= maxCodePoints;
+}
+
+function validBoundedStringArray(value: unknown, maxItems: number, maxCodePoints: number): value is string[] {
+  return Array.isArray(value)
+    && value.length <= maxItems
+    && value.every((item) => validBoundedString(item, maxCodePoints));
+}
+
+/** SR-S1/S3 `match`: known keys only; `words` (0..1) is required; malformed optional subfields drop on their own. */
+export function validateMatch(value: unknown): KnowledgeMatch | undefined {
+  if (!plainObject(value)) return undefined;
+  if (typeof value.words !== 'number' || !Number.isFinite(value.words) || value.words < 0 || value.words > 1) {
+    return undefined;
+  }
+  const match: KnowledgeMatch = { words: value.words };
+  if (typeof value.meaning === 'number' && Number.isFinite(value.meaning) && value.meaning >= 0 && value.meaning <= 1) {
+    match.meaning = value.meaning;
+  }
+  if ((KNOWLEDGE_MATCH_STRENGTHS as readonly unknown[]).includes(value.strength)) {
+    match.strength = value.strength as KnowledgeMatchStrength;
+  }
+  if (typeof value.wordScoreRaw === 'number' && Number.isFinite(value.wordScoreRaw)) {
+    match.wordScoreRaw = value.wordScoreRaw;
+  }
+  if (validBoundedStringArray(value.rules, KNOWLEDGE_MATCH_RULES_MAX_ITEMS, KNOWLEDGE_MATCH_RULE_MAX_LENGTH)) {
+    match.rules = [...value.rules];
+  }
+  return match;
+}
+
+/** SR-S2/S5 `reading`: known keys only; `kinds` and `rules` are required bounded string arrays; malformed optional subfields drop on their own. */
+export function validateReading(value: unknown): KnowledgeReading | undefined {
+  if (!plainObject(value)) return undefined;
+  if (!validBoundedStringArray(value.kinds, KNOWLEDGE_READING_LIST_MAX_ITEMS, KNOWLEDGE_READING_ITEM_MAX_LENGTH)
+    || !validBoundedStringArray(value.rules, KNOWLEDGE_READING_LIST_MAX_ITEMS, KNOWLEDGE_READING_ITEM_MAX_LENGTH)) {
+    return undefined;
+  }
+  const reading: KnowledgeReading = { kinds: [...value.kinds], rules: [...value.rules] };
+  if (validBoundedString(value.hint, KNOWLEDGE_READING_HINT_MAX_LENGTH)) {
+    reading.hint = value.hint;
+  }
+  if (validBoundedString(value.reranker, KNOWLEDGE_READING_RERANKER_MAX_LENGTH)) {
+    reading.reranker = value.reranker;
+  }
+  return reading;
+}
+
 export interface ValidatedKnowledgeResult {
   ref: string;
   title: string;
@@ -80,6 +234,13 @@ export interface ValidatedKnowledgeResult {
   score: number;
   updatedAt?: string;
   parentRef?: string;
+  originalRef?: string;
+  /** S9 (v2 only): see `validateExplain` / `validateSuperseded`. */
+  explain?: KnowledgeExplain;
+  authorityClass?: KnowledgeAuthorityClass;
+  superseded?: ValidatedSuperseded;
+  /** SR-S1/S3 (v2 only): see `validateMatch`. */
+  match?: KnowledgeMatch;
 }
 
 export interface ValidationInput {
@@ -98,6 +259,8 @@ export interface ValidationInput {
 
 export interface ValidationOutcome {
   results: ValidatedKnowledgeResult[];
+  /** SR-S2/S5 (v2 only): see `validateReading`. */
+  reading?: KnowledgeReading;
   /** At least one result was DROPPED for validity ⇒ `invalidResults`. */
   invalid: boolean;
   /** Results were dropped for VOLUME ⇒ `truncatedResults`. */
@@ -107,7 +270,8 @@ export interface ValidationOutcome {
 const PRINTABLE_ASCII = /^[\x20-\x7E]+$/;
 const FORBIDDEN_IN_REF = /[`<>]/;
 
-function validRef(value: unknown): value is string {
+/** §7.2's ref rule, the one place it is written (the note reads of knowledge views slice S2 ask it too). */
+export function validRef(value: unknown): value is string {
   return typeof value === 'string'
     && value.length > 0
     && value.length <= KNOWLEDGE_REF_MAX_LENGTH
@@ -149,11 +313,14 @@ export function validateSourceResults(input: ValidationInput): ValidationOutcome
     return { results: [], invalid: false, truncated: false };
   }
 
+  const reading = input.protocolVersion === 2
+    ? validateReading((raw as { reading?: unknown }).reading)
+    : undefined;
   const kinds = new Set(input.requestedKinds);
   const declared = new Set(input.declaredCompartments);
   const results: ValidatedKnowledgeResult[] = [];
   let invalidCount = 0;
-  let bytes = 0;
+  let bytes = reading ? Buffer.byteLength(JSON.stringify(reading), 'utf8') : 0;
   // Set only when a row was dropped for VOLUME — the cap or the byte budget —
   // with rows still remaining. That is the entire condition for
   // `truncatedResults`, and keeping it as one flag written at two places is
@@ -173,6 +340,15 @@ export function validateSourceResults(input: ValidationInput): ValidationOutcome
     if (!validRef(row.ref)) { invalidCount += 1; continue; }
     if (row.parentRef !== undefined && row.parentRef !== null && !validRef(row.parentRef)) {
       invalidCount += 1; continue;
+    }
+    if (row.original !== undefined && row.original !== null) {
+      const originalAllowed = input.protocolVersion === 2 && validRef(row.original) && (
+        row.category === 'relaybrain:document-text'
+        || (row.category === 'kf:attachment' && row.contentKind === 'docs' && /^kf:attachment\/(?:att|drv)_[a-z2-7]{26}$/.test(row.original as string))
+      );
+      if (!originalAllowed) {
+        invalidCount += 1; continue;
+      }
     }
     if (typeof row.title !== 'string') { invalidCount += 1; continue; }
     if (row.snippet !== undefined && row.snippet !== null && typeof row.snippet !== 'string') {
@@ -211,6 +387,11 @@ export function validateSourceResults(input: ValidationInput): ValidationOutcome
       ? snippetRaw
       : snippetRaw.slice(0, KNOWLEDGE_SNIPPET_MAX_LENGTH);
     const updatedAt = parseUpdatedAt(row.updatedAt);
+    const explain = input.protocolVersion === 2 ? validateExplain(row.explain) : undefined;
+    const authorityClass = input.protocolVersion === 2 && (KNOWLEDGE_AUTHORITY_CLASSES as readonly unknown[]).includes(row.authorityClass)
+      ? row.authorityClass as KnowledgeAuthorityClass : undefined;
+    const superseded = input.protocolVersion === 2 ? validateSuperseded(row.superseded) : undefined;
+    const match = input.protocolVersion === 2 ? validateMatch(row.match) : undefined;
 
     const validated: ValidatedKnowledgeResult = {
       ref: row.ref,
@@ -222,6 +403,11 @@ export function validateSourceResults(input: ValidationInput): ValidationOutcome
       score: clampScore(row.score),
       ...(updatedAt ? { updatedAt } : {}),
       ...(typeof row.parentRef === 'string' ? { parentRef: row.parentRef } : {}),
+      ...(typeof row.original === 'string' ? { originalRef: row.original } : {}),
+      ...(explain ? { explain } : {}),
+      ...(authorityClass ? { authorityClass } : {}),
+      ...(superseded ? { superseded } : {}),
+      ...(match ? { match } : {}),
     };
 
     // The whole-response byte budget. Exceeding it drops the REST of the
@@ -238,5 +424,5 @@ export function validateSourceResults(input: ValidationInput): ValidationOutcome
   // else sets it — so a response whose extra rows were all INVALID reports
   // `invalidResults` alone, and a response that hit the cap with valid rows
   // still waiting reports `truncatedResults`.
-  return { results, invalid: invalidCount > 0, truncated: stoppedForVolume };
+  return { results, ...(reading ? { reading } : {}), invalid: invalidCount > 0, truncated: stoppedForVolume };
 }

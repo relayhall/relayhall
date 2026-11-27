@@ -1,17 +1,17 @@
-"""CLI session mint — `relayhall agent mint` (RH-P3.AZ-S5; AUTHZ design
-4d961e37 §6.1a/§9.2: the canonical session-mint command, interactive
-step-up, the pack rendered once).
+"""CLI Agent mint - `relayhall agent mint` (AUTHZ design 4d961e37 §6/§9.3).
 
-Loaded the same way the sibling suites load the extensionless `relayhall`
-script; api() is replaced with a recording fake. What these pin:
- - the step-up call precedes the mint and binds (agent.mint, task);
- - the mint body carries the step-up token, scopes and label;
- - a step-up refusal exits non-zero WITHOUT any mint call (T7: no decide/
-   mint act ever leaves without its elevation token);
+The session arm (a person minting with a password step-up) left the CLI with
+the CLI step-up design (N3, ruling R8): its new key would go to the program
+that asked, so it is on the dashboard only, and the CLI takes no password. The
+bearer arm stays: with an `rh_` Connector credential the CLI files the mint on
+the ONE mint route, minted under a containing Warrant or filed as a request a
+person approves. What these pin:
+ - no step-up call ever, and no password flag;
+ - anything but an `rh_` credential is refused before anything is sent;
+ - the mint body carries the task, scopes, rules and label and no step-up;
  - the one-time secret and the §2.10 bootstrap line print exactly once;
    --brief-out writes the compiled Brief to a file instead of stdout;
- - REST/CLI parity: the CLI hits the SAME one mint route the REST and GUI
-   paths use (§9.2).
+ - a request filed for approval prints its id and how it is collected.
 """
 import importlib.machinery
 import importlib.util
@@ -42,7 +42,7 @@ cli = load_cli()
 class Args:
     def __init__(self, **kw):
         defaults = {"task": TASK_ID, "scope": ["tasks:read"], "rules": None,
-                    "label": None, "password": "hunter2", "brief_out": None, "json": False}
+                    "label": None, "brief_out": None, "json": False}
         defaults.update(kw)
         self.__dict__.update(defaults)
 
@@ -70,6 +70,7 @@ def api(monkeypatch):
         raise AssertionError(f"unexpected path {path}")
 
     monkeypatch.setattr(cli, "api", fake_api)
+    monkeypatch.setattr(cli, "get_token", lambda: "rh_dev_connector.secret")
     return calls
 
 
@@ -80,28 +81,34 @@ def run(args):
     return out.getvalue()
 
 
-def test_step_up_precedes_the_mint_and_binds_the_act(api):
-    run(Args())
-    assert api[0][:2] == ("POST", "/auth/step-up")
-    assert api[0][2]["action"] == "agent.mint"
-    assert api[0][2]["targetId"] == TASK_ID
-    assert api[1][:2] == ("POST", "/delegation/agent-mints")
-    assert api[1][2]["stepUpToken"] == "rhsu_cli_token"
-    assert api[1][2]["targetTaskId"] == TASK_ID
-    assert api[1][2]["requestedScopes"] == ["tasks:read"]
+def test_the_mint_is_one_call_without_a_step_up(api):
+    run(Args(label="worker"))
+    assert len(api) == 1
+    method, path, body = api[0]
+    assert (method, path) == ("POST", "/delegation/agent-mints")
+    assert body == {"targetTaskId": TASK_ID, "requestedScopes": ["tasks:read"], "label": "worker"}
 
 
-def test_step_up_refusal_exits_without_minting(monkeypatch):
-    calls = []
-
-    def refusing_api(method, path, data=None, **kw):
-        calls.append(path)
-        return {"success": False, "error": "Invalid password"}
-
-    monkeypatch.setattr(cli, "api", refusing_api)
-    with pytest.raises(SystemExit):
+def test_a_login_credential_is_refused_before_anything_is_sent(api, monkeypatch):
+    monkeypatch.setattr(cli, "get_token", lambda: "eyJ.session.jwt")
+    with pytest.raises(SystemExit) as refused:
         run(Args())
-    assert calls == ["/auth/step-up"]
+    assert refused.value.code == 3
+    assert api == []
+
+
+def test_a_request_filed_for_approval_prints_its_id(monkeypatch):
+    monkeypatch.setattr(cli, "get_token", lambda: "rh_dev_connector.secret")
+    monkeypatch.setattr(cli, "api", lambda method, path, data=None, **kw: {
+        "success": True, "path": "approval", "approval": {"id": "abababab-0000-4000-8000-000000000001"}})
+    output = run(Args())
+    assert "abababab-0000-4000-8000-000000000001" in output and "collect" in output
+
+
+def test_the_cli_source_has_no_session_mint_step_up():
+    source = CLI_PATH.read_text(encoding="utf-8")
+    mint = source.split("def cmd_agent_mint(args):")[1].split("\ndef ")[0]
+    assert "/auth/step-up" not in mint and "getpass" not in mint and "stepUpToken" not in mint
 
 
 def test_pack_prints_secret_bootstrap_and_brief_once(api):

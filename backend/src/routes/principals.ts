@@ -10,6 +10,7 @@ import type { PoolClient } from 'pg';
 import { AuthRequest } from '../middleware/auth';
 import {
   principalService, isMissingRelationError, PRINCIPAL_KINDS, type Principal, type PrincipalKind,
+  parsePrincipalPageQuery,
 } from '../services/PrincipalService';
 import { grantService, GrantError } from '../services/GrantService';
 import { credentialLifecycleService, CredentialLifecycleError } from '../services/CredentialLifecycleService';
@@ -31,12 +32,14 @@ import {
 import { homeGroupService, HomeGroupError } from '../services/HomeGroupService';
 import { sendApiError } from '../utils/apiErrors';
 import { RequestFaultError } from '../utils/httpErrors';
-import { delegableScopesForCaller } from '../utils/identityScopes';
+import { delegableScopes, delegableScopesForCaller } from '../utils/identityScopes';
+import { AGENT_EXCLUDED_SCOPES } from '../services/AgentMintService';
 import { localAdministratorHandle } from '../config/localAdministrator';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { boardEndpointFor, composeOnboardingPack } from '../utils/onboardingPack';
 // 653be44f: the own-chain read model behind My connections (§3.1).
-import { ownConnectorsService } from '../services/OwnConnectorsService';
+import { ownConnectorsService, ConnectorObjectCapError } from '../services/OwnConnectorsService';
+import { refuseHumanAct } from '../utils/humanActs';
 import { directoryCarriageService } from '../services/DirectoryCarriageService';
 import {
   compileSessionBrief, parseBriefInlineOptions, ReportReferenceLookupError,
@@ -49,6 +52,8 @@ import { ROOT_SCOPE } from '../utils/scopeMap';
 import { roleCatalogue } from '../utils/roleCatalogue';
 import { lensesFor } from '../utils/lenses';
 import { groupStewardService } from '../services/GroupStewardService';
+import { stepUpService, StepUpError, stepUpChallengeBody } from '../services/StepUpService';
+import { authorityEditExecutor, MainAppointmentError } from '../services/AuthorityEditExecutor';
 
 /** Authority of the calling identity — see utils/credentialAuthority.
  * Exported for the Access Explorer's directory projection (card 1e56dbef),
@@ -174,14 +179,55 @@ export function toApiPrincipal(p: {
   };
 }
 
-/** A human appoints or revokes Main only for their direct Service child.
- * This changes no credential scope or object selector. */
-router.post('/:id/owner-control', async (req: AuthRequest, res: Response): Promise<void> => {
+function checkStoredHumanOwnerSession(req: AuthRequest, res: Response): boolean {
   if (!isStoredLoginSessionKind(req.authMethod) || !req.sessionId || !req.principal
     || req.principal.kind !== 'human' || req.principal.parentPrincipalId) {
     res.status(403).json({ success: false, code: 'OWNER_SESSION_REQUIRED',
-      error: 'The owning human account must appoint its Main connector' }); return;
+      error: 'The owning human account must appoint its Main connector' }); return false;
   }
+  return true;
+}
+
+async function loadLockedOwnerAndConnector(
+  client: PoolClient,
+  req: AuthRequest,
+  res: Response,
+  requireActiveConnector: boolean,
+): Promise<{ human: any; connector: any } | null> {
+  const rows = await client.query(
+    `SELECT id, kind, handle, display_name, role, status, parent_principal_id,
+            legacy_identity, bound_task_id, source_tag, own_expression, owner_control_account_id
+       FROM principals
+      WHERE id=ANY($1::uuid[])
+      ORDER BY id FOR UPDATE`,
+    [[req.principal!.id, req.params.id]]);
+  const session = await client.query(
+    `SELECT id FROM auth_sessions WHERE id=$1 AND principal_id=$2
+     AND revoked_at IS NULL AND expires_at > clock_timestamp()
+     AND last_seen_at > clock_timestamp() - ($3::double precision * interval '1 millisecond')`,
+    [req.sessionId, req.principal!.id, sessionIdleMs()]);
+  if (session.rows.length !== 1) {
+    await client.query('ROLLBACK');
+    res.status(403).json({ success: false, code: 'OWNER_SESSION_REQUIRED',
+      error: 'A current owner session is required' }); return null;
+  }
+  const human = rows.rows.find(row => row.id === req.principal!.id);
+  const connector = rows.rows.find(row => row.id === req.params.id);
+  if (!human || human.kind !== 'human' || human.status !== 'active' || human.parent_principal_id
+    || human.legacy_identity || !connector || connector.kind !== 'service'
+    || connector.parent_principal_id !== human.id || connector.legacy_identity || connector.bound_task_id
+    || requireActiveConnector && connector.status !== 'active') {
+    await client.query('ROLLBACK');
+    res.status(403).json({ success: false, code: 'OWN_CONNECTOR_REQUIRED',
+      error: 'Only a direct Service connector of this account can hold owner control' }); return null;
+  }
+  return { human, connector };
+}
+
+/** A human appoints or revokes Main only for their direct Service child.
+ * This changes no credential scope or object selector. */
+router.post('/:id/owner-control', async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!checkStoredHumanOwnerSession(req, res)) return;
   if (typeof req.body?.enabled !== 'boolean' || typeof req.body?.reason !== 'string'
     || !req.body.reason.trim() || req.body.reason.length > 2000
     || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.id)) {
@@ -191,45 +237,302 @@ router.post('/:id/owner-control', async (req: AuthRequest, res: Response): Promi
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const rows = await client.query(
-      'SELECT id, kind, status, parent_principal_id, legacy_identity, bound_task_id FROM principals WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE',
-      [[req.principal.id, req.params.id]]);
-    const session = await client.query(
-      `SELECT id FROM auth_sessions WHERE id=$1 AND principal_id=$2
-       AND revoked_at IS NULL AND expires_at > clock_timestamp()
-       AND last_seen_at > clock_timestamp() - ($3::double precision * interval '1 millisecond')`,
-      [req.sessionId, req.principal.id, sessionIdleMs()]);
-    if (session.rows.length !== 1) {
+    const loaded = await loadLockedOwnerAndConnector(client, req, res, Boolean(req.body.enabled));
+    if (!loaded) return;
+    const { human, connector } = loaded;
+    if (req.body.enabled && await principalService.hasAnyOauthOrigin(client, connector)) {
       await client.query('ROLLBACK');
-      res.status(403).json({ success: false, code: 'OWNER_SESSION_REQUIRED',
-        error: 'A current owner session is required' }); return;
+      await auditService.record({
+        action: 'principal.owner_control',
+        actor: auditActorFromRequest(req),
+        outcome: 'denied',
+        resourceType: 'principal',
+        resourceId: connector.id,
+        metadata: {
+          accountPrincipalId: human.id,
+          enabled: true,
+          refusal: 'OAUTH_MAIN_TRANSITION_REQUIRED',
+          chain: await auditChainFor(pool, connector.id),
+        },
+      }).catch(() => undefined);
+      res.status(409).json({
+        success: false,
+        code: 'OAUTH_MAIN_TRANSITION_REQUIRED',
+        error: 'An OAuth-provisioned Connector requires the OAuth Main transition review before it can derive from your Account',
+        message: 'An OAuth-provisioned Connector requires the OAuth Main transition review before it can derive from your Account',
+      });
+      return;
     }
-    const human = rows.rows.find(row => row.id === req.principal!.id);
-    const connector = rows.rows.find(row => row.id === req.params.id);
-    if (!human || human.kind !== 'human' || human.status !== 'active' || human.parent_principal_id
-      || human.legacy_identity || !connector || connector.kind !== 'service'
-      || connector.parent_principal_id !== human.id || connector.legacy_identity || connector.bound_task_id
-      || req.body.enabled && connector.status !== 'active') {
-      await client.query('ROLLBACK');
-      res.status(403).json({ success: false, code: 'OWN_CONNECTOR_REQUIRED',
-        error: 'Only a direct Service connector of this account can hold owner control' }); return;
-    }
-    await client.query('UPDATE principals SET owner_control_account_id=$2 WHERE id=$1',
-      [connector.id, req.body.enabled ? human.id : null]);
-    await auditService.record({ action: 'principal.owner_control', actor: auditActorFromRequest(req),
-      resourceType: 'principal', resourceId: connector.id,
-      metadata: { accountPrincipalId: human.id, enabled: req.body.enabled, reason: req.body.reason.trim() } }, client);
+    const stepUp = req.body.enabled
+      ? await stepUpService.consume(client, {
+          token: typeof req.body?.stepUpToken === 'string' ? req.body.stepUpToken : '',
+          principalId: human.id,
+          action: 'principal.owner_control',
+          targetId: connector.id,
+        })
+      : null;
+    // Section 8.3: the one core the identity.main_appointment approval runs too.
+    const { seeded } = await authorityEditExecutor.writeMainAppointmentWithin(client, {
+      human, connector, enabled: Boolean(req.body.enabled), reason: req.body.reason.trim(),
+      actor: auditActorFromRequest(req), stepUp: stepUp ? { tokenId: stepUp.tokenId, method: stepUp.method } : null,
+    });
     await client.query('COMMIT');
-    res.json({ success: true, connectorId: connector.id, ownerControlAccountId: req.body.enabled ? human.id : null });
+    principalService.clearCacheForTests();
+    res.json({
+      success: true,
+      connectorId: connector.id,
+      ownerControlAccountId: req.body.enabled ? human.id : null,
+      ...(seeded ? { seededCredentials: seeded } : {}),
+    });
   } catch (error) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (error instanceof MainAppointmentError) {
+      res.status(error.status).json({
+        success: false,
+        code: error.code,
+        error: error.message,
+        message: error.message,
+      });
+      return;
+    }
+    if (error instanceof StepUpError) {
+      await auditService.record({
+        action: 'principal.owner_control',
+        actor: auditActorFromRequest(req),
+        outcome: 'denied',
+        resourceType: 'principal',
+        resourceId: req.params.id,
+        metadata: {
+          accountPrincipalId: req.principal!.id,
+          enabled: req.body.enabled,
+          refusal: error.code,
+          chain: await auditChainFor(pool, req.params.id),
+        },
+      }).catch(() => undefined);
+      res.status(error.status).json({
+        success: false,
+        error: 'Forbidden',
+        code: error.code,
+        message: error.message,
+        ...stepUpChallengeBody(error),
+      });
+      return;
+    }
     const errorId = logCaughtFailure('[Owner control] Appointment failed:', error);
     res.status(500).json({ success: false, code: 'OWNER_CONTROL_FAILED', error: 'The Main appointment could not be updated', errorId });
   } finally { client.release(); }
 });
 
+// GET /principals/:id/owner-control/oauth-transition — read the OAuth Main transition review snapshot (§3.3, E199, E200, E714).
+router.get('/:id/owner-control/oauth-transition', async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!checkStoredHumanOwnerSession(req, res)) return;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.id)) {
+    res.status(400).json({ success: false, code: 'OWNER_CONTROL_INPUT_REQUIRED',
+      error: 'A valid connector UUID is required' }); return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const loaded = await loadLockedOwnerAndConnector(client, req, res, true);
+    if (!loaded) return;
+    const { human, connector } = loaded;
+    if (!(await principalService.hasAnyOauthOrigin(client, connector))) {
+      await client.query('ROLLBACK');
+      res.status(409).json({
+        success: false,
+        code: 'OAUTH_CONNECTOR_REQUIRED',
+        error: 'Only an OAuth-provisioned Connector uses the OAuth Main transition',
+        message: 'Only an OAuth-provisioned Connector uses the OAuth Main transition',
+      });
+      return;
+    }
+    const review = await principalService.buildOauthTransitionReview(client, human, connector, false);
+    await client.query('COMMIT');
+    res.json({
+      success: true,
+      ...review,
+    });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    const errorId = logCaughtFailure('[OAuth Main transition] Review read failed:', error);
+    res.status(500).json({ success: false, code: 'OAUTH_MAIN_TRANSITION_READ_FAILED', error: 'The OAuth Main transition review could not be loaded', errorId });
+  } finally { client.release(); }
+});
+
+// POST /principals/:id/owner-control/oauth-transition — approve the OAuth Main transition with step-up (§3.3, E199, E200, E714).
+router.post('/:id/owner-control/oauth-transition', async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!checkStoredHumanOwnerSession(req, res)) return;
+  if (typeof req.body?.reviewToken !== 'string' || !req.body.reviewToken.trim()
+    || typeof req.body?.reason !== 'string' || !req.body.reason.trim() || req.body.reason.length > 2000
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.id)) {
+    res.status(400).json({ success: false, code: 'OWNER_CONTROL_INPUT_REQUIRED',
+      error: 'A connector ID, reviewToken and reason are required' }); return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const loaded = await loadLockedOwnerAndConnector(client, req, res, true);
+    if (!loaded) return;
+    const { human, connector } = loaded;
+    if (!(await principalService.hasAnyOauthOrigin(client, connector))) {
+      await client.query('ROLLBACK');
+      res.status(409).json({
+        success: false,
+        code: 'OAUTH_CONNECTOR_REQUIRED',
+        error: 'Only an OAuth-provisioned Connector uses the OAuth Main transition',
+        message: 'Only an OAuth-provisioned Connector uses the OAuth Main transition',
+      });
+      return;
+    }
+    const review = await principalService.buildOauthTransitionReview(client, human, connector, true);
+    if (req.body.reviewToken.trim() !== review.reviewToken) {
+      await client.query('ROLLBACK');
+      await auditService.record({
+        action: 'principal.oauth_main_transition',
+        actor: auditActorFromRequest(req),
+        outcome: 'denied',
+        resourceType: 'principal',
+        resourceId: connector.id,
+        metadata: {
+          accountPrincipalId: human.id,
+          refusal: 'OAUTH_MAIN_TRANSITION_STALE',
+          chain: await auditChainFor(pool, connector.id),
+        },
+      }).catch(() => undefined);
+      res.status(409).json({
+        success: false,
+        code: 'OAUTH_MAIN_TRANSITION_STALE',
+        error: 'The Connector credentials or Account role changed since you opened this review; reload the review and try again',
+        message: 'The Connector credentials or Account role changed since you opened this review; reload the review and try again',
+      });
+      return;
+    }
+    const stepUp = await stepUpService.consume(client, {
+      token: typeof req.body?.stepUpToken === 'string' ? req.body.stepUpToken : '',
+      principalId: human.id,
+      action: 'principal.oauth_main_transition',
+      targetId: connector.id,
+    });
+    await client.query(
+      'UPDATE principals SET owner_control_account_id = $2 WHERE id = $1',
+      [connector.id, human.id],
+    );
+    await client.query(
+      `UPDATE oauth_main_transitions
+          SET withdrawn_at = clock_timestamp(),
+              withdrawn_reason = 'superseded by new OAuth Main transition'
+        WHERE connector_principal_id = $1
+          AND withdrawn_at IS NULL`,
+      [connector.id],
+    );
+    const insertedRes = await client.query(
+      `INSERT INTO oauth_main_transitions (
+         connector_principal_id,
+         account_principal_id,
+         client_id,
+         consent_snapshot,
+         credential_ids_at_approval,
+         narrowed_scopes,
+         approved_by,
+         step_up_token_id
+       ) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7, $8)
+       RETURNING *`,
+      [
+        connector.id,
+        human.id,
+        review.clientId,
+        JSON.stringify(review.consentSnapshot),
+        JSON.stringify(review.credentialIdsAtApproval),
+        JSON.stringify(review.narrowedScopes),
+        human.id,
+        stepUp.tokenId,
+      ],
+    );
+    const inserted = insertedRes.rows[0];
+    // Review 4.1 / E717: the transition appoints a Main, so the Connector's
+    // existing non-mcp keys are seeded to their stored list in this same
+    // transaction, by the helper every appointment door uses (OAuth-issued
+    // tokens are governed by the receipt and are not seeded). The review the
+    // owner approved already showed each key after this seed.
+    const seeded = await authorityEditExecutor.seedMainConnectorCredentials(client, connector.id, {
+      seed: 'E717', actor: auditActorFromRequest(req),
+    });
+    await auditService.record({
+      action: 'principal.oauth_main_transition',
+      actor: auditActorFromRequest(req),
+      resourceType: 'principal',
+      resourceId: connector.id,
+      metadata: {
+        transitionId: String(inserted.id),
+        accountPrincipalId: human.id,
+        connectorPrincipalId: connector.id,
+        clientId: review.clientId,
+        consentSnapshot: review.consentSnapshot,
+        credentialIdsAtApproval: review.credentialIdsAtApproval,
+        narrowedScopes: review.narrowedScopes,
+        resultingScopes: review.resultingScopes,
+        reason: req.body.reason.trim(),
+        stepUpTokenId: stepUp.tokenId,
+        stepUpMethod: stepUp.method,
+        seededCredentialIds: seeded.filter((entry) => entry.updated).map((entry) => entry.credentialId),
+        chain: await auditChainFor(client, connector.id),
+      },
+    }, client);
+    await client.query('COMMIT');
+    principalService.clearCacheForTests();
+    res.json({
+      success: true,
+      connectorId: connector.id,
+      ownerControlAccountId: human.id,
+      seededCredentials: seeded,
+      transition: {
+        id: String(inserted.id),
+        connectorPrincipalId: String(inserted.connector_principal_id),
+        accountPrincipalId: String(inserted.account_principal_id),
+        clientId: String(inserted.client_id),
+        consentSnapshot: review.consentSnapshot,
+        credentialIdsAtApproval: review.credentialIdsAtApproval,
+        narrowedScopes: review.narrowedScopes,
+        approvedBy: String(inserted.approved_by),
+        stepUpTokenId: String(inserted.step_up_token_id),
+        approvedAt: new Date(inserted.approved_at).toISOString(),
+        withdrawnAt: null,
+        withdrawnReason: null,
+      },
+      review,
+    });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (error instanceof StepUpError) {
+      await auditService.record({
+        action: 'principal.oauth_main_transition',
+        actor: auditActorFromRequest(req),
+        outcome: 'denied',
+        resourceType: 'principal',
+        resourceId: req.params.id,
+        metadata: {
+          accountPrincipalId: req.principal!.id,
+          refusal: error.code,
+          chain: await auditChainFor(pool, req.params.id),
+        },
+      }).catch(() => undefined);
+      res.status(error.status).json({
+        success: false,
+        error: 'Forbidden',
+        code: error.code,
+        message: error.message,
+        ...stepUpChallengeBody(error),
+      });
+      return;
+    }
+    const errorId = logCaughtFailure('[OAuth Main transition] Approval failed:', error);
+    res.status(500).json({ success: false, code: 'OAUTH_MAIN_TRANSITION_FAILED', error: 'The OAuth Main transition could not be completed', errorId });
+  } finally { client.release(); }
+});
+
 // GET /principals — list configured principals. Hidden compatibility rows are
-// available only to callers with management authority.
+// available only to callers with management authority. `limit` (1-200),
+// `offset` or `cursor` read one page (see below).
 router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const includeHidden = req.query.includeHidden === 'true' || req.query.includeHidden === '1';
@@ -245,6 +548,20 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
         return;
       }
       kind = requestedKind as PrincipalKind;
+    }
+    // Card 419b1909 (subtask 2085330): `limit`, `offset` and `cursor` are
+    // additive. Without them the answer is the legacy unbounded list; with
+    // any, it is ONE page in the `GET /grants` envelope, read under the same
+    // visibility filter as the list (paging runs after it, in SQL).
+    const paging = parsePrincipalPageQuery(req.query as Record<string, unknown>);
+    if (!paging.ok) {
+      sendApiError(res, 400, 'INVALID_QUERY_VALUE', paging.refusal.message, undefined, { field: paging.refusal.field });
+      return;
+    }
+    if (paging.page) {
+      const paged = await principalService.pagePrincipals(includeHidden, kind, paging.page);
+      res.json({ success: true, principals: paged.principals.map(toApiPrincipal), pagination: paged.pagination });
+      return;
     }
     const principals = await principalService.listPrincipals(includeHidden, kind);
     res.json({ success: true, principals: principals.map(toApiPrincipal) });
@@ -298,17 +615,33 @@ router.get('/me', async (req: AuthRequest, res: Response): Promise<void> => {
   // menu resolved — so its presence IS the statement that this answer is
   // degraded, rather than a comment claiming it might be.
   let settingsSurfacesErrorId: string | null = null;
-  try {
-    settingsSurfaces = await accessSurfaceService.settingsSurfaces({
-      principalId: req.principal.id,
-      authMethod: req.authMethod,
-      // The ROUTE STAGE's own decision, asked of the same service the stage
-      // asks — never re-derived from `scopes.includes('root')` here.
-      rootAuthorized: authorizationService.authorizeRoute(actorFromRequest(req), ROOT_SCOPE).allowed,
-    });
-  } catch (e) {
-    settingsSurfacesErrorId = logCaughtFailure('[Principals API] settings-surface menu not resolved:', e);
+  if (req.authMethod !== 'gateway_obo') {
+    try {
+      settingsSurfaces = await accessSurfaceService.settingsSurfaces({
+        principalId: req.principal.id,
+        authMethod: req.authMethod,
+        // The ROUTE STAGE's own decision, asked of the same service the stage
+        // asks — never re-derived from `scopes.includes('root')` here.
+        rootAuthorized: authorizationService.authorizeRoute(actorFromRequest(req), ROOT_SCOPE).allowed,
+      });
+    } catch (e) {
+      settingsSurfacesErrorId = logCaughtFailure('[Principals API] settings-surface menu not resolved:', e);
+    }
   }
+
+  const sessionDelegable = delegableScopes(req.scopes);
+  const authority = req.credentialAuthority
+    ? req.credentialAuthority
+    : {
+        source: (isLoginSessionKind(req.authMethod) || req.principal.kind === 'human' ? 'account-role' : 'credential') as 'account-role' | 'credential',
+        accountPrincipalId: req.principal.kind === 'human' ? req.principal.id : (req.principal.parentPrincipalId ?? null),
+        accountRole: req.principal.role ?? null,
+        narrowedScopes: [] as string[],
+        storedScopes: Array.isArray(req.scopes) && !isLoginSessionKind(req.authMethod) ? [...req.scopes] : [],
+        ownerControl: req.principal.kind === 'human',
+        oauthMainTransition: false,
+        mintCeiling: sessionDelegable.filter((s) => !s.endsWith(':admin') && !AGENT_EXCLUDED_SCOPES.has(s)),
+      };
 
   res.json({
     settingsSurfaces,
@@ -316,6 +649,7 @@ router.get('/me', async (req: AuthRequest, res: Response): Promise<void> => {
     success: true,
     principal: toApiPrincipal(req.principal),
     scopes: req.scopes ?? null,
+    authority,
     // Card 6e25ae48. `scopes` is what this caller may REACH; this is what it
     // may hand to a bearer credential, and for an administrator the two differ
     // by the whole flow: `root` is reachable and never delegable. Answered by
@@ -327,7 +661,7 @@ router.get('/me', async (req: AuthRequest, res: Response): Promise<void> => {
     // and neither issuance surface will take one that does not hold `root`. A
     // field naming what a caller may delegate must be empty when the answer is
     // nothing — see `utils/identityScopes.delegableScopesForCaller`.
-    delegableScopes: delegableScopesForCaller(req.authMethod, req.scopes),
+    delegableScopes: req.authMethod === 'gateway_obo' ? [] : delegableScopesForCaller(req.authMethod, req.scopes),
   });
 });
 
@@ -417,6 +751,14 @@ router.post('/me/brief', async (req: AuthRequest, res: Response): Promise<void> 
           scopes: Array.isArray(req.scopes) ? req.scopes : [],
           transport: String(found.credential.transport ?? 'any'),
           expiresAt: found.credential.expiresAt ? String(found.credential.expiresAt) : null,
+          ...(req.credentialAuthority
+            ? {
+                scopeSource: req.credentialAuthority.source,
+                narrowedScopes: req.credentialAuthority.narrowedScopes,
+                storedScopes: req.credentialAuthority.storedScopes,
+                accountRole: req.credentialAuthority.accountRole,
+              }
+            : {}),
         },
       },
       {
@@ -708,6 +1050,120 @@ router.get('/me/connectors', async (req: AuthRequest, res: Response): Promise<vo
 // transition) and every parentless service Account still carrying the
 // 'LEGACY - pending owner review' purpose backfill, with live-credential
 // counts so the owner can sequence the replacement work.
+/**
+ * PATCH /principals/me/connectors/:id -- set or change own_expression.objects on
+ * the caller's own active, direct non-Main Connector (D1 Option A2, card 33329326, E945).
+ */
+router.patch('/me/connectors/:id', async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!isStoredLoginSessionKind(req.authMethod) || !req.sessionId || !req.principal
+    || req.principal.kind !== 'human' || req.principal.parentPrincipalId) {
+    refuseHumanAct(req, res, 'CN1', {
+      status: 403,
+      code: 'OWNER_SESSION_REQUIRED',
+      error: 'A current stored login session of the owning human Account is required to edit Connector object access',
+    });
+    return;
+  }
+  if (!PRINCIPAL_ID_PATTERN.test(req.params.id)) {
+    sendApiError(res, 400, 'INVALID_PRINCIPAL_ID', 'connector id must be a full UUID');
+    return;
+  }
+  const connectorId = req.params.id.toLowerCase();
+  const humanPrincipalId = req.principal.id;
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    sendApiError(res, 422, 'INVALID_OBJECT_CAP', 'Request body must be a JSON object with objects');
+    return;
+  }
+  const unknownFields = Object.keys(req.body).filter((k) => !['objects', 'reason', 'stepUpToken'].includes(k));
+  if (unknownFields.length > 0 || !('objects' in req.body)) {
+    sendApiError(res, 422, 'INVALID_OBJECT_CAP',
+      unknownFields.length > 0
+        ? `Unknown field(s): ${unknownFields.join(', ')}`
+        : 'objects is required');
+    return;
+  }
+  const reason = typeof req.body.reason === 'string' ? req.body.reason.trim() : '';
+  const stepUpToken = typeof req.body.stepUpToken === 'string' ? req.body.stepUpToken : null;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const session = await client.query(
+      `SELECT id FROM auth_sessions WHERE id = $1 AND principal_id = $2
+        AND revoked_at IS NULL AND expires_at > clock_timestamp()
+        AND last_seen_at > clock_timestamp() - ($3::double precision * interval '1 millisecond')`,
+      [req.sessionId, humanPrincipalId, sessionIdleMs()],
+    );
+    if (session.rows.length !== 1) {
+      await client.query('ROLLBACK');
+      res.status(403).json({ success: false, code: 'OWNER_SESSION_REQUIRED', error: 'A current owner session is required' });
+      return;
+    }
+    const { human, connector } = await ownConnectorsService.loadLockedOwnerAndConnectorForObjectCap(
+      client,
+      humanPrincipalId,
+      connectorId,
+    );
+    const result = await ownConnectorsService.updateConnectorObjectCapWithin(client, {
+      human,
+      connector,
+      rawObjects: req.body.objects,
+      reason,
+      stepUp: { kind: 'token', token: stepUpToken },
+      actor: auditActorFromRequest(req),
+    });
+    await client.query('COMMIT');
+    principalService.invalidatePrincipals([result.connectorId]);
+    res.json({ success: true, ...result });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (error instanceof StepUpError) {
+      await auditService.record({
+        action: 'connector.object_cap.edit',
+        actor: auditActorFromRequest(req),
+        outcome: 'denied',
+        resourceType: 'principal',
+        resourceId: connectorId,
+        metadata: { accountPrincipalId: humanPrincipalId, refusal: error.code, chain: await auditChainFor(pool, connectorId) },
+      }).catch(() => undefined);
+      res.status(error.status).json({
+        success: false,
+        error: 'Forbidden',
+        code: error.code,
+        message: error.message,
+        ...stepUpChallengeBody(error),
+      });
+      return;
+    }
+    if (error instanceof ConnectorObjectCapError) {
+      await auditService.record({
+        action: 'connector.object_cap.edit',
+        actor: auditActorFromRequest(req),
+        outcome: 'denied',
+        resourceType: 'principal',
+        resourceId: connectorId,
+        metadata: { accountPrincipalId: humanPrincipalId, refusal: error.code, chain: await auditChainFor(pool, connectorId) },
+      }).catch(() => undefined);
+      res.status(error.status).json({
+        success: false,
+        error: error.status === 403 ? 'Forbidden' : error.status === 409 ? 'Conflict' : 'Unprocessable Entity',
+        code: error.code,
+        message: error.message,
+        ...(error.field ? { field: error.field } : {}),
+      });
+      return;
+    }
+    const errorId = logCaughtFailure('[Principals API] connector object cap update failed:', error);
+    res.status(500).json({
+      success: false,
+      code: 'CONNECTOR_OBJECT_CAP_FAILED',
+      error: 'The Connector object access update could not be completed',
+      errorId,
+    });
+  } finally {
+    client.release();
+  }
+});
+
 router.get('/remediation-queue', async (_req: AuthRequest, res: Response): Promise<void> => {
   try {
     // AZ-30 / AZ-A4 clause 2 (RH-P5.SSO.W4): the deprovision-detected flag is

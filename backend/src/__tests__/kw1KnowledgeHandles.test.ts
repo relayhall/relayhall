@@ -182,8 +182,14 @@ describe('item 3 — the handle is confidential, bound, pinned and integrity-pro
 
     const executor = readShippedSource('services/KnowledgeGetExecutor.ts');
     expect(executor).toContain('[payload.s]');
-    // The route forwards no source of its own.
-    expect(readShippedSource('routes/knowledge.ts')).not.toContain('req.query.source');
+    // The route forwards no source of its own. (Knowledge views slice S4: the note LIST route, which addresses a
+    // source and no note, is the one knowledge read that takes a source id; the handle-addressed reads take none.)
+    const routes = readShippedSource('routes/knowledge.ts');
+    const handleReads = routes.slice(routes.indexOf("knowledgeContentsRouter.get('/'"), routes.indexOf('export const knowledgeNotesRouter'));
+    expect(handleReads).toContain("knowledgeContentsRouter.get('/links'");
+    expect(handleReads).not.toContain('req.query.source');
+    expect(routes.split('req.query.source').length - 1).toBe(1);
+    expect(routes.slice(routes.indexOf('export const knowledgeNotesRouter'))).toContain('sourceId: req.query.sourceId');
   });
 
   it('INTEGRITY-PROTECTED: a tampered handle is refused, and nothing is dialed', async () => {

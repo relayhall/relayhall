@@ -71,10 +71,11 @@ describe('link-only: no menu names either page', () => {
 
   test('the Settings entries are exactly what main shipped', () => {
     expect(settingsNavEntries.map((entry) => entry.path)).toEqual([
-      '/settings/plugins', '/settings/preferences', '/settings/connections', '/settings/access-manager',
-      '/settings/access', '/settings/principals', '/settings/appearance',
-      // Card 08792425 (member N6): the Services page, where knowledge sources register.
-      '/settings/services',
+      // Card 94e78d19 (slice ADM-S3): the Access manager's personal half is
+      // Agents and warrants.
+      '/settings/plugins', '/settings/preferences', '/settings/connections', '/settings/agents',
+      // Card 94e78d19 (slice ADM-S2): Access grants, Identities, Appearance and
+      // Services (card 08792425) moved to the Administration area.
     ]);
   });
 

@@ -34,6 +34,7 @@ import { telemetrySessionReference } from '../utils/telemetryPepper';
  * than silent (§4.5).
  */
 import {
+  TELEMETRY_CORRELATION_MAX_TASK_IDS,
   TELEMETRY_ENVELOPE_KIND_TO_EVENT_KIND,
   type TelemetryEnvelope,
   type TelemetryPolicyTier,
@@ -43,7 +44,7 @@ import {
   TELEMETRY_PSEUDONYM_DOMAINS,
 } from '../utils/telemetryPepper';
 import {
-  EXCEPTION_TYPE_RE, PRODUCT_RE, TELEMETRY_FINISH_REASONS,
+  CANONICAL_TASK_ID_RE, EXCEPTION_TYPE_RE, PRODUCT_RE, TELEMETRY_FINISH_REASONS,
 } from '../utils/telemetryEnvelopeValidator';
 
 /** Bumped whenever the redaction RULES change; stored on every row. */
@@ -72,6 +73,25 @@ export interface TelemetryRedactionCounts {
   fieldsDropped: number;
 }
 
+/**
+ * The correlation block as Tier 0 stores it: W3C trace ids raw, every opaque
+ * source id a pseudonym, and — from 1.2 — `task_ids`, the canonical Task UUIDs
+ * the attribution gate admitted for this writer BEFORE the policy ran (board
+ * identifiers the writer may already name, so they are kept raw).
+ */
+export interface TelemetryTier0Correlation {
+  trace_id?: string;
+  span_id?: string;
+  parent_span_id?: string;
+  conversation_id?: string;
+  session_id?: string;
+  attempt_id?: string;
+  request_id?: string;
+  tool_call_id?: string;
+  parent_session_id?: string;
+  task_ids?: string[];
+}
+
 export interface TelemetryTier0Record {
   schema_version: string;
   event_id: string | null;
@@ -98,7 +118,7 @@ export interface TelemetryTier0Record {
      */
     raw_ref: string | null;
   };
-  correlation: Record<string, string>;
+  correlation: TelemetryTier0Correlation;
   model: Record<string, string>;
   usage: Record<string, unknown>;
   timing: Record<string, number>;
@@ -157,6 +177,9 @@ const TELEMETRY_OUTCOME_STATUSES_TIER0: readonly string[] =
   ['ok', 'error', 'throttled', 'blocked', 'cancelled', 'unknown'];
 const TELEMETRY_MODEL_OPERATIONS_TIER0: readonly string[] =
   ['chat', 'responses', 'embedding', 'rerank', 'image', 'audio', 'other'];
+/** 1.1 (slice S-D1): the closed reasoning-effort list, checked by value here too. */
+export const TELEMETRY_REASONING_EFFORTS_TIER0: readonly string[] =
+  ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const TELEMETRY_MECHANISMS_TIER0: readonly string[] = ['push', 'pull', 'scrape'];
 const TELEMETRY_PHASES_TIER0: readonly string[] =
   ['started', 'running', 'waiting', 'completed', 'failed', 'cancelled', 'unknown'];
@@ -273,12 +296,19 @@ const CORRELATION_RETAINED = ['trace_id', 'span_id', 'parent_span_id'] as const;
  * being compared. Reconciling a raw id against a pseudonym matches nothing,
  * silently.
  */
-const CORRELATION_PSEUDONYMIZED: ReadonlyArray<readonly [string, keyof typeof TELEMETRY_PSEUDONYM_DOMAINS]> = [
+const CORRELATION_PSEUDONYMIZED: ReadonlyArray<readonly [
+  Exclude<keyof TelemetryTier0Correlation, 'task_ids'>, keyof typeof TELEMETRY_PSEUDONYM_DOMAINS,
+]> = [
   ['conversation_id', 'sessionRef'],
   ['session_id', 'sessionRef'],
   ['attempt_id', 'sessionRef'],
   ['request_id', 'reconciliationId'],
   ['tool_call_id', 'toolCallId'],
+  // 1.2 (design v3 section 2.4, TQ2 A): the parent session's source-side id,
+  // in the SESSION domain under the same `product|value` seed, so it equals the
+  // parent session's own `session_ref` and a /swarm tree can be joined without
+  // the raw id ever being stored.
+  ['parent_session_id', 'sessionRef'],
 ] as const;
 
 const USAGE_NUMERIC_KEYS = [
@@ -325,10 +355,9 @@ const HUMAN_IDENTITY_KEYS = ['user_id'] as const;
  * all.** `outcome.error_type` (a validated class name) remains Tier-0
  * operational metadata and is stored; `outcome.error_fingerprint` and
  * `outcome.error_frames` are REFUSED at the validator so no caller can believe
- * either is being honoured. The fingerprint returns in **TW2**, where
- * OpenClaw/Hermes is first-party software whose runtime can supply exception
- * type and frame structure the reporter did not choose — a trusted capture
- * path, which is exactly what §6.1 assumes and TW1a lacks.
+ * either is being honoured. Under owner ruling **TEL-A1** (`E943` `Q4` Option A),
+ * `outcome.error_fingerprint` is permanently withdrawn on the board rather than
+ * deferred to a later wave because the board never operates a trusted capture path.
  *
  * Nothing in TW1a's acceptance depends on it: design criterion 4 is a
  * Tier-0-only deployment rendering chip, timeline, rollups and coverage view
@@ -416,7 +445,7 @@ function applyTier0(envelope: TelemetryEnvelope, options: TelemetryPolicyOptions
     return value;
   };
 
-  const correlation: Record<string, string> = {};
+  const correlation: TelemetryTier0Correlation = {};
   for (const key of CORRELATION_RETAINED) {
     const kept = retainString(envelope.correlation?.[key], TRACE_ID_RE);
     if (kept !== null) correlation[key] = kept;
@@ -428,6 +457,19 @@ function applyTier0(envelope: TelemetryEnvelope, options: TelemetryPolicyOptions
     );
     if (kept !== null) correlation[key] = kept;
   }
+  // 1.2: canonical Task UUIDs only, de-duplicated, bounded. The store has
+  // already cut the list to what the attribution gate admits for this writer;
+  // anything that is not a canonical UUID is dropped and counted here as well,
+  // so the engine never relies on a caller having validated.
+  const taskIdsIn = envelope.correlation?.task_ids;
+  if (Array.isArray(taskIdsIn)) {
+    const kept = [...new Set(taskIdsIn.filter(
+      (id): id is string => typeof id === 'string' && CANONICAL_TASK_ID_RE.test(id)))]
+      .slice(0, TELEMETRY_CORRELATION_MAX_TASK_IDS);
+    counts.fieldsDropped += taskIdsIn.filter(
+      (id) => typeof id !== 'string' || !CANONICAL_TASK_ID_RE.test(id)).length;
+    if (kept.length > 0) correlation.task_ids = kept;
+  }
 
   const model: Record<string, string> = {};
   for (const key of ['provider', 'requested', 'resolved'] as const) {
@@ -438,6 +480,14 @@ function applyTier0(envelope: TelemetryEnvelope, options: TelemetryPolicyOptions
     && TELEMETRY_MODEL_OPERATIONS_TIER0.includes(envelope.model.operation)) {
     model.operation = envelope.model.operation;
   } else if (envelope.model?.operation !== undefined && envelope.model?.operation !== null) {
+    counts.fieldsDropped += 1;
+  }
+  // 1.1: kept only from the closed list; anything else is dropped and counted.
+  // Absent stays absent: no default and no `unknown` is ever written.
+  if (typeof envelope.model?.reasoning_effort === 'string'
+    && TELEMETRY_REASONING_EFFORTS_TIER0.includes(envelope.model.reasoning_effort)) {
+    model.reasoning_effort = envelope.model.reasoning_effort;
+  } else if (envelope.model?.reasoning_effort !== undefined && envelope.model?.reasoning_effort !== null) {
     counts.fieldsDropped += 1;
   }
 

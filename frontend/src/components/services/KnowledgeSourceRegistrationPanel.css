@@ -31,3 +31,9 @@
 }
 .ksr-heading { margin: 0; color: var(--text-primary); font-size: var(--text-xl); }
 .ksr-subheading { margin: 0; color: var(--text-primary); font-size: var(--text-sm); }
+/* Owner ruling E543: the built-in default knowledge connector banner. */
+.ksr-default { min-width: 0; display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-4); background: var(--bg-surface); border: 1px solid var(--border-subtle); border-left: 3px solid var(--border-accent); border-radius: var(--radius-control); }
+.ksr-default-pill { align-self: flex-start; margin: 0; padding: 0 var(--space-2); border: 1px solid var(--border-accent); border-radius: var(--radius-control); color: var(--text-accent); font-size: var(--text-xs); }
+.ksr-default-warning { margin: 0; padding: var(--space-2) var(--space-3); border-left: 3px solid var(--status-warning-strong); background: var(--status-warning-soft); color: var(--text-primary); font-size: var(--text-sm); }
+.ksr-default-steps { margin: 0; padding-left: var(--space-5); color: var(--text-primary); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.ksr-default-mark { display: inline-flex; vertical-align: middle; margin-right: var(--space-1); color: var(--text-accent); }

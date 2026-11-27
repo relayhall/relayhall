@@ -1,5 +1,9 @@
-import { activityApplies, type TaskActivity } from '../../hooks/useTaskActivity';
-import { TaskActivityBadge } from './TaskActivityBadge';
+import { activityApplies } from '../../hooks/useTaskActivity';
+import type { TaskAgentWrite } from '../../hooks/useTaskAgentWrites';
+import { TaskAgentWriteLine, agentWriteTitle, agentWriteWords } from './TaskAgentWriteLine';
+import { sessionLineApplies, type TaskSessionActivity } from '../../hooks/useTaskSessionActivity';
+import { TaskSessionLine, formatTokenSpend, sessionActivityWords, sessionProducts, sinceLastSeen } from './TaskSessionLine';
+import { formatElapsed } from '../../utils/dateFormat';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Task, type SubtaskTransitionHandler } from '../../types/task';
@@ -11,6 +15,8 @@ import { PersonalityBadge } from '../PersonalityBadge';
 import { VerificationNoneBadge } from './VerificationNoneBadge';
 import { PrincipalAvatar } from '../PrincipalAvatar';
 import type { Principal } from '../../types/task';
+import { openInPlace, useRouteHref } from '../../utils/openInPlace';
+import { SubtaskProgressBar, subtaskBarLabel, subtaskCountsFromSummary } from './SubtaskProgressBar';
 import './TaskCard.css';
 
 interface TaskCardProps {
@@ -31,20 +37,33 @@ interface TaskCardProps {
   /** A7 (986be411 §6): the map tile IS this card — density variants render
    *  the same visual language without the board-only machinery. */
   density?: 'board' | 'map-tile' | 'map-detail';
-  /** Map density only (§3): the working agent's name, shown as a pulsing
-   *  badge that survives EVERY zoom — it is the "who works now" signal. */
-  mapAgent?: string | null;
-  /** Map density only (§3): subtask progress for the tile bar. */
-  mapProgress?: { done: number; total: number } | null;
+  /** Map density only (§3): the Task's newest agent write (contract v2), shown
+   *  in the tile's agent slot as the same words the board card says, with a
+   *  dot that survives EVERY zoom. Shown on an In Progress tile only. */
+  mapAgent?: TaskAgentWrite | null;
+  /** Map density only (telemetry design v3 section 4.3): the Task's linked
+   *  agent sessions. When any is linked, the agent slot shows the liveness dot
+   *  (and a count when more than one is active) at every zoom, and the
+   *  products and token spend, or the stale nudge, at close zoom. */
+  mapSessions?: TaskSessionActivity | null;
+  /** Map density only (§3): subtask progress for the tile bar; per-state
+   *  counts draw it with Task detail's segments (E795). */
+  mapProgress?: { done: number; total: number; byStatus?: Partial<Record<string, number>> | null } | null;
   /** Map density only (§5): the RESOLVED detail band flags. These GOVERN what
    *  the tile composes — the table in useMapData is authoritative, not
    *  decorative. Omitted (board density) means "draw everything". */
   mapDetail?: { title: boolean; meta: boolean; progress: boolean; agentName: boolean } | null;
-  /** Map open contract: Enter/click opens the routed Task details. */
+  /** Map open contract: Enter/plain click opens the routed Task details;
+   *  the opener is a link, so a modified or middle click opens a new tab. */
   onOpen?: () => void;
   onOpenerFocus?: (taskId: string) => void;
   onTagClick?: (tag: string) => void;
-  taskActivity?: TaskActivity;
+  /** The Task's newest agent write (contract v2); shown on an In Progress card only. */
+  agentWrite?: TaskAgentWrite;
+  /** The Task's linked agent sessions (telemetry design v3 section 4.3). In
+   *  Progress shows them; Review and Stuck only while one is active. With no
+   *  linked session the card shows its agent-write line instead. */
+  sessionActivity?: TaskSessionActivity;
   deepLinkTaskId?: string | null;
   onDeepLinkHandled?: () => void;
   /** Principal directory for attribution; empty until the substrate is live. */
@@ -71,6 +90,31 @@ export function subtaskProgressLabel(
   return rest.length > 0 ? `${head} · ${rest.join(' · ')}` : head;
 }
 
+/**
+ * The map card's one opener (E795): a real link to the Task's page, so
+ * middle-click, Ctrl/Cmd+click and "Open link in new tab" work, while a plain
+ * click still opens in place. Not draggable: a native link drag would steal
+ * the Map's pan. Its own component, so only a map card asks the router for an
+ * href.
+ */
+const MapCardOpener: React.FC<{ taskId: string; accessibleName: string; onOpen?: () => void }> = ({
+  taskId, accessibleName, onOpen,
+}) => {
+  const routeHref = useRouteHref();
+  return (
+    <a
+      href={routeHref(`/tasks/${encodeURIComponent(taskId)}`)}
+      className="task-card-map-open"
+      draggable={false}
+      /* The routed return needs to find THIS control again to give it back
+         focus (review 7fc68646 B2). Same hook the board opener uses. */
+      data-task-id={taskId}
+      aria-label={accessibleName}
+      onClick={event => openInPlace(event, () => onOpen?.())}
+    />
+  );
+};
+
 export const TaskCard: React.FC<TaskCardProps> = ({
   task,
   onDragStart,
@@ -83,12 +127,14 @@ export const TaskCard: React.FC<TaskCardProps> = ({
   openerTabbable = true,
   density = 'board',
   mapAgent = null,
+  mapSessions = null,
   mapProgress = null,
   mapDetail = null,
   onOpen,
   onOpenerFocus,
   onTagClick,
-  taskActivity,
+  agentWrite,
+  sessionActivity,
   deepLinkTaskId,
   onDeepLinkHandled,
   principalsById,
@@ -140,9 +186,15 @@ export const TaskCard: React.FC<TaskCardProps> = ({
 
   const isInteractive = task.executionMode === 'interactive';
   // Card 30d198df (2): only an In Progress card shows activity; the board
-  // does not read it for any other card, so elsewhere it could only say Unknown.
+  // does not read it for any other card. The card shows the agent-write line
+  // (contract v2) in place of the Assignee heartbeat badge, which stays on
+  // Task details (owner answer Q2 A).
   const activityShown = activityApplies(task);
-  const shownActivity = activityShown ? taskActivity : undefined;
+  const mapWrite = activityShown ? mapAgent : null;
+  // Telemetry design v3 section 4.3: linked agent sessions take the line (and
+  // the Map slot) when there are any; the agent-write line is the fallback.
+  const sessionShown = sessionLineApplies(task.status, sessionActivity);
+  const mapSession = sessionLineApplies(task.status, mapSessions) ? mapSessions : null;
 
   // Duration timer for active interactive sessions
   useEffect(() => {
@@ -204,50 +256,88 @@ export const TaskCard: React.FC<TaskCardProps> = ({
   // and fed back into the layout, so adding or removing children at a
   // threshold would move tiles, bands and edge endpoints (review b74ba787 B1).
   const contracted = (shown: boolean) => (shown ? '' : ' map-contracted');
-  // EXACTLY ONE real opener (the stretched button): the <article> carries no
+  // EXACTLY ONE real opener (the stretched link): the <article> carries no
   // role and no onClick, so the tile is a single tab stop with one name.
   if (density === 'map-tile' || density === 'map-detail') {
+    const mapWords = mapWrite ? agentWriteWords(mapWrite) : null;
+    const sessionWords = mapSession ? sessionActivityWords(mapSession) : null;
+    const sessionSince = mapSession ? sinceLastSeen(mapSession) : null;
+    // Close zoom: the products and the token spend while a session runs, the
+    // nudge when every linked session went stale, the line's words otherwise.
+    const sessionClose = !mapSession || !sessionWords ? null
+      : mapSession.activeCount > 0
+        ? [sessionProducts(mapSession).join(', '),
+          mapSession.totals.allTokens === null ? null : `${formatTokenSpend(mapSession.totals.allTokens)} tok`]
+          .filter(Boolean).join(' · ')
+        : mapSession.needsAttention
+          ? `Stale ${sessionSince === null ? '' : `${formatElapsed(sessionSince)} `}· needs nudge`
+          : sessionWords.sentence;
+    const slotSentence = sessionWords ? sessionWords.sentence : mapWords ? mapWords.sentence : null;
     return (
       <article
         className={`task-card task-card-compact task-card--${density} ${getPriorityClass()}`}
         data-status={task.status}
       >
-        <button
-          type="button"
-          className="task-card-map-open"
-          /* The routed return needs to find THIS control again to give it back
-             focus (review 7fc68646 B2). Same hook the board opener uses. */
-          data-task-id={task.id}
-          aria-label={`${task.title} — ${task.status}, priority ${task.priority}${task.project ? `, Project ${task.project}` : ''}`}
-          onClick={onOpen}
+        {/* E795: a real link to the Task's page, so middle-click, Ctrl/Cmd+click
+            and "Open link in new tab" work; a plain click still opens in place.
+            Not draggable: a native link drag would steal the Map's pan. */}
+        <MapCardOpener
+          taskId={task.id}
+          accessibleName={`${task.title} — ${task.status}, priority ${task.priority}${task.project ? `, Project ${task.project}` : ''}${slotSentence ? `, ${slotSentence}` : ''}`}
+          onOpen={onOpen}
         />
-        {/* The live-agent badge is deliberately the FIRST child and lives
+        {/* The agent-write badge is deliberately the FIRST child and lives
             OUTSIDE the faded content: §3 says it survives every zoom, so
             it must not be part of what the far detail band fades out. */}
-        {mapAgent ? (
-          <span className="task-card-map-agent" title={`${mapAgent} is working on this now`}>
-            <span className="task-card-map-agent-dot" aria-hidden="true" />
-            {/* The DOT is ungated (§3: liveness survives every zoom); only the
-                NAME is close-only, and the table decides that — not CSS. */}
-            <span className={`task-card-map-agent-name${contracted(!mapDetail || mapDetail.agentName)}`}>
-              {mapAgent}
+        {mapSession && sessionWords ? (
+          <span
+            className={`task-card-map-agent${mapSession.activeCount > 0 ? '' : ' task-card-map-agent--quiet'}`}
+            data-state={mapSession.state}
+            data-sessions=""
+            title={sessionWords.sentence}
+          >
+            <span className={`task-card-map-agent-dot${mapSession.activeCount > 0 ? '' : ' task-card-map-agent-dot--hollow'}`} aria-hidden="true" />
+            {/* The count survives every zoom with the dot, and only when more
+                than one linked session is active. */}
+            {mapSession.activeCount > 1 ? (
+              <span className="task-card-map-agent-count" aria-hidden="true">{mapSession.activeCount}</span>
+            ) : null}
+            <span className={`task-card-map-agent-name${contracted(!mapDetail || mapDetail.agentName)}`} aria-hidden="true">
+              {sessionClose}
             </span>
-            <span className="sr-only">{mapAgent} is working on this now</span>
+            <span className="sr-only">{sessionWords.sentence}</span>
+          </span>
+        ) : null}
+        {!mapSession && mapWrite && mapWords ? (
+          <span
+            className={`task-card-map-agent${mapWrite.state === 'active' ? '' : ' task-card-map-agent--quiet'}`}
+            data-state={mapWrite.state}
+            title={agentWriteTitle(mapWrite, mapWords) ?? mapWords.sentence}
+          >
+            <span className={`task-card-map-agent-dot${mapWrite.state === 'active' ? '' : ' task-card-map-agent-dot--hollow'}`} aria-hidden="true" />
+            {/* The DOT is ungated (§3: it survives every zoom); only the
+                WORDS are close-only, and the table decides that — not CSS.
+                The label inside them is the server's text, rendered as text. */}
+            <span className={`task-card-map-agent-name${contracted(!mapDetail || mapDetail.agentName)}`} aria-hidden="true">
+              {mapWords.sentence}
+            </span>
+            <span className="sr-only">{mapWords.exact ? `${mapWords.sentence}, last write ${mapWords.exact}` : mapWords.sentence}</span>
           </span>
         ) : null}
         <p className={`task-card-title-compact${contracted(!mapDetail || mapDetail.title)}`}>
           {task.title}
         </p>
-        {mapProgress && mapProgress.total > 0 ? (
-          <span className={`task-card-map-progress${contracted(!mapDetail || mapDetail.progress)}`}
-            role="img"
-            aria-label={`${mapProgress.done} of ${mapProgress.total} subtasks done`}>
-            <span
-              className="task-card-map-progress-fill"
-              style={{ width: `${Math.round((mapProgress.done / mapProgress.total) * 100)}%` }}
-            />
-          </span>
-        ) : null}
+        {mapProgress && mapProgress.total > 0 ? (() => {
+          // E795: every Subtask by state, with Task detail's segments and words.
+          const counts = subtaskCountsFromSummary(mapProgress);
+          return (
+            <div className={`task-card-map-progress${contracted(!mapDetail || mapDetail.progress)}`}
+              role="img"
+              aria-label={subtaskBarLabel(counts, mapProgress.total)}>
+              <SubtaskProgressBar counts={counts} total={mapProgress.total} />
+            </div>
+          );
+        })() : null}
         {(
           <div className={`task-card-map-meta${contracted(!mapDetail || mapDetail.meta)}`}>
             <span className={`task-card-map-status task-card-map-status--${task.status}`}>{task.status}</span>
@@ -291,7 +381,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           (a7df1af repair, preserved). Drag initiates ONLY from the handle. */}
       <article
         ref={articleRef}
-        className={`task-card task-card-compact ${isDragging ? 'dragging' : ''} ${task.blocked ? 'task-blocked' : ''} ${hasBlockedSubtask ? 'subtask-blocked' : ''} ${shownActivity?.state === 'active' ? 'agent-active session-active' : ''} ${shownActivity?.state === 'stale' ? 'session-stale' : ''}`}
+        className={`task-card task-card-compact ${isDragging ? 'dragging' : ''} ${task.blocked ? 'task-blocked' : ''} ${hasBlockedSubtask ? 'subtask-blocked' : ''}`}
       >
         {/* Left-edge grip-strip drag handle: 24px visible, 44px hit (§2.1).
             Enter/Space/click opens the keyboard move menu. */}
@@ -360,8 +450,9 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           )}
         </div>
 
-        {activityShown && (
-          <TaskActivityBadge activity={taskActivity} />
+        {sessionShown ? <TaskSessionLine activity={sessionActivity} /> : null}
+        {activityShown && !sessionShown && (
+          <TaskAgentWriteLine write={agentWrite} />
         )}
         {/* Interactive Session Badge */}
         {isInteractive && (

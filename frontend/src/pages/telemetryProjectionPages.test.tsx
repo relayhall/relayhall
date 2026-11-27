@@ -47,6 +47,12 @@ import { TELEMETRY_POLL_MS as TELEMETRY_POLL_MS_FOR_TEST } from '../utils/teleme
 import { SessionsPage } from './SessionsPage';
 import { StatsPage } from './StatsPage';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 
 const mockFetch = vi.mocked(authenticatedFetch);
@@ -176,8 +182,11 @@ describe('SessionsPage', () => {
     expect(screen.getAllByText('Active').length).toBeGreaterThan(0);
     expect(screen.getByText('Finished')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Sessions' })).toBeInTheDocument();
-    // The reporter-process frame is shown BESIDE the state, never folded in.
-    expect(screen.getByText(/Reporter process idle at/)).toBeInTheDocument();
+    // Telemetry design v3 TQ4 A (M-FRAME-1): this source is ACTIVE on its own
+    // envelopes, so its older reporter-process frame is retired, not shown
+    // beside the state. A source that is not active keeps its frame
+    // (telemetryBoardLinkage.test.tsx).
+    expect(screen.queryByText(/Reporter process/)).not.toBeInTheDocument();
   });
 
   test('every instant is a <time> with a machine-readable dateTime, formatted once', async () => {
@@ -366,6 +375,13 @@ describe('the polling cadence', () => {
 
 // ─────────── short sessions, the filter and paging (card 0ac41d40) ───────────
 
+// Every test in the next block drives a SessionsPage holding a 50-60 row window:
+// each render, each role query and the axe walk scale with that table. That is CPU
+// work with no clock in it, so on a loaded runner it outgrows vitest's 5 s default
+// without being stuck. The budget applies to this block only and stays bounded: a
+// real hang still fails at 30 s.
+const LARGE_TABLE_TIMEOUT_MS = 30_000;
+
 /**
  * Card `0ac41d40` (owner ruling E89 (b)). The SERVER decides which sessions
  * are short, filters and pages; these cases measure what the page SENDS and
@@ -525,8 +541,12 @@ describe('SessionsPage — short sessions, the filter and paging (0ac41d40)', ()
   });
 
   test('the POLL refreshes the loaded window and never resets the filter, the toggle, the pages or an open row', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    // Only the poll's own interval is faked, so the poll fires when this test advances
+    // the clock and at no other time. `shouldAdvanceTime` tied the fake clock to the
+    // wall clock: a slow runner could fire a poll of its own mid-test, and every
+    // React Query notification waited on that wall-clock tick.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const user = userEvent.setup();
     wireList();
     renderPage(<SessionsPage />);
     await user.selectOptions(await screen.findByRole('combobox', { name: 'Reporter' }), 'conn-1');
@@ -541,23 +561,22 @@ describe('SessionsPage — short sessions, the filter and paging (0ac41d40)', ()
     rows = [row(999, 'conn-1', false, 0), ...rows];
     requests = [];
     await vi.advanceTimersByTimeAsync(TELEMETRY_POLL_MS_FOR_TEST);
-    await waitFor(() => expect(requests.map((url) => url.searchParams.get('offset'))).toEqual(['0', '50']));
-    // Both loaded pages were re-read under the SAME filter and toggle.
-    for (const url of requests) {
-      expect({ connectorId: url.searchParams.get('connectorId'), includeShort: url.searchParams.get('includeShort') })
-        .toEqual({ connectorId: 'conn-1', includeShort: 'true' });
-    }
-    // The fresh row is shown, the loaded window still holds every row, and the
-    // reader's own state is untouched.
-    await waitFor(() => expect(sessionButtons()).toHaveLength(59));
-    // The new row is on top, and the row that was open is still open — one
-    // place further down, because its key is its identity, not its position.
+    // E1089 fast slice: polling refreshes ONLY page 1 (offset === 0), never offset > 0.
+    await waitFor(() => expect(requests.map((url) => url.searchParams.get('offset'))).toEqual(['0']));
+    expect({
+      connectorId: requests[0].searchParams.get('connectorId'),
+      includeShort: requests[0].searchParams.get('includeShort'),
+    }).toEqual({ connectorId: 'conn-1', includeShort: 'true' });
+    // The fresh row is shown at the top, previously loaded extra rows remain
+    // visible, and the reader's own state is untouched.
+    await waitFor(() => expect(sessionButtons()[0]).toHaveTextContent('rhp_conn-1_lon…'));
+    expect(sessionButtons().length).toBeGreaterThanOrEqual(58);
     expect(sessionButtons()[0]).toHaveAttribute('aria-expanded', 'false');
     expect(sessionButtons()[1]).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByRole('combobox', { name: 'Reporter' })).toHaveValue('conn-1');
     expect(screen.getByRole('button', { name: 'Show 3 short sessions' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getAllByRole('button', { expanded: true })).toHaveLength(1);
-    expect(screen.getByText(/showing 59 of 59 session\(s\)/)).toBeInTheDocument();
+    expect(screen.getByText(/of 59 session\(s\)/)).toBeInTheDocument();
   });
 
   test('axe finds nothing with the toggle pressed, a filter set and Load more shown', async () => {
@@ -568,7 +587,7 @@ describe('SessionsPage — short sessions, the filter and paging (0ac41d40)', ()
     expect(await screen.findByRole('button', { name: 'Load more sessions (8 more)' })).toBeInTheDocument();
     expect(await axeViolations(container)).toEqual([]);
   });
-});
+}, LARGE_TABLE_TIMEOUT_MS);
 
 describe('StatsPage — the short share is labelled (0ac41d40)', () => {
   function wireStats(totals: Record<string, unknown>, extra: Record<string, unknown> = {}) {
@@ -604,5 +623,208 @@ describe('StatsPage — the short share is labelled (0ac41d40)', () => {
     renderPage(<StatsPage />);
     await screen.findByRole('heading', { name: 'Usage' });
     expect(screen.queryByText(/short session/)).not.toBeInTheDocument();
+  });
+});
+
+/**
+ * Slice S-D2 (telemetry second-wave design, owner ruling E888, section 3.3):
+ * the Effort columns on Sessions (list and timeline), and on Stats the
+ * "Reasoning effort" table and the "All tokens" tile. An effort is painted
+ * only from the closed list; "Not stated" is a share; absent stays absent.
+ */
+describe('S-D2: the Effort columns, the Reasoning effort table and the All tokens tile', () => {
+  const EFFORT_SESSION = { ...SESSION, efforts: ['high', 'turbo'] };
+  const SILENT_SESSION = { ...FINISHED_SESSION };
+  const EFFORT_DETAIL = {
+    ...DETAIL,
+    session: EFFORT_SESSION,
+    events: [
+      { ...DETAIL.events[0], eventId: 'e1', reasoningEffort: 'low' },
+      { ...DETAIL.events[0], eventId: 'e2', kind: 'usage', reasoningEffort: 'ludicrous' },
+    ],
+  };
+
+  function wireSessions() {
+    mockFetch.mockImplementation(async (url: string) => {
+      const path = String(url);
+      if (path.includes('/telemetry/presence')) return jsonResponse({ success: true, sources: [SOURCE] });
+      if (path.includes(`/telemetry/sessions/${SESSION_REF}`)) return jsonResponse({ success: true, ...EFFORT_DETAIL });
+      if (path.includes('/telemetry/sessions')) {
+        return jsonResponse({ success: true, sessions: [EFFORT_SESSION, SILENT_SESSION], hiddenCount: 0, shortCount: 0, total: 2, offset: 0, nextOffset: null });
+      }
+      throw new Error(`unexpected fetch: ${path}`);
+    });
+  }
+
+  function wireStats(extra: Record<string, unknown>) {
+    mockFetch.mockImplementation(async (url: string) => {
+      if (String(url).includes('/telemetry/stats')) return jsonResponse({ success: true, ...STATS, ...extra });
+      throw new Error(`unexpected fetch: ${String(url)}`);
+    });
+  }
+
+  test('the Sessions list has an Effort column beside Models, showing only stated values from the closed list', async () => {
+    wireSessions();
+    const { container } = renderPage(<SessionsPage />);
+    await screen.findByRole('heading', { name: 'Reporting sources' });
+    const list = (await screen.findByText('Reported agent sessions, most recently active first')).closest('table')!;
+    const headers = within(list).getAllByRole('columnheader').map((header) => header.textContent);
+    expect(headers.slice(headers.indexOf('Models'), headers.indexOf('Models') + 2)).toEqual(['Models', 'Effort']);
+    const rows = within(list).getAllByRole('row').slice(1);
+    expect(rows).toHaveLength(2);
+    const effortCell = (row: HTMLElement) => within(row).getAllByRole('cell')[headers.indexOf('Effort')];
+    expect(effortCell(rows[0])).toHaveTextContent(/^high$/);
+    // No stated effort: absent stays absent.
+    expect(effortCell(rows[1])).toHaveTextContent(/^—$/);
+    expect(screen.queryByText(/turbo/)).not.toBeInTheDocument();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  test('the timeline has an Effort column, and a value off the closed list is never painted', async () => {
+    wireSessions();
+    renderPage(<SessionsPage />);
+    await screen.findByRole('heading', { name: 'Reporting sources' });
+    await userEvent.click(screen.getAllByRole('button', { expanded: false })[0]);
+    const timeline = (await screen.findByText('Tier-0 event timeline for session', { exact: false })).closest('table')!;
+    const headers = within(timeline).getAllByRole('columnheader').map((header) => header.textContent);
+    expect(headers.slice(headers.indexOf('Model'), headers.indexOf('Model') + 2)).toEqual(['Model', 'Effort']);
+    const cells = within(timeline).getAllByRole('row').slice(1)
+      .map((row) => within(row).getAllByRole('cell')[headers.indexOf('Effort')].textContent);
+    expect(cells).toEqual(['low', '—']);
+    expect(screen.queryByText(/ludicrous/)).not.toBeInTheDocument();
+  });
+
+  test('Stats show the All tokens tile with its meaning, and the Reasoning effort table with Not stated', async () => {
+    wireStats({
+      totals: { ...STATS.totals, allTokens: 2_050, allTokensUnknownConvention: 40 },
+      effortMix: [{ effort: 'low', sessions: 3 }, { effort: 'ultra', sessions: 9 }, { effort: null, sessions: 2 }],
+    });
+    const { container } = renderPage(<StatsPage />);
+    await screen.findByRole('heading', { name: 'Usage' });
+    expect(screen.getByText('All tokens')).toBeInTheDocument();
+    expect(screen.getByText('2,050')).toBeInTheDocument();
+    expect(screen.getByText(
+      'Each token counted once: GenAI and OpenInference input and output; '
+      + 'other Anthropic rows (Claude Code, connector ring) input, cache read, cache write and output; '
+      + 'OpenAI input and output. 40 from other sources counted as input and output, convention unknown.',
+    )).toBeInTheDocument();
+    const table = screen.getByRole('heading', { name: 'Reasoning effort' }).closest('section')!;
+    const rows = within(table).getAllByRole('row').slice(1).map((row) => within(row).getAllByRole('cell').map((cell) => cell.textContent));
+    expect(rows).toEqual([['low', '3'], ['Not stated', '2']]);
+    expect(screen.queryByText(/ultra/)).not.toBeInTheDocument();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  test('Stats omit the unknown-convention clause when every counted row arrived under a known translation or provider', async () => {
+    wireStats({
+      totals: { ...STATS.totals, allTokens: 1_920, allTokensUnknownConvention: 0 },
+      effortMix: [{ effort: 'high', sessions: 1 }, { effort: null, sessions: 0 }],
+    });
+    const { container } = renderPage(<StatsPage />);
+    await screen.findByRole('heading', { name: 'Usage' });
+    expect(screen.getByText('1,920')).toBeInTheDocument();
+    expect(screen.getByText(
+      'Each token counted once: GenAI and OpenInference input and output; '
+      + 'other Anthropic rows (Claude Code, connector ring) input, cache read, cache write and output; '
+      + 'OpenAI input and output.',
+    )).toBeInTheDocument();
+    expect(screen.queryByText(/convention unknown/)).not.toBeInTheDocument();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  test('a board that reports neither keeps the page as it was', async () => {
+    wireStats({});
+    renderPage(<StatsPage />);
+    await screen.findByRole('heading', { name: 'Usage' });
+    expect(screen.queryByText('All tokens')).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Reasoning effort' })).not.toBeInTheDocument();
+  });
+});
+
+
+describe('E1089 telemetry perf fast slice: modelMixByHarness and hidden-tab polling pause', () => {
+  afterEach(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    vi.useRealTimers();
+  });
+
+  test('StatsPage renders Model mix by harness with zero axe violations', async () => {
+    mockFetch.mockImplementation(async (url: string) => {
+      if (String(url).includes('/telemetry/stats')) {
+        return jsonResponse({
+          success: true,
+          ...STATS,
+          modelMixByHarness: [
+            {
+              sourceProduct: 'claude-code',
+              provider: 'anthropic',
+              model: 'claude-opus-5',
+              events: 9,
+              inputTokens: 900,
+              outputTokens: 240,
+              totalTokens: 1140,
+            },
+            {
+              sourceProduct: 'antigravity',
+              provider: 'google',
+              model: 'gemini-3-pro',
+              events: 3,
+              inputTokens: 300,
+              outputTokens: 100,
+              totalTokens: 400,
+            },
+          ],
+        });
+      }
+      if (String(url).includes('/telemetry/presence')) {
+        return jsonResponse({ success: true, sources: [SOURCE] });
+      }
+      throw new Error(`unexpected fetch: ${String(url)}`);
+    });
+
+    const { container } = renderPage(<StatsPage />);
+    const heading = await screen.findByRole('heading', { name: 'Model mix by harness' });
+    const section = heading.closest('section')!;
+    const rows = within(section).getAllByRole('row').slice(1)
+      .map((r) => within(r).getAllByRole('cell').map((c) => c.textContent));
+    expect(rows).toEqual([
+      ['claude-code', 'anthropic', 'claude-opus-5', '9', '900', '240', '1,140'],
+      ['antigravity', 'google', 'gemini-3-pro', '3', '300', '100', '400'],
+    ]);
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  test('StatsPage and SessionsPage pause refreshes when tab is hidden and resume when visible', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    wireFetch('full');
+
+    renderPage(<StatsPage />);
+    await screen.findByRole('heading', { name: 'Usage' });
+
+    // Hide tab -> advancing poll interval should NOT issue refreshes.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    const callsWhileHidden = mockFetch.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(TELEMETRY_POLL_MS_FOR_TEST * 2);
+    expect(mockFetch.mock.calls.length).toBe(callsWhileHidden);
+
+    // Show tab -> advancing poll interval resumes refreshes.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(TELEMETRY_POLL_MS_FOR_TEST);
+    await waitFor(() => expect(mockFetch.mock.calls.length).toBeGreaterThan(callsWhileHidden));
+    cleanup();
+
+    // Same hidden-tab pause on SessionsPage.
+    mockFetch.mockClear();
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    renderPage(<SessionsPage />);
+    await screen.findByRole('heading', { name: 'Reporting sources' });
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    const sessionCallsWhileHidden = mockFetch.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(TELEMETRY_POLL_MS_FOR_TEST * 2);
+    expect(mockFetch.mock.calls.length).toBe(sessionCallsWhileHidden);
   });
 });

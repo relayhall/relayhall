@@ -58,8 +58,8 @@ describe('definition-of-done warning on ideas -> todo', () => {
 });
 
 describe('tasks route registration order (static routes before /:id)', () => {
-  // Express matches routes in registration order. '/next', '/current' and
-  // '/notifications' are reserved literal segments: if '/:id' is registered
+  // Express matches routes in registration order. '/next' and
+  // '/current' are reserved literal segments: if '/:id' is registered
   // first it swallows them and rejectInvalidTaskIdParam() replies
   // 400 INVALID_TASK_ID (the exact regression that broke `relayhall next`).
   // supertest is not available in this repo, so we assert on source order.
@@ -70,7 +70,7 @@ describe('tasks route registration order (static routes before /:id)', () => {
 
   const wildcardIndex = source.indexOf("router.get('/:id'");
 
-  test.each(['/next', '/current', '/notifications'])(
+  test.each(['/next', '/current'])(
     "GET '%s' is registered before GET '/:id'",
     (route) => {
       const literalIndex = source.indexOf(`router.get('${route}'`);

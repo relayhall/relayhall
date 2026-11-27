@@ -16,6 +16,7 @@
  * client the app already ships — no new transport, and the ingest contract is
  * untouched.
  */
+import { useEffect, useState } from 'react';
 import { authenticatedFetch } from './auth';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -29,6 +30,23 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
  * a live one never flickers because a poll landed between two events.
  */
 export const TELEMETRY_POLL_MS = 20_000;
+
+/**
+ * Pause telemetry polling when the browser tab is hidden (`document.hidden` /
+ * `visibilitychange`) so background tabs do not hammer the projection endpoints.
+ */
+export function useDocumentVisible(): boolean {
+  const [visible, setVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : !document.hidden,
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const onVisibilityChange = () => setVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+  return visible;
+}
 
 /**
  * The Sessions list's page size and window (card `0ac41d40`). The page SENDS
@@ -94,6 +112,36 @@ export interface TelemetryPresenceRow {
   state: TelemetryPresenceState;
   basis: 'envelope';
   connectorFrame: { state: TelemetryPresenceState; receivedAt: string; kind: string } | null;
+  /**
+   * Telemetry design v3 section 3.3 (TQ4 A): the state of each of the
+   * Connector's adapter and collector health rows. Optional so a page served
+   * by an older board still renders.
+   */
+  adapterHealth?: TelemetryAdapterHealthState[];
+}
+
+/** One adapter or collector health row as `GET /telemetry/presence` carries it. */
+export interface TelemetryAdapterHealthState {
+  source: string;
+  status: string;
+  reasonCode: string | null;
+  lastErrorCode: string | null;
+}
+
+/**
+ * One health row in words: "collector: healthy", "otlp-http: degraded:
+ * OTLP_PRODUCT_NOT_DECLARED". The codes are closed-vocabulary server values,
+ * rendered as text only.
+ */
+export function describeAdapterHealth(health: TelemetryAdapterHealthState): string {
+  return health.status === 'degraded' && health.reasonCode
+    ? `${health.source}: degraded: ${health.reasonCode}`
+    : `${health.source}: ${health.status}`;
+}
+
+/** The chip tone for a health status; anything unrecognised reads as unknown. */
+export function adapterHealthTone(status: string): 'healthy' | 'degraded' | 'unknown' {
+  return status === 'healthy' || status === 'degraded' ? status : 'unknown';
 }
 
 export interface TelemetrySessionRow {
@@ -110,10 +158,40 @@ export interface TelemetrySessionRow {
   eventCount: number;
   errorCount: number;
   models: string[];
+  /** Slice S-D2: the reasoning efforts the session stated (closed list). Absent from an older board. */
+  efforts?: string[];
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  /** Slice S-D2: each token counted once by provider. Absent from an older board. */
+  allTokens?: number;
+  allTokensUnknownConvention?: number;
   requests: number;
+  /**
+   * Telemetry design v3 section 4.3 (plane 1, item 5): the Tasks this session
+   * is linked to that the reader may read. Optional so a page served by an
+   * older board still renders.
+   */
+  linkedTasks?: string[];
+}
+
+/**
+ * The closed reasoning-effort list (envelope 1.1, owner answer Q4 = A), in its
+ * own order. The pages show an effort ONLY when it is on this list: a value a
+ * board sent that is not on it is never painted, and no effort is guessed.
+ */
+export const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+
+/** The stated efforts of a row, closed-list order, anything else dropped. */
+export function statedEfforts(values: unknown): ReasoningEffort[] {
+  if (!Array.isArray(values)) return [];
+  return REASONING_EFFORTS.filter((effort) => values.includes(effort));
+}
+
+/** One stated effort, or null. */
+export function statedEffort(value: unknown): ReasoningEffort | null {
+  return (REASONING_EFFORTS as readonly unknown[]).includes(value) ? (value as ReasoningEffort) : null;
 }
 
 /**
@@ -140,15 +218,15 @@ export interface TelemetryShortSessionRule {
   minDurationMs: number;
 }
 
-/** One page of the Sessions list. The counts describe the WHOLE filtered list. */
+/** One page of the Sessions list. Page 1 carries the full-window counts; later pages omit them (null). */
 export interface TelemetrySessionPage {
   sessions: TelemetrySessionRow[];
-  /** Short sessions withheld from this list (0 when they are shown). */
-  hiddenCount: number;
-  /** Short sessions in the window and filters, shown or not. */
-  shortCount: number;
-  /** Rows the list holds under the current filters and toggle, across every page. */
-  total: number;
+  /** Short sessions withheld from this list (0 when they are shown), or null on offset > 0. */
+  hiddenCount: number | null;
+  /** Short sessions in the window and filters, shown or not, or null on offset > 0. */
+  shortCount: number | null;
+  /** Rows the list holds under the current filters and toggle, across every page (null on offset > 0). */
+  total: number | null;
   offset: number;
   /** The next page's offset, or null on the last page. */
   nextOffset: number | null;
@@ -188,11 +266,15 @@ export interface TelemetryTimelineEvent {
   modelProvider: string | null;
   modelResolved: string | null;
   operation: string | null;
+  /** Slice S-D2: the effort this row stated; null or absent when it stated none. */
+  reasoningEffort?: string | null;
   outcomeStatus: string | null;
   errorType: string | null;
   durationMs: number | null;
   inputTokens: number | null;
   outputTokens: number | null;
+  allTokens?: number | null;
+  allTokensUnknownConvention?: number | null;
   contextUtilization: number | null;
 }
 
@@ -262,12 +344,30 @@ export interface TelemetryStats {
      */
     shortSessions?: number;
     shortSessionEvents?: number;
+    /**
+     * Slice S-D2 (owner answer Q3 = A): each token counted once by provider,
+     * and the part of it whose provider convention is unknown. Optional so a
+     * page served by an older board still renders.
+     */
+    allTokens?: number;
+    allTokensUnknownConvention?: number;
   };
   shortSession?: TelemetryShortSessionRule;
   modelMix: Array<{
     provider: string | null; model: string | null; events: number;
     inputTokens: number; outputTokens: number; totalTokens: number;
+    allTokens?: number; allTokensUnknownConvention?: number;
   }>;
+  modelMixByHarness?: Array<{
+    sourceProduct: string; provider: string | null; model: string | null; events: number;
+    inputTokens: number; outputTokens: number; totalTokens: number;
+    allTokens?: number; allTokensUnknownConvention?: number;
+  }>;
+  /**
+   * Slice S-D2: sessions per stated effort, closed-list order, then
+   * `effort: null` for the sessions that stated none. Absent from an older board.
+   */
+  effortMix?: Array<{ effort: string | null; sessions: number }>;
   cost: Array<{ currency: string | null; basis: string; amount: string; events: number }>;
   coverage: TelemetryPresenceRow[];
 }
@@ -323,11 +423,13 @@ export async function fetchSessions(query: TelemetrySessionQuery = {}): Promise<
   const body = await readProjection<Partial<TelemetrySessionPage>>(`/telemetry/sessions?${params.toString()}`);
   const sessions = Array.isArray(body.sessions) ? body.sessions : [];
   const nextOffset = typeof body.nextOffset === 'number' && body.nextOffset > 0 ? body.nextOffset : null;
+  const countOrNull = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
   return {
     sessions,
-    hiddenCount: count(body.hiddenCount),
-    shortCount: count(body.shortCount),
-    total: typeof body.total === 'number' ? count(body.total) : sessions.length,
+    hiddenCount: countOrNull(body.hiddenCount),
+    shortCount: countOrNull(body.shortCount),
+    total: countOrNull(body.total),
     offset: count(body.offset),
     nextOffset,
     shortSession: body.shortSession && typeof body.shortSession.maxEvents === 'number'
@@ -379,4 +481,19 @@ export function formatAmount(amount: string): string {
 /** A session pseudonym is 31 opaque characters; show enough to tell two apart. */
 export function shortSessionRef(sessionRef: string): string {
   return sessionRef.length > 14 ? `${sessionRef.slice(0, 14)}…` : sessionRef;
+}
+
+/**
+ * A span of time in words: "under 1 min", "42 min", "3 h 5 min", "2 d 4 h".
+ * Telemetry design v3 section 4.3: session durations, a Task's wall-clock time
+ * and its summed session time. Whole minutes only; a span is never a date.
+ */
+export function formatDuration(ms: number): string {
+  const minutes = Math.floor(Math.max(0, ms) / 60_000);
+  if (minutes < 1) return 'under 1 min';
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 === 0 ? `${hours} h` : `${hours} h ${minutes % 60} min`;
+  const days = Math.floor(hours / 24);
+  return hours % 24 === 0 ? `${days} d` : `${days} d ${hours % 24} h`;
 }

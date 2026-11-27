@@ -17,7 +17,11 @@ the jti check of the backend effective read. The round-2 repair adds five:
 the issuer pin and the capability re-check (N15) of the backend effective
 read, the ADMINISTRATOR_ROLES narrowing (C5), the no-delegation-link
 condition of the own-write gate (section 7), and the backend-only values an
-Account's own save keeps (N13).
+Account's own save keeps (N13). Owner ruling W139 adds three around the
+capability question (`GET /plugin-admin` refused to a non-administrator
+session writes no denied row): the exemption withdrawn, widened to every
+route, widened to every caller, and widened to every refusal code of a login
+session (review R1 B1).
 
 Each run gets one of three verdicts:
   RED           every test ran, and exactly the declared tests failed, each at
@@ -84,6 +88,11 @@ G = '(G) the administrator gate '
 G1 = G + 'G1 an admin and an operator session write with a step-up; an editor and an orchestrator session are refused and audited'
 G2 = G + 'G2 a root bearer, an Account bearer and the API key are refused as non-sessions (C11), reads included'
 G4 = G + 'G4 administrator reads need the session check only'
+W = '(W) the capability question (owner ruling W139) '
+W1 = W + 'W1 a member or orchestrator dashboard asking whether it administers plugins is refused as before and writes no denied audit row'
+W2 = W + 'W2 the same member refused a real plugin-admin act is still audited as denied, read and write alike'
+W3 = W + 'W3 the capability answer is unchanged for every caller; a bearer asking is still audited; no MCP tool asks it'
+W4 = W + 'W4 a login session refused for another reason (PRINCIPAL_REQUIRED) asking the question is still audited, once'
 U1 = "(U) the Account's own session gate U1 the Account's own writes need its own login session: a bearer and a delegated Connector are refused SESSION_ONLY"
 X1 = "(X) isolation X1 one Account never reads or writes another's values or choices; no parameter names an Account (outside-anchor read)"
 S = 'plugin settings resolution with locks (card bedf50cc, design section 5) '
@@ -121,7 +130,7 @@ CONTROLS = [
     ('the administrator gate admits any caller', ADMIN,
      '  if (standing.ok) return true;\n',
      '  if (standing.ok) return true;\n  if (standing.code) return true;\n',
-     {G1, G2, G4}),
+     {G1, G2, G4, W1, W2, W3, W4}),
     ('the jti check of the backend effective read is dropped', ASSERTION,
      '  if (!issuedEntry || issuedEntry.plugin !== pluginName || issuedEntry.sub !== sub || issuedEntry.capability !== capability) return null;\n',
      '  if (false && !issuedEntry) return null;\n',
@@ -132,13 +141,13 @@ CONTROLS = [
      "    claims = jwt.verify(token, key, { algorithms: ['HS256'], audience: pluginName });\n",
      {E2}),
     ("the backend effective read no longer re-checks the assertion's capability (N15)", HOST,
-     '    if (!pluginAccountCan(plugin.config, sub, capability)) { sendPluginNotFound(res); return; }\n',
-     '    if (!pluginAccountCan(plugin.config, sub, capability) && false) { sendPluginNotFound(res); return; }\n',
+     '    if (!pluginAccountCan(plugin.config, sub, capability, await pluginAccessEntriesFor(plugin.config, sub, capability))) { sendPluginNotFound(res); return; }\n',
+     '    if (!pluginAccountCan(plugin.config, sub, capability, await pluginAccessEntriesFor(plugin.config, sub, capability)) && false) { sendPluginNotFound(res); return; }\n',
      {E7}),
     ('the administrator gate admits every role-change issuer role, orchestrator included (no ADMINISTRATOR_ROLES narrowing, C5)', ADMIN,
      '  if (!ADMINISTRATOR_ROLES.includes(outcome.issuerRole)) {\n',
      "  if (![...ADMINISTRATOR_ROLES, 'orchestrator'].includes(outcome.issuerRole)) {\n",
-     {G1}),
+     {G1, W1, W3}),
     ("the Account's own session gate admits a login session carrying a delegation link", HOST,
      '  if (isLoginSessionKind(req.authMethod) && req.principal?.id && !(req.delegationLinks?.length)) {\n',
      '  if (isLoginSessionKind(req.authMethod) && req.principal?.id) {\n',
@@ -147,6 +156,23 @@ CONTROLS = [
      '      const after = { ...sent, ...keptBackend, ...kept };\n',
      '      const after = { ...sent, ...(false ? keptBackend : {}), ...kept };\n',
      {R3}),
+    # Owner ruling W139: the capability question.
+    ('the capability question is audited as a denial again', ADMIN,
+     "    if (!(await admitted(req, res, 'plugin.admin.read', true))) return;\n",
+     "    if (!(await admitted(req, res, 'plugin.admin.read', false))) return;\n",
+     {W1}),
+    ('every route treats its refusal as the capability question (real acts go unaudited)', ADMIN,
+     '  if (!(capabilityQuestion && isCapabilityQuestionRefusal(req, standing.code))) {\n',
+     '  if (!((capabilityQuestion || true) && isCapabilityQuestionRefusal(req, standing.code))) {\n',
+     {G1, W2}),
+    ('the capability-question exemption covers every caller (a bearer asking goes unaudited)', ADMIN,
+     '  return isLoginSessionKind(req.authMethod) && code === PLUGIN_ADMIN_ACT.requiresAdministrator;\n',
+     '  return Boolean(req) && code.length > 0;\n',
+     {W3, W4}),
+    ('the capability-question exemption covers every refusal of a login session (PRINCIPAL_REQUIRED goes unaudited)', ADMIN,
+     '  return isLoginSessionKind(req.authMethod) && code === PLUGIN_ADMIN_ACT.requiresAdministrator;\n',
+     '  return isLoginSessionKind(req.authMethod) && code.length > 0;\n',
+     {W4}),
 ]
 
 IGNORED = ('.git', 'graphify-out', 'node_modules', 'dist', 'coverage', '__pycache__', '.pytest_cache')

@@ -235,4 +235,57 @@ describe('what it sends', () => {
     await stepUps[0].onToken('rhsu_stale');
     expect(await screen.findByRole('alert')).toHaveTextContent('This act requires a live single-use step-up token (STEP_UP_REQUIRED)');
   });
+
+  it('GROUP ADD & REMOVE: supports granting and revoking a Group public-area writer with step-up (GQ3)', async () => {
+    const GROUP_ID = '88888888-8888-4888-8888-888888888888';
+    fetchMock.mockResolvedValue(
+      ok({
+        success: true,
+        source: SOURCE,
+        scope: 'organisation',
+        writers: [LISTED],
+        groupWriters: [
+          {
+            groupId: GROUP_ID,
+            label: 'Platform Guild',
+            active: true,
+            memberCount: 4,
+            addedBy: { id: 'root-id', label: 'Root' },
+            addedAt: '2026-11-15T10:00:00.000Z',
+            reason: 'Guild stewards maintain public architecture runbooks.',
+            expiresAt: null,
+            approvalId: null,
+            origin: 'direct',
+          },
+        ],
+        youCanWrite: false,
+      }),
+    );
+    const user = userEvent.setup();
+    renderPanel();
+    expect(await screen.findByText('Platform Guild')).toBeInTheDocument();
+    expect(screen.getByText(/Only people’s Accounts or active Groups can be listed — never a connection or an agent\./)).toBeInTheDocument();
+    expect(screen.queryByText(/GQ3/)).toBeNull();
+
+    const newGroupId = '99999999-9999-4999-8999-999999999999';
+    await user.type(screen.getByLabelText('Group ID'), newGroupId);
+    await user.type(
+      screen.getByLabelText('Why can this Group write the public and shared area?'),
+      'Security engineering group publishes organisation advisories.',
+    );
+    await user.click(screen.getByRole('button', { name: 'Add Group with step-up' }));
+    expect(stepUps).toHaveLength(1);
+    expect(stepUps[0]).toMatchObject({ action: SHARED_WRITER_STEP_UP_ACTIONS.add, targetId: newGroupId });
+
+    const beforeAdd = fetchMock.mock.calls.length;
+    fetchMock.mockResolvedValueOnce(ok({ success: true, action: 'add', groupId: newGroupId, before: [GROUP_ID], after: [GROUP_ID, newGroupId] }));
+    await stepUps[0].onToken('rhsu_group_add');
+    const addCall = fetchMock.mock.calls[beforeAdd];
+    expect(JSON.parse(addCall[1].body)).toEqual({
+      source: SOURCE.id,
+      groupId: newGroupId,
+      reason: 'Security engineering group publishes organisation advisories.',
+      stepUpToken: 'rhsu_group_add',
+    });
+  });
 });

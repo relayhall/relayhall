@@ -803,19 +803,20 @@ export class DirectoryCarriageService {
     referenceId: string,
     input: { name?: unknown; description?: unknown },
     actor: AuditActor,
+    within?: { client: PoolClient; ledger?: Record<string, unknown> },
   ): Promise<{ groupId: string; groupName: string; memberCountApplied: number; reference: DirectoryGroupReferenceRecord }> {
     requireUuid(referenceId, 'referenceId');
-    const head = await pool.query('SELECT identity_provider_id FROM directory_group_references WHERE id = $1', [referenceId]);
+    const head = await (within?.client ?? pool).query('SELECT identity_provider_id FROM directory_group_references WHERE id = $1', [referenceId]);
     if (head.rows.length === 0) {
       throw err(404, 'DIRECTORY_GROUP_REFERENCE_NOT_FOUND', 'No such directory group reference');
     }
     const identityProviderId = String(head.rows[0].identity_provider_id);
     const bounds = directoryCarriageBounds();
 
-    const client = await pool.connect();
+    const client = within?.client ?? await pool.connect();
     const ledger = ledgerFor(identityProviderId);
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       await takeProviderLock(client, ledger, 'shared');
 
       // Re-read the reference INSIDE the transaction: the row read above was a
@@ -911,7 +912,7 @@ export class DirectoryCarriageService {
           actor,
           resourceType: 'group',
           resourceId: groupId,
-          metadata: { name: groupName, via: 'directory-group-reference' },
+          metadata: { name: groupName, via: 'directory-group-reference', ...(within?.ledger ?? {}) },
         },
         client,
       );
@@ -934,18 +935,19 @@ export class DirectoryCarriageService {
             groupId,
             externalGroupRef: reference.externalGroupRef,
             memberCountApplied: accounts.length,
+            ...(within?.ledger ?? {}),
           },
         },
         client,
       );
 
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
       return { groupId, groupName, memberCountApplied: accounts.length, reference };
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
+      if (!within) await client.query('ROLLBACK').catch(() => undefined);
       throw error;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -993,18 +995,22 @@ export class DirectoryCarriageService {
    * from under a live binding would leave a Group whose membership silently
    * emptied with nothing in the ledger naming the cause.
    */
-  async deleteReference(referenceId: string, actor: AuditActor): Promise<{ carriageRowsRemoved: number }> {
+  async deleteReference(
+    referenceId: string,
+    actor: AuditActor,
+    within?: { client: PoolClient; ledger?: Record<string, unknown> },
+  ): Promise<{ carriageRowsRemoved: number }> {
     requireUuid(referenceId, 'referenceId');
-    const head = await pool.query('SELECT identity_provider_id FROM directory_group_references WHERE id = $1', [referenceId]);
+    const head = await (within?.client ?? pool).query('SELECT identity_provider_id FROM directory_group_references WHERE id = $1', [referenceId]);
     if (head.rows.length === 0) {
       throw err(404, 'DIRECTORY_GROUP_REFERENCE_NOT_FOUND', 'No such directory group reference');
     }
     const identityProviderId = String(head.rows[0].identity_provider_id);
 
-    const client = await pool.connect();
+    const client = within?.client ?? await pool.connect();
     const ledger = ledgerFor(identityProviderId);
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       await takeProviderLock(client, ledger, 'shared');
       const current = await client.query(
         'SELECT * FROM directory_group_references WHERE id = $1 AND identity_provider_id = $2',
@@ -1057,18 +1063,19 @@ export class DirectoryCarriageService {
             referenceId: reference.id,
             ref: reference.externalGroupRef,
             carriageRowsRemoved: removed.rowCount ?? 0,
+            ...(within?.ledger ?? {}),
           },
         },
         client,
       );
 
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
       return { carriageRowsRemoved: removed.rowCount ?? 0 };
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
+      if (!within) await client.query('ROLLBACK').catch(() => undefined);
       throw error;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 

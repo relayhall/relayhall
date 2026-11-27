@@ -1,0 +1,246 @@
+/* The shared object page shell (design SK-S1, section 5.1): the frame the
+   Project page is drawn in, and the Skill page after it. The values match the
+   Project page's own rules (ProjectDetailView.css), which stay beside these
+   because tests and drills pin them; an object drawn with classPrefix carries
+   both classes, so both rule sets agree on every property they share. */
+@import '../../styles/variables.css';
+
+.object-page {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xl);
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* The page scrolls with the dashboard's main region; nothing inside it keeps
+   a scroll box of its own. */
+.object-page > * {
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+/* Header: back link, heading and badges on the left, actions on the right. */
+.object-page-header {
+  padding: var(--space-6);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  background: linear-gradient(135deg, var(--accent-soft), var(--accent-soft));
+}
+
+.object-page-title {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.object-page-title h1 {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: var(--font-bold);
+  color: var(--text-primary);
+}
+
+.object-page-back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  min-block-size: var(--control-standard);
+  text-decoration: none;
+  align-self: flex-start;
+}
+
+.object-page-back:hover {
+  color: var(--text-accent);
+}
+
+.object-page-heading {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* HEADER GUARD (the SK-FIX cure of card 5ff1b997, generalised; deviation D-1):
+   the actions row wraps instead of squeezing, every action keeps its own
+   width, and a button label stays on one line. `.btn` wraps anywhere by
+   default (Button.css), which broke squeezed labels letter by letter. */
+.object-page-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+  white-space: nowrap;
+}
+
+.object-page-actions > * {
+  flex-shrink: 0;
+}
+
+.object-page-actions .btn {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: keep-all;
+}
+
+/* The shared context toolbar, aligned with the content. */
+.object-page > .element-context-panel {
+  padding: var(--space-3) var(--space-6) 0;
+}
+
+.object-page :focus-visible,
+.object-page-state :focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring-offset);
+}
+
+/* The page heading takes focus on every move so reading starts from the top;
+   it is not a control, so it draws no ring of its own. */
+.object-page .object-page-heading:focus-visible,
+.object-page-state h1:focus-visible {
+  box-shadow: none;
+}
+
+/* Sections: navigation on the left, the open section's content beside it. */
+.object-page-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 220px) minmax(0, 1fr);
+  align-items: start;
+  min-width: 0;
+}
+
+.object-page-nav {
+  position: sticky;
+  top: 0;
+  padding: var(--space-4) var(--space-3);
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-app);
+  min-height: 100%;
+}
+
+.object-page-nav-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.object-page-nav-link {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  text-decoration: none;
+}
+
+.object-page-nav-link:hover {
+  color: var(--text-accent);
+  background: var(--accent-soft);
+}
+
+.object-page-nav-link--active {
+  color: var(--text-accent);
+  background: var(--accent-soft);
+  font-weight: var(--font-semibold);
+}
+
+.object-page-content {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--space-6);
+}
+
+.object-page .object-page-content {
+  flex: 1;
+  overflow: visible;
+  min-width: 0;
+}
+
+/* The not-found / error page drawn instead of the object. */
+.object-page-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-6);
+}
+
+.object-page-state h1 {
+  margin: 0;
+  font-size: var(--text-xl);
+  color: var(--text-primary);
+}
+
+/* The link out of the not-found / error page takes the back link's text pair,
+   never the browser's default link blue. */
+.object-page-state a {
+  color: var(--text-secondary);
+}
+
+.object-page-state a:hover {
+  color: var(--text-accent);
+}
+
+.object-page-state a:focus-visible {
+  color: var(--text-accent);
+}
+
+@media (max-width: 1279px) {
+  /* Below 1280px the fixed menu trigger and mobile account/bell chrome occupy
+     y=14..58 over .main-content's --page-inset. Offset the object-page shell
+     so the header back link, actions and state heading clear that bar. */
+  .object-page,
+  .object-page-state {
+    margin-top: max(0px, calc(14px + 44px + var(--space-2) - var(--page-inset, 0px)));
+  }
+}
+
+@media (max-width: 768px) {
+  /* Stack the header; the actions take the full row and keep wrapping. */
+  .object-page-header {
+    flex-direction: column;
+    gap: var(--space-3);
+    padding: var(--space-4);
+  }
+
+  .object-page-actions {
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    width: 100%;
+  }
+
+  .object-page-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .object-page-nav {
+    position: static;
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+    min-height: 0;
+    overflow-x: auto;
+  }
+
+  .object-page-nav-list {
+    flex-direction: row;
+  }
+
+  .object-page-nav-link {
+    white-space: nowrap;
+  }
+}

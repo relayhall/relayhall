@@ -814,4 +814,79 @@ describe('(P) MCP - one read tool, no write path', () => {
     expect(registry).not.toMatch(/knowledge-shared-writers\/remove/);
     expect(registry).not.toMatch(/method:\s*'POST',\s*path:\s*'\/knowledge-shared-writers'/);
   });
+
+  it('GQ3: supports Group public-area writers (knowledge_public_group_writers), expands active human members into snapshotElement and youCanWrite, and surfaces groupWriters over REST and MCP', async () => {
+    const source = await makeSource('group-public-writers');
+    const member = await makeAccount('editor', 'group-member-writer');
+    const memberSession = await sessionFor('group-member-session', member);
+
+    const groupId = crypto.randomUUID();
+    const gName = `sw-group-${tag()}`;
+    await pool.query(
+      `INSERT INTO principals (id, kind, handle, display_name, role, status)
+       VALUES ($1, 'group', $2, $3, NULL, 'active')`,
+      [groupId, `group:${groupId}`, `Guild ${gName}`],
+    );
+    await pool.query(
+      `INSERT INTO groups (id, name, description) VALUES ($1, $2, 'Public writer guild')`,
+      [groupId, `Guild ${gName}`],
+    );
+    await pool.query(
+      `INSERT INTO group_members (group_id, account_principal_id, source) VALUES ($1, $2, 'local')`,
+      [groupId, member],
+    );
+
+    // Non-group UUID in groupId -> 404 SHARED_WRITER_GROUP_NOT_FOUND
+    const nonGroupRes = await add(ROOT, {
+      source,
+      groupId: member,
+      reason: REASON,
+      stepUpToken: await stepUp(ROOT.principalId, ADD, member),
+    });
+    expect([nonGroupRes.status, nonGroupRes.json?.code]).toEqual([404, 'SHARED_WRITER_GROUP_NOT_FOUND']);
+
+    // Add active Group -> 200
+    const addedGroup = await add(ROOT, {
+      source,
+      groupId,
+      reason: REASON,
+      stepUpToken: await stepUp(ROOT.principalId, ADD, groupId),
+    });
+    expect(addedGroup.status).toBe(200);
+    expect(addedGroup.json).toMatchObject({
+      success: true,
+      action: 'add',
+      groupId,
+      before: [],
+      after: [groupId],
+    });
+
+    // Member of the Group sees youCanWrite: true and groupWriters
+    const memberList = await call(memberSession, 'GET', `/knowledge-shared-writers?source=${source}`);
+    expect(memberList.status).toBe(200);
+    expect(memberList.json.youCanWrite).toBe(true);
+    expect(memberList.json.groupWriters).toEqual([{ groupId, label: `Guild ${gName}` }]);
+
+    // Snapshot element expands active human members of the Group
+    expect(await snapshotElement(source, [member])).toEqual([{ scope: 'organisation', accounts: [member] }]);
+
+    // MCP concise output includes groupWriters
+    const connector = await connectorOf(member, ['services:read']);
+    const mcpAnswer = await mcp(String(connector.token), 'relayhall_knowledge_shared_writers_list', { source });
+    expect(mcpAnswer.isError).toBe(false);
+    expect(mcpAnswer.text).toContain('youCanWrite: true');
+    expect(mcpAnswer.text).toContain(`groupWriters (1):`);
+    expect(mcpAnswer.text).toContain(`- Guild ${gName} (${groupId})`);
+
+    // Remove Group -> 200 and youCanWrite becomes false
+    const removedGroup = await remove(ROOT, {
+      source,
+      groupId,
+      reason: REASON,
+      stepUpToken: await stepUp(ROOT.principalId, REMOVE, groupId),
+    });
+    expect(removedGroup.status).toBe(200);
+    expect((await call(memberSession, 'GET', `/knowledge-shared-writers?source=${source}`)).json.youCanWrite).toBe(false);
+    expect(await snapshotElement(source, [member])).toEqual([{ scope: 'organisation', accounts: [] }]);
+  });
 });

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { CreateProjectInput, OwnerGroupChoice, ProjectStatus } from '../../types/project';
+import { Select } from '../ui/Select';
 import './CreateProjectModal.css';
 
 interface CreateProjectModalProps {
@@ -90,7 +91,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({ onClose,
           {ownerGroups.length > 0 && (
             <div className="form-group create-project-modal-form-group">
               <label htmlFor="project-owner-group">Owner</label>
-              <select
+              <Select
                 id="project-owner-group"
                 value={ownerGroupId}
                 onChange={(e) => setOwnerGroupId(e.target.value)}
@@ -101,7 +102,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({ onClose,
                     <option key={group.id} value={group.id}>{group.name}{group.featured ? ' (featured)' : ''}</option>
                   ))}
                 </optgroup>
-              </select>
+              </Select>
               {ownerGroupId && (
                 <span className="create-project-modal-hint">
                   The Group will own this Project. You will be asked to confirm it is you.

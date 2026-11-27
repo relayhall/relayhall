@@ -141,7 +141,8 @@ const CATEGORY = 'relaybrain:note';
 /** The body the console sends (pages/KnowledgePage.tsx), with its defaults. */
 const CONSOLE_BODY = { protocol_version: 2, kinds: ['code', 'docs', 'data'], includeArchive: false, limitPerSource: 8, timeoutMs: 8000 };
 /** Every field a result may carry as it leaves the core; the console's explain view reads these and no other. */
-const RESULT_FIELDS = ['category', 'compartment', 'contentKind', 'handle', 'parentHandle', 'score', 'snippet', 'title', 'updatedAt'];
+// Slice N1 (stable note id design v2): each content handle carries its id beside it.
+const RESULT_FIELDS = ['category', 'compartment', 'contentKind', 'handle', 'noteId', 'parentHandle', 'parentNoteId', 'score', 'snippet', 'title', 'updatedAt'];
 /** The coverage record the console renders. */
 const COVERAGE_FIELDS = ['answered', 'archive', 'consulted', 'invalidResults', 'partialSources', 'refusedByPolicy', 'refusedBySource',
   'searchedCategories', 'skipped', 'timedOut', 'truncatedResults', 'unavailable'];

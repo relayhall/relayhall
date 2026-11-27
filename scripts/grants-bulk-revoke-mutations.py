@@ -50,12 +50,12 @@ ROUTE = 'backend/src/routes/grants.ts'
 W_ADMIN = 'W admin: no grant is written for an administrator on a private Report of another Account'
 W_TYPE_WIDE = 'W type-wide: no exact Task grant is written for a holder of the type-wide grant'
 W_OWNER = 'W owner: the owning Account keeps its grant, its only source for the warrant ceiling it may set on the Task'
-W_CONNECTOR = 'W Connector: a Connector keeps its grant, its only source for the assignment cap (R3) it is checked against'
+W_CONNECTOR = 'W Connector (E744): non-assignment Connector grants are refused by the writer and historical rows are redundant'
 W_OPERATOR = 'W operator: an operator keeps its grant, because no root session lets its warrants past the ceiling check'
 W_ADDS = 'W adds access: the grant is written when it adds access, and the grantee then reads through the router'
 W_DESCENDANT = 'W descendants: a read grant is written for a Task initiator, whose Connectors would gain it'
-W_ROUTES = ("W through the routes: an administrator's creations write no creator or sponsor grant, its Connector's "
-            'write only the Connector pair, and access is unchanged')
+W_ROUTES = ("W through the routes (E744): an administrator and its Connector write no creator or sponsor grant, "
+            "a plain Account's Connector writes only the owning Account pair, and access is unchanged")
 B_REFUSED = ('B refusals: a root Account bearer is refused SESSION_ONLY and audited; a root Connector, a non-root session '
              'and MCP are refused, and nothing is written')
 B_DRY = 'B the dry run answers a verdict per id and writes nothing'
@@ -88,8 +88,8 @@ CONTROLS = [
     ('E407 item 2: the delegation question is dropped (only the engine is asked)', [
         (EFFECT, "    if (questions.containment.bypassed) {",
          "    if (questions.containment.bypassed || questions.containment.rule.verbs.length > 0) {"),
-    # The administrator's Connector keeps its pair for the same reason, so the route test follows it.
-    ], {W_OWNER, W_CONNECTOR, W_OPERATOR, W_ROUTES}),
+    # The plain Account's sponsored route task keeps its pair for the same reason, so the route test follows it.
+    ], {W_OWNER, W_OPERATOR, W_ROUTES}),
     ('E407 item 2: the delegation bypass no longer needs a role that derives root (an operator passes)', [
         (EFFECT, "      && ADMINISTRATOR_ROLES.has(role.toLowerCase()) && scopesForRole(role).includes('root');",
          "      && ADMINISTRATOR_ROLES.has(role.toLowerCase()) && (scopesForRole(role).includes('root') || role.length > 0);"),

@@ -1,4 +1,5 @@
 import { PREFERENCES_CACHE_KEY_PREFIX } from './theme';
+import { clearAllKnowledgeSessionStorage } from '../components/knowledge/knowledgeSessionCache';
 
 // Scope browser credentials to the actual deployment origin. A RelayHall
 // instance is one environment; separate instances already have separate origins,
@@ -61,6 +62,7 @@ export const auth = {
     // The announcement belongs to the session that earned it: leaving it would
     // announce a break-glass sign-in over somebody else's ordinary one.
     localStorage.removeItem(BREAK_GLASS_KEY);
+    clearAllKnowledgeSessionStorage();
   },
 
   /**

@@ -1,29 +1,28 @@
+import { RequestStatus } from '../components/RequestStatus';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AuthorityPreviewTable, type AuthorityPreviewData } from '../components/AuthorityPreviewTable';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { Fingerprint,
   AlertTriangle, Eye, FileKey2, KeyRound, Loader2,
   RefreshCw, ScrollText, ShieldCheck, Stamp,
 } from 'lucide-react';
 import { Button } from '../components/Button';
 import { Select } from '../components/ui/Select';
+import { SearchableSelect } from '../components/ui/SearchableSelect';
 import { ConfirmationModal } from '../components/ConfirmationModal';
 import { StepUpDialog } from '../components/access/StepUpDialog';
 import { STEP_UP_RETRY_DESCRIPTION, useStepUpRetry } from '../components/access/useStepUpRetry';
 import { sendWithStepUpRetry, type StepUpChallenge } from '../utils/stepUpChallenge';
-import { SetPasswordPanel } from '../components/access/SetPasswordPanel';
-import { SharedWritersPanel } from '../components/access/SharedWritersPanel';
-import { useRelayHallConfig } from '../contexts/RelayHallConfigContext';
-import { GroupStewardsPanel } from '../components/access/GroupStewardsPanel';
 import { principalLabel, readJson, ruleSummary, type ProfileRule, type StepUpRequest } from '../components/access/accessShared';
 import { CeilingRulesField } from '../components/access/CeilingRulesField';
 import { ceilingRuleProblems, rowsToRules, type CeilingRuleRow } from '../components/access/ceilingRules';
-import { ApprovalsQueue } from '../components/approvals/ApprovalsQueue';
 import { useMyPrincipal, usePrincipals } from '../hooks/usePrincipals';
+import { useAdminAudience } from '../hooks/useAdminAudience';
+import { adminAreaVisible, adminAudienceFrom, adminFloor } from '../config/adminNavigation';
 import type { Principal } from '../types/task';
 import { authenticatedFetch } from '../utils/auth';
 import { formatInstantForDateTimeLocal } from '../utils/dateFormat';
-import { assignableBy, mayChangeRoles } from '../utils/administratorSession';
+import { assignableBy } from '../utils/administratorSession';
 import { useRoleCatalogue } from '../hooks/useRoleCatalogue';
 import { RoleCatalogueList, RoleSelectionExplanation } from '../components/access/RoleExplanation';
 import {
@@ -32,15 +31,28 @@ import {
 import './AccessManagerPage.css';
 
 /**
- * The Access manager (AZ-S4, card aa48fb12; design 4d961e37 A17.9/§9.5) —
- * the GUI surface for the AZ-S4 slice scope: the pending-Approval queue
- * with edit-before-approve (§6.1, T7 board-only decisions under step-up),
- * the Warrant registry with per-warrant minted-identity lists and
- * suspension flags (§6.4), the granted-access inventory (what-if over the
- * live evaluator tables), credential reveals with reveal counters (§7.1,
- * step-up), and the §10 remediation queues with the directory staleness
- * alarms. Connector creation/narrowing, previews-for-self and the session
- * mint dialog's CLI/REST parity ride later slices per §13.
+ * AGENTS AND WARRANTS, AND THE PANELS THE ACCESS MANAGER HELD (card
+ * 94e78d19, slice ADM-S3; design "One Administration area" v3, ratified E988,
+ * section 3.2). The file keeps its historical name because full-tier drills
+ * and censuses anchor on this path.
+ *
+ * The Access manager (AZ-S4, card aa48fb12; design 4d961e37 A17.9/§9.5) was
+ * one page. It is now split, and every panel is mounted on exactly ONE page
+ * (pinned by `pages/panelMountCensus.test.ts`):
+ *
+ *  - `AgentsAndWarrantsPage` (this file, `/settings/agents`): Mint an agent,
+ *    the Warrant registry with per-warrant minted-identity lists and
+ *    suspension flags (§6.4), and credential reveals with reveal counters
+ *    (§7.1, step-up) — every login session, self-scoped by the server;
+ *  - Identities (`PrincipalsPage`): `RolePanel` and Set password;
+ *  - Directory: `IdentityProviders` and `GroupDirectoryBindings` (root);
+ *  - Groups: the Group roles panel;
+ *  - Access review: `InventoryPanel` (what-if over the live evaluator
+ *    tables) and `RemediationQueues` with the directory staleness alarms
+ *    (root);
+ *  - the Administration overview: the Shared-area writers pointer;
+ *  - the approvals hub: the pending-Approval queue (`/approvals`), which
+ *    already listed a superset of this page's queue (design F19).
  */
 
 import { AGENT_WORKING_SCOPES } from '../types/connections';
@@ -118,7 +130,7 @@ interface MintedIdentity {
  */
 const ROLE_DOCS_URL = 'https://github.com/relayhall/relayhall/blob/main/docs/roles.md';
 
-const RolePanel: React.FC<{
+export const RolePanel: React.FC<{
   principals: Principal[];
   issuerRole: string | null;
   ownPrincipalId: string | null;
@@ -194,19 +206,21 @@ const RolePanel: React.FC<{
         <div className="axm-editor-grid">
           <div className="form-group">
             <label htmlFor="axm-role-principal">Account</label>
-            <Select
+            <SearchableSelect
               id="axm-role-principal"
               required
               value={principalId}
-              onChange={(event) => { setPrincipalId(event.target.value); setRole(''); }}
-            >
-              <option value="">Choose an identity&hellip;</option>
-              {targets.map((principal) => (
-                <option key={principal.id} value={principal.id}>
-                  {principalLabel(principal)} &middot; {principal.kind} &middot; {principal.role || 'no role'}
-                </option>
-              ))}
-            </Select>
+              searchPlaceholder="Search accounts…"
+              options={[
+                { value: '', label: 'Choose an identity…' },
+                ...targets.map((principal) => ({
+                  value: principal.id,
+                  label: `${principalLabel(principal)} · ${principal.kind} · ${principal.role || 'no role'}`,
+                  keywords: [principal.handle, principal.displayName ?? '', principal.kind, principal.role || 'no role'],
+                })),
+              ]}
+              onChange={(nextValue) => { setPrincipalId(nextValue); setRole(''); }}
+            />
           </div>
           <div className="form-group">
             <label htmlFor="axm-role-value">
@@ -264,30 +278,60 @@ const RolePanel: React.FC<{
   );
 };
 
-export const AccessManagerPage: React.FC = () => {
-  const { me, scopes, loading: authorityLoading } = useMyPrincipal();
-  const { principals, reload: reloadPrincipals } = usePrincipals();
-  const { config } = useRelayHallConfig();
-  const [searchParams] = useSearchParams();
-  const deepLinkApprovalId = searchParams.get('approval');
+/**
+ * THE GROUP-ROLES POINTER'S AUDIENCE (design 5.2, Q-A option C): a session
+ * that may read Group roles (`principals:read` or `principals:admin`, the
+ * sub-panel's old gate) and sits BELOW the administrator floor, so it has no
+ * Administration link to find Groups by. Root and every role-act issuer are
+ * at the floor and find Groups in the Administration menu.
+ *
+ * The floor's plugin-admin term is read as not admitted here, and that cannot
+ * change the answer: the board admits `GET /plugin-admin` only to an admin or
+ * operator login session (design F17), and both roles already place the
+ * session at the floor through the pinned `mayChangeRoles` mirror. So the page
+ * asks the board nothing extra.
+ */
+export function groupRolesPointerVisible(principal: {
+  me: { role?: string | null } | null | undefined;
+  scopes: string[] | null | undefined;
+  settingsSurfaces: Parameters<typeof adminAudienceFrom>[0]['settingsSurfaces'];
+}): boolean {
+  const scopes = principal.scopes;
+  const reader = Array.isArray(scopes) && (scopes.includes('principals:read') || scopes.includes('principals:admin'));
+  return reader && !adminFloor(adminAudienceFrom(principal, false));
+}
+
+/**
+ * THE MOVED BOX (design section 4 rule 4). An old Access manager link arrives
+ * here through the alias, which hands over router state — never a query
+ * marker. The box is shown only to a session the Administration link itself
+ * is shown to, so it discloses nothing to a member; the audience is asked for
+ * only when the state is present.
+ */
+const MovedToAdministration: React.FC = () => {
+  const { audience, loading, failed } = useAdminAudience();
+  if (loading || failed || !adminAreaVisible(audience)) return null;
+  return (
+    <div className="axm-notice" role="status">
+      Administration panels moved to Administration. <Link to="/admin">Open Administration</Link>
+    </div>
+  );
+};
+
+export const AgentsAndWarrantsPage: React.FC = () => {
+  const { me, scopes, settingsSurfaces, loading: authorityLoading, failed: authorityFailed, reload: reloadAuthority } = useMyPrincipal();
+  const { principals } = usePrincipals();
+  const location = useLocation();
+  const movedFromAccessManager = (location.state as { movedFrom?: unknown } | null)?.movedFrom === 'access-manager';
   const [stepUp, setStepUp] = useState<StepUpRequest | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // §6.1/AZ-16 (review 1897c959 B3): the Access manager admits EVERY
-  // authenticated Account — the backend self-scope arm confines a non-root
-  // session to its own subtree (404-concealed outside it). Only the
-  // genuinely root-only surfaces (the cross-principal what-if inventory
-  // and the §10 remediation queue) stay behind the root gate.
-  const isRoot = Array.isArray(scopes)
-    ? scopes.includes('root')
-    : me?.role === 'admin' || me?.role === 'orchestrator';
-
-  // LENSES-c c1-A: the Group roles read rides principals:read, as GET /groups
-  // does; root also appoints and removes there. A session holding neither
-  // would only be refused, so the sub-panel is not mounted for it.
-  const canReadGroupRoles = isRoot
-    || (Array.isArray(scopes) && (scopes.includes('principals:read') || scopes.includes('principals:admin')));
+  // §6.1/AZ-16 (review 1897c959 B3): this page admits EVERY authenticated
+  // Account — the backend self-scope arm confines a non-root session to its
+  // own subtree (404-concealed outside it). The genuinely root-only panels
+  // left with the split (Access review, Directory).
+  const showGroupRolesPointer = groupRolesPointerVisible({ me, scopes, settingsSurfaces });
 
   const principalById = useMemo(() => new Map(principals.map((p) => [p.id, p])), [principals]);
 
@@ -299,35 +343,30 @@ export const AccessManagerPage: React.FC = () => {
   if (authorityLoading) {
     return <div className="axm-state"><Loader2 className="axm-spin" aria-hidden="true" /> Checking authority…</div>;
   }
+  // A FAILED identity read (429, 502/503, a network error) is not a refusal:
+  // say so and offer a retry, still showing nothing (review l29 R1 B1 sweep).
+  if (authorityFailed) {
+    return <RequestStatus loading={false} label="Checking authority…" error="Agents and warrants could not be loaded. Please try again." onRetry={reloadAuthority} />;
+  }
   if (!me) {
-    return <div className="axm-error" role="alert">The Access manager needs a resolved identity for this session.</div>;
+    return <div className="axm-error" role="alert">Agents and warrants needs a resolved identity for this session.</div>;
   }
 
   return (
     <div className="axm-page">
       <header className="axm-header">
-        <div><ShieldCheck aria-hidden="true" /><h1>Access manager</h1></div>
+        <div><ShieldCheck aria-hidden="true" /><h1>Agents and warrants</h1></div>
       </header>
       <p className="axm-intro">
-        Delegated access under the ratified authorization design: decide pending agent-mint approvals
-        (editing authority down before approving), keep the warrant registry honest, inspect who holds
-        what and from which source, reveal stored credentials under step-up, and work the remediation
-        queues. Every act here is attributed in the audit ledger with its full identity chain.
+        Delegated access under the ratified authorization design: mint a task-bounded agent, keep the warrant
+        registry honest, and reveal stored credentials under step-up. Every act here is attributed in the audit
+        ledger with its full identity chain. Pending approvals are decided on the <Link to="/approvals">approvals
+        hub</Link>.
       </p>
+      {movedFromAccessManager && <MovedToAdministration />}
       {error && <div className="axm-error" role="alert">{error}</div>}
       {notice && <div className="axm-notice" role="status">{notice}</div>}
 
-      {/* The queue is a shared component since card b1e3b16d (lane L1): the
-          approvals hub mounts the same one. This mount is the Access manager
-          panel, unchanged — its own filter, the published deep link
-          expanding the item in place — plus one link into the hub. */}
-      <ApprovalsQueue
-        mount="access-manager"
-        principalById={principalById}
-        deepLinkApprovalId={deepLinkApprovalId}
-        requestStepUp={setStepUp}
-        surface={surface}
-      />
       <MintAgentPanel requestStepUp={setStepUp} surface={surface} />
       <WarrantRegistry
         principals={principals}
@@ -335,53 +374,16 @@ export const AccessManagerPage: React.FC = () => {
         requestStepUp={setStepUp}
         surface={surface}
       />
-      {/* Owner ruling 60307311 §1.2. Offered to administrators, which includes
-          the `operator` role the root gate above excludes: an operator may
-          change ordinary roles and may not create elevated ones, and the route
-          enforces exactly that. */}
-      {mayChangeRoles(me?.role ?? null, scopes) && (
-        <RolePanel
-          principals={principals}
-          issuerRole={me?.role ?? null}
-          ownPrincipalId={me?.id ?? null}
-          onChanged={reloadPrincipals}
-          surface={surface}
-        />
-      )}
-      {/* Card bc5cd9f0. Same gate as the role control beside it, and for the
-          same reason: both are administrator-session acts bounded by
-          `canAssignRole`, and an operator who may change ordinary roles may
-          give those Accounts a way in. The route enforces exactly that. */}
-      {mayChangeRoles(me?.role ?? null, scopes) && (
-        <SetPasswordPanel
-          principals={principals}
-          issuerRole={me?.role ?? null}
-          ownPrincipalId={me?.id ?? null}
-          surface={surface}
-        />
-      )}
-      {/* Card 549cc51f (E298, E299): the shared-area writer list. Offered to
-          the same administrator sessions as the two panels above; the panel
-          asks the board for the administration view and renders nothing when
-          the board refuses it, and every change is a root or administrator
-          login-session act with a step-up, decided by the route. */}
-      {mayChangeRoles(me?.role ?? null, scopes) && (
-        <SharedWritersPanel
-          principals={principals}
-          requestStepUp={setStepUp}
-          surface={surface}
-          auditTrailAvailable={config.features.auditLog}
-        />
-      )}
-      {isRoot && <InventoryPanel principals={principals} surface={surface} />}
       <RevealPanel principals={principals} requestStepUp={setStepUp} surface={surface} />
-      {isRoot && <IdentityProviders surface={surface} />}
-      {isRoot && <GroupDirectoryBindings surface={surface} />}
-      {/* LENSES-c c1-A (card 46cfbd1d): the Group roles sub-panel. Every
-          reader sees role, holder and the live/inert flag; appoint and remove
-          are offered to a root session only, as the server allows. */}
-      {canReadGroupRoles && <GroupStewardsPanel isRoot={isRoot} principals={principals} surface={surface} />}
-      {isRoot && <RemediationQueues surface={surface} />}
+      {/* Q-A option C (design 5.2): the read-only Group roles view moved with
+          Group stewards to Groups. A member below the administrator floor
+          that could read it here is pointed there, so it stays reachable
+          through the menu path that member uses. */}
+      {showGroupRolesPointer && (
+        <p className="axm-muted">
+          Group roles are listed on <Link to="/admin/groups">Groups</Link>.
+        </p>
+      )}
 
       {stepUp && (
         <StepUpDialog
@@ -1142,6 +1144,8 @@ const WarrantRegistry: React.FC<{
       // worth a password, and the token would be burned by the refusal.
       if (problems.length > 0) return;
       ceilingRules = rowsToRules(ruleRows);
+    } else if (!draft.ceilingProfileId) {
+      return;
     }
     const ceilingWords = ceilingRules
       ? ` Its ceiling is the ${ceilingRules.length === 1 ? 'rule' : `${ceilingRules.length} rules`} you entered, published as this warrant's own Access profile.`
@@ -1246,10 +1250,22 @@ const WarrantRegistry: React.FC<{
             </div>
             <div className="form-group">
               <label htmlFor="axm-w-holder">Holder (connector or service account)</label>
-              <Select id="axm-w-holder" disabled={Boolean(editWarrant)} required value={draft.holderPrincipalId} onChange={(event) => setDraft({ ...draft, holderPrincipalId: event.target.value })}>
-                <option value="">Choose a holder…</option>
-                {holders.map((holder) => <option key={holder.id} value={holder.id}>{principalLabel(holder)}</option>)}
-              </Select>
+              <SearchableSelect
+                id="axm-w-holder"
+                disabled={Boolean(editWarrant)}
+                required
+                value={draft.holderPrincipalId}
+                searchPlaceholder="Search holders…"
+                options={[
+                  { value: '', label: 'Choose a holder…' },
+                  ...holders.map((holder) => ({
+                    value: holder.id,
+                    label: principalLabel(holder),
+                    keywords: [holder.handle, holder.displayName ?? '', holder.kind],
+                  })),
+                ]}
+                onChange={(nextValue) => setDraft({ ...draft, holderPrincipalId: nextValue })}
+              />
             </div>
             <div className="form-group">
               <label htmlFor="axm-w-anchor-type">Anchor</label>
@@ -1269,20 +1285,28 @@ const WarrantRegistry: React.FC<{
                 selector is required, exactly as before the rules existed. */}
             <div className="form-group axm-editor-wide">
               <label htmlFor="axm-w-profile">Ceiling profile (pins the published version)</label>
-              <Select
+              <SearchableSelect
                 id="axm-w-profile"
                 required={!editWarrant && ruleRows.length === 0}
                 disabled={ruleRows.length > 0}
                 aria-describedby={ruleRows.length > 0 ? 'axm-w-profile-hint' : undefined}
                 value={ruleRows.length > 0 ? '' : draft.ceilingProfileId}
-                onChange={(event) => setDraft({ ...draft, ceilingProfileId: event.target.value })}
-              >
-                <option value="">{editWarrant ? "Keep pinned ceiling" : "Choose a published profile…"}</option>
-                {editWarrant?.ceilingProfileId && !profiles.some(profile => profile.id === editWarrant.ceilingProfileId) && <option value={editWarrant.ceilingProfileId}>{editWarrant.ceilingProfileName} (current pin)</option>}
-                {profiles.filter((profile) => profile.publishedVersionNumber !== null).map((profile) => (
-                  <option key={profile.id} value={profile.id}>{profile.name} (v{profile.publishedVersionNumber})</option>
-                ))}
-              </Select>
+                searchPlaceholder="Search profiles…"
+                options={[
+                  { value: '', label: editWarrant ? 'Keep pinned ceiling' : 'Choose a published profile…' },
+                  ...(editWarrant?.ceilingProfileId && !profiles.some(profile => profile.id === editWarrant.ceilingProfileId)
+                    ? [{ value: editWarrant.ceilingProfileId, label: `${editWarrant.ceilingProfileName} (current pin)` }]
+                    : []),
+                  ...profiles
+                    .filter((profile) => profile.publishedVersionNumber !== null)
+                    .map((profile) => ({
+                      value: profile.id,
+                      label: `${profile.name} (v${profile.publishedVersionNumber})`,
+                      keywords: [profile.name, `v${profile.publishedVersionNumber}`],
+                    })),
+                ]}
+                onChange={(nextValue) => setDraft({ ...draft, ceilingProfileId: nextValue })}
+              />
               {ruleRows.length > 0 && (
                 <p id="axm-w-profile-hint" className="axm-muted">
                   Off while ceiling rules are entered below. Remove every rule to choose a profile instead.
@@ -1540,19 +1564,48 @@ export const InventoryPanel: React.FC<{
       </p>
       <label className="axm-filter axm-filter--wide">
         Identity
-        <Select value={principalId} onChange={(event) => { setCredentialId(''); setCredentialDraft(''); inspect(event.target.value, resourceType, ''); }} aria-label="Identity to inspect">
-          <option value="">Choose an identity…</option>
-          {principals.map((principal) => (
-            <option key={principal.id} value={principal.id}>{principalLabel(principal)} · {principal.kind}</option>
-          ))}
-        </Select>
+        <SearchableSelect
+          value={principalId}
+          aria-label="Identity to inspect"
+          searchPlaceholder="Search identities…"
+          options={[
+            { value: '', label: 'Choose an identity…' },
+            ...principals.map((principal) => ({
+              value: principal.id,
+              label: `${principalLabel(principal)} · ${principal.kind}`,
+              keywords: [principal.handle, principal.displayName ?? '', principal.kind],
+            })),
+          ]}
+          onChange={(nextValue) => { setCredentialId(''); setCredentialDraft(''); inspect(nextValue, resourceType, ''); }}
+        />
       </label>
       <label>Object type <Select aria-label="Preview object type" value={resourceType} onChange={event => {
         setResourceType(event.target.value); inspect(principalId, event.target.value);
       }}>{['task','phase','project','report','skill','personality','service'].map(type => <option key={type} value={type}>{type}</option>)}</Select></label>
-      {access?.credentials && access.credentials.length > 0 && <label>Credential <Select aria-label="Preview credential" value={credentialId} onChange={event => {
-        setCredentialId(event.target.value); setCredentialDraft(event.target.value); inspect(principalId, resourceType, event.target.value);
-      }}><option value="">Choose a credential…</option>{credentialId && !access.credentials.some(key => key.id === credentialId) && <option value={credentialId}>{credentialId} · selected by ID</option>}{access.credentials.map(credential => <option key={credential.id} value={credential.id}>{credential.id.slice(0, 8)} · {credential.transport} · {credential.live ? 'active' : 'inactive'}</option>)}</Select></label>}
+      {access?.credentials && access.credentials.length > 0 && (
+        <label>
+          Credential{' '}
+          <SearchableSelect
+            aria-label="Preview credential"
+            value={credentialId}
+            searchPlaceholder="Search credentials…"
+            options={[
+              { value: '', label: 'Choose a credential…' },
+              ...(credentialId && !access.credentials.some(key => key.id === credentialId)
+                ? [{ value: credentialId, label: `${credentialId} · selected by ID`, keywords: [credentialId] }]
+                : []),
+              ...access.credentials.map(credential => ({
+                value: credential.id,
+                label: `${credential.id.slice(0, 8)} · ${credential.transport} · ${credential.live ? 'active' : 'inactive'}`,
+                keywords: [credential.id, credential.transport, credential.live ? 'active' : 'inactive'],
+              })),
+            ]}
+            onChange={nextValue => {
+              setCredentialId(nextValue); setCredentialDraft(nextValue); inspect(principalId, resourceType, nextValue);
+            }}
+          />
+        </label>
+      )}
       {access?.credentialsTruncated && <p role="status">Only the first 50 credentials are listed, including inactive history. Enter an exact credential ID to inspect another credential for this identity.</p>}
       {principalId && <form onSubmit={event => {
         event.preventDefault();
@@ -1671,12 +1724,20 @@ const RevealPanel: React.FC<{
       </p>
       <label className="axm-filter axm-filter--wide">
         Identity
-        <Select value={principalId} onChange={(event) => selectIdentity(event.target.value)} aria-label="Identity whose credentials to list">
-          <option value="">Choose a delegated identity…</option>
-          {delegated.map((principal) => (
-            <option key={principal.id} value={principal.id}>{principalLabel(principal)} · {principal.kind}</option>
-          ))}
-        </Select>
+        <SearchableSelect
+          value={principalId}
+          aria-label="Identity whose credentials to list"
+          searchPlaceholder="Search delegated identities…"
+          options={[
+            { value: '', label: 'Choose a delegated identity…' },
+            ...delegated.map((principal) => ({
+              value: principal.id,
+              label: `${principalLabel(principal)} · ${principal.kind}`,
+              keywords: [principal.handle, principal.displayName ?? '', principal.kind],
+            })),
+          ]}
+          onChange={(nextValue) => selectIdentity(nextValue)}
+        />
       </label>
       {loading && <div className="axm-state"><Loader2 className="axm-spin" aria-hidden="true" /> Loading credentials…</div>}
       {!loading && principalId && credentials.length === 0 && <div className="axm-empty">No credentials on this identity.</div>}
@@ -1719,7 +1780,7 @@ const RevealPanel: React.FC<{
 
 /* ── Remediation (§10) + directory staleness (AZ-30) ─────────────────── */
 
-const RemediationQueues: React.FC<{
+export const RemediationQueues: React.FC<{
   surface: (kind: 'notice' | 'error', message: string) => void;
 }> = ({ surface }) => {
   const [queue, setQueue] = useState<any[]>([]);
@@ -1809,7 +1870,7 @@ interface GroupBindingRow {
   externalGroupRef: string | null;
 }
 
-const GroupDirectoryBindings: React.FC<{
+export const GroupDirectoryBindings: React.FC<{
   surface: (kind: 'notice' | 'error', message: string) => void;
 }> = ({ surface }) => {
   const [groups, setGroups] = useState<GroupBindingRow[]>([]);
@@ -1873,8 +1934,8 @@ const GroupDirectoryBindings: React.FC<{
       {loading && <div className="axm-state"><Loader2 className="axm-spin" aria-hidden="true" /> Loading Groups…</div>}
       {!loading && groups.length === 0 && <div className="axm-empty">No Groups exist yet.</div>}
       {!loading && groups.length > 0 && (
-        <div className="axm-table" role="table" aria-label="Group directory bindings">
-          <div className="axm-trow axm-trow--head" role="row">
+        <div className="axm-table axm-table--binding" role="table" aria-label="Group directory bindings">
+          <div className="axm-trow axm-trow--binding axm-trow--head" role="row">
             <span role="columnheader">Group</span>
             <span role="columnheader">Identity provider</span>
             <span role="columnheader">External group reference</span>
@@ -1884,7 +1945,7 @@ const GroupDirectoryBindings: React.FC<{
             const pending = draft[group.id] ?? { providerId: providers[0]?.id ?? '', ref: '' };
             const bound = group.identityProviderId !== null;
             return (
-              <div className="axm-trow" role="row" key={group.id}>
+              <div className="axm-trow axm-trow--binding" role="row" key={group.id}>
                 <span role="cell"><strong>{group.name}</strong></span>
                 <span role="cell">
                   {bound ? providerName(group.identityProviderId) : (
@@ -1892,19 +1953,21 @@ const GroupDirectoryBindings: React.FC<{
                       <label className="axm-inline-label" htmlFor={`axm-bind-provider-${group.id}`}>
                         Identity provider
                       </label>
-                      <select
+                      <SearchableSelect
                         id={`axm-bind-provider-${group.id}`}
                         value={pending.providerId}
                         disabled={busyId !== null || providers.length === 0}
-                        onChange={(event) => setDraft((current) => ({
-                          ...current,
-                          [group.id]: { ...pending, providerId: event.target.value },
+                        placeholder="No providers"
+                        searchPlaceholder="Search providers…"
+                        options={providers.map((provider) => ({
+                          value: provider.id,
+                          label: provider.name,
                         }))}
-                      >
-                        {providers.map((provider) => (
-                          <option key={provider.id} value={provider.id}>{provider.name}</option>
-                        ))}
-                      </select>
+                        onChange={(nextValue) => setDraft((current) => ({
+                          ...current,
+                          [group.id]: { ...pending, providerId: nextValue },
+                        }))}
+                      />
                     </>
                   )}
                 </span>
@@ -1916,6 +1979,7 @@ const GroupDirectoryBindings: React.FC<{
                       </label>
                       <input
                         id={`axm-bind-ref-${group.id}`}
+                        className="form-input axm-binding-ref"
                         type="text"
                         value={pending.ref}
                         disabled={busyId !== null}
@@ -2010,7 +2074,7 @@ const fetchedAtLabel = (value: number | null | undefined): string => {
   return new Date(value).toLocaleString();
 };
 
-const IdentityProviders: React.FC<{
+export const IdentityProviders: React.FC<{
   surface: (kind: 'notice' | 'error', message: string) => void;
 }> = ({ surface }) => {
   const [providers, setProviders] = useState<IdentityProviderRow[]>([]);
@@ -2214,8 +2278,8 @@ const IdentityProviders: React.FC<{
         <div className="axm-empty">No Identity provider is configured. Sign-in uses passwords only.</div>
       )}
       {!loading && providers.length > 0 && (
-        <div className="axm-table" role="table" aria-label="Identity providers">
-          <div className="axm-trow axm-trow--head" role="row">
+        <div className="axm-table axm-table--idp" role="table" aria-label="Identity providers">
+          <div className="axm-trow axm-trow--idp axm-trow--head" role="row">
             <span role="columnheader">Provider</span>
             <span role="columnheader">Status</span>
             <span role="columnheader">Declarations</span>
@@ -2225,7 +2289,7 @@ const IdentityProviders: React.FC<{
           {providers.map((provider) => {
             const providerHealth = health[provider.id];
             return (
-              <div className="axm-trow" role="row" key={provider.id}>
+              <div className="axm-trow axm-trow--idp" role="row" key={provider.id}>
                 <span role="cell">
                   <strong>{provider.name}</strong>
                   <small>{provider.issuer}</small>
@@ -2233,7 +2297,7 @@ const IdentityProviders: React.FC<{
                 <span role="cell" className={provider.status === 'active' ? 'axm-status axm-status--active' : 'axm-status axm-status--lapsed'}>
                   {provider.status} · {provider.provisioningMode}
                 </span>
-                <span role="cell">
+                <span role="cell" className="axm-idp-declarations">
                   {provider.subjectImmutable
                     ? <span className="axm-badge">subjects immutable</span>
                     : <span className="axm-badge axm-badge--warn">subjects NOT declared immutable</span>}
@@ -2259,7 +2323,7 @@ const IdentityProviders: React.FC<{
                     </>
                   ) : <span className="axm-muted">not checked this session</span>}
                 </span>
-                <span role="cell">
+                <span role="cell" className="axm-idp-actions">
                   <Button
                     variant="secondary"
                     size="compact"
@@ -2353,17 +2417,18 @@ const IdentityProviders: React.FC<{
                         {listed.length === 0 && <li className="axm-muted">No groups allowed yet</li>}
                       </ul>
                       <label className="axm-inline-label" htmlFor="axm-add-login-group">Allow a group</label>
-                      <select
+                      <SearchableSelect
+                        size="standard"
                         id="axm-add-login-group"
                         disabled={gateBusy || selectable.length === 0}
                         value=""
-                        onChange={(event) => addLoginGroup(provider.id, event.target.value)}
-                      >
-                        <option value="">Choose a group…</option>
-                        {selectable.map((group) => (
-                          <option key={group.id} value={group.id}>{group.name}</option>
-                        ))}
-                      </select>
+                        searchPlaceholder="Search groups…"
+                        options={[
+                          { value: '', label: 'Choose a group…' },
+                          ...selectable.map((group) => ({ value: group.id, label: group.name })),
+                        ]}
+                        onChange={(nextValue) => addLoginGroup(provider.id, nextValue)}
+                      />
                     </>
                   )}
                 </span>

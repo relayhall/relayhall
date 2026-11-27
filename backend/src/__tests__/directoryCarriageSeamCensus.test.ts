@@ -108,6 +108,13 @@ interface RegisterEntry { file: string; classes: MemberClass[]; why: string }
  */
 const MEMBER_REGISTER: RegisterEntry[] = [
   {
+    file: 'services/KnowledgeRepositoryService.ts',
+    classes: ['authorization', 'disclosure'],
+    why: 'repository map RM-1 (E538, sections 3.3 and 4.1): a member of an attached Group, or of a Group read grantee of an '
+      + "attached Project's compartment, reads the record of a map it can read; a credential is named only by a member of a "
+      + 'Group in its usableBy. Membership by ANY source, as the exporter ships Group grants; it READS only and writes NOTHING.',
+  },
+  {
     file: 'services/GroupService.ts',
     classes: ['write', 'authorization', 'disclosure', 'comment'],
     why: 'local membership add/remove and the permitted account snapshot sink. '
@@ -135,6 +142,35 @@ const MEMBER_REGISTER: RegisterEntry[] = [
       + "reads the appointee's own member row FOR SHARE (a manager is appointed only from the active members, "
       + "C.4 step 4), and the manager lens counts each stewarded Group's active members (C.8). Neither "
       + 'admits anybody to anything by itself.',
+  },
+  {
+    file: 'services/AccessMapService.ts',
+    classes: ['disclosure'],
+    why: 'Permission Map v1.4 (E1084): disclosure-only reads for active member-of / group-members edges, '
+      + 'group knowledge writers, visibleNominatingEdges group-grant/role/owner filtering, and simulation nomination '
+      + 'for a root-nominated Group. Never used for live authorization decisions without viewer/steward disclosure gates.',
+  },
+  {
+    file: 'services/StewardGrantService.ts',
+    classes: ['authorization'],
+    why: 'LENSES-c c2 (AZ-A8, probe Q7): a steward sharing a Project read or write through a Group grant '
+      + "holds its OWN active member row in that Group FOR SHARE (lockExactSources), so a concurrent member "
+      + 'removal waits for the act or, if it committed first, drops that source and the share is refused. '
+      + 'It only NARROWS a source the shared grant seam already found; it writes NOTHING here and admits '
+      + 'nobody to anything by itself.',
+  },
+  {
+    file: 'services/GroupChangeTargets.ts',
+    classes: ['authorization'],
+    why: 'card a09cc8e7 (E325 T3 S7): the membership row a group.member change is filed against, compared at decide and '
+      + 'matched before its revert, so a directory row is refused and a row someone changed stays. It writes NOTHING here: '
+      + 'the add and the removal run in GroupService.',
+  },
+  {
+    file: 'services/IdentityAndConnectorChangeTargets.ts',
+    classes: ['authorization'],
+    why: 'card 1fd0327e (E721 T3a): the identity.home_group target checks at filing and under FOR SHARE at decide that the '
+      + 'target Account is an active member of the chosen Group before HomeGroupService sets the pointer. It writes NOTHING here.',
   },
   {
     file: 'services/ChangeRequestService.ts',
@@ -265,6 +301,48 @@ const MEMBER_REGISTER: RegisterEntry[] = [
     file: 'services/identity/ScimGroupProvisioning.ts',
     classes: ['comment'],
     why: 'RH-LENSES-a: a comment stating that the SCIM DELETE writes no group_members row directly',
+  },
+  {
+    file: 'routes/groups.ts',
+    classes: ['authorization', 'disclosure'],
+    why: 'PAK-K3 (card 83d4b807): the Group knowledge-writers routes check that an appointed writer is an active human '
+      + 'member of the Group, join active membership when listing effective Group knowledge writers, and count active '
+      + 'members when a steward adds or removes a writer. They write nothing to group_members and name no carriage table.',
+  },
+  {
+    file: 'services/KnowledgeArmEvaluator.ts',
+    classes: ['authorization'],
+    why: 'PAK-K3 (card 83d4b807): the live Project, Group and Public knowledge write-tier predicates join active '
+      + 'Group membership by any source for owning Groups, Group write grants, Group knowledge writers and Public '
+      + 'writer Groups. They write nothing and name no carriage table.',
+  },
+  {
+    file: 'services/KnowledgeLifecycleExporter.ts',
+    classes: ['disclosure'],
+    why: 'PAK-K0 (card 83d4b807): snapshot.jwt schema_version 2 derives each exported Group space steward set from '
+      + 'active human Group members holding live steward roles or group_knowledge_writers rows, and expands '
+      + 'shared_writers with active human members of knowledge_public_group_writers Groups. It writes nothing and names no carriage table.',
+  },
+  {
+    file: 'services/KnowledgeSharedWriterService.ts',
+    classes: ['authorization', 'disclosure'],
+    why: 'PAK-K3 (card 83d4b807): counts active human members of each Public writer Group for the Settings > Access '
+      + 'listing and checks active human membership of a Public writer Group in isActiveSharedWriter. It writes nothing and names no carriage table.',
+  },
+  {
+    file: 'services/ObjectRoleService.ts',
+    classes: ['authorization', 'disclosure'],
+    why: 'Wave 10 (E950, card fce79f19): resolves active human Group memberships for delegated object_role_grants standing '
+      + 'and legacy grants fallback expansion, counts active members and marks Groups with directory-sourced members in the '
+      + 'share dialog target/grant listing, refuses Admin self-group delegation, and counts affected Accounts for the preview/cap guard. '
+      + 'It writes nothing to group_members and names no carriage table.',
+  },
+  {
+    file: 'utils/objectRoleCondition.ts',
+    classes: ['authorization'],
+    why: 'Wave 10 (E950, card fce79f19): THE shared SQL fragment for delegated object_role_grants. A Group grant confers tier '
+      + 'only while the acting parentless human Account is an active member of the active Group via group_members by any source. '
+      + 'It writes nothing and names no carriage table.',
   },
 ];
 

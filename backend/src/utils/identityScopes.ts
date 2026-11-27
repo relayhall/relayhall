@@ -92,12 +92,19 @@ export function scopesForRole(role: string | null | undefined): Scope[] {
  * person reads should not reorder itself because one role's derivation happened
  * to list its scopes differently from another's.
  */
+/** Issued only by a Budgets enrolment (slice H2). */
+const ENROLMENT_ONLY_SCOPE: Scope = 'holds:write';
+
 export function delegableScopes(sessionScopes: string[] | null | undefined): Scope[] {
   const held = Array.isArray(sessionScopes) ? sessionScopes : [];
+  // `holds:write` (Budgets design 3.2, E492) is never on this menu: it is
+  // issued by a Budgets enrolment alone, to the Account's hold Connector, and
+  // a credential that carries it carries nothing else, so offering it beside
+  // other scopes could only produce refusals (HOLDS_WRITE_EXCLUSIVE).
   if (held.includes(ROOT_SCOPE)) {
-    return MINTABLE_SCOPES.filter((scope) => scope !== ROOT_SCOPE);
+    return MINTABLE_SCOPES.filter((scope) => scope !== ROOT_SCOPE && scope !== ENROLMENT_ONLY_SCOPE);
   }
-  return MINTABLE_SCOPES.filter((scope) => scope !== ROOT_SCOPE && held.includes(scope));
+  return MINTABLE_SCOPES.filter((scope) => scope !== ROOT_SCOPE && scope !== ENROLMENT_ONLY_SCOPE && held.includes(scope));
 }
 
 /**

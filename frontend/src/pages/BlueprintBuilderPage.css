@@ -1,0 +1,382 @@
+.blueprint-builder-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.blueprint-builder-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.blueprint-builder-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.blueprint-builder-title h1 {
+  margin: 0;
+  font-size: var(--text-2xl);
+}
+
+.blueprint-builder-back,
+.blueprint-builder-nav-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--control-compact);
+  padding: 0 var(--space-2);
+  color: var(--text-accent);
+  text-decoration: none;
+  font-size: var(--text-sm);
+  border-radius: var(--radius-control);
+}
+
+.blueprint-builder-back:focus-visible,
+.blueprint-builder-nav-link:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+
+.blueprint-builder-status {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.blueprint-builder-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.blueprint-builder-error {
+  padding: var(--space-3);
+  border-left: 3px solid var(--status-danger);
+  background: var(--status-danger-soft);
+  color: var(--text-error);
+  font-size: var(--text-sm);
+}
+
+.blueprint-builder-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-4);
+  align-items: start;
+}
+
+.blueprint-builder-inspector {
+  width: min(100%, 460px);
+  padding: var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.blueprint-builder-inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.blueprint-builder-depends-on {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: var(--space-3);
+  margin: 0;
+}
+
+.blueprint-builder-depends-on legend {
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+  padding: 0 var(--space-1);
+}
+
+.blueprint-builder-deps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.blueprint-builder-deps-list label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.blueprint-builder-settings {
+  padding: var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.blueprint-builder-settings h2 {
+  margin: 0;
+  font-size: var(--text-xl);
+}
+
+.blueprint-builder-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-4);
+}
+
+.blueprint-builder-settings-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.blueprint-builder-settings-grid input {
+  min-height: var(--control-standard);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.blueprint-builder-note {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+@media (max-width: 768px) {
+  .blueprint-builder-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .blueprint-builder-inspector {
+    width: 100%;
+  }
+}
+
+.blueprint-builder-inspector .task-detail-layout {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.blueprint-builder-target-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.blueprint-builder-target-field > label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.blueprint-builder-target-field > label > input {
+  min-height: var(--control-standard);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.blueprint-structured-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-1);
+}
+
+.blueprint-structured-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.blueprint-structured-row input {
+  flex: 1 1 auto;
+  min-height: var(--control-compact);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+
+.blueprint-references-panel {
+  grid-column: 1 / -1;
+  padding: var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.blueprint-references-panel h2 {
+  margin: 0;
+  font-size: var(--text-xl);
+}
+
+.blueprint-references-empty {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.blueprint-references-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.blueprint-references-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-app);
+  font-size: var(--text-sm);
+}
+
+.blueprint-references-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.blueprint-references-kind,
+.blueprint-references-req {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.blueprint-references-name {
+  color: var(--text-primary);
+}
+
+.blueprint-references-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.blueprint-references-sha {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-accent);
+}
+
+.blueprint-builder-target-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.blueprint-builder-textarea {
+  min-height: 72px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+
+.blueprint-builder-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.blueprint-builder-validation-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-full);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+}
+
+.blueprint-builder-validation-status[data-validation-state='valid'] {
+  border-color: var(--status-success);
+  background: var(--status-success-soft);
+  color: var(--text-success);
+}
+
+.blueprint-builder-validation-status[data-validation-state='invalid'] {
+  border-color: var(--status-danger);
+  background: var(--status-danger-soft);
+  color: var(--text-error);
+}
+
+.blueprint-builder-validation-status[data-validation-state='unavailable'] {
+  border-color: var(--status-warning);
+  background: var(--status-warning-soft);
+  color: var(--text-warning);
+}
+
+.blueprint-builder-validation-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.blueprint-builder-validation-field {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.blueprint-builder-warning,
+.blueprint-builder-validation-unavailable {
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--status-warning);
+  background: var(--status-warning-soft);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.blueprint-builder-warning p {
+  margin: 0;
+}

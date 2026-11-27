@@ -45,6 +45,8 @@ export const ACTION_LABELS: Record<string, string> = {
   'approval.export_stalled': 'Not exported',
   // The change was undone at the end of its approved lifetime.
   'approval.reverted': 'Reverted',
+  // KA-4 part C (migration 177): a request for a new source a registration answered.
+  'approval.fulfilled': 'Fulfilled',
 };
 
 /** An action this page has not learned reads as itself, never as another. */

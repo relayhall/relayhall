@@ -1,7 +1,7 @@
 import React from 'react';
 import { ArrowRight, Link2, CheckCircle2, CirclePlay, CircleAlert, Clock, Radio } from 'lucide-react';
 
-import { MapCardTitle } from './MapCardTitle';
+import { MapCardTitle, MapPageLink, type MapCardOpen } from './MapCardTitle';
 import type { AggregateFacts, InternalRollup } from './mapGraphModel';
 
 /**
@@ -34,28 +34,37 @@ export interface MapAggregateCardProps {
   nameClass?: string;
   goal?: string | null;
   showGoal?: boolean;
+  /** The Project's or Phase's page, when the Map knows its address (E796). */
+  open?: MapCardOpen | null;
 }
 
 export const MapAggregateCard: React.FC<MapAggregateCardProps> = ({
-  facts, internal, selected, onSelect, passive = false, nameClass = '', goal, showGoal = false,
-}) => (
+  facts, internal, selected, onSelect, passive = false, nameClass = '', goal, showGoal = false, open = null,
+}) => {
+  const archivedCount = facts.archived ?? 0;
+  const doneCount = facts.completed + archivedCount;
+  return (
   <>
-                {/* A Phase node names its Project first: the phase name alone
-                    repeats across the estate and identifies nothing. A Project
-                    node would only repeat itself, so it does not. */}
+                {/* A Phase node names its Project + tier; a Project node carries
+                    an explicit Project kicker so neither stats card can be
+                    mistaken for an ordinary Task tile (E938). */}
                 {facts.kind === 'phase' ? (
-                  <span className="map-aggregate-lane">{facts.laneLabel}</span>
-                ) : null}
+                  <span className="map-aggregate-lane">{facts.laneLabel} · Phase</span>
+                ) : (
+                  <span className="map-aggregate-lane map-aggregate-kicker">Project</span>
+                )}
                 {/* A REAL control, so the §4 reveal is reachable by keyboard
                     and not only by pointer. Round 5 found the collapse
                     unreachable: aggregate nodes carried no hover, focus or
                     click state at all, so a collapsed relationship could never
                     come back for anyone. */}
-                {passive ? (
+                {passive ? (open ? (
+                  <MapPageLink open={open} className={`map-aggregate-select map-aggregate-name ${nameClass}`}>{facts.label}</MapPageLink>
+                ) : (
                   <span className={`map-aggregate-select map-aggregate-name ${nameClass}`}>{facts.label}</span>
-                ) : <MapCardTitle label={facts.label}
+                )) : <MapCardTitle label={facts.label}
                   accessibleName={facts.kind === 'project' ? `Select project ${facts.label}` : `Select phase ${facts.label} of project ${facts.laneLabel}`}
-                  selected={selected} onSelect={onSelect} />}
+                  selected={selected} onSelect={onSelect} open={open} />}
                 {goal ? <span className={`map-band-goal${showGoal ? '' : ' map-contracted'}`}>{goal}</span> : null}
                 <span
                   className="map-aggregate-ring"
@@ -68,8 +77,9 @@ export const MapAggregateCard: React.FC<MapAggregateCardProps> = ({
                       ring's percentage. The model always carried
                       facts.completed; this surface just never consumed it.
                       Rendered in §1's order: done, now, stuck, next. */}
-                  <span className="map-lane-counter" data-count="done" title={`${facts.completed} done`}>
-                    <CheckCircle2 className="map-counter-symbol" size={16} aria-hidden="true" />{facts.completed}<span className="map-counter-word"> done</span>
+                  <span className="map-lane-counter map-lane-counter--done" data-count="done"
+                    title={archivedCount > 0 ? `${doneCount} done (${facts.completed} completed, ${archivedCount} archived)` : `${doneCount} done`}>
+                    <CheckCircle2 className="map-counter-symbol" size={16} aria-hidden="true" />{doneCount}<span className="map-counter-word"> done</span>
                   </span>
                   {facts.agentsLive > 0 ? <span className="map-lane-counter map-lane-counter--live"
                     title={`${facts.agentsLive} working now`}><Radio className="map-counter-symbol" size={16} aria-hidden="true" />{facts.agentsLive}<span className="map-counter-word"> working now</span></span> : null}
@@ -81,7 +91,7 @@ export const MapAggregateCard: React.FC<MapAggregateCardProps> = ({
                     title={`${facts.stuck} stuck`}>
                     <CircleAlert className="map-counter-symbol" size={16} aria-hidden="true" />{facts.stuck}<span className="map-counter-word"> blocked</span>
                   </span>
-                  <span className="map-lane-counter" data-count="next" title={`${facts.upNext} up next`}>
+                  <span className="map-lane-counter map-lane-counter--next" data-count="next" title={`${facts.upNext} up next`}>
                     <Clock className="map-counter-symbol" size={16} aria-hidden="true" />{facts.upNext}<span className="map-counter-word"> next</span>
                   </span>
                   {/* Round 14 B1: the relationships that fold INSIDE this node
@@ -108,7 +118,7 @@ export const MapAggregateCard: React.FC<MapAggregateCardProps> = ({
                   {facts.kind === 'project'
                     ? `Project ${facts.label}`
                     : `Phase ${facts.label} of project ${facts.laneLabel}`},
-                  {' '}{facts.taskCount} tasks, {facts.completed} done,
+                  {' '}{facts.taskCount} tasks, {doneCount} done,
                   {' '}{Math.round(facts.progress * 100)}% complete,
                   {' '}{facts.agentsLive} working now, {facts.stuck} stuck,
                   {' '}{facts.upNext} up next
@@ -118,4 +128,5 @@ export const MapAggregateCard: React.FC<MapAggregateCardProps> = ({
                     ? `, ${internal.knowledge} Report ${internal.knowledge === 1 ? 'link' : 'links'} inside` : ''}
                 </span>
   </>
-);
+  );
+};

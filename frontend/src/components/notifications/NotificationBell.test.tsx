@@ -54,7 +54,10 @@ function actionItem(kind: ActionItem['kind'], id: string, over: Partial<ActionIt
   const object = kind === 'decision' ? { type: 'approval' as const, id, title: `Decision ${id}` }
     : kind === 'skill' ? { type: 'skill' as const, id, title: `skill-${id}` }
       : { type: 'task' as const, id, title: `Task ${id}` };
-  const href = kind === 'decision' ? `/notifications?tab=approvals&approval=${id}` : kind === 'skill' ? `/skills?skill=${id}` : `/tasks/${id}`;
+  // The server's link (design section 3.3): a Skill review links its Version only when its detail carries that number.
+  const version = over.detail?.version;
+  const skillHref = typeof version === 'number' ? `/skills/${id}/versions/${version}` : `/skills?skill=${id}`;
+  const href = kind === 'decision' ? `/notifications?tab=approvals&approval=${id}` : kind === 'skill' ? skillHref : `/tasks/${id}`;
   return {
     key: `${kind}:${id}`, kind, reasons: kind === 'verify' ? ['verifier'] : kind === 'stuck' ? ['status'] : [String(kind)],
     since: hoursAgo(3), object, project: null, href,
@@ -219,7 +222,7 @@ describe('the popover', () => {
     // The server's own href; `/notifications` is an alias of the Action Center.
     expect(within(panel).getByRole('link', { name: 'Decision d1' })).toHaveAttribute('href', '/notifications?tab=approvals&approval=d1');
     expect(within(panel).getByRole('link', { name: 'Task v1' })).toHaveAttribute('href', '/tasks/v1');
-    expect(within(panel).getByRole('link', { name: 'skill-k1' })).toHaveAttribute('href', '/skills?skill=k1');
+    expect(within(panel).getByRole('link', { name: 'skill-k1' })).toHaveAttribute('href', '/skills/k1/versions/3');
     expect(within(panel).getAllByText('Grant request from conn-a waits for your decision')).toHaveLength(2);
     expect(within(panel).getByText('Skill version 3 waits for review, submitted by editor-one')).toBeInTheDocument();
     expect(within(panel).getAllByText('Waiting 3 h')).toHaveLength(5);

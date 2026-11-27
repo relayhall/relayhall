@@ -33,13 +33,15 @@ _OVERFLOW = object()
 
 
 class ChildError(Exception):
-    """A named failure of an owned child. `args[0]` is the code; never child output."""
+    """A named failure of an owned child. `args[0]` is the code; never child output. `denied` is True when the
+    operating system refused to start the binary for this user (an access-control denial, not a missing file)."""
 
-    def __init__(self, code, pid=None, exit_code=None):
+    def __init__(self, code, pid=None, exit_code=None, denied=False):
         super().__init__(code)
         self.code = code
         self.pid = pid
         self.exit_code = exit_code
+        self.denied = denied
 
 
 # ── Windows: a Job Object that kills the tree when it is closed ──────────────
@@ -128,6 +130,8 @@ class OwnedChild:
             kwargs["start_new_session"] = True
         try:
             self.process = (popen or subprocess.Popen)(list(argv), **kwargs)
+        except PermissionError:
+            raise ChildError(f"{code_prefix}_START_FAILED", denied=True) from None
         except (OSError, ValueError):
             raise ChildError(f"{code_prefix}_START_FAILED") from None
         if self.platform == "win32" and popen is None:

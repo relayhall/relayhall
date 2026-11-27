@@ -1,0 +1,82 @@
+/* KV-8 (card 4efb6f86): a note's leading metadata block, beside the note in the full-page reader and the side
+   panel. Values are text and wrap anywhere. Theme tokens and the estate's type scale only. */
+
+.knowledge-properties {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  margin-top: var(--space-2);
+}
+
+.knowledge-properties-summary {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+
+.knowledge-properties-summary:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.knowledge-properties-list {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--space-1) var(--space-3);
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.knowledge-properties-list dt {
+  color: var(--text-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.knowledge-properties-list dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.knowledge-properties-note {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.knowledge-properties-raw {
+  margin: 0;
+  max-width: 100%;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.knowledge-properties-empty {
+  color: var(--text-tertiary);
+}
+
+.knowledge-properties-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.knowledge-properties-chip {
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}

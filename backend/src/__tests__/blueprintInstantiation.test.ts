@@ -106,6 +106,11 @@ describe('ordered Blueprint instantiation boundary', () => {
     expect(f.events.findIndex(e => e.includes('INSERT INTO blueprint_instantiations('))).toBeLessThan(f.events.findIndex(e => e.includes('INSERT INTO blueprint_instantiation_requests(')));
     expect(f.events.at(-1)).toBe('COMMIT'); expect(f.client.release).toHaveBeenCalledTimes(1);
   });
+  test('instantiation reads current rows: READ COMMITTED, with the graph lock its first database act (owner ruling E679)', async () => {
+    const f = fixture(); await f.service.instantiate('minimal-project', f.request, key, caller);
+    expect(f.events.slice(0, 4)).toEqual(['BEGIN ISOLATION LEVEL READ COMMITTED', "SET LOCAL statement_timeout = '15s'", "SET LOCAL lock_timeout = '5s'", 'LOCK TABLE task_dependencies IN SHARE ROW EXCLUSIVE MODE']);
+    expect((projectService.create as jest.Mock).mock.calls[0][2]).toMatchObject({ source: 'blueprint', dependencyGraphLocked: true });
+  });
   test('retired committed replay returns original snapshot without re-deciding authority or invoking writers', async () => {
     const f = fixture({ replay: true, retired: true, noWriteAuthority: true });
     // A current body-limit reduction cannot invalidate a committed retry.

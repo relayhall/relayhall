@@ -60,6 +60,7 @@ services:
       # Stable operator-provisioned UUID; unset keeps versioned coordination closed.
       RELAYHALL_DEPLOYMENT_ID: ${RELAYHALL_DEPLOYMENT_ID:-}
       RELAYHALL_LIFECYCLE_POLICY_MODE: ${RELAYHALL_LIFECYCLE_POLICY_MODE:-off}
+      RELAYHALL_MAIN_DERIVATION: ${RELAYHALL_MAIN_DERIVATION:-off}
       RELAYHALL_LIFECYCLE_POLICY_ID: ${RELAYHALL_LIFECYCLE_POLICY_ID:-relayhall.contract-only}
       RELAYHALL_LIFECYCLE_POLICY_VERSION: ${RELAYHALL_LIFECYCLE_POLICY_VERSION:-1}
       NODE_OPTIONS: "--max-old-space-size=512"
@@ -78,6 +79,8 @@ services:
       TOKEN_EXPIRY: ${TOKEN_EXPIRY:-30d}
       # Named Accounts and first-administrator setup are part of a new install.
       RELAYHALL_SESSIONS: ${RELAYHALL_SESSIONS:-on}
+      # Project-attached Reports follow Project access on Solo-Compose installs (off is the instant runtime off-switch).
+      RELAYHALL_REPORTS_PROJECT_ACCESS: ${RELAYHALL_REPORTS_PROJECT_ACCESS:-on}
 
       # CORS
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:8082}
@@ -89,6 +92,9 @@ services:
       # Proxies in front of the backend whose forwarded client address and
       # scheme it trusts. 1 (the backend's own default) = the frontend's nginx.
       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
+      # The edge proxy's address(es), comma-separated: hops past the frontend's
+      # nginx are trusted only when they name one. Empty = by count, as before.
+      TRUSTED_EDGE_PROXY_IPS: ${TRUSTED_EDGE_PROXY_IPS:-}
 
       # Optional read-only deployment model catalog
       LITELLM_ADMIN_API_URL: ${LITELLM_ADMIN_API_URL:-}
@@ -97,6 +103,18 @@ services:
       # Optional OTLP/gRPC receiver: empty = no listener. To publish it on the
       # host, add docker-compose.otlp-grpc.yml (see docs/observability.md).
       RELAYHALL_OTLP_GRPC_PORT: ${RELAYHALL_OTLP_GRPC_PORT:-}
+
+      # Optional outbound Tier-0 OTLP/HTTP JSON exporter (RH-TW1d; OFF by default).
+      RELAYHALL_TELEMETRY_EXPORT_ENABLED: ${RELAYHALL_TELEMETRY_EXPORT_ENABLED:-}
+      RELAYHALL_TELEMETRY_EXPORT_URL: ${RELAYHALL_TELEMETRY_EXPORT_URL:-}
+      RELAYHALL_TELEMETRY_EXPORT_HEADERS: ${RELAYHALL_TELEMETRY_EXPORT_HEADERS:-}
+      RELAYHALL_TELEMETRY_EXPORT_ALLOW_PRIVATE_ADDRESS: ${RELAYHALL_TELEMETRY_EXPORT_ALLOW_PRIVATE_ADDRESS:-}
+      RELAYHALL_TELEMETRY_EXPORT_QUEUE_MAX: ${RELAYHALL_TELEMETRY_EXPORT_QUEUE_MAX:-}
+      RELAYHALL_TELEMETRY_EXPORT_BATCH_SIZE: ${RELAYHALL_TELEMETRY_EXPORT_BATCH_SIZE:-}
+      RELAYHALL_TELEMETRY_EXPORT_INTERVAL_MS: ${RELAYHALL_TELEMETRY_EXPORT_INTERVAL_MS:-}
+      RELAYHALL_TELEMETRY_EXPORT_TIMEOUT_MS: ${RELAYHALL_TELEMETRY_EXPORT_TIMEOUT_MS:-}
+      RELAYHALL_TELEMETRY_EXPORT_MAX_AGE_MS: ${RELAYHALL_TELEMETRY_EXPORT_MAX_AGE_MS:-}
+      RELAYHALL_TELEMETRY_EXPORT_MAX_ATTEMPTS: ${RELAYHALL_TELEMETRY_EXPORT_MAX_ATTEMPTS:-}
 
       # No harness mounts and no gateway URL: the board never observes an
       # agent runtime (strategy F11) — session data arrives only through

@@ -82,6 +82,15 @@ WARRANTS = 'backend/src/routes/warrants.ts'
 M1 = 'M-1: the kind CHECK admits authority-edit, and the shape refuses an edit row with both bindings, with neither, or with a requested expiry'
 E95 = ('drill 1 / E95 acceptance: root adds phases:read and phases:write in place with step-up; the SAME token then creates a phase '
        'through MCP; the id, key_id, secret and Main appointment are unchanged')
+# RF-1 (owner ruling E754): the switch-off widening drill of an appointed Main.
+E754 = ('drill 1-off / E754: with the derivation switch OFF, widening an appointed Main edits its stored scopes (as at beta.128) '
+        'and the SAME token then creates a phase; a narrowing writes narrowed_scopes as designed; the Main asks only for what it lacks')
+E754_P1 = ('E754 P1 / P1b: with the switch OFF, an mcp-pinned appointed Main (never seeded) asks for a scope it lacks and is filed; '
+           'root widens it and the stored scopes gain it, so the SAME token creates a phase')
+E754_DECIDE = ('E754 decide: with the switch OFF, an mcp-pinned appointed Main files for a scope it lacks, root approves it, and the SAME '
+               'token then holds it (stored scopes gain it)')
+E754_P2 = ('E754 P2: with the switch OFF, a seeded appointed Main lacking a role scope that is neither stored nor narrowed (shipped '
+           'after the seed) is widened to it: the stored scopes gain it')
 R2C = ('R-2 (credential): a narrowing by the owning Account saves at once with ONE audit row carrying before, after and the chain, '
        'and the next call with the same token is refused the removed scope')
 F9 = 'clause 9f: a narrowing revokes the graced predecessor in the same transaction; a widening leaves it alone'
@@ -224,7 +233,7 @@ DECLARED = {
         'N14: a one-act widening is excluded from the quota preview': {N14},
     },
     'live': {
-    'R-1 (clause 3): every edit is classified as narrowing': {B1A, B1AR, B1B, B1C, B1D, B1PF, B1SC, D2, D3A, D3B, D7, E95, F9, G11F, L2, L2B, L3, L4, L5, L6, L7_SHORTEST, O1, R1A, R1B_IN, R1B_OUT, W8B},
+    'R-1 (clause 3): every edit is classified as narrowing': {B1A, B1AR, B1B, B1C, B1D, B1PF, B1SC, D2, D3A, D3B, D7, E95, E754, E754_P1, E754_P2, F9, G11F, L2, L2B, L3, L4, L5, L6, L7_SHORTEST, O1, R1A, R1B_IN, R1B_OUT, W8B},
     'R-2 (clause 14): the edit writes no audit row': {B1AR, D1A, D7, L2, L7_SHORTEST, N2, O1, R1B_IN, R2C, R2G, R2W},
     'R-3 (clause 4c): PATCH /credentials/:id does not refuse a bearer caller': {R3},
     'R-4 (clause 14): a bearer refusal writes its Authorization header into the audit metadata': {R4},
@@ -232,7 +241,7 @@ DECLARED = {
     "clause 8a: the chain-root Account's role set does not cap a widening": {D3A},
     "clause 8a: the Connector's own() does not cap a widening": {D3B},
     'clause 9d: a non-administrator loosens a transport pin': {D2},
-    'D-10a: the one-act door accepts a step-up bound to approval.decide': {B1A, B1AR, B1B, B1C, B1D, B1PF, B1SC, D2, D3A, D7, E95, F9, G11D, G11E, G11F, L2, L2B, L3, L5, L6, O1, R1A, R1B_IN, R4, W10B},
+    'D-10a: the one-act door accepts a step-up bound to approval.decide': {B1A, B1AR, B1B, B1C, B1D, B1PF, B1SC, D2, D3A, D7, E95, E754, E754_P1, E754_P2, F9, G11D, G11E, G11F, L2, L2B, L3, L5, L6, O1, R1A, R1B_IN, R4, W10B},
     'clause 6e: a stale request applies': {R1E},
     'clause 6d: the decider approves a scope never requested': {R1F},
     'clause 6j: a widening without a lifetime is kept': {L4},
@@ -256,11 +265,11 @@ DECLARED = {
     'clause 6c: an agent files an edit of another credential': {C6},
     'AZ-A9 clause 6: a non-administrator owning Account decides an edit request': {R1D},
     'clause 7 P-4: collect refuses only a grant request': {D1A},
-    'clause 7 P-4: an edit request is decided by the grant and credential arm': {D1A, L1, L4, L7_KEEP, L7_MIDDLE, L7_SHORTEST, R1E, R1F},
+    'clause 7 P-4: an edit request is decided by the grant and credential arm': {D1A, L1, L4, L7_KEEP, L7_MIDDLE, L7_SHORTEST, R1E, R1F, E754_DECIDE},
     "clause 6a: a pending edit request lapses at its related task's terminal": {A6},
     'clause 6f with AZ-31c: rotating the bound credential tries to lapse an approved edit': {L1},
     'N-1: a Connector cannot revoke the Agents it minted': {N1},
-    'drill 8 (clause 7, E73): the one credential policy refuses an mcp pin': {B1C, D2, E95},
+    'drill 8 (clause 7, E73): the one credential policy refuses an mcp pin': {B1C, D2, E95, E754_P1, E754_DECIDE},
     'clause 4b (E94): the owning Account is not capped by the access it holds itself': {R1B_OUT},
     # Review 1a38270d round 1, B1 and B2.
     'clause 6j (r1 B1): the door accepts "until this task ends" for an edit its revert cannot narrow': {B1A, B1B, B1C, B1D},
@@ -412,8 +421,8 @@ LIVE_CONTROLS = [
      "    if (kind === 'authority-edit') return this.decideAuthorityEdit(client, row, input, actor);\n",
      "    if (kind === 'authority-edit' && kind.length < 0) return this.decideAuthorityEdit(client, row, input, actor);\n"),
     ("clause 6a: a pending edit request lapses at its related task's terminal", TERMINAL,
-     "  const waiting = related.rows.filter((row) => row.kind !== 'authority-edit' && (row.status === 'pending'",
-     "  const waiting = related.rows.filter((row) => row.kind.length > 0 && (row.status === 'pending'"),
+     "  const waiting = related.rows.filter((row) => row.kind !== 'authority-edit'\n",
+     "  const waiting = related.rows.filter((row) => row.kind.length > 0\n"),
     ('clause 6f with AZ-31c: rotating the bound credential tries to lapse an approved edit', INVALIDATION,
      "        AND NOT (kind = 'authority-edit' AND status = 'approved')\n",
      ""),
@@ -470,9 +479,11 @@ CENSUS_CONTROLS = [
     ('C-1: an unregistered UPDATE writes a credential scope set', LIFECYCLE,
      "await client.query('UPDATE principal_credentials SET reveal_count = reveal_count + 1 WHERE id = $1', [credentialId]);",
      "await client.query('UPDATE principal_credentials SET reveal_count = reveal_count + 1, scopes = scopes WHERE id = $1', [credentialId]);"),
+    # Re-anchored by name: the gateway border (0d183fac) widened the return
+    # type with the optional gatewayService the gateway doors read.
     ('C-2: a cache in front of the bearer auth path', PRINCIPAL,
-     "  async authenticatePrincipalKey(parts: PrincipalKeyParts): Promise<{ principal: Principal; credential: PrincipalCredential } | undefined> {",
-     "  async authenticatePrincipalKey(parts: PrincipalKeyParts): Promise<{ principal: Principal; credential: PrincipalCredential } | undefined> {\n    const credentialCache = new Map(); void credentialCache;"),
+     "  async authenticatePrincipalKey(parts: PrincipalKeyParts): Promise<{ principal: Principal; credential: PrincipalCredential; gatewayService?: { id: string; status: string; retiredAt: string | null } } | undefined> {",
+     "  async authenticatePrincipalKey(parts: PrincipalKeyParts): Promise<{ principal: Principal; credential: PrincipalCredential; gatewayService?: { id: string; status: string; retiredAt: string | null } } | undefined> {\n    const credentialCache = new Map(); void credentialCache;"),
     ('clause 15b: the registry composes a PATCH on a credential', REGISTRY,
      "      return json(await board(ctx, { method: 'POST', path: `/credentials/${encodeURIComponent(credentialId)}/reveal`, body: {} }));",
      "      return json(await board(ctx, { method: 'PATCH', path: `/credentials/${encodeURIComponent(credentialId)}`, body: {} }));"),
@@ -500,9 +511,10 @@ FOLLOWUPS_CONTROLS = [
     ('E148: the closing record does not name the residual it keeps', EXECUTOR,
      "    const named = plan.kept.length > 0 ? { residual: plan.kept } : {};",
      "    const named = plan.kept.length < 0 ? { residual: plan.kept } : {};"),
+    # Re-anchored: the session door's call carries the OAuth-transition option since F2-MAIN S5.
     ('E149: the session door reads no added scope', EXECUTOR,
-     "      const problem = await this.editableProblem(client, object, this.scopesAdded(object, input.fields.scopes));",
-     "      const problem = await this.editableProblem(client, object);"),
+     "      const problem = await this.editableProblem(client, object, this.scopesAdded(object, input.fields.scopes), { allowTransitionedOauthSessionEdit: true });",
+     "      const problem = await this.editableProblem(client, object, [], { allowTransitionedOauthSessionEdit: true });"),
     ('E149: the decide path reads no added scope', EXECUTOR,
      "    const problem = await this.editableProblem(client, object, this.scopesAdded(object, requested.scopes));",
      "    const problem = await this.editableProblem(client, object);"),
@@ -513,7 +525,7 @@ FOLLOWUPS_CONTROLS = [
      "      const mintOnly = agentMintOnlyRefusal(requester.kind, input.addScopes, 'requester');\n      if (mintOnly) throw asApprovalEditRefusal(mintOnly);\n",
      "      void agentMintOnlyRefusal;\n"),
     ('E149: no scope is mint-only for an Agent', EXECUTOR,
-     "export const AGENT_MINT_ONLY_SCOPES: ReadonlySet<Scope> = new Set<Scope>(['knowledge-contents:write']);",
+     "export const AGENT_MINT_ONLY_SCOPES: ReadonlySet<Scope> = new Set<Scope>(['knowledge-contents:write', 'knowledge-documents:write']);",
      "export const AGENT_MINT_ONLY_SCOPES: ReadonlySet<Scope> = new Set<Scope>([]);"),
 ]
 

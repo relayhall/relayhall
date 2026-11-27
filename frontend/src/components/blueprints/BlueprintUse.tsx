@@ -1,12 +1,26 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Button } from '../Button';
+import { TaskForm } from '../tasks/TaskForm';
 import type { BlueprintDetail, BlueprintPreview, BlueprintRequest, BlueprintResult, BlueprintValue } from '../../types/blueprint';
 import { blueprintError, blueprintJson, blueprintRequest, BlueprintRequestError } from './api';
+import { BlueprintMap } from './BlueprintMap';
 import { BlueprintData, BlueprintPlan, BlueprintReferences } from './BlueprintPlan';
 import { BlueprintParameters, BlueprintReferenceInput } from './BlueprintParameters';
 import { BlueprintSetup } from './BlueprintSetup';
+import { getTaskGateArmOwnership } from './blueprintToMapGraph';
+import {
+  buildUseGateDetails,
+  buildUseOverlayData,
+  buildUsePhaseOptions,
+  buildUseTaskFormValue,
+  computeHighlightedNodeKeys,
+  computeMustFillNodeCounts,
+} from './blueprintUseModel';
 import { parameterError } from './parameterValidation';
+import { projectPath } from '../../utils/projectRoutes';
+import '../../pages/TaskDetailPage.css';
+import './BlueprintUse.css';
 
 type Attempt = { key: string; body: string };
 const previewAllowsCreation = (preview: BlueprintPreview | null) => !!preview && !preview.targetArchived
@@ -32,6 +46,8 @@ export function BlueprintUse({ blueprint, projectId, onClose }: { blueprint: Blu
   const [preview, setPreview] = useState<BlueprintPreview | null>(null); const [previewBody, setPreviewBody] = useState<string | null>(null);
   const [attempt, setAttempt] = useState<Attempt | null>(null); const [result, setResult] = useState<BlueprintResult | null>(null);
   const [error, setError] = useState<BlueprintRequestError | null>(null); const errorRef = useRef<HTMLDivElement>(null);
+  const [focusedParamKey, setFocusedParamKey] = useState<string | null>(null);
+  const [selectedNodeKey, setSelectedNodeKey] = useState<string | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null); const generation = useRef(0); const inFlight = useRef(false);
   useEffect(() => { headingRef.current?.focus(); }, [step]);
   useEffect(() => { if (error) errorRef.current?.focus(); }, [error]);
@@ -77,6 +93,42 @@ export function BlueprintUse({ blueprint, projectId, onClose }: { blueprint: Blu
       const confirmed = { key, body: previewBody }; setAttempt(confirmed); void instantiate(confirmed);
     } catch { setError(new BlueprintRequestError('A safe retry identifier could not be created. Please try again in a supported browser.', 'CONFIRMATION_UNAVAILABLE')); }
   };
+
+  const activePreview = step === 4 ? preview : null;
+  const mustFillCounts = useMemo(
+    () => computeMustFillNodeCounts(blueprint.document, parameters, values),
+    [blueprint.document, parameters, values],
+  );
+  const highlightedNodeKeys = useMemo(
+    () => computeHighlightedNodeKeys(blueprint.document, focusedParamKey),
+    [blueprint.document, focusedParamKey],
+  );
+  const { resolvedOverlays, resolvedTitles } = useMemo(
+    () => buildUseOverlayData(activePreview),
+    [activePreview],
+  );
+  const blueprintPhaseOptions = useMemo(
+    () => buildUsePhaseOptions(blueprint.document, activePreview),
+    [blueprint.document, activePreview],
+  );
+  const selectedTaskValue = useMemo(
+    () => (selectedNodeKey ? buildUseTaskFormValue(selectedNodeKey, blueprint.document, activePreview) : null),
+    [selectedNodeKey, blueprint.document, activePreview],
+  );
+  const selectedTaskLockedFields = useMemo<Record<string, string | boolean>>(() => {
+    const locked: Record<string, string | boolean> = {};
+    if (!selectedNodeKey) return locked;
+    const ownership = getTaskGateArmOwnership(blueprint.document, selectedNodeKey);
+    if (ownership.controllingGate) {
+      locked['roles.shepherd'] = `Shepherd: controlled by gate ${ownership.controllingGate.key} decider`;
+    }
+    return locked;
+  }, [blueprint.document, selectedNodeKey]);
+  const selectedGateDetails = useMemo(
+    () => (selectedNodeKey ? buildUseGateDetails(selectedNodeKey, blueprint.document, activePreview) : null),
+    [selectedNodeKey, blueprint.document, activePreview],
+  );
+
   const canInstantiate = previewAllowsCreation(preview);
   return <section className="blueprint-wizard" aria-label="Instantiate Blueprint">
     <h2 ref={headingRef} tabIndex={-1}>Use Blueprint — {blueprint.name}</h2>
@@ -85,9 +137,108 @@ export function BlueprintUse({ blueprint, projectId, onClose }: { blueprint: Blu
       <p>{targetMode === 'existing-project' ? 'Add ordinary work to the selected existing Project.' : 'Create a Project and its ordinary work from this Blueprint.'}</p>
       {blueprint.document.target.allowExisting === true && <label>Target Project<select value={targetMode} onChange={event=>{edit();setTargetMode(event.target.value as 'new-project'|'existing-project');}}><option value="new-project">Create a new Project</option><option value="existing-project">Use an existing Project</option></select></label>}
       {targetMode==='existing-project' && !projectParameter && <label>Existing Project<BlueprintReferenceInput parameter={{key:'target_project',label:'Project',promptText:'Project',type:'project-ref',required:true}} id="blueprint-target-project" value={targetProject} onChange={value=>{edit();setTargetProject(value);}} /></label>}
-      <BlueprintParameters parameters={parameters} values={values} onChange={change} projectId={selectedProject} showErrors={showErrors} serverField={error?.field} />
+      <BlueprintParameters
+        parameters={parameters}
+        values={values}
+        onChange={change}
+        projectId={selectedProject}
+        showErrors={showErrors}
+        serverField={error?.field}
+        onFocusParameter={key => setFocusedParamKey(key)}
+        onBlurParameter={() => setFocusedParamKey(null)}
+      />
       <div className="blueprint-actions"><Button variant="secondary" onClick={onClose} disabled={pending}>Back to description</Button><Button type="submit" disabled={pending}>{pending ? 'Preparing preview…' : 'Preview plan'}</Button></div>
     </form>}
+    {!attempt && !result && <div className="blueprint-use-workspace">
+      <div className="blueprint-use-map-header">
+        <h3>Workflow map</h3>
+        <p className="blueprint-use-map-hint">
+          {activePreview
+            ? 'Resolved roles and gate dispositions are overlaid from your preview. Select any tile for read-only details.'
+            : 'Focus a parameter to highlight affected tiles. Select any tile to inspect its Blueprint defaults.'}
+        </p>
+      </div>
+      <BlueprintMap
+        document={blueprint.document}
+        selectedKey={selectedNodeKey}
+        readOnly={true}
+        highlightedNodeKeys={highlightedNodeKeys}
+        mustFillCounts={mustFillCounts}
+        resolvedOverlays={activePreview ? resolvedOverlays : undefined}
+        resolvedTitles={activePreview ? resolvedTitles : undefined}
+        onSelectNode={key => setSelectedNodeKey(current => (current === key ? null : key))}
+      />
+      {selectedNodeKey && selectedTaskValue && (
+        <aside className="blueprint-use-inspector" aria-label={`Task inspector: ${selectedNodeKey}`}>
+          <div className="blueprint-use-inspector-head">
+            <div className="blueprint-use-inspector-title">
+              <h3>{selectedTaskValue.title || selectedNodeKey}</h3>
+              <p className="blueprint-use-inspector-status">
+                {activePreview ? 'Resolved plan preview (read-only)' : 'Blueprint document defaults (read-only)'}
+              </p>
+            </div>
+            <Button variant="secondary" size="compact" onClick={() => setSelectedNodeKey(null)}>
+              Close inspector
+            </Button>
+          </div>
+          <TaskForm
+            value={selectedTaskValue}
+            onChange={() => {}}
+            mode="blueprint"
+            readOnly={true}
+            options={{ phases: blueprintPhaseOptions }}
+            lockedFields={selectedTaskLockedFields}
+          />
+          {selectedTaskValue.executionProfile?.options && Object.keys(selectedTaskValue.executionProfile.options).length > 0 && (
+            <details>
+              <summary>Execution options</summary>
+              <BlueprintData value={selectedTaskValue.executionProfile} />
+            </details>
+          )}
+        </aside>
+      )}
+      {selectedNodeKey && selectedGateDetails && (
+        <aside className="blueprint-use-inspector" aria-label={`Gate inspector: ${selectedGateDetails.key}`}>
+          <div className="blueprint-use-inspector-head">
+            <div className="blueprint-use-inspector-title">
+              <h3>{selectedGateDetails.title}</h3>
+              <p className="blueprint-use-inspector-status">
+                {activePreview ? 'Resolved human gate disposition (read-only)' : 'Blueprint human gate (read-only)'}
+              </p>
+            </div>
+            <Button variant="secondary" size="compact" onClick={() => setSelectedNodeKey(null)}>
+              Close inspector
+            </Button>
+          </div>
+          <dl className="blueprint-data">
+            <div><dt>Key</dt><dd>{selectedGateDetails.key}</dd></div>
+            <div><dt>Decider</dt><dd>{selectedGateDetails.decider}</dd></div>
+            <div><dt>Phase</dt><dd>{selectedGateDetails.phase || 'No phase'}</dd></div>
+            <div><dt>Decision prompt</dt><dd>{selectedGateDetails.decisionPrompt || 'None'}</dd></div>
+            {activePreview && (
+              <>
+                <div><dt>Status</dt><dd>{selectedGateDetails.allParked ? 'All tasks parked' : 'Pending'}</dd></div>
+                <div><dt>Disposition</dt><dd>{selectedGateDetails.disposition || 'None'}</dd></div>
+              </>
+            )}
+            <div>
+              <dt>Arms</dt>
+              <dd>
+                {selectedGateDetails.arms.length ? (
+                  <ul className="blueprint-use-gate-arms">
+                    {selectedGateDetails.arms.map(arm => (
+                      <li key={arm.key}>
+                        <strong>{arm.label}</strong> ({arm.key}): {arm.tasks.length ? arm.tasks.join(', ') : 'No tasks'}
+                      </li>
+                    ))}
+                  </ul>
+                ) : 'None'}
+              </dd>
+            </div>
+          </dl>
+        </aside>
+      )}
+    </div>}
     {!!blueprint.references.length && !result && <details><summary>Collect references</summary><p>These functions must be available to your account before Create becomes available.</p><ul>{blueprint.references.map((reference,index)=><li key={index}>{String(reference.name)} ({String(reference.kind)})</li>)}</ul></details>}
     {step === 4 && preview && <><p>Published version {preview.blueprint.version}</p><BlueprintPlan plan={preview.plan} targetArchived={preview.targetArchived} />
       {!canInstantiate && <p className="blueprint-error">This preview cannot be instantiated with the current authority, references or plan state. The diagnostics above explain what is needed.</p>}
@@ -99,7 +250,7 @@ export function BlueprintUse({ blueprint, projectId, onClose }: { blueprint: Blu
         {!error?.uncertain && <Button variant="secondary" onClick={edit} disabled={pending}>Edit answers and preview again</Button>}</div>
     </>}
     {step === 7 && result && <><p role="status">The work was created. All tasks remain parked.</p>
-      <p>Project: <Link to={`/projects?open=${encodeURIComponent(result.projectId)}`}>{result.projectId}</Link></p>
+      <p>Project: <Link to={projectPath(result.projectId)}>{result.projectId}</Link></p>
       <p>Instantiation: <Link to={`/blueprints?blueprint=${encodeURIComponent(result.blueprint.key)}&instantiation=${encodeURIComponent(result.instantiationId)}`}>{result.instantiationId}</Link></p>
       <h3>Created objects</h3><BlueprintData value={{ phases: result.phases, tasks: result.tasks, reports: result.reports }} />
       <h3>Warnings</h3>{result.warnings.length ? <BlueprintReferences references={result.warnings} /> : <p>No reference warnings.</p>}

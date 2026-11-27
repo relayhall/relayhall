@@ -62,9 +62,8 @@ describe('(1) the /notifications route family', () => {
     expect(requiredScopeFor('DELETE', '/notifications/timeline')).toBe('root');
     expect(requiredScopeFor('GET', '/notifications/timeline/seen')).toBe('root');
     expect(requiredScopeFor('GET', '/notifications')).toBe('root');
-    // No collision with the root-only endpoint family or the old history.
+    // No collision with the root-only endpoint family.
     expect(requiredScopeFor('GET', '/notification-endpoints')).toBe('root');
-    expect(requiredScopeFor('GET', '/tasks/notifications')).toBe('tasks:read');
   });
 
   it('is registered once, after /events and before /phases, on both ingresses', () => {
@@ -96,7 +95,8 @@ describe('(1) the /notifications route family', () => {
     const access = names.filter((name) => name.endsWith('.acl_changed'));
     expect(access.sort()).toEqual([...TIMELINE_FEED_NAMES.access].sort());
     expect([...TIMELINE_TYPES]).toEqual([
-      'task', 'status', 'update', 'stuck', 'review', 'report', 'phase', 'project', 'skill', 'skill-version', 'approval', 'access',
+      // Owner ruling E492: the connector-hold arm, a windowed source of its own (no feed name).
+      'task', 'status', 'update', 'stuck', 'review', 'report', 'phase', 'project', 'skill', 'skill-version', 'approval', 'hold', 'access',
     ]);
   });
 });
@@ -142,6 +142,9 @@ describe('(2) R2-N4: the exported builders, each from its one home', () => {
     { name: 'stuckEpisodeAnnouncedSql', home: 'services/TelemetryService.ts', consumers: ['services/NotificationActionsService.ts'] },
     { name: 'reportVisibilitySql', home: 'services/ReportVisibility.ts', consumers: ['services/TimelineService.ts'] },
     { name: 'myWorkTaskCondition', home: 'services/NotificationHistoryService.ts', consumers: ['services/TimelineService.ts'] },
+    // E826: the Task surfaces' "Mine" and the Timeline read the SAME subtree and rule.
+    { name: 'mySubtreeCte', home: 'services/NotificationHistoryService.ts', consumers: ['services/TimelineService.ts'] },
+    { name: 'myWorkTaskIdsSql', home: 'services/NotificationHistoryService.ts', consumers: ['services/TaskManagerDB.ts'] },
     { name: 'verifierUnusableSql', home: 'services/VerifierUsability.ts', consumers: ['services/NotificationActionsService.ts', 'services/TaskManagerDB.ts'] },
     { name: 'viewerOf', home: 'routes/skills.ts', consumers: ['routes/notifications.ts'] },
   ];
@@ -192,7 +195,7 @@ const TIMELINE_SYSTEM_EMITS: Record<string, string> = {
   'services/TelemetryService.ts sweepStuckTasks task.stuck': 'the stuck sweep: the board clock, no acting principal',
   'services/TaskManagerDB.ts resolveReviewedSubtasks task.updated': 'the reviewer verdict application, board-internal',
   'services/PersonalityService.ts retireDuplicate task.updated': 'a board maintenance act (duplicate retirement)',
-  'services/TaskElementService.ts redact report.updated': 'a redaction: naming who redacted would re-attach an erased author to the Report',
+  'services/TaskElementService.ts redactWithClient report.updated': 'a redaction: naming who redacted would re-attach an erased author to the Report',
 };
 const ACTOR_MARKERS = /actorPrincipalId|feedActorFields\(|creationFeedActor\(|this\.feedActor\(|\.\.\.feedActor\b/;
 
@@ -283,10 +286,12 @@ const ROUTE_WRITERS = [
   'skillManager.create', 'skillManager.update', 'skillManager.transition', 'skillManager.setGlobal',
   'skillManager.changeOwner', 'skillManager.pinToProject', 'skillManager.unlinkFromProject',
 ];
-const REQUEST_ACTOR = /requestActor\(req\)|phaseActor\(req\)|reportActor\(req\)|auditActorFromRequest\(|actorFromRequest\(|\bactor\(req\)|\btransaction\b|callerPrincipal\.id|\bactor\b/;
+const REQUEST_ACTOR = /requestActor\(req\)|phaseActor\(req\)|reportActor\(req\)|auditActorFromRequest\(|actorFromRequest\(|\bactor\(req\)|\btransaction\b|callerPrincipal\.id/;
+const BOUND_BATCH_ACTOR = /,\s*actor\s*,/;
+const BATCH_ACTOR_BINDING = /const actor = \{[\s\S]{0,160}principalId:\s*authReq\.principal\?\.id/;
 
-function routeWriterCalls(): Array<{ file: string; writer: string; call: string }> {
-  const calls: Array<{ file: string; writer: string; call: string }> = [];
+function routeWriterCalls(): Array<{ file: string; writer: string; call: string; before: string }> {
+  const calls: Array<{ file: string; writer: string; call: string; before: string }> = [];
   const dir = path.join(backend, 'routes');
   for (const name of fs.readdirSync(dir).filter((entry) => entry.endsWith('.ts'))) {
     const source = fs.readFileSync(path.join(dir, name), 'utf8');
@@ -298,7 +303,12 @@ function routeWriterCalls(): Array<{ file: string; writer: string; call: string 
           if (source[end] === '(') depth += 1;
           if (source[end] === ')') { depth -= 1; if (depth === 0) break; }
         }
-        calls.push({ file: `routes/${name}`, writer, call: source.slice(match.index!, end + 1) });
+        calls.push({
+          file: `routes/${name}`,
+          writer,
+          call: source.slice(match.index!, end + 1),
+          before: source.slice(Math.max(0, match.index! - 2500), match.index!),
+        });
       }
     }
   }
@@ -317,9 +327,20 @@ describe('(3, continued) every route call of an optional-actor writer passes the
   });
 
   it('each call names the acting principal', () => {
-    const omitted = calls.filter((call) => !REQUEST_ACTOR.test(call.call.slice(call.writer.length)))
+    const hasActor = (call: { file: string; writer: string; call: string; before: string }): boolean => {
+      const args = call.call.slice(call.writer.length);
+      if (REQUEST_ACTOR.test(args)) return true;
+      return call.file === 'routes/tasksBatch.ts'
+        && BOUND_BATCH_ACTOR.test(args)
+        && BATCH_ACTOR_BINDING.test(call.before);
+    };
+    const omitted = calls.filter((call) => !hasActor(call))
       .map((call) => `${call.file} ${call.call.replace(/\s+/g, ' ').slice(0, 120)}`);
     expect(omitted).toEqual([]);
+    // Guard against regression to an overly loose `|\bactor\b` tail: a bare
+    // comment or unattributed `actor` identifier must never satisfy REQUEST_ACTOR.
+    expect(REQUEST_ACTOR.test('(id, body /* actor */)')).toBe(false);
+    expect(REQUEST_ACTOR.test('(id, body, other.actor)')).toBe(false);
   });
 });
 

@@ -44,7 +44,13 @@
  *   (8) the seen mark on action items (owner ruling E455): a seen item stays
  *       listed and seen until resolved and the bell counts only the unseen; a
  *       new occurrence is unseen again; a key the caller cannot see is ignored
- *       without a trace; the mark is per caller.
+ *       without a trace; the mark is per caller;
+ *   (9) "Mine" on the Task surfaces (owner ruling E826, card f6325cbb): the
+ *       same My-work rule over the viewer's whole subtree narrows the board,
+ *       the list, the id scope, the aggregates and the Map graph. A Task whose
+ *       only tie to an Account is an Agent under one of its Connectors is
+ *       mine for that Account and that Connector, never for a sibling
+ *       Connector or another Account.
  *
  * DESTRUCTIVE: writes principals, sessions, projects, phases, tasks, reports,
  * skills, approvals and feed rows (and a block of feed rows naming no object,
@@ -105,6 +111,7 @@ async function startApp(): Promise<App> {
       reportVisibility: require('../services/ReportVisibility'),
       identityScopes: require('../utils/identityScopes'),
       mcpHttp: require('../mcp/httpRoute'),
+      tasks: require('../services/TaskManagerDB'),
     };
   });
   const app = modules.express();
@@ -324,9 +331,12 @@ beforeAll(async () => {
   const insertReport = async (title: string, fields: Record<string, unknown>): Promise<string> => {
     const id = crypto.randomUUID();
     await pool().query(
+      // The label is written explicitly: migration 206 (amendment E1006, Part 2)
+      // made the column default `private`; `shared` is what the omitted label
+      // (then `default`) meant here, so the tier alone decides below.
       `INSERT INTO reports (id, title, content, summary, project_id, task_ids, author, author_actor_id, author_principal_id,
-                            origin, auto_promoted, source_task_id, source_outpost_visibility_tier)
-       VALUES ($1, $2, 'bravo content', 'bravo', $3, ARRAY[$4]::uuid[], $5, $6::text, $6::uuid, 'task-finish', $7, $4, $8)`,
+                            origin, auto_promoted, source_task_id, source_outpost_visibility_tier, visibility)
+       VALUES ($1, $2, 'bravo content', 'bravo', $3, ARRAY[$4]::uuid[], $5, $6::text, $6::uuid, 'task-finish', $7, $4, $8, 'shared')`,
       [id, title, PB, TB, B.handle, B.principalId, fields.autoPromoted === true, fields.tier ?? null]);
     await emit({ name: 'report.created', objectType: 'report', objectId: id, actor: B, projectId: PB, ownerPrincipalId: B.principalId });
     return id;
@@ -1285,6 +1295,13 @@ describe('(5) the runtime actor census: every route-level writer records who wro
       ok(await call(A, 'DELETE', `/tasks/${task}/dependencies/${parent}`), 200, 204);
       return { type: 'task', id: task, name: 'task.updated' };
     }],
+    ['POST /tasks/:id/breakdown', () => A, async () => {
+      const task = await makeTask(A, `NT census breakdown ${tag()}`);
+      const res = ok(await call(A, 'POST', `/tasks/${task}/breakdown`, {}), 200);
+      expect(Array.isArray(res.json.subtasks) && res.json.subtasks.length > 0).toBe(true);
+      expect(res.json.subtasks.every((subtask: any) => typeof subtask.id === 'string' && subtask.id.length > 0)).toBe(true);
+      return { type: 'task', id: task, name: 'task.updated' };
+    }],
     ['POST /tasks/:id/subtasks', () => A, async () => ({ type: 'task', id: await taskWithSubtasks(`NT census subtask ${tag()}`, 1), name: 'task.updated' })],
     ['POST /tasks/:id/subtasks/reorder', () => A, async () => {
       const task = await taskWithSubtasks(`NT census reorder ${tag()}`);
@@ -1447,16 +1464,19 @@ describe('(5) the runtime actor census: every route-level writer records who wro
     }],
   ];
 
-  it.each(CENSUS)('records the acting principal: %s', async (_label, whoOf, write) => {
+  it.each(CENSUS)('records the acting principal: %s', async (label, whoOf, write) => {
     const who = whoOf();
     const mark = await maxCursor();
     const written = await write();
     const row = (await pool().query(
-      `SELECT cursor::text AS cursor, actor_principal_id::text AS actor FROM feed_events
+      `SELECT cursor::text AS cursor, actor_principal_id::text AS actor, actor_handle FROM feed_events
         WHERE object_type = $1 AND object_id = $2 AND name = $3 AND cursor > $4::bigint
         ORDER BY cursor DESC LIMIT 1`, [written.type, written.id, written.name, mark])).rows[0];
     expect(`${written.name} written: ${Boolean(row)}`).toBe(`${written.name} written: true`);
     expect(row.actor).toBe(who.principalId);
+    if (written.name === 'task.acl_changed' || written.name === 'phase.acl_changed' || label === 'POST /tasks/:id/breakdown') {
+      expect(row.actor_handle).toBe(who.handle);
+    }
     // And the person filter finds it: the row is in A's Timeline under that person.
     const items = (await allPages(A, `person=${who.principalId}&acl=true`)).items;
     expect(items.map((item) => item.key)).toContain(`feed:${row.cursor}`);
@@ -1692,5 +1712,106 @@ describe('(8) the seen mark on action items (E455)', () => {
     }
     expect(await rows()).toBe(before);
     expect((await call(A, 'GET', '/notifications/actions/seen')).status).toBe(403);
+  });
+});
+
+describe('(9) "Mine" on the Task surfaces (E826): the viewer\'s whole subtree, one server-side read', () => {
+  // Three administrators, so every one of them may READ every Task here: the
+  // assertions measure the "Mine" narrowing alone, never an authorization arm.
+  let OWNER: Caller; let OTHER: Caller; let MAKER: Caller;
+  let CONNECTOR: Caller; let SIBLING: Caller;
+  let AGENT_ID = ''; let PROJECT_NAME = ''; let AGENT_TASK = ''; let MAKER_TASK = '';
+
+  beforeAll(async () => {
+    OWNER = await sessionFor('mine-owner', 'admin');
+    OTHER = await sessionFor('mine-other', 'admin');
+    MAKER = await sessionFor('mine-maker', 'admin');
+    CONNECTOR = await bearerFor(OWNER, ['tasks:read']);
+    SIBLING = await bearerFor(OWNER, ['tasks:read']);
+    PROJECT_NAME = `NT mine ${tag()}`;
+    await makeProject(MAKER, PROJECT_NAME);
+    // MAKER writes both Tasks, so neither names OWNER as creator or account owner.
+    AGENT_TASK = await makeTask(MAKER, `NT mine agent task ${tag()}`, { project: PROJECT_NAME });
+    MAKER_TASK = await makeTask(MAKER, `NT mine maker task ${tag()}`, { project: PROJECT_NAME });
+    // An Agent under OWNER's Connector (Account -> Connector -> Agent), bound
+    // to the Task it is then the Assignee of.
+    const agent = await pool().query(
+      `INSERT INTO principals (kind, handle, status, parent_principal_id, bound_task_id) VALUES ('agent', $1, 'active', $2, $3) RETURNING id`,
+      [`nt-mine-agent-${tag()}`, CONNECTOR.principalId, AGENT_TASK]);
+    AGENT_ID = String(agent.rows[0].id);
+    await pool().query('UPDATE tasks SET owner_principal_id = $1 WHERE id = $2', [AGENT_ID, AGENT_TASK]);
+
+    // Preconditions, by value: the chain is stored as the walk reads it, and
+    // the Agent's Task names nobody of OWNER's directly - only the recursion
+    // through the Connector can reach it.
+    const parents = await pool().query('SELECT id::text, parent_principal_id::text AS parent FROM principals WHERE id = ANY($1::uuid[])',
+      [[CONNECTOR.principalId, SIBLING.principalId, AGENT_ID]]);
+    expect(Object.fromEntries(parents.rows.map((row: any) => [row.id, row.parent]))).toEqual({
+      [CONNECTOR.principalId]: OWNER.principalId, [SIBLING.principalId]: OWNER.principalId, [AGENT_ID]: CONNECTOR.principalId,
+    });
+    const roles = (await pool().query(
+      `SELECT owner_principal_id::text AS assignee, creator_principal_id::text AS creator, account_owner_principal_id::text AS account,
+              shepherd_principal_id::text AS shepherd, verifier_principal_id::text AS verifier
+         FROM tasks WHERE id = $1`, [AGENT_TASK])).rows[0];
+    expect(roles.assignee).toBe(AGENT_ID);
+    for (const value of [roles.creator, roles.account, roles.shepherd, roles.verifier]) {
+      expect([OWNER.principalId, CONNECTOR.principalId, SIBLING.principalId]).not.toContain(value);
+    }
+  });
+
+  const boardIds = async (who: Caller): Promise<string[]> => {
+    const answer = await call(who, 'GET', '/tasks/board?statuses=todo&perColumn=100&mine=true');
+    expect(answer.status).toBe(200);
+    return (answer.json.columns?.todo?.items ?? []).map((task: any) => String(task.id));
+  };
+
+  it('the board: an Agent\'s Task under the Account\'s Connector is mine for the Account, and not for another Account', async () => {
+    const owner = await boardIds(OWNER);
+    expect(owner).toContain(AGENT_TASK);
+    expect(owner).not.toContain(MAKER_TASK);
+    expect(await boardIds(OTHER)).not.toContain(AGENT_TASK);
+    // Without the filter both administrators read the Task: the difference is the narrowing.
+    const unfiltered = await call(OTHER, 'GET', '/tasks/board?statuses=todo&perColumn=100&projects=' + encodeURIComponent(PROJECT_NAME));
+    expect(unfiltered.json.columns.todo.items.map((task: any) => String(task.id))).toContain(AGENT_TASK);
+  });
+
+  it('the list, the id scope and the aggregates agree with the board', async () => {
+    const list = await call(OWNER, 'GET', '/tasks?mine=true&status=todo');
+    expect(list.status).toBe(200);
+    expect(list.json.tasks.map((task: any) => String(task.id))).toContain(AGENT_TASK);
+    const otherList = await call(OTHER, 'GET', '/tasks?mine=true&status=todo');
+    expect(otherList.json.tasks.map((task: any) => String(task.id))).not.toContain(AGENT_TASK);
+
+    const ids = await call(OWNER, 'GET', '/tasks/ids?statuses=todo&mine=true');
+    expect(ids.json.ids).toContain(AGENT_TASK);
+    expect(ids.json.ids).not.toContain(MAKER_TASK);
+    expect((await call(OTHER, 'GET', '/tasks/ids?statuses=todo&mine=true')).json.ids).not.toContain(AGENT_TASK);
+
+    const aggregates = await call(OWNER, 'GET', `/tasks/aggregates?statuses=todo&groupBy=project&mine=true&projects=${encodeURIComponent(PROJECT_NAME)}`);
+    expect(aggregates.json.total).toBe(1);
+  });
+
+  it('the Map graph: the node and its Project hub show for the Account, narrowed to its own Task', async () => {
+    const graph = await call(OWNER, 'GET', '/tasks/graph?mine=true');
+    expect(graph.status).toBe(200);
+    expect(graph.json.nodes.map((node: any) => String(node.id))).toContain(AGENT_TASK);
+    expect(graph.json.nodes.map((node: any) => String(node.id))).not.toContain(MAKER_TASK);
+    const hubs = await call(OWNER, 'GET', '/tasks/graph?mine=true&lod=project');
+    const hub = hubs.json.nodes.find((node: any) => node.project === PROJECT_NAME);
+    expect(hub?.total).toBe(1);
+    const otherHubs = await call(OTHER, 'GET', '/tasks/graph?mine=true&lod=project');
+    expect(otherHubs.json.nodes.find((node: any) => node.project === PROJECT_NAME)).toBeUndefined();
+  });
+
+  it('a Connector or Agent viewer reads its OWN subtree: the Connector and the Agent see the Task, a sibling Connector does not', async () => {
+    const mineOf = (principalId: string): Promise<string[]> =>
+      APP.modules.tasks.taskManagerDB.queryTaskIds(['todo'], { minePrincipalId: principalId });
+    expect(await mineOf(OWNER.principalId)).toContain(AGENT_TASK);
+    expect(await mineOf(CONNECTOR.principalId)).toContain(AGENT_TASK);
+    expect(await mineOf(AGENT_ID)).toContain(AGENT_TASK);
+    expect(await mineOf(SIBLING.principalId)).not.toContain(AGENT_TASK);
+    expect(await mineOf(OTHER.principalId)).not.toContain(AGENT_TASK);
+    // The walk is case-blind: an upper-case id binds to the same uuid.
+    expect(await mineOf(OWNER.principalId.toUpperCase())).toContain(AGENT_TASK);
   });
 });

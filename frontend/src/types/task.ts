@@ -104,6 +104,22 @@ export interface ReviewWorkspaceEvidence {
   commandEvidence?: string[];
 }
 
+export type ReviewEvidenceDisposition =
+  | 'current_pass'
+  | 'current_failure'
+  | 'resolved_historical'
+  | 'conflicting'
+  | 'inaccessible'
+  | 'informational';
+
+export interface ReviewEvidenceReportSummary {
+  id: string;
+  title: string;
+  summary?: string | null;
+  disposition?: ReviewEvidenceDisposition;
+  dispositionReason?: string;
+}
+
 export interface ReviewHistoryEntry {
   id: string;
   decision: ReviewDecision;
@@ -116,11 +132,12 @@ export interface ReviewHistoryEntry {
   findings: ReviewFinding[];
   evidence: {
     successCriteria: string[];
-    reports: Array<{ id: string; title: string; summary?: string | null }>;
+    reports: ReviewEvidenceReportSummary[];
     sessionRefs: string[];
     completedBy?: { name?: string; sessionKey?: string; harness?: TaskExecutionHarness } | null;
     workspace?: ReviewWorkspaceEvidence;
     testSignals?: string[];
+    resolvedTestSignals?: string[];
   };
 }
 
@@ -183,6 +200,12 @@ export interface Task {
   ownerControl?: boolean;
   /** GET Task only: point-in-time locked Report WRITE policy; absent/error denies. */
   reportMaintenanceAccess?: { allowed: boolean; reason: string | null };
+  /** Review fix RF-2 (E762): may this caller record a review-evidence supersession link? Display hint only. */
+  supersessionLinkAccess?: { allowed: boolean };
+  /** Card a5ff4546 (E766): may this caller add or remove a Dependency? Display hint only; absent hides the controls. */
+  dependencyAccess?: { add: { allowed: boolean; reason: string | null }; remove: { allowed: boolean; reason: string | null } };
+  /** Card f3322b25 (E767): may this caller link a Report, and unlink each live one (by Report id)? Display hint only; absent hides the controls. */
+  reportLinkAccess?: { link: boolean; unlink: Record<string, boolean> };
   /** Caller-scoped, current server decision; absent/error must fail closed. */
   lifecycleAccess?: {
     arm: { allowed: boolean; reason: string | null };

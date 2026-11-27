@@ -165,7 +165,10 @@ describe('the happy path', () => {
   it('the UPDATE and the audit row go down ONE connection, inside one transaction', async () => {
     const { status } = await changeRole('editor');
     expect(status).toBe(200);
-    expect(shapeOnClient()).toEqual(['BEGIN', 'UPDATE', 'AUDIT', 'COMMIT']);
+    // E755: a promotion reads the Account's appointed Main Connectors on the SAME connection, inside the
+    // transaction, to narrow what the new role adds on their seeded keys (none here).
+    // Wave 10 F8: revokes any active gateway OBO credentials for the subject in the same transaction.
+    expect(shapeOnClient()).toEqual(['BEGIN', 'UPDATE', 'UPDATE principal_credent', 'SELECT id FROM principal', 'AUDIT', 'COMMIT']);
   });
 
   it('neither write escapes to the pool', async () => {

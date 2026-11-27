@@ -66,39 +66,6 @@
   z-index: 100;
 }
 
-/* Agent Active State - Pulsing Glow */
-.agent-active:is(.task-card) {
-  animation: agent-pulse 2s ease-in-out infinite;
-  border-color: var(--status-warning-strong);
-}
-
-@keyframes agent-pulse {
-  0%, 100% {
-    box-shadow: 0 2px 8px var(--shadow-color-soft),
-      0 0 5px var(--status-warning-soft);
-  }
-  50% {
-    box-shadow: 0 2px 8px var(--shadow-color-soft),
-      0 0 20px var(--status-warning-soft);
-  }
-}
-
-/* Session Activity: Active (activity <10min) — orange left border */
-.session-active:is(.task-card) {
-  border-left: 3px solid var(--status-warning-strong);
-}
-
-/* Session Activity: Stale (in-progress, no activity >10min) — dimmed */
-.session-stale:is(.task-card) {
-  opacity: 0.5;
-  filter: grayscale(0.25);
-}
-
-.session-stale:is(.task-card):hover {
-  opacity: 0.75;
-  filter: grayscale(0.1);
-}
-
 /* Compact Card Layout */
 .task-card-compact {
   /* Geometry rule (C2 §2.1): content padding-left is 48px so no secondary
@@ -241,7 +208,9 @@
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: var(--text-primary) !important;
+  /* The default ink, for a chip with no fill of its own. A priority with a solid
+     fill sets its on-fill colour below; !important here used to beat that. */
+  color: var(--text-primary);
   flex-shrink: 0;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -417,11 +386,11 @@
   align-items: center;
   gap: 3px;
   padding: 2px 6px;
-  background: var(--status-info-soft);
-  border: 1px solid var(--status-info-soft);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
   border-radius: 8px;
   font-size: var(--text-xs);
-  color: var(--status-info);
+  color: var(--text-secondary);
   cursor: pointer;
   transition: all 0.15s ease;
   font-family: inherit;
@@ -430,8 +399,9 @@
 }
 
 .task-card-tag:hover {
-  background: var(--status-info-soft);
-  border-color: var(--status-info);
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
   transform: scale(1.05);
 }
 
@@ -601,7 +571,7 @@
 }
 
 .needs-review:is(.task-card-icon-alert) {
-  color: var(--text-warning);
+  color: var(--status-review);
 }
 
 /* Subtask Progress Bar */
@@ -628,9 +598,9 @@
 
 .bar-completed { background: var(--status-success-strong);
   color: var(--text-on-fill); }
-.bar-in-progress { background: var(--status-info);
+.bar-in-progress { background: var(--status-in-progress);
   color: var(--text-on-fill); }
-.bar-review { background: var(--status-warning-strong);
+.bar-review { background: var(--status-review);
   color: var(--text-on-fill); }
 .bar-blocked { background: var(--danger-color);
   color: var(--text-on-fill); }
@@ -781,10 +751,13 @@
   white-space: nowrap;
 }
 
-.task-card-map-status--in-progress { color: var(--text-info); border-color: var(--status-info); }
-.task-card-map-status--review { color: var(--text-warning); border-color: var(--status-warning); }
+.task-card-map-status--ideas { color: var(--status-ideas); border-color: var(--status-ideas); }
+.task-card-map-status--todo { color: var(--status-todo); border-color: var(--status-todo); }
+.task-card-map-status--in-progress { color: var(--status-in-progress); border-color: var(--status-in-progress); }
+.task-card-map-status--review { color: var(--status-review); border-color: var(--status-review); }
 .task-card-map-status--stuck { color: var(--text-error); border-color: var(--status-danger); }
 .task-card-map-status--completed { color: var(--text-success); border-color: var(--status-success); }
+.task-card-map-status--archived { color: var(--status-archived); border-color: var(--status-archived); }
 
 .task-card-map-project {
   max-inline-size: 100%;
@@ -797,16 +770,28 @@
 
 /* Status drives the tile's border and a soft tint, so the map reads as state
    at a glance without a legend. Neutral states keep the surface default. */
+.task-card--map-tile[data-status="ideas"],
+.task-card--map-detail[data-status="ideas"] {
+  border-color: var(--status-ideas);
+  background: var(--status-ideas-soft);
+}
+
+.task-card--map-tile[data-status="todo"],
+.task-card--map-detail[data-status="todo"] {
+  border-color: var(--status-todo);
+  background: var(--status-todo-soft);
+}
+
 .task-card--map-tile[data-status="in-progress"],
 .task-card--map-detail[data-status="in-progress"] {
-  border-color: var(--status-info);
-  background: var(--status-info-soft);
+  border-color: var(--status-in-progress);
+  background: var(--status-in-progress-soft);
 }
 
 .task-card--map-tile[data-status="review"],
 .task-card--map-detail[data-status="review"] {
-  border-color: var(--status-warning);
-  background: var(--status-warning-soft);
+  border-color: var(--status-review);
+  background: var(--status-review-soft);
 }
 
 /* §3: stuck is danger AND an alarm ring. §1 names STUCK as one of the four
@@ -825,18 +810,16 @@
   50% { box-shadow: 0 0 0 6px var(--status-danger-soft); }
 }
 
-.task-card--map-tile[data-status="ideas"],
-.task-card--map-detail[data-status="ideas"] {
-  border-color: var(--status-idea);
-  background: var(--status-idea-soft);
-}
-
 .task-card--map-tile[data-status="completed"],
 .task-card--map-detail[data-status="completed"] {
   border-color: var(--status-success);
   background: var(--status-success-soft);
-  /* done work recedes without disappearing (§6) */
-  opacity: 0.7;
+}
+
+.task-card--map-tile[data-status="archived"],
+.task-card--map-detail[data-status="archived"] {
+  border-color: var(--status-archived);
+  background: var(--status-archived-soft);
 }
 
 /* The whole tile opens through ONE real control. No role="button" on the
@@ -860,10 +843,12 @@
 }
 
 /* ============================================================
-   §3 MAP DENSITY — live agent badge and progress bar
-   The badge is the "who works now" signal and must read at EVERY zoom,
-   so it is deliberately excluded from the far-detail fade (see
-   MapView.css) and keeps a solid pill against the tile surface.
+   §3 MAP DENSITY — agent-write badge and progress bar
+   The badge carries the board card's agent-write words (contract v2)
+   and must read at EVERY zoom, so it is deliberately excluded from the
+   far-detail fade (see MapView.css) and keeps a solid pill against the
+   tile surface. Green with a filled dot under nine minutes; grey with a
+   hollow ring after, or with no write recorded.
    ============================================================ */
 
 .task-card-map-agent {
@@ -876,14 +861,19 @@
   gap: var(--space-1);
   max-inline-size: 90%;
   padding: 2px var(--space-2);
-  border: 1px solid var(--status-info);
+  border: 1px solid var(--status-success);
   border-radius: var(--radius-full);
   background: var(--bg-elevated);
-  color: var(--text-info);
+  color: var(--text-success);
   font-size: var(--text-xs);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.task-card-map-agent--quiet {
+  border-color: var(--border-default);
+  color: var(--text-secondary);
 }
 
 .task-card-map-agent-dot {
@@ -891,8 +881,25 @@
   inline-size: 6px;
   block-size: 6px;
   border-radius: var(--radius-full);
-  background: var(--status-info);
+  background: var(--status-success);
   animation: task-card-map-agent-pulse 1.8s var(--ease-in-out) infinite;
+}
+
+/* No write in nine minutes: a still, hollow ring, so the state does not
+   rest on the hue alone. */
+.task-card-map-agent-dot--hollow {
+  box-sizing: border-box;
+  border: 1px solid var(--text-tertiary);
+  background: transparent;
+  animation: none;
+}
+
+/* Telemetry design v3 section 4.3: how many linked agent sessions are active,
+   beside the dot at every zoom, only when more than one is. */
+.task-card-map-agent-count {
+  flex: none;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .task-card-map-agent-name {
@@ -900,20 +907,15 @@
   text-overflow: ellipsis;
 }
 
-.task-card-map-progress {
-  display: block;
-  block-size: 4px;
-  margin-block-start: var(--space-1);
-  border-radius: var(--radius-full);
-  background: var(--border-subtle);
-  overflow: hidden;
+/* The agent-write words are a sentence, not a short name: where the detail
+   table contracts them, they take no room, so the badge is the dot alone. */
+.task-card-map-agent-name.map-contracted {
+  display: none;
 }
 
-.task-card-map-progress-fill {
+.task-card-map-progress {
   display: block;
-  block-size: 100%;
-  border-radius: var(--radius-full);
-  background: var(--status-success);
+  margin-block-start: var(--space-1);
 }
 
 @keyframes task-card-map-agent-pulse {

@@ -387,14 +387,74 @@ def test_a_build_change_within_a_run_refuses(tree):
     refuses("BINARY_CHANGED", checker.recheck, "codex", first)
 
 
-def test_runtime_copy_missing_differs_or_ambiguous(tree):
+def package_binary(tree, pfn=PFN):
+    return str(tree.install / pfn / "app" / "resources" / "codex.exe").replace("\\", "/")
+
+
+def test_runtime_copy_missing_or_stale_runs_the_verified_package_binary(tree):
+    """TQ3 A: a Store update ahead of the per-user copy no longer blocks the read. The package binary itself,
+    verified in full (registration, both signatures, manifest, block map, its own sha256), is what runs."""
     value = tree.codex(copies=())
-    refuses("BINARY_UNAVAILABLE", tree.checker(value).check, "codex")
+    first = tree.checker(value).check("codex")
+    assert first["runBinary"] == package_binary(tree)
+    assert first["measured"]["runtimeFallback"] == "package-binary"
+    assert first["measured"]["binarySha256"] == hashlib.sha256(b"MZ-fake-codex-26.1016").hexdigest()
+    assert json.loads(tree.lines()[-1])["measured"]["runtimeFallback"] == "package-binary"  # recorded, not hidden
+    # A stale copy (the build before the Store update, same size, other bytes) is never run.
     (tree.bins / "ffffffffffffffff").mkdir()
-    (tree.bins / "ffffffffffffffff" / "codex.exe").write_bytes(b"MZ-fake-codex-26.1017")
-    refuses("BINARY_UNAVAILABLE", tree.checker(value).check, "codex")
+    (tree.bins / "ffffffffffffffff" / "codex.exe").write_bytes(b"MZ-fake-codex-26.1015")
+    stale = tree.checker(value).check("codex")
+    assert stale["runBinary"] == package_binary(tree) and stale["measured"]["runtimeFallback"] == "package-binary"
+    # No copy folder at all (the app was never opened for this user).
+    shutil.rmtree(tree.bins)
+    assert tree.checker(value).check("codex")["runBinary"] == package_binary(tree)
+    # A matching copy is still preferred, and is not marked as a fallback.
+    tree.bins.mkdir()
+    current = tree.checker(tree.codex(copies=("a96ca4c1eee0cf35",))).check("codex")
+    assert current["runBinary"].endswith("/a96ca4c1eee0cf35/codex.exe") and "runtimeFallback" not in current["measured"]
+
+
+def test_two_matching_runtime_copies_still_refuse(tree):
     value = tree.codex(copies=("1111111111111111", "2222222222222222"))
     refuses("RUNTIME_BINARY_AMBIGUOUS", tree.checker(value).check, "codex")
+
+
+@pytest.mark.parametrize("damage,code", [
+    (lambda v, t: v["binarySignature"].update(subject="CN=Other"), "BINARY_SIGNER_MISMATCH"),
+    (lambda v, t: v["binarySignature"].update(status="NotSigned"), "BINARY_SIGNATURE_INVALID"),
+    (lambda v, t: v["packageSignature"].update(status="HashMismatch"), "PACKAGE_SIGNATURE_INVALID"),
+    (lambda v, t: v["packageSignature"]["chain"][1].update(subject="CN=Elsewhere CA"), "PACKAGE_SIGNER_CHAIN"),
+    (lambda v, t: (t.install / PFN / "AppxManifest.xml").write_bytes(MANIFEST.format(v="26.1099.0.0").encode()),
+     "MANIFEST_IDENTITY"),
+    (lambda v, t: (t.install / PFN / "AppxBlockMap.xml").unlink(), "BINARY_UNAVAILABLE"),
+    (lambda v, t: (t.install / PFN / "app" / "resources" / "codex.exe").unlink(), "BINARY_UNAVAILABLE"),
+], ids=["binary-signer", "binary-signature", "package-signature", "package-chain", "manifest", "blockmap", "binary"])
+def test_the_package_binary_fallback_keeps_every_check(tree, damage, code):
+    """M-CODEX-1: the fallback binary passes exactly the checks a copy does, before anything runs."""
+    value = tree.codex(copies=())
+    damage(value, tree)
+    refuses(code, tree.checker(value).check, "codex")
+    assert not tree.ledger.exists()
+
+
+def test_a_package_binary_that_changes_within_the_run_refuses(tree):
+    value = tree.codex(copies=())
+    checker = tree.checker(value)
+    first = checker.check("codex")
+    assert checker.recheck("codex", first) is first
+    (tree.install / PFN / "app" / "resources" / "codex.exe").write_bytes(b"MZ-fake-codex-26.1016-swapped")
+    refuses("BINARY_CHANGED", checker.recheck, "codex", first)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX symlink stands in for a reparse point")
+def test_a_linked_package_binary_is_refused_on_the_fallback(tree):
+    value = tree.codex(copies=())
+    target = tree.root / "elsewhere.exe"
+    target.write_bytes(b"MZ-fake-codex-26.1016")
+    binary = tree.install / PFN / "app" / "resources" / "codex.exe"
+    binary.unlink()
+    binary.symlink_to(target)
+    refuses("FILE_CUSTODY", tree.checker(value).check, "codex")
 
 
 def test_the_manifest_must_match_the_registration(tree):

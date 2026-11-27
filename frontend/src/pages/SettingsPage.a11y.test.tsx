@@ -29,6 +29,12 @@ import { settingsNavEntries } from '../config/settingsNavigation';
 import { settingsChildRoutes } from '../config/settingsRoutes';
 import type { SettingsSurfaceVisibility } from '../config/settingsNavigation';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const useMyPrincipal = vi.fn();
 vi.mock('../hooks/usePrincipals', () => ({ useMyPrincipal: () => useMyPrincipal() }));
 
@@ -58,7 +64,7 @@ function allSurfaces(visible: boolean): SettingsSurfaceVisibility[] {
     .map((key) => ({ key, visible }));
 }
 
-function renderShell(at = '/settings/appearance') {
+function renderShell(at = '/settings/agents') {
   return render(
     <MemoryRouter initialEntries={[at]}>
       <Routes>
@@ -77,10 +83,10 @@ function renderShell(at = '/settings/appearance') {
 
 const AUDIENCES: Array<[string, unknown, string[] | null, SettingsSurfaceVisibility[] | null]> = [
   ['a root administrator, every group rendered', { id: 'r', role: 'orchestrator' }, ['root'], allSurfaces(true)],
-  ['an Account at use on Appearance only', { id: 'a', role: 'user' }, ['tasks:read'],
-    [{ key: 'settings.preferences', visible: true }, { key: 'settings.appearance', visible: true },
-      { key: 'settings.access-manager', visible: false }, { key: 'settings.access-grants', visible: false },
-      { key: 'settings.identities', visible: false }]],
+  // Card 94e78d19 (slice ADM-S2): Appearance moved to the Administration
+  // area, so the one-surface audience is now one the Settings shell holds.
+  ['an Account with Agents and warrants concealed', { id: 'a', role: 'user' }, ['tasks:read'],
+    [{ key: 'settings.preferences', visible: true }, { key: 'settings.access-manager', visible: false }]],
   ['an Account with only its self-scope entries', { id: 'a', role: 'user' }, ['tasks:read'], null],
 ];
 
@@ -90,7 +96,7 @@ describe('axe finds nothing structural in the Settings shell', () => {
     const { container } = renderShell(
       // Land on a page the audience can actually see, so the audit measures a
       // real screen rather than an empty outlet.
-      surfaces === null ? '/settings/connections' : '/settings/appearance',
+      surfaces === null ? '/settings/connections' : '/settings/preferences',
     );
     const violations = await auditOf(container);
     expect(describeViolations(violations)).toBe('');

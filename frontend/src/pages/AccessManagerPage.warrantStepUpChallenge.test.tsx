@@ -72,7 +72,7 @@ vi.mock('../utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from './AccessManagerPage';
+import { AgentsAndWarrantsPage } from './AccessManagerPage';
 
 vi.setConfig({ testTimeout: 20_000 });
 
@@ -102,23 +102,26 @@ async function confirmInDialog() {
 }
 
 async function createWithProfile() {
-  render(<MemoryRouter><AccessManagerPage /></MemoryRouter>);
+  render(<MemoryRouter><AgentsAndWarrantsPage /></MemoryRouter>);
   await userEvent.click(await screen.findByRole('button', { name: 'New warrant' }));
   const form = within(screen.getByRole('form', { name: 'Create a warrant' }));
   fireEvent.change(form.getByLabelText('Name'), { target: { value: 'Main phase 10' } });
-  await userEvent.selectOptions(form.getByLabelText('Holder (connector or service account)'), HOLDER);
+  await userEvent.click(form.getByLabelText('Holder (connector or service account)'));
+  await userEvent.type(screen.getByRole('searchbox', { name: 'Search Holder (connector or service account)' }), 'Main');
+  await userEvent.click(screen.getByRole('option', { name: /Main connector/ }));
   await userEvent.selectOptions(form.getByLabelText('Anchor'), 'phase');
   fireEvent.change(form.getByLabelText('Anchor id'), { target: { value: PHASE } });
   fireEvent.change(form.getByLabelText(/^Expiry/), { target: { value: '2026-11-09T12:00' } });
-  await form.findByRole('option', { name: /Reporter/ });
-  await userEvent.selectOptions(form.getByLabelText(/^Ceiling profile/), PROFILE);
+  await userEvent.click(form.getByLabelText(/^Ceiling profile/));
+  await userEvent.type(screen.getByRole('searchbox', { name: /^Search Ceiling profile/ }), 'Reporter');
+  await userEvent.click(await screen.findByRole('option', { name: /Reporter/ }));
   await userEvent.click(form.getByRole('button', { name: 'Create warrant' }));
   await confirmInDialog();
 }
 
 async function widenEdit() {
   warrants = [WARRANT];
-  render(<MemoryRouter><AccessManagerPage /></MemoryRouter>);
+  render(<MemoryRouter><AgentsAndWarrantsPage /></MemoryRouter>);
   await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
   const form = within(screen.getByRole('form', { name: 'Edit a warrant' }));
   fireEvent.change(form.getByLabelText(/^Max concurrent/), { target: { value: '4' } });

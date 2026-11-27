@@ -5,6 +5,7 @@ import { authorizationService, type AuthorizationActor } from './AuthorizationSe
 import { delegationService } from './DelegationService';
 import { scopesForRole } from '../utils/identityScopes';
 import { resolveActorRole } from '../utils/taskAutomationRole';
+import { gatewayOboService } from './gateway/GatewayOboService';
 
 /** Fresh identity authority for bounded Task lifecycle exceptions. The caller
  * owns the Task lock; no fallback actor and no extra authority-row lock order. */
@@ -13,6 +14,18 @@ export async function taskAuthoritySnapshot(
 ): Promise<AuthorizationActor[] | null> {
   const trusted = actor.authorization;
   if (!actor.principalId || !trusted?.authenticated || trusted.principalId !== actor.principalId) return null;
+  if (trusted.delegation?.links?.[0]?.syntheticOboLink === true) {
+    if (!actor.credentialId) return null;
+    try {
+      const fresh = await gatewayOboService.resolveFreshOboActor(client, actor.credentialId);
+      if (fresh.principalId !== actor.principalId) return null;
+      const actors = [trusted, fresh];
+      if (actors.some(value => !authorizationService.authorizeRoute(value, requiredScope).allowed)) return null;
+      return actors;
+    } catch {
+      return null;
+    }
+  }
   // Re-resolve on the writer's connection after acquiring the Task lock.
   // Identity, delegation, credential and grant authority use a fresh decision-
   // time snapshot, like the canonical object checks below. Do not lock their
@@ -21,26 +34,36 @@ export async function taskAuthoritySnapshot(
   const chain = await delegationService.resolveChain(actor.principalId, client);
   const acting = chain.links[0];
   if (!chain.alive || chain.links.some(link => link.status !== 'active')) return null;
-  let credentialScopes: string[] | null = null;
+  let credentialRow: any | null = null;
   if (actor.credentialId) {
     const credentials = await client.query(
-      `SELECT id, scopes FROM principal_credentials
+      `SELECT id, scopes, narrowed_scopes, metadata FROM principal_credentials
         WHERE id = $1 AND principal_id = $2 AND revoked_at IS NULL
           AND (expires_at IS NULL OR expires_at > clock_timestamp())
           AND (grace_until IS NULL OR grace_until > clock_timestamp())`,
       [actor.credentialId, actor.principalId]);
     if (credentials.rows.length !== 1) return null;
-    credentialScopes = credentials.rows[0].scopes;
+    credentialRow = credentials.rows[0];
   }
   if (acting.kind === 'agent' && !acting.legacyIdentity && acting.boundTaskId !== taskId) return null;
 
   const account = chain.links[chain.links.length - 1];
   const liveRole = resolveActorRole({ handle: trusted.handle, principalRole: acting.role });
   const liveRoleScopes = scopesForRole(liveRole);
-  const requestScopes = (trusted.scopes ?? []).filter(scope => !credentialScopes || credentialScopes.includes(scope));
+  const inForceScopes = credentialRow
+    ? delegationService.scopesInForce(
+        chain,
+        credentialRow,
+        acting.parentPrincipalId && !acting.legacyIdentity ? account.role : liveRole,
+      ).scopes
+    : null;
   const narrowedScopes = acting.parentPrincipalId && !acting.legacyIdentity
-    ? delegationService.effectiveScopes(chain, requestScopes, scopesForRole(account.role))
-    : requestScopes.filter(scope => liveRoleScopes.includes('root') || liveRoleScopes.includes(scope as any));
+    ? (inForceScopes
+        ? (trusted.scopes ?? []).filter(scope => inForceScopes.includes(scope))
+        : delegationService.effectiveScopes(chain, trusted.scopes ?? [], scopesForRole(account.role)))
+    : (trusted.scopes ?? [])
+        .filter(scope => !inForceScopes || inForceScopes.includes(scope))
+        .filter(scope => liveRoleScopes.includes('root') || liveRoleScopes.includes(scope as any));
   const fresh: AuthorizationActor = {
     ...trusted, role: liveRole, scopes: narrowedScopes,
     delegation: acting.parentPrincipalId && !acting.legacyIdentity ? { links: chain.links } : null,

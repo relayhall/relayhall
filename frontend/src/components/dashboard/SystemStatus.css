@@ -6,7 +6,7 @@
   backdrop-filter: blur(12px);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
-  padding: var(--space-6);
+  padding: var(--space-5);
   box-shadow: var(--shadow-2);
   transition: border-color var(--transition-slow);
 }

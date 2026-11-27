@@ -8,6 +8,12 @@ import { ThemeProvider } from '../contexts/ThemeContext';
 import { fetchPreferences, savePreferences } from '../utils/preferences';
 import { PreferencesPage } from './PreferencesPage';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 vi.mock('../utils/auth', () => ({
   auth: { isAuthenticated: () => true },
   authenticatedFetch: vi.fn(),

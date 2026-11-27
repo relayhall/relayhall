@@ -45,6 +45,12 @@ import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const useMyPrincipal = vi.fn();
 vi.mock('./hooks/usePrincipals', () => ({
   useMyPrincipal: () => useMyPrincipal(),
@@ -76,7 +82,7 @@ const ACTIONS = [
   { key: 'stuck:t1', kind: 'stuck', reasons: ['episode'], since: since(1),
     object: { type: 'task', id: 't1', title: 'Stuck fixture task' }, project: null, href: '/tasks/t1', detail: { reason: 'status_stale' } },
   { key: 'skill:sk-1', kind: 'skill', reasons: ['skill-publish'], since: since(26),
-    object: { type: 'skill', id: 'sk-1', title: 'terraform-review' }, project: null, href: '/skills?skill=sk-1',
+    object: { type: 'skill', id: 'sk-1', title: 'terraform-review' }, project: null, href: '/skills/sk-1/versions/3',
     detail: { versionId: 'v3', version: 3, requesterHandle: 'editor-one' } },
 ];
 const actionsBody = (items: typeof ACTIONS, capped = false) => ({
@@ -216,10 +222,13 @@ import { Sidebar } from './components/Sidebar';
 import { DecisionNotice } from './components/approvals/DecisionNotice';
 import { ApprovalsPage } from './pages/ApprovalsPage';
 import { NotificationsPage } from './pages/NotificationsPage';
-import { AccessManagerPage } from './pages/AccessManagerPage';
+import { AccessManagerQueueMount } from './components/approvals/__fixtures__/accessManagerQueueMount';
 import { NotificationBell } from './components/notifications/NotificationBell';
 import { KnowledgePage } from './pages/KnowledgePage';
 import { RequestChangeDialog } from './components/approvals/RequestChangeDialog';
+import { RequestChangeDrawer, RequestChangeDrawerButton } from './components/approvals/RequestChangeDrawer';
+import { RequestGroupChangeDialog } from './components/approvals/RequestGroupChangeDialog';
+import { RequestPluginCapabilityDialog } from './components/approvals/RequestPluginCapabilityDialog';
 import { NotificationsCard } from './components/dashboard/NotificationsCard';
 import { ActivityFeed } from './components/dashboard/ActivityFeed';
 
@@ -368,7 +377,7 @@ describe('hub lanes L2 and L4 surfaces are axe-clean', () => {
 
   test('the Access manager\'s pending panel with a grant request expanded (card 6dc53ea0)', async () => {
     useMyPrincipal.mockReturnValue({ me: { id: 'p-root', role: 'admin', handle: 'root' }, scopes: ['root'], loading: false });
-    const { container } = render(<MemoryRouter initialEntries={['/settings/access-manager']}><main><AccessManagerPage /></main></MemoryRouter>);
+    const { container } = render(<MemoryRouter initialEntries={['/settings/access-manager']}><main><AccessManagerQueueMount /></main></MemoryRouter>);
     const row = (await screen.findByText('conn-beta')).closest('li')!;
     await userEvent.click(within(row).getByRole('button', { name: 'Review' }));
     const links = within(row.querySelector('.axm-item-detail') as HTMLElement).getAllByRole('link');
@@ -583,5 +592,93 @@ describe('Action Center surfaces are axe-clean (owner rulings E453 and E455)', (
       await within(panel).findByText('No reported sessions.');
       expect(describeViolations(await auditOf(container))).toBe('');
     } finally { restore(); }
+  });
+});
+
+describe('change requests slice S9 remaining surfaces are axe-clean (card 7b012ba6)', () => {
+  beforeEach(() => { changeFixtures = true; });
+
+  test('RequestChangeDrawer populated across Phase, Task, Report, Skill, Personality, Identity, Charter, and Credential surfaces', async () => {
+    const targets = [
+      { kind: 'phase' as const, phaseId: CHANGE_PROJECT, phaseName: 'Phase 1', initialGoal: 'Ship S9' },
+      { kind: 'task' as const, taskId: CHANGE_PROJECT, taskTitle: 'Wire S9' },
+      { kind: 'report' as const, reportId: CHANGE_PROJECT, reportTitle: 'S9 Report' },
+      { kind: 'skill' as const, skillId: CHANGE_PROJECT, skillName: 'deploy-skill' },
+      { kind: 'personality' as const, personalityId: CHANGE_PROJECT, personalityName: 'Calm' },
+      {
+        kind: 'identity' as const,
+        principals: [
+          { id: CHANGE_PROJECT, handle: 'notes-service', kind: 'service', status: 'active' },
+          { id: '22222222-2222-4222-8222-222222222222', handle: 'reviewer', kind: 'human', status: 'active' },
+        ],
+      },
+      { kind: 'charter' as const, projectId: CHANGE_PROJECT, projectName: 'Garden notes', initialContent: '# Charter' },
+      { kind: 'credential' as const, credentialId: CHANGE_PROJECT, initialScopes: ['tasks:read'] },
+    ];
+
+    for (const target of targets) {
+      const { unmount } = render(
+        <MemoryRouter>
+          <main>
+            <h1>Surface</h1>
+            <RequestChangeDrawer target={target} onClose={() => undefined} />
+          </main>
+        </MemoryRouter>,
+      );
+      const dialog = screen.getByRole('dialog', { name: 'Request a change' });
+      expect(within(dialog).getByLabelText(/^Reason/)).toBeInTheDocument();
+      expect(describeViolations(await auditOf(document.body))).toBe('');
+      unmount();
+    }
+  });
+
+  test('Group roles RequestGroupChangeDialog, Plugin capability RequestPluginCapabilityDialog, and File a request instead button are axe-clean', async () => {
+    const { unmount: u1 } = render(
+      <MemoryRouter>
+        <main>
+          <h1>Group roles</h1>
+          <RequestGroupChangeDialog
+            groupId={CHANGE_PROJECT}
+            groupName="Alpha team"
+            accounts={[{ id: '22222222-2222-4222-8222-222222222222', handle: 'reviewer' }]}
+            onClose={() => undefined}
+          />
+        </main>
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('dialog', { name: 'Request a change' })).toBeInTheDocument();
+    expect(describeViolations(await auditOf(document.body))).toBe('');
+    u1();
+
+    const { unmount: u2 } = render(
+      <MemoryRouter>
+        <main>
+          <h1>My plugins</h1>
+          <RequestPluginCapabilityDialog
+            pluginName="calendar-sync"
+            pluginLabel="Calendar Sync"
+            onClose={() => undefined}
+          />
+        </main>
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('dialog', { name: 'Request a change' })).toBeInTheDocument();
+    expect(describeViolations(await auditOf(document.body))).toBe('');
+    u2();
+
+    const { container, unmount: u3 } = render(
+      <MemoryRouter>
+        <main>
+          <h1>My connections</h1>
+          <RequestChangeDrawerButton
+            label="File a request instead"
+            target={{ kind: 'credential', credentialId: CHANGE_PROJECT, initialScopes: ['tasks:read'] }}
+          />
+        </main>
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('button', { name: 'File a request instead' })).toBeInTheDocument();
+    expect(describeViolations(await auditOf(container))).toBe('');
+    u3();
   });
 });

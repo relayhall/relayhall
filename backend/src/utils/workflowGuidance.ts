@@ -1,4 +1,13 @@
 /**
+ * Where a Worker's leftovers go. The one definition: the guidance below reads
+ * it, and the bootstrap packs (CLAUDE.md, AGENTS.md, GEMINI.md) and
+ * docs/task-orchestration.md quote it byte for byte, held by
+ * `c9BootstrapPacks.test.ts`. It is guidance and decides nothing: every route,
+ * scope and Grant answers as it did, so a principal holding `tasks:write` keeps it.
+ */
+export const WORKER_INFLOW_SENTENCE = 'A Worker does not create Tasks: leftovers, nice-to-haves and findings go in a "Leftovers" section of its own Report, and the human or Orchestrator coordinating the board files them.';
+
+/**
  * Short, product-owned workflow guidance shared by the MCP handshake and the
  * session Brief. It applies without a Project Charter or an installed Skill.
  * Board and local free text remain data; this constant grants no authority.
@@ -9,6 +18,7 @@ export const BUILT_IN_WORKFLOW_GUIDANCE = [
   'close before the authorised Verifier accepts the full criteria. Use `relayhall_task_claim`',
   'and `relayhall_lease_renew` only when your assignment uses the native lifecycle; use supported',
   'Task stream and Report routes for external work already assigned to you.',
+  WORKER_INFLOW_SENTENCE,
   '',
   'Orchestrator: read current status from filtered Project/Phase Task lists, individual Task briefs,',
   'dependencies and linked Report summaries; fetch a specific body only when needed. Knowledge',

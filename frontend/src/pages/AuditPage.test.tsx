@@ -21,6 +21,12 @@ import { AuditPage, filtersFromSearch } from './AuditPage';
 // The page's own source, for the one claim that is about what is ABSENT.
 import pageSource from './AuditPage.tsx?raw';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const authenticatedFetch = vi.fn();
 vi.mock('../utils/auth', () => ({
   authenticatedFetch: (...args: unknown[]) => authenticatedFetch(...args),

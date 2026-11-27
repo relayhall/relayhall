@@ -80,11 +80,74 @@ export async function recordKnowledgeWriteAudit(req: AuthRequest, row: Knowledge
   }
 }
 
-/** The proposing row that binds a preview or commit to its proposer (C.8 step 1). */
+export type KnowledgeDocumentProposalAction = 'create' | 'retire' | 'review-release';
+
+/**
+ * Deterministic 64-hex markers stored in `knowledge_write_audit.ref_sha256` on
+ * `propose` (`outcome = 'proposed'`) rows for `kind: 'document'` proposals
+ * (note proposals always write `NULL` in `ref_sha256`). This binds `preview`
+ * and `commit` to the proposal's exact kind and document action without adding
+ * a schema migration (DD-5 §3.3, §7.5, §12.2).
+ */
+export const DOCUMENT_PROPOSAL_CREATE_MARKER = refSha256('rh:proposal-kind:document:create');
+export const DOCUMENT_PROPOSAL_RETIRE_MARKER = refSha256('rh:proposal-kind:document:retire');
+export const DOCUMENT_PROPOSAL_RELEASE_MARKER = refSha256('rh:proposal-kind:document:review-release');
+
+export function documentProposalMarkerFor(action: KnowledgeDocumentProposalAction): string {
+  if (action === 'create') return DOCUMENT_PROPOSAL_CREATE_MARKER;
+  if (action === 'retire') return DOCUMENT_PROPOSAL_RETIRE_MARKER;
+  return DOCUMENT_PROPOSAL_RELEASE_MARKER;
+}
+
+function parseProposalKindMarker(
+  marker: unknown,
+): { kind: 'note'; documentAction?: undefined } | { kind: 'document'; documentAction: KnowledgeDocumentProposalAction } | null {
+  if (marker === null || marker === undefined) return { kind: 'note' };
+  if (marker === DOCUMENT_PROPOSAL_CREATE_MARKER) return { kind: 'document', documentAction: 'create' };
+  if (marker === DOCUMENT_PROPOSAL_RETIRE_MARKER) return { kind: 'document', documentAction: 'retire' };
+  if (marker === DOCUMENT_PROPOSAL_RELEASE_MARKER) return { kind: 'document', documentAction: 'review-release' };
+  return null;
+}
+
+export type KnowledgeResolvedTargetKind = 'personal' | 'project' | 'group' | 'base' | 'public';
+
+/** The proposing row that binds a preview or commit to its proposer (C.8 step 1, DD-5 §3.3, GQ5 / R2-B1). */
 export interface KnowledgeProposalBinding {
   actingPrincipalId: string | null;
   sourceId: string | null;
   taskId: string | null;
+  kind?: 'note' | 'document';
+  documentAction?: KnowledgeDocumentProposalAction;
+  resolvedKind: KnowledgeResolvedTargetKind;
+  resolvedStableId: string | null;
+}
+
+export async function recordKnowledgeProposalTarget(input: {
+  proposalId: string;
+  sourceId: string;
+  actingPrincipalId: string;
+  resolvedKind: KnowledgeResolvedTargetKind;
+  resolvedStableId: string | null;
+}): Promise<void> {
+  try {
+    await pool.query(
+      `INSERT INTO knowledge_write_proposal_targets
+         (proposal_id, source_id, acting_principal_id, resolved_kind, resolved_stable_id)
+       VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid)
+       ON CONFLICT (proposal_id) DO UPDATE
+         SET resolved_kind = EXCLUDED.resolved_kind,
+             resolved_stable_id = EXCLUDED.resolved_stable_id`,
+      [
+        input.proposalId,
+        input.sourceId,
+        input.actingPrincipalId,
+        input.resolvedKind,
+        input.resolvedStableId,
+      ],
+    );
+  } catch (e) {
+    throw new KnowledgeWriteAuditError(e);
+  }
 }
 
 /**
@@ -95,20 +158,34 @@ export interface KnowledgeProposalBinding {
  * Proposal ids are minted by the SOURCE. A source that answered two different
  * proposals with one id would make "the newest row" an arbitrary choice, so
  * the binding exists only when every `proposed` row of the id agrees on who
- * proposed, where and in which task; anything else binds nothing.
+ * proposed, where, in which task, and of which kind; anything else binds nothing.
  */
 export async function readKnowledgeProposalBinding(proposalId: string): Promise<KnowledgeProposalBinding | null> {
   const result = await pool.query(
-    `SELECT DISTINCT acting_principal_id, source_id, task_id
-       FROM knowledge_write_audit
-      WHERE proposal_id = $1 AND op = 'propose' AND phase = 'outcome' AND outcome = 'proposed'`,
+    `SELECT DISTINCT a.acting_principal_id, a.source_id, a.task_id, a.ref_sha256,
+            t.resolved_kind, t.resolved_stable_id
+       FROM knowledge_write_audit a
+       JOIN knowledge_write_proposal_targets t
+         ON t.proposal_id = a.proposal_id
+        AND t.source_id = a.source_id
+        AND t.acting_principal_id = a.acting_principal_id
+      WHERE a.proposal_id = $1
+        AND a.op = 'propose'
+        AND a.phase = 'outcome'
+        AND a.outcome = 'proposed'`,
     [proposalId],
   );
   if (result.rows.length !== 1) return null;
   const binding = result.rows[0];
+  const kindInfo = parseProposalKindMarker(binding.ref_sha256);
+  if (!kindInfo) return null;
   return {
     actingPrincipalId: binding.acting_principal_id === null ? null : String(binding.acting_principal_id),
     sourceId: binding.source_id === null ? null : String(binding.source_id),
     taskId: binding.task_id === null ? null : String(binding.task_id),
+    kind: kindInfo.kind,
+    ...(kindInfo.documentAction ? { documentAction: kindInfo.documentAction } : {}),
+    resolvedKind: binding.resolved_kind as KnowledgeResolvedTargetKind,
+    resolvedStableId: binding.resolved_stable_id === null ? null : String(binding.resolved_stable_id),
   };
 }

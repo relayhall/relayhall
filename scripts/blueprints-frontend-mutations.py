@@ -25,8 +25,8 @@ cases=[
 ('draft-version-dropped',p,'onSelect={() => select(item.id, item.version)}','onSelect={() => select(item.id)}','registry opens the listed draft'),
 ('parameter-pattern-bypass','frontend/src/components/blueprints/parameterValidation.ts','if (constraints.pattern) {','if (false) {','keyboard collection'),
 ('import-rename-ignored',p,'{ rename: rename.trim() }','{ rename: "ignored-answer" }','import collision'),
-('project-target-dropped','frontend/src/components/projects/ProjectDetailModal.tsx','/blueprints?project=${encodeURIComponent(currentProject.id)}','/blueprints?project=wrong-project','a use-capable caller enters'),
-('provenance-key-dropped','frontend/src/components/projects/ProjectDetailModal.tsx','encodeURIComponent(currentProject.blueprintKey)','encodeURIComponent("wrong-key")','the immutable provenance stamp'),
+('project-target-dropped','frontend/src/components/projects/ProjectDetailView.tsx','/blueprints?project=${encodeURIComponent(currentProject.id)}','/blueprints?project=wrong-project','a use-capable caller enters'),
+('provenance-key-dropped','frontend/src/components/projects/ProjectDetailView.tsx','encodeURIComponent(currentProject.blueprintKey)','encodeURIComponent("wrong-key")','the immutable provenance stamp'),
 ]
 receipts=[]
 for name,path,before,after,selector in cases:
@@ -36,7 +36,7 @@ for name,path,before,after,selector in cases:
     try:
         source.write_bytes(text.replace(before,after).encode())
         report=out/f'{name}.json';log=out/f'{name}.log'
-        target='src/components/projects/ProjectDetailModal.test.tsx' if 'ProjectDetailModal' in path else tests
+        target='src/components/projects/ProjectDetailView.test.tsx' if 'ProjectDetailView' in path else tests
         command=['node_modules/.bin/vitest','run','--pool=forks','--maxWorkers=1','--minWorkers=1',target,'-t',selector,'--reporter=json',f'--outputFile={report}']
         with log.open('w') as stream:
             process=subprocess.run(command,cwd=root/'frontend',stdout=stream,stderr=subprocess.STDOUT,timeout=90)

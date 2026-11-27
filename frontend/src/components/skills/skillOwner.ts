@@ -1,9 +1,7 @@
 import type { Skill } from '../../types/skill';
 
-/** Registry administration: root or skills:admin (card d67e6990). */
-export function administersSkills(scopes: string[] | null | undefined): boolean {
-  return Array.isArray(scopes) && (scopes.includes('root') || scopes.includes('skills:admin'));
-}
+/** Registry administration: root or skills:admin (card d67e6990); the guard lives in skillPermissions.ts. */
+export { administersSkills } from './skillPermissions';
 
 /** The owner a Skill names, as the server joined it (card d67e6990). */
 export function skillOwnerLabel(skill: Skill): string {

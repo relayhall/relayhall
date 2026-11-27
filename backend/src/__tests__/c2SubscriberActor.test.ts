@@ -50,6 +50,7 @@ jest.mock('../services/DelegationService', () => {
     delegationService: {
       // REAL implementation — the thing under test must not be mocked.
       effectiveScopes: actual.delegationService.effectiveScopes.bind(actual.delegationService),
+      scopesInForce: actual.delegationService.scopesInForce.bind(actual.delegationService),
       resolveChain: (...args: unknown[]) => resolveChain(...args),
     },
   };

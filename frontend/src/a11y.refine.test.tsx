@@ -29,6 +29,12 @@ import { ReportDetailPage } from './pages/ReportDetailPage';
 import type { Project } from './types/project';
 import type { Skill } from './types/skill';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const projects: Project[] = [1, 2].map((n) => ({
   id: `project-${n}`,
   name: `Helios Platform Migration ${n}`,
@@ -111,6 +117,9 @@ vi.mock('./utils/auth', () => ({
     const url = String(input);
     const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
     if (url.includes('/skills')) return ok({ success: true, skills });
+    // Card 94e78d19 (slice ADM-S3): the Accounts table is the Identities
+    // directory, which a root session sees.
+    if (url.endsWith('/principals/me')) return ok({ success: true, principal: { id: 'p-root', handle: 'root', role: 'admin' }, scopes: ['root'], settingsSurfaces: null });
     if (url.includes('/principals')) return ok({ success: true, principals });
     if (url.includes('/dashboard/active')) return ok({ success: true, tasks: activeTasks });
     if (url.includes('/reports/report-1')) return ok({ success: true, report });
@@ -152,12 +161,14 @@ describe('the audit itself', () => {
 describe('walkthrough R8 - card titles do not skip a heading level', () => {
   test('a Project card is an h2 section of its page', async () => {
     const { container } = render(
-      <main>
-        <h1>Projects</h1>
-        {projects.map((project) => (
-          <ProjectCard key={project.id} project={project} onClick={() => undefined} />
-        ))}
-      </main>
+      <MemoryRouter>
+        <main>
+          <h1>Projects</h1>
+          {projects.map((project) => (
+            <ProjectCard key={project.id} project={project} to={`/projects/${project.id}`} onClick={() => undefined} />
+          ))}
+        </main>
+      </MemoryRouter>
     );
     expect(within(container).getAllByRole('heading', { level: 2 })).toHaveLength(2);
     expect(container.querySelector('.project-card-header h3')).toBeNull();

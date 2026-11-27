@@ -1,7 +1,9 @@
-import { ForbiddenFault } from '../utils/httpErrors';
+import { ForbiddenFault, ProjectTargetNotFoundFault } from '../utils/httpErrors';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { idempotent, lockReportCreateReceipt, prepareReportCreateResponse } from '../middleware/idempotency';
-import { actorFromRequest } from '../middleware/sharedAuthorization';
+import { actorFromRequest, authorizedReportProjectTarget } from '../middleware/sharedAuthorization';
+import { ADMINISTRATOR_ROLES, isReportsProjectAccessEnabled } from '../services/AuthorizationService';
+import { reportsAccessDryRunService } from '../services/ReportsAccessDryRunService';
 import { auditActorFromRequest } from '../utils/auditActor';
 import { runCreationTransaction } from '../db/creationTransaction';
 import { pool } from '../db/connection';
@@ -14,7 +16,12 @@ import { reportManager, REPORT_TEXT_LIMITS } from '../services/ReportManager';
 import { rejectInvalidReportIdParam } from '../utils/reportIds';
 import type { FeedActorRef } from '../services/FeedEventService';
 import { validateBody, BodySchema } from '../middleware/validate';
-import { isStringTooLongError, sendStringTooLongError } from '../utils/apiErrors';
+import { isStringTooLongError, sendStringTooLongError, sendApiError } from '../utils/apiErrors';
+import { scopesSatisfy } from '../utils/scopeMap';
+import { currentGatewayOboContext } from '../utils/gatewayOboContext';
+import { gatewayClearanceRefusedBody } from '../services/gateway/GatewaySecurity';
+import { TaskElementError, type TaskElementActor } from '../services/TaskElementService';
+import { taskReportLinkService, LINK_ROUTE_REQUIRED_MESSAGE, UNLINK_ROUTE_REQUIRED_MESSAGE } from '../services/TaskReportLinkService';
 import {
   normalizeReportHandover,
   ReportHandover,
@@ -32,6 +39,40 @@ function reportActor(req: Request): FeedActorRef {
 }
 
 const router = Router();
+
+/**
+ * Card f3322b25 (E767, design sections 2.1 W1/W4 and Q8): the acting identity
+ * the Task Report link door judges, built exactly as the Task routes build it.
+ * Null without a resolved principal: such a caller has no link standing.
+ */
+function linkDoorActor(req: Request): TaskElementActor | null {
+  const auth = req as AuthRequest;
+  if (!auth.principal) return null;
+  return {
+    principalId: auth.principal.id,
+    credentialId: auth.credentialId ?? null,
+    sessionId: auth.sessionId,
+    requestAuthMethod: auth.authMethod,
+    handle: auth.principal.handle,
+    root: scopesSatisfy(auth.scopes ?? null, 'root'),
+    authorization: auth.authorizationActor ?? actorFromRequest(auth),
+  };
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A `task_ids` body value: an array of Task UUIDs, de-duplicated and lower-cased, or null when malformed. */
+function parseTaskIds(value: unknown): string[] | null {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.some((id) => typeof id !== 'string' || !UUID_RE.test(id))) return null;
+  return [...new Set(value.map((id: string) => id.toLowerCase()))];
+}
+
+function sendLinkDoorRefusal(res: Response, error: unknown): boolean {
+  if (!(error instanceof TaskElementError)) return false;
+  sendApiError(res, error.status, error.code, error.message, undefined, error.field ? { field: error.field } : undefined);
+  return true;
+}
 
 function sendFlatReviewContention(res: Response, error: unknown): boolean {
   if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'PZ001') return false;
@@ -110,6 +151,7 @@ function rejectBadVisibility(req: Request, res: Response): boolean {
  * on a malformed value; defaults to 'api' when the header is absent.
  */
 function resolveOrigin(req: Request, res: Response): string | null {
+  if (currentGatewayOboContext()) return 'gateway';
   const header = req.headers['x-relayhall-origin'];
   if (header === undefined) return 'api';
   const value = String(Array.isArray(header) ? header[0] : header).trim().toLowerCase();
@@ -235,6 +277,63 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
+function canReadReportsAccessDryRun(req: AuthRequest): boolean {
+  const actor = req.authorizationActor ?? actorFromRequest(req);
+  if (req.authMethod === 'gateway_obo' || actor.suppressAdministratorArm) return false;
+  if (!actor.authenticated) return false;
+  const links = actor.delegation?.links;
+  const actingLink = links?.[0];
+  if (actingLink?.boundTaskId) return false;
+  if (actor.scopes?.includes('root')) return true;
+  if (ADMINISTRATOR_ROLES.has(String(actor.role || '').toLowerCase()) && !actingLink?.parentPrincipalId) {
+    return true;
+  }
+  if (links && links.length > 1) {
+    const rootLink = links[links.length - 1];
+    if (
+      !actingLink?.boundTaskId &&
+      !rootLink.parentPrincipalId &&
+      ADMINISTRATOR_ROLES.has(String(rootLink.role || '').toLowerCase())
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * GET /reports/access-dry-run (and /reports/access-preview)
+ * Admin-only PAK-R1 dry-run showing reports_reader impact, per-Project /
+ * per-Report impact, Account & Connector impact, and N5 wildcard report
+ * grant & access profile holders.
+ */
+router.get(['/access-dry-run', '/access-preview'], async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (!canReadReportsAccessDryRun(req as AuthRequest)) {
+      sendApiError(
+        res,
+        403,
+        'FORBIDDEN',
+        'Reports access dry-run requires administrator authority',
+      );
+      return;
+    }
+    const dryRun = await reportsAccessDryRunService.runDryRun();
+    res.json({
+      success: true,
+      ...dryRun,
+    });
+  } catch (err) {
+    const errorId = logCaughtFailure('[Reports API] Error running reports access dry-run:', err);
+    res.status(500).json({
+      success: false,
+      error: 'Reports access dry-run could not be computed',
+      code: 'REPORTS_DRY_RUN_FAILED',
+      errorId,
+    });
+  }
+});
+
 /**
  * GET /reports/:id
  * Get a single report by ID
@@ -284,6 +383,16 @@ router.post('/', idempotent('report.create'), validateReportBody, async (req: Re
   if (origin === null) return;
   try {
     const { title, content, summary, tags, project_id, task_ids, author, visibility, pinned } = req.body;
+    const rawProjectId =
+      project_id !== undefined
+        ? project_id
+        : req.body.projectId !== undefined
+          ? req.body.projectId
+          : req.body.project;
+    const normalizedProjectId =
+      rawProjectId !== undefined && rawProjectId !== null && String(rawProjectId).trim() !== ''
+        ? String(rawProjectId).trim()
+        : null;
 
     if (!title || !content) {
       res.status(400).json({ success: false, error: 'Title and content are required' });
@@ -294,13 +403,34 @@ router.post('/', idempotent('report.create'), validateReportBody, async (req: Re
       res.status(400).json({ success: false, code: 'TASK_REPORT_ROUTE_REQUIRED', error: 'Create task-bound Reports through the Task workflow' });
       return;
     }
+    const postGatewayCtx = currentGatewayOboContext();
+    if (postGatewayCtx && Array.isArray(postGatewayCtx.projectFilterIds)) {
+      const allowed = new Set(postGatewayCtx.projectFilterIds.map((id) => id.toLowerCase()));
+      if (!normalizedProjectId || !allowed.has(normalizedProjectId.toLowerCase())) {
+        res.status(403).json(gatewayClearanceRefusedBody());
+        return;
+      }
+    }
+    // Card f3322b25 (E767, design section 2.1 W4): every Task named in
+    // task_ids needs the link door's standing, or the whole create is refused
+    // with ONE body whether the Task is absent, unreadable or unlinkable.
+    const linkTaskIds = parseTaskIds(task_ids);
+    if (linkTaskIds === null) {
+      sendApiError(res, 400, 'INVALID_TASK_IDS', 'task_ids must be an array of Task UUIDs', undefined, { field: 'task_ids' });
+      return;
+    }
+    const linkActor = linkDoorActor(req);
+    if (linkTaskIds.length > 0 && !linkActor) {
+      sendApiError(res, 409, 'TASK_REPORT_LINK_ROUTE_REQUIRED', LINK_ROUTE_REQUIRED_MESSAGE, undefined, { field: 'task_ids' });
+      return;
+    }
     const data = {
       title,
       content,
       summary,
       tags,
-      project_id,
-      task_ids,
+      project_id: normalizedProjectId,
+      task_ids: linkTaskIds,
       author,
       author_actor_id: (req as AuthedRequest).userId ?? null,
       author_principal_id: (req as AuthedRequest).principal?.id ?? null,
@@ -313,11 +443,16 @@ router.post('/', idempotent('report.create'), validateReportBody, async (req: Re
     // Keep legacy identity compatibility; the canonical policy never guesses
     // a principal from a display handle or a caller-supplied author field.
     if (!auth.principal) {
+      if (isReportsProjectAccessEnabled('reportFiling') && data.project_id) {
+        const resolvedProjectId = await authorizedReportProjectTarget(auth)(String(data.project_id), pool);
+        if (!resolvedProjectId) throw new ProjectTargetNotFoundFault();
+        data.project_id = resolvedProjectId;
+      }
       const report = await reportManager.create(data, reportActor(req));
       res.status(201).json({ success: true, report });
       return;
     }
-    if (['task-stream', 'native-execution', 'native-review'].includes(origin)) {
+    if (['task-stream', 'native-execution', 'native-review'].includes(origin) || (origin === 'gateway' && !currentGatewayOboContext())) {
       res.status(400).json({ success: false, code: 'REPORT_ORIGIN_ROUTE_REQUIRED', error: 'Create execution evidence through its dedicated workflow' });
       return;
     }
@@ -329,12 +464,22 @@ router.post('/', idempotent('report.create'), validateReportBody, async (req: Re
       authMethod: audit.authMethod, credentialId: audit.credentialId,
     }, async transaction => {
       await lockReportCreateReceipt(req, res, transaction.client);
+      if (isReportsProjectAccessEnabled('reportFiling') && data.project_id) {
+        const resolvedProjectId = await authorizedReportProjectTarget(auth)(String(data.project_id), transaction.client);
+        if (!resolvedProjectId) throw new ProjectTargetNotFoundFault();
+        data.project_id = resolvedProjectId;
+      }
+      const linkTasks = await taskReportLinkService.assertDoorStanding(transaction.client, linkTaskIds, linkActor!);
       const report = await reportManager.create(data, transaction);
       await grantService.createForReportCreator(transaction.client, report.id, authorization, audit);
+      // The references are written in the same creation transaction (I2).
+      for (const task of linkTasks) await taskReportLinkService.writeLink(transaction.client, task, report.id, linkActor!, 'report-create');
       return prepareReportCreateResponse(res, transaction.client, { success: true, report });
     }, 'ordinary', { isolation: 'read-committed' });
     publish();
   } catch (err) {
+    if (err instanceof ProjectTargetNotFoundFault) { sendApiError(res, err.status, err.code, err.message); return; }
+    if (sendLinkDoorRefusal(res, err)) return;
     if (err instanceof GrantError) { res.status(err.status).json({ success: false, code: err.code, error: err.message }); return; }
     if (isStringTooLongError(err)) { sendStringTooLongError(res, 'report', err); return; }
     if (sendFlatReviewContention(res, err)) return;
@@ -363,9 +508,80 @@ router.patch('/:id', validateReportBody, async (req: Request, res: Response): Pr
     delete updates.id;
     delete updates.created_at;
     delete updates.author_unverified; // response-only alias of author
+    if (updates.project_id === undefined && updates.projectId !== undefined) {
+      updates.project_id = updates.projectId;
+    }
+    delete updates.projectId;
+    if (updates.project_id !== undefined) {
+      updates.project_id =
+        updates.project_id !== null && String(updates.project_id).trim() !== ''
+          ? String(updates.project_id).trim()
+          : null;
+    }
+    const patchGatewayCtx = currentGatewayOboContext();
+    if (patchGatewayCtx && Array.isArray(patchGatewayCtx.projectFilterIds) && updates.project_id !== undefined) {
+      const allowed = new Set(patchGatewayCtx.projectFilterIds.map((id) => id.toLowerCase()));
+      if (!updates.project_id || !allowed.has(String(updates.project_id).toLowerCase())) {
+        res.status(403).json(gatewayClearanceRefusedBody());
+        return;
+      }
+    }
+    const resolveReportProject = authorizedReportProjectTarget(req as AuthRequest);
     if (parsedHandover.present) updates.handover = parsedHandover.value;
 
-    const report = await reportManager.update(req.params.id, updates, reportActor(req));
+    // Card f3322b25 (E767, design section 2.1 W1): task_ids is no longer a
+    // whole-list replace. A removal is refused (unlink has its own door, with
+    // a reason); an addition goes through the link door's standing and writes
+    // both carriers in the same transaction as the rest of the edit.
+    if (Object.prototype.hasOwnProperty.call(updates, 'task_ids')) {
+      const wanted = parseTaskIds(updates.task_ids);
+      if (wanted === null) {
+        sendApiError(res, 400, 'INVALID_TASK_IDS', 'task_ids must be an array of Task UUIDs', undefined, { field: 'task_ids' });
+        return;
+      }
+      delete updates.task_ids;
+      const existing = await reportManager.getById(req.params.id);
+      if (!existing) { res.status(404).json({ success: false, error: 'Report not found' }); return; }
+      const current = new Set((existing.task_ids || []).map((id) => String(id).toLowerCase()));
+      if ([...current].some((id) => !wanted.includes(id))) {
+        sendApiError(res, 409, 'TASK_REPORT_UNLINK_ROUTE_REQUIRED', UNLINK_ROUTE_REQUIRED_MESSAGE, undefined, { field: 'task_ids' });
+        return;
+      }
+      const added = wanted.filter((id) => !current.has(id));
+      if (added.length > 0) {
+        const linkActor = linkDoorActor(req);
+        if (!linkActor) {
+          sendApiError(res, 409, 'TASK_REPORT_LINK_ROUTE_REQUIRED', LINK_ROUTE_REQUIRED_MESSAGE, undefined, { field: 'task_ids' });
+          return;
+        }
+        const client = await pool.connect();
+        let linked;
+        try {
+          await client.query('BEGIN');
+          const tasks = await taskReportLinkService.assertDoorStanding(client, added, linkActor);
+          if (!(await taskReportLinkService.reportReadable(linkActor, req.params.id, client))) {
+            throw new TaskElementError(404, 'REPORT_NOT_FOUND', 'Report not found');
+          }
+          linked = updates.project_id !== undefined && isReportsProjectAccessEnabled('reportFiling')
+            ? await reportManager.update(req.params.id, updates, reportActor(req), client, resolveReportProject)
+            : await reportManager.update(req.params.id, updates, reportActor(req), client);
+          if (linked) for (const task of tasks) await taskReportLinkService.writeLink(client, task, req.params.id, linkActor, 'report-update');
+          await client.query('COMMIT');
+        } catch (error) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          throw error;
+        } finally {
+          client.release();
+        }
+        if (!linked) { res.status(404).json({ success: false, error: 'Report not found' }); return; }
+        res.json({ success: true, report: await reportManager.getById(req.params.id) });
+        return;
+      }
+    }
+
+    const report = updates.project_id !== undefined && isReportsProjectAccessEnabled('reportFiling')
+      ? await reportManager.update(req.params.id, updates, reportActor(req), undefined, resolveReportProject)
+      : await reportManager.update(req.params.id, updates, reportActor(req));
     if (!report) {
       res.status(404).json({ success: false, error: 'Report not found' });
       return;
@@ -385,6 +601,8 @@ router.patch('/:id', validateReportBody, async (req: Request, res: Response): Pr
       });
       return;
     }
+    if (err instanceof ProjectTargetNotFoundFault) { sendApiError(res, err.status, err.code, err.message); return; }
+    if (sendLinkDoorRefusal(res, err)) return;
     if (isStringTooLongError(err)) { sendStringTooLongError(res, 'report', err); return; }
     if (sendFlatReviewContention(res, err)) return;
     const errorId = logCaughtFailure('[Reports API] Error updating report:', err);
@@ -462,13 +680,22 @@ router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
       res.status(403).json({ success: false, code: 'HARD_DELETE_FORBIDDEN',
         error: 'Hard delete requires account owner or authorized Main control' }); return;
     }
+    // Card f3322b25 (E767, Q8): a Report live-linked to any Task is deleted
+    // only by a caller with unlink standing on EVERY such Task (an
+    // implementation seat never has it). Decided inside the delete's own
+    // transaction; archiving stays allowed, since an archived Report stays
+    // evidence.
+    const linkActor = linkDoorActor(req);
+    const evidenceGuard = (client: import('pg').PoolClient) => taskReportLinkService.assertDeletable(client, req.params.id, linkActor);
     const deleted = hard
-      ? await reportManager.hardDelete(req.params.id, ...(auth.principal?.id ? [{
+      ? await reportManager.hardDelete(req.params.id, auth.principal?.id ? {
           principalId: auth.principal.id, handle: auth.userId ?? '',
           authMethod: auth.authMethod, credentialId: auth.credentialId, sessionId: auth.sessionId,
           authorization: actorFromRequest(auth),
-        }] : []))
-      : await reportManager.softDelete(req.params.id);
+        } : undefined, evidenceGuard)
+      : ((auth.principal?.id || auth.authMethod)
+          ? await reportManager.softDelete(req.params.id, auditActorFromRequest(auth), evidenceGuard)
+          : await reportManager.softDelete(req.params.id, undefined, evidenceGuard));
     if (!deleted) {
       res.status(404).json({ success: false, error: 'Report not found' });
       return;
@@ -476,6 +703,7 @@ router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
     res.json({ success: true, mode: hard ? 'hard' : 'soft' });
   } catch (err) {
     if (err instanceof ForbiddenFault) { res.status(err.status).json({ success: false, code: err.code, error: err.message }); return; }
+    if (sendLinkDoorRefusal(res, err)) return;
     if (sendFlatReviewContention(res, err)) return;
     const errorId = logCaughtFailure('[Reports API] Error deleting report:', err);
     res.status(500).json({

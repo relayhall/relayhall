@@ -6,6 +6,9 @@ import os from 'os';
 import path from 'path';
 import { PluginLoader } from '../services/PluginLoader';
 import { principalService } from '../services/PrincipalService';
+// The table half of file or table is measured on real rows in changeRequestPluginTargetLive; this suite has no table rows.
+jest.mock('../services/PluginAccessEntries', () => ({ pluginAccessEntriesFor: jest.fn(async () => new Set()),
+  pluginAccessEntriesOfAccount: jest.fn(async () => new Map()), setPluginAccessLoader: jest.fn(), loadedPlugin: jest.fn() }));
 jest.mock('../services/PrincipalService',()=>({principalService:{getPrincipalById:jest.fn(async(id:string)=>({id,status:'active',kind:'human',parentPrincipalId:null}))}}));
 import { pluginPublicBasePath } from '../services/PluginHostContract';
 import { installPluginSettingsDouble } from './support/pluginSettingsDouble';

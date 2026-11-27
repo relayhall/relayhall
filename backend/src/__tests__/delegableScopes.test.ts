@@ -65,7 +65,7 @@ describe('delegableScopes — the universal property', () => {
 
 describe('the root arm', () => {
   it('is exactly the mintable catalogue minus the sentinel — compared to the catalogue, not to a copy', () => {
-    const expected = MINTABLE_SCOPES.filter((scope) => scope !== ROOT_SCOPE);
+    const expected = MINTABLE_SCOPES.filter((scope) => scope !== ROOT_SCOPE && scope !== 'holds:write');
     expect(delegableScopes([ROOT_SCOPE])).toEqual(expected);
     // Stated as a set equality too, so a reordering of the catalogue is a
     // failure of the ORDER claim below and not of this one.
@@ -115,7 +115,7 @@ describe('delegableScopesForCaller — the CALLER, not just the scope set (B3)',
   it('a login session gets the scope-set answer, on both session kinds', () => {
     for (const kind of SESSION_KINDS) {
       expect(delegableScopesForCaller(kind, [ROOT_SCOPE]))
-        .toEqual(MINTABLE_SCOPES.filter((scope) => scope !== ROOT_SCOPE));
+        .toEqual(MINTABLE_SCOPES.filter((scope) => scope !== ROOT_SCOPE && scope !== 'holds:write'));
       expect(delegableScopesForCaller(kind, scopesForRole('user')))
         .toEqual(delegableScopes(scopesForRole('user')));
     }
@@ -154,7 +154,7 @@ describe('delegableScopesForCaller — the CALLER, not just the scope set (B3)',
     // came by it. Answering such a caller `[]` would be a different lie from the
     // one B3 named. It still never includes `root` itself.
     const answer = delegableScopesForCaller('principal_api_key', [ROOT_SCOPE]);
-    expect(answer).toEqual(MINTABLE_SCOPES.filter((scope) => scope !== ROOT_SCOPE));
+    expect(answer).toEqual(MINTABLE_SCOPES.filter((scope) => scope !== ROOT_SCOPE && scope !== 'holds:write'));
     expect(answer).not.toContain(ROOT_SCOPE);
   });
 
@@ -188,7 +188,8 @@ describe('every other arm', () => {
       const held = scopesForRole(role);
       if (held.includes(ROOT_SCOPE)) continue;
       expect(new Set(delegableScopes(held))).toEqual(
-        new Set(held.filter((scope) => scope !== ROOT_SCOPE)),
+        // Budgets H2 (E492): holds:write is issued by an enrolment only, never from this menu.
+        new Set(held.filter((scope) => scope !== ROOT_SCOPE && scope !== 'holds:write')),
       );
     }
   });

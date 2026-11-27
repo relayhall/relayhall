@@ -33,6 +33,12 @@ import { CHAIN_DIM, EDGE_DENSITY_THRESHOLD, planeStateClass } from './MapView';
 import { planeDetailBand, PLANE_METRICS } from "./mapPlaneModel";
 import { DETAIL_MATRIX, DETAIL_THRESHOLDS } from './useMapData';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const VIEW_STORAGE_KEY = 'relayhall_map_view_v2';
 
 /**
@@ -460,7 +466,7 @@ function renderTile(band: keyof typeof DETAIL_MATRIX) {
     <TaskCard
       task={TILE_TASK}
       density={detail.meta ? 'map-detail' : 'map-tile'}
-      mapAgent="Relay"
+      mapAgent={{ state: 'active', at: '2026-11-12T12:00:00Z', by: { kind: 'connector', label: 'Relay' }, ageAtRead: 180_000, readAt: performance.now() }}
       mapProgress={{ done: 2, total: 4 }}
       mapDetail={detail}
       onOpen={() => {}}
@@ -504,11 +510,13 @@ describe('the map tile composes exactly what its band allows', () => {
 
   // PRESERVATION PIN, not a regression test — the sr-only announcement was
   // never gated, so this is green on the reviewed bytes too. It guards the
-  // next LOD change from taking the screen-reader signal away.
+  // next LOD change from taking the screen-reader signal away. Contract v2:
+  // the slot says when an agent last wrote, never that one is working.
   test('the accessible agent announcement survives every band', () => {
     for (const band of ['far', 'overview', 'mid', 'close'] as const) {
       renderTile(band);
-      expect(screen.getByText('Relay is working on this now')).toBeInTheDocument();
+      expect(screen.getByText(/^Agent wrote 3 min ago · Relay, last write /)).toBeInTheDocument();
+      expect(screen.queryByText(/working on this now/)).toBeNull();
       cleanup();
     }
   });
@@ -672,7 +680,7 @@ describe('MapView — list mode REPLACES the canvas (§6 via round 2 B2)', () =>
  * come back - for anyone, by any means.
  */
 describe('MapView — an aggregate node can be hovered and selected (round 5 B1)', () => {
-  test('it exposes a real control that toggles selection', async () => {
+  test('it exposes a real control that selects it', async () => {
     sessionStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({
       scale: 0.28, offsetX: 0, offsetY: 0, organization: 'vertical', altitude: 'task',
     }));
@@ -680,18 +688,20 @@ describe('MapView — an aggregate node can be hovered and selected (round 5 B1)
     await waitFor(() => expect(document.querySelectorAll('.map-container:not(.map-container--shape)').length).toBeGreaterThan(0));
 
     const node = document.querySelector('.map-container:not(.map-container--shape)')!;
-    const control = node.querySelector('button');
+    // E796: the control is the link to the node's page; focus selects the node,
+    // as focusing a Task tile does, so the reveal stays reachable by keyboard.
+    const control = node.querySelector<HTMLElement>('a[href], button');
     // Without a control there is no keyboard path to the reveal at all.
     expect(control).not.toBeNull();
-    expect(control!.getAttribute('aria-pressed')).toBe('false');
+    expect(control!.tagName).toBe('A');
+    expect(document.querySelector('.map-container--selected')).toBeNull();
 
-    fireEvent.click(control!);
-    expect(control!.getAttribute('aria-pressed')).toBe('true');
-    expect(document.querySelector('.map-container--selected')).not.toBeNull();
+    fireEvent.focus(control!);
+    expect(node).toHaveClass('map-container--selected');
 
-    // And it toggles back off.
-    fireEvent.click(control!);
-    expect(control!.getAttribute('aria-pressed')).toBe('false');
+    // An empty-canvas click clears it again (§4).
+    fireEvent.click(document.querySelector('.map-canvas')!);
+    expect(document.querySelector('.map-container--selected')).toBeNull();
   });
 
   test('pointer hover reaches the node too', async () => {
@@ -806,7 +816,7 @@ describe('MapView — hover must not replace an explicit aggregate selection (ro
     // Each title already has an explicit accessible label. Resolve that
     // label directly, then check visibility on the matched native button;
     // getByRole computes names/visibility for every button in the dense map.
-    const button = screen.getByLabelText(label, { selector: 'button' });
+    const button = screen.getByLabelText(label, { selector: 'a, button' });
     expect(button).toBeVisible();
     return button.closest('.map-container:not(.map-container--shape)') as HTMLElement;
   };
@@ -828,11 +838,12 @@ describe('MapView — hover must not replace an explicit aggregate selection (ro
     // collapse leaves fewer edges than one chain owns.
     expect(drawn()).toBeGreaterThanOrEqual(CHAIN);
 
-    const a0 = aggregateOf(/select phase A0 of project alpha/i);
-    const b0 = aggregateOf(/select phase B0 of project gamma/i);
+    const a0 = aggregateOf(/open phase A0 of project alpha/i);
+    const b0 = aggregateOf(/open phase B0 of project gamma/i);
 
     // Select a0: its whole above-threshold transitive chain must come back.
-    fireEvent.click(a0.querySelector('button')!);
+    // E796: the title is the link to the Phase's page; focusing it selects.
+    fireEvent.focus(a0.querySelector('a.map-aggregate-select')!);
     await waitFor(() => expect(drawn()).toBeGreaterThanOrEqual(CHAIN));
     expect(a0.classList.contains('map-container--selected')).toBe(true);
     expect(a0.classList.contains('map-container--lit')).toBe(true);
@@ -858,8 +869,9 @@ describe('MapView — hover must not replace an explicit aggregate selection (ro
     expect(drawn()).toBeGreaterThanOrEqual(CHAIN);
 
     // Clearing the selection hands the chain to the hover that is still
-    // sitting on b0: hover-only disclosure must come back on its own.
-    fireEvent.click(a0.querySelector('button')!);
+    // sitting on b0: hover-only disclosure must come back on its own. An
+    // empty-canvas click clears it (a click on the title opens its page now).
+    fireEvent.click(document.querySelector('.map-canvas')!);
     await waitFor(() => expect(b0.classList.contains('map-container--lit')).toBe(true));
     expect(a0.classList.contains('map-container--dimmed')).toBe(true);
     expect(drawn()).toBeGreaterThanOrEqual(CHAIN);
@@ -921,7 +933,7 @@ describe('MapView — round 10 rendered findings', () => {
     return render(<MapView query={{}} onOpenTask={() => {}} onOpenReport={() => {}} />, { wrapper });
   };
   const aggregateOf = (label: RegExp) => {
-    const button = screen.getByLabelText(label, { selector: 'button' });
+    const button = screen.getByLabelText(label, { selector: 'a, button' });
     expect(button).toBeVisible();
     return button.closest('.map-container:not(.map-container--shape)') as HTMLElement;
   };
@@ -933,8 +945,8 @@ describe('MapView — round 10 rendered findings', () => {
     await waitFor(() => expect(document.querySelectorAll('.map-container:not(.map-container--shape)').length).toBe(2 * CHAIN_NODES));
 
     expect(CHAIN).toBeGreaterThan(EDGE_DENSITY_THRESHOLD);
-    const a0 = aggregateOf(/select phase A0 of project alpha/i);
-    fireEvent.click(a0.querySelector('button')!);
+    const a0 = aggregateOf(/open phase A0 of project alpha/i);
+    fireEvent.focus(a0.querySelector('a.map-aggregate-select')!);
     await waitFor(() => expect(document.querySelector('.map-container--selected')).not.toBeNull());
 
     // An ordinary query change refreshes the graph WITHOUT chain A. No
@@ -945,7 +957,7 @@ describe('MapView — round 10 rendered findings', () => {
     await waitFor(() => expect(document.querySelectorAll('.map-container:not(.map-container--shape)').length).toBe(CHAIN_NODES));
     expect(document.querySelector('.map-container--selected')).toBeNull();
 
-    const b0 = aggregateOf(/select phase B0 of project gamma/i);
+    const b0 = aggregateOf(/open phase B0 of project gamma/i);
     fireEvent.pointerEnter(b0);
     await waitFor(() => expect(b0.classList.contains('map-container--lit')).toBe(true));
     expect(drawn()).toBeGreaterThanOrEqual(CHAIN);
@@ -1068,9 +1080,9 @@ describe('MapView — aggregates answer DONE independently of progress (round 13
     await waitFor(() => expect(document.querySelectorAll('.map-container:not(.map-container--shape)').length).toBe(2));
 
     const byName = (name: RegExp) =>
-      screen.getByRole('button', { name }).closest('.map-container:not(.map-container--shape)') as HTMLElement;
-    const a = byName(/select phase TWO-OF-FOUR/i);
-    const b = byName(/select phase THREE-OF-SIX/i);
+      screen.getByRole('link', { name }).closest('.map-container:not(.map-container--shape)') as HTMLElement;
+    const a = byName(/open phase TWO-OF-FOUR/i);
+    const b = byName(/open phase THREE-OF-SIX/i);
 
     // The visible done answer differs...
     expect(a.textContent).toContain('2 done');
@@ -1338,8 +1350,9 @@ describe('MapView — the continuous plane (amendment §2/§5-A3)', () => {
     for (const tile of tiles) {
       expect(tile.classList.contains('map-tile--shape')).toBe(true);
       expect(tile.getAttribute('aria-hidden')).not.toBe('true');
-      expect(tile.getAttribute('role')).toBe('button');
-      expect(tile.getAttribute('tabindex')).toBe('0');
+      // E795: the shape is a link to its Task, so a new tab can open it.
+      expect(tile.tagName).toBe('A');
+      expect(tile.getAttribute('href')).toBe(`/tasks/${tile.getAttribute('data-task')}`);
       expect(tile.querySelectorAll('button, a, input, [tabindex]').length).toBe(0);
     }
     // The container that took over IS reachable, and says which one it is.
@@ -1347,21 +1360,22 @@ describe('MapView — the continuous plane (amendment §2/§5-A3)', () => {
     expect(cards.length).toBeGreaterThan(0);
     for (const card of cards) {
       expect(card.getAttribute('aria-hidden')).toBeNull();
-      expect(card.querySelectorAll('button').length).toBe(1);
+      expect(card.querySelectorAll('button, a[href]').length).toBe(1);
     }
-    expect(screen.getAllByRole('button', { name: /^Select phase / }).length)
+    // E796: a Phase whose page the Map knows is a link to that page.
+    expect(screen.getAllByRole('link', { name: /^Open phase / }).length)
       .toBeGreaterThan(0);
     // A container that could not carry its card carries no control either.
     for (const shape of document.querySelectorAll('.map-container--shape')) {
       expect(shape.getAttribute('aria-hidden')).toBe('true');
-      expect(shape.querySelectorAll('button').length).toBe(0);
+      expect(shape.querySelectorAll('button, a').length).toBe(0);
     }
   });
 
   test('the project container takes over from the phases the same way', async () => {
     await renderPlaneAt(PROJECT_OWNS);
     expect(document.querySelectorAll('.map-container--project').length).toBeGreaterThan(0);
-    expect(screen.getAllByRole('button', { name: /^Select project / }).length)
+    expect(screen.getAllByRole('link', { name: /^Open project / }).length)
       .toBeGreaterThan(0);
   });
 
@@ -1517,8 +1531,9 @@ describe('MapView — round-1 repairs', () => {
     await waitFor(() => expect(
       document.querySelectorAll('.map-container').length).toBeGreaterThan(0));
 
-    const control = screen.getAllByRole('button', { name: /^Select phase / })[0];
-    fireEvent.click(control);
+    // E796: the Phase title opens its page; focusing it selects it.
+    const control = screen.getAllByRole('link', { name: /^Open phase / })[0];
+    fireEvent.focus(control);
     await waitFor(() => expect(
       document.querySelectorAll('.map-container--lit').length).toBeGreaterThan(0));
     // The reviewed candidate selected a DOM-shaped id that matched no rolled
@@ -1605,10 +1620,10 @@ describe('continuous-plane attention across mixed layers', () => {
     fetchMock.mockImplementation(async () => ({ ok:true,status:200,headers:new Headers({ETag:'"mixed-attention"'}),json:async()=>planeBigGraph }) as unknown as Response);
     sessionStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({scale:0.64,offsetX:0,offsetY:0,organization:'horizontal',altitude:'task'}));
     render(<MapView query={{}} onOpenTask={()=>{}} onOpenReport={()=>{}} />, {wrapper});
-    const select = await screen.findByRole('button',{name:'Select phase Wide of project Wide Project'});
+    const select = await screen.findByRole('link',{name:'Open phase Wide of project Wide Project'});
     const before=new Map([...document.querySelectorAll<HTMLElement>('.map-tile--shape')].map(el=>[el.dataset.task!,Number(el.style.opacity)]));
     expect(before.size).toBeGreaterThan(0);
-    fireEvent.click(select);
+    fireEvent.focus(select);
     await waitFor(()=>expect(document.querySelectorAll('.map-tile--shape.map-tile--dimmed').length).toBeGreaterThan(0));
     const lit=[...document.querySelectorAll<HTMLElement>('.map-tile--shape.map-tile--lit')];
     const dimmed=[...document.querySelectorAll<HTMLElement>('.map-tile--shape.map-tile--dimmed')];
@@ -1683,9 +1698,9 @@ describe('painted phase and Project furniture shares chain attention', () => {
     if (scale === 1) {
       fireEvent.click(document.querySelector<HTMLElement>('[data-task="wide-0-0"]')!);
     } else if (scale === 0.28) {
-      fireEvent.click(await screen.findByRole('button', { name: 'Select phase Wide of project Wide Project' }));
+      fireEvent.focus(await screen.findByRole('link', { name: 'Open phase Wide of project Wide Project' }));
     } else {
-      fireEvent.click(await screen.findByRole('button', { name: 'Select project Deep Project' }));
+      fireEvent.focus(await screen.findByRole('link', { name: 'Open project Deep Project' }));
     }
     await waitFor(() => expect(document.querySelectorAll('.map-tile--dimmed, .map-container--dimmed').length).toBeGreaterThan(0));
     for (const row of before) {
@@ -1781,7 +1796,8 @@ describe('RH-UI.17i fitted continuous camera', () => {
 
 test('an organization chosen while a restored Map is loading fits the arriving graph', async () => {
   let release!: (response: Response) => void;
-  fetchMock.mockImplementation(() => new Promise<Response>(resolve => { release=resolve; }));
+  // The graph read is the one held open; the Map's other reads (the viewer, agent writes) stay pending.
+  fetchMock.mockImplementation(url => new Promise<Response>(resolve => { if (String(url).includes('/tasks/graph?')) release=resolve; }));
   const rect=vi.spyOn(HTMLElement.prototype,'getBoundingClientRect').mockImplementation(function(this:HTMLElement) {
     const width=this.classList.contains('map-canvas')?1200:0,height=this.classList.contains('map-canvas')?800:0;
     return {x:0,y:0,left:0,top:0,right:width,bottom:height,width,height,toJSON:()=>({})};
@@ -1865,16 +1881,16 @@ test('Fit on a narrow canvas retains sparse phase controls beside a long depende
   try {
     await renderMapAtScale(0.13, 'horizontal');
     fireEvent.click(screen.getByRole('button', { name: 'Fit view' }));
-    await waitFor(() => expect(screen.getAllByRole('button', { name: /^Select phase Narrow/ })).toHaveLength(10));
+    await waitFor(() => expect(screen.getAllByRole('link', { name: /^Open phase Narrow/ })).toHaveLength(10));
     const scale = JSON.parse(sessionStorage.getItem(VIEW_STORAGE_KEY)!).scale;
     // Card 31454392: the nine sparse phases now wrap onto a second shelf
     // under the chain, so this Fit rose from 0.059 to 0.076. The chain phase
     // alone still spans the narrow canvas; the case stays a far-out Fit.
     expect(scale).toBeLessThan(0.08);
     expect(document.querySelectorAll('.map-overview-caption')).toHaveLength(0);
-    const phase = screen.getByRole('button', { name: 'Select phase Narrow Stage 9 of project Narrow Project' });
-    fireEvent.click(phase);
-    expect(phase).toHaveAttribute('aria-pressed', 'true');
+    const phase = screen.getByRole('link', { name: 'Open phase Narrow Stage 9 of project Narrow Project' });
+    fireEvent.focus(phase);
+    expect(phase.closest('.map-container')).toHaveClass('map-container--selected');
   } finally { rect.mockRestore(); }
 });
 
@@ -1900,25 +1916,25 @@ test('a fitted tall project retains named phase selection beside narrow regions'
   try {
     await renderMapAtScale(0.13, 'vertical');
     fireEvent.click(screen.getByRole('button', { name: 'Fit view' }));
-    await waitFor(() => expect(screen.getAllByRole('button', { name: /^Select phase Helios/ })).toHaveLength(5));
+    await waitFor(() => expect(screen.getAllByRole('link', { name: /^Open phase Helios/ })).toHaveLength(5));
     expect(document.querySelectorAll('.map-overview-caption')).toHaveLength(0);
     const fittedScale = JSON.parse(sessionStorage.getItem(VIEW_STORAGE_KEY)!).scale;
     for (let step = 0; step < 3; step++) {
       fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
     }
     expect(JSON.parse(sessionStorage.getItem(VIEW_STORAGE_KEY)!).scale).toBeGreaterThan(fittedScale);
-    expect(screen.getAllByRole('button', { name: /^Select phase Helios/ })).toHaveLength(5);
+    expect(screen.getAllByRole('link', { name: /^Open phase Helios/ })).toHaveLength(5);
     fireEvent.click(screen.getByRole('button', { name: 'Fit view' }));
     await waitFor(() => expect(JSON.parse(sessionStorage.getItem(VIEW_STORAGE_KEY)!).scale)
       .toBeCloseTo(fittedScale));
     const ground = [...document.querySelectorAll<HTMLElement>('.map-container')]
       .map(element => [element.style.left, element.style.top, element.style.width, element.style.height]);
-    const label = screen.getByRole('button', {
-      name: 'Select phase Helios Stage 0 of project Helios Platform Migration',
+    const label = screen.getByRole('link', {
+      name: 'Open phase Helios Stage 0 of project Helios Platform Migration',
     });
     expect(label.closest('.map-container-card,.map-band-chip')).toHaveTextContent('Helios Platform Migration');
-    fireEvent.click(label);
-    expect(label).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.focus(label);
+    expect(label.closest('.map-container')).toHaveClass('map-container--selected');
     expect([...document.querySelectorAll<HTMLElement>('.map-container')]
       .map(element => [element.style.left, element.style.top, element.style.width, element.style.height]))
       .toEqual(ground);
@@ -2249,4 +2265,95 @@ test.each([false, true])('E386: includeArchived=%s lays the plane out from the g
     await waitFor(() => expect(layout).toHaveBeenCalled());
     for (const call of layout.mock.calls) expect(call).toHaveLength(4);
   } finally { layout.mockRestore(); }
+});
+
+
+describe('E938 — archived stats cards and visually distinct Project/Phase card tiers', () => {
+  test('wholly-archived phase renders 100% progress ring, 12 done with breakdown tooltip, and archived ground class', async () => {
+    const template = (graphTaskFixture as any).nodes[0];
+    const phases = [
+      { id: 'cink-00', name: '00 - Design & architecture', goal: null, projectId: 'cink', position: 0 },
+      { id: 'cink-01', name: '01 - Delivery', goal: null, projectId: 'cink', position: 1 },
+    ];
+    const nodes = [
+      ...Array.from({ length: 12 }, (_, i) => ({
+        ...template,
+        id: `cink-arch-${i}`,
+        title: `Archived design ${i}`,
+        project: 'cink.uk',
+        phaseId: 'cink-00',
+        status: 'archived',
+      })),
+      {
+        ...template,
+        id: 'cink-live-0',
+        title: 'Live delivery task',
+        project: 'cink.uk',
+        phaseId: 'cink-01',
+        status: 'in-progress',
+      },
+    ];
+    vi.mocked(authenticatedFetch).mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({ ...graphTaskFixture, nodes, phases, edges: [] }),
+    }) as unknown as Response);
+
+    sessionStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({
+      scale: 1, offsetX: 0, offsetY: 0, organization: 'horizontal', altitude: 'task',
+    }));
+    render(<MapView query={{ includeArchived: true }} onOpenTask={() => {}} />, { wrapper });
+    await waitFor(() => expect(document.querySelectorAll('.map-band-chip').length).toBe(2));
+
+    const archivedGround = document.querySelector('[data-phase-ground="band:cink.uk:cink-00"]');
+    expect(archivedGround).toHaveClass('map-container--archived');
+    expect(archivedGround).not.toHaveClass('map-container--complete');
+
+    const chips = [...document.querySelectorAll<HTMLElement>('.map-band-chip')];
+    const designChip = chips.find(chip => chip.textContent?.includes('00 - Design & architecture'))!;
+    expect(designChip).toBeDefined();
+    expect(designChip.querySelector('.map-aggregate-lane')?.textContent).toBe('cink.uk · Phase');
+
+    const doneCounter = designChip.querySelector<HTMLElement>('[data-count="done"]')!;
+    expect(doneCounter).toHaveClass('map-lane-counter--done');
+    expect(doneCounter.textContent).toBe('12 done');
+    expect(doneCounter.getAttribute('title')).toBe('12 done (0 completed, 12 archived)');
+
+    const ring = designChip.querySelector<HTMLElement>('.map-aggregate-ring')!;
+    expect(ring.style.getPropertyValue('--map-lane-progress')).toBe('100%');
+    expect(designChip.querySelector('.sr-only')?.textContent).toContain('12 tasks, 12 done, 100% complete');
+
+    const projectHeader = document.querySelector<HTMLElement>('.map-lane-header')!;
+    expect(projectHeader.querySelector('.map-aggregate-kicker')?.textContent).toBe('Project');
+    expect(projectHeader.querySelector('[data-count="done"]')?.getAttribute('title'))
+      .toBe('12 done (0 completed, 12 archived)');
+    expect(projectHeader.querySelector('[data-count="active"]')).toHaveClass('map-lane-counter--live');
+    expect(projectHeader.querySelector('[data-count="blocked"]')).toHaveClass('map-lane-counter--stuck');
+    expect(projectHeader.querySelector('[data-count="next"]')).toHaveClass('map-lane-counter--next');
+  });
+
+  test('overview container cards carry tier modifier classes for Project vs Phase', async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async () => ({
+      ok: true, status: 200, headers: new Headers({ ETag: '"g-tier"' }),
+      json: async () => planeBigGraph,
+    }) as unknown as Response);
+
+    sessionStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({
+      scale: 0.3, offsetX: 0, offsetY: 0, organization: 'horizontal', altitude: 'task',
+    }));
+    const first = render(<MapView query={{}} onOpenTask={() => {}} />, { wrapper });
+    await waitFor(() => expect(document.querySelector('.map-container-card--phase')).not.toBeNull());
+    expect(document.querySelector('.map-container-card--phase .map-aggregate-lane')?.textContent)
+      .toMatch(/ · Phase$/);
+    first.unmount();
+
+    sessionStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({
+      scale: 0.13, offsetX: 0, offsetY: 0, organization: 'horizontal', altitude: 'task',
+    }));
+    render(<MapView query={{}} onOpenTask={() => {}} />, { wrapper });
+    await waitFor(() => expect(document.querySelector('.map-container-card--project')).not.toBeNull());
+    expect(document.querySelector('.map-container-card--project .map-aggregate-kicker')?.textContent)
+      .toBe('Project');
+  });
 });

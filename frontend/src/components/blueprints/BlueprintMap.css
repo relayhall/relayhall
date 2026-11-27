@@ -1,0 +1,314 @@
+.blueprint-map {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.blueprint-map-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.blueprint-map-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.blueprint-map-connect-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-accent);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.blueprint-map-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-left: 3px solid var(--status-danger);
+  border-radius: var(--radius-sm);
+  background: var(--status-danger-soft);
+  color: var(--text-error);
+  font-size: var(--text-sm);
+}
+
+.blueprint-map-canvas {
+  position: relative;
+  overflow: auto;
+  min-height: 460px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-app);
+  cursor: grab;
+}
+
+.blueprint-map-canvas--panning {
+  cursor: grabbing;
+}
+
+.blueprint-map-canvas:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+
+.blueprint-map-plane {
+  position: relative;
+}
+
+.blueprint-map-band {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: var(--space-3);
+}
+
+.blueprint-map-band--unphased {
+  border-style: dashed;
+}
+
+.blueprint-map-band-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.blueprint-map-band-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.blueprint-map-band-title h2 {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: var(--font-bold);
+  color: var(--text-primary);
+}
+
+.blueprint-map-binding-badge {
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--status-info-soft);
+  color: var(--text-info);
+  font-size: var(--text-xs);
+  font-weight: var(--font-medium);
+}
+
+.blueprint-map-band-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.blueprint-map-rename-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.blueprint-map-rename-form input {
+  min-height: var(--control-compact);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+
+.blueprint-map-band-empty {
+  margin: var(--space-4) 0 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.blueprint-map-edges {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.blueprint-map-edge-hit {
+  stroke: transparent;
+  stroke-width: 14;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.blueprint-map-tile-slot {
+  position: absolute;
+  z-index: 2;
+}
+
+.blueprint-tile-card {
+  width: 240px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.blueprint-tile-card--gate {
+  border-color: var(--status-review);
+}
+
+.blueprint-tile-card--selected {
+  border-color: var(--border-accent);
+  box-shadow: var(--glow-accent);
+}
+
+.blueprint-tile-card--link-target {
+  border-color: var(--status-info);
+}
+
+.blueprint-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.blueprint-tile-kind {
+  font-weight: var(--font-semibold);
+}
+
+.blueprint-tile-key {
+  font-family: var(--font-mono);
+}
+
+.blueprint-tile-open {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: start;
+}
+
+.blueprint-tile-meta {
+  display: flex;
+  gap: var(--space-3);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.blueprint-tile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.blueprint-tile-link-handle {
+  display: inline-flex;
+}
+
+.blueprint-map-edge {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.blueprint-map-edge--dependency {
+  stroke: var(--status-info);
+  stroke-dasharray: none;
+}
+
+.blueprint-map-edge--implicit-gate {
+  stroke: var(--text-secondary);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 4;
+}
+
+.blueprint-map-edge--hovered {
+  stroke: var(--map-hover-ink);
+  stroke-width: 3;
+}
+
+.blueprint-tile-card--arm-target {
+  border-color: var(--border-accent);
+}
+
+.blueprint-tile-card--arm-selected {
+  border-color: var(--status-info);
+  background: var(--accent-soft);
+}
+
+.blueprint-tile-card--highlighted {
+  border-color: var(--status-warning);
+  box-shadow: var(--glow-warning);
+}
+
+.blueprint-tile-must-fill {
+  padding: 2px var(--space-2);
+  border: 1px solid var(--status-warning);
+  border-radius: var(--radius-full);
+  background: var(--status-warning-soft);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-semibold);
+}
+
+.blueprint-tile-resolved {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.blueprint-tile-parked-badge {
+  align-self: flex-start;
+  padding: 2px var(--space-2);
+  border: 1px solid var(--status-info);
+  border-radius: var(--radius-full);
+  background: var(--status-info-soft);
+  color: var(--text-primary);
+  font-weight: var(--font-semibold);
+}
+
+.blueprint-tile-disposition {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.blueprint-tile-card--invalid {
+  border-color: var(--status-danger);
+}
+
+.blueprint-tile-validation-error {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-error);
+  overflow-wrap: anywhere;
+}

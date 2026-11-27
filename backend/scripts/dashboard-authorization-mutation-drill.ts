@@ -39,7 +39,6 @@ import {
 } from '../src/__tests__/support/mutationDrill';
 
 const SUMMARY = 'src/services/TaskManagerDB.ts';
-const HISTORY = 'src/services/TaskHistoryService.ts';
 const ROUTE = 'src/routes/dashboard.ts';
 const REPORTS = 'src/services/ReportVisibility.ts';
 const STATS = 'src/services/ProjectStatsService.ts';
@@ -48,6 +47,12 @@ const MANAGER = 'src/services/ReportManager.ts';
 const GRANTS = 'src/routes/grants.ts';
 const WARRANTS = 'src/routes/warrants.ts';
 const WARRANT_SERVICE = 'src/services/WarrantService.ts';
+
+/** Row 2086773: the Report read JIT control. It runs in the BASELINE and only
+ * under the mutations aimed at it (M19, M20); the others never touch its path,
+ * so running it under every one of them would only add minutes. */
+const JIT_SUITE = 'src/__tests__/reportReadJitLive.test.ts';
+const EXTRA_SUITES: Record<string, string[]> = { M19: [JIT_SUITE], M20: [JIT_SUITE] };
 
 /** A narrowing that narrows nothing, still typed. Reassigning the parameter
  * keeps every call site and every type intact, so the mutation COMPILES and
@@ -74,17 +79,6 @@ export const MUTATIONS: Mutation[] = [
     find: '      FROM ${authorization.from}\n      WHERE ${predicate.sql}',
     replace: '      FROM ${authorization.from}\n      WHERE TRUE OR ${predicate.sql}',
     expects: ['counts the population belonging to the caller'],
-  },
-  {
-    id: 'M2',
-    reintroduces: 'the activity feed stops narrowing — task ids, TITLES and the acting handle again',
-    file: HISTORY,
-    find: '      const authorizedTaskIds = `lower(th.task_id::text) IN (',
-    replace: '      const authorizedTaskIds = `TRUE OR lower(th.task_id::text) IN (',
-    expects: [
-      'GET /dashboard/activity discloses exactly the point-allowed set',
-      'GET /dashboard/activity discloses no concealed TITLE',
-    ],
   },
   {
     id: 'M3',
@@ -176,9 +170,16 @@ export const MUTATIONS: Mutation[] = [
     // no longer exists. The defect is still expressible: the point read
     // (`WHERE r.id = $1`, the read `getById` owns) joins the handle spelling
     // instead of the canonical column.
+    // Re-anchored by name again: the gateway border (0d183fac) put two
+    // `services` joins between the identity join and `WHERE r.id = $1`, so the
+    // anchor now spans them and the replacement keeps them untouched.
     find: '       LEFT JOIN principals ap ON ap.id = r.author_principal_id' + LF
+      + '       LEFT JOIN services gwc ON gwc.id = r.via_gateway_service_id' + LF
+      + '       LEFT JOIN services gwu ON gwu.id = r.last_updated_via_gateway_service_id' + LF
       + '       WHERE r.id = $1',
     replace: '       LEFT JOIN principals ap ON ap.handle = r.author_actor_id' + LF
+      + '       LEFT JOIN services gwc ON gwc.id = r.via_gateway_service_id' + LF
+      + '       LEFT JOIN services gwu ON gwu.id = r.last_updated_via_gateway_service_id' + LF
       + '       WHERE r.id = $1',
     // ONE expectation, because only one control can see this. The
     // UUID-resolution assertions drive `mapRow` through a mocked pool that
@@ -232,20 +233,54 @@ export const MUTATIONS: Mutation[] = [
     // the handle arm preferred - the collision f0c51a8e B1 named. ONE
     // expectation: the row-level collision test drives `mapRow` through a
     // mocked pool, so only the SQL-shape control can see the arms.
+    // Re-anchored by name again: the gateway border (0d183fac) added two
+    // `services` slug columns and two `services` joins to this read; the
+    // anchor spans them and the replacement carries them through unchanged.
     find: 'ap.display_name AS author_actor_display_name,' + LF
-      + '              ap.handle AS author_actor_handle' + LF
+      + '              ap.handle AS author_actor_handle,' + LF
+      + '              gwc.slug AS via_gateway_slug,' + LF
+      + '              gwu.slug AS last_updated_via_gateway_slug' + LF
       + '       FROM reports r' + LF
       + '       LEFT JOIN projects p ON r.project_id = p.id' + LF
       + '       LEFT JOIN principals ap ON ap.id = r.author_principal_id' + LF
+      + '       LEFT JOIN services gwc ON gwc.id = r.via_gateway_service_id' + LF
+      + '       LEFT JOIN services gwu ON gwu.id = r.last_updated_via_gateway_service_id' + LF
       + '       WHERE r.id = $1',
     replace: 'COALESCE(ap.display_name, api.display_name) AS author_actor_display_name,' + LF
-      + '              COALESCE(ap.handle, api.handle) AS author_actor_handle' + LF
+      + '              COALESCE(ap.handle, api.handle) AS author_actor_handle,' + LF
+      + '              gwc.slug AS via_gateway_slug,' + LF
+      + '              gwu.slug AS last_updated_via_gateway_slug' + LF
       + '       FROM reports r' + LF
       + '       LEFT JOIN projects p ON r.project_id = p.id' + LF
       + '       LEFT JOIN principals ap ON ap.handle = r.author_actor_id' + LF
       + '       LEFT JOIN principals api ON api.id::text = lower(r.author_actor_id)' + LF
+      + '       LEFT JOIN services gwc ON gwc.id = r.via_gateway_service_id' + LF
+      + '       LEFT JOIN services gwu ON gwu.id = r.last_updated_via_gateway_service_id' + LF
       + '       WHERE r.id = $1',
     expects: ['BOTH read queries join the identity, so the list and the detail agree'],
+  },
+  {
+    id: 'M19',
+    reintroduces: 'row 2086773 - the Report narrowing compiles JIT code again on a default PostgreSQL',
+    file: REPORTS,
+    find: "        await client.query('SET LOCAL jit = off');" + LF,
+    replace: '',
+    // On the drill's fresh database the board is small, so only the control
+    // on a connection that compiles everything can see the setting go.
+    expects: ['RRJ on a connection that compiles everything'],
+  },
+  {
+    id: 'M20',
+    reintroduces: 'row 2086773 - the Report narrowing goes back to the pool, at the server JIT posture',
+    file: REPORTS,
+    find: '    reportRead,' + LF + '  );' + LF + '  return filterVisiblePromotions(req, authorized);',
+    replace: '  );' + LF + '  return filterVisiblePromotions(req, authorized);',
+    // The plan controls replay what the path control captured, so all three see it.
+    expects: [
+      'RRJ the list, the search and the count send the Report narrowing',
+      'RRJ on a connection that compiles everything',
+      "RRJ at this database's own JIT posture",
+    ],
   },
   {
     id: 'M12',
@@ -334,11 +369,11 @@ async function resetDatabase(): Promise<void> {
  * file is built to avoid.
  */
 
-function runSuites(): JestRun {
+function runSuites(extra: string[] = []): JestRun {
   const result = spawnSync(
     'npx',
     ['jest', '--runInBand', '--verbose', '--testPathIgnorePatterns=/node_modules/',
-      '--runTestsByPath', ...SUITES],
+      '--runTestsByPath', ...SUITES, ...extra],
     { cwd: BACKEND_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
   );
   if (result.error) return { exitCode: null, output: String(result.error.message) };
@@ -357,7 +392,7 @@ async function main(): Promise<void> {
 
   console.log('-- BASELINE: the unmutated tree, on a database built for this drill');
   await resetDatabase();
-  const baseline = classifyJestRun(runSuites());
+  const baseline = classifyJestRun(runSuites([JIT_SUITE]));
   console.log('   ' + baseline.status + ' -- ' + baseline.reason);
   if (baseline.status !== 'GREEN') {
     for (const red of baseline.reds) console.log('   FAILED ' + red);
@@ -373,7 +408,7 @@ async function main(): Promise<void> {
     console.log('');
     console.log('-- ' + mutation.id + ': ' + mutation.reintroduces);
     await resetDatabase();
-    const result = drillWith(mutation, runSuites);
+    const result = drillWith(mutation, () => runSuites(EXTRA_SUITES[mutation.id] ?? []));
     results.push(result);
     console.log('   ' + result.classification.status + ' -- ' + result.classification.reason);
     for (const red of result.classification.reds) console.log('   RED ' + red);

@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { useParams, Link } from 'react-router-dom';
-import { ArrowLeft, ScrollText, Pencil, History, X } from 'lucide-react';
+import { useParams } from 'react-router-dom';
+import { ScrollText, Pencil, History, X } from 'lucide-react';
 import { authenticatedFetch } from '../utils/auth';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { renderMarkdownSafe } from '../utils/renderMarkdown';
@@ -8,6 +8,8 @@ import './CharterPage.css';
 import { formatDateTimeLong } from '../utils/dateFormat';
 import { useStepUpRetry } from '../components/access/useStepUpRetry';
 import { readStepUpChallenge } from '../utils/stepUpChallenge';
+import { RequestChangeDrawerButton } from '../components/approvals/RequestChangeDrawer';
+import { Button } from '../components/Button';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -161,7 +163,7 @@ export function CharterPage() {
           throw new Error('The Charter changed since it was loaded — close, review the new version, and retry.');
         }
         if (res.status === 403) {
-          throw new Error('Sign in as this project’s owner or an authorized project administrator to approve the Charter.');
+          throw new Error('Sign in as this project’s owner or an authorized project administrator to approve the Charter, or use Request a change.');
         }
         throw new Error(data?.message || data?.error || `HTTP ${res.status}`);
       }
@@ -182,17 +184,26 @@ export function CharterPage() {
   return (
     <div className="charter-page">
       <div className="charter-header">
-        <Link to="/projects" className="charter-back"><ArrowLeft size={16} /> Projects</Link>
-        <h1><ScrollText size={20} aria-hidden="true" /> Charter{projectName ? ` — ${projectName}` : ''}</h1>
+        {/* A sub-view of the Project page (E792): the page carries the
+            Project's name, the way back and the section navigation. */}
+        <h2><ScrollText size={20} aria-hidden="true" /> Charter</h2>
         <div className="charter-actions">
+          {/* E803: all three header actions are the control kit's compact
+              secondary Button, the size RequestChangeDrawerButton already
+              uses, so they share one height. */}
           {charter && (
-            <button type="button" className="charter-action-btn" onClick={loadVersions}>
-              <History size={16} /> Versions
-            </button>
+            <Button variant="secondary" size="compact" icon={<History size={16} aria-hidden="true" />} onClick={loadVersions}>
+              Versions
+            </Button>
           )}
-          <button type="button" className="charter-action-btn" onClick={openEdit}>
-            <Pencil size={16} /> {charter ? 'Edit' : 'Create'}
-          </button>
+          <Button variant="secondary" size="compact" icon={<Pencil size={16} aria-hidden="true" />} onClick={openEdit}>
+            {charter ? 'Edit' : 'Create'}
+          </Button>
+          {!showEdit && id && (
+            <RequestChangeDrawerButton
+              target={{ kind: 'charter', projectId: id, projectName, initialContent: charter?.content ?? '' }}
+            />
+          )}
         </div>
       </div>
 
@@ -279,6 +290,11 @@ export function CharterPage() {
               />
             </div>
             {saveError && <div className="charter-error">{saveError}</div>}
+            {id && (
+              <RequestChangeDrawerButton
+                target={{ kind: 'charter', projectId: id, projectName, initialContent: editContent }}
+              />
+            )}
             <div className="form-actions">
               <button type="button" className="btn-cancel" onClick={() => setShowEdit(false)} disabled={saving}>Cancel</button>
               <button type="button" className="btn-save" onClick={handleSave} disabled={saving || editContent.trim().length === 0}>

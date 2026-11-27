@@ -101,6 +101,8 @@ const credentialsRoutes = require('../routes/credentials').default;
 const notificationEndpointsRoutes = require('../routes/notificationEndpoints').default;
 const appearanceAdminRoutes = require('../routes/appearanceAdmin').default;
 const servicesRoutes = require('../routes/services').default;
+const gatewayRoutes = require('../routes/gateway').default;
+const identityLinksRoutes = require('../routes/identityLinks').default;
 const mcpRoutes = require('../mcp/httpRoute').default;
 const { MCP_ROUTE_PATH } = require('../mcp/httpRoute');
 
@@ -113,6 +115,16 @@ const INT4_PAST_MAX = ['2147483648', '99999999999'];
 /** A Skill-like name, a plain word, and two wildcard spellings (`%25` reaches
  * the route as the literal `%`). */
 const NOT_UUIDS = ['not-a-uuid', 'relayhall-release-review', '*', '%25'];
+const CLI_HANDOFF_ID_ROUTES = [
+  'GET /auth/cli-handoffs/:id', 'POST /auth/cli-handoffs/:id/approve', 'POST /auth/cli-handoffs/:id/deny',
+  'POST /auth/cli-handoffs/:id/exchange', 'GET /auth/cli-handoffs/:id/status',
+];
+const GATEWAY_ID_ROUTES = [
+  'GET /gateway/verifications/:id/status', 'POST /gateway/verifications/:id/inspect',
+  'POST /gateway/verifications/:id/approve-browser', 'DELETE /gateway/installations/:id',
+  'POST /gateway/venues/:id/clearance', 'POST /gateway/venues/:id/narrow', 'DELETE /gateway/venues/:id',
+];
+const IDENTITY_LINK_ID_ROUTES = ['DELETE /identity-links/platform/me/:id', 'DELETE /identity-links/platform/:id'];
 
 // ── the app: the production routers behind the production chain ────────────
 
@@ -470,6 +482,8 @@ const FAMILIES: Record<string, Family> = {
       // LENSES-c c1-B (card b5c83682): the steward transfer route, guarded like its sibling.
       'PUT /projects/:id/owner/steward',
       'PUT /projects/:id/default-verifier', 'GET /projects/:id/default-verifier/candidates',
+      // Card c3853d59 (E832): the atomic Phase reorder, guarded like its siblings.
+      'POST /projects/:id/phases/reorder',
       'GET /projects/:id', 'PATCH /projects/:id',
     ],
     caller: () => ROOT,
@@ -515,7 +529,7 @@ const FAMILIES: Record<string, Family> = {
     name: 'credentials',
     routers: () => [{ router: credentialsRoutes, mount: '/credentials' }],
     refusals: { id: { status: 400, code: 'INVALID_CREDENTIAL_ID' } },
-    table: ['POST /credentials/:id/reveal', 'POST /credentials/:id/revoke', 'POST /credentials/:id/rotate'],
+    table: ['POST /credentials/:id/reveal', 'POST /credentials/:id/revoke', 'POST /credentials/:id/rotate', 'POST /credentials/:id/cli-handoff-requester'],
     excluded: { 'PATCH /credentials/:id': 'canonicalises the id and answers 404 CREDENTIAL_NOT_FOUND before any read (AZ-A13)' },
     caller: () => ROOT,
     bad: () => NOT_UUIDS,
@@ -547,6 +561,40 @@ const FAMILIES: Record<string, Family> = {
     routers: () => [{ router: authRoutes, mount: '/auth' }],
     refusals: { id: { status: 400, code: 'INVALID_SESSION_ID' } },
     table: ['DELETE /auth/sessions/:id'],
+    excluded: Object.fromEntries(CLI_HANDOFF_ID_ROUTES.map((route) => [route, 'the CLI hand-off family below'])),
+    caller: () => ROOT,
+    bad: () => NOT_UUIDS,
+    real: () => ({}),
+  },
+  // CLI step-up (E560, CS-2): every hand-off :id route refuses a malformed id by
+  // name before anything else runs (router.param), whoever calls.
+  cliHandoffs: {
+    name: 'cli hand-offs',
+    routers: () => [{ router: authRoutes, mount: '/auth' }],
+    refusals: { id: { status: 400, code: 'INVALID_HANDOFF_ID' } },
+    table: CLI_HANDOFF_ID_ROUTES,
+    excluded: { 'DELETE /auth/sessions/:id': 'the auth sessions family above' },
+    caller: () => ROOT,
+    bad: () => NOT_UUIDS,
+    real: () => ({}),
+  },
+  // F8 (E944): every gateway and identity-link :id route refuses a malformed id
+  // by name (router.param) after authentication and before the border switch,
+  // the hand-off origin configuration and the caller's kind are consulted.
+  gateway: {
+    name: 'gateway',
+    routers: () => [{ router: gatewayRoutes, mount: '/gateway' }],
+    refusals: { id: { status: 400, code: 'INVALID_ID' } },
+    table: GATEWAY_ID_ROUTES,
+    caller: () => ROOT,
+    bad: () => NOT_UUIDS,
+    real: () => ({}),
+  },
+  identityLinks: {
+    name: 'identity links',
+    routers: () => [{ router: identityLinksRoutes, mount: '/identity-links' }],
+    refusals: { id: { status: 400, code: 'INVALID_ID' } },
+    table: IDENTITY_LINK_ID_ROUTES,
     caller: () => ROOT,
     bad: () => NOT_UUIDS,
     real: () => ({}),
@@ -581,8 +629,10 @@ const FAMILIES: Record<string, Family> = {
       'POST /tasks/:id/notes', 'POST /tasks/:id/unarchive', 'POST /tasks/:id/stream', 'GET /tasks/:id/reports',
       'GET /tasks/:id/reports/:reportId', 'GET /tasks/:id/report-operations/:key', 'POST /tasks/:id/reports',
       'POST /tasks/:id/finish', 'POST /tasks/:id/references', 'POST /tasks/:id/stream/:entryId/redact',
+      // E767 (card f3322b25): the Report link door, guarded like its siblings.
+      'GET /tasks/:id/report-links', 'POST /tasks/:id/report-links', 'POST /tasks/:id/report-links/:reportId/unlink',
       'POST /tasks/:id/archive', 'POST /tasks/:id/brief', 'POST /tasks/:id/claim', 'POST /tasks/:id/recover',
-      'POST /tasks/:id/release', 'GET /tasks/:id/session-status', 'POST /tasks/:id/breakdown',
+      'POST /tasks/:id/release', 'GET /tasks/:id/session-status', 'GET /tasks/:id/sessions', 'POST /tasks/:id/breakdown',
       'GET /tasks/:id/dependencies', 'POST /tasks/:id/dependencies', 'DELETE /tasks/:id/dependencies/:depTaskId',
       'PATCH /tasks/:id/subtasks/by-id/:subtaskId/status', 'POST /tasks/:id/subtasks/by-id/:subtaskId/approve',
       'POST /tasks/:id/subtasks/by-id/:subtaskId/reject', 'POST /tasks/:id/subtasks/by-id/:subtaskId/skip',
@@ -703,6 +753,7 @@ describe('projects (ruling E159): a Project is addressed by its id', () => {
       ['relayhall_project_context_get', { projectId: PROJECT_NAME }, 'INVALID_PROJECT_ID'],
       ['relayhall_charter_get', { projectId: PROJECT_NAME }, 'INVALID_PROJECT_ID'],
       ['relayhall_brief_compile', { projectId: PROJECT_NAME }, 'INVALID_PROJECT_ID'],
+      ['relayhall_phase_reorder', { projectId: PROJECT_NAME, order: [crypto.randomUUID()], idempotencyKey: crypto.randomUUID() }, 'INVALID_PROJECT_ID'],
       ['relayhall_project_resource_get', { projectId: PROJECT_ID, resourceId: 'not-a-uuid' }, 'INVALID_RESOURCE_ID'],
       ['relayhall_project_resource_update', { projectId: PROJECT_ID, resourceId: 'not-a-uuid', revision: crypto.randomUUID(), kind: 'reference', name: 'refused write' }, 'INVALID_RESOURCE_ID'],
       ['relayhall_project_resource_archive', { projectId: PROJECT_ID, resourceId: 'not-a-uuid', revision: crypto.randomUUID() }, 'INVALID_RESOURCE_ID'],
@@ -810,6 +861,80 @@ describe('appearance: a historical asset and a revert Version', () => {
   });
 });
 
+describe('cli hand-offs: every /auth/cli-handoffs/:id route', () => {
+  it('census: each refuses a non-UUID with 400 INVALID_HANDOFF_ID, before the origin, the caller and any read', async () => {
+    expect(await familyFailures(FAMILIES.cliHandoffs)).toEqual([]);
+    expect((await send({ label: 'anonymous', principalId: '', headers: {} }, 'POST', '/auth/cli-handoffs/not-a-uuid/exchange')).code)
+      .toBe('INVALID_HANDOFF_ID');
+  });
+});
+
+describe('gateway: every /gateway and /identity-links :id route (F8)', () => {
+  const ANONYMOUS: Caller = { label: 'anonymous', principalId: '', headers: {} };
+
+  it('census: each refuses a non-UUID with 400 INVALID_ID, before the hand-off origin configuration', async () => {
+    // This suite configures no hand-off origin: approve-browser used to answer
+    // 503 HANDOFF_ORIGIN_UNCONFIGURED to a malformed id.
+    expect(process.env.RELAYHALL_PUBLIC_APP_URL ?? '').toBe('');
+    expect(await familyFailures(FAMILIES.gateway)).toEqual([]);
+    expect(await familyFailures(FAMILIES.identityLinks)).toEqual([]);
+  });
+
+  it('census: with the border switched off, a malformed id is still 400 INVALID_ID, never 503 GATEWAY_BORDER_DISABLED', async () => {
+    const before = process.env.RELAYHALL_GATEWAY_BORDER_ENABLED;
+    process.env.RELAYHALL_GATEWAY_BORDER_ENABLED = 'false';
+    try {
+      expect(await familyFailures(FAMILIES.gateway)).toEqual([]);
+      expect(await familyFailures(FAMILIES.identityLinks)).toEqual([]);
+      // A well-formed id still meets the switch.
+      const off = await send(ROOT, 'POST', `/gateway/verifications/${crypto.randomUUID()}/inspect`, {});
+      expect([off.status, off.text.includes('GATEWAY_BORDER_DISABLED')]).toEqual([503, true]);
+    } finally {
+      if (before === undefined) delete process.env.RELAYHALL_GATEWAY_BORDER_ENABLED;
+      else process.env.RELAYHALL_GATEWAY_BORDER_ENABLED = before;
+    }
+  });
+
+  it('unchanged: an unauthenticated caller is 401 before the id and the configuration are read', async () => {
+    for (const id of ['not-a-uuid', crypto.randomUUID()]) {
+      const answer = await send(ANONYMOUS, 'POST', `/gateway/verifications/${id}/approve-browser`, {});
+      expect(answer.status).toBe(401);
+      expect(answer.text).not.toContain('HANDOFF_ORIGIN');
+      expect(answer.text).not.toContain('INVALID_ID');
+    }
+  });
+
+  it('unchanged: authentication runs first: with the border off and no hand-off origin, an anonymous caller is 401 on every /gateway and /identity-links route', async () => {
+    const before = process.env.RELAYHALL_GATEWAY_BORDER_ENABLED;
+    process.env.RELAYHALL_GATEWAY_BORDER_ENABLED = 'false';
+    const failures: string[] = [];
+    let probed = 0;
+    try {
+      for (const { router, mount } of [{ router: gatewayRoutes, mount: '/gateway' }, { router: identityLinksRoutes, mount: '/identity-links' }]) {
+        for (const route of stackRoutes(router, mount)) {
+          for (const id of ['not-a-uuid', crypto.randomUUID()]) {
+            const answer = await send(ANONYMOUS, route.method, concrete(route, { id }), defaultBody(route.method));
+            probed += 1;
+            if (answer.status !== 401 || /GATEWAY_BORDER|HANDOFF_ORIGIN|INVALID_ID/.test(answer.text)) {
+              failures.push(`${routeKey(route)} :id=${id} -> ${answer.status} ${answer.code ?? ''}`.trim());
+            }
+          }
+        }
+      }
+    } finally {
+      if (before === undefined) delete process.env.RELAYHALL_GATEWAY_BORDER_ENABLED;
+      else process.env.RELAYHALL_GATEWAY_BORDER_ENABLED = before;
+    }
+    expect(failures).toEqual([]);
+    expect(probed).toBeGreaterThanOrEqual(2 * (GATEWAY_ID_ROUTES.length + IDENTITY_LINK_ID_ROUTES.length));
+  });
+
+  it('unchanged: a well-formed id on a deployment with no hand-off origin answers 503 HANDOFF_ORIGIN_UNCONFIGURED before any read', async () => {
+    const answer = await send(ROOT, 'POST', `/gateway/verifications/${crypto.randomUUID()}/approve-browser`, {});
+    expect([answer.status, answer.code]).toEqual([503, 'HANDOFF_ORIGIN_UNCONFIGURED']);
+  });
+});
+
 describe('auth sessions: DELETE /auth/sessions/:id', () => {
   it('census: DELETE refuses a non-UUID with 400 INVALID_SESSION_ID', async () => {
     expect(await familyFailures(FAMILIES.authSessions)).toEqual([]);
@@ -850,14 +975,14 @@ describe('tasks: every :id, :depTaskId and :leaseId of the Task router', () => {
     expect((await pool.query('SELECT title FROM tasks WHERE id = $1', [TASK_ID])).rows[0].title).not.toBe('renamed by prefix');
   });
 
-  it('unchanged: a Task id reads, a non-resolving id is 404 at the point stage, a notification item key still reaches its handler', async () => {
+  it('unchanged: a Task id reads, a non-resolving id is 404 at the point stage, an action item key still reaches its handler', async () => {
     const read = await send(ROOT, 'GET', `/tasks/${TASK_ID}`);
     expect([read.status, read.json?.task?.id]).toEqual([200, TASK_ID]);
     for (const id of ['not-a-uuid', crypto.randomUUID(), TASK_ID.toUpperCase()]) {
       expect((await send(ROOT, 'GET', `/tasks/${id}`)).status).toBe(404);
     }
-    const item = await send(ROOT, 'POST', '/tasks/notifications/feed:9999999999/read', {});
-    expect([item.status, item.code]).toEqual([404, 'NOTIFICATION_NOT_FOUND']);
+    const item = await send(ROOT, 'POST', '/notifications/actions/seen', { keys: ['verify:00000000-0000-4000-8000-000000000000'] });
+    expect([item.status, item.json?.marked]).toEqual([200, 0]);
   });
 });
 

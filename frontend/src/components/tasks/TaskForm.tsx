@@ -1,0 +1,957 @@
+import { useMemo, useState, type ReactNode, type RefObject } from 'react';
+import type { Project } from '../../types/project';
+import type { PersonalitySummary } from '../../types/personality';
+import type { Task, TaskDueAtWrite, TaskExecutionProfile, TaskPriority, TaskStatus } from '../../types/task';
+import type { ConnectorDescriptor, ConnectorSummary } from '../../hooks/useConnectorOptions';
+import { principalDisplayLabel, type DirectoryPrincipal } from '../principals/principalDirectory';
+import { Button } from '../Button';
+import { Select } from '../ui/Select';
+import ExecutionProfileEditor from './ExecutionProfileEditor';
+import AccessVehiclePicker, { type WarrantSuggestion } from './AccessVehiclePicker';
+import { ReportSearchPicker, type ReportCandidate } from './TaskReportLinksField';
+import { taskDetailSectionsFor } from './taskDetailSectionRegistry';
+import { PhaseSelect, type PhaseOption } from './PhaseSelect';
+import {
+  DueAtInput,
+  ModelInput,
+  PersonalitySelect,
+  PrioritySelect,
+  ProjectSelect,
+  StatusSelect,
+  TagsInput,
+  TaskSectionShell,
+  ThinkingSelect,
+} from './taskFieldEditors';
+
+export type TaskFormMode = 'task' | 'blueprint';
+
+export interface TaskFormDraftSubtask {
+  id: string;
+  text: string;
+  completed: boolean;
+  status: 'empty';
+}
+
+export interface TaskFormDraftLink {
+  title: string;
+  url: string;
+  type: string;
+}
+
+export interface TaskFormValue {
+  title: string;
+  description: string;
+  definitionOfDone: string;
+  definitionOfDoneItems?: string[];
+  successCriteria?: string;
+  successCriteriaItems?: string[];
+  constraints: string;
+  constraintsItems?: string[];
+  status: TaskStatus;
+  priority: TaskPriority;
+  projectName: string;
+  phaseId: string;
+  tags: string;
+  dueAt: TaskDueAtWrite;
+  personalityId: string;
+  model: string;
+  thinking: string;
+  executionProfile: TaskExecutionProfile | null;
+  executionWarrantId: string | null;
+  subtasks: TaskFormDraftSubtask[];
+  links: TaskFormDraftLink[];
+  blockedReason: string;
+  /** Task mode: chosen default Verifier principal UUID (null = inherit default). */
+  verifierPrincipalId: string | null;
+  /** Task & Blueprint modes: explicit "No verification (finish completes Task)". */
+  verificationNone: boolean;
+  /** Blueprint mode: principal handle or {{param}} for tasks[].roles.shepherd. */
+  shepherdHandle: string;
+  /** Blueprint mode: principal handle or {{param}} for tasks[].roles.verifier. */
+  verifierHandle: string;
+  /** Blueprint mode: Service name (not UUID) or {{param}} for defaults.executionProfile.service. */
+  implementerServiceName: string;
+  /** Blueprint mode: retry budget (1..10) or {{param}} for defaults.maxRetries. */
+  maxRetries?: number | string;
+  /** Optional inline draft fields so parent dirty checks cover half-typed entries. */
+  draftSubtask?: string;
+  draftLinkTitle?: string;
+  draftLinkUrl?: string;
+}
+
+export interface TaskFormOptionsInput {
+  projects?: ReadonlyArray<Project>;
+  phases?: ReadonlyArray<PhaseOption>;
+  personalities?: ReadonlyArray<PersonalitySummary>;
+  principals?: ReadonlyArray<DirectoryPrincipal>;
+  connectors?: ConnectorSummary[];
+  connectorsLoading?: boolean;
+  connectorsError?: string | null;
+  descriptor?: ConnectorDescriptor | null;
+  descriptorLoading?: boolean;
+  descriptorError?: string | null;
+  warrantSuggestions?: WarrantSuggestion[];
+  warrantSuggestionsLoading?: boolean;
+  warrantSuggestionsUnavailable?: boolean;
+  reportSearchTerm?: string;
+  onReportSearchTermChange?: (term: string) => void;
+  reportSearchResults?: ReportCandidate[];
+  reportsSearching?: boolean;
+  reportsError?: boolean;
+}
+
+export interface TaskFormProps {
+  value: TaskFormValue;
+  onChange: (next: TaskFormValue) => void;
+  mode?: TaskFormMode;
+  options: TaskFormOptionsInput;
+  readOnly?: boolean;
+  fieldAdornment?: (field: string) => ReactNode;
+  lockedFields?: Record<string, string | boolean>;
+  errorsByField?: Record<string, string>;
+  backLink?: ReactNode;
+  headerActions?: ReactNode;
+  formError?: string | null;
+  dueRefusal?: string | null;
+  titleRef?: RefObject<HTMLInputElement>;
+  reportIdsInLinks?: ReadonlySet<string>;
+}
+
+const REPORT_LINK_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i;
+export function splitTaskFormReportLinks(links: TaskFormDraftLink[]): {
+  links: TaskFormDraftLink[];
+  reportIds: string[];
+  unresolved: number;
+} {
+  const reportIds: string[] = [];
+  const rest: TaskFormDraftLink[] = [];
+  let unresolved = 0;
+  for (const link of links) {
+    if (link.type !== 'report') { rest.push(link); continue; }
+    const id = REPORT_LINK_UUID.exec(link.url)?.[0].toLowerCase();
+    if (!id) unresolved += 1;
+    else if (!reportIds.includes(id)) reportIds.push(id);
+  }
+  return { links: rest, reportIds, unresolved };
+}
+
+const VERIFICATION_NONE_SENTINEL = '__none__';
+const BLUEPRINT_STATUS_OPTIONS: readonly TaskStatus[] = ['ideas', 'todo'];
+const MAX_BLUEPRINT_HANDLE_LEN = 68;
+const PLACEHOLDER_RE = /^\{\{[a-z][a-z0-9_]*\}\}$/;
+
+function FormSection({ id, heading, children }: { id: string; heading: string; children: ReactNode }) {
+  return (
+    <TaskSectionShell id={id} heading={heading}>
+      {children}
+    </TaskSectionShell>
+  );
+}
+
+/**
+ * Pure, fetch-free Task form (BP-FORM, design §4.1): renders the routed
+ * Task-details design language for both live Task creation (`mode="task"`) and
+ * Blueprint Task editing (`mode="blueprint"`). Zero network calls live here;
+ * callers feed `options` from `useTaskFormOptions()` or document state.
+ */
+export function TaskForm({
+  value,
+  onChange,
+  mode = 'task',
+  options,
+  readOnly = false,
+  fieldAdornment,
+  lockedFields,
+  errorsByField,
+  backLink,
+  headerActions,
+  formError,
+  dueRefusal = null,
+  titleRef,
+  reportIdsInLinks,
+}: TaskFormProps) {
+  const [pickingReport, setPickingReport] = useState(false);
+
+  const projects = options.projects ?? [];
+  const phases = options.phases ?? [];
+  const personalities = options.personalities ?? [];
+  const principals = options.principals ?? [];
+  const connectors = options.connectors ?? [];
+
+  const isLocked = (field: string) => Boolean(readOnly || lockedFields?.[field]);
+  const lockNote = (field: string): string | null => {
+    const entry = lockedFields?.[field];
+    return typeof entry === 'string' && entry.length > 0 ? entry : null;
+  };
+  const renderFieldExtras = (field: string) => {
+    const note = lockNote(field);
+    const fieldError = errorsByField?.[field];
+    const adornment = fieldAdornment?.(field);
+    if (!note && !fieldError && !adornment) return null;
+    return (
+      <>
+        {adornment}
+        {note ? <p className="task-detail-empty-line">{note}</p> : null}
+        {fieldError ? <p className="task-detail-inline-error" role="alert">{fieldError}</p> : null}
+      </>
+    );
+  };
+
+  const currentProject = useMemo(
+    () => projects.find(project => project.name === value.projectName) || null,
+    [projects, value.projectName],
+  );
+  const currentPhase = useMemo(
+    () => phases.find(phase => phase.id === value.phaseId) || null,
+    [phases, value.phaseId],
+  );
+  const principalMap = useMemo(() => {
+    const map = new Map<string, DirectoryPrincipal>();
+    for (const principal of principals) map.set(principal.id, principal);
+    return map;
+  }, [principals]);
+
+  // Task create mode: Verifier picker offers Project and Phase defaults only
+  // (plus verificationNone), matching routes/tasks.ts:234-242 and TaskManagerDB.createTask.
+  const taskDefaultVerifiers = useMemo(() => {
+    const entries: Array<{ id: string; label: string }> = [];
+    const seen = new Set<string>();
+    const add = (id: string | null | undefined, sourceLabel: string) => {
+      if (!id) return;
+      const key = id.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      const name = principalDisplayLabel(principalMap.get(id), id);
+      entries.push({ id, label: `${name} (${sourceLabel})` });
+    };
+
+    const phaseDefault = currentPhase && currentPhase.status !== 'archived' ? currentPhase.defaultVerifierPrincipalId : null;
+    const projectDefault = currentProject?.defaultVerifierPrincipalId ?? null;
+
+    if (phaseDefault && projectDefault && phaseDefault.toLowerCase() === projectDefault.toLowerCase()) {
+      add(phaseDefault, 'Phase & Project default');
+    } else {
+      add(phaseDefault, 'Phase default');
+      add(projectDefault, 'Project default');
+    }
+    for (const phase of phases) {
+      if (phase.status === 'archived') continue;
+      add(phase.defaultVerifierPrincipalId, `Phase ${phase.name} default`);
+    }
+    return entries;
+  }, [currentPhase, currentProject, phases, principalMap]);
+
+  const inheritedDefaultLabel = useMemo(() => {
+    const phaseDefault = currentPhase && currentPhase.status !== 'archived' ? currentPhase.defaultVerifierPrincipalId : null;
+    const projectDefault = currentProject?.defaultVerifierPrincipalId ?? null;
+    const effective = phaseDefault || projectDefault;
+    if (!effective) return 'Default (unassigned)';
+    const name = principalDisplayLabel(principalMap.get(effective), effective);
+    return `Default (inherit: ${name})`;
+  }, [currentPhase, currentProject, principalMap]);
+
+  // Blueprint mode: principal document pickers offer active principals with portable handles (<= 68 chars).
+  const blueprintPrincipals = useMemo(
+    () => principals.filter(p => p.status === 'active' && Boolean(p.handle) && p.handle.length <= MAX_BLUEPRINT_HANDLE_LEN),
+    [principals],
+  );
+
+  const activeConnector = useMemo(() => {
+    if (mode === 'blueprint') {
+      return connectors.find(
+        c => c.name === value.implementerServiceName || c.slug === value.implementerServiceName,
+      ) ?? null;
+    }
+    return connectors.find(c => c.id === value.executionProfile?.serviceId) ?? null;
+  }, [mode, connectors, value.implementerServiceName, value.executionProfile?.serviceId]);
+
+  const hasConnector = mode === 'blueprint'
+    ? Boolean(value.implementerServiceName || value.executionProfile?.serviceId)
+    : Boolean(value.executionProfile?.serviceId);
+
+  const excludeReportIds = useMemo(
+    () => reportIdsInLinks ? new Set(reportIdsInLinks) : new Set(splitTaskFormReportLinks(value.links).reportIds),
+    [reportIdsInLinks, value.links],
+  );
+
+  const draftSubtask = value.draftSubtask ?? '';
+  const draftLinkTitle = value.draftLinkTitle ?? '';
+  const draftLinkUrl = value.draftLinkUrl ?? '';
+
+  const isPlaceholder = (val: unknown): boolean =>
+    typeof val === 'string' && PLACEHOLDER_RE.test(val);
+
+  const renderBlueprintListSection = (
+    sectionId: string,
+    heading: string,
+    fieldKey: 'definitionOfDone' | 'successCriteria' | 'constraints',
+    itemsKey: 'definitionOfDoneItems' | 'successCriteriaItems' | 'constraintsItems',
+    legacyText: string,
+    placeholder: string,
+  ) => {
+    const items = value[itemsKey];
+    if (mode !== 'blueprint' || items === undefined) {
+      if (fieldKey === 'successCriteria' && mode !== 'blueprint') return null;
+      return (
+        <FormSection id={sectionId} heading={heading}>
+          <label htmlFor={`task-create-${sectionId}`} className="sr-only">{heading}</label>
+          <textarea
+            id={`task-create-${sectionId}`}
+            rows={3}
+            value={legacyText}
+            disabled={isLocked(fieldKey) || isPlaceholder(legacyText)}
+            placeholder={placeholder}
+            onChange={event => onChange({ ...value, [fieldKey]: event.target.value })}
+          />
+          {renderFieldExtras(fieldKey)}
+        </FormSection>
+      );
+    }
+
+    return (
+      <FormSection id={sectionId} heading={heading}>
+        {items.length ? (
+          <ul className="task-create-draft-list">
+            {items.map((item, idx) => (
+              <li key={`${fieldKey}-${idx}`} className="blueprint-structured-item">
+                <div className="blueprint-structured-row">
+                  <input
+                    aria-label={`${heading} item ${idx + 1}`}
+                    value={item}
+                    disabled={isLocked(fieldKey) || isLocked(`${fieldKey}.${idx}`) || isPlaceholder(item)}
+                    placeholder={placeholder}
+                    onChange={event => {
+                      const nextItems = items.map((entry, i) => (i === idx ? event.target.value : entry));
+                      onChange({
+                        ...value,
+                        [itemsKey]: nextItems,
+                        [fieldKey]: nextItems.join('\n'),
+                      });
+                    }}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="compact"
+                    disabled={isLocked(fieldKey)}
+                    onClick={() => {
+                      const nextItems = items.filter((_, i) => i !== idx);
+                      onChange({
+                        ...value,
+                        [itemsKey]: nextItems,
+                        [fieldKey]: nextItems.join('\n'),
+                      });
+                    }}
+                  >
+                    Remove
+                  </Button>
+                </div>
+                {renderFieldExtras(`${fieldKey}.${idx}`)}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="task-create-empty-line">No {heading.toLowerCase()} items yet.</p>
+        )}
+        <div className="task-detail-editor-actions">
+          <Button
+            variant="secondary"
+            size="compact"
+            disabled={isLocked(fieldKey)}
+            onClick={() => {
+              const nextItems = [...items, ''];
+              onChange({
+                ...value,
+                [itemsKey]: nextItems,
+                [fieldKey]: nextItems.join('\n'),
+              });
+            }}
+          >
+            Add {fieldKey} item
+          </Button>
+        </div>
+      </FormSection>
+    );
+  };
+
+  const addDraftSubtask = () => {
+    const trimmed = draftSubtask.trim();
+    if (!trimmed) return;
+    onChange({
+      ...value,
+      subtasks: [
+        ...value.subtasks,
+        { id: `draft-${Date.now()}-${value.subtasks.length}`, text: trimmed, completed: false, status: 'empty' },
+      ],
+      draftSubtask: '',
+    });
+  };
+
+  const addDraftLink = () => {
+    const t = draftLinkTitle.trim();
+    const u = draftLinkUrl.trim();
+    if (!t || !u) return;
+    onChange({
+      ...value,
+      links: [...value.links, { title: t, url: u, type: 'reference' }],
+      draftLinkTitle: '',
+      draftLinkUrl: '',
+    });
+  };
+
+  const contentSections: Record<string, ReactNode> = {
+    description: (
+      <FormSection id="description" heading="Description">
+        <label htmlFor="task-create-description" className="sr-only">Description</label>
+        <textarea
+          id="task-create-description"
+          rows={5}
+          value={value.description}
+          disabled={isLocked('description') || isPlaceholder(value.description)}
+          placeholder="What needs doing"
+          onChange={event => onChange({ ...value, description: event.target.value })}
+        />
+        {renderFieldExtras('description')}
+      </FormSection>
+    ),
+    dod: renderBlueprintListSection(
+      'dod',
+      'Definition of done',
+      'definitionOfDone',
+      'definitionOfDoneItems',
+      value.definitionOfDone,
+      'One check per line',
+    ),
+    constraints: renderBlueprintListSection(
+      'constraints',
+      'Constraints',
+      'constraints',
+      'constraintsItems',
+      value.constraints,
+      'One constraint per line',
+    ),
+    ...(mode === 'blueprint' ? {
+      'verifier-settings': renderBlueprintListSection(
+        'verifier-settings',
+        'Success criteria',
+        'successCriteria',
+        'successCriteriaItems',
+        value.successCriteria ?? '',
+        'One criterion per line',
+      ),
+    } : {}),
+    subtasks: (
+      <FormSection id="subtasks" heading="Subtasks">
+        {value.subtasks.length ? (
+          <ul className="task-create-draft-list">
+            {value.subtasks.map((subtask, idx) => (
+              <li key={subtask.id} className="blueprint-structured-item">
+                <div className="blueprint-structured-row">
+                  <span>{subtask.text}</span>
+                  <Button
+                    variant="secondary"
+                    size="compact"
+                    disabled={isLocked('subtasks')}
+                    onClick={() => onChange({ ...value, subtasks: value.subtasks.filter(item => item.id !== subtask.id) })}
+                  >
+                    Remove
+                  </Button>
+                </div>
+                {mode === 'blueprint' ? renderFieldExtras(`subtasks.${idx}.text`) : null}
+              </li>
+            ))}
+          </ul>
+        ) : <p className="task-create-empty-line">No Subtasks yet.</p>}
+        <div className="task-create-inline-add">
+          <label className="sr-only" htmlFor="task-create-subtask">Add subtask</label>
+          <input
+            id="task-create-subtask"
+            value={draftSubtask}
+            disabled={isLocked('subtasks')}
+            placeholder="Add a subtask"
+            onChange={event => onChange({ ...value, draftSubtask: event.target.value })}
+            onKeyDown={event => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                addDraftSubtask();
+              }
+            }}
+          />
+          <Button variant="secondary" size="compact" disabled={isLocked('subtasks')} onClick={addDraftSubtask}>
+            Add subtask
+          </Button>
+        </div>
+        {renderFieldExtras('subtasks')}
+      </FormSection>
+    ),
+    ...(mode === 'task' ? {
+      links: (
+        <FormSection id="links" heading="Links">
+          {value.links.length ? (
+            <ul className="task-create-draft-list">
+              {value.links.map(link => (
+                <li key={`${link.title}-${link.url}`}>
+                  <span>{link.title} · <code>{link.url}</code></span>
+                  <Button
+                    variant="secondary"
+                    size="compact"
+                    disabled={isLocked('links')}
+                    onClick={() => onChange({ ...value, links: value.links.filter(item => item !== link) })}
+                  >
+                    Remove
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          ) : <p className="task-create-empty-line">No Links yet.</p>}
+          <div className="task-create-inline-add">
+            <label className="sr-only" htmlFor="task-create-link-title">Link title</label>
+            <input
+              id="task-create-link-title"
+              value={draftLinkTitle}
+              disabled={isLocked('links')}
+              placeholder="Link title"
+              onChange={event => onChange({ ...value, draftLinkTitle: event.target.value })}
+            />
+            <label className="sr-only" htmlFor="task-create-link-url">Link URL</label>
+            <input
+              id="task-create-link-url"
+              value={draftLinkUrl}
+              disabled={isLocked('links')}
+              placeholder="https://…"
+              onChange={event => onChange({ ...value, draftLinkUrl: event.target.value })}
+            />
+            <Button variant="secondary" size="compact" disabled={isLocked('links')} onClick={addDraftLink}>Add link</Button>
+          </div>
+          {pickingReport
+            ? (
+              <ReportSearchPicker
+                excludeIds={excludeReportIds}
+                doneLabel="Done choosing Reports"
+                searchTerm={options.reportSearchTerm}
+                onSearchTermChange={options.onReportSearchTermChange}
+                searchResults={options.reportSearchResults}
+                searching={options.reportsSearching}
+                searchError={options.reportsError}
+                onPick={report => onChange({
+                  ...value,
+                  links: [...value.links, { title: report.title, url: `/reports/${report.id}`, type: 'report' }],
+                })}
+                onDone={() => setPickingReport(false)}
+              />
+            ) : (
+              <div className="task-detail-editor-actions">
+                <Button variant="secondary" size="compact" disabled={isLocked('links')} onClick={() => setPickingReport(true)}>Link a Report</Button>
+              </div>
+            )}
+        </FormSection>
+      ),
+    } : {}),
+  };
+
+  const taskVerifierSelectValue = value.verificationNone
+    ? VERIFICATION_NONE_SENTINEL
+    : (value.verifierPrincipalId ?? '');
+
+  const blueprintVerifierSelectValue = value.verificationNone
+    ? VERIFICATION_NONE_SENTINEL
+    : value.verifierHandle;
+
+  const railSections: Record<string, ReactNode> = {
+    placement: (
+      <section className="task-detail-rail-group">
+        <h3>Placement</h3>
+        <div className="task-create-rail-fields">
+          {mode === 'task' && (
+            <label>Project
+              <ProjectSelect
+                projects={projects}
+                value={currentProject?.id ?? ''}
+                disabled={isLocked('project')}
+                onChange={projectId => {
+                  const selected = projects.find(project => project.id === projectId);
+                  onChange({
+                    ...value,
+                    projectName: selected?.name ?? '',
+                    phaseId: '',
+                    verifierPrincipalId: null,
+                    executionWarrantId: null,
+                  });
+                }}
+              />
+              {renderFieldExtras('project')}
+            </label>
+          )}
+          <div className="task-detail-ai-field">
+            <label>Phase
+              <PhaseSelect
+                projectId={mode === 'blueprint' ? 'blueprint' : (currentProject?.id || null)}
+                value={value.phaseId}
+                options={phases}
+                allowNoProject={mode === 'blueprint'}
+                emptyLabel={mode === 'blueprint' ? 'No phase' : undefined}
+                currentPhase={null}
+                disabled={isLocked('phase') || isPlaceholder(value.phaseId)}
+                onChange={nextPhaseId => onChange({ ...value, phaseId: nextPhaseId })}
+              />
+            </label>
+            {renderFieldExtras('phase')}
+          </div>
+          <div className="task-detail-ai-field">
+            <label>Tags
+              <TagsInput
+                value={value.tags}
+                disabled={isLocked('tags')}
+                onChange={tags => onChange({ ...value, tags })}
+              />
+            </label>
+            {renderFieldExtras('tags')}
+          </div>
+          {mode === 'task' && (
+            <label>Due
+              <DueAtInput
+                value={typeof value.dueAt === 'string' ? value.dueAt : null}
+                refusal={dueRefusal}
+                disabled={isLocked('dueAt')}
+                onChange={dueAt => onChange({ ...value, dueAt })}
+              />
+              {renderFieldExtras('dueAt')}
+            </label>
+          )}
+        </div>
+      </section>
+    ),
+    people: (
+      <section className="task-detail-rail-group">
+        <h3>People</h3>
+        {mode === 'task' ? (
+          <div className="task-create-rail-fields">
+            <dl>
+              <div className="task-detail-field">
+                <dt>Shepherd</dt>
+                <dd className="task-detail-read-only">
+                  Set after creation by Shepherd or Administrator on the Task page
+                </dd>
+              </div>
+            </dl>
+            <label>Verifier
+              <Select
+                aria-label="Verifier"
+                value={taskVerifierSelectValue}
+                disabled={isLocked('verifierPrincipalId')}
+                onChange={event => {
+                  const next = event.target.value;
+                  if (next === VERIFICATION_NONE_SENTINEL) {
+                    onChange({ ...value, verificationNone: true, verifierPrincipalId: null });
+                  } else if (next === '') {
+                    onChange({ ...value, verificationNone: false, verifierPrincipalId: null });
+                  } else {
+                    onChange({ ...value, verificationNone: false, verifierPrincipalId: next });
+                  }
+                }}
+              >
+                <option value="">{inheritedDefaultLabel}</option>
+                {taskDefaultVerifiers.map(entry => (
+                  <option key={entry.id} value={entry.id}>{entry.label}</option>
+                ))}
+                <option value={VERIFICATION_NONE_SENTINEL}>No verification (finish completes Task)</option>
+              </Select>
+              {renderFieldExtras('verifierPrincipalId')}
+            </label>
+            <dl>
+              <div className="task-detail-field">
+                <dt>Implementer</dt>
+                <dd className="task-detail-read-only">
+                  {activeConnector?.name ?? (value.executionProfile?.serviceId || 'Basic (no Connector)')}
+                </dd>
+              </div>
+            </dl>
+          </div>
+        ) : (
+          <div className="task-create-rail-fields">
+            <div className="task-detail-ai-field">
+              <label>Shepherd
+                <Select
+                  aria-label="Shepherd"
+                  value={value.shepherdHandle}
+                  disabled={isLocked('roles.shepherd') || isPlaceholder(value.shepherdHandle)}
+                  onChange={event => onChange({ ...value, shepherdHandle: event.target.value })}
+                >
+                  <option value="">Unassigned</option>
+                  {blueprintPrincipals.map(principal => (
+                    <option key={principal.id} value={principal.handle}>
+                      {principalDisplayLabel(principal, principal.id)} (@{principal.handle})
+                    </option>
+                  ))}
+                  {value.shepherdHandle && !blueprintPrincipals.some(p => p.handle === value.shepherdHandle) && (
+                    <option value={value.shepherdHandle}>
+                      {PLACEHOLDER_RE.test(value.shepherdHandle) ? `Parameter ${value.shepherdHandle}` : `@${value.shepherdHandle}`}
+                    </option>
+                  )}
+                </Select>
+              </label>
+              {renderFieldExtras('roles.shepherd')}
+            </div>
+            <div className="task-detail-ai-field">
+              <label>Verifier
+                <Select
+                  aria-label="Verifier"
+                  value={blueprintVerifierSelectValue}
+                  disabled={isLocked('roles.verifier') || isPlaceholder(value.verifierHandle)}
+                  onChange={event => {
+                    const next = event.target.value;
+                    if (next === VERIFICATION_NONE_SENTINEL) {
+                      onChange({ ...value, verificationNone: true, verifierHandle: '' });
+                    } else {
+                      onChange({ ...value, verificationNone: false, verifierHandle: next });
+                    }
+                  }}
+                >
+                  <option value="">Unassigned</option>
+                  {blueprintPrincipals.map(principal => (
+                    <option key={principal.id} value={principal.handle}>
+                      {principalDisplayLabel(principal, principal.id)} (@{principal.handle})
+                    </option>
+                  ))}
+                  {value.verifierHandle && !blueprintPrincipals.some(p => p.handle === value.verifierHandle) && (
+                    <option value={value.verifierHandle}>
+                      {PLACEHOLDER_RE.test(value.verifierHandle) ? `Parameter ${value.verifierHandle}` : `@${value.verifierHandle}`}
+                    </option>
+                  )}
+                  <option value={VERIFICATION_NONE_SENTINEL}>No verification (finish completes Task)</option>
+                </Select>
+              </label>
+              {renderFieldExtras('roles.verifier')}
+            </div>
+            <div className="task-detail-ai-field">
+              <label>Implementer
+                <Select
+                  aria-label="Implementer"
+                  value={value.implementerServiceName}
+                  disabled={isLocked('defaults.executionProfile.service') || isPlaceholder(value.implementerServiceName)}
+                  onChange={event => {
+                    const serviceName = event.target.value;
+                    if (serviceName === value.implementerServiceName) return;
+                    if (!serviceName) {
+                      onChange({
+                        ...value,
+                        implementerServiceName: '',
+                        executionProfile: null,
+                      });
+                      return;
+                    }
+                    const matched = connectors.find(c => c.name === serviceName || c.slug === serviceName);
+                    onChange({
+                      ...value,
+                      implementerServiceName: serviceName,
+                      executionProfile: {
+                        serviceId: matched?.id ?? serviceName,
+                        ...(matched?.currentDescriptorVersion != null ? { descriptorVersion: matched.currentDescriptorVersion } : {}),
+                        options: {},
+                      },
+                    });
+                  }}
+                >
+                  <option value="">Basic (no Connector)</option>
+                  {connectors.map(connector => (
+                    <option key={connector.id} value={connector.name}>{connector.name}</option>
+                  ))}
+                  {value.implementerServiceName && !connectors.some(c => c.name === value.implementerServiceName) && (
+                    <option value={value.implementerServiceName}>
+                      {PLACEHOLDER_RE.test(value.implementerServiceName)
+                        ? `Parameter ${value.implementerServiceName}`
+                        : value.implementerServiceName}
+                    </option>
+                  )}
+                </Select>
+              </label>
+              {renderFieldExtras('defaults.executionProfile.service')}
+            </div>
+          </div>
+        )}
+      </section>
+    ),
+    execution: (
+      <section className="task-detail-rail-group">
+        <h3>Execution</h3>
+        <div className="task-create-rail-fields">
+          {(mode === 'task' || (hasConnector && !isPlaceholder(value.implementerServiceName))) && (
+            <ExecutionProfileEditor
+              value={value.executionProfile}
+              onChange={executionProfile => onChange({ ...value, executionProfile })}
+              connectors={connectors}
+              connectorsLoading={options.connectorsLoading}
+              connectorsError={options.connectorsError}
+              descriptor={options.descriptor}
+              descriptorLoading={options.descriptorLoading}
+              descriptorError={options.descriptorError}
+              hideServiceSelect={mode === 'blueprint'}
+              disabled={isLocked('defaults.executionProfile')}
+              renderOptionAdornment={
+                mode === 'blueprint' && fieldAdornment
+                  ? (optionKey, paramKey) =>
+                      fieldAdornment(
+                        paramKey
+                          ? `defaults.executionProfile.parameters.${optionKey}.${paramKey}`
+                          : `defaults.executionProfile.options.${optionKey}`,
+                      )
+                  : undefined
+              }
+            />
+          )}
+          {mode === 'task' && (
+            <AccessVehiclePicker
+              phaseId={value.phaseId || null}
+              assigned={Boolean(value.executionProfile?.serviceId)}
+              value={value.executionWarrantId}
+              onChange={executionWarrantId => onChange({ ...value, executionWarrantId })}
+              suggestions={options.warrantSuggestions}
+              loading={options.warrantSuggestionsLoading}
+              unavailable={options.warrantSuggestionsUnavailable}
+            />
+          )}
+          {!hasConnector && (
+            <>
+              <div className="task-detail-ai-field">
+                <label>Personality (optional)
+                  <PersonalitySelect
+                    personalities={personalities}
+                    value={value.personalityId}
+                    valueKey={mode === 'blueprint' ? 'slug' : 'id'}
+                    disabled={isLocked('defaults.personality') || isPlaceholder(value.personalityId)}
+                    onChange={personalityId => onChange({ ...value, personalityId })}
+                  />
+                </label>
+                {renderFieldExtras('defaults.personality')}
+              </div>
+              <div className="task-detail-ai-field">
+                <label>Model
+                  <ModelInput
+                    value={value.model}
+                    disabled={isLocked('defaults.model') || isPlaceholder(value.model)}
+                    onChange={model => onChange({ ...value, model })}
+                  />
+                </label>
+                {renderFieldExtras('defaults.model')}
+              </div>
+              <div className="task-detail-ai-field">
+                <label>Thinking
+                  <ThinkingSelect
+                    value={value.thinking}
+                    disabled={isLocked('thinking') || isPlaceholder(value.thinking)}
+                    onChange={thinking => onChange({ ...value, thinking })}
+                  />
+                </label>
+                {renderFieldExtras('thinking')}
+              </div>
+            </>
+          )}
+        </div>
+      </section>
+    ),
+    ...(mode === 'blueprint' ? {
+      'dates-counters': (
+        <section className="task-detail-rail-group">
+          <h3>Retries</h3>
+          <div className="task-create-rail-fields">
+            <div className="task-detail-ai-field">
+              <label htmlFor="task-blueprint-max-retries">Max retries</label>
+              <input
+                id="task-blueprint-max-retries"
+                type={isPlaceholder(value.maxRetries) ? 'text' : 'number'}
+                min={1}
+                max={10}
+                placeholder="3"
+                value={value.maxRetries ?? ''}
+                disabled={isLocked('defaults.maxRetries') || isPlaceholder(value.maxRetries)}
+                onChange={event => {
+                  const raw = event.target.value;
+                  if (raw === '') {
+                    onChange({ ...value, maxRetries: undefined });
+                    return;
+                  }
+                  const num = Number(raw);
+                  onChange({
+                    ...value,
+                    maxRetries: Number.isFinite(num) ? Math.min(10, Math.max(1, Math.round(num))) : 3,
+                  });
+                }}
+              />
+              {renderFieldExtras('defaults.maxRetries')}
+            </div>
+          </div>
+        </section>
+      ),
+    } : {}),
+  };
+
+  return (
+    <>
+      <header className="task-detail-page-header" aria-label={mode === 'blueprint' ? 'Blueprint Task' : 'New Task'}>
+        {backLink}
+        <div className="task-detail-heading">
+          <h1 className="sr-only">{mode === 'blueprint' ? 'Blueprint Task' : 'New Task'}</h1>
+          <div className="task-detail-title-editor">
+            <label htmlFor="task-create-title" className="sr-only">Title</label>
+            <input
+              id="task-create-title"
+              ref={titleRef}
+              value={value.title}
+              disabled={isLocked('title') || isPlaceholder(value.title)}
+              placeholder="Task title"
+              onChange={event => onChange({ ...value, title: event.target.value })}
+            />
+            {renderFieldExtras('title')}
+          </div>
+        </div>
+        <div className="task-detail-page-header-controls">
+          <div className="task-detail-ai-field">
+            <label>Status
+              <StatusSelect
+                value={value.status}
+                includeArchived={false}
+                allowedStatuses={mode === 'blueprint' ? BLUEPRINT_STATUS_OPTIONS : undefined}
+                disabled={isLocked('status')}
+                onChange={status => onChange({ ...value, status })}
+              />
+            </label>
+            {renderFieldExtras('status')}
+          </div>
+          <div className="task-detail-ai-field">
+            <label>Priority
+              <PrioritySelect
+                value={value.priority}
+                disabled={isLocked('priority') || isPlaceholder(value.priority)}
+                onChange={priority => onChange({ ...value, priority })}
+              />
+            </label>
+            {renderFieldExtras('priority')}
+          </div>
+          {headerActions}
+        </div>
+        {mode === 'task' && value.status === 'stuck' ? (
+          <label className="task-create-blocked">Stuck reason
+            <input
+              aria-label="Stuck reason"
+              value={value.blockedReason}
+              onChange={event => onChange({ ...value, blockedReason: event.target.value })}
+            />
+          </label>
+        ) : null}
+        {formError ? <p className="task-detail-inline-error" role="alert">{formError}</p> : null}
+      </header>
+      <div className="task-detail-layout" data-create-mode="true">
+        <aside className="task-detail-left-rail" aria-labelledby="task-create-details-heading">
+          <h2 id="task-create-details-heading" className="task-create-details-heading">Details</h2>
+          {taskDetailSectionsFor('left-rail').map(descriptor => (
+            <div key={descriptor.id}>{descriptor.render({} as Task, { sections: railSections })}</div>
+          ))}
+        </aside>
+        <div className="task-detail-work" role="region" id="task-detail-work" aria-label={mode === 'blueprint' ? 'Blueprint Task content' : 'New Task content'}>
+          {taskDetailSectionsFor('content').map(descriptor => (
+            <div key={descriptor.id}>{descriptor.render({} as Task, { sections: contentSections })}</div>
+          ))}
+        </div>
+      </div>
+    </>
+  );
+}

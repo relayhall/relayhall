@@ -26,7 +26,7 @@ describe('Blueprint semantic census production controls',()=>{
  test('D8 reader whole production corpus excludes postcommit Blueprint bodies',()=>{
   expect(corpus.length).toBeGreaterThan(200);
   for(const file of ['services/ProjectService.ts','services/PhaseService.ts','services/TaskManagerDB.ts','services/ReportManager.ts','utils/blueprintProvenance.ts','routes/blueprints.ts'])expect(corpus.some(unit=>unit.name===file)).toBe(true);
-  expect(frontend.some(unit=>unit.name==='frontend/src/components/projects/ProjectDetailModal.tsx')).toBe(true);
+  expect(frontend.some(unit=>unit.name==='frontend/src/components/projects/ProjectDetailView.tsx')).toBe(true);
   expect(frontend.length).toBeGreaterThan(100);
   expect(detachedReaderFindings([...corpus,...frontend])).toEqual([]);
  });

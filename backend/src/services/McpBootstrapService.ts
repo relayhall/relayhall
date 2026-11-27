@@ -88,7 +88,20 @@ export async function isBootstrapLive(credentialId: string): Promise<boolean> {
       WHERE credential_id = $1 AND expires_at > now()`,
     [credentialId],
   );
-  return result.rowCount === 1;
+  if (result.rowCount === 1) return true;
+  const obo = await pool.query(
+    `SELECT source_credential_id FROM gateway_obo_credentials
+      WHERE credential_id = $1 LIMIT 1`,
+    [credentialId],
+  );
+  const sourceCredentialId = obo.rows?.[0]?.source_credential_id;
+  if (!sourceCredentialId) return false;
+  const sourceResult = await pool.query(
+    `SELECT 1 FROM mcp_bootstrap_records
+      WHERE credential_id = $1 AND expires_at > now()`,
+    [String(sourceCredentialId)],
+  );
+  return sourceResult.rowCount === 1;
 }
 
 /**

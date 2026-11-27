@@ -55,6 +55,10 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
   // dashboard; no MCP tool composes them.
   { pattern: /^\/notifications(\/|$)/, transport: 'any' },
   { pattern: /^\/telemetry(\/|$)/, transport: 'any' },
+  // Connector holds (E492): the own-chain read is served over REST and
+  // composed by the one MCP read tool; the set, clear and release writes
+  // refuse every bearer in the handler, whatever its transport pin.
+  { pattern: /^\/connector-holds(\/|$)/, transport: 'any' },
   // E462 slice S3: read by the local connector over REST; no MCP tool composes it.
   { pattern: /^\/connectors(\/|$)/, transport: 'any' },
   { pattern: /^\/metrics$/, transport: 'any' },
@@ -83,6 +87,8 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
   // would be a false statement about a route REST serves.
   { pattern: /^\/knowledge-sources(\/|$)/, transport: 'any' },
   { pattern: /^\/knowledge-contents(\/|$)/, transport: 'any' },
+  // Knowledge views slice S4: the note list, REST twin of relayhall_knowledge_note_list.
+  { pattern: /^\/knowledge-notes(\/|$)/, transport: 'any' },
   { pattern: /^\/knowledge-queries(\/|$)/, transport: 'any' },
   // RB-11 Governor v0: the three write verbs — REST twins of three MCP tools.
   { pattern: /^\/knowledge-writes(\/|$)/, transport: 'any' },
@@ -94,6 +100,27 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
   // handler refuses every bearer anyway, whatever its transport pin, and no
   // MCP tool names it.
   { pattern: /^\/knowledge-source-registrations(\/|$)/, transport: 'any' },
+  // F14-3a (E497): the Knowledge page's Sources tab reads. Classified like the
+  // registration family: their handlers refuse every bearer whatever the
+  // transport pin, and no MCP tool names them.
+  { pattern: /^\/knowledge-source-administration(\/|$)/, transport: 'any' },
+  { pattern: /^\/knowledge-source-status(\/|$)/, transport: 'any' },
+  // F14-3b (E548): the Access tab read, served to sessions and to rh_ bearers
+  // (at most the owner view) over REST and MCP alike
+  // (relayhall_knowledge_access_get), so 'any'.
+  { pattern: /^\/knowledge-source-access(\/|$)/, transport: 'any' },
+  // F14-3c (E537): the status panel's recorded figures, served to sessions and
+  // to rh_ bearers (their own rows) over REST and MCP alike, so 'any'.
+  { pattern: /^\/knowledge-source-statistics(\/|$)/, transport: 'any' },
+  // KV-S8: Second Brain content and digestion statistics per source over REST and MCP.
+  { pattern: /^\/knowledge-source-content-statistics(\/|$)/, transport: 'any' },
+  // Repository map, slice RM-1 (E538): the record family, served to sessions and
+  // to rh_ bearers over REST (and, from RM-5, the MCP tools that dispatch
+  // through it), so 'any'.
+  { pattern: /^\/knowledge-repositories(\/|$)/, transport: 'any' },
+  // CodeMap v2, slice RM-1b (E961(b)): the CodeMap reads of a repository record,
+  // served to sessions and rh_ bearers alike (MCP tools from RM-6), so 'any'.
+  { pattern: /^\/code-map(\/|$)/, transport: 'any' },
   { pattern: /^\/grants(\/|$)/, transport: 'any' },
   { pattern: /^\/groups(\/|$)/, transport: 'any' },
   // RH-LENSES-a (card 74e02a05) -- the remote-group catalog. 'any', like
@@ -113,6 +140,8 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
   // AZ-A12 build 6 (card 1e56dbef): the Access Explorer read model, served
   // over REST to the dashboard; no MCP tool reads it.
   { pattern: /^\/access-explorer(\/|$)/, transport: 'any' },
+  { pattern: /^\/access-map(\/|$)/, transport: 'any' },
+  { pattern: /^\/object-access(\/|$)/, transport: 'any' },
   { pattern: /^\/warrants(\/|$)/, transport: 'any' },
   { pattern: /^\/approvals(\/|$)/, transport: 'any' },
   { pattern: /^\/delegation(\/|$)/, transport: 'any' },
@@ -121,7 +150,15 @@ const ROUTE_TRANSPORT_CLASSES: Array<{ pattern: RegExp; transport: TransportClas
   { pattern: /^\/models(\/|$)/, transport: 'any' },
   { pattern: /^\/litellm(\/|$)/, transport: 'any' },
   { pattern: /^\/sessions(\/|$)/, transport: 'any' },
+  { pattern: /^\/gateway(\/|$)/, transport: 'any' },
+  { pattern: /^\/identity-links(\/|$)/, transport: 'any' },
   { pattern: /^\/reports(\/|$)/, transport: 'any' },
+  // CLI step-up (E560, CS-2): the hand-off routes on the public /auth mount.
+  // The requester credential is accepted through the one rh_ path with the
+  // REST stamp, so a credential pinned to `mcp` is refused TRANSPORT_MISMATCH
+  // there as everywhere; 'any' like every REST-served family. No MCP tool
+  // names it (design section 10).
+  { pattern: /^\/auth\/cli-handoffs(\/|$)/, transport: 'any' },
   // The board's in-process MCP endpoint. The ONLY family declared `mcp`.
   { pattern: /^\/mcp(\/|$)/, transport: 'mcp' },
 ];

@@ -67,7 +67,7 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
     // `audit:read` route rule; four more ways for it to narrow, because a
     // ledger a person can only page through newest-first is not one they can
     // answer a question with.
-    'actionPrefix', 'outcome', 'since', 'until',
+    'actionPrefix', 'outcome', 'since', 'until', 'viaGateway',
   ]);
   const unknown = Object.keys(req.query).find((key) => !allowed.has(key));
   if (unknown) {
@@ -86,6 +86,7 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
   const outcome = req.query.outcome as string | undefined;
   const since = req.query.since as string | undefined;
   const until = req.query.until as string | undefined;
+  const viaGateway = typeof req.query.viaGateway === 'string' && req.query.viaGateway.trim() ? req.query.viaGateway.trim() : undefined;
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
     sendApiError(res, 400, 'INVALID_QUERY_VALUE', 'limit must be an integer from 1 to 200');
     return;
@@ -96,6 +97,10 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
   }
   if (actorPrincipalId && !UUID.test(actorPrincipalId)) {
     sendApiError(res, 400, 'INVALID_QUERY_VALUE', 'actorPrincipalId must be a Principal UUID');
+    return;
+  }
+  if (viaGateway && viaGateway !== 'any' && !UUID.test(viaGateway) && !/^[a-z0-9][a-z0-9-_]{1,62}$/.test(viaGateway)) {
+    sendApiError(res, 400, 'INVALID_QUERY_VALUE', 'viaGateway must be "any", a gateway UUID, or a gateway slug');
     return;
   }
   if (action && !ACTION.test(action)) {
@@ -137,6 +142,7 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
     actorPrincipalId,
     resourceType: req.query.resourceType as string | undefined,
     resourceId: req.query.resourceId as string | undefined,
+    ...(viaGateway ? { viaGateway } : {}),
   });
   res.json({ success: true, ...result, retention: 'indefinite', purgeAvailable: false });
 });

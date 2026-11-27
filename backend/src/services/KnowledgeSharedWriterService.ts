@@ -96,10 +96,27 @@ export interface SharedWriterAdministrationEntry extends SharedWriterEntry {
   origin: 'direct' | 'approval';
 }
 
+export interface SharedWriterGroupEntry {
+  groupId: string;
+  label: string;
+}
+
+export interface SharedWriterGroupAdministrationEntry extends SharedWriterGroupEntry {
+  active: boolean;
+  memberCount: number;
+  addedBy: { id: string; label: string } | null;
+  addedAt: string;
+  reason: string;
+  expiresAt: string | null;
+  approvalId: string | null;
+  origin: 'direct' | 'approval';
+}
+
 export interface SharedWriterChangeResult {
   source: SharedWriterSource;
   scope: typeof SHARED_WRITER_SCOPE;
-  accountId: string;
+  accountId?: string;
+  groupId?: string;
   before: string[];
   after: string[];
   auditId: string;
@@ -186,6 +203,14 @@ async function membership(queryable: Queryable, sourceId: string): Promise<strin
   return rows.rows.map((row) => String(row.account_id));
 }
 
+/** The Group ids on one list, sorted. */
+async function groupMembership(queryable: Queryable, sourceId: string): Promise<string[]> {
+  const rows = await queryable.query(
+    `SELECT group_id FROM knowledge_public_group_writers
+      WHERE source_id = $1 AND scope = $2 ORDER BY group_id`, [sourceId, SHARED_WRITER_SCOPE]);
+  return rows.rows.map((row) => String(row.group_id));
+}
+
 async function lockList(queryable: Queryable, sourceId: string): Promise<void> {
   await queryable.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`knowledge-shared-writers:${sourceId}`]);
 }
@@ -201,26 +226,51 @@ async function expireRowsLocked(client: Queryable, source: { id: string }): Prom
     `DELETE FROM knowledge_shared_writers
       WHERE source_id = $1 AND scope = $2 AND expires_at IS NOT NULL AND expires_at <= now()
       RETURNING account_id, expires_at`, [source.id, SHARED_WRITER_SCOPE]);
-  if (!removed.rows.length) return [];
-  const remaining = await membership(client, source.id);
-  const gone = removed.rows
-    .map((row) => ({ accountId: String(row.account_id), expiresAt: new Date(row.expires_at).toISOString() }))
-    .sort((a, b) => a.accountId.localeCompare(b.accountId));
-  // Replayed in id order, so each row's before/after is the list one step at a time.
-  let current = [...remaining, ...gone.map((row) => row.accountId)].sort();
   const out: ExpiredRemoval[] = [];
-  for (const row of gone) {
-    const before = current;
-    const after = current.filter((id) => id !== row.accountId);
-    await auditService.record({
-      action: SHARED_WRITER_AUDIT_ACTIONS.expire,
-      actor: SHARED_WRITER_SYSTEM_ACTOR,
-      resourceType: SHARED_WRITER_AUDIT_RESOURCE_TYPE,
-      resourceId: row.accountId,
-      metadata: { source: source.id, scope: SHARED_WRITER_SCOPE, accountId: row.accountId, before, after, expiresAt: row.expiresAt },
-    }, client);
-    out.push({ accountId: row.accountId, before, after, expiresAt: row.expiresAt });
-    current = after;
+  if (removed.rows.length) {
+    const remaining = await membership(client, source.id);
+    const gone = removed.rows
+      .map((row) => ({ accountId: String(row.account_id), expiresAt: new Date(row.expires_at).toISOString() }))
+      .sort((a, b) => a.accountId.localeCompare(b.accountId));
+    // Replayed in id order, so each row's before/after is the list one step at a time.
+    let current = [...remaining, ...gone.map((row) => row.accountId)].sort();
+    for (const row of gone) {
+      const before = current;
+      const after = current.filter((id) => id !== row.accountId);
+      await auditService.record({
+        action: SHARED_WRITER_AUDIT_ACTIONS.expire,
+        actor: SHARED_WRITER_SYSTEM_ACTOR,
+        resourceType: SHARED_WRITER_AUDIT_RESOURCE_TYPE,
+        resourceId: row.accountId,
+        metadata: { source: source.id, scope: SHARED_WRITER_SCOPE, accountId: row.accountId, before, after, expiresAt: row.expiresAt },
+      }, client);
+      out.push({ accountId: row.accountId, before, after, expiresAt: row.expiresAt });
+      current = after;
+    }
+  }
+  const removedGroups = await client.query(
+    `DELETE FROM knowledge_public_group_writers
+      WHERE source_id = $1 AND scope = $2 AND expires_at IS NOT NULL AND expires_at <= now()
+      RETURNING group_id, expires_at`, [source.id, SHARED_WRITER_SCOPE]);
+  if (removedGroups.rows.length) {
+    const remainingGroups = await groupMembership(client, source.id);
+    const goneGroups = removedGroups.rows
+      .map((row) => ({ groupId: String(row.group_id), expiresAt: new Date(row.expires_at).toISOString() }))
+      .sort((a, b) => a.groupId.localeCompare(b.groupId));
+    let currentGroups = [...remainingGroups, ...goneGroups.map((row) => row.groupId)].sort();
+    for (const row of goneGroups) {
+      const before = currentGroups;
+      const after = currentGroups.filter((id) => id !== row.groupId);
+      await auditService.record({
+        action: SHARED_WRITER_AUDIT_ACTIONS.expire,
+        actor: SHARED_WRITER_SYSTEM_ACTOR,
+        resourceType: SHARED_WRITER_AUDIT_RESOURCE_TYPE,
+        resourceId: row.groupId,
+        metadata: { source: source.id, scope: SHARED_WRITER_SCOPE, groupId: row.groupId, before, after, expiresAt: row.expiresAt },
+      }, client);
+      out.push({ accountId: row.groupId, before, after, expiresAt: row.expiresAt });
+      currentGroups = after;
+    }
   }
   return out;
 }
@@ -246,7 +296,11 @@ export class KnowledgeSharedWriterService {
    */
   async list(
     source: SharedWriterSource, viewerAccountId: string | null, queryable: Queryable = pool,
-  ): Promise<{ writers: SharedWriterAdministrationEntry[]; youCanWrite: boolean }> {
+  ): Promise<{
+    writers: SharedWriterAdministrationEntry[];
+    groupWriters: SharedWriterGroupAdministrationEntry[];
+    youCanWrite: boolean;
+  }> {
     const rows = await queryable.query(
       `SELECT w.account_id, w.added_at, w.reason, w.expires_at, w.approval_id, w.added_by,
               p.handle, p.display_name, p.status,
@@ -268,18 +322,66 @@ export class KnowledgeSharedWriterService {
       approvalId: row.approval_id ? String(row.approval_id) : null,
       origin: row.approval_id ? 'approval' : 'direct',
     }));
-    const youCanWrite = viewerAccountId !== null
+
+    const groupRows = await queryable.query(
+      `SELECT gw.group_id, gw.added_at, gw.reason, gw.expires_at, gw.approval_id, gw.added_by,
+              g.name AS group_name, gp.status,
+              a.handle AS added_by_handle, a.display_name AS added_by_display_name,
+              (SELECT COUNT(*)::int
+                 FROM group_members gm
+                 JOIN principals mp ON mp.id = gm.account_principal_id
+                WHERE gm.group_id = gw.group_id
+                  AND mp.kind = 'human'
+                  AND mp.status = 'active'
+                  AND mp.parent_principal_id IS NULL) AS member_count
+         FROM knowledge_public_group_writers gw
+         JOIN groups g ON g.id = gw.group_id
+         JOIN principals gp ON gp.id = gw.group_id
+         LEFT JOIN principals a ON a.id = gw.added_by
+        WHERE gw.source_id = $1 AND gw.scope = $2
+          AND (gw.expires_at IS NULL OR gw.expires_at > now())
+        ORDER BY gw.added_at, gw.group_id`, [source.id, SHARED_WRITER_SCOPE]);
+    const groupWriters: SharedWriterGroupAdministrationEntry[] = groupRows.rows.map((row) => ({
+      groupId: String(row.group_id),
+      label: String(row.group_name ?? row.group_id),
+      active: row.status === 'active',
+      memberCount: Number(row.member_count ?? 0),
+      addedBy: row.added_by ? { id: String(row.added_by), label: labelOf(row.added_by_display_name, row.added_by_handle) } : null,
+      addedAt: new Date(row.added_at).toISOString(),
+      reason: String(row.reason),
+      expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+      approvalId: row.approval_id ? String(row.approval_id) : null,
+      origin: row.approval_id ? 'approval' : 'direct',
+    }));
+
+    let youCanWrite = viewerAccountId !== null
       && writers.some((writer) => writer.accountId === viewerAccountId && writer.active);
-    return { writers, youCanWrite };
+    if (!youCanWrite && viewerAccountId !== null && groupWriters.some((gw) => gw.active)) {
+      const viaGroup = await queryable.query(
+        `SELECT 1
+           FROM knowledge_public_group_writers gw
+           JOIN principals gp ON gp.id = gw.group_id AND gp.kind = 'group' AND gp.status = 'active'
+           JOIN group_members gm ON gm.group_id = gw.group_id AND gm.account_principal_id = $2::uuid
+           JOIN principals ap ON ap.id = gm.account_principal_id
+          WHERE gw.source_id = $1 AND gw.scope = $3
+            AND (gw.expires_at IS NULL OR gw.expires_at > now())
+            AND ap.kind = 'human' AND ap.status = 'active' AND ap.parent_principal_id IS NULL
+          LIMIT 1`,
+        [source.id, viewerAccountId, SHARED_WRITER_SCOPE],
+      );
+      youCanWrite = viaGroup.rows.length > 0;
+    }
+    return { writers, groupWriters, youCanWrite };
   }
 
   /**
-   * ADD or REMOVE one Account. The caller has already decided standing (the
-   * route's gate); everything else is decided here, in one transaction.
+   * ADD or REMOVE one Account or Group (`GQ3 A`). The caller has already decided
+   * standing (the route's gate); everything else is decided here, in one transaction.
    */
   async change(kind: SharedWriterChangeKind, input: {
     source: unknown;
-    accountId: unknown;
+    accountId?: unknown;
+    groupId?: unknown;
     reason: unknown;
     expiresAt?: unknown;
     stepUpToken: unknown;
@@ -288,6 +390,131 @@ export class KnowledgeSharedWriterService {
     standing: 'root' | 'administrator';
   }): Promise<SharedWriterChangeResult> {
     const auditAction = SHARED_WRITER_AUDIT_ACTIONS[kind];
+    const hasAccountInput = input.accountId !== undefined && input.accountId !== null && input.accountId !== '';
+    const hasGroupInput = input.groupId !== undefined && input.groupId !== null && input.groupId !== '';
+    if (hasAccountInput && hasGroupInput) {
+      throw new SharedWriterError(
+        400,
+        'SHARED_WRITER_INVALID',
+        'Specify either accountId or groupId, not both',
+        'accountId',
+      );
+    }
+    if (input.groupId !== undefined && !hasAccountInput) {
+      const groupId = canonicalAccountId(input.groupId);
+      if (!groupId) {
+        throw new SharedWriterError(400, 'SHARED_WRITER_INVALID', 'groupId must be a Group id (a UUID)', 'groupId');
+      }
+      const reason = validateSharedWriterReason(input.reason);
+      const expiresAt = kind === 'add' ? validateSharedWriterExpiry(input.expiresAt) : null;
+      if (kind === 'remove' && input.expiresAt !== undefined) {
+        throw new SharedWriterError(400, 'SHARED_WRITER_INVALID', 'expiresAt applies to an add only', 'expiresAt');
+      }
+
+      const client = await pool.connect();
+      const expired: Array<ExpiredRemoval & { sourceSlug: string }> = [];
+      let sourceForAudit: string | null = null;
+      try {
+        await client.query('BEGIN');
+        const source = await resolveSharedWriterSource(client, input.source);
+        sourceForAudit = source.id;
+        await lockList(client, source.id);
+        for (const row of await expireRowsLocked(client, source)) expired.push({ ...row, sourceSlug: source.slug });
+        const before = await groupMembership(client, source.id);
+        const listed = before.includes(groupId);
+
+        if (kind === 'add') {
+          const target = await client.query(
+            'SELECT id, kind, status FROM principals WHERE id = $1', [groupId]);
+          const row = target.rows[0];
+          if (!row || row.kind !== 'group') {
+            throw new SharedWriterError(404, 'SHARED_WRITER_GROUP_NOT_FOUND', 'No such Group', 'groupId');
+          }
+          if (row.status !== 'active') {
+            throw new SharedWriterError(
+              422,
+              'SHARED_WRITER_GROUP_INACTIVE',
+              'A public-area writer Group must be active',
+              'groupId',
+            );
+          }
+          if (listed) {
+            throw new SharedWriterError(
+              409,
+              'SHARED_WRITER_ALREADY_LISTED',
+              'This Group is already on the shared-area writer list',
+              'groupId',
+            );
+          }
+        } else if (!listed) {
+          const target = await client.query(
+            'SELECT id, kind FROM principals WHERE id = $1', [groupId]);
+          const row = target.rows[0];
+          if (!row || row.kind !== 'group') {
+            throw new SharedWriterError(404, 'SHARED_WRITER_GROUP_NOT_FOUND', 'No such Group', 'groupId');
+          }
+          throw new SharedWriterError(
+            404,
+            'SHARED_WRITER_NOT_LISTED',
+            'This Group is not on the shared-area writer list',
+            'groupId',
+          );
+        }
+
+        const stepUp = await stepUpService.consume(client, {
+          token: typeof input.stepUpToken === 'string' ? input.stepUpToken : '',
+          principalId: input.principalId,
+          action: SHARED_WRITER_STEP_UP_ACTIONS[kind],
+          targetId: groupId,
+        });
+
+        if (kind === 'add') {
+          await client.query(
+            `INSERT INTO knowledge_public_group_writers (source_id, scope, group_id, added_by, reason, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [source.id, SHARED_WRITER_SCOPE, groupId, input.principalId, reason, expiresAt]);
+        } else {
+          await client.query(
+            'DELETE FROM knowledge_public_group_writers WHERE source_id = $1 AND scope = $2 AND group_id = $3',
+            [source.id, SHARED_WRITER_SCOPE, groupId]);
+        }
+        const after = await groupMembership(client, source.id);
+        const audit = await auditService.record({
+          action: auditAction,
+          actor: input.actor,
+          resourceType: SHARED_WRITER_AUDIT_RESOURCE_TYPE,
+          resourceId: groupId,
+          metadata: {
+            source: source.id, scope: SHARED_WRITER_SCOPE, groupId, before, after, reason,
+            stepUpTokenId: stepUp.tokenId, stepUpMethod: stepUp.method, standing: input.standing,
+            ...(kind === 'add' ? { expiresAt } : {}),
+          },
+        }, client);
+        await client.query('COMMIT');
+
+        for (const row of expired) notifyChange(row.accountId, 'expired', row.sourceSlug, SHARED_WRITER_SYSTEM_ACTOR.handle);
+        notifyChange(groupId, kind === 'add' ? 'added' : 'removed', source.slug, input.actor.handle);
+        return { source, scope: SHARED_WRITER_SCOPE, groupId, before, after, auditId: audit.id, expiresAt };
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        const code = error instanceof SharedWriterError ? error.code
+          : (error as { code?: unknown })?.code === 'STEP_UP_REQUIRED' ? 'STEP_UP_REQUIRED' : null;
+        if (code) {
+          await auditService.record({
+            action: auditAction,
+            actor: input.actor,
+            outcome: 'denied',
+            resourceType: SHARED_WRITER_AUDIT_RESOURCE_TYPE,
+            resourceId: groupId,
+            metadata: { refusal: code, source: sourceForAudit, scope: SHARED_WRITER_SCOPE, groupId, standing: input.standing },
+          }).catch(() => undefined);
+        }
+        throw error;
+      } finally {
+        client.release();
+      }
+    }
+
     const accountId = canonicalAccountId(input.accountId);
     if (!accountId) throw new SharedWriterError(400, 'SHARED_WRITER_INVALID', 'accountId must be an Account id (a UUID)', 'accountId');
     const reason = validateSharedWriterReason(input.reason);
@@ -450,16 +677,141 @@ export class KnowledgeSharedWriterService {
   }
 
   /**
+   * THE REMOVE OF AN APPROVED CHANGE REQUEST (T2a extension to knowledge.shared_writer,
+   * act KS2), in the caller's transaction: locks the source's writer list, expires
+   * any past-due rows, checks the account is still listed, deletes the row, and
+   * records one `knowledge.shared_writer.remove` audit row carrying the decision ledger.
+   */
+  async removeApprovedDecisionWithin(
+    client: Queryable,
+    input: {
+      source: SharedWriterSource;
+      accountId: string;
+      reason: string;
+      approvalId: string;
+      deciderPrincipalId: string;
+      actor: AuditActor;
+      standing: 'root' | 'administrator';
+      evidence: DecisionEvidence;
+    },
+  ): Promise<{
+    source: SharedWriterSource;
+    scope: string;
+    accountId: string;
+    before: string[];
+    after: string[];
+    auditId: string;
+    notify: () => void;
+  }> {
+    await assertDecisionEvidence(client, input.evidence);
+    const accountId = canonicalAccountId(input.accountId);
+    if (!accountId) throw new SharedWriterError(400, 'SHARED_WRITER_INVALID', 'accountId must be an Account id (a UUID)', 'accountId');
+    const reason = validateSharedWriterReason(input.reason);
+    await lockList(client, input.source.id);
+    const expired = await expireRowsLocked(client, input.source);
+    const before = await membership(client, input.source.id);
+    if (!before.includes(accountId)) {
+      throw new SharedWriterError(404, 'SHARED_WRITER_NOT_LISTED', 'This Account is not on the shared-area writer list', 'accountId');
+    }
+    await client.query(
+      'DELETE FROM knowledge_shared_writers WHERE source_id = $1 AND scope = $2 AND account_id = $3',
+      [input.source.id, SHARED_WRITER_SCOPE, accountId],
+    );
+    const after = await membership(client, input.source.id);
+    const audit = await auditService.record({
+      action: SHARED_WRITER_AUDIT_ACTIONS.remove,
+      actor: input.actor,
+      resourceType: SHARED_WRITER_AUDIT_RESOURCE_TYPE,
+      resourceId: accountId,
+      metadata: {
+        source: input.source.id,
+        scope: SHARED_WRITER_SCOPE,
+        accountId,
+        before,
+        after,
+        reason,
+        approvalId: input.approvalId,
+        kind: 'change',
+        standing: input.standing,
+        stepUpTokenId: input.evidence.tokenId,
+        stepUpMethod: input.evidence.method,
+        evidence: 'approval.decide',
+      },
+    }, client);
+    return {
+      source: input.source,
+      scope: SHARED_WRITER_SCOPE,
+      accountId,
+      before,
+      after,
+      auditId: audit.id,
+      notify: () => {
+        for (const entry of expired) notifyChange(entry.accountId, 'expired', input.source.slug, SHARED_WRITER_SYSTEM_ACTOR.handle);
+        notifyChange(accountId, 'removed', input.source.slug, input.actor.handle);
+      },
+    };
+  }
+
+  /**
+   * THE REVERT OF AN APPROVED CHANGE REQUEST (E325 section 7.4; card 9ce0b0b0
+   * T2 S6), in the caller's transaction: the row the decision added carries the
+   * request's expiry as its own, so at the request's revert date it is an
+   * expired row and leaves exactly as the expiry sweep removes one (under the
+   * list's lock, one `system` audit row each); a row decided "until this task
+   * ends" whose task reached its terminal first is removed by its approval, one
+   * `system` remove row. No other row is removed. Returns what left and the
+   * notices to send once the caller commits.
+   */
+  async removeApprovedWithin(client: Queryable, approvalId: string): Promise<{ removed: string[]; notify: () => void }> {
+    const row = (await client.query(
+      `SELECT w.source_id, s.slug FROM knowledge_shared_writers w JOIN services s ON s.id = w.source_id
+        WHERE w.approval_id = $1 LIMIT 1`, [approvalId])).rows[0];
+    if (!row) return { removed: [], notify: () => undefined };
+    const source = { id: String(row.source_id), slug: String(row.slug) };
+    await lockList(client, source.id);
+    const removed = await expireRowsLocked(client, source);
+    // A row decided "until this task ends" leaves at the task's terminal before
+    // its expiry: removed by its approval, one `system` remove row, nothing else.
+    const early: Array<{ accountId: string; before: string[]; after: string[] }> = [];
+    const before = await membership(client, source.id);
+    const left = await client.query(
+      `DELETE FROM knowledge_shared_writers WHERE source_id = $1 AND scope = $2 AND approval_id = $3 RETURNING account_id`,
+      [source.id, SHARED_WRITER_SCOPE, approvalId]);
+    if (left.rows.length > 0) {
+      const after = await membership(client, source.id);
+      for (const gone of left.rows) {
+        const accountId = String(gone.account_id);
+        early.push({ accountId, before, after });
+        await auditService.record({
+          action: SHARED_WRITER_AUDIT_ACTIONS.remove, actor: SHARED_WRITER_SYSTEM_ACTOR,
+          resourceType: SHARED_WRITER_AUDIT_RESOURCE_TYPE, resourceId: accountId,
+          metadata: { source: source.id, scope: SHARED_WRITER_SCOPE, accountId, before, after, approvalId, kind: 'change', reason: 'TASK_TERMINAL' },
+        }, client);
+      }
+    }
+    return {
+      removed: [...removed.map((entry) => entry.accountId), ...early.map((entry) => entry.accountId)],
+      notify: () => {
+        for (const entry of removed) notifyChange(entry.accountId, 'expired', source.slug, SHARED_WRITER_SYSTEM_ACTOR.handle);
+        for (const entry of early) notifyChange(entry.accountId, 'removed', source.slug, SHARED_WRITER_SYSTEM_ACTOR.handle);
+      },
+    };
+  }
+
+  /**
    * The expiry sweep (E298 Q5): remove every row whose expiry has passed, one
    * transaction per list, each removal audited as actor `system` and noticed.
    * Run by the server's 60-second lifecycle sweep. Returns the rows removed.
    */
   async sweepExpired(): Promise<number> {
     const due = await pool.query(
-      `SELECT DISTINCT w.source_id, s.slug FROM knowledge_shared_writers w
-         JOIN services s ON s.id = w.source_id
-        WHERE w.expires_at IS NOT NULL AND w.expires_at <= now()
-        ORDER BY w.source_id`);
+      `SELECT DISTINCT expired.source_id, s.slug FROM (
+         SELECT source_id FROM knowledge_shared_writers WHERE expires_at IS NOT NULL AND expires_at <= now()
+         UNION
+         SELECT source_id FROM knowledge_public_group_writers WHERE expires_at IS NOT NULL AND expires_at <= now()
+       ) expired
+       JOIN services s ON s.id = expired.source_id
+       ORDER BY expired.source_id`);
     let total = 0;
     for (const row of due.rows) {
       const source = { id: String(row.source_id), slug: String(row.slug) };

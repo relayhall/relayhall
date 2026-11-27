@@ -171,6 +171,16 @@ jobs:
         run: python3 scripts/test-frontend-test-shard-gate.py
       - name: Validate shell scripts
         run: bash -n setup.sh backend/entrypoint.sh database/backup.sh database/restore.sh scripts/test-deployment-safety.sh scripts/publish-to-github.sh scripts/test-publish-gate.sh scripts/configure-github-repository.sh scripts/test-github-config.sh
+      # A drill script that does not parse runs nothing: scripts/mobile-overflow-census.mjs
+      # carried raw newlines inside a string literal and was only found by hand.
+      # `node --check` parses every scripts/*.mjs without running it, and the
+      # step fails closed when the glob matches nothing.
+      - name: Validate node scripts
+        run: |
+          set -- scripts/*.mjs
+          test -f "$1" || { echo 'no scripts/*.mjs found'; exit 1; }
+          for f in "$@"; do node --check "$f" || exit 1; done
+          echo "node --check passed for $# scripts"
       - name: Validate secret-scan preprocessor
         run: python3 scripts/prepare-secret-scan-inputs.py --help >/dev/null
       # Same comparison the publication gate makes, but in under a second and
@@ -188,6 +198,14 @@ jobs:
         run: python3 scripts/test-first-install.py
       - name: Prove the fresh-install test itself
         run: python3 scripts/test-first-install.py --self-proof
+      # A Windows clone (core.autocrlf=true) checked the shell scripts and
+      # entrypoints out as CRLF and the stack failed on first start.
+      # .gitattributes pins LF; this clones the committed tree the way that
+      # user does and reads the bytes, with a negative control and mutants.
+      - name: Keep every file LF in a core.autocrlf=true clone
+        run: python3 scripts/test-line-endings.py
+      - name: Prove the line-endings gate itself
+        run: python3 scripts/test-line-endings.py --self-proof
       - name: Test publication failure boundaries
         run: scripts/test-publish-gate.sh
       - name: Test GitHub configuration contract

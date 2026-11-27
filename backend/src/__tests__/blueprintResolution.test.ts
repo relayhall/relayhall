@@ -1,6 +1,6 @@
 jest.mock('../db/connection',()=>({pool:{query:jest.fn()}}));
-jest.mock('../services/AuthorizationService',()=>({authorizationService:{authorizeRoute:jest.fn(),authorizeResource:jest.fn()}}));
-jest.mock('../services/AuthorizationRepository',()=>({authorizationRepository:{listScope:jest.fn(),authorizedIds:jest.fn()}}));
+jest.mock('../services/AuthorizationService',()=>({...jest.requireActual('../services/AuthorizationService'),authorizationService:{authorizeRoute:jest.fn(),authorizeResource:jest.fn(),sqlCondition:jest.fn()}}));
+jest.mock('../services/AuthorizationRepository',()=>({authorizationRepository:{listScope:jest.fn(),authorizedIds:jest.fn(),sqlResource:jest.fn()}}));
 import { pool } from '../db/connection';
 import { authorizationService } from '../services/AuthorizationService';
 import { authorizationRepository } from '../services/AuthorizationRepository';
@@ -21,6 +21,34 @@ describe('Blueprint canonical role admission',()=>{
  test('the ordinary Shepherd object decision remains necessary regardless of target Principal kind',async()=>{
   (authorizationService.authorizeResource as jest.Mock).mockReturnValue({allowed:false});const context=new BlueprintResolutionService(()=>[]).context(caller,{mode:'new-project'});await context.resolve('principal','reviewer');
   expect(await context.authorize({operation:'task.roles',scope:'tasks:write',localKey:'gate',principalIds:['service-principal']})).toBe(false);
+ });
+});
+
+describe('Blueprint new-Project preview: the prospective Project the creating transaction writes (owner ruling E679)',()=>{
+ const delegated={...identity,principalId:'connector',delegation:{links:[{principalId:'connector',kind:'service'},{principalId:'account',kind:'human'}]}} as any;
+ const as=(actor:any):BlueprintCreationCaller=>({...caller,actor});
+ const target={mode:'new-project' as const,projectId:'project'};
+ beforeEach(()=>{jest.clearAllMocks();(authorizationService.authorizeRoute as jest.Mock).mockReturnValue({allowed:true});(authorizationRepository.sqlResource as jest.Mock).mockReturnValue({resource:{}});(authorizationService.sqlCondition as jest.Mock).mockReturnValue({sql:'caller_may_read($4)',params:['cap']});});
+ const answers=(rows:Record<string,any[]>)=>(pool.query as jest.Mock).mockImplementation(async(sql:string)=>({rows:Object.entries(rows).find(([text])=>sql.includes(text))?.[1]??[]}));
+ test('a delegated caller evaluates the pair and its Account as the prospective owner',async()=>{
+  answers({"kind='human'":[{id:'account'}],'WITH grants':[{id:'project'}]});
+  expect(await new BlueprintResolutionService(()=>[]).context(as(delegated),target).authorize({operation:'project.read',scope:'projects:read',resourceId:'project'})).toBe(true);
+  const [sql,params]=(pool.query as jest.Mock).mock.calls.find(([text])=>text.includes('WITH grants'));
+  expect(params).toEqual(['project','account','account','cap']);expect(sql).toContain('$3::uuid AS owner_principal_id');expect(sql).toContain("ARRAY['read','write']");
+  expect(authorizationService.sqlCondition).toHaveBeenCalledWith(delegated,'read',{},4);
+ });
+ test('a chain that does not end in an eligible human Account evaluates with no owner',async()=>{
+  answers({'WITH grants':[]});
+  expect(await new BlueprintResolutionService(()=>[]).context(as(delegated),target).authorize({operation:'project.read',scope:'projects:read',resourceId:'project'})).toBe(false);
+  expect((pool.query as jest.Mock).mock.calls.find(([text])=>text.includes('WITH grants'))[1][2]).toBeNull();
+ });
+ test.each([[{status:'active',legacy_identity:false},true],[{status:'disabled',legacy_identity:false},false],[{status:'active',legacy_identity:true},false]])('project.create follows the creator chain: %j',async(row,allowed)=>{
+  answers({legacy_identity:[{id:'caller',...row}]});
+  expect(await new BlueprintResolutionService(()=>[]).context(caller,target).authorize({operation:'project.create',scope:'projects:write',resourceId:'project'})).toBe(allowed);
+ });
+ test('project.create refuses a chain with a missing link',async()=>{
+  answers({legacy_identity:[{id:'connector',status:'active',legacy_identity:false}]});
+  expect(await new BlueprintResolutionService(()=>[]).context(as(delegated),target).authorize({operation:'project.create',scope:'projects:write',resourceId:'project'})).toBe(false);
  });
 });
 

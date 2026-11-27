@@ -81,6 +81,7 @@ DECIDERS = 'backend/src/services/ApprovalHubService.ts'
 REVIEW = 'backend/src/services/TaskReviewAttemptService.ts'
 TASKS = 'backend/src/services/TaskManagerDB.ts'
 PHASES = 'backend/src/services/PhaseService.ts'
+EFFECTS = 'backend/src/services/TaskTerminalEffects.ts'
 
 # The tests each control must turn red, by title (assertionResults[].title).
 INERT = 'GRANTEE_INERT: an explicit delegated grantee (the Connector itself) is inert'
@@ -167,11 +168,16 @@ CONTROLS = [
      '        if (row.task_id === null) await reapAccessRequestsAtTerminal(client, {\n'
      "          type: 'task', id: String(row.task_id), to: 'completed', via: 'recordVerdict',",
      {VERDICT}),
-    ('clause 12a: the terminal PATCH (updateTask) does not revoke', TASKS,
-     '        await reapAccessRequestsAtTerminal(client, {\n'
-     "          type: 'task', id, to: String(updates.status) as 'completed' | 'archived', via: 'updateTask',\n"
-     '        }, vehicleAuditActor);\n',
-     '',
+    # The PATCH's reap runs in the shared terminal helper (TaskTerminalEffects;
+    # E462 S4b): withdraw it for the updateTask caller alone, so the vehicle
+    # detach and a finish-completed Task's reap stay.
+    ('clause 12a: the terminal PATCH (updateTask) does not revoke', EFFECTS,
+     '  await reapAccessRequestsAtTerminal(client, {\n'
+     "    type: 'task', id: input.taskId, to: input.to, via: input.via,\n"
+     '  }, input.actor);\n',
+     "  if (input.via !== 'updateTask') await reapAccessRequestsAtTerminal(client, {\n"
+     "    type: 'task', id: input.taskId, to: input.to, via: input.via,\n"
+     '  }, input.actor);\n',
      {PATCH, HANDOVER, REQUESTER_VIEW}),
     ('clause 12a phase arm (E43 Q3): phase completed does not revoke', PHASES,
      "        await reapAccessRequestsAtTerminal(client, { type: 'phase', id, to: 'completed', via: 'phase.update' },\n"

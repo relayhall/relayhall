@@ -62,3 +62,25 @@ export function verifierAgentEligibleSql(taskId: string, principal: string): str
         AND va_a.id NOT IN ${guardedPrincipalsSql(taskId)})`;
 }
 
+/**
+ * The `verifier-agent` arm as the authorization predicate renders it, for a
+ * Task id column such as `t.id` (card 9b761f09): the SAME rule as
+ * `verifierAgentEligibleSql`, decided ONCE per statement instead of once per
+ * Task row.
+ *
+ * `verifierAgentEligibleSql(T, P)` requires `va_a.id = P` and
+ * `va_a.bound_task_id = T`, and `principals.id` is the primary key, so it can
+ * hold only for T = P's own bound Task, and there it holds exactly when
+ * `verifierAgentEligibleSql(bound, P)` does. The rendering below asks that
+ * once: the subquery no longer reads the outer row, so PostgreSQL evaluates it
+ * one time (a hashed subplan) rather than costing a recursive G(Task) per row
+ * of the board, which is what pushed the predicate past `jit_above_cost`. A
+ * principal with no row or no bound Task yields an empty set, never NULL, so
+ * the arm is FALSE, as before.
+ */
+export function verifierAgentArmSql(taskId: string, principal: string): string {
+  return `${taskId} IN (SELECT va_x.bound_task_id FROM principals va_x
+     WHERE va_x.id = ${principal} AND va_x.bound_task_id IS NOT NULL
+       AND ${verifierAgentEligibleSql('va_x.bound_task_id', principal)})`;
+}
+

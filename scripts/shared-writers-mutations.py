@@ -87,6 +87,11 @@ X_ACTIVE = X + 'only ACTIVE exported human Accounts are emitted: a disabled, a s
 X_CAP = X + 'the writer-list read cap: 10000 rows are carried, 10001 refuse the whole snapshot'
 P_READ = P + 'MCP: relayhall_knowledge_shared_writers_list reads the list through the ingress, with youCanWrite for the caller'
 P_NO_WRITE = P + 'MCP: no tool reaches the writer-list changes'
+# 6d4c6162 (K0/K3/K4/K5): the Group writer case also reads the list through the
+# one MCP read tool (it asserts the tool answers without an error), so a read
+# tool composed as a POST reddens it too, at that assertion.
+P_GROUP = P + ('GQ3: supports Group public-area writers (knowledge_public_group_writers), expands active human members into '
+               'snapshotElement and youCanWrite, and surfaces groupWriters over REST and MCP')
 C4_READ_ONLY = 'what stays out of the agent plane reaches the shared-area writer list only to READ it (card 549cc51f, E310)'
 
 # (name, file, anchor, replacement, the exact set of tests that must fail)
@@ -128,7 +133,7 @@ CONTROLS = [
     ('compose the write path from an MCP tool', REGISTRY,
      "board(ctx, { method: 'GET', path: '/knowledge-shared-writers'",
      "board(ctx, { method: 'POST', path: '/knowledge-shared-writers'",
-     {C4_READ_ONLY, P_READ, P_NO_WRITE}),
+     {C4_READ_ONLY, P_READ, P_NO_WRITE, P_GROUP}),
 ]
 
 IGNORED = ('.git', 'graphify-out', 'node_modules', 'dist', 'coverage', '__pycache__', '.pytest_cache')

@@ -14,7 +14,7 @@
  *      of its declared arguments holds a UUID;
  *  (b) THE CLOSED ERROR CODES, from the error's class and HTTP status only;
  *  (c) NO ARGUMENT IS EVER STORED: a call carrying secret-looking arguments
- *      produces a row with exactly the eleven declared columns, none of which
+ *      produces a row with exactly the twelve declared columns, none of which
  *      holds any of them, and the warning a failed write logs holds none
  *      either — even when the driver's error text echoes them;
  *  (d) THE BOUND: queuing never waits, never throws, and at most
@@ -203,7 +203,7 @@ function harness(options: { live?: boolean; none?: boolean; derived?: boolean; a
 }
 
 describe('(c) no argument, argument name or message ever reaches a row or a log line', () => {
-  it('a call carrying secret-looking arguments yields exactly the eleven columns, none holding them', async () => {
+  it('a call carrying secret-looking arguments yields exactly the twelve columns, none holding them', async () => {
     const h = harness();
     const args = {
       task: TASK, content: SECRETS[0], idempotencyKey: SECRETS[1], title: SECRETS[2],
@@ -214,7 +214,7 @@ describe('(c) no argument, argument name or message ever reaches a row or a log 
     expect(h.actions).toHaveLength(1);
     const row = h.actions[0]!;
     expect(Object.keys(row).sort()).toEqual([
-      'account_id', 'agent_id', 'connector_id', 'duration_ms', 'error_code', 'observed_at', 'outcome',
+      'account_id', 'agent_id', 'board_write', 'connector_id', 'duration_ms', 'error_code', 'observed_at', 'outcome',
       'session_ref', 'target_id', 'target_type', 'tool_name',
     ]);
     const serialized = JSON.stringify(row);
@@ -228,6 +228,8 @@ describe('(c) no argument, argument name or message ever reaches a row or a log 
       connector_id: CONNECTOR, account_id: ACCOUNT, agent_id: null,
       tool_name: 'relayhall_task_stream_append', target_type: 'task', target_id: TASK,
       outcome: 'ok', error_code: null, duration_ms: 13, observed_at: NOW,
+      // No board write was counted for this call (card 62fc7bef).
+      board_write: false,
     });
   });
 
@@ -240,7 +242,7 @@ describe('(c) no argument, argument name or message ever reaches a row or a log 
     expect(JSON.stringify(h.actions[0])).not.toContain(SECRETS[2]);
   });
 
-  it('the INSERT names its eleven columns and binds exactly the row values, nothing else', async () => {
+  it('the INSERT names its twelve columns and binds exactly the row values, nothing else', async () => {
     const sent: Array<{ text: string; values: unknown[]; query_timeout?: number }> = [];
     const log = new McpActionLog({ query: async (config) => { sent.push(config); return {}; } });
     const row = buildMcpActionRow({
@@ -250,11 +252,26 @@ describe('(c) no argument, argument name or message ever reaches a row or a log 
     await log.enqueue(row);
     expect(sent).toHaveLength(1);
     expect(sent[0].text).toBe(MCP_ACTION_LOG_INSERT_SQL);
-    expect(sent[0].values).toEqual([REF, CONNECTOR, ACCOUNT, null, 'relayhall_task_get', 'task', TASK, 'ok', null, 5, NOW]);
+    expect(sent[0].values).toEqual([REF, CONNECTOR, ACCOUNT, null, 'relayhall_task_get', 'task', TASK, 'ok', null, 5, NOW, false]);
     expect(sent[0].query_timeout).toBe(MCP_ACTION_LOG_WRITE_TIMEOUT_MS);
     const columns = /\(([^)]*)\)\s*VALUES/.exec(MCP_ACTION_LOG_INSERT_SQL)![1].split(',').map((c) => c.trim());
     expect(columns).toEqual(['session_ref', 'connector_id', 'account_id', 'agent_id', 'tool_name', 'target_type',
-      'target_id', 'outcome', 'error_code', 'duration_ms', 'observed_at']);
+      'target_id', 'outcome', 'error_code', 'duration_ms', 'observed_at', 'board_write']);
+  });
+
+  it('board_write (card 62fc7bef) is TRUE only for a change tool whose call counted a board write', async () => {
+    const settle = async (tool: string, args: Record<string, unknown>, boardWrites?: number): Promise<unknown> => {
+      const h = harness();
+      const observation = await h.telemetry.observe(tool, args, async () => CALLER);
+      await observation.settle(true, { errorCode: null, durationMs: 1, ...(boardWrites === undefined ? {} : { boardWrites }) });
+      return (h.actions[0] as { board_write?: unknown } | null)?.board_write;
+    };
+    expect(await settle('relayhall_task_stream_append', { task: TASK }, 1)).toBe(true);
+    expect(await settle('relayhall_task_stream_append', { task: TASK }, 0)).toBe(false);
+    expect(await settle('relayhall_task_stream_append', { task: TASK })).toBe(false);
+    // A read and the bootstrap verb are never board writes, whatever was counted.
+    expect(await settle('relayhall_task_get', { task: TASK }, 3)).toBe(false);
+    expect(await settle('relayhall_brief_compile', { taskId: TASK }, 3)).toBe(false);
   });
 
   it('a failed write logs a secret-free warning, even when the driver error echoes the values', async () => {

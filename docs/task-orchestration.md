@@ -57,6 +57,8 @@ A create or edit body that carries any of the four is refused with
 6. A separate Verifier/orchestrator run gathers independent evidence and records findings.
 7. The orchestrator or human decides the final next action based on the Verifier outcome.
 
+The bootstrap packs say who files new work. A Worker does not create Tasks: leftovers, nice-to-haves and findings go in a "Leftovers" section of its own Report, and the human or Orchestrator coordinating the board files them. This is guidance. It changes no route, scope or Grant, so a principal holding `tasks:write` keeps the authority it was given.
+
 ## Role separation: implementation vs QA
 
 RelayHall should not rely on a subagent to self-certify its own work as the final acceptance signal. Use these roles deliberately:

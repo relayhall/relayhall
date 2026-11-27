@@ -19,8 +19,12 @@ describe('dedicated Task archive MCP surface', () => {
       .rejects.toThrow('16–128');
     await expect(single.handler({ task: id, reason: '  ', idempotencyKey: 'archive-fixture-token-2' }, ctx))
       .rejects.toThrow('non-empty string');
-    await expect(bulk.handler({ taskIds: [] }, ctx)).rejects.toThrow('1–200');
-    await expect(bulk.handler({ taskIds: Array(201).fill(id) }, ctx)).rejects.toThrow('1–200');
-    await expect(bulk.handler({ taskIds: [id, 'short'] }, ctx)).rejects.toThrow('taskIds[1]');
+    const idempotencyKey = 'archive-bulk-fixture-token';
+    // Card 2bc7b303 (E960 item 3): the key is required and read first.
+    await expect(bulk.handler({ taskIds: [id] }, ctx)).rejects.toThrow('idempotencyKey');
+    await expect(bulk.handler({ taskIds: [id], idempotencyKey: 'short' }, ctx)).rejects.toThrow('16–128');
+    await expect(bulk.handler({ taskIds: [], idempotencyKey }, ctx)).rejects.toThrow('1–200');
+    await expect(bulk.handler({ taskIds: Array(201).fill(id), idempotencyKey }, ctx)).rejects.toThrow('1–200');
+    await expect(bulk.handler({ taskIds: [id, 'short'], idempotencyKey }, ctx)).rejects.toThrow('taskIds[1]');
   });
 });

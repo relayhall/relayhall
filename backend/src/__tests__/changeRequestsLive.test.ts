@@ -58,6 +58,7 @@ import http from 'http';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { setAsideRowsOnlyLaterMigrationsAdmit } from './support/migrationReplay';
 
 const TEST_DB_URL = process.env.RELAYHALL_TEST_DB_URL;
 if (!TEST_DB_URL) {
@@ -100,11 +101,46 @@ const {
 const { insertGroupRow } = require('./support/groupRows');
 const mcpRoutes = require('../mcp/httpRoute').default;
 const { MCP_ROUTE_PATH } = require('../mcp/httpRoute');
+const { changeRequestService } = require('../services/ChangeRequestService');
+const { approvalService } = require('../services/ApprovalService');
+const jwt = require('jsonwebtoken');
 
 jest.setTimeout(240_000);
 
 const MIGRATIONS = path.join(__dirname, '..', 'migrations');
 const FILE_158 = path.join(MIGRATIONS, '158_universal_change_requests.sql');
+// Migration 176 (slice KA-2, owner ruling E612) restates ONE of 158's names,
+// approvals_target_type_check, with two target types appended. The oracle
+// below replays every migration that restates one of 158's names, in order,
+// so "re-applies and changes nothing" is measured against the composed schema.
+const FILE_176 = path.join(MIGRATIONS, '176_knowledge_source_change_targets.sql');
+// KA-4 part C: 177 restates, by name, 098's status CHECK and 158's
+// approvals_lifecycle_stamps, enforce_approval_one_way and
+// approval_events_action_check (each with the fulfilled state added).
+const FILE_177 = path.join(MIGRATIONS, '177_knowledge_source_request_notice.sql');
+// Repository map RM-1 (E538): 178 restates approvals_target_type_check by name
+// with the three knowledge-repository targets appended.
+const FILE_178 = path.join(MIGRATIONS, '178_knowledge_repositories.sql');
+// KA-3: 179 restates approvals_target_type_check again by name: 178's list with one type appended.
+const FILE_179 = path.join(MIGRATIONS, '179_knowledge_source_configuration_target.sql');
+const FILE_180 = path.join(MIGRATIONS, '180_main_s1_tranche1_targets.sql');
+const FILE_182 = path.join(MIGRATIONS, '182_main_t2a_task_targets.sql');
+const FILE_183 = path.join(MIGRATIONS, '183_main_t2b_registry_targets.sql');
+const FILE_184 = path.join(MIGRATIONS, '184_main_t3a_identity_targets.sql');
+const FILE_185 = path.join(MIGRATIONS, '185_main_t3b_config_targets.sql');
+const FILE_186 = path.join(MIGRATIONS, '186_main_t3c_rest_targets.sql');
+const FILE_187 = path.join(MIGRATIONS, '187_main_t3d_e716_targets.sql');
+const FILE_189 = path.join(MIGRATIONS, '189_knowledge_note_erase_target.sql');
+// DD-7 (card 7caff884): 190 restates 189's vocabulary plus knowledge.document_erase; it is now the newest.
+const FILE_190 = path.join(MIGRATIONS, '190_knowledge_document_erase_target.sql');
+const FILE_198 = path.join(MIGRATIONS, '198_connector_object_cap_target.sql');
+const FILE_200 = path.join(MIGRATIONS, '200_gateway_change_targets.sql');
+// CodeMap v2 RM-1b (E961(b)): 202 restates 200's vocabulary plus knowledge.repository_rebuild; it is now the newest.
+const FILE_202 = path.join(MIGRATIONS, '202_codemap_cq2_cq3_contract.sql');
+/** The file whose text is the LIVE definition of each object 158 restated and a later migration restated again. */
+const LATEST_TEXT: Readonly<Record<string, string>> = {
+  approvals_lifecycle_stamps: FILE_177, enforce_approval_one_way: FILE_177,
+};
 const FILE_148 = path.join(MIGRATIONS, '148_authority_edit_in_place.sql');
 const FILE_145 = path.join(MIGRATIONS, '145_access_requests_credential_kind.sql');
 const REASON = 'Change-request drill: the run needs this access to finish its handover.';
@@ -228,6 +264,13 @@ async function events(id: string, action: string): Promise<any[]> {
 
 async function tokenConsumed(tokenId: string): Promise<boolean> {
   return (await pool.query('SELECT consumed_at FROM step_up_tokens WHERE id = $1', [tokenId])).rows[0]?.consumed_at != null;
+}
+
+/** The decision ledger an approval's approval.approved event carries. */
+async function approvedLedger(id: string): Promise<any> {
+  const rows = await events(id, 'approval.approved');
+  expect(rows).toHaveLength(1);
+  return parseJson(rows[0].metadata);
 }
 
 const exactRule = (type: string, ids: string[], verbs: string[]) => ({ resourceType: type, selectorForm: 'exact', selectorIds: ids, verbs });
@@ -367,6 +410,8 @@ const RESTATED_CONSTRAINTS = [
   ['approvals', 'approvals_kind_check'], ['approvals', 'approvals_kind_shape'], ['approvals', 'approvals_lifecycle_stamps'],
   ['approvals', 'approvals_change_columns_only'], ['approvals', 'approvals_target_type_check'],
   ['approval_events', 'approval_events_action_check'], ['grants', 'grants_approval_shape'],
+  // 177 (KA-4 part C) restates 098's status CHECK by name.
+  ['approvals', 'approvals_status_check'],
 ] as const;
 const RESTATED_FUNCTIONS = ['enforce_access_request_relation', 'enforce_approval_request_immutable', 'enforce_approval_one_way'];
 
@@ -389,14 +434,48 @@ async function catalogue(client: any): Promise<Record<string, string>> {
 
 /** Run `fn` on a client that has re-applied migration 158's text, then roll it all back.
  * The replay itself is an assertion: a file that no longer applies over the
- * rows this database holds is red here, by name, not as a crashed fixture. */
+ * rows this database holds is red here, by name, not as a crashed fixture.
+ * Migration 176 restates approvals_target_type_check after 158, so the replay
+ * is 158 then 176 (the composed schema), and, inside the same rolled-back
+ * transaction, a change row of a type only 176 admits (KA-2's knowledge-source
+ * targets, which another suite on this database may have written) is set
+ * aside first (setAsideRowsOnlyLaterMigrationsAdmit, the 157-replay class):
+ * 158's narrower CHECK could never validate it, by design. Migration 177
+ * (KA-4 part C) restates 158's stamps, one-way rule and ledger vocabulary with
+ * the fulfilled state, so the replay is 158, 176, then 177; an
+ * `approval.fulfilled` ledger row, which only 177 admits, is set aside the
+ * same way. Migration 178 (repository map RM-1) restates
+ * approvals_target_type_check once more, and migration 179 (KA-3) again, so
+ * the replay ends with 178 then 179; a row of a type only 178 or 179 admits
+ * is set aside the same way. */
 async function under158<T>(fn: (client: any) => Promise<T>): Promise<T | null> {
   return withClient(async (client) => {
     await client.query('BEGIN');
     try {
       let replay: string | null = null;
       try {
+        // The approval ledger is append-only (098's trigger): setting aside an
+        // `approval.fulfilled` row needs the trigger off, inside this rolled-back
+        // transaction only.
+        await client.query('ALTER TABLE approval_events DISABLE TRIGGER trg_approval_events_append_only');
+        await setAsideRowsOnlyLaterMigrationsAdmit(client, '158_universal_change_requests.sql');
         await client.query(fs.readFileSync(FILE_158, 'utf8'));
+        await client.query(fs.readFileSync(FILE_176, 'utf8'));
+        await client.query(fs.readFileSync(FILE_177, 'utf8'));
+        await client.query(fs.readFileSync(FILE_178, 'utf8'));
+        await client.query(fs.readFileSync(FILE_179, 'utf8'));
+        await client.query(fs.readFileSync(FILE_180, 'utf8'));
+        await client.query(fs.readFileSync(FILE_182, 'utf8'));
+        await client.query(fs.readFileSync(FILE_183, 'utf8'));
+        await client.query(fs.readFileSync(FILE_184, 'utf8'));
+        await client.query(fs.readFileSync(FILE_185, 'utf8'));
+        await client.query(fs.readFileSync(FILE_186, 'utf8'));
+        await client.query(fs.readFileSync(FILE_187, 'utf8'));
+        await client.query(fs.readFileSync(FILE_189, 'utf8'));
+        await client.query(fs.readFileSync(FILE_190, 'utf8'));
+        await client.query(fs.readFileSync(FILE_198, 'utf8'));
+        await client.query(fs.readFileSync(FILE_200, 'utf8'));
+        await client.query(fs.readFileSync(FILE_202, 'utf8'));
       } catch (e: any) {
         replay = String(e?.message ?? e);
       }
@@ -418,6 +497,13 @@ function checkBody(file: string, name: string): string {
   const end = text.indexOf('\n);', start);
   return text.slice(start + head.length, end);
 }
+
+/** The one conjunct 177 adds to 158's stamps (a fulfilled row is a decided register change with its link and no apply). */
+const FULFILLED_STAMP = `
+  AND (status <> 'fulfilled'
+    OR (kind = 'change' AND target_type = 'knowledge.source_register'
+        AND decided_at IS NOT NULL AND decided_by_principal_id IS NOT NULL
+        AND applied_at IS NULL AND applied_effect IS NOT NULL))`;
 
 /** A plpgsql function body as a migration file writes it. */
 function functionBody(file: string, name: string): string {
@@ -490,7 +576,10 @@ describe('(M) migration 158', () => {
         const live = async (name: string): Promise<string> => String((await client.query(
           `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = $1 AND conrelid = 'approvals'::regclass`, [name])).rows[0].def);
         expect(await live('approvals_kind_shape')).toBe(await deparse(checkBody(FILE_158, 'approvals_kind_shape'), 'probe_kind_shape'));
-        expect(await live('approvals_lifecycle_stamps')).toBe(await deparse(checkBody(FILE_158, 'approvals_lifecycle_stamps'), 'probe_stamps'));
+        // 177 restated the stamps by name (KA-4 part C): the live definition is 177's text.
+        expect(await live('approvals_lifecycle_stamps')).toBe(await deparse(checkBody(LATEST_TEXT.approvals_lifecycle_stamps, 'approvals_lifecycle_stamps'), 'probe_stamps'));
+        // ...and 177's is 158's with exactly the fulfilled conjunct added.
+        expect(checkBody(FILE_177, 'approvals_lifecycle_stamps').replace(FULFILLED_STAMP, '')).toBe(checkBody(FILE_158, 'approvals_lifecycle_stamps'));
         const legacy = await deparse(checkBody(FILE_145, 'approvals_kind_shape'), 'probe_145_shape');
         const conjunct = (def: string, kind: string): string => {
           const at = def.indexOf(`((kind <> '${kind}'::text) OR`);
@@ -507,7 +596,7 @@ describe('(M) migration 158', () => {
         expect(shape).toContain("WHEN 'change'::text THEN");
         for (const name of RESTATED_FUNCTIONS) {
           const prosrc = String((await client.query('SELECT prosrc FROM pg_proc WHERE proname = $1', [name])).rows[0].prosrc);
-          expect({ name, prosrc }).toEqual({ name, prosrc: functionBody(FILE_158, name) });
+          expect({ name, prosrc }).toEqual({ name, prosrc: functionBody(LATEST_TEXT[name] ?? FILE_158, name) });
         }
       } finally {
         await client.query('ROLLBACK');
@@ -633,8 +722,8 @@ describe('(F) filing on the bearer door, by tier', () => {
       [{ targetType: 'nothing.at.all', change: {} }, 422, 'TARGET_TYPE_UNKNOWN'],
       [{ targetType: 'credential.transport', change: {} }, 422, 'TARGET_NOT_REQUESTABLE'],
       // Slices S4 and S5 build the identity and object targets (card 9ce0b0b0):
-      // the not-yet-built oracle is re-anchored BY NAME on a T3 S7 target.
-      [{ targetType: 'group.member', change: {} }, 422, 'TARGET_NOT_AVAILABLE'],
+      // T3 S8 built the last IN type, so the not-yet-built oracle has no target left: a plugin target with no plugin named is refused by name.
+      [{ targetType: 'plugin.capability', change: {} }, 422, 'INVALID_ACCESS_REQUEST'],
       [{ targetType: 'grant.rows', granteePrincipalId: OWNER_CONN.principalId, change: rule }, 422, 'GRANTEE_INERT'],
       [{ targetType: 'grant.rows', granteePrincipalId: OTHER.principalId, change: { rules: [exactRule('task', [TASK_Y], ['admin'])] } }, 422, 'ADMIN_VERB_NOT_ADMISSIBLE'],
       [{ targetType: 'grant.rows', granteePrincipalId: OTHER.principalId, change: rule, reason: 'too short' }, 422, 'INVALID_REASON'],
@@ -1014,25 +1103,26 @@ describe('(D) deciding with ONE step-up and applying every S1 target', () => {
     expect([row.status, row.lapse_reason]).toEqual(['lapsed', 'TARGET_CHANGED']);
   });
 
-  it("D12: self-decision: the requester's own Account is refused SELF_DECISION_REFUSED without spending its step-up", async () => {
-    const record = await fileOk(OP_CONN, {
-      targetType: 'grant.rows', granteePrincipalId: OTHER.principalId, change: { rules: [exactRule('project', [P2], ['read'])] },
+  it("D12: self-decision: an administrator decides her own Connector's filing with ONE step-up, stamped a self-approval of case (a)", async () => {
+    const grantee = await person('d12-grantee', 'user');
+    const record = await fileOk(await connectorOf(OPERATOR.principalId), {
+      targetType: 'grant.rows', granteePrincipalId: grantee.principalId, change: { rules: [exactRule('project', [P2], ['read'])] },
     });
     const self = await decide(OPERATOR, record.id, 'approve');
-    expect([self.status, self.json?.code, self.json?.cases]).toEqual([403, 'SELF_DECISION_REFUSED', ['a']]);
-    expect(await tokenConsumed(self.tokenId)).toBe(false);
-    expect((await approvalRow(record.id)).status).toBe('pending');
-    await call(OP_CONN, 'POST', `/delegation/access-requests/${record.id}/withdraw`, {});
+    expect([self.status, self.json?.approval?.status, await tokenConsumed(self.tokenId)]).toEqual([200, 'approved', true]);
+    expect([(await approvalRow(record.id)).decider_standing, await approvedLedger(record.id)])
+      .toEqual(['administrator', expect.objectContaining({ selfApproved: true, selfCases: ['a'] })]);
   });
 
-  it('D13: self-decision: a member of the Group grantee is refused SELF_DECISION_REFUSED', async () => {
+  it('D13: self-decision: an administrator who is a member of the Group grantee decides it, stamped a self-approval of case (b)', async () => {
+    const group = await insertGroupRow(pool, { name: `ucr-d13-${tag()}` });
+    await pool.query(`INSERT INTO group_members (group_id, account_principal_id, source) VALUES ($1, $2, 'local')`, [group, OPERATOR2.principalId]);
     const record = await fileOk(ROOT_CONN, {
-      targetType: 'grant.rows', granteeType: 'group', granteePrincipalId: GROUP, change: { rules: [exactRule('project', [P2], ['read'])] },
+      targetType: 'grant.rows', granteeType: 'group', granteePrincipalId: group, change: { rules: [exactRule('project', [P2], ['read'])] },
     });
     const member = await decide(OPERATOR2, record.id, 'approve');
-    expect([member.status, member.json?.code, member.json?.cases]).toEqual([403, 'SELF_DECISION_REFUSED', ['b']]);
-    expect(await tokenConsumed(member.tokenId)).toBe(false);
-    await call(ROOT_CONN, 'POST', `/delegation/access-requests/${record.id}/withdraw`, {});
+    expect([member.status, member.json?.approval?.status, await tokenConsumed(member.tokenId)]).toEqual([200, 'approved', true]);
+    expect(await approvedLedger(record.id)).toMatchObject({ selfApproved: true, selfCases: ['b'] });
   });
 
   it('D14: KNOWLEDGE_NOT_EXPORTED is re-checked at decide: a selection that drops the subject after filing refuses the approval', async () => {
@@ -1080,12 +1170,12 @@ async function hubItem(who: Caller, id: string): Promise<any> {
   return answer.json.approvals.find((item: any) => item.id === id) ?? null;
 }
 
-/** Whether this session reads one approval: the hub list, the point read and the notification history agree. */
+/** Whether this session reads one approval: the hub list, the point read and the Timeline agree. */
 async function sees(who: Caller, id: string): Promise<boolean> {
   const listed = (await hubIds(who)).includes(id);
   const point = (await call(who, 'GET', `/approvals/${id}`)).status;
-  const notices = (await call(who, 'GET', '/tasks/notifications?who=all&type=approval')).json?.notifications ?? [];
-  const noticed = notices.some((n: any) => n.approvalId === id);
+  const notices = (await call(who, 'GET', '/notifications/timeline?scope=all&type=approval&limit=100')).json?.items ?? [];
+  const noticed = notices.some((n: any) => n.object?.id === id);
   expect({ id, listed, point: point === 200, noticed }).toEqual({ id, listed, point: listed, noticed: listed });
   return listed;
 }
@@ -1271,15 +1361,15 @@ describe('(S) standing, deciders and the hub (slice S2)', () => {
     await call(RC, 'POST', `/delegation/access-requests/${record.id}/withdraw`, {});
   });
 
-  it("S9: self-approval (c): the Account the target credential's holder lies under is refused", async () => {
+  it("S9: self-approval (c): the administrator Account the target credential's holder lies under decides it, stamped a self-approval", async () => {
     const target = await connectorOf(OPERATOR2.principalId, ['tasks:read']);
     const record = await fileOk(RC, { targetType: 'credential.scopes', targetId: target.credentialId, change: { scopes: ['tasks:read', 'reports:read'] } });
     const holder = await decide(OPERATOR2, record.id, 'approve');
-    expect([holder.status, holder.json?.code, holder.json?.cases]).toEqual([403, 'SELF_DECISION_REFUSED', ['c']]);
-    await call(RC, 'POST', `/delegation/access-requests/${record.id}/withdraw`, {});
+    expect([holder.status, holder.json?.approval?.status, await tokenConsumed(holder.tokenId)]).toEqual([200, 'approved', true]);
+    expect(await approvedLedger(record.id)).toMatchObject({ selfApproved: true, selfCases: ['c'] });
   });
 
-  it('S10: self-approval (d): an Account the approved change names is refused', async () => {
+  it('S10: self-approval (d): the administrator Account the approved change names decides it, stamped a self-approval', async () => {
     recordLifecycleSelection(lifecycleConfig(SOURCE, {
       accountIds: [OWNER.principalId, OTHER.principalId, MEMBER.principalId, OPERATOR2.principalId], projectIds: [P1, P2],
     }));
@@ -1287,8 +1377,8 @@ describe('(S) standing, deciders and the hub (slice S2)', () => {
       const record = await fileOk(RC, { targetType: 'knowledge.shared_writer', targetId: `${SOURCE.id}:organisation`,
         granteePrincipalId: OPERATOR2.principalId, change: {} });
       const named = await decide(OPERATOR2, record.id, 'approve');
-      expect([named.status, named.json?.code, named.json?.cases]).toEqual([403, 'SELF_DECISION_REFUSED', ['b', 'd']]);
-      await call(RC, 'POST', `/delegation/access-requests/${record.id}/withdraw`, {});
+      expect([named.status, named.json?.approval?.status, await tokenConsumed(named.tokenId)]).toEqual([200, 'approved', true]);
+      expect(await approvedLedger(record.id)).toMatchObject({ selfApproved: true, selfCases: ['b', 'd'] });
     } finally {
       recordLifecycleSelection(MAIN_CONFIG);
     }
@@ -1459,13 +1549,14 @@ describe('(S) standing, deciders and the hub (slice S2)', () => {
       expect({ where, decider: text.includes(ROOT.principalId), edges: /"relationships":[[{]|"edges"|"summary"/.test(text) })
         .toEqual({ where, decider: false, edges: false });
     }
-    // A bearer filing: its Connector's status read and its Account's session read alike.
+    // A bearer filing: its Connector's status read and its Account's session read alike (an
+    // ordinary Account's: an administrator's stored session reads its own filing as a decider).
     const S19T = await ownerTask(OWNER, `UCR S19 ${tag()}`, PX);
-    const filed = await fileOk(RC, { targetType: 'grant.rows', granteePrincipalId: MEMBER.principalId,
+    const filed = await fileOk(OWNER_CONN, { targetType: 'grant.rows', granteePrincipalId: MEMBER.principalId,
       change: { rules: [exactRule('task', [S19T], ['read'])] } });
     expect(await decide(ROOT2, filed.id, 'approve')).toMatchObject({ status: 200 });
-    const bearer = (await call(RC, 'GET', `/delegation/access-requests/${filed.id}`)).json;
-    const account = (await call(ROOT, 'GET', `/approvals/${filed.id}`)).json;
+    const bearer = (await call(OWNER_CONN, 'GET', `/delegation/access-requests/${filed.id}`)).json;
+    const account = (await call(OWNER, 'GET', `/approvals/${filed.id}`)).json;
     expect(account.decision.view).toBe('requester');
     for (const [where, body] of [['bearer status read', bearer], ['session read of a bearer filing', account]] as const) {
       const text = JSON.stringify(body);
@@ -1515,6 +1606,83 @@ describe('(S) standing, deciders and the hub (slice S2)', () => {
     expect([self.status, self.json?.code, self.json?.message]).toEqual([403, item.decisionRefusal.code, item.decisionRefusal.message]);
     expect(await tokenConsumed(self.tokenId)).toBe(false);
     await call(OWNER_CONN, 'POST', `/delegation/access-requests/${own.id}/withdraw`, {});
+  });
+
+  it("SA1: administrator self-approval: the hub, the point read and the list give the decider's view, and the decision's event and audit row are stamped selfApproved with the lifted cases", async () => {
+    const opConn = await connectorOf(OPERATOR.principalId);
+    const grantee = await person('sa1-grantee', 'user');
+    const record = await fileOk(opConn, { targetType: 'grant.rows', granteePrincipalId: grantee.principalId,
+      change: { rules: [exactRule('project', [PX], ['read'])] } });
+    const item = await hubItem(OPERATOR, record.id);
+    expect([item.view, item.decidable, item.decisionRefusal, item.selfCases]).toEqual(['decider', true, null, ['a']]);
+    const point = (await call(OPERATOR, 'GET', `/approvals/${record.id}`)).json?.decision;
+    expect([point?.view, point?.decidable, point?.selfCases]).toEqual(['decider', true, ['a']]);
+    const decided = await decide(OPERATOR, record.id, 'approve');
+    expect([decided.status, decided.json?.approval?.status, await tokenConsumed(decided.tokenId)]).toEqual([200, 'approved', true]);
+    expect(await approvedLedger(record.id)).toMatchObject({ selfApproved: true, selfCases: ['a'], deciderStanding: 'administrator' });
+    const audit = (await pool.query(`SELECT metadata FROM audit_events WHERE action = 'approval.approve' AND resource_id = $1`, [record.id])).rows;
+    expect(audit).toHaveLength(1);
+    expect(parseJson(audit[0].metadata)).toMatchObject({ selfApproved: true, selfCases: ['a'], approvalId: record.id });
+    // The raw list reads the viewer's standing: she is answered the decider's record, not the requester's cut.
+    const listed = ((await call(OPERATOR, 'GET', '/approvals?kind=change')).json?.approvals as any[]).find((entry) => entry.id === record.id);
+    expect([listed?.decidedByPrincipalId, Array.isArray(listed?.change?.spec?.diff?.relationships)]).toEqual([OPERATOR.principalId, true]);
+    // A decision that lifts no case carries no stamp.
+    const plain = await fileOk(opConn, { targetType: 'grant.rows', granteePrincipalId: grantee.principalId,
+      change: { rules: [exactRule('project', [P2], ['read'])] } });
+    expect((await hubItem(ROOT2, plain.id)).selfCases).toBeUndefined();
+    expect((await decide(ROOT2, plain.id, 'approve')).status).toBe(200);
+    const unstamped = await approvedLedger(plain.id);
+    expect([Object.prototype.hasOwnProperty.call(unstamped, 'selfApproved'), Object.prototype.hasOwnProperty.call(unstamped, 'selfCases')]).toEqual([false, false]);
+  });
+
+  it('SA2: the break-glass session is not exempt: its own filing is refused SELF_DECISION_REFUSED with the token unused; the same Account on a stored session decides it', async () => {
+    const handle = `ucr-glass-${tag()}`;
+    const glassId = String((await pool.query(
+      `INSERT INTO principals (kind, handle, display_name, status, role) VALUES ('human', $1, $1, 'active', 'orchestrator') RETURNING id`, [handle])).rows[0].id);
+    const glass: Caller = { label: 'break-glass', principalId: glassId,
+      headers: { Authorization: `Bearer ${jwt.sign({ v: 2, sub: glassId, handle, kind: 'human' }, process.env.JWT_SECRET, { expiresIn: '10m' })}` } };
+    const grantee = await person('sa2-grantee', 'user');
+    const record = await fileOk(await connectorOf(glassId), { targetType: 'grant.rows', granteePrincipalId: grantee.principalId,
+      change: { rules: [exactRule('project', [PX], ['read'])] } });
+    const item = await hubItem(glass, record.id);
+    expect([item.view, item.decidable, item.decisionRefusal?.code, item.selfCases]).toEqual(['requester', false, 'SELF_DECISION_REFUSED', undefined]);
+    const refused = await decide(glass, record.id, 'approve');
+    expect([refused.status, refused.json?.code, refused.json?.cases, await tokenConsumed(refused.tokenId)]).toEqual([403, 'SELF_DECISION_REFUSED', ['a'], false]);
+    expect((await approvalRow(record.id)).status).toBe('pending');
+    const stored = await sessionFor('glass-session', glassId);
+    const approved = await decide(stored, record.id, 'approve');
+    expect([approved.status, approved.json?.approval?.status]).toEqual([200, 'approved']);
+    expect(await approvedLedger(record.id)).toMatchObject({ selfApproved: true, selfCases: ['a'], deciderStanding: 'root' });
+  });
+
+  it('SA4: a bearer standing lifts nothing: the route refuses a bearer SESSION_ONLY, and the decider predicate itself keeps every case for a root bearer', async () => {
+    const conn = await connectorOf(ROOT.principalId);
+    const grantee = await person('sa4-grantee', 'user');
+    const record = await fileOk(conn, { targetType: 'grant.rows', granteePrincipalId: grantee.principalId,
+      change: { rules: [exactRule('project', [PX], ['read'])] } });
+    const stepUp = await stepUpService.mint(ROOT.principalId, 'approval.decide', record.id, 'password');
+    const door = await call(conn, 'POST', `/approvals/${record.id}/approve`, { stepUpToken: stepUp.token });
+    expect([door.status, door.json?.code]).toEqual([403, 'SESSION_ONLY']);
+    const asBearer = await changeRequestService.decidability(pool,
+      { principalId: ROOT.principalId, isRoot: true, administratorOk: true, authMethod: 'principal_api_key' }, await approvalService.get(record.id));
+    expect([asBearer.cases, asBearer.selfCases, asBearer.standing, asBearer.refusal?.code]).toEqual([['a'], [], null, 'SELF_DECISION_REFUSED']);
+    const asSession = await changeRequestService.decidability(pool,
+      { principalId: ROOT.principalId, isRoot: true, administratorOk: true, authMethod: 'session' }, await approvalService.get(record.id));
+    expect([asSession.cases, asSession.selfCases, asSession.standing]).toEqual([[], ['a'], 'root']);
+    await call(conn, 'POST', `/delegation/access-requests/${record.id}/withdraw`, {});
+  });
+
+  it("SA3: the standing arm still binds an administrator: an operator's own filing of a root-only target is refused APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR with the token unused; root decides it", async () => {
+    const grant = await grantService.create({ granteeId: OTHER.principalId, resourceType: 'project', resourceId: PX, verb: 'read', expiresAt: inDays(30) },
+      { handle: 'ucr-drill', authMethod: 'system' });
+    const record = await fileOk(await connectorOf(OPERATOR.principalId), { targetType: 'grant.revoke', targetId: grant.id, change: {} });
+    const item = await hubItem(OPERATOR, record.id);
+    expect([item.decidable, item.decisionRefusal?.code]).toEqual([false, 'APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR']);
+    const operator = await decide(OPERATOR, record.id, 'approve');
+    expect([operator.status, operator.json?.code, await tokenConsumed(operator.tokenId)]).toEqual([403, 'APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR', false]);
+    expect((await approvalRow(record.id)).status).toBe('pending');
+    const root = await decide(ROOT, record.id, 'approve');
+    expect([root.status, (await approvalRow(record.id)).decider_standing]).toEqual([200, 'root']);
   });
 
   it("S22: the hub's decidable and refusal answer what decide answers: a decider no longer live", async () => {
@@ -1602,11 +1770,14 @@ async function handleOf(principalId: string): Promise<string> {
   return String((await pool.query('SELECT handle FROM principals WHERE id = $1', [principalId])).rows[0].handle);
 }
 
-/** The approval rows of one approval in this session's history, oldest first. */
+/** The approval rows of one approval in this session's Timeline, oldest first. */
 async function historyOf(who: Caller, approvalId: string): Promise<any[]> {
-  const answer = await call(who, 'GET', '/tasks/notifications?who=all&type=approval&limit=100');
+  const answer = await call(who, 'GET', '/notifications/timeline?scope=all&type=approval&limit=100');
   expect(answer.status).toBe(200);
-  return (answer.json.notifications as any[]).filter((n) => n.approvalId === approvalId).reverse();
+  return (answer.json.items as any[])
+    .filter((n) => n.object?.id === approvalId)
+    .map((n) => ({ ...n, approvalId: n.object.id, approvalAction: n.detail?.action, actorHandle: n.actor?.handle ?? null }))
+    .reverse();
 }
 
 describe('(C) the surfaces for the first use (slice S3)', () => {
@@ -1660,9 +1831,9 @@ describe('(C) the surfaces for the first use (slice S3)', () => {
     const mixed = await mcpCall(WRITER, 'relayhall_access_request', { ...body, requestedRules: [] });
     expect([mcpFailed(mixed), mcpText(mixed).includes('Unknown arguments: requestedRules')]).toEqual([true, true]);
     // The named refusals reach the model by name.
-    // Re-anchored BY NAME on a T3 S7 target once slice S5 built project.owner (card 9ce0b0b0).
-    const later = await mcpCall(WRITER, 'relayhall_access_request', { ...body, targetType: 'group.member', change: {} });
-    expect([mcpFailed(later), mcpText(later).includes('TARGET_NOT_AVAILABLE')]).toEqual([true, true]);
+    // Re-anchored BY NAME when T3 S8 built the last IN type (card 066b896c): this filer asks for its own Account only on a target the owner tier never reaches.
+    const later = await mcpCall(WRITER, 'relayhall_access_request', { ...body, targetType: 'plugin.capability', change: {} });
+    expect([mcpFailed(later), mcpText(later).includes('GRANTEE_NOT_ADMISSIBLE')]).toEqual([true, true]);
     const inert = await mcpCall(WRITER, 'relayhall_access_request', { ...body, granteePrincipalId: OWNER_CONN.principalId });
     expect([mcpFailed(inert), mcpText(inert).includes('GRANTEE_INERT')]).toEqual([true, true]);
     // Deciding stays off MCP: there is no tool for it, and the bearer is refused on the decide route.
@@ -1753,7 +1924,25 @@ describe('(X) the lifecycle exporter reads the core tables', () => {
     await withClient(async (client: any) => {
       const now = Math.floor(Date.now() / 1000);
       const prepared = await prepareLifecycleGeneration(client, config, 7, now);
-      expect(prepared.importReadBack).toMatchObject({ rowCount: 4, digest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      // rowCount counts the elements the read-back compared and digested: every
+      // emitted projects[].grants entry plus every personal consent, built from
+      // the tables. Since CORE-ACCESS-P6 the payload also carries the selected
+      // Project owner's implicit grants (consent_ref system:project-owner, never
+      // a table row); both sides of the read-back emit them, so the digest
+      // covers them and the count does too. OWNER, selected, owns P1 and P2:
+      // P1 = OTHER write + OWNER read (table) + OWNER write (implicit; the
+      // implicit read is the table read, deduplicated); P2 = OWNER read (table)
+      // + OWNER write (implicit); plus one consent: 3 + 2 + 1 = 6. The
+      // carry-over itself wrote 3 grant rows and 1 consent row (read back below).
+      expect(prepared.importReadBack).toMatchObject({ rowCount: 6, digest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(prepared.payload.projects.flatMap((p: any) => p.grants.map((g: any) => [p.id, g.subject_id, g.operation, g.consent_ref]))
+        .sort()).toEqual([
+        [P1, OTHER.principalId, 'write', 'h-g4-1'],
+        [P1, OWNER.principalId, 'read', 'h-g4-2'],
+        [P1, OWNER.principalId, 'write', 'system:project-owner'],
+        [P2, OWNER.principalId, 'read', 'h-g4-3'],
+        [P2, OWNER.principalId, 'write', 'system:project-owner'],
+      ].sort());
       await commitLifecycleGeneration(client, config, 7, prepared);
       const again = await prepareLifecycleGeneration(client, config, 8, now + 15);
       expect(again.importReadBack).toBeNull();
@@ -1773,7 +1962,7 @@ describe('(X) the lifecycle exporter reads the core tables', () => {
       `SELECT metadata, auth_method FROM audit_events WHERE action = 'knowledge.lifecycle.import' AND resource_id = $1`, [source.id])).rows;
     expect(audit).toHaveLength(1);
     expect(parseJson(audit[0].metadata)).toMatchObject({
-      generation: 7, rowCount: 4, selection: { accountSelection: 'explicit', projectSelection: 'explicit', accountCount: 2, projectCount: 2 },
+      generation: 7, rowCount: 6, selection: { accountSelection: 'explicit', projectSelection: 'explicit', accountCount: 2, projectCount: 2 },
     });
   });
 
@@ -1812,7 +2001,17 @@ describe('(X) the lifecycle exporter reads the core tables', () => {
     expect((await readLifecycleCompartmentGrants(pool, source.id)).map((r: any) => r.consent_ref).sort()).toEqual(['f3-in', 'f3-out']);
     await withClient(async (client: any) => {
       const prepared = await prepareLifecycleGeneration(client, config, 2, Math.floor(Date.now() / 1000) + 15);
-      expect(prepared.payload.projects.find((p: any) => p.id === P1).grants.map((g: any) => g.consent_ref)).toEqual(['f3-in']);
+      const grants = prepared.payload.projects.find((p: any) => p.id === P1).grants;
+      // The outside subject's table row is filtered. What ships is the selected
+      // OWNER's table row and OWNER's implicit write as P1's owner
+      // (CORE-ACCESS-P6; the implicit read is deduplicated into f3-in).
+      expect(grants).toEqual([
+        { subject_type: 'user', subject_id: OWNER.principalId, operation: 'read', consent_ref: 'f3-in' },
+        { subject_type: 'user', subject_id: OWNER.principalId, operation: 'write', consent_ref: 'system:project-owner' },
+      ]);
+      // No shipped element names the outside subject, in any Project or consent.
+      expect(JSON.stringify(prepared.payload.projects)).not.toContain(OUTSIDER.principalId);
+      expect(JSON.stringify(prepared.payload.personal_consents)).not.toContain(OUTSIDER.principalId);
     });
     // The same filter, through the pure payload function, for a Group that is not relevant.
     const rows = {
@@ -1824,6 +2023,39 @@ describe('(X) the lifecycle exporter reads the core tables', () => {
       compartmentGrants: [{ project_id: P1, subject_type: 'group', subject_id: GROUP, operation: 'read', consent_ref: 'g', approval_id: null }],
     };
     expect(createLifecyclePayload(config, rows, 1, 100).projects[0].grants).toEqual([]);
+  });
+
+  it('X3b: E299 F3: an implicit owner grant for a Project owner outside the export selection is filtered, never shipped', async () => {
+    // The implicit owner grant (CORE-ACCESS-P6) obeys the same filter: a selected Project whose
+    // owner lies OUTSIDE the account selection ships no system:project-owner
+    // row and nothing naming that owner. The positive twin (the same Project,
+    // its owner selected) ships the owner's implicit read and write, so the
+    // negative case cannot pass by the Project emitting nothing at all.
+    const outsideOwned = await ownerProject(OUTSIDER, `UCR F3 outside owner ${tag()}`);
+    expect(String((await pool.query('SELECT owner_principal_id FROM projects WHERE id = $1', [outsideOwned])).rows[0].owner_principal_id))
+      .toBe(OUTSIDER.principalId);
+    const unselected = await makeKnowledgeSource('f3-owner-out');
+    const unselectedConfig = lifecycleConfig(unselected, {
+      accountIds: [OWNER.principalId], projectIds: [outsideOwned],
+      projectGrants: [{ projectId: outsideOwned, grants: [{ subject_type: 'user', subject_id: OWNER.principalId, operation: 'read', consent_ref: 'f3-own-in' }] }],
+    });
+    const selected = await makeKnowledgeSource('f3-owner-in');
+    const selectedConfig = lifecycleConfig(selected, { accountIds: [OWNER.principalId, OUTSIDER.principalId], projectIds: [outsideOwned] });
+    await withClient(async (client: any) => {
+      const now = Math.floor(Date.now() / 1000);
+      const out = await prepareLifecycleGeneration(client, unselectedConfig, 1, now);
+      const outProject = out.payload.projects.find((p: any) => p.id === outsideOwned);
+      expect(outProject.grants).toEqual([
+        { subject_type: 'user', subject_id: OWNER.principalId, operation: 'read', consent_ref: 'f3-own-in' },
+      ]);
+      expect(outProject.grants.filter((g: any) => g.consent_ref === 'system:project-owner')).toEqual([]);
+      expect(JSON.stringify(out.payload)).not.toContain(OUTSIDER.principalId);
+      const twin = await prepareLifecycleGeneration(client, selectedConfig, 1, now);
+      expect(twin.payload.projects.find((p: any) => p.id === outsideOwned).grants).toEqual([
+        { subject_type: 'user', subject_id: OUTSIDER.principalId, operation: 'read', consent_ref: 'system:project-owner' },
+        { subject_type: 'user', subject_id: OUTSIDER.principalId, operation: 'write', consent_ref: 'system:project-owner' },
+      ]);
+    });
   });
 
   it('X4: a decided knowledge change no generation carried within 20 generations is marked export stalled, once', async () => {

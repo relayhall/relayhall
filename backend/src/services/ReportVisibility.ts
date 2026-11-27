@@ -22,8 +22,11 @@
  *   3. the `assigned-only` outpost tier, which additionally demands
  *      assignment membership (`TaskElementService.filterPromotedReports`).
  */
+import type { PoolClient } from 'pg';
+import { pool } from '../db/connection';
 import type { AuthRequest } from '../middleware/auth';
 import { authorizedListScope, filterAuthorizedResources } from '../middleware/sharedAuthorization';
+import type { AuthorizationQueryable } from '../middleware/sharedAuthorization';
 import type { AuthorizationListScope } from './AuthorizationRepository';
 import { scopesSatisfy } from '../utils/scopeMap';
 import { taskElementService } from './TaskElementService';
@@ -55,6 +58,54 @@ export function promotedReportActor(req: AuthRequest): { principalId: string; ha
     root: scopesSatisfy(req.scopes, 'root'),
   };
 }
+
+/**
+ * Row 2086773: THE REPORT NARROWING NEVER JIT-COMPILES.
+ *
+ * Narrowing 1 is one statement over every candidate Report, carrying the whole
+ * shared predicate (the restricted-link guard included). Its ESTIMATED cost
+ * grows with the Reports and the board, and on a seeded board it passes
+ * PostgreSQL's default JIT thresholds: a non-administrator's list, search and
+ * count then spent about 8 s compiling for a statement that runs in 0.1-0.4 s.
+ * A database configured with `jit = off` never saw it; a default PostgreSQL (a
+ * fresh or public install, CI) did. So the statement runs in its own READ ONLY
+ * transaction with JIT off, transaction-scoped and never pool-global state, as
+ * the Timeline, the board and product metrics, the Access Explorer and the
+ * authority preview already do. The statement itself is unchanged.
+ *
+ * Only this read: a Task point decision still runs at the server's JIT posture
+ * and keeps its estimate under `jit_above_cost` by its plan
+ * (`authorizationPlannerCostLive`). `db` is a parameter so a test can run the
+ * same executor on a connection that compiles everything
+ * (`reportReadJitLive`).
+ */
+export function reportReadDatabase(db: { connect(): Promise<PoolClient> } = pool): AuthorizationQueryable {
+  return {
+    async query(text: string, params?: any[]): Promise<{ rows: any[] }> {
+      const client = await db.connect();
+      let broken: Error | undefined;
+      try {
+        await client.query('BEGIN READ ONLY');
+        await client.query('SET LOCAL jit = off');
+        const result = await client.query(text, params);
+        await client.query('COMMIT');
+        return result;
+      } catch (error) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rollback) {
+          broken = rollback instanceof Error ? rollback : new Error('REPORT_READ_CONNECTION_BROKEN');
+        }
+        throw error;
+      } finally {
+        client.release(broken);
+      }
+    },
+  };
+}
+
+/** The executor narrowing 1 runs on. */
+export const reportRead: AuthorizationQueryable = reportReadDatabase();
 
 /** Narrowing 2: a promotion is only as visible as the Task it was promoted
  * from. */
@@ -100,6 +151,7 @@ export async function filterVisibleReports<T extends ReportVisibilityRow>(
     'read',
     reports,
     (report) => ({ type: 'report', id: report.id }),
+    reportRead,
   );
   return filterVisiblePromotions(req, authorized);
 }

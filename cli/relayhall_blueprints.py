@@ -8,6 +8,8 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
+from relayhall_inert import inert_error
+
 
 def register(sub):
     sub.add_parser('blueprints', help='List visible Blueprints')
@@ -26,6 +28,15 @@ def register(sub):
         command = verbs.add_parser(verb)
         if verb == 'version': command.add_argument('blueprint')
         command.add_argument('--file', required=True)
+    validate = verbs.add_parser('validate', help='Validate a portable Blueprint JSON file without persisting')
+    validate.add_argument('--file', required=True)
+    edit = verbs.add_parser('edit', help='Replace an editable draft Blueprint version')
+    edit.add_argument('blueprint')
+    edit.add_argument('version', type=int)
+    edit.add_argument('--file', required=True)
+    ledger = verbs.add_parser('ledger', help='Read instantiation ledger rows for a Blueprint')
+    ledger.add_argument('blueprint')
+    ledger.add_argument('--instantiation')
     # D-26 registration boundary: deleting these four entries must fail their dispatcher tests.
     for verb in ['submit', 'withdraw', 'reject', 'publish', 'retire']:
         command = verbs.add_parser(verb); command.add_argument('blueprint')
@@ -42,6 +53,11 @@ def register(sub):
     command.add_argument('instantiation'); command.add_argument('--warrant', required=True); command.add_argument('--out')
     command = verbs.add_parser('setup', help='Explicitly confirm the displayed setup file; arms nothing')
     command.add_argument('instantiation'); command.add_argument('--file', required=True); command.add_argument('--idempotency-key', required=True)
+    set_owner = verbs.add_parser('set-owner', help='Transfer Blueprint ownership to an Account or Group')
+    set_owner.add_argument('blueprint')
+    set_owner.add_argument('--owner', required=True, help='New Account or Group owner UUID')
+    set_owner.add_argument('--reason', required=True, help='Audit reason for transferring Blueprint ownership')
+    set_owner.add_argument('--step-up-token', help='Fresh blueprint.owner.change step-up token')
 
 
 def setup_body(envelope, instantiation):
@@ -166,12 +182,17 @@ def answer(parameter, text):
     return value
 
 
+def refuse(result):
+    """This module's one refusal printer: the board's answer as JSON, made inert (json.dumps escapes C0 only)."""
+    print(inert_error(json.dumps(result, ensure_ascii=False)), file=sys.stderr)
+    raise SystemExit(1)
+
+
 def run(args, api):
     def request(method, path, body=None, headers=None):
         result = api(method, path, body, headers=headers, exit_on_error=False)
         if isinstance(result, dict) and result.get('success') is False:
-            print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
-            raise SystemExit(1)
+            refuse(result)
         return result
     def emit(value): print(json.dumps(value, ensure_ascii=False, indent=2))
     verb = 'list' if args.command == 'blueprints' else args.blueprint_command
@@ -200,7 +221,7 @@ def run(args, api):
                     result = api('POST', path, body, headers={'Idempotency-Key': key}, exit_on_error=False)
                     if isinstance(result, dict) and result.get('success') is False:
                         if result.get('status', 0) >= 500 and attempt == 0: continue
-                        print(json.dumps(result, ensure_ascii=False), file=sys.stderr); raise SystemExit(1)
+                        refuse(result)
                     return emit(result)
                 except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError):
                     if attempt == 0: continue
@@ -211,6 +232,15 @@ def run(args, api):
             if args.key is not None: body['key'] = args.key
             return emit(request('POST', '/blueprints/capture', body))
         if verb == 'list': return emit(request('GET', '/blueprints'))
+        if verb == 'set-owner':
+            if not re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', args.owner.strip()):
+                raise ValueError('Use the complete Account or Group UUID for --owner.')
+            if not args.reason.strip():
+                raise ValueError('--reason must be non-empty.')
+            body = {'ownerPrincipalId': args.owner.strip().lower(), 'reason': args.reason.strip()}
+            if getattr(args, 'step_up_token', None):
+                body['stepUpToken'] = args.step_up_token
+            return emit(request('PUT', base + '/owner', body))
         if verb in ['get','export']:
             version = args.version
             if version is not None and version < 1: raise ValueError('Version must be positive.')
@@ -223,6 +253,24 @@ def run(args, api):
             document = portable(args.from_yaml if verb == 'import' and args.from_yaml else args.file, yaml=verb == 'import' and bool(args.from_yaml))
             body = {'document': document, **({'rename':args.rename} if args.rename is not None else {})} if verb == 'import' else document
             return emit(request('POST', '/blueprints/import' if verb == 'import' else base + '/versions' if verb == 'version' else '/blueprints', body))
+        if verb == 'validate':
+            document = portable(args.file)
+            result = request('POST', '/blueprints/validate', {'document': document})
+            emit(result)
+            if isinstance(result, dict) and result.get('valid') is False:
+                raise SystemExit(1)
+            return
+        if verb == 'edit':
+            if args.version < 1: raise ValueError('Version must be positive.')
+            document = portable(args.file)
+            return emit(request('PATCH', f'{base}/versions/{args.version}', document))
+        if verb == 'ledger':
+            if args.instantiation is not None:
+                instantiation_id = args.instantiation.strip()
+                if not re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', instantiation_id):
+                    raise ValueError('Use the complete instantiation UUID.')
+                return emit(request('GET', '/instantiations/' + urllib.parse.quote(instantiation_id, safe='')))
+            return emit(request('GET', base + '/instantiations'))
         if verb in ['submit','withdraw','reject','publish','retire']:
             if args.version < 1: raise ValueError('Version must be positive.')
             if verb == 'reject' and not args.note.strip(): raise ValueError('Reject requires a nonempty note.')
@@ -269,7 +317,7 @@ def run(args, api):
                     text=input((parameter.get('promptText') or parameter['label'])+' ('+parameter['type']+'): ')
                     if not text and (not parameter.get('required') or parameter.get('default') is not None): break
                     try: values[key]=answer(parameter,text); break
-                    except ValueError as error: print(str(error),file=sys.stderr)
+                    except ValueError as error: print(inert_error(error),file=sys.stderr)
         body={'target':target,'parameterValues':values}
         if verb == 'preview' or interactive:
             if interactive: print('4. Preview')
@@ -289,11 +337,11 @@ def run(args, api):
                 result=api('POST',base+'/instantiations',body,headers={'Idempotency-Key':key},exit_on_error=False)
                 if isinstance(result,dict) and result.get('success') is False:
                     if result.get('status',0)>=500 and attempt==0: continue
-                    print(json.dumps(result,ensure_ascii=False),file=sys.stderr);raise SystemExit(1)
+                    refuse(result)
                 if interactive: print('7. Report')
                 emit(result);return
             except (urllib.error.URLError,TimeoutError,ConnectionError,json.JSONDecodeError):
                 if attempt==0: continue
                 print('Outcome uncertain. Retry the identical request using retained Idempotency-Key: '+key,file=sys.stderr);raise SystemExit(1)
     except (ValueError,OSError,RecursionError) as error:
-        print(str(error),file=sys.stderr);raise SystemExit(1)
+        print(inert_error(error),file=sys.stderr);raise SystemExit(1)

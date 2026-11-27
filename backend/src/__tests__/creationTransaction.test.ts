@@ -55,6 +55,15 @@ describe('dependency graph transaction preparation', () => {
     expect(events).toEqual(['BEGIN ISOLATION LEVEL REPEATABLE READ', "SET LOCAL statement_timeout = '15s'", "SET LOCAL lock_timeout = '5s'",
       'LOCK TABLE task_dependencies IN SHARE ROW EXCLUSIVE MODE', 'SELECT graph snapshot', 'COMMIT', 'release']);
   });
+  test('an explicit read-committed owner still takes the graph lock first', async () => {
+    const { pool, events } = fixture();
+    await runCreationTransaction(pool, actor, async transaction => {
+      expect(transaction.dependencyGraphLocked).toBe(true);
+      await transaction.client.query('SELECT current rows');
+    }, 'blueprint', { dependencyGraphWrite: true, isolation: 'read-committed' });
+    expect(events).toEqual(['BEGIN ISOLATION LEVEL READ COMMITTED', "SET LOCAL statement_timeout = '15s'", "SET LOCAL lock_timeout = '5s'",
+      'LOCK TABLE task_dependencies IN SHARE ROW EXCLUSIVE MODE', 'SELECT current rows', 'COMMIT', 'release']);
+  });
   test('failed graph lock rolls back without entering the callback', async () => {
     const { pool, client, events } = fixture();
     client.query.mockImplementation(async sql => { events.push(sql); if (sql.startsWith('LOCK TABLE')) throw new Error('lock timeout'); return { rows: [] }; });

@@ -71,7 +71,7 @@ describe('the catalog', () => {
     expect(within(table).getByText('cn=engineering')).toBeInTheDocument();
     expect(within(table).getByText('12')).toBeInTheDocument();
     expect(within(table).getAllByText('Company SSO')).toHaveLength(2);
-    expect(within(table).getByRole('link', { name: 'Design team' })).toHaveAttribute('href', '/groups');
+    expect(within(table).getByRole('link', { name: 'Design team' })).toHaveAttribute('href', '/admin/groups');
   });
 
   test('Use this group is offered for an unbound row only, and posts the chosen name', async () => {
@@ -125,7 +125,11 @@ describe('designed empty states', () => {
     expect(await screen.findByText('No Identity provider is connected yet.')).toBeInTheDocument();
     expect(screen.getByText(/No directory has synchronised yet/)).toBeInTheDocument();
     expect(screen.getByText('No directory groups to show.')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Advanced' })).toHaveAttribute('href', '/settings/access-manager');
+    // Card 5f1e5cdb (design F29): the editor is named by the page that holds
+    // it, which since card 94e78d19 (slice ADM-S3) is this page.
+    expect(screen.getByText(/Identity providers editor on this page/)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Access manager' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Advanced' })).not.toBeInTheDocument();
   });
 
   test('a session the root-ceilinged reads refuse sees those sections ABSENT, never an error', async () => {

@@ -1,9 +1,16 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { render, screen, fireEvent, waitFor, cleanup, act } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, cleanup, act, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { vi, test, expect, afterEach, beforeEach } from 'vitest';
 import { KnowledgePage, KNOWLEDGE_INCLUDE_ARCHIVE_KEY_PREFIX } from './KnowledgePage';
 import { authenticatedFetch } from '../utils/auth';
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 vi.mock('../utils/auth',()=>({authenticatedFetch:vi.fn()}));
 const PRINCIPAL='d1111111-1111-4111-8111-111111111111';
 const OTHER_PRINCIPAL='d2222222-2222-4222-8222-222222222222';
@@ -26,7 +33,8 @@ function serve(answers:{me?:string|null;meGate?:Promise<void>;sources?:unknown;q
  });
 }
 const queryBody=()=>{const call=vi.mocked(authenticatedFetch).mock.calls.find(([url])=>String(url).includes('/knowledge-queries'));expect(call).toBeDefined();return JSON.parse(call![1]!.body as string);};
-async function ready(){await screen.findByText(/This query will be sent/);await waitFor(()=>expect(screen.getByRole('button',{name:'Search'})).not.toBeDisabled());}
+const archivePressed=()=>screen.getByRole('button',{name:'Include archive'}).getAttribute('aria-pressed')==='true';
+async function ready(){await screen.findByText(/^Searching /);await waitFor(()=>expect(screen.getByRole('button',{name:'Search'})).not.toBeDisabled());}
 /** Let the principal read resolve, so the per-principal key is known before the box is used. */
 async function settle(){await waitFor(()=>expect(vi.mocked(authenticatedFetch).mock.calls.some(([url])=>String(url).endsWith('/principals/me'))).toBe(true));await act(async()=>{await new Promise((resolve)=>setTimeout(resolve,25));});}
 async function searchFor(text:string){fireEvent.change(screen.getByLabelText('Search knowledge'),{target:{value:text}});fireEvent.click(screen.getByRole('button',{name:'Search'}));await screen.findByLabelText('Search coverage');}
@@ -37,7 +45,7 @@ test('native page submits v2 categories and shows partial coverage before result
  render(<KnowledgePage/>);
  await ready();
  fireEvent.change(screen.getByLabelText('Search knowledge'),{target:{value:'needle'}});
- const all=screen.getAllByLabelText('All authorized');fireEvent.click(all[1]);
+ fireEvent.click(screen.getByRole('button',{name:/^Categories:/}));fireEvent.click(screen.getByLabelText('All authorized'));
  fireEvent.click(await screen.findByLabelText('relaybrain:note'));
  fireEvent.click(screen.getByRole('button',{name:'Search'}));
  await screen.findByText('Notes: partial (deadline)');
@@ -71,8 +79,7 @@ test('Include archive is OFF by default: the search sends includeArchive false a
  serve({});
  render(<KnowledgePage/>);
  await ready();
- const box=screen.getByLabelText('Include archive') as HTMLInputElement;
- expect(box.checked).toBe(false);
+ expect(archivePressed()).toBe(false);
  await searchFor('needle');
  expect(queryBody()).toMatchObject({protocol_version:2,q:'needle',includeArchive:false});
  expect(screen.getByLabelText('Search coverage')).toHaveTextContent('Searched: current knowledge; archive excluded.');
@@ -85,7 +92,7 @@ test('ticking Include archive sends includeArchive true, says so in coverage, an
  // The stored choice needs the principal: let the key resolve before ticking.
  await settle();
  expect(localStorage.getItem(KNOWLEDGE_INCLUDE_ARCHIVE_KEY_PREFIX+PRINCIPAL)).toBeNull();
- fireEvent.click(screen.getByLabelText('Include archive'));
+ fireEvent.click(screen.getByRole('button',{name:'Include archive'}));
  await waitFor(()=>expect(localStorage.getItem(KNOWLEDGE_INCLUDE_ARCHIVE_KEY_PREFIX+PRINCIPAL)).toBe('1'));
  await searchFor('needle');
  expect(queryBody()).toMatchObject({protocol_version:2,q:'needle',includeArchive:true});
@@ -95,14 +102,14 @@ test('ticking Include archive sends includeArchive true, says so in coverage, an
  vi.mocked(authenticatedFetch).mockClear();
  const again=render(<KnowledgePage/>);
  await ready();
- await waitFor(()=>expect((screen.getByLabelText('Include archive') as HTMLInputElement).checked).toBe(true));
+ await waitFor(()=>expect(archivePressed()).toBe(true));
  again.unmount();
  // ...and another principal in the same browser starts from the default.
  serve({me:OTHER_PRINCIPAL});
  render(<KnowledgePage/>);
  await ready();
  await settle();
- expect((screen.getByLabelText('Include archive') as HTMLInputElement).checked).toBe(false);
+ expect(archivePressed()).toBe(false);
  expect(localStorage.getItem(KNOWLEDGE_INCLUDE_ARCHIVE_KEY_PREFIX+OTHER_PRINCIPAL)).toBeNull();
  await searchFor('needle');
  expect(queryBody()).toMatchObject({includeArchive:false});
@@ -115,9 +122,9 @@ test('storage that throws leaves the default: current knowledge only, and the pa
  render(<KnowledgePage/>);
  await ready();
  await settle();
- expect((screen.getByLabelText('Include archive') as HTMLInputElement).checked).toBe(false);
- fireEvent.click(screen.getByLabelText('Include archive'));
- expect((screen.getByLabelText('Include archive') as HTMLInputElement).checked).toBe(true);
+ expect(archivePressed()).toBe(false);
+ fireEvent.click(screen.getByRole('button',{name:'Include archive'}));
+ expect(archivePressed()).toBe(true);
  await searchFor('needle');
  expect(queryBody()).toMatchObject({includeArchive:true});
 });
@@ -150,13 +157,217 @@ test('a tick made before GET /principals/me resolves is kept and stored once the
  serve({meGate,query:{ok:true,body:{coverage:coverage({archive:{included:true,declaredBy:[source.id]}}),groups:[],auditRef:'audit'}}});
  render(<KnowledgePage/>);
  await ready();
- fireEvent.click(screen.getByLabelText('Include archive'));
- expect((screen.getByLabelText('Include archive') as HTMLInputElement).checked).toBe(true);
+ fireEvent.click(screen.getByRole('button',{name:'Include archive'}));
+ expect(archivePressed()).toBe(true);
  await act(async()=>{release();});
  // The tick is stored under this principal's key once it is known...
  await waitFor(()=>expect(localStorage.getItem(KNOWLEDGE_INCLUDE_ARCHIVE_KEY_PREFIX+PRINCIPAL)).toBe('1'));
  // ...and the stored "off" never replaced it.
- expect((screen.getByLabelText('Include archive') as HTMLInputElement).checked).toBe(true);
+ expect(archivePressed()).toBe(true);
  await searchFor('needle');
  expect(queryBody()).toMatchObject({includeArchive:true});
+});
+
+// ── E583: the compact Search tab (one search row, one line of chips) ──
+
+const second={id:'a2222222-2222-4222-8222-222222222222',name:'Design files',categories:['design:spec'],claimsMode:'asserted'};
+const chip=(name:RegExp|string)=>screen.getByRole('button',{name});
+
+test('E583 defaults: the chips read all sources, all kinds, all categories, archive off; a default search sends exactly the same body as before the layout change',async()=>{
+ serve({sources:{sources:[source,second]}});
+ render(<KnowledgePage/>);
+ await ready();
+ expect(chip('Sources: all')).toBeTruthy();
+ expect(chip('Kinds: code, docs, data')).toBeTruthy();
+ expect(chip('Categories: all')).toBeTruthy();
+ expect(archivePressed()).toBe(false);
+ await searchFor('needle');
+ expect(queryBody()).toEqual({protocol_version:2,q:'needle',kinds:['code','docs','data'],includeArchive:false,limitPerSource:8,timeoutMs:8000});
+});
+
+test('E583 every filter keeps its query parameter: sources, kinds, categories and archive, and each chip reads its selection',async()=>{
+ serve({sources:{sources:[source,second]}});
+ render(<KnowledgePage/>);
+ await ready();
+ fireEvent.click(chip(/^Sources:/));
+ fireEvent.click(screen.getByLabelText('All authorized'));
+ fireEvent.click(screen.getByLabelText('Design files'));
+ expect(chip('Sources: Design files')).toBeTruthy();
+ fireEvent.click(chip(/^Kinds:/));
+ fireEvent.click(screen.getByLabelText('data'));
+ expect(chip('Kinds: code, docs')).toBeTruthy();
+ fireEvent.click(chip(/^Categories:/));
+ const categories=screen.getByRole('dialog',{name:'Categories'});
+ fireEvent.click(within(categories).getByLabelText('All authorized'));
+ fireEvent.click(within(categories).getByLabelText('design:spec'));
+ expect(chip('Categories: design:spec')).toBeTruthy();
+ fireEvent.click(chip('Include archive'));
+ expect(archivePressed()).toBe(true);
+ await searchFor('needle');
+ expect(queryBody()).toEqual({protocol_version:2,q:'needle',kinds:['code','docs'],sources:[second.id],categories:['design:spec'],includeArchive:true,limitPerSource:8,timeoutMs:8000});
+});
+
+test('E583 the routing line names the searched sources from the same data, and its info tip carries the identity sentence',async()=>{
+ serve({sources:{sources:[source,second]}});
+ render(<KnowledgePage/>);
+ await ready();
+ expect(screen.getByText('Searching Notes, Design files')).toBeTruthy();
+ fireEvent.click(chip(/^Sources:/));
+ fireEvent.click(screen.getByLabelText('All authorized'));
+ fireEvent.click(screen.getByLabelText('Notes'));
+ expect(screen.getByText('Searching Notes')).toBeTruthy();
+ const info=screen.getByRole('button',{name:'Where this query goes'});
+ expect(info).toHaveAccessibleDescription(/Identity-filtered sources receive your source-specific identity and permitted groups\./);
+});
+
+test('E583 Request a change lives in the Sources popover footer with the same action, and opening its dialog keeps the popover',async()=>{
+ serve({sources:{sources:[source]}});
+ const base=vi.mocked(authenticatedFetch).getMockImplementation()!;
+ vi.mocked(authenticatedFetch).mockImplementation(async(input,init)=>{try{return await base(input,init);}catch{return {ok:false,status:404,json:async()=>({})} as Response;}});
+ render(<KnowledgePage/>);
+ await ready();
+ expect(screen.queryByRole('button',{name:'Request a change'})).toBeNull();
+ fireEvent.click(chip(/^Sources:/));
+ const popover=screen.getByRole('dialog',{name:'Sources'});
+ expect(popover).toHaveTextContent('Missing a Project');
+ fireEvent.click(within(popover).getByRole('button',{name:'Request a change'}));
+ const filing=await screen.findByRole('dialog',{name:'Request a change'});
+ expect(screen.getByRole('dialog',{name:'Sources'})).toBeInTheDocument();
+ // A form submitted in that dialog is not the search form: it must not run a search.
+ fireEvent.submit(filing.querySelector('form')!);
+ await act(async()=>{await new Promise((resolve)=>setTimeout(resolve,25));});
+ expect(vi.mocked(authenticatedFetch).mock.calls.some(([url])=>String(url).includes('/knowledge-queries'))).toBe(false);
+});
+
+test('E583 a chip popover opens from the keyboard (Enter and Space), moves focus in, is labelled, and Escape closes it and returns focus to the chip',async()=>{
+ serve({});
+ const user=userEvent.setup();
+ render(<KnowledgePage/>);
+ await ready();
+ const sourcesChip=chip('Sources: all');
+ expect(sourcesChip).toHaveAttribute('aria-haspopup','dialog');
+ expect(sourcesChip).toHaveAttribute('aria-expanded','false');
+ sourcesChip.focus();
+ await user.keyboard('{Enter}');
+ expect(sourcesChip).toHaveAttribute('aria-expanded','true');
+ const popover=screen.getByRole('dialog',{name:'Sources'});
+ expect(sourcesChip).toHaveAttribute('aria-controls',popover.id);
+ expect(popover).not.toHaveAttribute('aria-modal');
+ expect(document.activeElement).toBe(within(popover).getByLabelText('All authorized'));
+ await user.keyboard('{Escape}');
+ expect(screen.queryByRole('dialog',{name:'Sources'})).toBeNull();
+ expect(sourcesChip).toHaveAttribute('aria-expanded','false');
+ expect(document.activeElement).toBe(sourcesChip);
+ await user.keyboard(' ');
+ expect(screen.getByRole('dialog',{name:'Sources'})).toBeInTheDocument();
+ expect(document.activeElement).toBe(screen.getByLabelText('All authorized'));
+ // Tabbing out of the popover (past its last control) and pressing outside both close it.
+ await user.tab();await user.tab();await user.tab();
+ expect(screen.queryByRole('dialog',{name:'Sources'})).toBeNull();
+ sourcesChip.focus();await user.keyboard('{Enter}');
+ expect(screen.getByRole('dialog',{name:'Sources'})).toBeInTheDocument();
+ await user.click(document.body);
+ expect(screen.queryByRole('dialog',{name:'Sources'})).toBeNull();
+});
+
+test('E583 Include archive is a toggle chip: aria-pressed, switched by Space, default off',async()=>{
+ serve({});
+ const user=userEvent.setup();
+ render(<KnowledgePage/>);
+ await ready();
+ const toggle=chip('Include archive');
+ expect(toggle).toHaveAttribute('aria-pressed','false');
+ toggle.focus();
+ await user.keyboard(' ');
+ expect(toggle).toHaveAttribute('aria-pressed','true');
+ await user.keyboard('{Enter}');
+ expect(toggle).toHaveAttribute('aria-pressed','false');
+});
+
+test('E583 Source status is collapsed by default and discloses with aria-expanded; its content is the unchanged panel',async()=>{
+ serve({});
+ render(<KnowledgePage/>);
+ await ready();
+ const disclosure=screen.getByRole('button',{name:'Source status'});
+ expect(disclosure).toHaveAttribute('aria-expanded','false');
+ expect(screen.queryByRole('region',{name:'Source status'})).toBeNull();
+ fireEvent.click(disclosure);
+ expect(disclosure).toHaveAttribute('aria-expanded','true');
+ const region=screen.getByRole('region',{name:'Source status'});
+ expect(document.getElementById(disclosure.getAttribute('aria-controls')!)).toContainElement(region);
+ expect(within(region).getByText('Not shown here')).toBeTruthy();
+ fireEvent.click(disclosure);
+ expect(disclosure).toHaveAttribute('aria-expanded','false');
+ expect(screen.queryByRole('region',{name:'Source status'})).toBeNull();
+});
+
+test('E583 nested dialog, real events: a press or focus inside the Request a change dialog keeps the popover; its scrim closes only the dialog and focus returns to its opener; its target carries the sources',async()=>{
+ serve({sources:{sources:[source]}});
+ const base=vi.mocked(authenticatedFetch).getMockImplementation()!;
+ vi.mocked(authenticatedFetch).mockImplementation(async(input,init)=>{try{return await base(input,init);}catch{return {ok:false,status:404,json:async()=>({})} as Response;}});
+ const user=userEvent.setup();
+ render(<KnowledgePage/>);
+ await ready();
+ await user.click(chip(/^Sources:/));
+ const opener=within(screen.getByRole('dialog',{name:'Sources'})).getByRole('button',{name:'Request a change'});
+ await user.click(opener);
+ const filing=await screen.findByRole('dialog',{name:'Request a change'});
+ // The target names the page's sources: the dialog asks for Projects, not for a Service id.
+ expect(within(filing).getByText('Projects to read')).toBeTruthy();
+ expect(within(filing).queryByLabelText(/Knowledge Service id/)).toBeNull();
+ // A press and a focus move inside the other dialog are not outside the popover.
+ await user.click(within(filing).getByLabelText(/^Reason/));
+ expect(document.activeElement).toBe(within(filing).getByLabelText(/^Reason/));
+ expect(screen.getByRole('dialog',{name:'Sources'})).toBeInTheDocument();
+ // The scrim closes the change dialog only; focus goes back to the button that opened it.
+ await user.click(filing.parentElement!);
+ expect(screen.queryByRole('dialog',{name:'Request a change'})).toBeNull();
+ expect(screen.getByRole('dialog',{name:'Sources'})).toBeInTheDocument();
+ expect(document.activeElement).toBe(opener);
+});
+
+test('E583 the Sources popover offers Request a change only once the source list has loaded',async()=>{
+ let release:()=>void=()=>undefined;
+ const gate=new Promise<void>((resolve)=>{release=resolve;});
+ serve({});
+ const base=vi.mocked(authenticatedFetch).getMockImplementation()!;
+ vi.mocked(authenticatedFetch).mockImplementation(async(input,init)=>{if(String(input).includes('/knowledge-sources'))await gate;return base(input,init);});
+ render(<KnowledgePage/>);
+ fireEvent.click(await screen.findByRole('button',{name:/^Sources:/}));
+ expect(screen.queryByRole('button',{name:'Request a change'})).toBeNull();
+ await act(async()=>{release();});
+ await waitFor(()=>expect(screen.getByRole('button',{name:'Request a change'})).toBeInTheDocument());
+});
+
+test('keeps Search as default tab when ?tab= is omitted and opens Second Brain Overview on ?tab=overview', async () => {
+  vi.mocked(authenticatedFetch).mockImplementation(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith('/principals/me')) return { ok: true, status: 200, json: async () => ({ principal: { id: PRINCIPAL, kind: 'human', handle: 'holder', status: 'active' } }) } as Response;
+    if (url.includes('/knowledge-sources')) return { ok: true, status: 200, json: async () => ({ sources: [source] }) } as Response;
+    if (url.includes('/knowledge-source-content-statistics/')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          schemaVersion: 'rh.knowledge-source.content-statistics/1',
+          sourceId: source.id,
+          sourceName: source.name,
+          audience: 'own',
+          supported: true,
+          indexComplete: true,
+          indexUpdatedAt: null,
+          readable: { notes: 12, mocs: 2, documents: 1, wikilinkEdges: 8, orphans: 0, byTier: { shared: 12, public: 0, groups: 0, projects: 0, personal: 0, sources: 0 } },
+          digestion: { available: false },
+        }),
+      } as Response;
+    }
+    throw new Error('unexpected read ' + url);
+  });
+  window.history.replaceState(null, '', '/knowledge?tab=overview');
+  render(<KnowledgePage />);
+  expect(screen.getByRole('tab', { name: 'Overview' })).toHaveAttribute('aria-selected', 'true');
+  expect(await screen.findByRole('heading', { name: 'Second Brain' })).toBeInTheDocument();
+  expect(await screen.findByText('Readable notes')).toBeInTheDocument();
+  window.history.replaceState(null, '', '/');
 });

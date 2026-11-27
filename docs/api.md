@@ -98,8 +98,9 @@ The same refusal now covers every server-written column of a Task, not only
 these: see [Task create and edit fields](#task-create-and-edit-fields).
 
 - `GET /principals` — identity anchor rows (id, kind, handle, role, …; metadata never exposed). `503` until migrations 062/063 apply. **Group principals are left out** (AZ-A12): pass `?kind=group` to list them. `?kind=` takes `human`, `agent`, `service` or `group`; any other value is `400 INVALID_PRINCIPAL_KIND`. `includeHidden=true` never adds Groups.
+  **Paging is additive.** Without `limit`, `offset` or `cursor` the answer is the unbounded list it always was. With any of them it is ONE page, ordered by kind then handle, in the envelope `GET /grants` uses for a page: `pagination: { limit, offset, sort, returned, total, hasMore, nextCursor }`. `limit` is 1 to 200 (default 50); pass `offset`, or the previous page's `nextCursor` as `cursor` (not both). The page and `total` are read under the same filter as the unpaged list, so `total` counts only principals this caller may list (hidden compatibility rows only with `includeHidden` and management authority; Groups only with `kind=group`). A malformed value or a cursor the list did not issue is `400 INVALID_QUERY_VALUE`.
 - `GET /principals/me` — the caller's resolved principal + scopes; `404` until a principal resolves for the identity (expected for legacy JWTs pre-migration).
-- `GET /tasks?owner=<handle>|mine=true|unassigned=true` — Assignee filters on `tasks.owner_principal_id` (the identifiers keep their historical names). `mine=true` returns `[]` when the caller has no principal; all three answer `503` pre-migration.
+- `GET /tasks?owner=<handle>|mine=true|unassigned=true` — `owner` and `unassigned` filter on the Assignee (`tasks.owner_principal_id`; the identifiers keep their historical names). `mine=true` is My work (owner ruling E826): the Tasks where the caller's principal or any principal under it — an Account's Connectors and their Agents, at any depth; a Connector's own Agents — is the Assignee (or claimant), account owner, creator, Shepherd or Verifier, or whose Group owner the caller holds as owner or manager. It is the rule of the Timeline's `scope=mine`, read in one server-side statement, and the same `mine=true` narrows `GET /tasks/board`, `/tasks/ids`, `/tasks/aggregates` and `/tasks/graph` (so a Map Phase or Project shows when it holds such a Task). A Connector or Agent caller reads its own subtree, never its parent Account's. The filter only narrows Tasks the caller may already read. `mine=true` returns `[]` when the caller has no principal; all three answer `503` pre-migration.
 - `POST /tasks/{id}/claim` / `POST /tasks/{id}/release` — Assignee-set writes. Claim is idempotent for the current Assignee, `409` when another principal is already the Assignee; release requires being the Assignee (orchestrator role may force). A claim's `200` carries `claim.outcome` (`claimed`, or `already_assignee` for the accepted retry); every refusal carries `details.reason` in the vocabulary of the Task's `lifecycleAccess.claim.reason` (`409 TASK_ALREADY_ASSIGNED` when another principal holds it) and writes a Refused `task.claim` audit row. See [who the claimant is](TASK-REPORT-WORKFLOW.md#who-the-claimant-is).
 - `POST /principals` `{handle, kind, displayName?, purpose?}` — create an **Account**: a parentless human or service principal (A17.1). `kind=group` is refused like any other kind outside `human`/`service`/`agent`, and a handle starting `group:` is refused by name (`400`, "The group: prefix is reserved for Group principals"): Group principals are created only with their Group. `purpose` is **required** for service Accounts (`422 PURPOSE_REQUIRED`); `kind=agent` is refused (`422 AGENT_MINT_ONLY` — Agent identities arrive only through the delegation machinery). Reserved seed handles and anything starting `agent:` are refused (a hand-made `agent:` handle would collide with a spawn principal and capture that task's attribution).
 - **A Group principal is managed only through `/groups`.** Every `/principals/{id}` mutation below — `PATCH /principals/{id}`, `POST /principals/{id}/role`, `POST /principals/{id}/credentials`, `PUT` and `DELETE /principals/{id}/password`, `POST /principals/{id}/terminate` and `PUT /principals/{id}/home-group` — refuses a Group principal with `422 GROUP_PRINCIPAL_MANAGED_BY_GROUPS` before any other check, and records the refusal as a `principal.mutation_refused` audit row (`outcome: denied`, metadata `{refusal, route, targetPrincipalId}`). A person or service id answers exactly as before. The kind is resolved by the id in SQL, so an uppercase id is refused too.
@@ -189,6 +190,17 @@ optional `description`: text of at most 20,000 characters, or `null` to clear
 it. Omit it on update to preserve the current value. Phase get and list return
 the field under the existing `phases:read` gate. Task Briefs quote it beside
 the Phase goal in the Goals block; the Phase brief also quotes it as data.
+
+`POST /projects/{id}/phases/reorder` `{order}` (card c3853d59, owner ruling
+E832) puts a Project's Phases in a new order in one transaction. `order` names
+every non-archived Phase id of the Project exactly once, first to last; any
+other list is refused whole (`409 PHASE_ORDER_MISMATCH`) and nothing moves.
+Positions become 0..n-1 and every Phase whose position changed gets a new
+revision. It needs `phases:write` and write on every Phase of the Project
+(`403 PHASE_REORDER_FORBIDDEN`); an unreadable Project is concealed. It takes
+the optional `Idempotency-Key` (operation `phase.reorder`, credential-scoped)
+and, when something moved, writes one `project.updated` feed event and one
+`phase.reorder` audit row. See [phases.md](phases.md).
 A Task Brief (and a project brief with a `taskId`) shows the Task's Phase only
 to a caller who may read that Phase: for any other caller
 the Goals block carries the Phase's `id` with `"restricted": true` and one
@@ -218,7 +230,9 @@ MCP reads place it outside quoted board data; detailed reads retain their JSON
 entity envelope and add a top-level `workflowGuidance` string. REST entity GET
 responses are unchanged. It tells workers to keep progress and evidence on their
 finite Task and linked Report, use claim and lease operations only for native
-assignments, and hand completed work to an independent Verifier. It tells
+assignments, and hand completed work to an independent Verifier. It also tells
+a Worker not to create Tasks: leftovers go in a "Leftovers" section of its own
+Report for the human or Orchestrator coordinating the board to file. It tells
 orchestrators to discover bounded work from current Task, dependency and Report
 records, and to stop only the action affected by a missing credential or
 unresolvable dependency. The guidance does not grant scopes or replace current
@@ -250,6 +264,34 @@ unknown`), `kind` and `receivedAt`. `stale` derives from server-clock age of
 nine minutes; `unknown` means no current attributed observation; a failed read
 is `503 TASK_ACTIVITY_UNAVAILABLE`, which the dashboard shows as
 *Unavailable*. See `docs/contracts/task-activity-v1.md`.
+
+`GET /tasks/agent-writes?ids=<up to 100 Task UUIDs>` (task-activity contract
+v2, `docs/contracts/task-activity-v2.md`) sits beside it and answers when an
+agent last WROTE to each Task over MCP: a change tool call that made a real
+board write (not a read, a dry run, a same-key replay, an answer that says
+nothing changed, a refused call or archive, restore, owner or dependency
+housekeeping), recorded in the MCP action log. The same frame:
+`tasks:read`, the shared batched read predicate (unreadable ids omitted),
+`400 INVALID_ACTIVITY_IDS`, `Cache-Control: no-store`, one query. The answer is
+`success`, `observedAt` (API clock), `staleAfterMs` (540000) and `writes[]` of
+`{ taskId, state: active | stale | none, at, by: { kind: connector | agent |
+hidden, label } }`, with no principal id, tool name, argument or payload. The
+label is named only when the caller holds `services:read` (the telemetry read
+ceiling) and the write was made under the caller's own Account, or the caller
+is root; otherwise `by.kind` is `hidden` and `label` is null. A failed read is
+`503 TASK_AGENT_WRITES_UNAVAILABLE`. REST, CLI and dashboard writes are not in
+the action log and do not count.
+
+`GET /tasks/session-activity?ids=<up to 100 Task UUIDs>` and
+`GET /tasks/:id/sessions?includeFinished=&limit=&offset=` (telemetry design
+v3) answer which agent SESSIONS are on each Task: counts of active, idle, stale
+and finished linked sessions, a state, `needsAttention`, recent sessions and
+totals. The same frame as above (`tasks:read`, unreadable ids omitted or a
+404, `400 INVALID_ACTIVITY_IDS` / `INVALID_TASK_SESSIONS_QUERY`, no-store,
+`503 TASK_SESSION_ACTIVITY_UNAVAILABLE`), and stricter on Accounts: only
+sessions written under the caller's own Account are counted at all (root reads
+all); `services:read` then decides whether connector, session reference,
+models and tokens are shown. See `docs/observability.md`, "Sessions on a Task".
 
 **Re-issue runbook (070 cutover).** Keys issued before the re-cut are
 rewritten in place (`admin`→`root`, `tasks:prompt`→`tasks:read`,
@@ -283,7 +325,7 @@ Attribution that *is* server-controlled lives in `task_history.actor_principal_i
 
 - `DELETE /grants/{id}` takes the same login-session and step-up requirement as `PATCH /grants/{id}`: body `{ stepUpToken }`, a single-use step-up bound to `('grant.revoke', id)`. A bearer, a root Connector included, is refused `403 SESSION_ONLY`; a session without a live token bound to that act and grant is refused `403 STEP_UP_REQUIRED` with the step-up challenge. Both refusals are audited as denied `grant.revoke` rows, and a refused revoke never spends the token.
 - `POST /grants/bulk-revoke` (login session only, root; not on MCP) takes `{ ids (at most 500), dryRun (default true), stepUpToken }` and answers a verdict per id from the authorization engine itself (`redundant`, `effective`, `unevaluable`, `assignment`, `missing`, `expired`). A dry run writes nothing; a real run needs a step-up bound to `('grant.bulk_revoke', idSetHash)`, re-checks every id live, removes only the ids still redundant through the ordinary revoke path, reads every affected grantee's access back and rolls the whole batch back on any difference. The body, the hash and the answer are in [grants.md](grants.md#cleaning-up-grants-that-change-nobodys-access).
-- Creating a Task, Report or Project writes its creator and sponsor grants only when they add access or a delegation source; see [grants.md](grants.md#behaviour).
+- `POST /grants` refuses manual object grants targeting a parented, non-legacy Connector or Agent with `422 CONNECTOR_OBJECT_GRANT_NOT_SUPPORTED` (grant the owning Account or a Group instead; parentless service Accounts, legacy principals under §10, and AZ-A10 assignment rows are unaffected). When a parented, non-legacy Connector or Agent creates a Project, Task or Report, its creator grant goes only to the owning human Account (`E744`), and Warrant attachment (`R3`) evaluates the Connector's delegation chain (`Account` intersected with `own()`); see [grants.md](grants.md#behaviour).
 
 ### Groups (AZ-S1, §3)
 
@@ -363,7 +405,7 @@ principal row is kept for provenance, and the `group.delete` audit row says
 `principalTerminated: true`.
 
 None of this is visible in the dashboard yet (the Group roles below have a
-panel in the Access manager): there is no Group view, and the
+panel on Administration, Groups): there is no Group view, and the
 pickers that list principals still offer people and Connectors only.
 
 #### Group roles: owners and managers (LENSES-c c1-A)
@@ -481,6 +523,56 @@ stays and is flagged.
   manager** of the Group, on a login session, sees them **without
   `grantedByPrincipalId`**; every other caller — a bearer, a non-steward, an
   inert steward, a steward of another Group — receives `200` and an empty list.
+- **`POST /groups/{id}/grants`** `{resourceType, resourceId, verb, expiresAt?,
+  stepUpToken}` lets a **live owner or manager** share an object it holds with
+  this Group (AZ-A8, LENSES-c c2). The ceiling is `authenticated`; the act
+  checks, in this order and in one transaction: a **login session** (else `403
+  STEWARD_GRANT_REQUIRES_SESSION`); a **human Account acting as itself** with a
+  **live owner or manager row** here (else `403 STEWARD_GRANT_REQUIRES_STEWARD`,
+  also for a Group that does not exist); `resourceType` `project`, `skill` or
+  `service` (else `422 STEWARD_GRANT_TYPE_REFUSED`); a named `resourceId` (else
+  `422 STEWARD_GRANT_WILDCARD_REFUSED`); `verb` `read`, `write`, `use` or
+  `invoke` (else `422 STEWARD_GRANT_VERB_REFUSED`), within the write set for a
+  manager (else `403 STEWARD_GRANT_CEILING_EXCEEDED`); the object exists and is
+  readable by the caller (else `404 STEWARD_GRANT_TARGET_NOT_FOUND`, one body
+  for both); the caller holds the verb on it through a live grant or a
+  published Access-profile rule **and** may itself exercise that verb on it
+  now by the request path's own decision, its role ceiling included, so a
+  `viewer` holding a write grant confers no `write` (else `403
+  STEWARD_GRANT_CONTENT_CAP`; the `steward.refuse` audit row names the
+  condition, `content_cap` or `content_cap_decision`, which the response body
+  does not carry); for a **project** shared as `read` or `write`, the
+  verbs a project grant carries down to the project's Tasks, one of those
+  sources must be an **exact** live grant on that project (the caller's own or
+  a Group's it belongs to) whose verb covers the share: an Access-profile rule
+  or a type-wide grant reaches no Task, so it backs no such share (else `403
+  STEWARD_GRANT_CONTENT_CAP`, audited with condition `content_cap_exact`);
+  that exact grant and the membership carrying it are held `FOR SHARE` from
+  that check until the share commits, and the held rows are then looked up
+  again through the same grant condition the cap uses (the exact coordinate,
+  expiry, membership and the task-bounded role exclusion included), so a
+  concurrent revoke, in-place edit or handover to a task-bounded role waits,
+  or, if it committed first, refuses the share;
+  `expiresAt` on or before the latest expiry of those sources (for a project
+  `read` or `write` share, of the exact grants alone), omitted only when one
+  never expires (else `422 STEWARD_GRANT_BEYOND_HORIZON` with
+  `details.horizon`); no identical grant (else `409 GRANT_EXISTS`); and only
+  then the **step-up**, `action: "group.steward_grant"` and the Group's
+  **lowercase** id (else `403 STEP_UP_REQUIRED` with the `stepUp` challenge).
+  No refusal spends the token. The grantee is always this Group: `granteeType`
+  and `granteeId` are refused `400 UNKNOWN_FIELD`. Answers `201 {grant,
+  standing, stepUpTokenId}`; the row has `origin: "steward"`.
+- **`DELETE /groups/{id}/grants/{grantId}`** `{stepUpToken?}` lets any **live
+  owner or manager** revoke a grant of origin `steward` on this Group: `404
+  STEWARD_GRANT_NOT_FOUND` for a grant that is absent or not this Group's, `403
+  STEWARD_REVOKE_ORIGIN_REFUSED` (with `details.origin`) for a manual or
+  creation-default grant, then the step-up `group.steward_revoke` and the
+  Group's lowercase id. That token is bound to the Group, not to one grant id:
+  it is single-use, so one token revokes exactly one steward row, whichever
+  steward row of this Group it is spent on. Both acts audit `grant.create` / `grant.revoke` with
+  `origin`, `groupId`, `deciderStanding` and `stepUpTokenId`, and every refusal
+  as `steward.refuse` with `{act, refusal, condition}`. `/grants` keeps `root`
+  on every method.
 - **Audit.** `group.steward_appoint` and `group.steward_remove`, on success and
   on every refusal the handler or the service makes (`outcome: denied`, with
   the refusal code). The ceiling-stage `403 FORBIDDEN` is answered by the scope
@@ -516,8 +608,8 @@ code; there is no step-up, and `remove` asks for confirmation unless the global
 `--yes` flag is given, placed before the subcommand
 (`relayhall --yes group steward remove <group-id> <account-id>`; there is no
 per-verb flag). Sign in with `relayhall login` first: a bearer credential is refused
-`REQUIRES_LOGIN_SESSION`. In the dashboard, the Access manager's **Group roles**
-panel lists a chosen Group's roles with the holder and the live or inert flag
+`REQUIRES_LOGIN_SESSION`. In the dashboard, the **Group roles** panel on Groups
+lists a chosen Group's roles with the holder and the live or inert flag
 and its reason, to any session holding `principals:read`; appoint and remove
 are offered to a root session only. The candidate list the panel offers is a
 convenience: the server's `STEWARD_INELIGIBLE` answer is the authority for
@@ -649,6 +741,37 @@ is no MCP tool. The dashboard page is not part of this release.
   member with a live role row); a non-root viewer sees an owned object only
   when it can read that object. Every other caller, a steward of a disabled
   Group included, receives `200` with `member: null` and empty lists.
+
+### Permission Map (`v1.4`, `E1084`)
+
+Read-only, active-only relationship and authority map under `principals:read`,
+enforcing per-object page read scopes (`OBJECT_PAGE_READ_SCOPE`) plus
+`authorizePoint` on every node and edge, `isRootLoginSession` (`loginSession && root`)
+for every root-only view, and non-navigable label-only compartment subjects for
+Project `owner` login sessions:
+
+- **`GET /access-map/neighbours`** (`node=<kind>:<id>`, optional `edges`, `cursor`,
+  `limit` `1..24`, `activeOnly=true`): bounded 1-hop active-only expansion.
+  Never invokes `verdict()`; `board-wide` `class:authenticated` edges run one
+  batched `'read'`-only SQL check per distinct object type. Cursor pagination is
+  counted strictly after concealment filtering (`nextCursor` reveals zero hidden
+  counts). `directory-group-ref` mirrors `GET /directory-group-references`;
+  `identity-provider` requires a `root` login session.
+  - **`knowledge-writer` / `knowledge-attached` rule precedence:** (1) `root`
+    login session sees full compartments and writer provenance; (2) Project `owner`
+    login session (`services:read`) sees owned-Project compartments with
+    non-navigable label-only subjects (`navigable: false`), and active Group
+    members / live stewards see `group_knowledge_writers` without provenance;
+    (3) non-root `admin`/`operator` without Project ownership or Group
+    membership/stewardship and unpermitted bearers are concealed.
+- **`GET /access-map/why`** (`principal=<uuid>`, `object=<type>:<uuid>`, optional
+  `action`): live evaluator explanation via `sqlCondition(..., { includeSources: true })`,
+  with `nominatedBy[]` clipped strictly through `visibleNominatingEdges` (`why <= map`).
+- **`GET /access-map/simulate`** (`groupId=<uuid>`, optional `tier=use|edit`,
+  `candidateId`, `object`, `cursor`, `limit` `1..24`): `root` login session only
+  (`403 LOGIN_SESSION_REQUIRED` / `ROOT_SESSION_REQUIRED`), evaluated inside
+  `BEGIN TRANSACTION READ ONLY` with `pg_try_advisory_xact_lock` atomic
+  1-concurrent-run-per-caller cap (`429 ACCESS_MAP_SIMULATE_CONCURRENT_LIMIT`).
 
 Refusals: `400 INVALID_EXPLORER_TYPE`, `INVALID_EXPLORER_OBJECT_ID`,
 `INVALID_EXPLORER_QUERY` (`objectType` and `objectId` come together),
@@ -920,11 +1043,28 @@ this Account can use: `{ methods: ["password" | "sso", ...], preferred }`.
      STEP_UP_REFUSED`, `409 STEP_UP_ALREADY_COLLECTED`, `400
      STEP_UP_EXPIRED`.
 
+**Throttle.** Both step-up routes use the login throttle, under two keys:
+the caller's source (the same bucket `POST /auth/login`, `POST /auth/session`
+and `POST /auth/first-run` use, so failures at any of these doors count
+together) and the calling Account. It is checked before any password compare
+and before any collection, and answers `429 STEP_UP_THROTTLED` with a
+`Retry-After` header; the delay starts at the second failure, doubles, and is
+capped at five minutes. A wrong password counts as a failure, and so does a collection of a request
+id that is not one of the Account's own (`404 STEP_UP_REQUEST_UNKNOWN`);
+the other collection answers are the outcome of the person's own request and
+do not count. A success clears the Account's
+count only, never the source's, so proving your own password cannot reset a
+backoff that another door's failures built on the same source. The
+Account key is the only per-Account limit on a password guess:
+`AccountPasswordService` keeps no lockout or failure counter of its own (its
+check is one bcrypt compare), and the login doors throttle by source only.
+
 Either way the token is the same object, consumed the same way. Its
 `method` (`password` or `oidc`) is recorded on the token row and in the
-consuming act's audit evidence; the Identity-provider arm also writes
-`auth.step_up.reauthenticated`, `auth.step_up.refused` and
-`auth.step_up.mint` audit events. Every refused callback of a step-up
+consuming act's audit evidence. Both arms write an `auth.step_up.mint`
+audit event (`method`, `action`, `target_id`, `token_id`; never the token
+or the password); the Identity-provider arm also writes
+`auth.step_up.reauthenticated` and `auth.step_up.refused`. Every refused callback of a step-up
 request writes `auth.step_up.refused` with a `reason` (`auth_time_stale`,
 `provider_declined`, `subject_mismatch`, `other_id_token` or
 `callback_refused`) and its `refusal_code`; where the ID token was read,
@@ -990,6 +1130,94 @@ honours a positive `max_age` but not `max_age=0` is asked
 `{"prompt_login": false, "max_age": 30}`: a step-up more than 30 seconds
 after the person's last sign-in there is asked once, and one started
 sooner is refused stale and simply tried again.
+
+### CLI step-up hand-offs (E560)
+
+A program in a terminal can carry a decide, revoke, registration or
+shared-writer act that the dashboard reserves for a signed-in person with a
+step-up. The program only **asks**; the person **approves the exact act** in
+her own browser session with a fresh step-up; the program then performs that
+one request. The routes live on the public `/auth` mount and none is on MCP.
+
+1. **Start** — `POST /auth/cli-handoffs` with an `rh_` **Connector** credential
+   its owning Account enabled as a hand-off requester (below). An Agent
+   credential is refused `403 HANDOFF_REQUESTER_AGENT` (Agents ask through a
+   change request); any other credential `403 HANDOFF_REQUESTER_NOT_ENABLED`.
+   Body: `{ act, method, route, body, codeChallenge, codeChallengeMethod: "S256",
+   redirectUri?, clientLabel?, clientVersion? }`. `act` is one registry row:
+
+   | `act` | Request | Step-up `(action, targetId)` |
+   |---|---|---|
+   | `approval.approve` / `approval.deny` | `POST /approvals/{id}/approve` / `deny` | `(approval.decide, id)` |
+   | `grant.revoke` | `DELETE /grants/{id}` | `(grant.revoke, id)` |
+   | `grant.bulk_revoke` | `POST /grants/bulk-revoke` with `dryRun: false` | `(grant.bulk_revoke, idSetHash)` |
+   | `knowledge.source.register` | `POST /knowledge-source-registrations` | `(knowledge.source.register, fingerprint)` |
+   | `knowledge.shared-writer.add` / `.remove` | `POST /knowledge-shared-writers` / `/remove` | as the route |
+   | `approvals.read` | `GET /approvals`, `GET /approvals/{id}` for 5 minutes | none |
+
+   Anything else is `422 HANDOFF_ACT_UNKNOWN`; every other act needs its own
+   owner ruling. The body carries the act's own fields only; `stepUpToken`,
+   `confirmedFingerprint` and `confirmation` are the browser's
+   (`422 HANDOFF_FIELD_RESERVED`). The start reads no target and answers
+   `{ id, url, pairingPhrase, expiresAt }`; the hand-off waits 5 minutes.
+2. **Approve or deny** — the person opens `url`. `GET /auth/cli-handoffs/{id}`
+   (her stored login session, never a bearer or the break-glass sign-in:
+   `403 HANDOFF_STORED_SESSION_REQUIRED`) shows the act, the requester, the body
+   digest and the pairing phrase, and reads every target **as she may read it**:
+   a target she cannot read and an absent one are the same `not_found`, and
+   such an act cannot be approved (`404 HANDOFF_TARGET_NOT_FOUND`, the hand-off
+   closes). `POST …/approve` and `POST …/deny` need `Origin` equal to the
+   public origin (`RELAYHALL_PUBLIC_APP_URL`, else one exact `CORS_ORIGIN`) and
+   JSON. Approve takes `{ stepUpToken }` with an Identity-provider step-up when
+   the Account has one, otherwise `{ password }` (her own password, never the
+   deployment password); a registration also takes `{ confirmation,
+   confirmedFingerprint }`. The answer carries a one-time code (60 seconds):
+   eight characters to type back, or a loopback redirect.
+3. **Exchange** — `POST /auth/cli-handoffs/{id}/exchange` `{ code, codeVerifier }`
+   with the same credential: `{ actToken, stepUpToken, finalBody, expiresAt }`.
+   `actToken` (`rhca_…`) authenticates exactly one request — that method and
+   route, a body whose canonical (RFC 8785) hash is `finalBody`'s — within 120
+   seconds, once, as the person on her live session. Send `finalBody` verbatim
+   plus `stepUpToken`. Any other route answers as an unauthenticated call; a
+   different body is `403 HANDOFF_BODY_MISMATCH`.
+4. **Status** — `GET /auth/cli-handoffs/{id}/status` with the same credential
+   and the verifier in `x-relayhall-code-verifier`: `pending`, `approved`,
+   `closed` (denied, expired or not found alike) or `used` with the act's
+   status. Never re-send a used act session.
+
+The act's own audit row reads `auth_method = cli_session`, `transport = cli`,
+the hand-off id and the requester: "performed by her, requested by this
+Connector". An Account enables one of its own Connector credentials with
+`POST /credentials/{id}/cli-handoff-requester` `{ enabled, stepUpToken }` (a
+step-up bound to `('credential.cli_handoff_requester', id)`; dashboard only).
+
+**The confirmation page.** `url` is the dashboard page
+`/dashboard/cli-handoff/{id}`. It shows what `GET /auth/cli-handoffs/{id}`
+returns and decides nothing: it renders the act's target as the dashboard does
+and refuses (Deny only) a kind it has no exact renderer for; Approve uses the
+hand-off arm above (the Identity provider where the Account has one, else her
+own password sent to `…/approve`, never `POST /auth/step-up`); after approval
+it follows a loopback `redirectTo` of the accepted shape only, else shows the
+code to type back. nginx serves the page with `frame-ancestors 'none'`,
+`X-Frame-Options: DENY` and `Cache-Control: no-store`; every other dashboard
+response carries `frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`.
+The requester flag is set on My connections, Advanced, for the credential
+shown; `GET /principals/me/connectors` reports it as `cliHandoffRequesterAt` and
+lists both registry and OAuth Connectors with `connectorOrigin` and `objectCap`.
+Human owners edit non-Main `own_expression.objects` caps via `PATCH /api/principals/me/connectors/{id}`
+(login session only; widening requires step-up `connector.object_cap.widen`), or request edits via
+`connector.object_cap` change requests (bearers receive `CN1`).
+
+**The CLI.** `relayhall approvals list|show|decide`, `grant remove`, `grant
+bulk-revoke`, `knowledge source register`, `shared-writers add|remove` and
+`handoff status` are this protocol's client: PKCE S256 with a fresh verifier
+per hand-off, a loopback listener at exactly
+`http://127.0.0.1:<port>/relayhall-cli/callback` (or `[::1]`) or the typed-back
+code with `--no-browser`, the same requester credential at exchange, and the
+act sent once with `finalBody` verbatim. It keeps the verifier, the code and
+the act session in memory only, checks the pairing phrase and that `url` is on
+its API's origin before printing it, and never re-sends after a lost answer
+([cli.md](cli.md)).
 
 ### Access requests (AZ-A9 grant and credential requests, ratified 2026-10-10)
 
@@ -1258,7 +1486,8 @@ anything that moves a field up, or to a value not comparable with the old
   it), a legacy credential (`LEGACY_FROZEN`), and a revoked, graced or expired
   one (`CREDENTIAL_NOT_LIVE`). A field outside the table is
   `EDIT_FIELD_NOT_EDITABLE`; a body that changes nothing is `EDIT_NO_CHANGE`.
-- **E2 binds edits too**. `knowledge-contents:write`
+- **E2 binds edits too**. `knowledge-contents:write` (and, with the document
+  door, `knowledge-documents:write`)
   reaches an Agent credential only when the Agent's mint requests it
   explicitly, inside the parent's own grants (answer E2); no edit adds it.
   Adding it to an Agent credential is refused `422 AGENT_SCOPE_MINT_ONLY`
@@ -1347,6 +1576,14 @@ held-row check (`ALREADY_HELD`) and the request's `before` rows cover only the
 objects the caller reads, and the decider is told `409 OBJECT_NOT_FOUND` for
 an absent one.
 
+For a `read` row on a knowledge source (an exact `service` row the
+knowledge-capability predicate admits), the held-row check asks the knowledge
+set, not the point read: the row is held when a grant or an access-profile
+selector of the grantee covers the source (root covers every source), the
+condition `GET /knowledge-sources` asks. Every Account reads every Service at
+the point, so the point read would call every such row held. Every other type,
+verb and Service keeps the point-read check.
+
 | `targetType` | Target | `change` | Decided by |
 |---|---|---|---|
 | `grant.rows` | the objects in the rules | `{rules, expiresAt?}` (rules as a grant request's; never `admin`, never `surface`) | root, an administrator, or the owner of every object (a person, a Group owner or a Group manager) |
@@ -1356,8 +1593,30 @@ an absent one.
 | `credential.issue` | `targetId` = another existing Connector | `{scopes, transport?, label?, expiresAt?}` | root or an administrator |
 | `knowledge.compartment` | the Projects in `change` | `{sourceId, operation?, projectIds, expiresAt?}` | root, an administrator, or the owner of every Project (a person or a Group owner) |
 | `knowledge.shared_writer` | `targetId` = `<source>:organisation` | `{sourceId?, expiresAt?}` | root or an administrator |
+| `plugin.capability` | `targetId` = `<plugin>` or `<plugin>:<account>`, stored as the pair; for one Account as the grantee (omitted, your own) | `{capability, expiresAt?}`: a capability the loaded manifest's allow rules name; `view` is the default and is refused `TARGET_NOT_REQUESTABLE`; a plugin you cannot read answers `404 TARGET_NOT_FOUND` as an absent one | root or an administrator |
+| `knowledge.source_register` | none (the key is the bundle's certificate fingerprint) | `{bundle, allowedNetworks?, slug?, fulfils?}`: prepares registering a knowledge source; `fulfils` cites a request for a new source it answers | root or an administrator on a stored login session, who confirms the fingerprint |
+| `knowledge.source_register` with `change: {}` | none (the key is the sha256 of the reason after Unicode NFC and white-space folding) | `{}`: a request for a new source in words (KA-4 part C); approving it is `422 APPROVAL_WRITES_NOTHING`; it closes as `fulfilled` when a registration cites it, or is denied, withdrawn or lapses | an administrator answers it by registering the source citing it (`fulfils`) |
+| `knowledge.source_certificate` | `targetId` = a pinned knowledge Service | `{certificatePem, certificateSha256, expectedCurrentSha256}` | root or an administrator on a stored login session, who confirms the fingerprint |
+| `knowledge.repository_attach` | `targetId` = a knowledge repository the filer reads | `{group}` or `{project}` (a Group or Project the filer reads) | root, an administrator, or the holder of the authority the requester lacks: the registrant for the record, the Project's owner or the Group's live owner for the target (both when the requester holds neither); never its own filer unless it holds both |
+| `knowledge.repository_unregister` | `targetId` = a knowledge repository the filer reads | `{}` | root, an administrator or the registrant |
+| `knowledge.repository_erase` | `targetId` = an unregistered knowledge repository; filed by its registrant or an administrator | `{}` | root or an administrator; approving records the erasure order `{requestId, sourceId, repositoryId}` |
+| `knowledge.note_erase` | `targetId` = a knowledge source declaring `knowledgeSource.erasure`; filed by the note's owner Account (or its own Connector or Agent), or by a principal holding `services:admin` with admin reach on that source (never an Agent); anyone else, and a note the core's write audit names no single owner for, is `404 TARGET_NOT_FOUND` | `{refSha256}` or `{handle}` (a sealed handle of that source, never stored); a raw `ref` is `422 RAW_REF_REFUSED`; one open request per note (`409 NOTE_ERASE_PENDING`) | only the note's owner Account, on its own stored login session, with `knowledge-contents:write`; approving signs a 7-day erasure order (`applied_effect.order.signedOrder`, read only on `GET /approvals/{id}`); the receipt is recorded with `POST /approvals/{id}/erasure-receipt` |
+| `knowledge.document_erase` | `targetId` = a knowledge source whose `knowledgeSource.erasure.kinds` includes `document`; filed as a note erase is, by the document's owner Account (proven from the core's write audit of document commits only) or an administrator with admin reach on that source; anyone else is `404 TARGET_NOT_FOUND` | `{refSha256}` or `{handle}` of one original document (a handle of its derived `.text` is `422 DOCUMENT_HANDLE_DERIVED`); one open request per document (`409 DOCUMENT_ERASE_PENDING`) | only the document's owner Account, on its own stored login session, with `knowledge-documents:write`; approving signs the same 7-day erasure order; the receipt is recorded with `POST /approvals/{id}/erasure-receipt` and must name both `governor_proposal_titles` and `governor_document_proposals` and carry the run's post-erasure `document_verification` (`{status: verified|failed, basis, failures}`, closed lists; missing is `422 RECEIPT_DOCUMENT_VERIFICATION_MISSING`, any other shape `422 RECEIPT_DOCUMENT_VERIFICATION_SHAPE`); a recorded run whose check failed reads `orderState: erased_verification_failed` with the failures, never `erased`; `decision.documentErase` states what was erased, and only root or an administrator session reads `bytesStatus` (`bytes retained: referenced elsewhere`) |
+| `knowledge.source_configuration` | `targetId` = a knowledge Service (one that holds a knowledge endpoint or a registration) | `{before, after}`: each an object of the same knowledge owner-plane fields (`knowledgeQueryEndpoint`, `knowledgeGetEndpoint`, `knowledgeWriteEndpoint`, `knowledgeCoreCredentialRef`, `knowledgeClaimsMode`, `knowledgeSubjectMode`, `knowledgeRelevantGroups`, `knowledgeAllowedNetworks`), `before` the value each holds now; a secret value (`deliverySecret`, an endpoint carrying URL credentials) is `422 SECRET_VALUE_REFUSED`; another Service keeps `service.owner_plane`'s `422 TARGET_NOT_REQUESTABLE` | a root session only, on a stored login session (KA-3, K-C6): an administrator who is not root sees it and is refused `403 APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR`; approved or denied as filed; a field that no longer holds its filed `before` value lapses it `TARGET_CHANGED` (`409 EDIT_STALE`); the decision runs `PATCH /services/{id}/owner-plane`'s own code as the decider, which a session without `root` is refused `403 DECIDER_CEILING_EXCEEDED` |
 | `identity.role`, `identity.create`, `identity.status`, `credential.revoke`, `warrant.create`, `warrant.edit`, `warrant.revoke`, `warrant.resume` | see *Identity targets* below | | |
 | `project.owner`, `task.account_owner`, `report.account_owner`, `project.default_verifier`, `phase.default_verifier`, `charter.revision`, `phase.goal`, `task.roles`, `task.access`, `phase.access`, `report.visibility` | see *Object targets* below | | |
+| `group.member` | `targetId` = the Group | `{action: "add", accountPrincipalId, expiresAt?}` or `{action: "remove", accountPrincipalId}`: local rows only; a directory row is `409 DIRECTORY_MEMBERSHIP_MANAGED`; on a directory-bound Group a local row is the audited exception the directory never removes | a root session only; filed by root, an administrator, or a live owner or manager of the Group |
+| `group.steward` | `targetId` = the Group | `{action: "appoint", accountPrincipalId, role, expiresAt?}` (`owner` or `manager`) or `{action: "remove", accountPrincipalId}` (a manager row; an owner row is `403 STEWARD_OWNER_ROW_ROOT_ONLY`) | an owner row: a root session only, filed by root or an administrator. A manager row: root, an administrator, or a live owner of the Group (who may also file it), through gate (iii)'s own predicate, so its appointee is an active member |
+| `group.lifecycle` | `targetId` = the Group; for a create omitted, or `group-name:<name>` | `{action: "create", name, description?}`, `{action: "rename", name}` or `{action: "delete"}`; a delete inherits `GROUP_NOT_EMPTY`, `GROUP_HAS_STEWARDS` and the rest of the direct delete's refusals at decide | a root session only; filed by root or an administrator, a rename also by a live owner of the Group |
+| `group.ownership_status` | `targetId` = the Group | `{enabled}` | a root session only; filed by root, an administrator or a live owner of the Group |
+| `profile.assignment` | `targetId` = the access profile; `granteePrincipalId` (and `granteeType: "group"`) = the Account or Group | `{action: "assign", expiresAt?}` (a published profile) or `{action: "unassign"}` | a root session only; filed by root or an administrator |
+
+A row a Group-plane request adds (a member, a Group role, a profile assignment)
+carries an expiry, by default 14 days and at most 90; a decider may only shorten
+it, and the revert sweep removes the row on that date while it is still the row
+that decision wrote. `keep` is refused `INVALID_LIFETIME` for it. A removal, a
+lifecycle act and a status change are `keep` only. The direct `/groups` and
+`/access-profiles` doors are unchanged.
 
 Every other target type the design declares requestable is refused
 `TARGET_NOT_AVAILABLE`, naming the slice that builds it; a type declared out
@@ -1381,7 +1640,11 @@ executor that applies it accepts the decision's consumed token as its
 evidence and spends no second one. A decider whose Account, or a principal
 under it, is the requester's Account, the grantee or a member or steward of a
 Group grantee, the target principal, or named by the approved change is
-refused `403 SELF_DECISION_REFUSED` (root included). A target that changed
+refused `403 SELF_DECISION_REFUSED`, unless it decides on a root or
+administrator session on a stored login session (`session`, or the CLI act
+session): those cases are then lifted and the decision's ledger is stamped
+`selfApproved: true` with `selfCases` (the lifted cases). The break-glass
+session is not exempt. A target that changed
 after filing lapses the request `TARGET_CHANGED` and answers `409
 EDIT_STALE`; a knowledge change is re-checked against the export selection at
 decide. Every refusal leaves the step-up token unspent.
@@ -1395,7 +1658,12 @@ the new key, once. The requester and every other caller are answered `404`.
 `knowledge.shared_writer` change writes a core row at decide; the lifecycle
 exporter carries it in its next generation and records `approval.applied
 {generation}` on the request, once. A row no generation carried within 20
-generations is marked `export: stalled` with `approval.export_stalled`.
+generations is marked `export: stalled` with `approval.export_stalled`. An
+approved `plugin.capability` change writes one `plugin_access_entries` row at
+decide (`plugin.access.set`); no exporter carries it, and it takes effect at the
+next plugin proxy request with no restart. A non-view capability is the
+deployment plugin file's per-Account list or a live row of that table, for a read
+rule and a write rule alike; the row adds nothing to `view`.
 
 #### Standing, deciders and the hub
 
@@ -1441,7 +1709,13 @@ anything is applied (every refusal leaves the step-up unspent):
 3. self-approval is refused (`SELF_DECISION_REFUSED`, `cases` (a)-(d): the
    requester's Account, the grantee or a member or steward of a Group grantee,
    the target principal's Account, an Account the approved change names; over
-   the decider's whole subtree; root not exempt);
+   the decider's whole subtree), except for a root or administrator session on
+   a stored login session, whose cases are lifted: it decides, with one step-up,
+   and its decision's `approval.approved` event and `approval.approve` audit row
+   carry `selfApproved: true` and `selfCases`. An ordinary Account, an owner-tier
+   decider and the break-glass session keep every case. The standing arm, the
+   decider's ceiling and the executor's own refusals still apply (an
+   administrator never changes her own role: `SELF_ROLE_CHANGE_REFUSED`);
 4. the first standing that admits, recorded as `deciderStanding`: `root`;
    `administrator` (not for `grant.edit` and `grant.revoke`, which a root
    session alone decides); the owner tier — `owner` when every object's stored
@@ -1492,7 +1766,11 @@ credential request as `credential.issue`, an edit request as
 **The requester's view.** The requester's own reads carry the field diff
 only, never the relationship diff and never the decider. The requester side is
 self-approval case (a): the viewer's Account, or a principal under it, is the
-requester's chain-root Account, so it never decides the item (root included).
+requester's chain-root Account, so it never decides the item. A root or
+administrator session on a stored login session is not on the requester side:
+its cases are lifted, so it reads the decider's view (the hub item and
+`decision` carry `selfCases`, and the dashboard's decide form says that
+approving records a self-approval).
 On the session door, `GET /approvals/{id}` answers it `decision {view:
 "requester", change {fields, decided}, deciders, decidable: false, standing:
 null, refusal}`, its `approval` with `decidedByPrincipalId` and
@@ -1505,7 +1783,7 @@ same record, and its hub item has `relationships: null`, `fieldDiff` and
 `relationships: null` too. On the bearer door, `GET
 /delegation/access-requests/{id}` carries `diff {fields}` and no decider.
 
-The notification history (`GET /tasks/notifications`) follows the same rule
+The Timeline (`GET /notifications/timeline`) follows the same rule
 for every kind: on an approval row of an item whose requester is the viewer
 or lies under it, `actorHandle` names only the viewer's own identities' acts
 (its filing, its withdrawal); the decision, a lapse and a revert are listed
@@ -1526,14 +1804,7 @@ with `kind` and `status` filters) and withdraws, all on the bearer-only
 registry composes no `/approvals` path. The preview is a work-plane action
 behind the bootstrap gate. See [docs/mcp.md](mcp.md#asking-for-authority-you-lack).
 
-**In the dashboard.** "Request a change" on a Project's *Access &
-capabilities* tab and on the Knowledge page opens one dialog that reads the
-preview for the object, offers what it answers requestable (grant rows on the
-Project within the bounded verbs, for yourself or, with the owner's standing,
-for another Account; a knowledge compartment on chosen Projects, each ticked
-Project previewed for the chosen source and a refused one named by its code
-before anything is filed; with no knowledge source readable, the read grant
-on a knowledge Service by its id) and files on `POST /approvals/requests`. A decider's hub item of kind
+**In the dashboard.** "Request a change" on every object and settings surface named in design section 9.4 — a Project's *Access & capabilities* tab (beside *Project owner*), the *Phase* edit form, the *Task* detail rail (roles, account owner, restricted access, grants), *Report* detail (visibility, account owner, grants), the *Skill* modal and *Personality* detail page (grants), *Identities / Services* (`PrincipalsPage` and `IdentityDetailPage`: Service grants, Account role, Account status, credentials, Account creation), the *Group roles* panel on `/groups`, *My plugins* on `/settings/plugins`, the *Knowledge* page (the *Sources* popover, the *No knowledge sources available* card, and each source's *Access* tab), and the *Charter* page, plus **File a request instead** on *My connections* Advanced when an edit is refused `EXCEEDS_ACCOUNT_AUTHORITY` and the owner-plane prose refusals (`ProjectOwnerPanel`, `TaskAccountOwnershipPanel`, `CharterPage`) — opens the change-request drawer (`RequestChangeDialog`, `RequestGroupChangeDialog`, `RequestPluginCapabilityDialog`, `RequestChangeDrawer`) that reads `GET /approvals/requests/preview`, offers what it answers requestable (grant rows within the bounded verbs, for yourself or, with the owner's standing, for another Account; a knowledge compartment on chosen Projects, each ticked Project previewed for the chosen source and a refused one named by its code before anything is filed; with no knowledge source readable, the read grant on a knowledge Service by its id; or the object's own owner, Verifier, role, goal, access, visibility, Charter, Group, plugin, or identity/credential change) and files on `POST /approvals/requests`. A decider's hub item of kind
 `change` renders the *Before and after* region (the field table and the
 relationship table, with its one-line summary) above the narrowing controls
 of its target type: untick rows, verbs or objects, narrow an all-of-type row
@@ -1549,12 +1820,12 @@ notification centre beside *Approvals*, lists the session's own change
 requests with their status and field diff, and withdraws a pending one its
 own Account filed.
 
-**Not in this release.** The decision offers an approved expiry date only: the
-lifetime choice of design section 5.4 (keep, until a task ends, or until a
-date, with the preselection rule of the authority-edit form) and the MCP
-filing's `lifetime` field come with the change revert sweep in a later release.
-Until then a filed lifetime is not offered and the server derives
-it from `change.expiresAt`.
+**The lifetime.** Every filing and every decision carries the lifetime
+choice of design section 5.4 (keep, until a task ends, or until a date) on
+both doors, over MCP (`lifetime`) and from the CLI; the decide form preselects
+the filed choice (the authority-edit form's preselection rule) and the decider
+may choose a shorter one, never a longer one. See *Lifetimes and notices*
+below.
 
 #### Identity targets
 
@@ -1576,7 +1847,9 @@ Eight more target types are filable on both doors. Each names its object by
 The principal a change is about never decides it, nor an Account it sits
 under: the principal whose role or status changes and a revoked credential's
 holder are the *target principal* (`SELF_DECISION_REFUSED` case `c`), a
-warrant's holder is named by the change (case `d`); root is not exempt. The
+warrant's holder is named by the change (case `d`); a root or administrator
+session on a stored login session decides them as a self-approval, but never
+its own role (`SELF_ROLE_CHANGE_REFUSED`, the role act's own refusal). The
 decider narrows a role to a LOWER one only (by the scope class it derives:
 admin and orchestrator, operator, the writer roles, viewer; a sideways move
 within a class is `EDIT_ONLY_NARROWS`), and a warrant to a narrower scope
@@ -1606,9 +1879,12 @@ stays revoked.
 `/warrants`, `/grants`, `/groups`, `/access-profiles` or `/approvals` path,
 a pinned ban, and the read tool keeps `/delegation/warrants`.
 
-**Not in this release.** A role granted "until a date" with its revert waits
-for the change revert sweep (a later release); a role request is kept as filed
-until another request or the direct act changes it.
+**A role for a while.** A role change to a higher role may be filed or
+decided `until-date` (with `revertAt`, at most 90 days out) or `until-task`;
+at its end the previous role comes back, but only while the principal still
+holds the approved one (see *Lifetimes and notices* below). A role change kept
+as filed (`keep`, the default) stands until another request or the direct act
+changes it.
 
 #### Object targets
 
@@ -1653,6 +1929,89 @@ lapses it `TARGET_CHANGED` (`409 EDIT_STALE`). Every apply writes the
 target's own audit row with `{approvalId, kind: "change", targetType,
 deciderStanding, stepUp, requesterChain}` beside the act's own fields, which
 it never overrides.
+
+#### Lifetimes and notices
+
+How a change ends (design section 7.4) and who is told (section 9.5).
+
+- **The lifetime choice.** A filing names `lifetime` `{choice, revertAt?}`
+  (on `POST /approvals/requests`, on `POST /delegation/access-requests` and
+  as the MCP filing's `lifetime`); none named is the target's natural one. A
+  target that expires (`grant.rows`, `knowledge.compartment`,
+  `knowledge.shared_writer`, `credential.issue`, `plugin.capability`) takes `until-date` (its
+  `expiresAt` is the date; the default) or `until-task` (it also ends when the
+  related task, or for a phase-only request the phase, is completed, archived
+  or deleted; it needs `relatedTaskId` or `relatedPhaseId`). `identity.role`
+  takes `keep` (the default), `until-date` with `revertAt` or `until-task`
+  (optionally with `revertAt`, whichever comes first), the last two for a
+  higher role only (a revert only narrows). Every other target takes `keep`
+  only. Anything else is `422 INVALID_LIFETIME`, and nothing is filed. The
+  filed lifetime is stored as `requestedLifetime`. The preview names each
+  requestable target's `lifetimes` `{options, preselected}`.
+- **The decider's choice.** The point read (`decision.lifetime`) and the hub
+  item (`lifetime`) carry `{options, preselected, filed}`; the filed choice is
+  preselected. The approve body may carry `lifetime`: the same, or a
+  narrower one (keep to a date or a task bound; an earlier date; a task bound
+  added). A wider one (keep, a later date, the task bound dropped) is `422
+  INVALID_LIFETIME` before the step-up is spent. A decided lifetime that ends
+  the change is stored in `appliedEffect.lifetime` and its date in
+  `revertAt`; every decided lifetime, `keep` included, is in the
+  `approval.approved` event.
+- **A role for a while.** At its date, or at its task's terminal, the
+  previous role is restored by `system` (`principal.role.changed`, seam
+  `change request revert`), but only while the principal still holds the
+  approved role; a role changed since is left as it is, and the revert records
+  `outcome: "role-changed-since"`. Either way the request is stamped reverted
+  once.
+
+- **The revert sweep.** Every 60 seconds the server reverts each approved
+  change whose revert date has passed. The date is the approved expiry, stamped
+  at decide (`revertAt`). The revert is the protective act of the target and
+  removes only what the decision added: for `grant.rows` its rows are deleted
+  with an automatic `grant.revoke` by `system` (a row an assignment links is
+  handed over to that assignment instead, as for a grant request); for
+  `knowledge.compartment` the compartment rows the decision wrote, and no
+  others, are removed (`knowledge.compartment.revoke`); for
+  `knowledge.shared_writer` the writer row leaves as an expired row does
+  (`knowledge.shared_writer.expire`); for `plugin.capability` the row the
+  decision wrote, while it is still that row (an expired row already grants
+  nothing). The request stays `approved`, is stamped
+  `revertedAt` once, and records `approval.reverted` with `path: "revert"`.
+  A `credential.issue` ends with its credential's own expiry and is never
+  reverted by the sweep. Two sweeps at once revert a request once.
+- **Expired request-made grant rows are deleted.** The same sweep deletes
+  every grant row that names an approval of any kind and whose expiry has
+  passed, with an automatic `grant.revoke` by `system` carrying the approval,
+  its kind, the reason `GRANT_EXPIRED` and `expiredAt`. A row no approval
+  made, and a row that has not expired, is never touched. (An expired row
+  already confers nothing; the deletion makes the table say so.)
+- **A task-bound change ends with its task.** When the related task (for a
+  phase-only request, the phase) is completed, archived or deleted, an
+  approved `grant.rows` change filed with it, and any change decided
+  `until-task` (a compartment, a writer-list row, a role), is reverted at once
+  in the same transaction (`path: "terminal"`, reason `TASK_TERMINAL` or
+  `PHASE_TERMINAL`), a collected `credential.issue` has its credential revoked
+  (`approval.revoked`), and an approved one not yet collected lapses. Reopening
+  the task restores nothing.
+- **The decision notice.** When a change is approved or denied, the
+  requester's own Account (for a Connector or Agent, the Account above it) is
+  sent `approval.decided` on its enabled webhook endpoint: the approval id,
+  the target type, the outcome and the board link, never who decided. No other
+  Account's endpoint receives it, and a refused or rolled-back decision sends
+  nothing. It is not held to the endpoint's 60-second interval floor (it is one
+  notice per decision, never a broadcast), so another notice just before never
+  drops it. Bearer requesters still read `status`.
+
+**From the CLI** (`relayhall login --account <handle>` signs in as the named
+Account on `POST /auth/session`): `relayhall access request
+preview|file|status|withdraw` files on the session door and `relayhall
+approval list|show|approve|deny` reads and decides on `/approvals`, with the
+password step-up bound to `approval.decide` (typed at a hidden prompt on a
+terminal, never an argument or the environment); `--lifetime` and `--revert-at` carry the
+lifetime on `access request file`, `access-request file` and `approval
+approve`. `relayhall approvals list|show|decide` carries the same reads and
+decisions through a CLI hand-off instead (below, "CLI step-up hand-offs"), with
+the step-up in the browser. See [cli.md](cli.md).
 
 ### The approvals hub view (`GET /approvals?view=hub`)
 
@@ -1949,6 +2308,24 @@ The MCP tools `relayhall_subtask_create`, `relayhall_subtask_reorder` and
 editing Subtasks through the whole-Task `PATCH /tasks/{id}` `subtasks` array,
 which is unchanged.
 
+### Subtask progress on the Map's graph read
+
+`GET /tasks/graph` is the scoped bulk read the Map draws from (MCP
+`relayhall_task_graph` dispatches through it). Each Task node carries
+`progress`: `null` when the Task has no Subtasks, otherwise
+`{ done, total, byStatus }`.
+
+- `total` is how many Subtasks the Task has.
+- `done` is how many of them are `completed` or `skipped`.
+- `byStatus` counts the Subtasks in each state (`completed`, `skipped`,
+  `review`, `in-progress`, `stuck`, and `empty` for not started). A state no
+  Subtask is in is left out, so the counts always add up to `total`.
+
+The counts come from the same read, over the same Task ids the caller may
+read; they add no read, scope or authorization. The graph's ETag changes when a
+Subtask changes state, even when `done` stays the same. The route has no
+OpenAPI schema; this section and `docs/mcp.md` describe it.
+
 ### Task due dates
 
 A Task may name **when it is due**: `dueAt`, an ISO-8601 instant, accepted by
@@ -2173,9 +2550,9 @@ explicit value wins for its own field:
 | the Project names no inbox, or there is no Project | unphased, as before | the given status, otherwise `todo` |
 
 Only an ABSENT `phaseId` triggers the default; `null` is an explicit choice of
-the backlog and is honoured as one. This is how an authorised follow-up or a
-release blocker goes straight to To-Do in its active Phase: name the Phase and
-the status. The rule is decided once, inside the creating transaction, so every
+the backlog and is honoured as one. This is how a follow-up or release blocker
+of authorised work, filed by the human or Orchestrator coordinating the board,
+goes straight to To-Do in its active Phase: name the Phase and the status. The rule is decided once, inside the creating transaction, so every
 surface gets the same answer: the dashboard's New task form (which preselects
 the inbox phase and Ideas while nothing is chosen) and its Project Work-tab
 quick create, `relayhall_task_create` and `relayhall create`. The `201` body's
@@ -2302,12 +2679,18 @@ Three routes read the knowledge plane under `knowledge-contents:read`
   failing any of the three is absent with no marker, so an empty list and an
   empty registry look the same.
 - **`POST /knowledge-queries`** — one search across that set. Body:
-  `{protocol_version?: 2, q, sources?, kinds?, categories?, limitPerSource?, timeoutMs?, includeArchive?}`.
+  `{protocol_version?: 2, q, sources?, kinds?, categories?, limitPerSource?, timeoutMs?, includeArchive?, includeSuperseded?}`.
   `q` is 1–1024 characters. `sources` narrows to at most 16 source ids; ids you
   cannot query are ignored silently. `kinds` (`code`, `docs`, `data`) defaults
   to all three. `limitPerSource` is 1–25 (default 8) and `timeoutMs` 500–8000
-  (default 8000, the maximum). `categories` and `includeArchive` need `protocol_version: 2`,
+  (default 8000, the maximum). `categories`, `includeArchive` and `includeSuperseded` need `protocol_version: 2`,
   which also refuses any other key.
+  CodeMap v2 (selector amendment v1.7): `sources` may also hold the token
+  `"codemap"`, a `protocol_version: 2` field. Without it unified search never
+  returns code symbols. `["codemap"]` alone asks every readable Service that
+  declares the category `relaybrain:codemap` for code only; `["codemap", <ids>]`
+  asks those Services for prose and code. The token is stripped before the ids
+  narrow anything.
 - **`GET /knowledge-contents?handle=…`** — opens a cited result by its sealed
   handle under your current authority; `continuation` and `ifNoneMatch` are
   optional. A handle grants nothing by itself.
@@ -2338,7 +2721,24 @@ comes first:
 | `archive` | `{included, declaredBy}`: whether you opted in to the declared archive categories, and which consulted sources declare an archive (always within `consulted`) |
 
 `groups` holds each source's results in that source's own order, each with a
-sealed `handle`.
+sealed `handle`, plus optional v2 `reading` (`{kinds, rules, hint?, reranker?}`)
+showing how the source's deterministic rules read the query.
+
+**Search ratings** (amendment v1.4). `score` keeps its meaning. A v2 result
+may also carry, each optional and validated on its own (an unknown key or a
+malformed value drops that field, never the result):
+
+| Field | Meaning |
+|---|---|
+| `explain.retrievers` | which retrievers matched: `lexical` ("Words") and/or `semantic` ("Meaning") |
+| `explain.legs` | `{lexical?, semantic?}`: the result's rank in each leg the source fused |
+| `explain.sourceScore`, `sourceScoreMax`, `scoreKind` | together or absent: the source's own score, the best possible score in the mode that ran, and its kind. `kf-weighted-rrf` is the Knowledge Fabric broker's score (RRF × its authority weight; best = legs run × 1.2 / 61); `rank-agreement` is the source's fused RRF against first-in-every-leg (agreement between rankings, not quality). The bar is their ratio. A source with one ranking sends none: rank only |
+| `authorityClass` | `canonical`, `wrap-up`, `human-authored` or `agent-derived` |
+| `superseded` | a newer version exists. `by` is its sealed handle, sent only when you may read it; otherwise the object is empty, so an unreadable newer version is never disclosed |
+| `match` | amendment v1.5: `{words, meaning?, strength?, wordScoreRaw?, rules?}`. `words` (`0..1`) is the share of distinct query terms (`kf-bm25-v1`) in the note; `meaning` (`0..1`) is the semantic cosine when that leg matched; `strength` (`strong` or `weak`) is sent once measured thresholds exist (a non-empty group with `strength` present and no `strong` hit shows `"No strong match"`); `wordScoreRaw` (finite number, may be negative) goes to full readers only; `rules` lists ordering rule notes |
+
+A source hides older versions by default; `includeSuperseded: true` asks it
+for them (sent to v2 sources as `include_superseded`). It grants nothing.
 
 **The time budget** (amendment v1.3). Each v2 source is told
 how long the core will wait for it: `budget_ms`, the source's dial budget
@@ -2358,10 +2758,224 @@ sooner and may answer `partial`.
 `KNOWLEDGE_KINDS_INVALID`, `KNOWLEDGE_SOURCES_INVALID`, `KNOWLEDGE_LIMIT_INVALID`,
 `KNOWLEDGE_TIMEOUT_INVALID`. `400 INVALID_SELECTOR` is a v2 selector your
 visible sources cannot serve or a malformed one: an unknown key, a category no
-visible source declares, a non-boolean `includeArchive`, or `categories` or
-`includeArchive` without `protocol_version: 2`. `422 SOURCE_SELECTION_TOO_BROAD`
+visible source declares, a non-boolean `includeArchive` or `includeSuperseded`, or
+`categories`, `includeArchive` or `includeSuperseded` without `protocol_version: 2`. `422 SOURCE_SELECTION_TOO_BROAD`
 (with `auditRef` only) means more than 16 eligible v2 sources; narrow with
 `sources`, `kinds` or `categories`.
+
+## Knowledge sources: administration and reachability (F14 Knowledge pages)
+
+Two reads behind the Sources tab of the Knowledge page. Each has the route
+ceiling `services:read` (owner ruling E548). The administration list answers
+root, an administrator login session and (owner ruling E612) an **administrator
+bearer**: an administrator Account's own credential, its Main Connector or a Connector holding `services:admin` (owner ruling E612; never an Agent); MCP serves it as
+`relayhall_knowledge_source_administration_list` and the CLI as
+`relayhall knowledge-sources admin`. Every other bearer credential and every API
+key is refused. The status read also answers an `rh_` bearer (MCP serves it as
+`relayhall_knowledge_source_status_get`, or `relayhall_knowledge_statistics_get`
+with `source`; the CLI as `relayhall knowledge-status`): the estate for an
+administrator bearer, its own principal's rows for every other. They
+do not ride the `knowledge-contents:read` rule of `GET /knowledge-sources`, which
+is unchanged.
+
+- **`GET /knowledge-source-administration`** → `200 {success, schemaVersion:
+  "rh.knowledge-source.administration/1", sources}`. Root, an administrator
+  login session or an administrator bearer only. It lists every capable, unretired knowledge Service,
+  whatever the caller's selector (an administrator with no selector still sees
+  a source registered by hand), each with `id`, `slug`, `name`, `description`,
+  `inProcess`, `registrationOrigin` (`services`: registered through Settings,
+  Services; `by-hand`: registered on the owner plane with no registration row;
+  `built-in`: the board's own source), `protocolVersion`, `compartmentMode`,
+  `categories`, `classes`, `compartments`, `ownerPlane` (null for the board
+  source; otherwise `queryEndpoint`, `getEndpoint`, `writeEndpoint`,
+  `credentialReference`, `credentialResolves`, `claimsMode`, `subjectMode`,
+  `relevantGroups`, `allowedNetworks`), `registration` (the
+  `rh.knowledge-source.registration-state/1` object when a registration row
+  exists, else null) and `confirmedByLabel` (who confirmed the fingerprint at
+  registration, by display name). `credentialReference` is the NAME of the channel
+  credential and `credentialResolves` says whether that name resolves in the
+  core's environment; no secret value is ever in the body.
+- **`GET /knowledge-source-status/{id}`** → `200 {success, schemaVersion:
+  "rh.knowledge-source.status/1", sourceId, audience, windowDays, windowStart,
+  recordedBy, reached, sourceFailure, refusedForCaller}`, each class `{searches,
+  gets, lastAt}`. The figures come from the core's own audit of searches and
+  reads over the last seven days, and they are aggregates only: no query text,
+  audit reference, caller or credential id, compartment or result count leaves
+  the route. `reached` is a search answered without dropped invalid results or
+  a read that returned content or was not modified; `sourceFailure` is a search
+  that timed out, was unavailable or answered with dropped invalid results, or
+  a read that failed in transport or came back invalid; `refusedForCaller` is
+  the source declining the caller, counted apart and never read as an outage. A
+  search or read the core never dialled is not counted, and a search whose audit
+  write failed is not counted. Root or an administrator session reads the
+  estate (`audience: "estate"`) for any source of the administrator list; any
+  other login session reads only its own rows (`audience: "own"`) and only for
+  a source in its own `GET /knowledge-sources` set. For a session of an Account
+  its own rows are the Account's and those of its own Connectors and Agents
+  (owner ruling E574, as on the recorded figures): the principals of kind
+  Connector or Agent whose stored parent chain ends at that Account, a disabled
+  or terminated one's past searches included; a session that resolved to a
+  Connector or an Agent reads only that principal's rows. The server chooses the
+  audience and the principals; no parameter does. An administrator bearer
+  (owner ruling E612) reads the estate exactly as an administrator session does.
+  Every other `rh_` bearer (owner ruling E548) never reads the estate, a root
+  bearer of a non-administrator and an administrator's other Connectors
+  included: it reads its OWN principal's rows only (never its Account's or a
+  parent's; a parentless service principal on an `rh_` credential reads its own
+  rows only, never a subtree), and only for a source of its own `GET /knowledge-sources` set that it
+  may read (that route's own ceiling, `knowledge-contents:read`) and that its own
+  authority reads at `GET /services/{id}`; every other source is the same 404. A
+  bearer whose chain does not resolve to an Account is refused `PRINCIPAL_REQUIRED`.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 403 | `KNOWLEDGE_SOURCE_ADMINISTRATION_REQUIRES_SESSION` | a bearer credential that is not an administrator bearer (an Agent always), or an API key, on the administration list |
+| 403 | `KNOWLEDGE_SOURCE_ADMINISTRATION_REQUIRES_ADMINISTRATOR` | a login session that is neither root nor an administrator |
+| 403 | `KNOWLEDGE_SOURCE_STATUS_REQUIRES_SESSION` | an API key (the legacy key or the reports key) on the status read |
+| 403 | `PRINCIPAL_REQUIRED` | the session has no resolved Account, or a bearer's chain does not resolve to one |
+| 403 | the `services:read` ceiling | a caller without `services:read`, on either read |
+| 404 | `KNOWLEDGE_SOURCE_NOT_FOUND` | a source outside the viewer's set, an unknown id and a malformed id answer identically |
+
+## Knowledge source access (F14 Knowledge pages, Access tab)
+
+The read behind the Access tab of the Knowledge page: who may read or write a
+knowledge source's Project compartments and its shared area. The route ceiling is
+`services:read`. A login session reads it, and so does an `rh_` bearer (owner
+ruling E548: the MCP tool `relayhall_knowledge_access_get` and the CLI's
+`knowledge-access` carry it), which gets at most the owner view, computed through
+its own effective authority (its scopes, including `projects:write`, and its own
+objects), unless it is an administrator bearer (owner ruling E612), which gets the
+administrator view. Every caller reads
+the source through its own authority first, so a source it cannot `GET
+/services/{id}` answers the same 404. The legacy API key is refused
+`KNOWLEDGE_SOURCE_ACCESS_REQUIRES_SESSION`. It writes nothing: a change is a
+`knowledge.compartment` change request (decided on `/approvals`) or the
+shared-writer act below.
+
+- **`GET /knowledge-source-access/{id}`** → `200 {success, schemaVersion:
+  "rh.knowledge-source.access/1", sourceId, viewer, export, projects, truncated,
+  sharedWriters}`. The server decides `viewer`; no parameter does.
+  - `administrator` (root, an administrator session or an administrator bearer) may address every capable,
+    unretired knowledge Service except the board's own source, whatever its
+    selector. `projects` holds every Project the live export selection carries
+    (every Project in `all-projects` mode) and every Project holding a grant row,
+    each `{id, name, active, exported, grants}`; each grant is `{subject: {type
+    ("account" | "group"), id, label}, operation, addedBy ({kind: "system"} or
+    {kind: "person", id, label}), addedAt, expiresAt, approval ({id, export:
+    "applied" | "stalled" | "waiting", generation} or null), delivered,
+    notDeliveredReason}`. `delivered` is computed by the lifecycle exporter's own
+    filter; `notDeliveredReason` is one of `no-live-export`,
+    `project-not-exported`, `project-inactive`, `subject-not-exported`,
+    `subject-not-human`, `subject-inactive`, `group-not-relevant`. `export` is
+    `{live, recordedAt, stale, staleAfterSeconds, projectSelection,
+    accountSelection: {mode, count}}`; the answer also carries `personalConsents:
+    {count}` and the writer list in its administration view.
+  - `owner` (a session on the change-request owner tier: `projects:write` plus an
+    owner source, so a Project owner or an owner or manager of the Group that owns
+    the Project) may address a source of its own `GET /knowledge-sources` set that
+    the `knowledge.compartment` request accepts. `projects` holds only the
+    Projects it owns, each marked `exported`; each grant is `{subject: {type,
+    label}, operation, addedBy ("system" | "person"), expiresAt, approvalId}`.
+    `export` has no `accountSelection`, there is no `personalConsents`, and the
+    writers are `{accountId, label}` only.
+  - `none` (any other session) gets `200` with `export: null` and empty rows,
+    never a 403.
+  - The export selection is held in the core's memory: `recordedAt` is the last
+    signed snapshot, `stale` is true once it is older than `staleAfterSeconds`
+    (60), and `live: false` means this core exports nothing for the source (only
+    one source per core is exported) or has written no snapshot since it started;
+    every Project is then `exported: false`.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 403 | `KNOWLEDGE_SOURCE_ACCESS_REQUIRES_SESSION` | the legacy API key or the reports key |
+| 403 | `PRINCIPAL_REQUIRED` | the session has no resolved Account, or the bearer's Account chain does not resolve |
+| 404 | `KNOWLEDGE_SOURCE_NOT_FOUND` | the board source, a source outside the viewer's set, an unknown id and a malformed id answer identically |
+
+## Knowledge statistics (F14 Knowledge pages, status panel)
+
+The read behind the status panel's **Last 7 days, as recorded by the core**: queries
+per day, and how often each source answered, from the core's own audit of
+searches and reads. The route ceiling is `services:read`, like the Access read: the
+figures disclose no content. A login session
+reads it, and so does an `rh_` bearer (the MCP tool
+`relayhall_knowledge_statistics_get` and the CLI's `knowledge-statistics` carry it),
+which reads only the rows its OWN principal wrote (a Connector or an Agent; never its Account's other principals) and never the
+estate, unless it is an administrator bearer (owner ruling E612: an administrator Account's own credential, its Main Connector or a Connector holding `services:admin` (owner ruling E612; never an Agent)), which reads the estate.
+
+- **`GET /knowledge-source-statistics`** → `200 {success, schemaVersion:
+  "rh.knowledge.statistics/1", audience, windowDays, timeZone, windowStart,
+  recordedBy, days, sources}`. The window is the seven UTC days ending today,
+  today included, up to the moment of the read; `windowStart` is midnight UTC of
+  its first day, and a row dated in the future is counted nowhere. `days` holds
+  one `{date, queries}` per day, zero-filled; one search is one query whatever it
+  fanned out to. Each of `sources` is `{sourceId, name, inProcess, reached,
+  sourceFailure, refusedForCaller, shareReached}`, each class `{searches, gets}`
+  by the outcome classes of the reachability read above, and `shareReached` is
+  `reached / (reached + sourceFailure)` over searches and reads together, rounded
+  to four places, or `null` when nothing was dialled. A refusal of the caller is
+  never in the share. Aggregates only: no query text, audit reference, caller or
+  credential id, compartment, result count or time finer than a day.
+  - `audience: "estate"` (root or an administrator login session): every caller's
+    rows, for every capable, unretired knowledge Service.
+  - `audience: "own"` (every other login session, and every `rh_` bearer): for a
+    login session of a parentless Account, the rows of the Account itself and of
+    its own Connectors and Agents (owner ruling E563; the subtree is read from the
+    stored principal chain, never from the request, and never reaches a principal
+    under another Account); for every `rh_` bearer, and a session that resolved to
+    a parented principal, only the rows of that one principal (a Connector's or an
+    Agent's own; never its Account's, an Agent's never its parent Connector's), for
+    the sources of its own `GET /knowledge-sources` set, and only when it passes that
+    route's own ceiling (`knowledge-contents:read`, asked as the scope map asks
+    it): a caller without it gets `sources: []` and still its own `days`. A source
+    outside that set is absent, with no marker and no count.
+  - The server decides the audience; no parameter does.
+
+| Status | Code | Meaning |
+|---|---|---|
+| 403 | `KNOWLEDGE_STATISTICS_REQUIRES_SESSION` | the legacy API key or the reports key |
+| 403 | `PRINCIPAL_REQUIRED` | the session has no resolved Account, or the bearer's Account chain does not resolve |
+| 403 | the scope ceiling | the caller does not hold `services:read` |
+
+## Knowledge repositories (repository map, slice RM-1)
+
+The core half of the repository map: the record of a registered git
+repository, owned by the knowledge Service that maps it; its attachments to
+Groups and Projects, which decide who reads its map; and the administrator
+declarations of forge hosts and forge credential references (names and policy,
+never a value). The core runs nothing: the records reach the Service in the
+signed lifecycle snapshot (`docs/contracts/knowledge-v2/lifecycle-exporter.md`).
+MCP tools, dashboard pages and the CLI verbs for these routes come in RM-5.
+
+| Method and path | Scope | Rule |
+|---|---|---|
+| `GET /knowledge-repositories[?serviceId=]` | `knowledge-repositories:read` | the records whose map the caller reads, those it registered, or all for `:admin` |
+| `POST /knowledge-repositories` | `knowledge-repositories:write` | register: `{serviceId, displayName, url, ownerPrincipalId, projectId, groupIds, branch?, branchMode?, extraBranches?, releaseGlobs?, maxTrackedBranches?, intervalHours?, quietWindow?, credentialRef?, enabled?, sourceResourceId?}`; CodeMap v2: an administrator session, or a live owner of every Group who holds the Project; one Group attachment per Group, each inside the credential's audience ceiling (an empty ceiling admits none) |
+| `GET /knowledge-repositories/{id}` | `knowledge-repositories:read` | one record; an unreadable one answers `404 REPOSITORY_NOT_FOUND` exactly as an unknown id; `exportStatus` only for its registrant and administrators |
+| `PATCH /knowledge-repositories/{id}` | `knowledge-repositories:write` | the registrant or `:admin`; `displayName`, `intervalHours`, `quietWindow`, `enabled` always; `url`, `branch`, `credentialRef` until attached or requested (`422 REPOSITORY_LOCKED`) |
+| `POST /knowledge-repositories/{id}/attachments` | `knowledge-repositories:write` | `{group}` or `{project}`, `stepUpToken` bound to (`knowledge.repository.attach`, id): a login session holding both authorities; otherwise file `knowledge.repository_attach` |
+| `DELETE /knowledge-repositories/{id}/attachments/{attachmentId}` | `knowledge-repositories:write` | detach: that target's authority, or the owner, registrant, Project admin/manager or an administrator |
+| `POST /knowledge-repositories/{id}/unregister` | `knowledge-repositories:write` | the registrant or `:admin` on a login session, `stepUpToken` bound to (`knowledge.repository.unregister`, id) |
+| `POST /knowledge-repositories/{id}/rebuild` | `knowledge-repositories:write` | Rebuild now (CodeMap v2): the record authority on a login session, `stepUpToken` bound to (`knowledge.repository.rebuild`, id); one queued rebuild per repository (`409 REBUILD_ALREADY_QUEUED`), six a UTC day (`429 REBUILD_DAILY_LIMIT_EXCEEDED`); a Connector or Agent files `knowledge.repository_rebuild` |
+| `POST /knowledge-repositories/forge-credentials/{id}/discover` | `knowledge-repositories:write` | list an org connector's repositories: its `usableBy` or an administrator login session (`403 FORGE_DISCOVER_NOT_USABLE`); `503 CODEMAP_EXTENSION_NOT_ENABLED` until the CodeMap extension is reachable |
+| `GET /code-map/repos/{id}/status`, `/search`, `/nodes/{nodeId}/neighborhood`, `/path`, `/file` | `knowledge-repositories:read` | the CodeMap reads of a record you read (an unreadable one answers `404` exactly as an unknown id); `503 CODEMAP_EXTENSION_NOT_ENABLED` until the Guardian channel exists |
+| `GET /knowledge-repositories/forge-hosts`, `GET /knowledge-repositories/forge-credentials` | `knowledge-repositories:read` | the declarations (names and policy) |
+| `POST /knowledge-repositories/forge-hosts`, `PATCH /knowledge-repositories/forge-hosts/{id}` | `knowledge-repositories:admin` | an administrator login session with a step-up (`knowledge.forge.host.declare` bound to the host, `.change` to the id) |
+| `POST /knowledge-repositories/forge-credentials`, `PATCH /knowledge-repositories/forge-credentials/{id}` | `knowledge-repositories:admin` | the same gate (`knowledge.forge.credential.declare` bound to the name, `.change` to the id); a change while records name the credential keeps its host and prefixes covering them (`409 FORGE_CREDENTIAL_IN_USE`) |
+
+Refusals, each by name and each refused act audited as denied:
+`REPOSITORY_HOST_NOT_DECLARED`, `REPOSITORY_CREDENTIAL_REQUIRED`,
+`REPOSITORY_CREDENTIAL_SCOPE`, `REPOSITORY_CREDENTIAL_NOT_USABLE`,
+`REPOSITORY_SERVICE_NOT_FOUND`, `REPOSITORY_LIMIT`, `REPOSITORY_FIELD_INVALID`,
+`REPOSITORY_NOT_REGISTRANT`, `REPOSITORY_LOCKED`, `REPOSITORY_UNREGISTERED`,
+`REPOSITORY_ATTACH_REQUIRES_SESSION`, `REPOSITORY_ATTACH_NEEDS_BOTH_AUTHORITIES`,
+`REPOSITORY_TARGET_NOT_FOUND`, `REPOSITORY_ALREADY_ATTACHED`,
+`REPOSITORY_GROUP_NOT_RELEVANT`, `REPOSITORY_CEILING`,
+`REPOSITORY_DETACH_NEEDS_AUTHORITY`, `REPOSITORY_UNREGISTER_REQUIRES_SESSION`,
+`FORGE_DECLARATION_REQUIRES_ADMINISTRATOR`, `FORGE_HOST_DECLARED`,
+`FORGE_CREDENTIAL_DECLARED`, `FORGE_CREDENTIAL_IN_USE`, and the step-up
+challenge `STEP_UP_REQUIRED`. Attach, unregister and erase are also change
+requests (see the target table under *Change requests*).
 
 ## Knowledge writes (RB-11 Governor v0)
 
@@ -2376,9 +2990,15 @@ note content. The wire the core dials is specified in
   → `200 {success, source, auditRef, result}`, where `result` is the source's
   proposal unchanged: `proposal_id`, `preview_digest`, `expires_at`, the exact
   bytes it would write (`content_base64`, `content_sha256`, `byte_length`), the
-  target compartment and the resolved `audience`. `target` is `"default"`,
-  `"personal"` or `{compartmentId}`; the default is the Task's Project with a
-  Task context and your personal notes without one. `basis` and `revisionOf`
+  target compartment and the resolved `audience` (plus `resolved_target`). `target` is `"default"`,
+  `"personal"`, `"shared"`, `"public"`, `{projectId}`, `{groupId}` or `{compartmentId}`; the default is
+  the Task's Project with a Task context and your personal notes without one.
+  `"shared"`, `"public"`, `{projectId}` and `{groupId}` (that Group's knowledge space) are
+  named targets: the source resolves them to the compartment the opaque
+  `{compartmentId}` would name and refuses them exactly where that form is
+  refused (`"shared"` is refused in a Task context, so an Agent never writes
+  it). With `revisionOf`, a named target must resolve to the note's own
+  compartment. `basis` and `revisionOf`
   are sealed handles; `expectedRevision` is `"absent"` for a new note and the
   sha256 you read for an update (`revisionOf` required). Omitting `source`
   picks the one write-capable source your grants admit; zero or several answer
@@ -2424,6 +3044,20 @@ The source's own refusals pass through with their status and `refusedBy:
 `preview_mismatch`, `revision_conflict` (409), `proposal_expired` (410),
 `daily_cap` (429), `internal_error` (500), `commit_unverified` (502, with a
 `handle` for the flagged revision) and `unavailable` (503).
+
+**Document door (DD-5).** Streaming document proposals travel over
+`PUT /knowledge-writes/documents/propose` under `knowledge-documents:write`
+(mint-only for Agents, `AGENT_SCOPE_MINT_ONLY`), while JSON document `retire`
+and `review-release` proposals, `preview`, and `commit` ride
+`POST /knowledge-writes/{propose,preview,commit}` with `kind: "document"` under
+`knowledge-documents:write`. Post-commit digestion status is read via
+`POST /knowledge-sources/{id}/documents/status` (`knowledge-contents:read`).
+Releasing a document paused by a secret-scan hit (`action: "review-release"`,
+human act `KD1`) requires the deployment owner — defined in Core as a
+parentless human Account holding role `admin` or `orchestrator` and the `root`
+scope — in a stored login session (`via: "session"`) with a fresh single-use
+step-up token (`action: "knowledge.document.review-release"`, bound on `propose`
+to the document handle/ref and bound on `preview`/`commit` to the `proposal_id`).
 
 **Audit.** Every act writes an append-only `knowledge_write_audit` row before
 the dial and another after it; if either cannot be written the act fails. Rows
@@ -2521,10 +3155,44 @@ Postgres `22001` truncation error to `400 VALUE_TOO_LONG`.
 `summary` is optional on `POST /reports`; when omitted the server generates one
 from the content and always trims it to fit.
 
-**Request body size:** the API uses the express default of **100 KB** for JSON
-bodies. A larger body (e.g. a report with inline base64 images) is rejected by
-express before routing, so it surfaces as a generic error rather than the
-envelope above — keep report content under ~95 KB or upload media separately.
+**Request body size:** the API enforces a **1 MiB** (`1048576` bytes) ceiling
+for JSON bodies (`jsonBodyOptions`). A larger body (e.g. a report with inline
+base64 images) is rejected by `express.json` before routing, so it surfaces as
+a generic error rather than the envelope above — keep report payloads well
+under 1 MiB or upload media separately.
+
+## Bulk archive and its keyed retry
+
+`POST /tasks/bulk-archive` `{taskIds, reason?}` archives up to 200 named
+Completed Tasks. Each Task is checked on its own: it needs write authority, and
+a Task outside the caller's grants answers `NOT_FOUND` exactly as a missing one.
+`results` are in input order (`ARCHIVED`, `ALREADY_ARCHIVED`, `NOT_COMPLETED`,
+`NOT_FOUND`, `FORBIDDEN`, `LIFECYCLE_POLICY_DENIED`, the two `*_BUSY` codes or
+`ERROR` with an `errorId`), and a failure on one Task never stops the others.
+After the act the route reads every Task the caller may write back and answers
+`readBack {checked, clean, drift}`: it expects `archived` for an archived result
+and the earlier status otherwise, the same Phase as before, an archive row as
+the newest status history row for `ARCHIVED`, and `updated_at` at or after the
+act for a Task archived by this call. Each `drift` row is `{id, field,
+expected, actual}`; `unavailable: true` means the read-back itself failed and
+the Tasks must be re-read.
+
+The route takes the optional `Idempotency-Key` (operation `task.bulk.archive`,
+credential-scoped; migration 203). Send the same key with the same body after
+a partial failure or an uncertain answer. If the stored answer still holds a
+Task that was not archived, the retry resumes instead of replaying: every Task
+is checked again under current authority, a Task the stored answer archived is
+reported with `carried: true` and is not archived a second time, only the
+other Tasks reach the archive, and the merged list replaces the stored answer
+(`Retry-Resumed: true`, `retry {resumed, carried}`). A same-key retry acts on every Task in the batch that is not yet archived — including Tasks refused the first time — under their current state and the caller's current authority. A Task the caller can no
+longer write answers `NOT_FOUND`, carried or not, so a retry never acts on a
+Task the caller cannot act on. When every Task in the stored answer is
+archived, the stored answer is returned under `Retry-Replayed: true`. A
+different body with the same key is refused `409 IDEMPOTENCY_KEY_REUSED`;
+after the 24-hour retention the key starts a new act. MCP
+`relayhall_task_archive_bulk` requires the key, the CLI `bulk-archive` always
+sends one (it prints the key it minted), and the dashboard sends one per batch
+and retries a batch once with the same key.
 
 ## Batch updates
 
@@ -2648,103 +3316,6 @@ offline or does not answer within about 15 seconds gets an `offline` or
 `unanswered` receipt with `fallback: "polling"`; the Task is unchanged and
 the Connector's `GET /events` polling still finds it.
 
-## Notifications (the history)
-
-No dashboard surface reads these routes any more: since Slice B of the
-Notifications and Timeline design the bell, the dashboard's
-"Needs your action" card and the Notifications tab read
-`GET /notifications/actions`, and the Timeline tab and the dashboard's
-Activity widget read `GET /notifications/timeline` (next section). The
-history routes stay, unchanged, for any remaining API reader until the
-retirement release one release after Slice B. They are served from the
-ledgers the board already keeps, with read state per principal
-(migration 144). Nothing is stored as a notification. These routes are
-internal (see OpenAPI coverage below), and this section is their contract.
-
-`GET /tasks/notifications` (route ceiling `tasks:read`; an identity with no
-resolved principal is refused `403 PRINCIPAL_REQUIRED`):
-
-| Query | Meaning |
-|---|---|
-| `who` | `mine` (default) or `all` ("everything I can see") |
-| `type` | one of, or a comma-separated list of: `status`, `stuck`, `review`, `approval`, `skill` (default every type) |
-| `unread` | `true` lists only rows this principal has not read |
-| `before` | the `cursor` of the last row of the previous page |
-| `limit` | 1 to 100, default 50 |
-
-A value outside a grammar is a `400` (`INVALID_NOTIFICATION_FILTER`,
-`INVALID_NOTIFICATION_CURSOR`, `INVALID_NOTIFICATION_LIMIT`).
-
-The rows, newest first:
-
-- `status`: a task's status moved (feed `task.updated` with a status
-  change). `event: "status_changed"`, `from`, `to`.
-- `stuck`: a task was found stuck (feed `task.stuck`). `event: "exception"`,
-  `exception { name: "task.stuck", reason }`. This notice is ADDRESSED. Only
-  the task's shepherd, else its creator, else its owner, or root, sees it,
-  under every filter (strategy section 2.6.4; RH-P3.C8).
-- `review`: native verification was requested for a task (feed
-  `task.review_requested`). `event: "review_requested"`.
-- `approval`: a row of an approval's ledger (`approval_events`).
-  `event: "approval"`, `approvalId`, `approvalKind`, `approvalAction`
-  (`approval.requested`, `.approved`, `.denied`, `.collected`, `.lapsed`,
-  `.revoked`), `approvalStatus` and the acting handle. Login sessions only, and
-  only for approvals inside the session's approvals self-scope (the predicate
-  `GET /approvals` lists with). A bearer credential never reads these rows.
-- `skill`: a skill version moved to `review`, `published`, `retired`, or back
-  to `draft` after review (`skill_version_events`). `event: "skill"`,
-  `skillId`, `skillName`, `skillVersion`, `from`, `to`. Needs `skills:read`.
-  Transitions of an unpublished version also need the manage scopes that
-  `GET /skills/{id}/versions` requires.
-
-Every task row is narrowed in the query by the shared task predicate, so a
-page is never short, and a task the caller cannot read yields no row and no
-title. There is no mention data on the board, so there is no mention row.
-
-**My work** (`who=mine`) keeps a task row when the task's owner, Account
-owner, creator, claimant, shepherd or verifier is the caller or an identity
-under the caller (its connectors and their agents), or when the task's
-effective account owner (its own, else its Project's) is a Group in which the
-caller holds a live manager or owner row — Group ownership counts at the edit
-tier only (AZ-A12 clause 13), so a plain member of a large Group finds those
-rows under `who=all`, not in My work or its unread count. It keeps an approval row
-when one of the caller's identities filed the request or the caller acted on
-it, and a skill row when one of the caller's identities wrote the version or
-acted on it.
-
-Each row carries `id` (its item key: `feed:<cursor>`,
-`approval-event:<uuid>` or `skill-event:<uuid>`), `taskId` and `taskTitle`
-(`null` when there is no task or it is unreadable), `timestamp`, `read`,
-`actorHandle` and `cursor`. The envelope is `{ success, notifications, count,
-unreadCount, unreadCountCapped, nextCursor, hasMore, who, types }`.
-`unreadCount` counts the unread rows under the same `who` and `type` and is
-bounded at 999 (`unreadCountCapped: true` past it).
-
-**What is unread.** A row is read when this principal marked it read, when
-this principal's read mark covers it, or when this principal did it. A
-request being filed (`approval.requested`, or a skill version submitted for
-review) is listed but never unread: while it waits it is counted once, under
-"Needs your decision". The first deploy gives every existing principal a read
-mark at the feed head and the deploy time, so old history is listed but not
-unread. A principal created later reads as unread only what happened after it
-was created.
-
-`POST /tasks/notifications/{key}/read` marks one row read for the caller.
-A key the caller cannot see is answered `404 NOTIFICATION_NOT_FOUND`,
-exactly like an absent or malformed key.
-
-`POST /tasks/notifications/read-all` (the same `who` and `type`, default
-`who=mine`) marks rows read for the caller, within those filters:
-
-- with a filter, it writes one read row for each visible unread item under
-  it;
-- unfiltered (`who=all`, every type), it moves the caller's read mark to the
-  current feed head and time, so everything before now reads as read,
-  including rows on objects the caller is granted later.
-
-It never writes a row the caller cannot see, and it never changes another
-principal's state. Both routes need `tasks:write`.
-
 ## Needs your action and the Timeline
 
 Notifications and Timeline, Slice A (the backend). Two reads and two writes
@@ -2761,10 +3332,10 @@ Notifications, Timeline, Approvals, My requests and Agent sessions. The
 dashboard paths `/notifications` and `/sessions` are aliases of it (they
 keep their query, so every published deep link still opens). The tab marks the last-seen
 position with `POST /notifications/timeline/seen` after it reads the first
-page of the unfiltered Timeline. The history routes above
-(`/tasks/notifications*`) and `GET /dashboard/activity` have no dashboard
-reader now and stay unchanged until they retire, one release after Slice B;
-`GET /notifications/timeline` replaces `GET /dashboard/activity`.
+page of the unfiltered Timeline. The legacy notification history routes
+(`/tasks/notifications*`) and `GET /dashboard/activity` are retired;
+`GET /notifications/actions` and `GET /notifications/timeline` replace them
+(`GET /notifications/timeline` replaces `GET /dashboard/activity`).
 
 **`GET /notifications/actions`: "Needs your action".** These are the open
 items that wait on the caller. Each one is derived from current board state
@@ -2958,10 +3529,8 @@ groups, warrants, delegation and approvals; access profiles; audit;
 notification endpoints; telemetry ingest; models; subscriptions; and health.
 Routes not listed there are internal/unstable — read the source before relying
 on them. The cursor event feed (`GET /events`) is one of those: it is not in
-the spec, and `backend/src/routes/events.ts` is its contract. The notification
-history routes (`/tasks/notifications`) are another; their section above is
-theirs. "Needs your action" and the Timeline (`/notifications/*`) are in the
-spec.
+the spec, and `backend/src/routes/events.ts` is its contract. "Needs your
+action" and the Timeline (`/notifications/*`) are in the spec.
 
 
 #### Due-date control receipts
@@ -3021,7 +3590,9 @@ Preview names unavailable references through `requiredAccess`, `reason` and `pla
 
 `POST /instantiations/:id/setup/preview` accepts either `{warrantId}` or `{createWarrant:{holderPrincipalId,ceilingProfileId,expiresAt}}`. New-Warrant setup is human-session-only. Its preview shows the Warrant, exact profile assignments, Task revisions and confirmation hash. Apply via `POST /instantiations/:id/setup` with the confirmed input, `tasks`, `confirmationHash`, and a step-up token bound to `warrant.create` and the holder. Retain the Idempotency-Key for retries. The step-up token is excluded from the idempotency digest and never stored in the receipt. Existing-Warrant request hashes remain compatible.
 
-See [Blueprint authoring and use](blueprints/README.md) for CLI/UI instructions and portability restrictions. MCP has no Blueprint authoring plane.
+`POST /blueprints/validate` accepts `{document}` under `blueprints:write` with zero database reads, zero database writes and zero outbound HTTP calls. It returns HTTP 200 `{success:true, valid:true}` when valid, or HTTP 200 `{success:true, valid:false, error:{code, field, message}}` when invalid; element-level validation errors report indexed paths (such as `tasks.3.title`, `tasks.2.roles.verifier`, `phases.1.name`, `humanGates.0.decider`, `dependencies.4` and `references.0.name`) while list-cap refusals preserve the unindexed list field (`tasks`, `dependencies`). `POST /blueprints`, `POST /blueprints/:id/versions`, `PATCH /blueprints/:id/versions/:n` and `POST /blueprints/:id/versions/:n/submit` continue returning `422` with the same indexed `field`.
+
+See [Blueprint authoring and use](blueprints/README.md) for CLI/UI instructions and portability restrictions, and [RelayHall MCP server](mcp.md) for the work-plane Blueprint validation, authoring and ledger tools (`publish`, `reject`, `retire` and `changeOwner` remain off MCP).
 
 ## Task Report context
 
@@ -3155,3 +3726,45 @@ Retired writer-less Task runtime fields are absent from Task responses and the
 column contract (see CHANGELOG). New Verifier receipts source their session
 evidence from canonical implementation-attempt records and Task links, never
 Task JSON or reported stream text. Historical review receipts remain immutable.
+
+
+## Reports follow Projects (`PAK-R1`) and `GET /reports/access-dry-run`
+
+When `RELAYHALL_REPORTS_PROJECT_ACCESS=on` (or `RELAYHALL_REPORTS_FOLLOW_PROJECTS=on`),
+`GET /reports` and `GET /reports/{id}` enforce Project-scoped Report read access
+(§3.2 Rules 1–7 and `Q21 ★A` narrowing `reports_reader` to `project_id IS NULL`),
+and `POST /reports` / `PATCH /reports/{id}` require Project `write` when setting,
+changing, or clearing `project_id` (`Q14 ★A`, concealed `404 PROJECT_NOT_FOUND`
+when denied). Every Report response includes `project_id`, `projectId`,
+and `project: string | null` (the Project UUID or `null`, plus `project_name`
+when linked to a Project).
+
+`GET /reports/access-dry-run` (alias `GET /reports/access-preview`, scope
+`reports:read`, administrator or root only; MCP `relayhall_reports_access_dry_run`;
+CLI `relayhall reports access-dry-run`) returns the read-only dry-run impact
+envelope: `flagEnabled`, `summary`, `reportsReaderImpact`, `perProjectImpact`,
+`perReportImpact`, `accountImpact`, `connectorImpact`,
+`wildcardAndProfileHolders` (`N5` typed wildcard `report` grants and Access
+Profiles), and `attachedProjectReports`.
+
+
+## Messaging Gateway Core/Plugin Border (`F8`, `E944`)
+
+See [gateway-border.md](gateway-border.md) for the security model.
+
+- Gateway control endpoints (active `kind = 'gateway'` `rh_` credential):
+  - `POST /gateway/verify` — verify signed chat event (anti-replay + Ed25519/HMAC), mint `rhob_` OBO credential or open a browser link challenge
+  - `POST /gateway/verifications/confirm` — finish second side using Crockford Base32 `confirmCode` for exactly the named `challengeId` (`422` missing or malformed id, `404` unknown or another gateway's challenge, `409` `GATEWAY_CHALLENGE_MISMATCH` when the challenge was issued for another chat user or workspace, `410` `GATEWAY_CHALLENGE_EXPIRED`); the audit row names the gateway as actor and the linked Account in metadata
+  - `GET /gateway/verifications/:id/status` — gateway polling for verification state
+  - `POST /gateway/access-check` — read-only active `rhob_` clearance inspection
+  - `POST /gateway/execute` — stateless bridge executing allowlisted MCP tools under `rhob_`
+  - `POST /oauth/token` (`grant_type=urn:ietf:params:oauth:grant-type:token-exchange`) — RFC 8693 token exchange to mint `rhob_`
+- Browser confirmation endpoints (`session` only):
+  - `POST /gateway/verifications/:id/inspect`
+  - `POST /gateway/verifications/:id/approve-browser` (with fresh `gateway.identity.link` step-up)
+- Governance endpoints (`root` / admin sessions + step-up or Change Requests `gateway.installation_bind`, `gateway.venue_override`, `gateway.venue_bind`, `identity.platform_link_revoke`):
+  - `GET /gateway/installations`, `POST /gateway/installations`, `DELETE /gateway/installations/:id`
+  - `GET /gateway/venues`, `POST /gateway/venues`, `POST /gateway/venues/:id/clearance`, `POST /gateway/venues/:id/narrow`, `DELETE /gateway/venues/:id`
+  - `GET /identity-links/platform/me`, `DELETE /identity-links/platform/me/:id`
+  - `GET /identity-links/platform`, `DELETE /identity-links/platform/:id`
+- `GET /audit` adds optional query parameter `viaGateway` (`any`, service UUID, or gateway slug) and returns `viaGatewayServiceId`, `viaGatewaySlug`, `gatewayOboCredentialId`, and `gatewayVenueRef` when present.

@@ -63,7 +63,8 @@ describe('DELETE /reports/:id soft delete route behaviour', () => {
       const res = await fetch(`${base}/reports/${RID}`, { method: 'DELETE' });
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ success: true, mode: 'soft' });
-      expect(manager.softDelete).toHaveBeenCalledWith(RID);
+      // Card f3322b25 (E767, Q8): the route hands the manager the evidence guard it runs under the Report lock.
+      expect(manager.softDelete).toHaveBeenCalledWith(RID, undefined, expect.any(Function));
       expect(manager.hardDelete).not.toHaveBeenCalled();
     });
   });
@@ -83,7 +84,7 @@ describe('DELETE /reports/:id soft delete route behaviour', () => {
       const res = await fetch(`${base}/reports/${RID}?hard=true`, { method: 'DELETE' });
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ success: true, mode: 'hard' });
-      expect(manager.hardDelete).toHaveBeenCalledWith(RID);
+      expect(manager.hardDelete).toHaveBeenCalledWith(RID, undefined, expect.any(Function));
     });
   });
 
@@ -119,6 +120,7 @@ describe('ReportManager tombstone SQL', () => {
       query: jest.fn(async (text: string, params?: unknown[]) => {
         queries.push({ text, params: params ?? [] });
         if (/COUNT\(\*\)/i.test(text)) return { rows: [{ total: '0' }], rowCount: 1 };
+        if (/SELECT id, account_owner_principal_id FROM reports/i.test(text)) return { rows: rowCount > 0 ? [{ id: RID, account_owner_principal_id: null }] : [], rowCount };
         // The RH-P3.C1 tombstone emission reads the RETURNING metadata row.
         // Review `99ba9444` B1: the tombstone emission reads the CANONICAL
         // author column, not the untagged provenance string.

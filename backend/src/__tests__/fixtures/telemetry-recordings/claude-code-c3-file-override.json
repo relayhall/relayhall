@@ -1,0 +1,9 @@
+{
+  "producer": "claude-code",
+  "producerVersion": "2.1.246",
+  "run": "c3-file-override",
+  "note": "claude -p 'reply with the word ok' --output-format json --strict-mcp-config --effort low; the CLI's stored login had expired, so the run ended in api_error before any model call; telemetry ON through a settings FILE env block (temporary project .claude/settings.json), plus --settings env CLAUDE_CODE_ENABLE_TELEMETRY=0",
+  "exportProtocol": "http/json",
+  "requestCount": 0,
+  "requests": []
+}

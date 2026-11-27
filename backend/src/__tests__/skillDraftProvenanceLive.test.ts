@@ -101,7 +101,7 @@ function skillMd(name: string, body: string): string {
   return ['---', `name: ${name}`, 'description: Skill draft provenance proof', '---', '', body, ''].join('\n');
 }
 
-/** The body SkillDetailModal.saveDraft sends for "New draft" on an existing Skill. */
+/** The body SkillDraftEditor.saveDraft sends for "New draft" on an existing Skill (the draft page, design SK-S2). */
 function dashboardDraft(name: string, provenance: string | undefined, body = 'Edited in the dashboard.') {
   return { skill_md: skillMd(name, body), config: {}, tags: [], ...(provenance === undefined ? {} : { provenance }) };
 }

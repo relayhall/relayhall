@@ -19,8 +19,10 @@ mutations = [
     ('bound-final-cap', service, lambda s: s.replace("sql = `(${sql} AND ${resource.id} = ${bound})`;", "sql = `(${sql})`;"), 'Agent context'),
     ('selected-expiry', preview, lambda s: s.replace("(!selected || selected.live === true)", "(!selected || selected.id !== undefined)"), 'credential selection'),
     ('concealment', preview, lambda s: s.replace("WHERE cardinality(actions)>0 AND", "WHERE TRUE AND").replace("AND (${allowed.join(' OR ') || 'FALSE'})", "AND TRUE"), 'hides foreign'),
-    ('scope-narrowing', preview, lambda s: s.replace('chain, selected.scopes, scopesForRole(account.role)', "chain, selected.scopes.concat('tasks:write'), scopesForRole(account.role)"), 'credential selection'),
-    ('verifier-act-cap', caps, lambda s: s.replace("return Boolean(target && target.type === 'task' && target.action === 'verify' && target.identifier === acting.boundTaskId);", 'return Boolean(target) || true;'), 'Agent verifier role'),
+    ('scope-narrowing', preview, lambda s: s.replace('delegationService.scopesInForce(chain, selected, account.role).scopes', "delegationService.scopesInForce(chain, { ...selected, scopes: [...(selected.scopes ?? []), 'tasks:write'] }, account.role).scopes"), 'credential selection'),
+    # E767 split the cap into a bound-Task guard and an act test (verify, or the Report link door's read on its bound Task);
+    # the mutant removes BOTH, as the pre-E767 mutant removed the one line, so the cap answers true for every act and Task.
+    ('verifier-act-cap', caps, lambda s: s.replace("if (!target || target.type !== 'task' || target.identifier !== acting.boundTaskId) return false;\n  return target.action === 'verify' || (target.action === 'read' && isReportLinkDoorWrite(route));", 'return Boolean(target || route) || true;'), 'Agent verifier role'),
     ('bound-context-liveness', delegation, lambda s: s.replace("return Boolean(taskRow && !['completed', 'archived'].includes(String(taskRow.status)) && taskRow.lease_expired !== true);", 'return Boolean(taskRow);'), 'Agent context'),
     ('chain-liveness', preview, lambda s: s.replace('const alive = chain.alive &&', 'const alive = (chain.alive || true) &&'), 'credential selection'),
     ('transport-disclosure', preview, lambda s: s.replace("transport: selected?.transport ?? (presenting", "transport: selected ? 'any' : (presenting"), 'credential selection'),

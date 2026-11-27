@@ -19,6 +19,9 @@ FRONTEND = Path(__file__).resolve().parents[1] / 'frontend'
 NODE = os.environ.get('STAGE3_NODE') or shutil.which('node')
 VITEST = FRONTEND / 'node_modules' / 'vitest' / 'vitest.mjs'
 
+# The Skill page suite that carries the SK-S2 panel-guard tests.
+PAGE_TEST = 'src/pages/SkillDetailPage.test.tsx'
+
 # name, file, old, new, test file, expected red test title (or a tuple of
 # titles: all of them and only them must redden)
 CONTROLS = [
@@ -121,6 +124,139 @@ CONTROLS = [
      'background: var(--scrim);', 'background: rgba(0, 0, 0, 0.5);',
      'src/hubThemeTokens.test.ts',
      'components/approvals/ChangeRequests.css: no literal colour, and every colour token exists in all three Themes'),
+    # The Request a change panel opens above the window it was opened from
+    # (RequestChangePanelLayer.test.tsx). Each mutation removes one guard.
+    ('change panel layer: scrim back on the modal layer', 'src/components/approvals/ChangeRequests.css',
+     'z-index: var(--z-sheet);', 'z-index: var(--z-modal);',
+     'src/components/approvals/RequestChangePanelLayer.test.tsx',
+     'the scrim sits above every window overlay, scrim and backdrop in the estate'),
+    ('change panel layer: the sheet token lowered under a window', 'src/styles/variables.css',
+     '--z-sheet: 10300;', '--z-sheet: 1500;',
+     'src/components/approvals/RequestChangePanelLayer.test.tsx',
+     'the scrim sits above every window overlay, scrim and backdrop in the estate'),
+    ('change panel layer: Escape no longer closes the panel', 'src/components/approvals/RequestChangeDialog.tsx',
+     "if (event.key === 'Escape') { event.stopPropagation(); onClose(); } }}\n      >",
+     "if (event.key === 'Esc') { event.stopPropagation(); onClose(); } }}\n      >",
+     'src/components/approvals/RequestChangePanelLayer.test.tsx',
+     ('the panel is above the page, usable, closes on Escape first and gives focus back',
+      'the panel is above the page, usable, closes on Escape and gives focus back')),
+    ('change panel layer: a scrim click no longer closes the panel', 'src/components/approvals/RequestChangeDialog.tsx',
+     'onClick={(event) => { event.stopPropagation(); onClose(); }}>\n      <div\n        className="change-request-dialog"',
+     'onClick={(event) => { event.stopPropagation(); }}>\n      <div\n        className="change-request-dialog"',
+     'src/components/approvals/RequestChangePanelLayer.test.tsx',
+     'a click on the scrim closes the panel and leaves the page as it was'),
+    # Card 5ff1b997: Share opens above the window that opened it, and a share
+    # change keeps the Skill open (ShareDialogLayer.test.tsx). Design SK-S2
+    # replaced the Skill pop-up with the Skill page: the share-change guard is
+    # re-anchored on the page's header Share button, and the pop-up's header cure
+    # moved to the shell (the object page case below, which now also renders the
+    # Skill page header at 320 px). Each mutation removes one guard.
+    ('share layer: backdrop back on the modal layer', 'src/components/access/ShareDialog.css',
+     'z-index: var(--z-sheet);', 'z-index: calc(var(--z-modal) + 50);',
+     'src/components/access/ShareDialogLayer.test.tsx',
+     ('the backdrop is declared once, on the sheet layer token',
+      'the backdrop sits above every window overlay, scrim and backdrop in the estate')),
+    ('share layer: a share change no longer re-reads the Skill page', 'src/pages/SkillDetailPage.tsx',
+     'objectTitle={current.name} onChanged={() => { void refreshSkill(); }} />',
+     'objectTitle={current.name} onChanged={undefined} />',
+     'src/components/access/ShareDialogLayer.test.tsx',
+     ('a share change keeps the Skill page and replaces its Skill with GET /skills/:id',
+      'a share change that leaves the Skill unreadable (concealed 404) shows Skill not found')),
+    # Card 7cd79040 (SK-S1): the shared object page shell carries the same
+    # header guard for the Project page and every page after it (deviation
+    # D-1). Removing it reddens the stylesheet proof and the 320 px renders,
+    # the Skill page's included (SK-S2).
+    ('object page header: labels break anywhere again', 'src/components/objectPage/ObjectPageShell.css',
+     '  overflow-wrap: normal;\n  word-break: keep-all;', '  overflow-wrap: anywhere;\n  word-break: keep-all;',
+     'src/components/objectPage/ObjectPageShell.header.test.tsx',
+     ('a button label never breaks, inside a word or between words',
+      'at desktop width no rule in the estate undoes it', 'at phone width no rule in the estate undoes it',
+      'at 320 px four long labels stay whole on the neutral shell',
+      'at 320 px four long labels stay whole on the Project classes',
+      'at 320 px the Project page header keeps its labels whole',
+      'at 320 px the Skill page header keeps its labels whole')),
+    # Card e0d9c82a (SK-S2, design section 6.2 and 9.1): every panel of the
+    # Skill page narrower than the page mounts behind its own named guard
+    # (components/skills/skillPermissions.ts). Each mutation removes one guard
+    # and exactly its named tests redden.
+    ('skill page: content drawn without its guard', 'src/pages/skill/SkillContentPanel.tsx',
+     "const content = skillContentReadable(answer) ? answer.version.skill_md ?? '' : null;",
+     "const content = answer.kind === 'loading' ? null : ((answer as { version?: { skill_md?: string } }).version?.skill_md ?? '');",
+     PAGE_TEST,
+     'content guard: a session with skills:read only sees the metadata and the sentence, never a SKILL.md'),
+    ('skill page: New draft without its guard', 'src/pages/SkillDetailPage.tsx',
+     '{mayWriteSkills(scopes) && !draftPage && <SkillLinkButton', '{!draftPage && <SkillLinkButton',
+     PAGE_TEST, 'New draft is offered only with Skill write access'),
+    ('skill page: the draft page without its guard', 'src/pages/skill/SkillDraftPage.tsx',
+     'if (!writer) return <p className="skill-page-note">{DRAFT_NEEDS_WRITE}</p>;',
+     'if (false) return <p className="skill-page-note">{DRAFT_NEEDS_WRITE}</p>;',
+     PAGE_TEST, 'the draft page says why without Skill write access and reads nothing more'),
+    ('skill page: the create page without its guard', 'src/pages/SkillCreatePage.tsx',
+     ') : writer ? (', ') : true ? (',
+     PAGE_TEST, 'the create page says why without Skill write access'),
+    ('skill list: New Skill without its guard', 'src/pages/SkillsPage.tsx',
+     '{mayWriteSkills(scopes) && <SkillLinkButton to={SKILL_NEW_PATH}', '{<SkillLinkButton to={SKILL_NEW_PATH}',
+     PAGE_TEST, 'New Skill is offered only with Skill write access'),
+    ('skill page: Submit and Return without their guard', 'src/components/skills/SkillVersionActions.tsx',
+     'const writer = mayWriteSkills(scopes);', 'const writer = true;',
+     PAGE_TEST, 'Submit for review and Return to draft are offered only with Skill write access'),
+    ('skill page: Publish behind administration only (the own-Version case)', 'src/components/skills/SkillVersionActions.tsx',
+     'const publisher = mayPublishVersion(scopes, me, version);', 'const publisher = administersSkills(scopes);',
+     PAGE_TEST, 'Publish is offered to an administrator only on a Version someone else created'),
+    ('skill page: Publish without its guard', 'src/components/skills/SkillVersionActions.tsx',
+     'const publisher = mayPublishVersion(scopes, me, version);', 'const publisher = true;',
+     PAGE_TEST, 'Publish is offered to an administrator only on a Version someone else created'),
+    ('skill page: Retire without its guard', 'src/components/skills/SkillVersionActions.tsx',
+     "const showRetire = administrator && version.status !== 'retired';", "const showRetire = version.status !== 'retired';",
+     PAGE_TEST, 'Retire is offered only to an administrator'),
+    ('skill page: Make global without its guard', 'src/pages/skill/SkillAccess.tsx',
+     '{administersSkills(scopes) && skill.current_published_version_id && (', '{skill.current_published_version_id && (',
+     PAGE_TEST, 'Make global is offered only to an administrator'),
+    ('skill page: Owner panel without its guard', 'src/pages/skill/SkillAccess.tsx',
+     '{administersSkills(scopes) && <SkillOwnerPanel skill={skill} onSaved={onChanged} />}',
+     '{<SkillOwnerPanel skill={skill} onSaved={onChanged} />}',
+     PAGE_TEST,
+     ('the Owner panel is mounted only for an administrator',
+      'an editor session visits every Skill section and never reads GET /principals')),
+    ('skill page: authors resolved through the directory', 'src/pages/skill/SkillVersions.tsx',
+     "import { shortPrincipalId } from '../../components/principals/principalDirectory';",
+     "import { shortPrincipalId as shortId, usePrincipalDirectory } from '../../components/principals/principalDirectory';\n"
+     "const shortPrincipalId = (id: string) => { usePrincipalDirectory(); return shortId(id); };",
+     PAGE_TEST,
+     ('an editor session visits every Skill section and never reads GET /principals',
+      'an administrator reads GET /principals only on Access & sharing, from the Owner panel')),
+    ('skill page: a paged directory read on Versions', 'src/pages/skill/SkillVersions.tsx',
+     'const { state, retry } = useSkillVersions(skill, refreshKey, onUnavailable);',
+     'const { state, retry } = useSkillVersions(skill, refreshKey, onUnavailable);'
+     "\n  useEffect(() => { void authenticatedFetch('/api/principals?limit=1'); }, []);",
+     PAGE_TEST,
+     ('an editor session visits every Skill section and never reads GET /principals',
+      'an administrator reads GET /principals only on Access & sharing, from the Owner panel')),
+    ('skill page: the id shape check removed', 'src/pages/SkillDetailPage.tsx',
+     'const valid = isSkillId(id);', 'const valid = true;',
+     PAGE_TEST,
+     ('/skills/a%2Fb shows Skill not found and reads nothing',
+      '/skills/..%2Ftasks/access shows Skill not found and reads nothing',
+      '/skills/not-a-uuid/access shows Skill not found and reads nothing',
+      '/skills/A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5Dx shows Skill not found and reads nothing')),
+    ('skill list: the alias forwards any value', 'src/pages/SkillsPage.tsx',
+     'if (isSkillId(linked)) return <Navigate', 'if (linked !== null) return <Navigate',
+     PAGE_TEST,
+     ('?skill=../x shows Skill not found without navigating or reading',
+      '?skill=..%2Ftasks shows Skill not found without navigating or reading',
+      '?skill=a/b shows Skill not found without navigating or reading',
+      '?skill= shows Skill not found without navigating or reading')),
+    ('skill page: a refusal (403) shown as an error', 'src/pages/SkillDetailPage.tsx',
+     "{ noun: 'Skill', parse: parseSkill, valid, concealedStatuses: SKILL_CONCEALED_STATUSES }",
+     "{ noun: 'Skill', parse: parseSkill, valid, concealedStatuses: [400, 404] }",
+     PAGE_TEST,
+     'a concealed answer (400, 403, 404) is the same Skill not found on the Overview, a Version address, the alias and a reload'),
+    ('skill page: the Version number not checked', 'src/pages/skill/SkillVersionPage.tsx',
+     'const versionNumber = parseVersionNumber(versionText);', 'const versionNumber = Number(versionText);',
+     PAGE_TEST,
+     ('Version 1.5 reads the Skill and no Version', 'Version 0 reads the Skill and no Version',
+      'Version -1 reads the Skill and no Version', 'Version 01 reads the Skill and no Version',
+      'Version abc reads the Skill and no Version')),
     # E476 finding (F7 subtask 2085754): the credential actions on My connections
     # say what they touch. Each mutation removes one guard; exactly the named
     # tests redden.

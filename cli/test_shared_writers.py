@@ -2,10 +2,11 @@
 
 These measure what the CLI SENDS (method, path, body, the retry key), what it
 REFUSES before sending (anything but an exact UUID, a reason outside 20-2000
-characters, and any change attempted with an `rh_` credential), the step-up it
-mints first and binds to the act and the Account (exactly as `agent mint`
-does), and what it PRINTS: the list, and a server refusal verbatim with its code,
-a hint and the stable exit code.
+characters, and any change asked for without an `rh_` requester credential),
+that a change goes through a CLI hand-off (the person approves the exact act,
+with the step-up, in her signed-in browser; CLI step-up design ruling R8) and
+is sent once, and what it PRINTS: the list, and a server refusal verbatim with
+its code, a hint and the stable exit code.
 """
 import importlib.machinery
 import importlib.util
@@ -53,7 +54,6 @@ class Args:
         self.json = False
         self.source = None
         self.expires_at = None
-        self.password = "hunter2"
         for key, value in values.items():
             setattr(self, key, value)
 
@@ -97,69 +97,86 @@ def test_list_names_the_source_exactly(monkeypatch):
     assert len(board.calls) == 1
 
 
-def test_add_mints_the_step_up_first_then_sends_one_keyed_change(monkeypatch, capsys):
-    board = Board({
-        "/auth/step-up": (200, {"success": True, "stepUpToken": "rhsu_cli"}),
-        "/knowledge-shared-writers": (200, {"success": True, "action": "add", "before": [], "after": [ACCOUNT]}),
-    })
-    monkeypatch.setattr(cli, "resource_api", board)
+class FakeSession:
+    handoff_id = "0b7a5ff6-3c1d-4c21-9a4f-1f1f1f1f1f1f"
+    verifier = "v" * 64
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.performed = []
+
+    def perform(self, headers=None):
+        self.performed.append(headers)
+        return self.answer[0], json.dumps(self.answer[1])
+
+
+class FakeClient:
+    """The hand-off as the CLI uses it: ask for the act, then perform it once (relayhall_handoff.py)."""
+
+    def __init__(self, answer=None, failure=None):
+        self.asked = []
+        self.failure = failure
+        self.session = FakeSession(answer or (200, {"success": True}))
+
+    def obtain(self, act, method=None, route=None, body=None, no_browser=False):
+        self.asked.append((act, method, route, body))
+        if self.failure:
+            raise self.failure
+        return self.session
+
+
+def test_add_asks_for_the_add_act_and_sends_it_once_with_a_retry_key(monkeypatch, capsys):
+    client = FakeClient((200, {"success": True, "action": "add", "before": [], "after": [ACCOUNT]}))
+    monkeypatch.setattr(cli, "_handoff_client", lambda: client)
     assert run(cli.cmd_shared_writers_add, Args(account_id=ACCOUNT, reason=REASON, source=SOURCE,
                                                 expires_at="2027-01-01T00:00:00Z")) == 0
-    assert board.calls[0][:2] == ("POST", "/auth/step-up")
-    assert board.calls[0][2] == {"password": "hunter2", "action": "knowledge.shared-writer.add", "targetId": ACCOUNT}
-    method, path, body, headers = board.calls[1]
-    assert (method, path) == ("POST", "/knowledge-shared-writers")
-    assert body == {"accountId": ACCOUNT, "reason": REASON, "source": SOURCE,
-                    "expiresAt": "2027-01-01T00:00:00Z", "stepUpToken": "rhsu_cli"}
-    assert len(headers["Idempotency-Key"]) >= 16
+    assert client.asked == [("knowledge.shared-writer.add", "POST", "/knowledge-shared-writers",
+                             {"accountId": ACCOUNT, "reason": REASON, "source": SOURCE, "expiresAt": "2027-01-01T00:00:00Z"})]
+    assert len(client.session.performed) == 1
+    assert len(client.session.performed[0]["Idempotency-Key"]) >= 16
     assert "Added" in capsys.readouterr().out
 
 
-def test_remove_binds_the_remove_act(monkeypatch):
-    board = Board({
-        "/auth/step-up": (200, {"success": True, "stepUpToken": "rhsu_rm"}),
-        "/knowledge-shared-writers/remove": (200, {"success": True, "action": "remove", "before": [ACCOUNT], "after": []}),
-    })
-    monkeypatch.setattr(cli, "resource_api", board)
+def test_remove_asks_for_the_remove_act(monkeypatch):
+    client = FakeClient((200, {"success": True, "action": "remove", "before": [ACCOUNT], "after": []}))
+    monkeypatch.setattr(cli, "_handoff_client", lambda: client)
     assert run(cli.cmd_shared_writers_remove, Args(account_id=ACCOUNT, reason=REASON)) == 0
-    assert board.calls[0][2]["action"] == "knowledge.shared-writer.remove"
-    assert board.calls[1][:2] == ("POST", "/knowledge-shared-writers/remove")
-    assert "expiresAt" not in board.calls[1][2]
+    act, method, route, body = client.asked[0]
+    assert (act, method, route) == ("knowledge.shared-writer.remove", "POST", "/knowledge-shared-writers/remove")
+    assert "expiresAt" not in body
 
 
-def test_an_rh_credential_is_refused_before_anything_is_sent(monkeypatch, capsys):
+def test_only_a_requester_credential_asks_and_no_password_is_taken(monkeypatch, capsys):
     board = Board({})
     monkeypatch.setattr(cli, "resource_api", board)
-    monkeypatch.setattr(cli, "get_token", lambda: "rh_dev_abcdef.secret")
     assert run(cli.cmd_shared_writers_add, Args(account_id=ACCOUNT, reason=REASON)) == 3
     assert board.calls == []
-    err = capsys.readouterr().err
-    assert "login-session act" in err and "relayhall login" in err
+    assert "HANDOFF_REQUESTER_REQUIRED" in capsys.readouterr().err
+    change = open(CLI_PATH, encoding="utf-8").read().split("def _shared_writer_change")[1].split("def cmd_shared_writers_list")[0]
+    assert "/auth/step-up" not in change and "password" not in change
 
 
 def test_a_short_reason_and_a_non_uuid_account_are_refused_locally(monkeypatch):
-    board = Board({})
-    monkeypatch.setattr(cli, "resource_api", board)
+    client = FakeClient()
+    monkeypatch.setattr(cli, "_handoff_client", lambda: client)
     assert run(cli.cmd_shared_writers_add, Args(account_id=ACCOUNT, reason="too short")) == 2
     assert run(cli.cmd_shared_writers_add, Args(account_id="grace", reason=REASON)) == 2
-    assert board.calls == []
+    assert client.asked == []
 
 
-def test_a_refused_step_up_sends_no_change(monkeypatch, capsys):
-    board = Board({"/auth/step-up": (401, {"error": "Unauthorized", "message": "Invalid password"})})
-    monkeypatch.setattr(cli, "resource_api", board)
+def test_a_hand_off_that_is_not_approved_sends_no_change(monkeypatch, capsys):
+    handoff = cli._handoff_verbs()
+    client = FakeClient(failure=handoff.HandoffFailure("The hand-off is closed", 3, "HANDOFF_CLOSED"))
+    monkeypatch.setattr(cli, "_handoff_client", lambda: client)
     assert run(cli.cmd_shared_writers_add, Args(account_id=ACCOUNT, reason=REASON)) == 3
-    assert [call[1] for call in board.calls] == ["/auth/step-up"]
-    assert "Invalid password" in capsys.readouterr().err
+    assert client.session.performed == []
+    assert "HANDOFF_CLOSED" in capsys.readouterr().err
 
 
 def test_a_server_refusal_prints_its_code_and_a_hint(monkeypatch, capsys):
-    board = Board({
-        "/auth/step-up": (200, {"success": True, "stepUpToken": "rhsu_cli"}),
-        "/knowledge-shared-writers": (422, {"success": False, "code": "SHARED_WRITER_NOT_AN_ACCOUNT",
-                                            "message": "A shared-area writer is an Account"}),
-    })
-    monkeypatch.setattr(cli, "resource_api", board)
+    client = FakeClient((422, {"success": False, "code": "SHARED_WRITER_NOT_AN_ACCOUNT",
+                              "message": "A shared-area writer is an Account"}))
+    monkeypatch.setattr(cli, "_handoff_client", lambda: client)
     assert run(cli.cmd_shared_writers_add, Args(account_id=ACCOUNT, reason=REASON)) == 6
     err = capsys.readouterr().err
     assert "[SHARED_WRITER_NOT_AN_ACCOUNT]" in err
@@ -171,3 +188,12 @@ def test_the_parser_wires_the_three_verbs():
     assert 'sub.add_parser(\n        "shared-writers"' in source
     for verb in ("list", "add", "remove"):
         assert f"cmd_shared_writers_{verb}(args)" in source
+
+def test_group_add_and_remove_send_group_id(monkeypatch, capsys):
+    group_id = "88888888-8888-4888-8888-888888888888"
+    client = FakeClient((200, {"success": True, "action": "add", "before": [], "after": [group_id]}))
+    monkeypatch.setattr(cli, "_handoff_client", lambda: client)
+    assert run(cli.cmd_shared_writers_add, Args(account_id=None, group_id=group_id, reason=REASON, source=SOURCE)) == 0
+    assert client.asked == [("knowledge.shared-writer.add", "POST", "/knowledge-shared-writers",
+                             {"groupId": group_id, "reason": REASON, "source": SOURCE})]
+    assert "Added" in capsys.readouterr().out

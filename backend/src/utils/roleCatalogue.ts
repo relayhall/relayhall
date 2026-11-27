@@ -252,7 +252,7 @@ export function renderRoleCatalogueMarkdown(entries: RoleCatalogueEntry[] = role
     '',
     'This table is the role catalogue the board serves at `GET /principals/roles`',
     '(`principals:read`). The dashboard shows the same text under every role',
-    'selector: the Access manager\'s Roles section, the role-change confirmation and',
+    'selector: the Roles section of Identities, the role-change confirmation and',
     'Create identity.',
     '',
     '| Role | Purpose | May reach | Never reaches | Meant for | Assigned by |',

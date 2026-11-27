@@ -30,6 +30,7 @@ jest.mock('../db/connection', () => ({
 }));
 
 import crypto from 'crypto';
+import { performance } from 'perf_hooks';
 import { createLifecyclePayload, validateLifecycleConfig } from '../services/KnowledgeLifecycleExporter';
 import https from 'https';
 import os from 'os';
@@ -1629,9 +1630,10 @@ describe('round-5 — one KnowledgeRequestClock owns the request', () => {
       find: '    () => !clock.admissionOpen(),\n',
       replace: '',
     }]);
-    const started = Date.now();
+    // A lower bound on a real wait reads a monotonic clock: a host clock stepping back inside the window would shorten a Date.now() difference.
+    const started = performance.now();
     await runExecutor(mutated, { timeoutMs: PER_SOURCE_MS });
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
 
     expect(evaluations.mock.calls.length).toBe(total);
     expect(elapsed).toBeGreaterThan(KNOWLEDGE_ADMISSION_MAX_MS);
@@ -2040,9 +2042,10 @@ describe('v2 native category and opaque Compartment contract', () => {
   });
   it("core's per-source deadline does not fire below the caller's: a source answering after 6 s is answered inside timeoutMs 8000 (card 3e0ae06e)", async () => {
     sourceRows=[row()];asserted.behaviour={body:JSON.stringify(answer()),delayMs:6000};
-    const started=Date.now();
+    // Monotonic, as above. The window opens before the dial and the source's 6 s timer starts only once the request reaches it, so no tolerance is needed.
+    const started=performance.now();
     const response=await search({protocol_version:2,timeoutMs:8000});
-    expect(Date.now()-started).toBeGreaterThanOrEqual(6000);
+    expect(performance.now()-started).toBeGreaterThanOrEqual(6000);
     expect(response.coverage.answered).toEqual([ASSERTED_ID]);
     expect(response.coverage.timedOut).toEqual([]);
     expect(response.groups[0].results).toHaveLength(1);
@@ -2103,11 +2106,12 @@ describe('v2 native category and opaque Compartment contract', () => {
     const server=app.listen(0,'127.0.0.1');
     try {
       await new Promise<void>((resolve,reject)=>{server.once('listening',resolve);server.once('error',reject);});
-      const started=Date.now();
+      // Monotonic, and no tolerance, for the same reasons as the 6 s test above.
+      const started=performance.now();
       const response=await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/knowledge-queries`,{
         method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({protocol_version:2,q:'a text never searched before'}),
       });
-      const elapsed=Date.now()-started;
+      const elapsed=performance.now()-started;
       expect(response.status).toBe(200);
       const json=await response.json() as {coverage:{answered:string[];timedOut:string[];partialSources?:unknown};groups:{results:unknown[]}[]};
       expect(json.coverage.partialSources).toBeUndefined();

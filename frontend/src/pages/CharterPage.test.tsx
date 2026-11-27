@@ -152,7 +152,8 @@ test('approval sends the human approval action with observed revision and no pri
   });
   await userEvent.click(screen.getByRole('button', { name: /Edit/ }));
   await userEvent.click(screen.getByRole('button', { name: 'Approve Charter' }));
-  await screen.findByText(/Sign in as this project’s owner/);
+  await screen.findByText(/Sign in as this project’s owner or an authorized project administrator to approve the Charter, or use Request a change\./);
+  expect(screen.getByRole('button', { name: 'Request a change' })).toBeInTheDocument();
   expect(mockFetch).toHaveBeenCalledWith(expect.stringMatching(/\/projects\/p1\/charter\/approve$/), {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'If-Match': CHARTER.revision },
     body: JSON.stringify({ content: CHARTER.content }),
@@ -215,4 +216,17 @@ test('a Group owner answers the Charter step-up challenge once, and the approval
   await userEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
   await waitFor(() => expect(approvals).toHaveLength(2));
   expect(approvals).toEqual([{ content: CHARTER.content }, { content: CHARTER.content, stepUpToken: 'rhsu_charter_token' }]);
+});
+
+describe('the Charter header actions share one height (E803 item 4)', () => {
+  test('Versions, Edit and Request a change are all the control kit\'s compact secondary Button', async () => {
+    routeFetch();
+    renderPage();
+    await screen.findByRole('heading', { name: 'Authority Index' });
+    const actions = ['Versions', 'Edit', 'Request a change'].map((name) => screen.getByRole('button', { name }));
+    for (const button of actions) {
+      // One recipe = one height: .btn-compact is the kit's 36px control.
+      expect(button, button.textContent ?? '').toHaveClass('btn', 'btn-secondary', 'btn-compact');
+    }
+  });
 });

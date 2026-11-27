@@ -824,7 +824,8 @@ export class SsoAuthenticationService {
       resourceId: binding.principalId,
       metadata: { ...evidence, identity_link_id: link.id },
     });
-    const proven = await ssoAuthenticationRequestService.markStepUpProven(pending.id, binding.principalId);
+    // W95 G4: the proven sign-in instant travels with the proof.
+    const proven = await ssoAuthenticationRequestService.markStepUpProven(pending.id, binding.principalId, authTime);
     if (!proven) refuse('SSO_STATE_UNKNOWN', 'that authentication request is unknown, expired or already used');
     await identityLinkService.touch(link.id);
     return {

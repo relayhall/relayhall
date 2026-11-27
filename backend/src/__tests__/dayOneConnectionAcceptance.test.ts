@@ -324,7 +324,7 @@ describe('the board tells a session what it may delegate (card 6e25ae48)', () =>
     // which is precisely the set `POST /services` already accepts from a root
     // caller, since it skips its own ISSUE_EXCEEDS_SESSION check for one. The
     // arm below proves that by minting from it.
-    expect(answer.json.delegableScopes).toEqual(MINTABLE_SCOPES.filter((s: string) => s !== ROOT_SCOPE));
+    expect(answer.json.delegableScopes).toEqual(MINTABLE_SCOPES.filter((s: string) => s !== ROOT_SCOPE && s !== 'holds:write'));
   });
 });
 
@@ -704,7 +704,7 @@ describe('the wizard default bootstraps (card 07d09eaf)', () => {
     // `:admin` family included — or the ruling names a button that 403s.
     const me = await call(SESSIONS.admin, 'GET', '/principals/me');
     const delegable: string[] = me.json.delegableScopes;
-    expect(delegable).toEqual(MINTABLE_SCOPES.filter((scope: string) => scope !== ROOT_SCOPE));
+    expect(delegable).toEqual(MINTABLE_SCOPES.filter((scope: string) => scope !== ROOT_SCOPE && scope !== 'holds:write'));
 
     // `api` here, so the credential can be introspected over REST; the `mcp`
     // arms above cover the transport the wizard's agent templates actually pin.

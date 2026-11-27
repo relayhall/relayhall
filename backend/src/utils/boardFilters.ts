@@ -12,7 +12,8 @@
  * is worse than one that errors, so any non-scalar value matches nothing.
  */
 export interface BoardOwnershipFilters {
-  ownerPrincipalId?: string;
+  /** mine=true: the caller's principal id; the Tasks are its My work across its subtree (E826). */
+  minePrincipalId?: string;
   ownerHandle?: string;
   unassigned?: boolean;
   /** Card 41e24358: only cards without a usable Verifier (services/VerifierUsability). */
@@ -54,7 +55,7 @@ export function buildBoardOwnershipFilters(
   if (mine === 'true') {
     // No principal resolved: the caller is Assignee of nothing yet.
     if (!callerPrincipalId) return { __empty: true };
-    filters.ownerPrincipalId = callerPrincipalId;
+    filters.minePrincipalId = callerPrincipalId;
   }
 
   const ownerHandle = typeof owner === 'string' ? owner.trim() : '';

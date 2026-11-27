@@ -16,17 +16,23 @@ export function containerCardInViewport(box: Box, camera: Camera,
 }
 
 /** Only the expensive nested ink is virtualized. Its outer ground always stays. */
-export function MapViewportCard({ admitted, measure, style, children }: {
+export function MapViewportCard({ admitted, measure, style, tier, children }: {
   admitted: boolean;
   measure: (element: HTMLDivElement | null) => void;
   style: CSSProperties;
+  tier?: 'phase' | 'project';
   children: ReactNode;
 }) {
   const [focused, setFocused] = useState(false);
   // The parent keys this component by authority and organization. Removed
   // membership unmounts it, so focus retention cannot retain old authority.
   if (!admitted && !focused) return null;
-  return <div className="map-container-card" style={style} ref={measure}
+  const cardClass = tier === 'project'
+    ? 'map-container-card map-container-card--project'
+    : tier === 'phase'
+      ? 'map-container-card map-container-card--phase'
+      : 'map-container-card';
+  return <div className={cardClass} style={style} ref={measure}
     onFocusCapture={() => setFocused(true)}
     onBlurCapture={event => {
       const next = event.relatedTarget;

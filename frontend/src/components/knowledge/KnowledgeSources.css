@@ -1,0 +1,180 @@
+/* The Knowledge Sources tab (card 1fd5de08, F14 line 3, slice F14-3a). Theme
+   tokens only, so each Theme draws it; it reuses the console's card language
+   (pages/KnowledgePage.css, components/knowledge/KnowledgeStatus.css). */
+.knowledge-sources {
+  margin-top: var(--space-4);
+}
+.knowledge-sources h2 {
+  font-size: var(--text-xl);
+  margin: 0 0 var(--space-2);
+}
+.knowledge-sources-intro,
+.knowledge-sources-register,
+.knowledge-sources-hint {
+  margin: 0 0 var(--space-4);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+.knowledge-sources-register a,
+.knowledge-sources-settings a {
+  color: var(--text-accent);
+  text-underline-offset: 3px;
+}
+.knowledge-sources-register a:focus-visible,
+.knowledge-sources-settings a:focus-visible {
+  outline: none;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--focus-ring);
+}
+.knowledge-sources-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.knowledge-sources-card {
+  margin: var(--space-3) 0;
+  padding: var(--space-4) var(--space-5);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-left: 3px solid var(--border-accent);
+  border-radius: var(--radius-md);
+}
+.knowledge-sources-card h3 {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-xl);
+  overflow-wrap: anywhere;
+}
+.knowledge-sources-card h4 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.knowledge-sources-slug,
+.knowledge-sources-description {
+  margin: 0 0 var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.knowledge-sources-facts {
+  display: grid;
+  grid-template-columns: minmax(140px, auto) 1fr;
+  gap: var(--space-1) var(--space-3);
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-sm);
+}
+.knowledge-sources-facts dt {
+  color: var(--text-tertiary);
+}
+.knowledge-sources-facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.knowledge-usable,
+.knowledge-reach,
+.knowledge-sources-admin {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-default);
+}
+.knowledge-usable p,
+.knowledge-usable-empty p,
+.knowledge-reach p,
+.knowledge-sources-admin p {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+}
+.knowledge-reach-scope,
+.knowledge-reach-note,
+.knowledge-sources-settings {
+  color: var(--text-secondary);
+}
+.knowledge-reach-failed,
+.knowledge-sources-error {
+  display: grid;
+  gap: var(--space-2);
+  justify-items: start;
+  border: 1px solid var(--danger-color);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+}
+.knowledge-reach-failed p,
+.knowledge-sources-error p {
+  margin: 0;
+}
+.knowledge-sources-settings {
+  margin: var(--space-3) 0 0;
+  font-size: var(--text-sm);
+}
+/* Owner ruling E622: why the viewer may use a source, and Request access. */
+.knowledge-usable-reasons {
+  margin: 0 0 var(--space-3);
+  padding-left: var(--space-5);
+  font-size: var(--text-sm);
+}
+.knowledge-usable-reasons li {
+  overflow-wrap: anywhere;
+}
+.knowledge-usable-empty {
+  display: grid;
+  gap: var(--space-2);
+  justify-items: start;
+}
+@media (max-width: 768px) {
+  .knowledge-sources-card {
+    padding: var(--space-4);
+  }
+  .knowledge-sources-facts {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+  .knowledge-sources-facts dd {
+    margin-bottom: var(--space-2);
+  }
+}
+/* Owner ruling E543: the built-in default knowledge connector (RelayBrain).
+   Each rendered class has its own standalone rule. */
+.knowledge-default-card {
+  border-left-color: var(--border-accent);
+}
+.knowledge-default-badge {
+  margin: 0 0 var(--space-2);
+  color: var(--text-accent);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.knowledge-default-warning {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--status-warning-strong);
+  background: var(--status-warning-soft);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+.knowledge-default-steps {
+  margin: 0 0 var(--space-3);
+  padding-left: var(--space-5);
+  font-size: var(--text-sm);
+}
+.knowledge-default-step-title {
+  margin: var(--space-2) 0 var(--space-1);
+  overflow-wrap: anywhere;
+}
+.knowledge-default-hostonly {
+  color: var(--text-secondary);
+}
+.knowledge-default-command {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.knowledge-default-command code {
+  flex: 1 1 20rem;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}

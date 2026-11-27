@@ -1,9 +1,10 @@
 import { Router, Request, Response } from 'express';
+import { PoolClient } from 'pg';
 import { pool } from '../db/connection';
 import { sendApiError } from '../utils/apiErrors';
 import { validateBody, UUID_RE } from '../middleware/validate';
 import type { AuthRequest } from '../middleware/auth';
-import { auditService } from '../services/AuditService';
+import { AuditActor, auditService } from '../services/AuditService';
 import { auditActorFromRequest } from '../utils/auditActor';
 import {
   OBSERVABLE_EVENTS, GO_SIGNAL_EVENTS, isObservableEvent, isRegistrableWebhookEvent,
@@ -70,17 +71,17 @@ const createSchema = {
  * name the feed cannot emit at all, versus a name that IS emitted but belongs
  * to the work plane.
  */
-function unknownEvents(events: unknown): string[] {
+export function unknownEvents(events: unknown): string[] {
   if (!Array.isArray(events)) return [];
   return events.filter((event) => !isRegistrableWebhookEvent(event)).map(String);
 }
 
-function goSignalEvents(events: unknown): string[] {
+export function goSignalEvents(events: unknown): string[] {
   if (!Array.isArray(events)) return [];
   return events.filter((event) => isRegistrableWebhookEvent(event) && !isObservableEvent(event)).map(String);
 }
 
-const SELECT_COLUMNS = `id, events, active, description,
+export const SELECT_COLUMNS = `id, events, active, description,
          subscriber_principal_id AS "subscriberPrincipalId",
          subscriber_credential_id AS "subscriberCredentialId",
          delivery_cursor::text AS "deliveryCursor",
@@ -101,11 +102,12 @@ const SELECT_COLUMNS = `id, events, active, description,
  * Refused here AND again at delivery time in SubscriberActorService, so
  * neither path alone is load-bearing.
  */
-async function subscriberRefusal(
+export async function subscriberRefusal(
   subscriberPrincipalId: string,
   subscriberCredentialId: string | null,
+  queryable: { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> } = pool,
 ): Promise<string | null> {
-  const result = await pool.query(
+  const result = await queryable.query(
     `SELECT p.kind, p.status,
             (${connectorRegistryPredicateSql('p.id')}) AS is_connector,
             c.id AS credential_id, c.principal_id AS credential_principal_id,
@@ -195,6 +197,136 @@ function refusedEvents(res: Response, events: unknown): boolean {
   return false;
 }
 
+export async function createWebhookSubscriptionTx(
+  client: PoolClient,
+  input: {
+    events?: string[] | null;
+    description?: string | null;
+    active?: boolean;
+    subscriberPrincipalId?: string | null;
+    subscriberCredentialId?: string | null;
+    deliveryCursor?: string | null;
+  },
+  actor: AuditActor,
+  ledger?: Record<string, unknown>,
+): Promise<any> {
+  const { events, description, active, subscriberPrincipalId, subscriberCredentialId, deliveryCursor } = input;
+  const result = await client.query(
+    `INSERT INTO webhooks (events, description, active, subscriber_principal_id, subscriber_credential_id, delivery_cursor)
+     VALUES (COALESCE($1, ARRAY['task.created','task.updated','task.deleted','task.archived']), $2, COALESCE($3, true), $4, $5,
+             COALESCE($6::bigint, (SELECT COALESCE(MAX(cursor), 0) FROM feed_events)))
+     RETURNING ${SELECT_COLUMNS}`,
+    [
+      events && events.length ? events : null,
+      description ?? null,
+      active,
+      subscriberPrincipalId ?? null,
+      subscriberCredentialId ?? null,
+      typeof deliveryCursor === 'string' && /^\d+$/.test(deliveryCursor) ? deliveryCursor : null,
+    ],
+  );
+  const webhook = result.rows[0];
+  await auditService.record(
+    {
+      action: 'subscription.create',
+      actor,
+      resourceType: 'subscription',
+      resourceId: webhook.id,
+      metadata: {
+        events: webhook.events,
+        active: webhook.active,
+        subscriberPrincipalId: webhook.subscriberPrincipalId,
+        ...(ledger ?? {}),
+      },
+    },
+    client,
+  );
+  return webhook;
+}
+
+export async function updateWebhookSubscriptionTx(
+  client: PoolClient,
+  id: string,
+  input: {
+    events?: string[] | null;
+    description?: string | null;
+    active?: boolean;
+    subscriberPrincipalId?: string | null;
+    subscriberCredentialId?: string | null;
+    changedFields?: string[];
+  },
+  actor: AuditActor,
+  ledger?: Record<string, unknown>,
+): Promise<any | null> {
+  const { events, description, active, subscriberPrincipalId, subscriberCredentialId, changedFields } = input;
+  const result = await client.query(
+    `UPDATE webhooks SET
+       events = COALESCE($2, events),
+       description = COALESCE($3, description),
+       active = COALESCE($4, active),
+       subscriber_principal_id = COALESCE($5, subscriber_principal_id),
+       subscriber_credential_id = COALESCE($6, subscriber_credential_id)
+     WHERE id = $1
+     RETURNING ${SELECT_COLUMNS}`,
+    [
+      id,
+      events && events.length ? events : null,
+      description ?? null,
+      active ?? null,
+      subscriberPrincipalId ?? null,
+      subscriberCredentialId ?? null,
+    ],
+  );
+  if (!result.rowCount) return null;
+  const webhook = result.rows[0];
+  await auditService.record(
+    {
+      action: 'subscription.update',
+      actor,
+      resourceType: 'subscription',
+      resourceId: webhook.id,
+      metadata: {
+        changedFields: changedFields ?? [],
+        events: webhook.events,
+        active: webhook.active,
+        subscriberPrincipalId: webhook.subscriberPrincipalId,
+        ...(ledger ?? {}),
+      },
+    },
+    client,
+  );
+  return webhook;
+}
+
+export async function deleteWebhookSubscriptionTx(
+  client: PoolClient,
+  id: string,
+  actor: AuditActor,
+  ledger?: Record<string, unknown>,
+): Promise<any | null> {
+  const result = await client.query(
+    'DELETE FROM webhooks WHERE id = $1 RETURNING id, events, active',
+    [id],
+  );
+  if (!result.rowCount) return null;
+  const webhook = result.rows[0];
+  await auditService.record(
+    {
+      action: 'subscription.delete',
+      actor,
+      resourceType: 'subscription',
+      resourceId: webhook.id,
+      metadata: {
+        events: webhook.events,
+        active: webhook.active,
+        ...(ledger ?? {}),
+      },
+    },
+    client,
+  );
+  return webhook;
+}
+
 router.get('/', async (_req: Request, res: Response) => {
   const result = await pool.query(`SELECT ${SELECT_COLUMNS} FROM webhooks ORDER BY created_at`);
   res.json({ success: true, webhooks: result.rows });
@@ -239,24 +371,11 @@ router.post('/', validateBody(createSchema), async (req: AuthRequest, res: Respo
     // anything current — on DEV that was already 7,360 events, roughly six
     // minutes of pure backlog at the worker's batch rate, and unbounded on a
     // real estate. `deliveryCursor: "0"` asks for that replay deliberately.
-    const result = await client.query(
-      `INSERT INTO webhooks (events, description, active, subscriber_principal_id, subscriber_credential_id, delivery_cursor)
-       VALUES (COALESCE($1, ARRAY['task.created','task.updated','task.deleted','task.archived']), $2, COALESCE($3, true), $4, $5,
-               COALESCE($6::bigint, (SELECT COALESCE(MAX(cursor), 0) FROM feed_events)))
-       RETURNING ${SELECT_COLUMNS}`,
-      [events && events.length ? events : null, description ?? null,
-        active, subscriberPrincipalId ?? null, subscriberCredentialId ?? null,
-        typeof deliveryCursor === 'string' && /^\d+$/.test(deliveryCursor) ? deliveryCursor : null],
+    const webhook = await createWebhookSubscriptionTx(
+      client,
+      { events, description, active, subscriberPrincipalId, subscriberCredentialId, deliveryCursor },
+      auditActorFromRequest(req),
     );
-    const webhook = result.rows[0];
-    await auditService.record({
-      action: 'subscription.create', actor: auditActorFromRequest(req),
-      resourceType: 'subscription', resourceId: webhook.id,
-      metadata: {
-        events: webhook.events, active: webhook.active,
-        subscriberPrincipalId: webhook.subscriberPrincipalId,
-      },
-    }, client);
     await client.query('COMMIT');
     res.status(201).json({ success: true, webhook });
   } catch (error) {
@@ -318,35 +437,24 @@ router.patch('/:id', validateBody(createSchema, { allowUnknown: false }), async 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const result = await client.query(
-      `UPDATE webhooks SET
-         events = COALESCE($2, events),
-         description = COALESCE($3, description),
-         active = COALESCE($4, active),
-         subscriber_principal_id = COALESCE($5, subscriber_principal_id),
-         subscriber_credential_id = COALESCE($6, subscriber_credential_id)
-       WHERE id = $1
-       RETURNING ${SELECT_COLUMNS}`,
-      [req.params.id, events && events.length ? events : null,
-        description ?? null, active ?? null, subscriberPrincipalId ?? null,
-        subscriberCredentialId ?? null],
+    const webhook = await updateWebhookSubscriptionTx(
+      client,
+      req.params.id,
+      {
+        events,
+        description,
+        active,
+        subscriberPrincipalId,
+        subscriberCredentialId,
+        changedFields: Object.keys(req.body),
+      },
+      auditActorFromRequest(req),
     );
-    if (!result.rowCount) {
+    if (!webhook) {
       await client.query('ROLLBACK');
       sendApiError(res, 404, 'WEBHOOK_NOT_FOUND', 'No webhook with that id');
       return;
     }
-    const webhook = result.rows[0];
-    await auditService.record({
-      action: 'subscription.update', actor: auditActorFromRequest(req),
-      resourceType: 'subscription', resourceId: webhook.id,
-      metadata: {
-        changedFields: Object.keys(req.body),
-        events: webhook.events,
-        active: webhook.active,
-        subscriberPrincipalId: webhook.subscriberPrincipalId,
-      },
-    }, client);
     await client.query('COMMIT');
     res.json({ success: true, webhook });
   } catch (error) {
@@ -384,21 +492,12 @@ router.delete('/:id', async (req: AuthRequest, res: Response) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const result = await client.query(
-      'DELETE FROM webhooks WHERE id = $1 RETURNING id, events, active',
-      [req.params.id],
-    );
-    if (!result.rowCount) {
+    const webhook = await deleteWebhookSubscriptionTx(client, req.params.id, auditActorFromRequest(req));
+    if (!webhook) {
       await client.query('ROLLBACK');
       sendApiError(res, 404, 'WEBHOOK_NOT_FOUND', 'No webhook with that id');
       return;
     }
-    const webhook = result.rows[0];
-    await auditService.record({
-      action: 'subscription.delete', actor: auditActorFromRequest(req),
-      resourceType: 'subscription', resourceId: webhook.id,
-      metadata: { events: webhook.events, active: webhook.active },
-    }, client);
     await client.query('COMMIT');
     res.json({ success: true });
   } catch (error) {

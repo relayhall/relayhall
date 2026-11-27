@@ -47,7 +47,7 @@ import { accessProfileService, type ProfileRule } from './AccessProfileService';
 import { authorizationRepository } from './AuthorizationRepository';
 import { ADMINISTRATOR_ROLES, grantAllows, type AuthorizationActor } from './AuthorizationService';
 import type { GrantResourceType, GrantVerb } from './GrantService';
-import { rulesCovered, rulesCoveredWithCoordinates, sourcesFromEffectiveAccess, sourcesFromRules } from '../utils/authorityContainment';
+import { rulesCovered, rulesCoveredWithCoordinates, sourcesFromEffectiveAccess, sourcesFromRules, withImpliedVerbs } from '../utils/authorityContainment';
 import {
   ROLE_GRANT_DEFAULT_INTERVAL, ROLE_GRANT_EXPIRY_FIELD, ROLE_GRANT_EXPIRY_ISO_FORMAT,
   type RoleGrantExpiryRequest,
@@ -274,7 +274,7 @@ export class AccessVehicleService {
   }
 
   /** Chain + own()-cap validation (§5.1, AZ-24/AZ-26). Refuses fail-closed. */
-  private async resolveChainForTask(assigneePrincipalId: string, taskId: string): Promise<ChainResolution> {
+  private async resolveChainForTask(assigneePrincipalId: string, taskId: string, queryable: { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> } = pool): Promise<ChainResolution> {
     const chain = await delegationService.resolveChain(assigneePrincipalId);
     if (!chain.alive) {
       throw err(409, 'ASSIGNEE_CHAIN_DEAD',
@@ -293,7 +293,13 @@ export class AccessVehicleService {
           'executionProfile');
       }
       if (own.objects === 'parent') continue;
-      if (!ownRulesCoverTaskRead(own.objects, taskId)) {
+      const ownSources = withImpliedVerbs(sourcesFromRules(own.objects));
+      const check = await rulesCoveredWithCoordinates(
+        queryable,
+        ownSources,
+        [{ resourceType: 'task', selectorForm: 'exact', selectorIds: [taskId.toLowerCase()], verbs: ['read'] }],
+      );
+      if (!check.covered) {
         throw err(409, 'ASSIGNEE_AUTHORITY_EXCLUDES_TASK',
           `delegated principal ${link.principalId} has an own() expression that excludes this task, and own() is the principal-level narrowing tool the server never edits as a side effect (§5.1)`,
           'executionProfile');
@@ -848,12 +854,36 @@ export class AccessVehicleService {
       if (!assignerId) {
         throw err(403, 'ASSIGNER_UNKNOWN', 'the assigning identity cannot be resolved, so the R3 non-escalation cap cannot be applied');
       }
-      const sources = sourcesFromEffectiveAccess(await accessProfileService.effectiveAccess(assignerId));
-      const check = rulesCovered(sources, ceilingRules);
-      if (!check.covered) {
-        throw err(403, 'ACCESS_EXCEEDS_ASSIGNER',
-          `attaching this warrant would materialize authority beyond the assigner's own (R3): ${JSON.stringify(check.failing)}`,
-          'warrantId');
+      const assignerLinks = input.assigner.delegation?.links;
+      const isParentedNonLegacy = Boolean(
+        assignerLinks && assignerLinks.length > 1 && !assignerLinks[0].legacyIdentity,
+      );
+      if (isParentedNonLegacy) {
+        const assignerChain = await delegationService.resolveChain(assignerId, client);
+        if (!assignerChain.alive) {
+          throw err(403, 'ACCESS_EXCEEDS_ASSIGNER',
+            "attaching this warrant would materialize authority beyond the assigner's own (R3): the assigning delegation chain is no longer live",
+            'warrantId');
+        }
+        const { agentMintService, AgentMintError } = await import('./AgentMintService');
+        try {
+          await agentMintService.assertObjectAuthorityCovers(assignerId, ceilingRules, client);
+        } catch (e) {
+          if (e instanceof AgentMintError && e.code === 'MINT_EXCEEDS_REQUESTER') {
+            throw err(403, 'ACCESS_EXCEEDS_ASSIGNER',
+              `attaching this warrant would materialize authority beyond the assigner's own (R3): ${e.message}`,
+              'warrantId');
+          }
+          throw e;
+        }
+      } else {
+        const sources = sourcesFromEffectiveAccess(await accessProfileService.effectiveAccess(assignerId, client));
+        const check = rulesCovered(sources, ceilingRules);
+        if (!check.covered) {
+          throw err(403, 'ACCESS_EXCEEDS_ASSIGNER',
+            `attaching this warrant would materialize authority beyond the assigner's own (R3): ${JSON.stringify(check.failing)}`,
+            'warrantId');
+        }
       }
     }
 
@@ -1144,7 +1174,7 @@ export class AccessVehicleService {
    */
   async attach(client: VehicleClient, input: VehicleAttachInput): Promise<VehicleAttachResult> {
     const assigneePrincipalId = await this.assigneePrincipalFor(client, input.serviceId);
-    const resolved = await this.resolveChainForTask(assigneePrincipalId, input.taskId);
+    const resolved = await this.resolveChainForTask(assigneePrincipalId, input.taskId, client);
     const warrantId = input.warrantId ?? null;
     const landedOn = warrantId ? resolved.root.principalId : assigneePrincipalId;
 

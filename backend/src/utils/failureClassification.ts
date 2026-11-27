@@ -112,6 +112,12 @@ export const ERROR_CLASS_NAMES = [
   // or copied from a WarrantError, GrantError, CredentialPolicyError or
   // StepUpError; it never carries a driver's text or a secret.
   'AuthorityEditError',
+  // RF-1 (section 8.3): the Main appointment core's refusals; status, code and
+  // message are literals in AuthorityEditExecutor, never a driver's text.
+  'MainAppointmentError',
+  // Wave 10 F8: gateway border and platform identity link refusals.
+  'GatewayError',
+  'IdentityLinkError',
   // Card 41e24358: the default Verifier write's own refusals.
   'DefaultVerifierRefusal',
   // Card 80892045 (P2-D): the current-authority preview's refusals, a
@@ -128,6 +134,14 @@ export const ERROR_CLASS_NAMES = [
   'FirstRunError',
   'SessionAuthenticationUnavailableError',
   'StepUpError',
+  // CLI step-up (E560, slice CS-2): the hand-off store's refusals, the act
+  // registry's refusals and the canonical-JSON refusal. Status, code and
+  // message are developer-authored literals in services/CliHandoffService,
+  // utils/cliHandoffActs and utils/jcs; none ever quotes a caller value, a
+  // token, a code or a verifier.
+  'CliHandoffError',
+  'HandoffActError',
+  'CanonicalJsonError',
   'AppearanceValidationError',
   'AssetRejected',
   // Card 837fe75b: refuses a malformed RELAYHALL_IPV4_CARRIER_PREFIXES at
@@ -214,6 +228,16 @@ export const ERROR_CLASS_NAMES = [
   // KnowledgeSourceRegistration (or the descriptor and outbound-policy
   // refusals it re-raises); it never carries a credential or a key.
   'KnowledgeSourceRegistrationError',
+  // Repository map RM-1 (E538): the knowledge repository record's refusals.
+  // Status, code, field and message are developer-authored literals in
+  // KnowledgeRepositoryService; it never carries a credential value or a URL.
+  'KnowledgeRepositoryError',
+  // Note erase design v1.4 (services/KnowledgeNoteEraseChangeTargets.ts): the receipt-back refusals.
+  'NoteEraseReceiptError',
+  // D1-d (E500): reading an endpoint certificate PEM. Code and message are
+  // developer-authored literals in KnowledgeEndpointTrust; it never carries
+  // the certificate bytes.
+  'EndpointCertificateError',
   // Card 502fb19e: the change decide's one-step-up evidence check. Status,
   // code and message are developer-authored literals; it carries no token.
   'DecisionEvidenceError',
@@ -231,6 +255,11 @@ export const ERROR_CLASS_NAMES = [
   'PluginSettingsError',
   'PluginRevisionError',
   'PluginNotFoundError',
+  // Connector holds (E492): the set, clear and release refusals. Status, code
+  // and message are developer-authored literals in ConnectorHoldService; a
+  // count, a limit or a time is the only value one may name, never a reason
+  // text, a credential or a label.
+  'ConnectorHoldError',
   // RH-KW1 candidate C — the coverage builder. It is raised only when a
   // CALLER of the builder tried to encode a state §7.5's partition forbids
   // (two outcomes for one source, a modifier on a source that did not answer,
@@ -263,6 +292,9 @@ export const ERROR_CLASS_NAMES = [
   'TaskFieldError',
   'TaskNotArchivedError',
   'TaskNotFoundError',
+  // Card f3322b25 (E767): a changed report set on the legacy links field or
+  // POST /tasks; its code and message are constants in utils/taskReportLinks.
+  'TaskReportLinkRouteRequiredError',
   // RH-P5.SSO.W2 — the relying-party leg (design d95136d7, annex e6dcadb9).
   'IdentityProviderError',
   'IdTokenError',
@@ -291,6 +323,22 @@ export const ERROR_CLASS_NAMES = [
   // RH-TW1b (card dac2ca71) - an OTLP body the receiver cannot read. Carries a
   // stable `code` and a fixed sentence of the decoder's own; never a payload byte.
   'OtlpDecodeError',
+  // Card 4ab89a3c (PIN S1): the knowledge lifecycle exporter's refusals.
+  // Carries a closed-set refusal reason, an optional sha256 state digest and a
+  // fixed message literal; never a secret or driver text.
+  'LifecycleExportRefusedError',
+  // K8s multi-replica WS transport envelope validation (payload/budget bounds).
+  'RealtimeEnvelopeError',
+  // Card fce79f19 (E950): unified object-role sharing refusals. Status, code,
+  // optional field and message are developer-authored literals in
+  // services/ObjectRoleService; it never carries driver text or secrets.
+  'ObjectRoleError',
+  // Card 33329326 (E945, D1 Option A2): per-object Connector cap refusals in
+  // services/OwnConnectorsService. Status, code, field and message are
+  // developer-authored literals or synchronous AccessProfileService schema
+  // hints; never a driver string or secret.
+  'ConnectorObjectCapError',
+  'AccessMapError',
   // Answers that are not class names.
   'UNKNOWN',
   'NonError',

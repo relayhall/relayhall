@@ -32,6 +32,27 @@ export const TELEMETRY_ENVELOPE_SCHEMA_VERSION = 'rh.ai.telemetry/1.0';
 export const TELEMETRY_ENVELOPE_SCHEMA_FAMILY = 'rh.ai.telemetry';
 /** Majors this receiver accepts. Advertised in rejections and in discovery (§3.1). */
 export const TELEMETRY_ENVELOPE_ACCEPTED_MAJORS: readonly number[] = [1];
+/**
+ * The highest MINOR of major 1 this receiver understands, advertised in
+ * discovery as `acceptedMinor` (telemetry second wave, slice S-D1).
+ *
+ * Every block of the envelope is closed, so a board that predates a minor
+ * refuses the field that minor added. A producer therefore sends a 1.x field
+ * only when the board it talks to advertises an `acceptedMinor` of at least x;
+ * a board that advertises none is a 1.0 board. The receiver itself accepts the
+ * 1.1 field under any 1.x `schema_version` (1.0 included): the field, not the
+ * label, is what an older board would refuse.
+ */
+export const TELEMETRY_ENVELOPE_ACCEPTED_MINOR = 2;
+/** The first minor that carries `model.reasoning_effort`. */
+export const TELEMETRY_ENVELOPE_SCHEMA_VERSION_1_1 = 'rh.ai.telemetry/1.1';
+/**
+ * The first minor that carries `correlation.task_ids` and
+ * `correlation.parent_session_id` (telemetry design v3 section 4.1, E961).
+ */
+export const TELEMETRY_ENVELOPE_SCHEMA_VERSION_1_2 = 'rh.ai.telemetry/1.2';
+/** 1.2: at most this many distinct Task ids ride one envelope. */
+export const TELEMETRY_CORRELATION_MAX_TASK_IDS = 16;
 
 /**
  * Byte ceiling for ONE serialized envelope record. Distinct from the C7 frame
@@ -84,6 +105,17 @@ export const TELEMETRY_MODEL_OPERATIONS = [
   'chat', 'responses', 'embedding', 'rerank', 'image', 'audio', 'other',
 ] as const;
 export type TelemetryModelOperation = (typeof TELEMETRY_MODEL_OPERATIONS)[number];
+
+/**
+ * 1.1: the reasoning effort the HARNESS states it ran with, a CLOSED list
+ * (owner answer Q4 = A). A level a vendor adds later is a later 1.x addition,
+ * never free text. Filled only where the harness itself states it; an absent
+ * value stays absent (never `unknown`, never a default).
+ */
+export const TELEMETRY_REASONING_EFFORTS = [
+  'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max',
+] as const;
+export type TelemetryReasoningEffort = (typeof TELEMETRY_REASONING_EFFORTS)[number];
 
 export const TELEMETRY_OUTCOME_STATUSES = [
   'ok', 'error', 'throttled', 'blocked', 'cancelled', 'unknown',
@@ -147,6 +179,19 @@ export interface TelemetryEnvelopeCorrelation {
   attempt_id?: string | null;
   request_id?: string | null;
   tool_call_id?: string | null;
+  /**
+   * Added in 1.2 (additive). The RelayHall Tasks this event worked on: at most
+   * `TELEMETRY_CORRELATION_MAX_TASK_IDS` canonical UUIDs. A CLAIM only — the
+   * store keeps exactly the ids the attribution gate admits for the
+   * authenticated writer (design v3 section 4.1) and drops the rest silently.
+   */
+  task_ids?: string[] | null;
+  /**
+   * Added in 1.2 (additive). The parent session's source-side id (an
+   * Antigravity `/swarm` coordinator, TQ2 A); pseudonymized at Tier 0 in the
+   * session domain, so it equals the parent's own `session_ref`.
+   */
+  parent_session_id?: string | null;
 }
 
 export interface TelemetryEnvelopeModel {
@@ -154,6 +199,8 @@ export interface TelemetryEnvelopeModel {
   requested?: string | null;
   resolved?: string | null;
   operation?: TelemetryModelOperation | null;
+  /** Added in 1.1 (additive). One of `TELEMETRY_REASONING_EFFORTS`. */
+  reasoning_effort?: TelemetryReasoningEffort | null;
 }
 
 export interface TelemetryEnvelopeCost {
@@ -194,7 +241,7 @@ export interface TelemetryEnvelopeOutcome {
    * and TW1a has no trusted capture path because the board never observes
    * (F11). Both field names are still RECOGNIZED by the validator so that
    * sending one is refused with the reason rather than silently ignored —
-   * see `TELEMETRY_REFUSED_OUTCOME_FIELDS`. The fingerprint returns in TW2.
+   * see `TELEMETRY_REFUSED_OUTCOME_FIELDS`. Permanently withdrawn on the board (TEL-A1).
    */
 }
 
@@ -262,4 +309,11 @@ export interface TelemetryPrincipalBinding {
   agentId: string | null;
   /** The source's policy tier, resolved from its descriptor. TW1a: 0 only. */
   policyTier: TelemetryPolicyTier;
+  /**
+   * The Task an Agent presenter is BOUND to (its own delegation link), from the
+   * authenticated chain — never from the envelope. `null` (or absent) for a
+   * Connector presenter and for an unbound Agent. The attribution gate admits a
+   * bound Agent's `correlation.task_ids` only when they name exactly this Task.
+   */
+  boundTaskId?: string | null;
 }

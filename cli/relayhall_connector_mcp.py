@@ -41,6 +41,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from relayhall_inert import inert_error
+
 PROXY_ERROR = -32000
 PARSE_ERROR = -32700
 REQUEST_TIMEOUT_SECONDS = 600
@@ -139,7 +141,9 @@ class McpProxy:
             self.stdout.flush()
 
     def _note(self, text):
-        print(f"relayhall connector mcp: {scrub(text, self._token)}", file=self.stderr, flush=True)
+        # The one diagnostic printer: strip first, then cut the token out (a control character cannot shield it).
+        print(f"relayhall connector mcp: {inert_error(text, redact=lambda value: scrub(value, self._token))}",
+              file=self.stderr, flush=True)
 
     # ── one exchange ──────────────────────────────────────────────────────
     def _headers(self):

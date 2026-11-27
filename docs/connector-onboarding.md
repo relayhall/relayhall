@@ -36,7 +36,7 @@ Where it appears:
 
 | Surface | Where |
 | --- | --- |
-| Dashboard | Connect your agent (step 3), Create identity (last step), My connections > Setup, and the agent pack in the Access manager |
+| Dashboard | Connect your agent (step 3), Create identity (last step), My connections > Setup, and the agent pack in Settings > Agents and warrants |
 | CLI | `relayhall credential issue <connector> ...` and `relayhall agent mint ...` print it after the one-time secret |
 | REST | `onboarding.bootstrapPrompt` and `onboarding.configurationGuidance` on every pack; `instructions.bootstrapPrompt` on `GET /principals/me/connectors` |
 
@@ -59,7 +59,7 @@ work a connected harness does on the board:
 | Scopes | Why |
 | --- | --- |
 | `tasks:read`, `tasks:write`, `reports:read`, `reports:write`, `projects:read`, `phases:read`, `skills:read`, `skills:use` | the agent working set |
-| `telemetry:write` | presence and usage-quota reports |
+| `telemetry:write` | presence and usage-quota reports, and a ring run's usage (posted by the run's Agent) |
 | `services:read` | the connector reads its own descriptor |
 | `principals:read` | the session brief and the Agent mint read the caller's principal |
 | `knowledge-contents:read` | research: search and read the board's knowledge sources |
@@ -264,7 +264,8 @@ custody: there is no second token, and no file the collector reads one from.
 | --- | --- | --- |
 | Claude Code | the installed Claude Code answers its own `get_usage` control request; no prompt, so no turn runs | `claude-code` |
 | Codex | one `codex app-server` session: `account/read`, `account/rateLimits/read`, `account/read` | `openai` |
-| VS Code, Antigravity | no known source: a configured account posts `status: unsupported` | — |
+| VS Code | no known source: a configured account posts `status: unsupported` | — |
+| Antigravity | no quota source yet: every configured account posts `status: unsupported`; its **sessions** are read from its local transcripts (see [Antigravity sessions](#antigravity-sessions)) | `antigravity` |
 
 Each reading is an `rh.usage-quota/1` snapshot posted to
 `POST /api/telemetry/quotas` and read back exactly with
@@ -273,7 +274,9 @@ up to three times. The account in each Claude Code configuration folder, and
 the ChatGPT account Codex answers for, must match the account's pin before and
 after the read (`ACCOUNT_CHANGED_*` discards the reading). An account folder
 with no sign-in yet posts an honest `not-reported` row with
-`errorCode: auth-required`.
+`errorCode: auth-required`. A Claude Code answer with no readable window is
+not a silent `not-reported` row: it is refused as `QUOTA_WINDOWS_UNAVAILABLE`,
+reported by name like any failed read.
 
 **Configuration.** `collector.json` in the connector's folder, beside
 `connector.json`, names the accounts. It holds labels, opaque account ids and
@@ -299,6 +302,16 @@ A Codex `accountPin` is the sha256 of `chatgpt:` followed by the account's
 lower-cased e-mail address. `claudeBinary` defaults to the npm-installed
 `%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`. Up to
 eight accounts.
+
+Give each Claude Code account its own `configDir` where you can. When several
+accounts share ONE folder (an account switcher signs one in at a time), set
+`"matchActiveAccount": true` (Claude Code only): each cycle reads only the
+registration whose pin matches the account signed in there. Every other
+registration on that folder is recorded as `ACCOUNT_SWITCHED_INACTIVE` and its
+row keeps its last reading with `errorCode: unavailable` (or, with no reading
+yet, posts `not-reported` with `errorCode: unavailable`); this is not a fault and
+sends no refusal event. An account that matches no registered pin, or that
+changes during the read, still refuses (`ACCOUNT_CHANGED_*`).
 
 | Command | What it does |
 | --- | --- |
@@ -326,7 +339,13 @@ person acts per version. A mismatch refuses that binary with a named code
   offline chain whose issuing CA matches a pinned subject pattern and whose
   remaining certificates are a pinned policy CA and root, by thumbprint; the
   package manifest's identity; and the per-user copy the app runs from is
-  byte-identical to the verified package binary.
+  byte-identical to the verified package binary. When no per-user copy matches
+  (the Store updated the package before the app refreshed its copy, or the app
+  was never opened), the verified package binary itself runs, after every check
+  above, and the ledger records `runtimeFallback: package-binary`. If Windows
+  refuses to start a binary inside the package folder for this user, the read
+  is refused as `RUNTIME_COPY_STALE` (not retried): opening the Codex app once
+  refreshes the copy.
 - **Claude Code** (the npm package `@anthropic-ai/claude-code`, which ships a
   native `bin/claude.exe`): Authenticode status Valid on `claude.exe`; the
   signer subject is Anthropic, PBC's extended-validation subject; the
@@ -385,6 +404,74 @@ row keeps its last reading with a later `checkedAt` and an `errorCode`
 versions and timestamps only: never a token, an e-mail address or provider
 output. Uninstall removes the collector's own runtime folder and leaves
 `collector.json` and the trust ledger, which install did not write.
+
+### Antigravity sessions
+
+An Antigravity connector's collector also reports the account's **sessions**
+(model, tokens, timing, the Tasks it worked on, `/swarm` parents) from the
+files Antigravity keeps on this machine. Nothing is run: no binary, no port, no
+cloud call. Every account still posts the honest `status: unsupported` quota
+row, so it appears on Usage Limits beside its session rollups. Reading plan
+quotas through the Antigravity language server is not built (`quotaMode`
+`local-daemon-rpc` is refused by name, `QUOTA_MODE_UNAVAILABLE`).
+
+```json
+{
+  "schemaVersion": "rh.connector-collector/1",
+  "harness": "antigravity",
+  "registrations": [
+    {"registrationId": "laptop-agy", "provider": "antigravity", "sourceProduct": "antigravity",
+     "providerAccountId": "agy-0123456789abcdef", "label": "Antigravity · personal",
+     "discoveredAt": "2026-11-21T09:00:00.000Z", "accountPin": "<sha256 of antigravity:<installation or account id>>",
+     "antigravityHome": null, "quotaMode": "unsupported"}
+  ]
+}
+```
+
+`antigravityHome` is the account's Antigravity folder (`null` is
+`~/.gemini/antigravity`); two accounts never share one folder. Up to eight
+accounts.
+
+**What it reads, and only this.** From each complete line of
+`brain/<conversation>/.system_generated/logs/transcript.jsonl`: the step
+index, the record type and status (closed lists), the creation time, a model
+name of a fixed alphabet, the input, cache-read and output token counts, and
+from `tool_calls[]` only the canonical UUIDs a `call_mcp_tool` to the board's
+MCP server (`ServerName` and `ToolName` are JSON-quoted by Antigravity) names
+under `task`, `taskId`, `task_id`, `id` or `dependsOnTaskId` of a Task tool,
+plus whether a `/swarm` tool was called. A cut `Arguments` string
+(`<truncated N bytes>`) never stops the step: only key-prefixed UUIDs are
+taken from it. Prompts, responses, thinking, media, error text, paths,
+commands, briefs and every other argument are never read out, copied, logged
+or sent. From `presence/<conversation>.lock` only its modification time; from
+`conversation_summaries.db`, opened read-only, only `conversation_id` and
+`parent_conversation_id`. A symbolic link is not followed; a line over 16 MiB
+is skipped whole.
+
+**What it sends.** `POST /api/telemetry/events/batch` (JSONL, at most 500
+records and 1 MiB, one batch per board interval), product `antigravity`,
+adapter `antigravity-transcript`, with deterministic event ids:
+`agy:<conversation>:start`, `agy:<conversation>:step:<n>` for each settled
+model call (a step still `RUNNING` waits), `agy:<conversation>:hb:<5-minute
+bucket>` while the transcript or the lock moved in the last 9 minutes, and
+`agy:<conversation>:end` after 15 idle minutes. Each conversation is its own
+session; a `/swarm` worker carries its coordinator as
+`correlation.parent_session_id`, and every event names the Tasks it touched in
+`correlation.task_ids`. Those two are `rh.ai.telemetry/1.2` fields, sent only
+to a board whose `GET /api/telemetry/discovery` says `acceptedMinor` is at
+least 2; an older board gets the same events as 1.0 without them. The board
+keeps a Task id only when the connector may read that Task. The connector's
+descriptor must declare the product `antigravity` (the Antigravity template
+does); until it does, nothing is marked read and the event
+`connector.collector.refused.SESSIONS_PRODUCT_NOT_DECLARED` says why.
+
+**Where it resumes.** `collector\antigravity-watermarks.json` holds, per
+conversation, byte offsets, counters, model names, Task and parent ids and
+timestamps only. A conversation's mark moves only after the board took every
+one of its events, so a failed post sends the same ids again and the board
+counts them as duplicates; a transcript that shrinks is read again from its
+start with the same ids. One cycle sends at most 5,000 events and reads at
+most 64 MiB; the rest follows in the next cycles.
 
 ## The ring: wake, catch-up and runs
 
@@ -493,7 +580,11 @@ ready), and for `verify` when this connector is the Task's service Verifier:
    with DPAPI for this user and bound to the run; the run's proxy
    (`relayhall connector mcp --run <folder>`) reads it there. It is never on a
    command line, in an environment, in a log or a Report. The harness's
-   environment drops anything shaped like a credential;
+   environment drops anything shaped like a credential, and every `OTEL_`
+   variable and `CLAUDE_CODE_ENABLE_TELEMETRY` (any letter case), and a
+   Claude Code run also gets `--settings <run folder>\settings.json` setting
+   `CLAUDE_CODE_ENABLE_TELEMETRY=0`: a run never exports its own usage, so it
+   is counted once, by the envelopes in step 8 (E903 Finding 1);
 6. the run is supervised: a hard deadline, the whole process tree ended on
    every exit path, the outcome named (`RUN_EXIT_NONZERO`, `RUN_TIMEOUT`,
    `RUN_START_FAILED`, `RUN_OUTPUT_LIMIT`, `RUN_BINARY_CHANGED`,
@@ -511,7 +602,37 @@ ready), and for `verify` when this connector is the Task's service Verifier:
    verdict when a failure's code won; the run's Report or note says it too), and
    on either verdict the run's output is not passed on as evidence, whatever the
    outcome code: it may hold what another server returned;
-8. the run's summary (outcome, exit code, the MCP servers the harness reported,
+8. the run's usage goes to `POST /api/telemetry/events` under the run's Agent
+   (its `telemetry:write`; never the connector's token), as two native
+   `rh.ai.telemetry/1.0` envelopes with `session_id` = the ring's run id (the
+   harness's own session id is not sent) and fixed event ids
+   `ring:<runId>:start` and `ring:<runId>:usage`, so a replay is a duplicate:
+   a `session` envelope (`phase: started`) as the harness starts, and a `usage`
+   envelope when it ends (`phase: completed`, or `failed` with
+   `outcome.status` `error`, or `cancelled` for `RUN_TIMEOUT`) carrying the
+   model id (Claude Code: its `system`/`init` model; Codex: the `model=` on its
+   session-start line), the token counts (Claude Code: `result.usage`; Codex:
+   every `turn.completed` usage summed), Claude Code's `total_cost_usd` as an
+   estimated USD cost (Codex prints none), and the run time on the ring's own
+   clock. Only numbers, the model id and the run id are sent: no result text,
+   prompt, tool name or input, path or command line, and no `attributes`. A
+   value the harness did not print is null, never 0. The reasoning effort
+   (`model.reasoning_effort`, envelope 1.1) is added only when the harness
+   states it on the run's first session line (Codex: its `reasoning_effort=`;
+   Claude Code: not stated, so never sent) and only when the board's
+   `GET /api/telemetry/discovery` says `acceptedMinor` 1 or more, read once at
+   start; to an older board the envelope goes as 1.0 without it. Both envelopes
+   also name the run's Task (`correlation.task_ids`, envelope 1.2: the one
+   canonical Task id the run's Agent is bound to) when the board says
+   `acceptedMinor` 2 or more; to an older board they go without it. A 429 waits its
+   `Retry-After` once; a network failure or a 5xx is tried three times with
+   back-off; a 403 (the product is not in the connector's descriptor, or no
+   `telemetry:write`) is not retried. Nothing is spooled, and a failure never
+   fails the run: the end envelope's failure is named in the run's Report
+   (`usage not delivered (<code>)`). Both posts precede the Report and the
+   revocation below. The board shows each run as a Sessions row (model,
+   tokens, estimated cost, run time) beside the `mcp` row of its MCP calls;
+9. the run's summary (outcome, exit code, the MCP servers the harness reported,
    the bounded last output with credentials redacted, unless withheld above)
    goes to the Task under the Agent: a Report while the Task is still in
    progress, a stream note once it was handed back. Then the Agent is revoked
@@ -530,10 +651,54 @@ the Task's short id, the wake kind, a reason code where there is one, and the
 board link; never the Task's title or other text. One per item occurrence. The
 item itself is listed in the board's Action Center.
 
-**Not in this release.** The loopback OTLP relay for run telemetry, macOS and
-Linux, and a board-reported usage hold (only the local `hold` exists).
+**Not in this release.** A relay route for ring runs (a run's usage goes as
+the two native envelopes in step 8; the loopback relay below carries
+interactive Claude Code sessions only), macOS and Linux, and a board-reported
+usage hold (only the local `hold` exists).
 Same-user custody is not a boundary against a hostile run that deliberately
 reads this user's keystore (design gap 7).
+
+## Telemetry export: Claude Code and the loopback relay
+
+`relayhall connector telemetry on [--name N] [--port P]` makes every Claude
+Code session of this Windows user report its model, tokens, estimated cost and
+run time to the board as a `claude-code` Sessions row (beside the `mcp` row of
+the same session). It writes four keys into the `env` block of Claude Code's
+user settings file (`settings.json` in `$CLAUDE_CONFIG_DIR`, else
+`~/.claude`): `CLAUDE_CODE_ENABLE_TELEMETRY=1`, `OTEL_LOGS_EXPORTER=otlp`,
+`OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/protobuf` and
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://127.0.0.1:<port>/<path secret>/v1/logs`.
+It never sets `OTEL_LOG_USER_PROMPTS`. If the file already sets an `OTEL_` key
+or `CLAUDE_CODE_ENABLE_TELEMETRY` it did not write, it names the key (never its
+value), changes nothing and exits 1. Running `on` again keeps the port and
+rotates the path secret. `off` removes exactly the keys `on` wrote (a key
+changed since is left and named) and disables the relay; `uninstall` does the
+same. `status` reads local state only. For a Codex connector all three answer
+"not yet supported" (exit 3, nothing changed): its export block waits for a
+recorded interactive Codex session's `service.name`. VS Code and Antigravity
+have no switch.
+
+**The relay.** While it is enabled, `relayhall connector run` is long-running
+(with or without the ring) and serves a relay on `127.0.0.1:<port>` only. A
+daemon already running re-reads its shape every 15 seconds (the ring on or off,
+the relay on, off or on another port): on a change it stops cleanly (a ring
+waits for a run in progress), and the five-minute task starts it again in the
+new shape. A new path secret alone needs no restart. It
+answers OTLP/HTTP logs (JSON or protobuf, at most 4 MiB, no compression) under
+`/<path secret>/v1/logs`; any other path, method or secret is a 404 with no
+body. It forwards them to `POST /api/telemetry/otlp/v1/logs` under the
+connector's own token, at most once every five seconds, joining JSON exports
+into one request of at most 1 MiB and 1000 records (protobuf goes one by one).
+A full queue (8 MiB) answers 503 with `Retry-After`; a 429 from the board is
+waited out and resent; a 5xx or no answer is tried three times, a 4xx is
+dropped under the board's code. Nothing is spooled to disk:
+`relay-state.json` in the connector's folder holds counts and codes only, and
+`connector status` and `telemetry status` show them. A port taken at start is
+`RELAY_PORT_IN_USE`: the relay never moves, because the settings file names
+the port. The path secret is kept only in that settings file (connector.json
+holds its SHA-256); a process that can read the file can post numbers as this
+connector, which is no wider than same-user custody already is. The board
+keeps a record only when the connector's descriptor declares `claude-code`.
 
 ## Editing a connection with multiple credentials
 
@@ -565,6 +730,9 @@ The reviewed source of the Skill the prompt names is
 It tells a session to measure identity, transport, scopes, expiry and object
 permissions through the real tools; to classify every capability as listed,
 granted, configured or tested; to load role guidance only when it needs it;
+to follow the session-continuity (`session` note per `(account, project, bound Task or connector)`)
+and MOC (`moc` note updated at session end under the INTERSECTION audience rule)
+conventions when a granted knowledge source supports notes;
 and to finish with a readiness matrix of real ids and remaining gaps. It never
 arms or claims existing work.
 

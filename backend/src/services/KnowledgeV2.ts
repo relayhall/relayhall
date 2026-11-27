@@ -43,17 +43,23 @@ export function validateRetrieval(value: unknown): RetrievalStatus | null {
  * The request keys of `selector-v2.schema.json#/$defs/query`, and nothing else.
  * `includeArchive` is selector amendment v1.2 (card 40e0e542, owner ruling
  * E127 (5)): the caller's opt-in to the archive categories a source declares.
- * The schema pin suite compares this list with the schema's own property set.
+ * `includeSuperseded` is selector amendment v1.4 (knowledge views S9, search
+ * ratings): the caller's opt-in to the older versions a source hides by
+ * default; it is sent to a v2 source as `include_superseded` and grants
+ * nothing. The schema pin suite compares this list with the schema's own
+ * property set.
  */
-export const V2_QUERY_KEYS = ['protocol_version', 'q', 'sources', 'kinds', 'categories', 'limitPerSource', 'timeoutMs', 'includeArchive'] as const;
-export function normalizeV2Query(body: Record<string, unknown>): { kinds: KnowledgeContentKind[]; sources?: string[]; categories?: string[]; includeArchive?: true } {
+export const V2_QUERY_KEYS = ['protocol_version', 'q', 'sources', 'kinds', 'categories', 'limitPerSource', 'timeoutMs', 'includeArchive', 'includeSuperseded'] as const;
+export type NormalizedV2Query = { kinds: KnowledgeContentKind[]; sources?: string[]; categories?: string[]; includeArchive?: true; includeSuperseded?: true };
+export function normalizeV2Query(body: Record<string, unknown>): NormalizedV2Query {
   if (Object.keys(body).some(k => !(V2_QUERY_KEYS as readonly string[]).includes(k))) throw new KnowledgeSelectorError('INVALID_SELECTOR');
   if (body.includeArchive !== undefined && typeof body.includeArchive !== 'boolean') throw new KnowledgeSelectorError('INVALID_SELECTOR');
+  if (body.includeSuperseded !== undefined && typeof body.includeSuperseded !== 'boolean') throw new KnowledgeSelectorError('INVALID_SELECTOR');
   if (Buffer.byteLength(JSON.stringify(body)) > 65536) throw new KnowledgeSelectorError('INVALID_SELECTOR');
   for (const [key, minimum, maximum] of [['limitPerSource', 1, 25], ['timeoutMs', 500, 8000]] as const) {
     if (body[key] !== undefined && (!Number.isInteger(body[key]) || Number(body[key]) < minimum || Number(body[key]) > maximum)) throw new KnowledgeSelectorError('INVALID_SELECTOR');
   }
-  const out: { kinds: KnowledgeContentKind[]; sources?: string[]; categories?: string[]; includeArchive?: true } = { kinds: ['code','data','docs'], ...(body.includeArchive === true ? { includeArchive: true as const } : {}) };
+  const out: NormalizedV2Query = { kinds: ['code','data','docs'], ...(body.includeArchive === true ? { includeArchive: true as const } : {}), ...(body.includeSuperseded === true ? { includeSuperseded: true as const } : {}) };
   for (const dimension of ['kinds','sources','categories'] as const) {
     const raw = body[dimension]; if (raw === undefined) continue;
     if (!Array.isArray(raw) || !raw.length || raw.length > 256 || !raw.every(x => typeof x === 'string')) throw new KnowledgeSelectorError('INVALID_SELECTOR');

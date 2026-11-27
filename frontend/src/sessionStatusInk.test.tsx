@@ -23,11 +23,9 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { render, screen, cleanup } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import { TaskCard } from './components/tasks/TaskCard';
-import type { Task } from './types/task';
+import { TaskActivityBadge } from './components/tasks/TaskActivityBadge';
 
 vi.mock('./utils/auth', () => ({
   auth: { isAuthenticated: () => true, getToken: () => 'token', logout: vi.fn(), usedBreakGlass: () => false },
@@ -49,32 +47,11 @@ function stateInk(): Record<string, string> {
   return out;
 }
 
-const task: Task = {
-  id: 'task-idle-1',
-  title: 'Renew the wildcard certificate',
-  description: '',
-  status: 'in-progress',
-  priority: 'normal',
-  created_at: '2026-09-05T10:00:00.000Z',
-  updated_at: '2026-09-05T10:00:00.000Z',
-  executionMode: 'interactive',
-} as unknown as Task;
-
 describe('a session status is a word, so it takes a text tier', () => {
   test('the idle label really renders, in the real component', () => {
-    const { container } = render(
-      <MemoryRouter>
-        <TaskCard
-          task={task}
-          taskActivity={{ state: 'idle', receivedAt: '2026-10-06T12:00:00Z' }}
-          onDragStart={() => undefined}
-          onDragEnd={() => undefined}
-          onUpdate={() => undefined}
-          onSubtaskTransition={async () => undefined}
-          onDelete={() => undefined}
-        />
-      </MemoryRouter>,
-    );
+    // Owner answer Q2 A: the board card carries the agent-write line; the
+    // heartbeat badge renders on Task details, so it is rendered on its own.
+    const { container } = render(<TaskActivityBadge activity={{ state: 'idle', receivedAt: '2026-10-06T12:00:00Z' }} />);
     const status = container.querySelector('.session-status-idle');
     expect(status).not.toBeNull();
     // The word, not just the class: this is what the false exemption denied.

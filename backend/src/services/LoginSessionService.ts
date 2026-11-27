@@ -208,6 +208,32 @@ export class LoginSessionService {
   }
 
   /**
+   * Re-resolve a session by its id, with EXACTLY `resolve`'s liveness
+   * predicates (unrevoked, under the absolute cap, inside the idle window).
+   * CLI step-up §4.4 item 7 / §7.3 (CS-2): an act session carries the id of
+   * the stored session its approver approved in, and is refused unless that
+   * session is still live for that principal at act time. It never touches
+   * `last_seen_at`: a program's act is not the person's activity.
+   */
+  async resolveById(sessionId: string): Promise<ResolvedLoginSession | undefined> {
+    const idleCutoff = new Date(Date.now() - sessionIdleMs());
+    const result = await pool.query(
+      `SELECT s.id AS session_id, s.role_snapshot, s.principal_id
+         FROM auth_sessions s
+        WHERE s.id = $1 AND s.revoked_at IS NULL
+          AND s.expires_at > now() AND s.last_seen_at > $2`,
+      [sessionId, idleCutoff],
+    );
+    const row = result.rows[0];
+    if (!row) return undefined;
+    return {
+      sessionId: String(row.session_id),
+      principalId: String(row.principal_id),
+      roleSnapshot: (row.role_snapshot as string | null) ?? null,
+    };
+  }
+
+  /**
    * SSO-R16 — dispose retained ID tokens on LOGIN SESSIONS that died WITHOUT
    * being revoked (review R2 finding F1, candidate be42278; naming per A23.7,
    * round-2 R1 F2 and R2 F1 — this concept is a login session, never a bare

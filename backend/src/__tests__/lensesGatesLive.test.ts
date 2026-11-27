@@ -313,6 +313,21 @@ async function lockWaiterOn(table: string): Promise<boolean> {
   return false;
 }
 
+// c1-B leftovers (a) and (c): the exact refusal bodies the routes answered before the audit-row repair,
+// pinned so the repair provably leaves every refusal answer unchanged.
+const refusalBody = (code: string, message: string, details?: Record<string, unknown>): Record<string, unknown> => ({
+  success: false, code, error: message, message, ...(details === undefined ? {} : { details }),
+});
+const EXPECTED_APPOINT_OWNER_BODY = refusalBody(APPOINT_OWNER,
+  'Appointing a Group manager requires a signed-in person who holds a live owner role in this group');
+const EXPECTED_PROJECT_QUERY_BODY = refusalBody('UNKNOWN_FIELD', "Unknown query parameter 'force'");
+const EXPECTED_PROJECT_BODY_BODY = refusalBody('INVALID_OWNER', 'Expected ownerPrincipalId as a principal UUID or null, and stepUpToken');
+const EXPECTED_PROJECT_ACT_BODY = refusalBody('INVALID_OWNER', 'ownerPrincipalId must be a principal UUID or null', { field: 'ownerPrincipalId' });
+const EXPECTED_TASK_ROUTE_BODY = refusalBody('INVALID_ACCOUNT_OWNER_CHANGE',
+  'Expected target account owner, previous owner, updatedAt, reason and stepUpToken');
+const EXPECTED_TASK_ACT_BODY = refusalBody('INVALID_ACCOUNT_OWNER_CHANGE',
+  'Supply the target account owner, the expected account owner and updatedAt from the account-owner read, and a reason');
+
 let ROOT: Caller;        // an admin-role login session: derives root
 let OPERATOR: Caller;    // an operator-role login session: an administrator, not root
 let ROOT_BEARER: Caller; // a bearer credential holding root
@@ -496,6 +511,28 @@ describe('(4) gate (iii) - an owner appoints a manager in their own Group', () =
       expect([refused.status, refused.json?.code]).toEqual([400, 'UNKNOWN_FIELD']);
     }
     expect(await deniedWith('group.steward_appoint', G, 'UNKNOWN_FIELD')).toBe(2);
+    expect(await stewardRow(G, member.principalId)).toBeNull();
+    expect(await tokenLive(tokenId)).toBe(true);
+  });
+
+  it("a refused manager appointment's denied row names the role the route appoints, manager, whatever the body says; the answer is unchanged (c1-B leftover (a))", async () => {
+    const { G, owner, manager, member } = await team('appoint-audit-role');
+    const { token, tokenId } = await stepUp(owner.principalId, APPOINT_ACT, G);
+    const unknownRole = "Unknown field 'role' — accepted fields are: accountPrincipalId, stepUpToken";
+    const cases: Array<[string, () => Promise<Answer>, number, Record<string, unknown>]> = [
+      ['a body role key naming owner', () => appoint(owner, G, { accountPrincipalId: member.principalId, role: 'owner', stepUpToken: token }),
+        400, { success: false, code: 'UNKNOWN_FIELD', error: unknownRole, message: unknownRole }],
+      ['a manager caller, refused in the service', () => appoint(manager, G, { accountPrincipalId: member.principalId, stepUpToken: token }),
+        403, EXPECTED_APPOINT_OWNER_BODY],
+    ];
+    for (const [label, run, status, body] of cases) {
+      const refused = await run();
+      // The refusal itself is unchanged: status, code and the whole error body.
+      expect({ label, status: refused.status, body: refused.json }).toEqual({ label, status, body });
+    }
+    const denied = await audits('group.steward_appoint', G, 'denied');
+    expect(denied.map((m) => [m?.refusal, m?.standing, m?.role]))
+      .toEqual([['UNKNOWN_FIELD', 'group-owner', 'manager'], [APPOINT_OWNER, 'group-owner', 'manager']]);
     expect(await stewardRow(G, member.principalId)).toBeNull();
     expect(await tokenLive(tokenId)).toBe(true);
   });
@@ -907,6 +944,59 @@ describe('(6) gate (ii) - an owner moves a Group-owned object out to a member', 
         denied: denied.map((m) => [m?.refusal, m?.standing, m?.clause]) })
         .toEqual({ code, status, answered: code, live: true, owner: G, denied: [[code, 'group-owner', 'LENSES-c C.6']] });
     }
+  });
+
+  it("a refused steward transfer's denied row names the requested owner only as a principal UUID: a non-UUID string is null, a UUID lowercase; the answer is unchanged (c1-B leftover (c))", async () => {
+    const { G, owner, member } = await team('audit-raw-owner');
+    const upper = member.principalId.toUpperCase();
+    const lower = member.principalId.toLowerCase();
+    const revisionOf = async (P: string) => String((await pool.query('SELECT revision FROM projects WHERE id = $1', [P])).rows[0].revision);
+    const projectCases: Array<[string, (P: string, token: string) => Promise<Answer>, number, Record<string, unknown>, string | null]> = [
+      ['project route, a query key, a non-UUID owner', async (P, token) => call(owner, 'PUT', `/projects/${P}/owner/steward?force=1`,
+        { ownerPrincipalId: 'Not-A-UUID', stepUpToken: token }, { 'If-Match': await revisionOf(P) }), 400, EXPECTED_PROJECT_QUERY_BODY, null],
+      ['project route, a body key, a non-UUID owner', (P, token) => moveProject(owner, P, 'Not-A-UUID', token, { reason: 'not a key here' }),
+        422, EXPECTED_PROJECT_BODY_BODY, null],
+      ['project act, a non-UUID owner', (P, token) => moveProject(owner, P, 'Not-A-UUID', token), 422, EXPECTED_PROJECT_ACT_BODY, null],
+      ['project route, a body key, a UUID in capitals', (P, token) => moveProject(owner, P, upper, token, { reason: 'not a key here' }),
+        422, EXPECTED_PROJECT_BODY_BODY, lower],
+    ];
+    // Every case runs first; the answers are compared before any audit row, so
+    // a red audit row can never hide a changed answer.
+    const answers: unknown[] = []; const wantAnswers: unknown[] = [];
+    const rows: unknown[] = []; const wantRows: unknown[] = [];
+    for (const [label, run, status, body, recorded] of projectCases) {
+      const P = await project(G, 'audit-raw-owner');
+      const { token, tokenId } = await stepUp(owner.principalId, TRANSFER_ACT, P);
+      const refused = await run(P, token);
+      answers.push({ label, status: refused.status, body: refused.json }); wantAnswers.push({ label, status, body });
+      const denied = await audits('project.owner.change', P, 'denied');
+      rows.push({ label, rows: denied.map((m) => [m?.refusal, m?.newOwnerPrincipalId]), live: await tokenLive(tokenId), owner: await projectOwner(P) });
+      wantRows.push({ label, rows: [[body.code, recorded]], live: true, owner: G });
+    }
+    const P = await project(G, 'audit-raw-owner-task');
+    const put = async (T: string, target: string, extra: Record<string, unknown>, token: string) => {
+      const state = await taskOwner(T);
+      return call(owner, 'PUT', `/tasks/${T}/account-owner/steward`, { accountOwnerPrincipalId: target,
+        expectedAccountOwnerPrincipalId: state.effective, expectedUpdatedAt: state.updatedAt,
+        reason: 'LENSES-c c1-B audit drill', stepUpToken: token, ...extra });
+    };
+    const taskCases: Array<[string, (T: string, token: string) => Promise<Answer>, number, Record<string, unknown>, string | null]> = [
+      ['task route, a body key, a non-UUID owner', (T, token) => put(T, 'Not-A-UUID', { force: true }, token), 422, EXPECTED_TASK_ROUTE_BODY, null],
+      ['task act, a non-UUID owner', (T, token) => put(T, 'Not-A-UUID', {}, token), 422, EXPECTED_TASK_ACT_BODY, null],
+      ['task route, a body key, a UUID in capitals', (T, token) => put(T, upper, { force: true }, token), 422, EXPECTED_TASK_ROUTE_BODY, lower],
+    ];
+    for (const [label, run, status, body, recorded] of taskCases) {
+      const T = await task(P, null);
+      const { token, tokenId } = await stepUp(owner.principalId, TRANSFER_ACT, T);
+      const refused = await run(T, token);
+      answers.push({ label, status: refused.status, body: refused.json }); wantAnswers.push({ label, status, body });
+      const denied = await audits('task.account_owner.change', T, 'denied');
+      rows.push({ label, rows: denied.map((m) => [m?.refusal, m?.newOwnerPrincipalId]), live: await tokenLive(tokenId), owner: (await taskOwner(T)).effective });
+      wantRows.push({ label, rows: [[body.code, recorded]], live: true, owner: G });
+    }
+    // The refusal itself is unchanged: status, code and the whole error body, for every case.
+    expect(answers).toEqual(wantAnswers);
+    expect(rows).toEqual(wantRows);
   });
 
   it('the existing administrator route still serves root and administrators: an operator session moves the project back into the Group through PUT /projects/:id/owner', async () => {

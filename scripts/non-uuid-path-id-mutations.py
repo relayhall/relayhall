@@ -15,6 +15,11 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / 'backend'
 FAST = ['nonUuidPathIdCensus', 'nonUuidPathIdIntegerBounds', 'nonUuidPathIdAuthorizationStage']
+# The gateway census plus one control of the same describe that must stay green.
+GATEWAY_FAMILY = r'^gateway: every .*(census: each refuses|unchanged: an unauthenticated caller)'
+# The identity-link handlers keep their own inline check, so that guard is
+# only load-bearing once the border is switched off.
+IDENTITY_LINK_FAMILY = r'^gateway: every .*(census: with the border switched off|unchanged: an unauthenticated caller)'
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -73,7 +78,9 @@ def main():
         ('service-version-int4', 'services/ServiceRegistry.ts', 'if (version > 2147483647) {', 'if (false && version > 2147483647) {', 0, r'^descriptor (read|retire) integer bound refuses '),
         ('charter-version-int4', 'services/CharterService.ts', 'if (version > 2147483647) {', 'if (false && version > 2147483647) {', 0, r'^charter read integer bound refuses '),
         ('appearance-version-int4', 'services/AppearanceService.ts', 'if (versionNo > 2147483647) {', 'if (false && versionNo > 2147483647) {', 0, r'^appearance revert integer bound refuses '),
-        ('account-owner-shape', 'middleware/sharedAuthorization.ts', '&& isFullUuid(ownerTarget.identifier)', '', 0, r'^the account-owner arm reads only .*an Account without tasks:admin'),
+        # The arm is one function since card a5ff4546 (accountOwnedAdminArm); its
+        # shape guard is the full-UUID test on the owner target's identifier.
+        ('account-owner-shape', 'middleware/sharedAuthorization.ts', ' || !isFullUuid(ownerTarget.identifier)', '', 0, r'^the account-owner arm reads only .*an Account without tasks:admin'),
     ]
     receipts = []
     requested = set(args.guards or [])
@@ -115,6 +122,17 @@ def main():
             ('task-census-table-drops-a-route', '__tests__/nonUuidPathIdLive.test.ts',
              "'POST /tasks/:id/subtasks/reorder', ", '', 0, '^tasks: every',
              'not in the census table: POST /tasks/:id/subtasks/reorder'),
+            # F8 (E944): the gateway and identity-link :id guards run before the
+            # border switch and the hand-off origin check; without them a
+            # malformed id answered 503 HANDOFF_ORIGIN_UNCONFIGURED.
+            ('gateway-id', 'routes/gateway.ts',
+             "router.param('id', pathUuidParam('INVALID_ID', 'Gateway object'));",
+             "router.param('id', (_req, _res, next) => { void pathUuidParam; next(); });", 0, GATEWAY_FAMILY,
+             'POST /gateway/verifications/:id/approve-browser :id=not-a-uuid -> 503 HANDOFF_ORIGIN_UNCONFIGURED'),
+            ('identity-link-id', 'routes/identityLinks.ts',
+             "router.param('id', pathUuidParam('INVALID_ID', 'Identity link'));",
+             "router.param('id', (_req, _res, next) => { void pathUuidParam; next(); });", 0, IDENTITY_LINK_FAMILY,
+             'DELETE /identity-links/platform/:id :id=not-a-uuid -> 503 GATEWAY_BORDER_DISABLED'),
         ]
         for label, relative, old, new, nth, pattern, *named in live_mutations:
             path = BACKEND / 'src' / relative; original = path.read_bytes()

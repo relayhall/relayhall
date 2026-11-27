@@ -1,0 +1,33 @@
+{
+  "producer": "codex",
+  "producerVersion": "0.167.0-alpha.3.2",
+  "run": "x2-codex-resume",
+  "note": "stdout of codex exec --json (JSONL, one object per line)",
+  "events": [
+    {
+      "type": "thread.started",
+      "thread_id": "00000000-0000-4000-8000-000000000013"
+    },
+    {
+      "type": "turn.started"
+    },
+    {
+      "type": "item.completed",
+      "item": {
+        "id": "item_placeholder_1",
+        "type": "agent_message",
+        "text": "ok"
+      }
+    },
+    {
+      "type": "turn.completed",
+      "usage": {
+        "input_tokens": 36805,
+        "cached_input_tokens": 30592,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 10,
+        "reasoning_output_tokens": 0
+      }
+    }
+  ]
+}

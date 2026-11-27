@@ -149,10 +149,13 @@ CONTROLS = [
     # The page as it was: the stored value overwrites a tick made before the
     # principal read resolved, and that tick is never stored.
     ('remove the Include archive race fix', PAGE,
-     '  const archiveTouched=useRef(false);\n'
+     # The ref now starts from the URL's archive flag and is still set by a
+     # cached restore, so the mutant keeps the ref and drops only the race fix.
+     '  const archiveTouched=useRef(Boolean(initialSearch.archive));\n'
      '  useEffect(()=>{if(!archiveKey)return;if(archiveTouched.current)writeIncludeArchive(archiveKey,includeArchive);'
      'else setIncludeArchive(readIncludeArchive(archiveKey));},[archiveKey,includeArchive]);\n'
      '  const changeIncludeArchive=(value:boolean)=>{archiveTouched.current=true;setIncludeArchive(value);};\n',
+     '  const archiveTouched=useRef(Boolean(initialSearch.archive));\n'
      '  useEffect(()=>{if(archiveKey)setIncludeArchive(readIncludeArchive(archiveKey));},[archiveKey]);\n'
      '  const changeIncludeArchive=(value:boolean)=>{setIncludeArchive(value);if(archiveKey)writeIncludeArchive(archiveKey,value);};\n',
      {F_RACE}),

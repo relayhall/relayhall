@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 /**
  * AccessManagerPage — the Identity provider's step-up settings (card
- * 7a99d63e, design SU-31 (a), check blocker B-1).
+ * 7a99d63e, design SU-31 (a), check blocker B-1). Since card 94e78d19 (slice
+ * ADM-S3) the Identity providers editor is on the Directory page.
  *
  * Shipping the step-up mechanism changes nothing until root WRITES the
  * provider's step-up policy, so the owner needs a way to write it from her
@@ -23,6 +24,12 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import axe from 'axe-core';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 
 const useMyPrincipal = vi.fn();
 const usePrincipals = vi.fn();
@@ -54,7 +61,7 @@ vi.mock('../utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from './AccessManagerPage';
+import { DirectoryPage } from './DirectoryPage';
 
 const PROVIDER = {
   id: '11111111-0000-4000-8000-000000000001',
@@ -90,7 +97,7 @@ function asNonRoot() {
   });
 }
 
-const renderPage = () => render(<MemoryRouter><AccessManagerPage /></MemoryRouter>);
+const renderPage = () => render(<MemoryRouter><DirectoryPage /></MemoryRouter>);
 
 function patches(): Array<Record<string, unknown>> {
   return fetchCalls
@@ -123,9 +130,15 @@ describe('root only', () => {
     asNonRoot();
     seed(null);
     renderPage();
-    expect(await screen.findByRole('heading', { name: 'Access manager' })).toBeInTheDocument();
+    // Card 94e78d19 (ADM-S3): the editor is on the Directory page now. The page
+    // renders for this session; the editor and its step-up control do not, and
+    // nothing but the page's own provider list read (which the route's root
+    // ceiling answers) asks about Identity providers.
+    expect(await screen.findByRole('heading', { level: 1, name: 'Directory' })).toBeInTheDocument();
+    await waitFor(() => expect(fetchCalls.some((call) => call.url.includes('/directory-group-references'))).toBe(true));
     expect(screen.queryByRole('button', { name: /Step-up for/ })).not.toBeInTheDocument();
-    expect(fetchCalls.some((call) => call.url.includes('/identity-providers'))).toBe(false);
+    expect(fetchCalls.filter((call) => call.url.includes('/identity-providers')).map((call) => call.url.replace(/^.*\/identity-providers/, '/identity-providers')))
+      .toEqual(['/identity-providers']);
   });
 });
 

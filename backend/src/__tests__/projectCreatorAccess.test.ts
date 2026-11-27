@@ -40,15 +40,17 @@ test('ordinary Project bootstrap grants exactly creator read/write with same-cli
  expect((auditService.record as jest.Mock).mock.calls.every(([,client])=>client===f.client)).toBe(true);
  expect(feedEventService.emit).toHaveBeenCalledTimes(2);
 });
-// Dispatcher ruling D7: the actual-creator pair is a policy of ORDINARY creation only.
-// The server-owned Blueprint channel writes NO creator Grant pair - the same clause that
-// omits the home-group act omits this one. What this case still owns is the outer-transaction
-// seam: no nested BEGIN/COMMIT/ROLLBACK, no release, no reach for the pool.
-test('Blueprint outer transaction writes no creator Grant and takes no nested commit/release',async()=>{
+// Owner ruling E679: the actual creator's pair is the policy of EVERY channel. The server-owned Blueprint
+// channel omits only the home-group act. This case also owns the outer-transaction seam: no nested
+// BEGIN/COMMIT/ROLLBACK, no release, no reach for the pool.
+test('Blueprint outer transaction owns both creator Grants on its client, without the home-group act or a nested commit/release',async()=>{
  const f=fixture();const tx={client:f.client,actor:{principalId,handle:'creator',authorization},source:'blueprint' as const,afterCommit:jest.fn()};
  await new ProjectService().create({name:'Created'},actor,tx as any,projectId);
- expect(f.grants).toEqual([]);expect(f.events.some(sql=>sql.includes('INSERT INTO grants'))).toBe(false);
+ expect(f.grants.map(g=>[g.grantee_id,g.resource_id,g.verb])).toEqual([[principalId,projectId,'read'],[principalId,projectId,'write']]);
+ expect((auditService.record as jest.Mock).mock.calls.filter(([e])=>e.action==='project.creator_access').map(([e])=>e.metadata.verb)).toEqual(['read','write']);
+ expect((auditService.record as jest.Mock).mock.calls.every(([,client])=>client===f.client)).toBe(true);
  expect(f.events.some(sql=>/^(BEGIN|COMMIT|ROLLBACK)/.test(sql))).toBe(false);
+ expect((auditService.record as jest.Mock).mock.calls.some(([e])=>String(e.action).startsWith('project.access_default'))).toBe(false);
  expect(f.client.release).not.toHaveBeenCalled();expect(pool.connect).not.toHaveBeenCalled();
 });
 test('creator policy audit failure rolls back ordinary Project and both Grants',async()=>{

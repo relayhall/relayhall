@@ -1,0 +1,98 @@
+.blueprint-reports-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.blueprint-reports-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.blueprint-reports-head h3 {
+  margin: 0;
+  font-size: var(--text-xl);
+}
+
+.blueprint-reports-empty {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.blueprint-reports-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.blueprint-report-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-app);
+}
+
+.blueprint-report-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.blueprint-report-card-head strong {
+  font-size: var(--text-sm);
+}
+
+.blueprint-report-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.blueprint-report-field > label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: var(--font-medium);
+}
+
+.blueprint-report-field input,
+.blueprint-report-field textarea {
+  min-height: var(--control-standard);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+
+.blueprint-report-tasks {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  margin: 0;
+}
+
+.blueprint-report-tasks legend {
+  font-size: var(--text-xs);
+  font-weight: var(--font-semibold);
+  color: var(--text-secondary);
+  padding: 0 var(--space-1);
+}
+
+.blueprint-report-error {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-error);
+}

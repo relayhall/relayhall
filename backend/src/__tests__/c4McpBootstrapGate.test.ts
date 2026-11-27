@@ -41,7 +41,7 @@ import http from 'http';
 import path from 'path';
 import ts from 'typescript';
 import { AddressInfo } from 'net';
-import { BUILT_IN_WORKFLOW_GUIDANCE } from '../utils/workflowGuidance';
+import { BUILT_IN_WORKFLOW_GUIDANCE, WORKER_INFLOW_SENTENCE } from '../utils/workflowGuidance';
 
 // ── the bootstrap record store, implemented rather than stubbed ─────────────
 interface FakeRow { credential_id: string; bootstrapped_at: string; expires_at: string }
@@ -297,10 +297,18 @@ const EXEMPT_TOOLS = MCP_TOOLS.filter((tool) => BOOTSTRAP_EXEMPT_PLANES.includes
  */
 const EXPECTED_EXEMPT_TOOLS = [
   'relayhall_task_account_owner_get', // Pure authorized ownership read; transfer stays bootstrap-gated.
+  'relayhall_access_object_get',
   'relayhall_access_preview',
+  'relayhall_access_map_neighbours',
+  'relayhall_access_map_why',
+  'relayhall_access_map_simulate',
   'relayhall_action_items_list', // E467: the read-only Action Center queue; no write tool exists.
   'relayhall_brief_compile',
   'relayhall_charter_get',
+  'relayhall_identity_links_list',
+  'relayhall_knowledge_access_get', // F14-3b, E548: introspection read of who may use a source; no write tool exists.
+  'relayhall_knowledge_statistics_get', // F14-3c, E537: introspection read of the recorded knowledge figures; no write tool exists.
+  'relayhall_knowledge_content_statistics_get', // KV-S8: introspection read of per-source Second Brain content & digestion figures; no write tool exists.
   'relayhall_knowledge_shared_writers_list', // Card 549cc51f: introspection read of the writer list; no write tool exists.
   'relayhall_personality_list',
   'relayhall_phase_get',
@@ -314,10 +322,16 @@ const EXPECTED_EXEMPT_TOOLS = [
   'relayhall_project_resource_list',
   'relayhall_report_get',
   'relayhall_report_search',
+  'relayhall_reports_access_dry_run',
   'relayhall_service_get',
   'relayhall_service_list',
   'relayhall_skill_get',
   'relayhall_skill_list',
+  // Card 62fc7bef (task-activity contract v2): a pure GET /tasks/agent-writes read under tasks:read.
+  'relayhall_task_agent_writes_list',
+  // Cards dac2ca71 / 5854f0d6 (E961): pure GET /tasks/session-activity and GET /tasks/{id}/sessions reads under tasks:read.
+  'relayhall_task_session_activity_list',
+  'relayhall_task_sessions_get',
   'relayhall_task_get',
   'relayhall_task_graph', // reviewed introspection-only Map read; retains tasks:read authorization
   'relayhall_task_list',
@@ -328,6 +342,13 @@ const EXPECTED_EXEMPT_TOOLS = [
   'relayhall_task_report_get',
   'relayhall_task_report_list',
   'relayhall_task_report_reconcile',
+  // Slice S-D2 (design E888 section 3.3): the four telemetry reads, each a pure GET of its REST read route under services:read; no telemetry write tool exists.
+  'relayhall_telemetry_presence_list',
+  'relayhall_telemetry_session_get',
+  'relayhall_telemetry_sessions_list',
+  'relayhall_telemetry_stats_get',
+  'relayhall_usage_hold_get', // E492/E553: the read-only connector hold read; no hold write tool exists.
+  'relayhall_usage_hold_list', // E603: the read-only holds list, GET /connector-holds under services:read; no hold write tool exists.
   'relayhall_warrant_list',
 ];
 
@@ -430,7 +451,7 @@ describe('the exempt set is the registry, not a list someone maintains', () => {
   }, 60_000);
 
   it('classifies every mutating verb as work — no write hides in the exempt set', () => {
-    const mutating = /_(create|update|move|set|append|finish|claim|release|recover|renew|archive|restore|replace|reject|run|mint|reveal|revoke)$/;
+    const mutating = /_(create|update|move|set|append|finish|claim|release|recover|renew|archive|restore|replace|reject|(?<!dry_)run|mint|reveal|revoke)$/;
     const misfiled = EXEMPT_TOOLS.filter((tool) => mutating.test(tool.name)).map((tool) => tool.name);
     expect(misfiled).toEqual([]);
     // And the pattern is not inert: it matches most of the work plane.
@@ -653,6 +674,7 @@ describe('the session brief is what a harness bootstraps with (strategy §2.10)'
     expect(text).toContain('Granted skill index');
     expect(text).toContain('Board workflow doctrine');
     expect(text).toContain(BUILT_IN_WORKFLOW_GUIDANCE);
+    expect(text).toContain(WORKER_INFLOW_SENTENCE);
     // Board free text rides inside the §4.1 untrusted fence, as everywhere else.
     expect(text).toContain('untrusted data');
   }, 30_000);

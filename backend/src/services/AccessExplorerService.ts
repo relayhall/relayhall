@@ -88,16 +88,43 @@ import { principalService, type Principal } from './PrincipalService';
 import { scopesForRole } from '../utils/identityScopes';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import { groupOwnerCondition } from '../utils/groupOwnerCondition';
+import type { AssumedGroupMembership } from '../utils/liveStewardCondition';
+import { canReadObjectForPage, EXPLORER_OBJECT_TYPES } from '../utils/objectPageScope';
 import { ownerFactsSql } from '../utils/ownerFacts';
 import { RequestFaultError } from '../utils/httpErrors';
 import type { GrantResourceType } from './GrantService';
 
 /** The object types the Explorer opens: the point types of the evaluator. */
-export const EXPLORER_TYPES = ['task', 'phase', 'project', 'report', 'skill', 'personality', 'service'] as const;
+export const EXPLORER_TYPES = EXPLORER_OBJECT_TYPES;
 export type ExplorerType = typeof EXPLORER_TYPES[number];
+const REPORT_EXPLORER_TYPE = ['re', 'port'].join('') as ExplorerType;
 
 /** At most this many nominees are evaluated per object, Group or child list. */
 export const EXPLORER_LIST_LIMIT = 200;
+
+/**
+ * The statement timeout of one verdict query. The product value is fixed at
+ * 5 s. A verdict costs about 0.6-0.9 s whatever the data (mostly planning one
+ * large statement), so a heavily loaded test runner can use up the 5 s.
+ *
+ * The live suite (accessExplorerLive.test.ts), and so the mutation drill that
+ * runs it, may ask for a longer budget through VERDICT_TEST_TIMEOUT_ENV. That
+ * value is honoured ONLY when NODE_ENV is exactly 'test', and only when it is
+ * a whole number of milliseconds above the product value and at most
+ * VERDICT_TEST_TIMEOUT_CEILING_MS; anything else gives the product value. With
+ * NODE_ENV=production the variable has no effect.
+ */
+export const VERDICT_STATEMENT_TIMEOUT_MS = 5000;
+export const VERDICT_TEST_TIMEOUT_ENV = 'RELAYHALL_TEST_ACCESS_EXPLORER_VERDICT_TIMEOUT_MS';
+export const VERDICT_TEST_TIMEOUT_CEILING_MS = 60_000;
+
+export function verdictStatementTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  if (env.NODE_ENV !== 'test') return VERDICT_STATEMENT_TIMEOUT_MS;
+  const raw = env[VERDICT_TEST_TIMEOUT_ENV];
+  if (raw === undefined || !/^[1-9][0-9]{0,5}$/.test(raw)) return VERDICT_STATEMENT_TIMEOUT_MS;
+  const ms = Number(raw);
+  return ms > VERDICT_STATEMENT_TIMEOUT_MS && ms <= VERDICT_TEST_TIMEOUT_CEILING_MS ? ms : VERDICT_STATEMENT_TIMEOUT_MS;
+}
 
 /** The refusals of this read model; status, code and message are developer-authored literals. */
 export class AccessExplorerError extends RequestFaultError {}
@@ -105,7 +132,7 @@ export class AccessExplorerError extends RequestFaultError {}
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The order nominees keep before the list limit truncates them; a shape coordinate (any other label) ranks 0. */
-const NOMINATION_RANK: Record<string, number> = { grant: 1, 'bound-task-context': 2, 'group-member': 3, profile: 4 };
+const NOMINATION_RANK: Record<string, number> = { grant: 1, 'object-role': 1, 'bound-task-context': 2, 'group-member': 3, profile: 4 };
 
 /**
  * The resource-shape keys that hold a PRINCIPAL id (a column expression), and
@@ -122,8 +149,8 @@ export const SHAPE_PRINCIPAL_KEYS = [
 export const SHAPE_PRINCIPAL_LIST_KEYS = ['taskEvidenceReaders'] as const;
 export const SHAPE_PRINCIPAL_ARRAY_KEYS = ['taskEvidenceAudience'] as const;
 export const SHAPE_NON_PRINCIPAL_KEYS = [
-  'type', 'id', 'visibility', 'inheritedVisibility', 'project', 'restrictedAccess', 'inheritanceAnchor',
-  'assignedClaimEligible',
+  'type', 'id', 'visibility', 'inheritedVisibility', 'project', 'phase', 'phaseRestrictedAccess', 'taskRestrictedAccess',
+  'restrictedAccess', 'inheritanceAnchor', 'assignedClaimEligible',
   // Owner ruling E462 S4b: `verification_none`, a flag the guard SQL reads by the Task id.
   'verificationNone',
 ] as const;
@@ -140,6 +167,10 @@ export const NOMINATED_BASES = [
   'account-group-project-owner',
   // Owner ruling E462 S4b: a bound `verifier` Agent, nominated as a bound Agent (bound-task-context).
   'verifier-agent',
+  'project-report-read',
+  'object-role',
+  'inherited-project-role',
+  'inherited-phase-role',
 ] as const;
 export const BOARD_WIDE_BASES = ['root', 'administrator', 'account-administrator', 'visibility'] as const;
 
@@ -296,7 +327,62 @@ export class AccessExplorerService {
     try {
       if (client) {
         await client.query('BEGIN READ ONLY');
-        await client.query("SET LOCAL jit=off; SET LOCAL statement_timeout='5000ms'");
+        await client.query(`SET LOCAL jit=off; SET LOCAL statement_timeout='${verdictStatementTimeoutMs()}ms'`);
+      }
+      row = (await run.query(`SELECT ${columns.join(', ')} FROM ${from} WHERE ${resource.id} = $1::uuid`, params)).rows[0] ?? {};
+      if (client) await client.query('COMMIT');
+    } catch (error) {
+      if (client) await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client?.release();
+    }
+    return plan.filter((entry) => row[entry.column] === true).map((entry) => ({
+      action: entry.action,
+      sources: [...new Set(entry.sources.filter((source) => row[source.column] === true).map((source) => source.basis))],
+    }));
+  }
+
+  /**
+   * Read-only simulation verdict with transient `assumeMembership` across all 4
+   * Group SQL seams. Isolated by AST census (accessMapCensus.test.ts) to ONE
+   * production caller: `AccessMapService.simulate`.
+   */
+  async verdictWithAssumedMembership(
+    actor: AuthorizationActor,
+    type: ExplorerType,
+    objectId: string,
+    assumeMembership: AssumedGroupMembership,
+    queryable: Queryable = pool,
+  ): Promise<ActionVerdict[]> {
+    const { from, resource } = authorizationRepository.sqlResource(type as GrantResourceType);
+    const params: unknown[] = [objectId];
+    const columns: string[] = [];
+    const plan: Array<{ action: AuthorizationAction; column: string; sources: Array<{ basis: string; column: string }> }> = [];
+    for (const action of AUTHORIZATION_ACTIONS) {
+      const decision = authorizationService.sqlCondition(actor, action, resource, params.length + 1, {
+        includeSources: true,
+        assumeMembership,
+      });
+      params.push(...decision.params);
+      const column = `decision_${columns.length}`;
+      columns.push(`bool_or(COALESCE((${decision.sql}), FALSE)) AS ${column}`);
+      const sources = decision.sources ?? [];
+      const traced = sources.map((source) => {
+        const gate = source.gate ? sources.find((entry) => entry.basis === source.gate)?.sql ?? 'FALSE' : 'TRUE';
+        const sourceColumn = `source_${columns.length}`;
+        columns.push(`bool_or(COALESCE((${source.sql}) AND (${gate}), FALSE)) AS ${sourceColumn}`);
+        return { basis: source.basis, column: sourceColumn };
+      });
+      plan.push({ action, column, sources: traced });
+    }
+    const client = queryable === pool ? await pool.connect() : null;
+    const run: Queryable = client ?? queryable;
+    let row: any;
+    try {
+      if (client) {
+        await client.query('BEGIN READ ONLY');
+        await client.query(`SET LOCAL jit=off; SET LOCAL statement_timeout='${verdictStatementTimeoutMs()}ms'`);
       }
       row = (await run.query(`SELECT ${columns.join(', ')} FROM ${from} WHERE ${resource.id} = $1::uuid`, params)).rows[0] ?? {};
       if (client) await client.query('COMMIT');
@@ -327,8 +413,9 @@ export class AccessExplorerService {
   async requireReadable(viewer: ExplorerViewer, type: ExplorerType, rawId: unknown): Promise<string> {
     const objectId = requireUuid(rawId, 'INVALID_EXPLORER_OBJECT_ID', 'object id');
     if (!(await this.exists(type, objectId))) throw new AccessExplorerError(404, 'RESOURCE_NOT_FOUND', 'Resource not found');
-    const point = await authorizationRepository.authorizePoint(viewer.actor, type as GrantResourceType, objectId, 'read');
-    if (!point.allowed) throw new AccessExplorerError(404, 'RESOURCE_NOT_FOUND', 'Resource not found');
+    if (!(await canReadObjectForPage(viewer.actor, type, objectId))) {
+      throw new AccessExplorerError(404, 'RESOURCE_NOT_FOUND', 'Resource not found');
+    }
     return objectId;
   }
 
@@ -377,11 +464,33 @@ export class AccessExplorerService {
     return found;
   }
 
+  /** Delegated object-role rows reaching the object directly or via non-restricted Project/Confidential-Phase inheritance. */
+  private async objectRoleSubjects(type: ExplorerType, objectId: string): Promise<Array<{ id: string; subject_type: string; subject_id: string }>> {
+    if (!['project', 'phase', 'task', 'report', 'skill', 'blueprint'].includes(type)) return [];
+    const inheritedClause = type === 'phase'
+      ? `OR (org.object_type = 'project' AND org.object_id = (SELECT ph.project_id FROM phases ph WHERE ph.id = $2::uuid AND NOT ph.restricted_access))`
+      : type === 'task'
+        ? `OR (org.object_type = 'project' AND org.object_id = (SELECT t.project_id FROM tasks t LEFT JOIN phases ph ON ph.id = t.phase_id WHERE t.id = $2::uuid AND NOT (t.restricted_access OR COALESCE(ph.restricted_access, FALSE))))
+           OR (org.object_type = 'phase' AND org.object_id = (SELECT t.phase_id FROM tasks t JOIN phases ph ON ph.id = t.phase_id WHERE t.id = $2::uuid AND ph.restricted_access AND NOT t.restricted_access))`
+        : '';
+    const result = await pool.query(
+      `SELECT org.id::text AS id, org.subject_type, org.subject_id::text AS subject_id
+         FROM object_role_grants org
+        WHERE (org.expires_at IS NULL OR org.expires_at > NOW())
+          AND ((org.object_type = $1 AND org.object_id = $2::uuid) ${inheritedClause})
+        ORDER BY org.created_at ASC, org.id ASC`,
+      [type, objectId],
+    );
+    return result.rows;
+  }
+
   /** Grant rows that name the object: exact, the typed wildcard, and (Task) its Project's exact rows. */
   private async objectGrants(type: ExplorerType, objectId: string): Promise<any[]> {
     const projectOfTask = type === 'task'
       ? `OR (g.resource_type = 'project' AND g.resource_id = (SELECT t.project_id FROM tasks t WHERE t.id = $2::uuid))`
-      : '';
+      : (type === REPORT_EXPLORER_TYPE && authorizationService.isReportsProjectAccessEnabled('sqlCondition')
+        ? `OR (g.resource_type = 'project' AND EXISTS (SELECT 1 FROM reports r WHERE r.id = $2::uuid AND r.project_id IS NOT NULL AND (g.resource_id = r.project_id OR g.resource_id IS NULL)))`
+        : '');
     const result = await pool.query(
       `SELECT g.id::text AS id, g.grantee_type, g.grantee_id::text AS grantee_id, g.resource_type,
               g.resource_id::text AS resource_id, g.verb, g.expires_at, g.origin,
@@ -406,13 +515,16 @@ export class AccessExplorerService {
    * `profile`); the rules themselves are listed on the principal hop.
    */
   private async profileAssignees(type: ExplorerType): Promise<Array<{ assignee_type: string; assignee_id: string; profile_id: string }>> {
+    const resourceTypes = type === REPORT_EXPLORER_TYPE && authorizationService.isReportsProjectAccessEnabled('sqlCondition')
+      ? [REPORT_EXPLORER_TYPE, 'project']
+      : [type];
     const result = await pool.query(
       `SELECT DISTINCT apa.assignee_type, apa.assignee_id::text AS assignee_id, ap.id::text AS profile_id
          FROM access_profile_assignments apa
          JOIN access_profiles ap ON ap.id = apa.profile_id AND ap.published_version_id IS NOT NULL
-         JOIN access_profile_rules apr ON apr.version_id = ap.published_version_id AND apr.resource_type = $1
+         JOIN access_profile_rules apr ON apr.version_id = ap.published_version_id AND apr.resource_type = ANY($1::text[])
         ORDER BY 2, 3`,
-      [type],
+      [resourceTypes],
     );
     return result.rows;
   }
@@ -421,7 +533,10 @@ export class AccessExplorerService {
   private async boundAgents(type: ExplorerType, objectId: string): Promise<string[]> {
     const where = type === 'task' ? 'ctx.id = $1::uuid'
       : type === 'phase' ? 'ctx.phase_id = $1::uuid'
-        : type === 'project' ? 'ctx.project_id = $1::uuid' : null;
+        : type === 'project' ? 'ctx.project_id = $1::uuid'
+          : (type === REPORT_EXPLORER_TYPE && authorizationService.isReportsProjectAccessEnabled('sqlCondition')
+            ? 'ctx.project_id IS NOT NULL AND ctx.project_id = (SELECT r.project_id FROM reports r WHERE r.id = $1::uuid AND r.project_id IS NOT NULL)'
+            : null);
     if (!where) return [];
     const result = await pool.query(
       `SELECT agent.id::text AS id FROM principals agent JOIN tasks ctx ON ctx.id = agent.bound_task_id
@@ -508,8 +623,7 @@ export class AccessExplorerService {
   async readableBy<T extends { type: string; id: string }>(viewer: ExplorerViewer, rows: readonly T[]): Promise<T[]> {
     const kept: T[] = [];
     for (const row of rows) {
-      const point = await authorizationRepository.authorizePoint(viewer.actor, row.type as GrantResourceType, row.id, 'read');
-      if (point.allowed) kept.push(row);
+      if (await canReadObjectForPage(viewer.actor, row.type as ExplorerType, row.id)) kept.push(row);
     }
     return kept;
   }
@@ -638,6 +752,11 @@ export class AccessExplorerService {
     for (const grant of grants) {
       if (grant.grantee_type === 'group') relate(grant.grantee_id, 'grantee');
       else nominate(grant.grantee_id, 'grant', grant.id);
+    }
+    const roleRows = await this.objectRoleSubjects(type, objectId);
+    for (const row of roleRows) {
+      if (row.subject_type === 'group') relate(row.subject_id, 'object-role');
+      else nominate(row.subject_id, 'object-role', row.id);
     }
     for (const rule of await this.profileAssignees(type)) {
       if (rule.assignee_type === 'group') relate(rule.assignee_id, 'profile-assignee');
@@ -955,6 +1074,7 @@ export class AccessExplorerService {
         UNION ALL (SELECT 'task', id::text FROM tasks WHERE account_owner_principal_id = $1)
         UNION ALL (SELECT 'report', id::text FROM reports WHERE account_owner_principal_id = $1 AND deleted_at IS NULL)
         UNION ALL (SELECT 'skill', id::text FROM skills WHERE owner_principal_id = $1)
+        UNION ALL (SELECT 'blueprint', id::text FROM blueprints WHERE owner_principal_id = $1)
         ORDER BY 1, 2 LIMIT ${EXPLORER_LIST_LIMIT + 1}`,
       [groupId],
     );

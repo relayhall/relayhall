@@ -52,12 +52,67 @@ via `TASK_REVIEW_TIMEOUT_MS`.
 - `relayhall reject <task-id> --reason "..."` — structured rejection with
   attempt tracking.
 
-## Evidence expectations
+## Evidence expectations and disposition contract
 
 A linked report should identify the exact candidate, address each criterion,
 state commands and observed results, identify unresolved limitations, and point
 to externally stored artifacts by reference. Do not write “passed” when a test
 is failing or omit a known negative signal.
+
+When a task accumulates multiple linked reports across rework attempts or
+qualification rounds, `TaskReviewerService` evaluates each linked report using an
+explicit disposition contract (`current_pass`, `current_failure`,
+`resolved_historical`, `conflicting`, `inaccessible`, or `informational`):
+
+- **Unresolved current failures (`current_failure`)** — a failing test or
+  runtime line in a linked report rejects the task unless that report is
+  superseded through a recorded link (below). Each line is judged on its own
+  words: a report's title, its summary, a section heading (`## Background`,
+  `## Root cause`, …) and words that call a line historical never turn a
+  failing line into resolved evidence. The only in-line resolution is a line
+  that itself says the check then passed ("failed, fixed, now passing").
+- **Resolved historical evidence (`resolved_historical`)** — an older failing
+  report is superseded only through a **supersession link the server
+  records**: a Task Reference of kind `report` whose `targetId` is the newer,
+  superseding report and whose `metadata.supersedesReportId` names the older
+  one. **Recording the link is a verify act** (owner ruling E762): only the
+  task's Verifier, or the account owner or its Main, may record it; an
+  identity that implements or executes the task (the claimant or Assignee, the
+  executing Service, a finisher, an implementer Agent and their delegation
+  chains) is refused, as is any other caller, administrators included. The
+  point stage refuses a caller without the `verify` act (`403 FORBIDDEN`) and
+  the handler refuses an implementation seat or a caller that is neither
+  Verifier nor account owner (`403 SUPERSESSION_LINK_FORBIDDEN`). A Task
+  Reference without `supersedesReportId` keeps the ordinary Task write
+  authority. The server records the link only when both are live reports, the
+  older one is already linked to the task, and the newer one was created after
+  it; Task References are never edited afterwards, and each carries the
+  principal who recorded it. At review time a stored link counts only while
+  its recorded writer still holds that standing (a row written by an
+  implementer, directly or before the rule, is ignored), and only when the
+  superseding
+  report is accessible, not archived, carries a positive test/build signal, no
+  unresolved failing line and no unresolved handover question, and was created
+  strictly after the superseded one. A newer report's mere existence, a recorded
+  rejection, an archived status, a commit SHA and prose naming the older report
+  never supersede it. The superseded report stays linked and unchanged; its
+  signals are recorded in `evidence.resolvedTestSignals`, and its disposition
+  reason names the link and who recorded it. Record a link on any plane:
+  `POST /tasks/{id}/references` with `{"kind": "report", "targetId": "<newer>",
+  "label": "…", "metadata": {"supersedesReportId": "<older>"}}`, the MCP tool
+  `relayhall_task_reference_create` with the same fields,
+  `relayhall task-reference add <task> --kind report --target-id <newer>
+  --label … --supersedes <older>`, or **Mark superseded** beside a current
+  failure in the dashboard's Verifier evidence panel (offered only when the
+  Task read's `supersessionLinkAccess.allowed` is true for the viewer).
+- **Conflicting or ambiguous evidence (`conflicting`)** — a report with both
+  passing and unresolved failing lines, or two current reports on the same
+  candidate SHA that disagree, fail closed and reject the task.
+- **Inaccessible or restricted evidence (`inaccessible`)** — linked reports that
+  cannot be read by the caller fail closed and reject the review run.
+- **Dry-run invariance (`dryRun: true`)** — dry runs evaluate the full
+  disposition contract without incrementing `attemptCount`, mutating task
+  status, or appending to `reviewHistory`.
 
 When acceptance depends on a browser, repository checkout, secret-backed
 integration, hardware, or another privileged system, run an **independent

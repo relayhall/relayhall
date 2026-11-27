@@ -6,7 +6,7 @@ import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { getJwtSecret } from '../config/secrets';
 import { verifyActiveDashboardToken } from '../utils/dashboardToken';
-import { loginThrottle, loginClientKey } from '../middleware/loginRateLimit';
+import { loginThrottle, loginClientKey, accountThrottleKey } from '../middleware/loginRateLimit';
 import { principalService, Principal } from '../services/PrincipalService';
 import { auditService } from '../services/AuditService';
 import { accountPasswordService } from '../services/AccountPasswordService';
@@ -25,6 +25,12 @@ import { ssoAuthenticationService } from '../services/identity/SsoAuthentication
 import { ssoAuthenticationRequestService, type StepUpCollection } from '../services/identity/SsoAuthenticationRequestService';
 import { createSsoRouter, issueSsoStateCookie, providerIdForSession, sendSsoRefusal } from './sso';
 import { isFullUuid, refuseMalformedPathId } from '../middleware/validate';
+import { cliHandoffsRouter } from './cliHandoffs';
+import {
+  APPROVAL_DECIDE_ACTION, APPROVAL_DECIDE_BATCH_ACTION, HEX64, approvalBatchOn, deviceKeyOf, manifestHashOf,
+  parseBatchManifest, stepUpGraceOn, type BatchManifestItem,
+} from '../utils/stepUpGrace';
+import { judgeBatchManifest, judgeGraceTarget, viewerOfCaller } from '../services/StepUpGraceService';
 
 const router = Router();
 
@@ -126,14 +132,20 @@ interface CallingAccount {
   principal: Principal;
   /** The live session's id when the caller arrived through one. */
   sessionId: string | null;
+  /** W95: the stored session's role snapshot, so the step-up routes derive the caller's standing as the middleware does. */
+  sessionRole?: string | null;
 }
 
 async function resolveCallingAccount(req: Request): Promise<CallingAccount | null> {
+  // CLI step-up §7.3 (CS-2): a CLI act session is refused outright, before
+  // any cookie is read, so it can never mint a step-up, start a sign-in or
+  // reach a session route: it authenticates its one bound request only.
+  if (typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer rhca_')) return null;
   if (isFlagOn(FLAG_SESSIONS)) {
     const sessionToken = readCookie(req.headers.cookie, SESSION_COOKIE_NAME);
     if (sessionToken) {
       const resolved = await resolveActiveLoginSession(sessionToken);
-      if (resolved) return { principal: resolved.principal, sessionId: resolved.session.sessionId };
+      if (resolved) return { principal: resolved.principal, sessionId: resolved.session.sessionId, sessionRole: resolved.session.roleSnapshot ?? null };
     }
   }
   const header = req.headers.authorization;
@@ -756,6 +768,51 @@ router.post('/browser-session', async (req: Request, res: Response): Promise<voi
 });
 
 
+/**
+ * The step-up throttle (CLI step-up design §9.1, slice CS-0; closes P5).
+ *
+ * A step-up re-checks a password, so without a limiter it is a guessing
+ * oracle for whoever holds a session: the Account's own password and, for the
+ * named local administrator, the deployment hash behind its fallback. Both
+ * step-up routes use the SAME `loginThrottle` the login doors use, under two
+ * keys checked BEFORE any bcrypt compare or proof collection:
+ *
+ *   * the SOURCE key (`loginClientKey`), shared with `/auth/login`,
+ *     `/auth/session` and `/auth/first-run`, so guesses spread across the
+ *     doors draw on one budget per source;
+ *   * the ACCOUNT key (`accountThrottleKey`), so a session carried to many
+ *     sources still guesses that Account's password at the throttled rate.
+ *
+ * A failure is recorded under both. A success clears ONLY the Account key,
+ * never the source key: a caller who proves its OWN password (or collects its
+ * own proof) must not thereby reset the backoff another door's failures built
+ * up on that source. The source key ages out on the throttle's own clock.
+ */
+function stepUpThrottled(req: Request, principalId: string): number | null {
+  const bySource = loginThrottle.check(loginClientKey(req));
+  const byAccount = loginThrottle.check(accountThrottleKey(principalId));
+  if (bySource.allowed && byAccount.allowed) return null;
+  return Math.max(bySource.retryAfterSeconds, byAccount.retryAfterSeconds, 1);
+}
+
+function refuseThrottledStepUp(res: Response, retryAfterSeconds: number): void {
+  res.setHeader('Retry-After', String(retryAfterSeconds));
+  res.status(429).json({
+    error: 'Too Many Requests',
+    code: 'STEP_UP_THROTTLED',
+    message: `Too many failed step-up attempts. Retry in ${retryAfterSeconds}s.`,
+  });
+}
+
+function recordStepUpFailure(req: Request, principalId: string): void {
+  loginThrottle.recordFailure(loginClientKey(req));
+  loginThrottle.recordFailure(accountThrottleKey(principalId));
+}
+
+function recordStepUpSuccess(principalId: string): void {
+  loginThrottle.recordSuccess(accountThrottleKey(principalId));
+}
+
 // POST /auth/step-up — mint a SINGLE-USE elevation token (AZ-S3, design
 // 4d961e37 §7.6, AZ-23): bound to ONE named action + target id, minted
 // only after password re-entry, ~5-minute TTL, burned by the consuming
@@ -774,10 +831,23 @@ router.post('/browser-session', async (req: Request, res: Response): Promise<voi
 // unchanged. `GET /auth/step-up/methods` tells the dashboard which arm applies.
 router.post('/step-up', async (req: Request, res: Response): Promise<void> => {
   try {
-    const { password, action, targetId, method } = (req.body ?? {}) as Record<string, unknown>;
+    const { password, action, targetId, method, useGrace } = (req.body ?? {}) as Record<string, unknown>;
     if (typeof action !== 'string' || !action.trim() || typeof targetId !== 'string' || !targetId.trim()) {
       res.status(400).json({ error: 'Bad Request', message: 'action and targetId are required' });
       return;
+    }
+    // W95 (design section 3.3 item 2): grace is asked for explicitly, never
+    // implied; `method: 'sso'` without `useGrace` always starts a fresh sign-in.
+    if (method === 'grace' || (method === 'sso' && useGrace === true)) {
+      await graceStepUp(req, res, action.trim(), targetId.trim());
+      return;
+    }
+    // W95 section 4.4 item 1: a batch sign-in is bound to the manifest of the
+    // requests she reviewed; every item is checked before any sign-in starts.
+    let batch: BatchStart | null = null;
+    if (action.trim() === APPROVAL_DECIDE_BATCH_ACTION) {
+      batch = await startBatch(req, res, targetId.trim());
+      if (!batch) return;
     }
     if (method === 'sso') {
       await beginSsoStepUp(req, res, action.trim(), targetId.trim());
@@ -794,12 +864,52 @@ router.post('/step-up', async (req: Request, res: Response): Promise<void> => {
       res.status(401).json({ error: 'Unauthorized', message: 'Step-up is a login-session act (AZ-18): bearer credentials do not step up' });
       return;
     }
+    // CS-0: throttled BEFORE the bcrypt compare, per source and per Account.
+    const throttled = stepUpThrottled(req, caller.principal.id);
+    if (throttled !== null) {
+      refuseThrottledStepUp(res, throttled);
+      return;
+    }
     const isValid = await passwordMatchesAccount(caller.principal, password);
     if (!isValid) {
+      recordStepUpFailure(req, caller.principal.id);
       res.status(401).json({ error: 'Unauthorized', message: 'Invalid password' });
       return;
     }
-    const minted = await stepUpService.mint(caller.principal.id, action.trim(), targetId.trim(), 'password');
+    recordStepUpSuccess(caller.principal.id);
+    const boundAction = action.trim();
+    const boundTarget = targetId.trim();
+    if (batch) {
+      await mintBatchTokens(req, res, caller, batch, 'password', 'now', null);
+      return;
+    }
+    const minted = await stepUpService.mint(caller.principal.id, boundAction, boundTarget, 'password');
+    // W95 G2-G4: an interactive approval.decide sign-in in a stored session is
+    // a grace anchor; its instant is the database clock of this request.
+    if (boundAction === APPROVAL_DECIDE_ACTION && caller.sessionId && stepUpGraceOn()) {
+      await stepUpService.markAnchor?.(minted.tokenId, {
+        sessionId: caller.sessionId, deviceKey: deviceKeyOf(loginClientKey(req), req.headers['user-agent']), authenticatedAt: 'now',
+      });
+    }
+    // CS-0 (§8, gap 6): the password arm writes the same `auth.step_up.mint`
+    // row the collect arm writes. Ids only: never the token, never the
+    // password, never anything derived from either.
+    await auditService.record({
+      action: 'auth.step_up.mint',
+      actor: {
+        principalId: caller.principal.id,
+        handle: caller.principal.handle,
+        authMethod: caller.sessionId ? 'session' : 'dashboard_jwt',
+      },
+      resourceType: 'principal',
+      resourceId: caller.principal.id,
+      metadata: {
+        method: 'password',
+        action: boundAction,
+        target_id: boundTarget,
+        token_id: minted.tokenId,
+      },
+    });
     res.json({ success: true, stepUpToken: minted.token, expiresAt: minted.expiresAt });
   } catch (err) {
     if (err instanceof SessionAuthenticationUnavailableError) {
@@ -839,6 +949,13 @@ async function beginSsoStepUp(req: Request, res: Response, action: string, targe
     res.status(401).json({ error: 'Unauthorized', message: 'Step-up is a login-session act (AZ-18): bearer credentials do not step up' });
     return;
   }
+  // CS-0: an Account or source in backoff starts no re-authentication either,
+  // so switching arms is not a way around the throttle.
+  const throttled = stepUpThrottled(req, caller.principal.id);
+  if (throttled !== null) {
+    refuseThrottledStepUp(res, throttled);
+    return;
+  }
   try {
     const sessionIdentityProviderId = caller.sessionId ? await providerIdForSession(caller.sessionId) : null;
     const started = await ssoAuthenticationService.startStepUp({
@@ -847,6 +964,11 @@ async function beginSsoStepUp(req: Request, res: Response, action: string, targe
       targetId,
       sessionIdentityProviderId,
     });
+    // W95 (v1.1 section 3.2.A items 2-3): the proof is collected only in the
+    // stored session that started it, so its anchor names that session.
+    if (caller.sessionId && (stepUpGraceOn() || approvalBatchOn())) {
+      await ssoAuthenticationRequestService.bindStepUpSession?.(started.pendingRequestId, caller.principal.id, caller.sessionId);
+    }
     issueSsoStateCookie(res, started.stateCookieValue, started.expiresAt);
     res.json({
       success: true,
@@ -894,7 +1016,10 @@ router.get('/step-up/methods', async (req: Request, res: Response): Promise<void
       localAdministratorPasswordConfigured: Boolean(PASSWORD_HASH),
     });
     const preferred = sso && sessionIdentityProviderId && !hasPassword ? 'sso' : (methods[0] ?? null);
-    res.json({ success: true, methods, preferred });
+    // W95 section 3.3 item 3: `grace` only when the switch is on and a live
+    // anchor of this session on this device exists; otherwise byte-identical.
+    const grace = await graceOffer(req, caller);
+    res.json({ success: true, methods, preferred, ...(grace ? { grace } : {}) });
   } catch (err) {
     if (err instanceof SessionAuthenticationUnavailableError) {
       const errorId = logCaughtFailure('[Auth API] session authentication lookup unavailable:', err.cause);
@@ -943,14 +1068,51 @@ router.post('/step-up/collect', async (req: Request, res: Response): Promise<voi
       res.status(401).json({ error: 'Unauthorized', message: 'Step-up is a login-session act (AZ-18): bearer credentials do not step up' });
       return;
     }
+    // CS-0: throttled BEFORE the collection, per source and per Account.
+    const throttled = stepUpThrottled(req, caller.principal.id);
+    if (throttled !== null) {
+      refuseThrottledStepUp(res, throttled);
+      return;
+    }
+    // W95: a proof started in another stored session is not this session's to collect.
+    if (await ssoAuthenticationRequestService.isStepUpBoundToOtherSession?.(requestId, caller.principal.id, caller.sessionId)) {
+      const refusal = STEP_UP_COLLECT_REFUSALS.unknown;
+      res.status(refusal.status).json({ error: 'Step-up refused', code: refusal.code, message: refusal.message });
+      return;
+    }
     const collection = await ssoAuthenticationRequestService.collectStepUp(requestId, caller.principal.id);
     if (collection.status !== 'collected') {
+      // Only `unknown` counts: a request id that is not one of THIS Account's
+      // own re-authentications is the probing shape. The other answers are the
+      // outcome of the person's own genuine request, decided by her Identity
+      // provider or by the dialog: `pending` is its "check again",
+      // `already_collected` its double landing, `refused` / `expired` what
+      // the provider or the clock said. Counting them would push a person
+      // into backoff for her provider's behaviour, not for a guess.
+      if (collection.status === 'unknown') recordStepUpFailure(req, caller.principal.id);
       const refusal = STEP_UP_COLLECT_REFUSALS[collection.status];
       res.status(refusal.status).json({ error: 'Step-up refused', code: refusal.code, message: refusal.message });
       return;
     }
+    recordStepUpSuccess(caller.principal.id);
     const { binding } = collection;
+    if (binding.action === APPROVAL_DECIDE_BATCH_ACTION) {
+      // W95 section 4.4 item 2: the manifest is checked against the binding and
+      // every item again; without it the proof mints nothing.
+      const batch = await startBatch(req, res, binding.targetId, (req.body ?? {}).manifest, 'collect');
+      if (!batch) return;
+      await mintBatchTokens(req, res, caller, batch, 'oidc', collection.authenticatedAt ?? 'now', collection.requestId);
+      return;
+    }
     const minted = await stepUpService.mint(caller.principal.id, binding.action, binding.targetId, 'oidc');
+    // W95 G2-G4: the anchor counts from the sign-in itself (`auth_time` capped
+    // by the proof instant), never from this collect.
+    if (binding.action === APPROVAL_DECIDE_ACTION && caller.sessionId && collection.authenticatedAt && stepUpGraceOn()) {
+      await stepUpService.markAnchor?.(minted.tokenId, {
+        sessionId: caller.sessionId, deviceKey: deviceKeyOf(loginClientKey(req), req.headers['user-agent']),
+        authenticatedAt: collection.authenticatedAt,
+      });
+    }
     await auditService.record({
       action: 'auth.step_up.mint',
       actor: {
@@ -988,6 +1150,217 @@ router.post('/step-up/collect', async (req: Request, res: Response): Promise<voi
   }
 });
 
+// ── W95: the step-up grace window and batch approval (card 0ea090b2; design
+// v1.4 sections 3.3 and 4.4; owner ruling E988). Both default OFF
+// (`RELAYHALL_STEP_UP_GRACE`, `RELAYHALL_APPROVAL_BATCH`); with both off every
+// route above answers exactly as it did before.
+
+type GraceRefusalReason =
+  | 'switch_off' | 'no_anchor' | 'window_passed' | 'device_changed' | 'target_not_listed' | 'filed_after_sign_in';
+
+async function refuseGrace(
+  res: Response, caller: CallingAccount | null, reason: GraceRefusalReason, action: string, targetId: string,
+): Promise<void> {
+  if (caller) {
+    await auditService.record({
+      action: 'auth.step_up.grace_refused',
+      outcome: 'denied',
+      actor: { principalId: caller.principal.id, handle: caller.principal.handle, authMethod: caller.sessionId ? 'session' : 'dashboard_jwt' },
+      resourceType: 'principal',
+      resourceId: caller.principal.id,
+      metadata: { reason, action, target_id: targetId },
+    }).catch(() => undefined);
+  }
+  res.status(403).json({
+    error: 'Refused', code: 'STEP_UP_GRACE_UNAVAILABLE', reason,
+    message: 'No sign-in can be reused for this approval: sign in to approve it',
+  });
+}
+
+/**
+ * `POST /auth/step-up { method: 'grace', action: 'approval.decide', targetId,
+ * decisionDigest }` (design section 3.3 item 2): one derived, single-use token
+ * for one listed approval, within 120 s of an interactive approval.decide
+ * sign-in of this Account in this stored session on this device. A grace
+ * refusal is not a throttle failure (G11).
+ */
+async function graceStepUp(req: Request, res: Response, action: string, targetId: string): Promise<void> {
+  if (action.length > STEP_UP_ACTION_MAX_LENGTH || targetId.length > STEP_UP_TARGET_MAX_LENGTH) {
+    res.status(400).json({ error: 'Bad Request', code: 'STEP_UP_BINDING_INVALID', message: 'action or targetId is too long' });
+    return;
+  }
+  const caller = await resolveCallingAccount(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Unauthorized', message: 'Step-up is a login-session act (AZ-18): bearer credentials do not step up' });
+    return;
+  }
+  if (!stepUpGraceOn()) return refuseGrace(res, caller, 'switch_off', action, targetId); // G9
+  // G2: a break-glass JWT has no stored session, so it never anchors or receives grace.
+  if (!caller.sessionId) return refuseGrace(res, caller, 'no_anchor', action, targetId);
+  const throttled = stepUpThrottled(req, caller.principal.id);
+  if (throttled !== null) {
+    refuseThrottledStepUp(res, throttled);
+    return;
+  }
+  if (action !== APPROVAL_DECIDE_ACTION) return refuseGrace(res, caller, 'target_not_listed', action, targetId); // G1
+  const { decisionDigest } = (req.body ?? {}) as Record<string, unknown>;
+  if (typeof decisionDigest !== 'string' || !HEX64.test(decisionDigest)) {
+    res.status(400).json({ error: 'Bad Request', code: 'STEP_UP_DIGEST_REQUIRED', message: 'decisionDigest must be the digest of the request as it was shown' });
+    return;
+  }
+  const anchor = await stepUpService.findGraceAnchor(caller.principal.id, caller.sessionId);
+  if (!anchor) return refuseGrace(res, caller, 'no_anchor', action, targetId);
+  if (!anchor.live) return refuseGrace(res, caller, 'window_passed', action, targetId);
+  // G3: a best-effort tripwire; a mismatch means no grace, and she signs in as today.
+  if (anchor.deviceKey !== deviceKeyOf(loginClientKey(req), req.headers['user-agent'])) {
+    return refuseGrace(res, caller, 'device_changed', action, targetId);
+  }
+  const judged = await judgeGraceTarget(viewerOfCaller(caller), targetId, anchor.authenticatedAt, decisionDigest);
+  if (!judged.ok) {
+    if (judged.reason === 'changed') {
+      res.status(409).json({ error: 'Refused', code: 'APPROVAL_CHANGED_SINCE_SHOWN', message: 'This request changed after it was shown: review it again' });
+      return;
+    }
+    return refuseGrace(res, caller, judged.reason, action, targetId);
+  }
+  const minted = await stepUpService.mintDerived({
+    anchorId: anchor.id, principalId: caller.principal.id, sessionId: caller.sessionId, targetId: String(judged.row.id),
+    deviceKey: anchor.deviceKey as string, shownDigest: decisionDigest,
+  });
+  if (!minted) return refuseGrace(res, caller, 'window_passed', action, targetId);
+  await auditService.record({
+    action: 'auth.step_up.mint',
+    actor: { principalId: caller.principal.id, handle: caller.principal.handle, authMethod: 'session' },
+    resourceType: 'principal',
+    resourceId: caller.principal.id,
+    metadata: {
+      method: minted.method,
+      action,
+      target_id: String(judged.row.id),
+      token_id: minted.tokenId,
+      provenance: 'grace',
+      source_token_id: anchor.id,
+      session_id: caller.sessionId,
+      authenticated_at: minted.authenticatedAt,
+      shown_digest: decisionDigest,
+    },
+  });
+  res.json({
+    success: true, method: 'grace', provenance: 'grace', stepUpToken: minted.token, expiresAt: minted.expiresAt,
+    authenticatedAt: new Date(minted.authenticatedAt).toISOString(),
+  });
+}
+
+/** `GET /auth/step-up/methods`'s `grace` member, or null. */
+async function graceOffer(req: Request, caller: CallingAccount): Promise<{ expiresAt: string; authenticatedAt: string } | null> {
+  if (!stepUpGraceOn() || !caller.sessionId) return null;
+  const anchor = await stepUpService.findGraceAnchor?.(caller.principal.id, caller.sessionId);
+  if (!anchor || !anchor.live) return null;
+  if (anchor.deviceKey !== deviceKeyOf(loginClientKey(req), req.headers['user-agent'])) return null;
+  return { expiresAt: anchor.expiresAt, authenticatedAt: new Date(anchor.authenticatedAt).toISOString() };
+}
+
+interface BatchStart {
+  manifest: BatchManifestItem[];
+  manifestHash: string;
+}
+
+/**
+ * W95 section 4.4: the batch checks a sign-in start and a collect share. The
+ * switch, a stored session, 1..10 distinct items whose hash is the binding
+ * (`targetId`), and every item visible, pending, decidable, class L or B and
+ * unchanged since it was shown. Null when it answered the request itself.
+ */
+async function startBatch(
+  req: Request, res: Response, targetId: string, manifestValue: unknown = (req.body ?? {}).manifest,
+  phase: 'start' | 'collect' = 'start',
+): Promise<BatchStart | null> {
+  const caller = await resolveCallingAccount(req);
+  if (!caller) {
+    res.status(401).json({ error: 'Unauthorized', message: 'Step-up is a login-session act (AZ-18): bearer credentials do not step up' });
+    return null;
+  }
+  if (!approvalBatchOn()) {
+    res.status(403).json({ error: 'Refused', code: 'STEP_UP_BATCH_UNAVAILABLE', reason: 'switch_off', message: 'Approving several requests with one sign-in is switched off' });
+    return null;
+  }
+  if (!caller.sessionId) {
+    res.status(403).json({ error: 'Refused', code: 'STEP_UP_BATCH_UNAVAILABLE', reason: 'no_session', message: 'A batch sign-in needs a stored dashboard session' });
+    return null;
+  }
+  if (manifestValue === undefined || manifestValue === null) {
+    res.status(400).json({ error: 'Bad Request', code: 'STEP_UP_BATCH_MANIFEST_REQUIRED', message: 'A batch sign-in carries the manifest of the requests it approves' });
+    return null;
+  }
+  const parsed = parseBatchManifest(manifestValue);
+  if ('refusal' in parsed) {
+    const tooLarge = parsed.refusal === 'APPROVAL_BATCH_TOO_LARGE';
+    res.status(tooLarge ? 422 : 400).json({
+      error: tooLarge ? 'Refused' : 'Bad Request', code: parsed.refusal,
+      message: tooLarge ? 'A batch holds at most 10 requests' : 'manifest must list 1 to 10 distinct approval ids, each with its decision digest',
+    });
+    return null;
+  }
+  const manifestHash = manifestHashOf(parsed.manifest);
+  if (manifestHash !== targetId.toLowerCase()) {
+    res.status(409).json({ error: 'Refused', code: 'STEP_UP_BATCH_MANIFEST_MISMATCH', message: 'The manifest is not the one this sign-in is bound to' });
+    return null;
+  }
+  const refusals = await judgeBatchManifest(viewerOfCaller(caller), parsed.manifest);
+  if (refusals.length > 0) {
+    const changed = refusals.every((r) => r.reason === 'changed');
+    await auditService.record({
+      action: 'auth.step_up.batch_refused', outcome: 'denied',
+      actor: { principalId: caller.principal.id, handle: caller.principal.handle, authMethod: 'session' },
+      resourceType: 'principal', resourceId: caller.principal.id,
+      metadata: { phase, manifest_hash: manifestHash, items: refusals },
+    }).catch(() => undefined);
+    res.status(changed ? 409 : 422).json({
+      error: 'Refused', code: changed ? 'APPROVAL_CHANGED_SINCE_SHOWN' : 'APPROVAL_BATCH_ITEM_INELIGIBLE',
+      message: 'One or more requests cannot be approved in this batch: review the list again', items: refusals,
+    });
+    return null;
+  }
+  if (phase === 'start') {
+    await auditService.record({
+      action: 'auth.step_up.batch_start',
+      actor: { principalId: caller.principal.id, handle: caller.principal.handle, authMethod: 'session' },
+      resourceType: 'principal', resourceId: caller.principal.id,
+      metadata: { manifest_hash: manifestHash, approval_ids: parsed.manifest.map((i) => i.approvalId) },
+    });
+  }
+  return { manifest: parsed.manifest, manifestHash };
+}
+
+/** Section 4.4 item 2: one batch token per item, one audit row per token. */
+async function mintBatchTokens(
+  req: Request, res: Response, caller: CallingAccount, batch: BatchStart, method: 'password' | 'oidc',
+  authenticatedAt: 'now' | string, requestId: string | null,
+): Promise<void> {
+  const minted = await stepUpService.mintBatch({
+    principalId: caller.principal.id, sessionId: caller.sessionId as string, method, authenticatedAt,
+    deviceKey: deviceKeyOf(loginClientKey(req), req.headers['user-agent']),
+    items: batch.manifest.map((i) => ({ approvalId: i.approvalId, shownDigest: i.decisionDigest })),
+  });
+  for (const token of minted) {
+    await auditService.record({
+      action: 'auth.step_up.mint',
+      actor: { principalId: caller.principal.id, handle: caller.principal.handle, authMethod: 'session' },
+      resourceType: 'principal',
+      resourceId: caller.principal.id,
+      metadata: {
+        method, action: APPROVAL_DECIDE_ACTION, target_id: token.approvalId, token_id: token.tokenId,
+        provenance: 'batch', manifest_hash: batch.manifestHash, session_id: caller.sessionId,
+        ...(requestId ? { request_id: requestId } : {}),
+      },
+    });
+  }
+  res.json({
+    success: true, method: method === 'oidc' ? 'sso' : 'password', provenance: 'batch', manifestHash: batch.manifestHash,
+    batch: minted.map((t) => ({ approvalId: t.approvalId, stepUpToken: t.token, expiresAt: t.expiresAt })),
+  });
+}
+
 /**
  * SS-1: the relying-party leg mounts UNDER the existing public `/auth` mount,
  * so `PUBLIC_ROUTE_MOUNTS` does not grow — growing it is documented in the tree
@@ -1001,5 +1374,9 @@ router.post('/step-up/collect', async (req: Request, res: Response): Promise<voi
  * this module mounts that router, so an import back would be circular.
  */
 router.use('/sso', createSsoRouter({ issueBrowserAccessCookie }));
+
+// CLI step-up hand-offs (design E560 §7.2, slice CS-2), on this public mount:
+// each route resolves its own requester or approver (routes/cliHandoffs.ts).
+router.use('/cli-handoffs', cliHandoffsRouter);
 
 export default router;

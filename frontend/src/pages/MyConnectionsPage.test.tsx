@@ -27,6 +27,12 @@ import {
   templateForDescription,
 } from '../types/connections';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const fetchMock = vi.fn();
 vi.mock('../utils/auth', () => ({
   authenticatedFetch: (...args: unknown[]) => fetchMock(...args),
@@ -544,21 +550,210 @@ describe('the kind label', () => {
   });
 });
 
-it('lets an account owner explicitly appoint and revoke Main without replacing credentials', async () => {
-  arm([CONNECTION]);
+it('lets an account owner explicitly appoint and revoke Main without replacing credentials, and discloses scopes recorded at issue without the retired limits copy (?3.6, Leftover 3)', async () => {
+  arm([{
+    ...CONNECTION,
+    credentials: [{
+      ...CONNECTION.credentials[0],
+      scopeSource: 'account-role',
+      effectiveScopes: ['tasks:read', 'tasks:write', 'reports:read'],
+      narrowedScopes: ['services:write'],
+    }],
+  }]);
   renderPage();
   await userEvent.click(await screen.findByRole('button', { name: 'Appoint as Main' }));
   await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) =>
     String(url).endsWith('/owner-control') && JSON.parse(init.body).enabled === true)).toBe(true));
   expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/rotate'))).toBe(false);
+  expect(await screen.findByText(/Main appointed\. MCP credentials derive your Account role; other credentials stay at their scopes recorded at issue unless lifted\./)).toBeInTheDocument();
+  expect(screen.queryByText(/for your owned resources/i)).not.toBeInTheDocument();
+  expect(screen.queryByText(/Existing credential limits still apply/i)).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole('button', { name: 'Advanced' }));
+  expect(screen.getByText(/Scopes recorded at issue:/)).toBeInTheDocument();
+  expect(screen.getByText(/Authority source:/)).toBeInTheDocument();
+  expect(screen.getByText('account-role')).toBeInTheDocument();
+  expect(screen.getByText(/narrowed: services:write/)).toBeInTheDocument();
 });
-it('shows an existing Main appointment and surfaces a refused revocation', async () => {
+it('shows an existing Main appointment, states per-key Main reach and re-appointment rule (E717), and surfaces a refused revocation', async () => {
   arm([{...CONNECTION, ownerControl:true}], {'/owner-control': {
     ok:false,status:403,json:async()=>({error:'The owning account must make this change'}),
   }});
   renderPage();
+  expect(await screen.findByText(/Keys on this Main connection:/)).toBeInTheDocument();
+  expect(screen.getByText(/Re-appointing as Main seeds non-MCP keys again, so an earlier lift on a non-MCP key must be repeated/)).toBeInTheDocument();
   await userEvent.click(await screen.findByRole('button', {name:'Remove Main appointment'}));
   expect(await screen.findByText('The owning account must make this change')).toBeInTheDocument();
+});
+
+it('E705 / d19: Appoint as Main runs the step-up flow when challenged with STEP_UP_REQUIRED and retries with stepUpToken', async () => {
+  let ownerControlCalls = 0;
+  arm([CONNECTION], {
+    '/auth/step-up/methods': { ok: true, status: 200, json: async () => ({ methods: ['password'] }) },
+    '/auth/step-up': { ok: true, status: 200, json: async () => ({ stepUpToken: 'rhsu_owner_control_token' }) },
+  });
+  const baseImpl = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/owner-control')) {
+      ownerControlCalls += 1;
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      if (!parsed.stepUpToken) {
+        return {
+          ok: false,
+          status: 403,
+          json: async () => ({
+            code: 'STEP_UP_REQUIRED',
+            message: 'Step-up required',
+            stepUp: {
+              error: 'insufficient_user_authentication',
+              action: 'principal.owner_control',
+              targetId: CONNECTION.principalId,
+              max_age: 0,
+              methods: ['password'],
+            },
+          }),
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          connectorId: CONNECTION.principalId,
+          ownerControlAccountId: '00000000-0000-0000-0000-000000000001',
+        }),
+      } as Response;
+    }
+    return baseImpl(input, init);
+  });
+  const user = userEvent.setup();
+  renderPage();
+  await user.click(await screen.findByRole('button', { name: 'Appoint as Main' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Confirm edit' });
+  expect(within(dialog).getByText(`principal.owner_control:${CONNECTION.principalId}`)).toBeInTheDocument();
+  await user.click(within(dialog).getByRole('button', { name: 'Confirm edit' }));
+  await waitFor(() => expect(ownerControlCalls).toBe(2));
+  const secondCall = fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/owner-control'))[1];
+  expect(JSON.parse(String(secondCall[1]?.body))).toMatchObject({
+    enabled: true,
+    stepUpToken: 'single-use',
+  });
+});
+
+it('S5 / d10 (E199, E200, E714): OAUTH_MAIN_TRANSITION_REQUIRED opens the OAuth Main transition review and approves with step-up bound to principal.oauth_main_transition', async () => {
+  let transitionPosts = 0;
+  arm([CONNECTION]);
+  const baseImpl = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/owner-control') && init?.method === 'POST') {
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({
+          code: 'OAUTH_MAIN_TRANSITION_REQUIRED',
+          message: 'An OAuth-provisioned Connector requires the OAuth Main transition review before it can derive from your Account',
+        }),
+      } as Response;
+    }
+    if (url.endsWith('/owner-control/oauth-transition') && (!init?.method || init.method === 'GET')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          connectorId: CONNECTION.principalId,
+          clientId: 'https://claude.example/client.json',
+          client: {
+            clientId: 'https://claude.example/client.json',
+            clientName: 'Claude Code OAuth',
+            clientUri: 'https://claude.example/client.json',
+          },
+          accountPrincipalId: '00000000-0000-0000-0000-000000000001',
+          accountRole: 'user',
+          account: {
+            id: '00000000-0000-0000-0000-000000000001',
+            handle: 'alice',
+            displayName: 'Alice',
+            role: 'user',
+          },
+          liveCredentials: [
+            {
+              id: CONNECTION.credentials[0].id,
+              keyId: CONNECTION.credentials[0].keyId,
+              label: 'oauth:https://claude.example/client.json',
+              transport: 'mcp',
+              scopes: ['tasks:read'],
+              narrowedScopes: [],
+              resultingScopes: ['tasks:read', 'tasks:write', 'projects:read'],
+            },
+          ],
+          consentScopes: ['tasks:read'],
+          narrowedScopes: [],
+          resultingScopes: ['tasks:read', 'tasks:write', 'projects:read'],
+          roleReach: 'agent',
+          objectReach: 'parent',
+          transport: 'mcp',
+          reviewToken: 'rhot_test_review_token_123',
+        }),
+      } as Response;
+    }
+    if (url.endsWith('/owner-control/oauth-transition') && init?.method === 'POST') {
+      transitionPosts += 1;
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      if (!parsed.stepUpToken) {
+        return {
+          ok: false,
+          status: 403,
+          json: async () => ({
+            code: 'STEP_UP_REQUIRED',
+            message: 'Step-up required',
+            stepUp: {
+              error: 'insufficient_user_authentication',
+              action: 'principal.oauth_main_transition',
+              targetId: CONNECTION.principalId,
+              max_age: 0,
+              methods: ['password'],
+            },
+          }),
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          connectorId: CONNECTION.principalId,
+          ownerControlAccountId: '00000000-0000-0000-0000-000000000001',
+        }),
+      } as Response;
+    }
+    return baseImpl(input, init);
+  });
+
+  const user = userEvent.setup();
+  renderPage();
+  await user.click(await screen.findByRole('button', { name: 'Appoint as Main' }));
+
+  expect(await screen.findByRole('heading', { name: 'Review OAuth Main transition' })).toBeInTheDocument();
+  expect(screen.getByText(/Claude Code OAuth/)).toBeInTheDocument();
+  expect(screen.getByText(/tasks:read, tasks:write, projects:read/)).toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: 'Approve OAuth Main transition' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Confirm edit' });
+  expect(within(dialog).getByText(`principal.oauth_main_transition:${CONNECTION.principalId}`)).toBeInTheDocument();
+  await user.click(within(dialog).getByRole('button', { name: 'Confirm edit' }));
+
+  await waitFor(() => expect(transitionPosts).toBe(2));
+  const secondPost = fetchMock.mock.calls.filter(
+    ([url, init]) => String(url).endsWith('/owner-control/oauth-transition') && init?.method === 'POST'
+  )[1];
+  expect(JSON.parse(String(secondPost[1]?.body))).toMatchObject({
+    reviewToken: 'rhot_test_review_token_123',
+    reason: 'Reviewed and approved OAuth Main transition in My connections',
+    stepUpToken: 'single-use',
+  });
+  expect(await screen.findByText(/OAuth Main transition approved/)).toBeInTheDocument();
 });
 
 describe('connection permissions entry and live agents', () => {
@@ -728,5 +923,79 @@ describe('connection permissions entry and live agents', () => {
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST').map(([url]) => url)).toEqual([
       '/api/credentials/agent-live/revoke', '/api/credentials/agent-grace/revoke',
     ]);
+  });
+});
+
+describe('one composition for every connection (E803 item 1)', () => {
+  it('lists each live key of a Main connection in its own block, with its scopes as scope chips', async () => {
+    arm([{ ...multiLive(['tasks:read', 'reports:read']), ownerControl: true }]);
+    renderPage();
+    const block = (await screen.findByRole('heading', { level: 3, name: 'Keys on this Main connection:' })).closest('section')!;
+    expect(block).toHaveClass('conn-keys');
+    const chips = within(block).getByRole('list', { name: 'Scopes recorded at issue on Laptop API' });
+    const scopes = within(chips).getAllByRole('listitem');
+    expect(scopes.map((chip) => chip.textContent)).toEqual(['services:read']);
+    for (const chip of scopes) expect(chip).toHaveClass('axm-scope');
+    expect(within(block).getByText('Derives your Account role in full unless narrowed.')).toBeInTheDocument();
+  });
+
+  it('shows the Advanced scope lists as scope chips too', async () => {
+    arm([{ ...CONNECTION, credentials: [{ ...CONNECTION.credentials[0], scopeSource: 'account-role',
+      effectiveScopes: ['tasks:read', 'reports:read'] }] }]);
+    renderPage();
+    await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }));
+    const issued = screen.getByRole('list', { name: 'Scopes recorded at issue' });
+    expect(within(issued).getAllByRole('listitem').map((chip) => chip.className)).toEqual(['axm-scope', 'axm-scope']);
+    const effective = screen.getByRole('list', { name: 'Effective scopes' });
+    expect(within(effective).getAllByRole('listitem').map((chip) => chip.textContent)).toEqual(['tasks:read', 'reports:read']);
+  });
+
+  it('lays every row out on one grid: the actions always take their own line', async () => {
+    // jsdom applies no stylesheet, so the composition is pinned where it
+    // lives. A wrapping flex row is what put a short name's buttons inline and
+    // a long name's on a second line; a grid whose last track row holds the
+    // actions alone cannot.
+    const { readFileSync } = await import('node:fs');
+    const { dirname, join } = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const sheet = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'MyConnectionsPage.css'), 'utf-8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const rule = (selector: string) => {
+      const at = sheet.indexOf(`${selector} {`);
+      expect(at, `${selector} is missing`).toBeGreaterThan(-1);
+      return sheet.slice(at, sheet.indexOf('}', at));
+    };
+    const row = rule('.conn-item-row');
+    expect(row).toMatch(/display:\s*grid/);
+    expect(row).not.toMatch(/flex-wrap/);
+    const areas = /grid-template-areas:\s*([^;]+);/.exec(row)![1].match(/"[^"]+"/g)!.map((line) => line.slice(1, -1).trim().split(/\s+/));
+    expect(areas[areas.length - 1].every((cell) => cell === 'tools')).toBe(true);
+    expect(areas.slice(0, -1).flat()).not.toContain('tools');
+    // Every child a row renders is placed by area into a distinct cell, so no two siblings can stack.
+    arm([{ ...CONNECTION, ownerControl: true }]);
+    renderPage();
+    const rowNode = (await screen.findByRole('heading', { level: 2, name: 'Laptop' })).closest('.conn-item-row')!;
+    const areaOf = (cls: string): string | null => {
+      const m = new RegExp(`(?:^|\\n)\\.(?:conn-item-row > \\.)?${cls} \\{[^}]*grid-area:\\s*([a-zA-Z0-9_-]+)\\s*;`).exec(sheet);
+      return m ? m[1] : null;
+    };
+    const firstClasses: string[] = [];
+    const assignedAreas: string[] = [];
+    for (const child of Array.from(rowNode.children)) {
+      const firstClass = child.classList[0];
+      expect(firstClass).toBeTruthy();
+      const area = areaOf(firstClass);
+      expect(area, `.${firstClass} has no grid-area`).not.toBeNull();
+      firstClasses.push(firstClass);
+      assignedAreas.push(area!);
+    }
+    expect(new Set(firstClasses).size).toBe(firstClasses.length);
+    expect(new Set(assignedAreas).size).toBe(assignedAreas.length);
+    expect(firstClasses).toContain('conn-item-cap');
+    expect(assignedAreas).toContain('cap');
+    expect(sheet.indexOf('.conn-item-row > .conn-item-cap')).toBeGreaterThan(sheet.indexOf('.conn-item-row > .conn-status'));
+    expect(rowNode.querySelector('.conn-item-cap')?.textContent).toBe('Object access: All Account items (Main)');
+    const mobileBlock = sheet.slice(sheet.indexOf('@media (max-width: 640px)'));
+    expect(mobileBlock).toMatch(/grid-template-areas:\s*"title state"\s+"cap cap"\s+"meta meta"\s+"tools tools"/);
+    expect(mobileBlock).toMatch(/\.conn-item-row > \.conn-item-cap \{[^}]*justify-self:\s*start;[^}]*max-width:\s*100%;[^}]*white-space:\s*normal;/);
   });
 });

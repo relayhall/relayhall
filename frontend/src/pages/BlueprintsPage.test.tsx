@@ -1,15 +1,28 @@
 // @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
 import axe from 'axe-core';
 import { BlueprintsPage } from './BlueprintsPage';
 import { authenticatedFetch } from '../utils/auth';
 import type { BlueprintDetail, BlueprintPreview, BlueprintResult } from '../types/blueprint';
 
-const session = vi.hoisted(() => ({ scopes: ['blueprints:use'] as string[] }));
-vi.mock('../hooks/usePrincipals', () => ({ useMyPrincipal: () => ({ scopes: session.scopes }) }));
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
+const session = vi.hoisted(() => ({
+  scopes: ['blueprints:use'] as string[],
+  principals: [] as Array<{ id: string; kind: 'human' | 'agent' | 'service' | 'group'; handle: string; displayName?: string; status: string }>,
+}));
+vi.mock('../hooks/usePrincipals', () => ({
+  useMyPrincipal: () => ({ scopes: session.scopes }),
+  usePrincipals: () => ({ principals: session.principals, byId: new Map(), byHandle: new Map(), loading: false, unavailable: false, failed: false, reload: async () => {} }),
+}));
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 const fetcher = vi.mocked(authenticatedFetch);
 const json = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body } as Response);
@@ -34,7 +47,7 @@ let create: (options?: RequestInit) => Promise<Response>;
 let extra: ((path: string, options?: RequestInit) => Promise<Response> | undefined) | undefined;
 let key: ReturnType<typeof vi.fn>;
 beforeEach(() => {
-  vi.clearAllMocks(); session.scopes = ['blueprints:use']; current = detail(); current.document.parameters = current.parameters; plan = preview(); requests = []; extra = undefined;
+  vi.clearAllMocks(); session.scopes = ['blueprints:use']; session.principals = []; current = detail(); current.document.parameters = current.parameters; plan = preview(); requests = []; extra = undefined;
   key = vi.fn().mockReturnValueOnce('confirmation-key-00000001').mockReturnValue('confirmation-key-00000002'); vi.stubGlobal('crypto', { randomUUID: key });
   create = async () => json({ success: true, ...result() }, 201);
   fetcher.mockImplementation(async (url, options) => {
@@ -48,7 +61,18 @@ beforeEach(() => {
   });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
-const mount = (path = '/blueprints') => render(<MemoryRouter initialEntries={[path]}><BlueprintsPage /></MemoryRouter>);
+function BuilderRouteProbe() {
+  const { id, n } = useParams<{ id: string; n: string }>();
+  return <div data-testid="builder-route">Builder route: {id} v{n}</div>;
+}
+const mount = (path = '/blueprints') => render(
+  <MemoryRouter initialEntries={[path]}>
+    <Routes>
+      <Route path="/blueprints" element={<BlueprintsPage />} />
+      <Route path="/blueprints/:id/versions/:n/build" element={<BuilderRouteProbe />} />
+    </Routes>
+  </MemoryRouter>,
+);
 async function collect() {
   fireEvent.click(await screen.findByRole('button', { name: 'Describe Incident investigation' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Use Blueprint' }));
@@ -72,7 +96,7 @@ describe('Blueprint confirmation and request lifecycle', () => {
     expect(key).toHaveBeenCalledTimes(1); expect(writes()).toHaveLength(1);
     expect(writes()[0].options?.body).toBe(requests.find(row => row.path.endsWith('/preview'))?.options?.body);
     expect((writes()[0].options?.headers as Record<string, string>)['Idempotency-Key']).toBe('confirmation-key-00000001');
-    expect(screen.getByRole('link', { name: 'project-one' }).getAttribute('href')).toBe('/projects?open=project-one');
+    expect(screen.getByRole('link', { name: 'project-one' }).getAttribute('href')).toBe('/projects/project-one');
   });
   test('an uncertain response retries the identical body and key without offering edits', async () => {
     let calls = 0; create = async () => { if (++calls === 1) throw new Error('connection lost'); return json({ success: true, ...result() }, 201); };
@@ -119,15 +143,16 @@ describe('Blueprint audience and complete preview', () => {
     session.scopes = ['root'];
     mount(); await screen.findByRole('button', { name: 'Describe Incident investigation' });
     expect(screen.getByRole('button', { name: 'Import JSON' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'New Blueprint' }));
-    expect(screen.getByRole('textbox', { name: 'Blueprint name' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'New Blueprint' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Import JSON' }));
+    expect(screen.getByLabelText('Blueprint JSON')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Save draft' })).toBeTruthy();
   });
   test('registry opens the listed draft version even when no published version exists', async () => {
     current.status = 'draft'; current.version = 3; current.availableActions = ['edit'];
     extra = path => path === '/blueprints/blueprint-one' ? Promise.resolve(json({ success: false, code: 'BLUEPRINT_NOT_FOUND', error: 'Blueprint not found' }, 404)) : undefined;
     mount(); fireEvent.click(await screen.findByRole('button', { name: 'Describe Incident investigation' }));
-    await screen.findByRole('button', { name: 'Edit draft' });
+    await screen.findByRole('button', { name: 'Open builder' });
     expect(requests.some(row => row.path === '/blueprints/blueprint-one?version=3')).toBe(true);
   });
   test('use-only discovery hides lifecycle, authoring and history actions', async () => {
@@ -168,16 +193,35 @@ describe('Blueprint audience and complete preview', () => {
     extra = path => path === '/instantiations/instance-one' ? Promise.resolve(json({ success: true, instantiation: { id: 'instance-one', blueprint_key: current.key, blueprint_version: 2, root_project_id: 'project-one', actor_principal_id: 'actor-one', created_at: '2026-09-06T12:00:00Z', parameter_projection: { incident: { type: 'string', sha256: 'answer-digest' } }, parameter_values: null, reference_outcomes: [], response_snapshot: result() } })) : undefined;
     mount('/blueprints?blueprint=blueprint-one&instantiation=instance-one'); await screen.findByText(/Raw answers are restricted/);
     expect(screen.getByText('answer-digest')).toBeTruthy(); expect(screen.queryByText('Raw answers visible to this session')).toBeNull();
-    expect(screen.getByRole('link', { name: 'project-one' }).getAttribute('href')).toBe('/projects?open=project-one');
+    expect(screen.getByRole('link', { name: 'project-one' }).getAttribute('href')).toBe('/projects/project-one');
   });
 });
 
 describe('Blueprint keyboard, validation and authoring', () => {
-  test('new draft supplies a portable starter document without publishing', async () => {
-    session.scopes = ['blueprints:write']; mount(); fireEvent.click(screen.getByRole('button', { name: 'New Blueprint' }));
-    expect((screen.getByLabelText('Blueprint name') as HTMLInputElement).value).toBe('New Blueprint');
-    expect(screen.getByRole('button',{name:'Add Task'})).toBeTruthy();
-    expect(requests.some(row => row.options?.method === 'POST')).toBe(false);
+  test('new draft creates a portable starter draft without publishing and opens the visual builder', async () => {
+    session.scopes = ['blueprints:write'];
+    extra = (path, options) => path === '/blueprints' && options?.method === 'POST'
+      ? Promise.resolve(json({ success: true, blueprint: { id: 'bp-created', version: 1 } }, 201))
+      : undefined;
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'New Blueprint' }));
+    expect((await screen.findByTestId('builder-route')).textContent).toContain('Builder route: bp-created v1');
+    const post = requests.find(row => row.path === '/blueprints' && row.options?.method === 'POST');
+    expect(post).toBeTruthy();
+    const sent = JSON.parse(String(post?.options?.body));
+    expect(sent.schemaVersion).toBe('rh.blueprint/1.0');
+    expect(requests.some(row => row.path.endsWith('/publish'))).toBe(false);
+  });
+  test('new version creates the next draft version and routes to the visual builder', async () => {
+    session.scopes = ['blueprints:write'];
+    current.availableActions = ['new-version'];
+    extra = (path, options) => path === '/blueprints/blueprint-one/versions' && options?.method === 'POST'
+      ? Promise.resolve(json({ success: true, blueprint: { id: 'blueprint-one', version: 3 } }, 201))
+      : undefined;
+    mount('/blueprints?blueprint=blueprint-one');
+    fireEvent.click(await screen.findByRole('button', { name: 'New version' }));
+    expect((await screen.findByTestId('builder-route')).textContent).toContain('Builder route: blueprint-one v3');
+    expect(requests.some(row => row.path === '/blueprints/blueprint-one/versions' && row.options?.method === 'POST')).toBe(true);
   });
   test('version selection fetches that version and replaces its action metadata', async () => {
     current.availableActions = ['history']; current.projection = 'read';
@@ -248,4 +292,155 @@ test('captured registry entries remain visible and select the existing Project c
  fireEvent.click(screen.getByRole('button',{name:'Preview plan'}));
  await screen.findByRole('button',{name:'Create'});
  expect(JSON.parse(String(requests.find(row=>row.path.endsWith('/preview'))?.options?.body))).toEqual({target:{mode:'existing-project',project:'project-one'},parameterValues:{}});
+});
+
+
+test('registry tiles resolve owner display name from loaded principals and never expose raw UUIDs', async () => {
+  const ownerId = '11111111-2222-4333-8444-555555555555';
+  current.ownerPrincipalId = ownerId;
+  current.authorPrincipalId = ownerId;
+  session.principals = [{ id: ownerId, kind: 'human', handle: 'ada', displayName: 'Ada Lovelace', status: 'active' }];
+  const view = mount();
+  expect(await screen.findByText('Owner: Ada Lovelace')).toBeTruthy();
+  expect(view.container.textContent).not.toContain(ownerId);
+});
+
+
+describe('Blueprint delete UI flow, confirmation dialog, and blocked feedback', () => {
+  test('deletes a deletable draft Blueprint from the registry card with accessible dialog, Escape cancel, busy state, and list refresh', async () => {
+    const user = userEvent.setup();
+    session.scopes = ['blueprints:read', 'blueprints:write'];
+    current.status = 'draft';
+    current.canDelete = true;
+    current.deleteBlockedReason = null;
+    current.instantiationCount = 0;
+    current.availableActions = ['edit', 'submit', 'delete'];
+
+    let deleted = false;
+    let resolveDelete!: (res: Response) => void;
+    extra = (path, options) => {
+      if (path === '/blueprints') {
+        return Promise.resolve(json({ success: true, blueprints: deleted ? [] : [current] }));
+      }
+      if (path === `/blueprints/${current.id}` && options?.method === 'DELETE') {
+        return new Promise<Response>((resolve) => { resolveDelete = resolve; });
+      }
+      return undefined;
+    };
+
+    const view = mount();
+    const deleteTrigger = await screen.findByRole('button', { name: `Delete ${current.name}` });
+    await user.click(deleteTrigger);
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Escape closes without issuing DELETE
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(requests.some(row => row.options?.method === 'DELETE')).toBe(false);
+
+    // Re-open and confirm; buttons disable while request is in-flight
+    await user.click(screen.getByRole('button', { name: `Delete ${current.name}` }));
+    const confirmBtn = within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete Blueprint' });
+    await user.click(confirmBtn);
+
+    expect(screen.getByRole('button', { name: 'Processing...' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+
+    deleted = true;
+    resolveDelete(json({ success: true, deleted: { id: current.id, key: current.key } }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(await screen.findByText(`Blueprint "${current.name}" deleted.`)).toBeInTheDocument();
+    expect(await screen.findByText('No Blueprints are visible to this session.')).toBeInTheDocument();
+    const axeConfig = { rules: { 'color-contrast': { enabled: false }, region: { enabled: false } } };
+    expect((await axe.run(view.container, axeConfig)).violations).toEqual([]);
+  });
+
+  test('displays inline 409 error banner inside dialog on conflict refusal and remains axe-clean', async () => {
+    const user = userEvent.setup();
+    session.scopes = ['blueprints:read', 'blueprints:write'];
+    current.status = 'retired';
+    current.canDelete = true;
+    current.availableActions = ['delete', 'history', 'ledger', 'export'];
+
+    extra = (path, options) => {
+      if (path === `/blueprints/${current.id}` && options?.method === 'DELETE') {
+        return Promise.resolve(json({
+          success: false,
+          code: 'BLUEPRINT_HAS_INSTANTIATIONS',
+          error: 'Blueprints with existing instantiations cannot be deleted',
+        }, 409));
+      }
+      return undefined;
+    };
+
+    mount(`/blueprints?blueprint=${current.id}&version=2`);
+    await user.click(await screen.findByRole('button', { name: 'Delete Blueprint' }));
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Delete Blueprint' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('BLUEPRINT_HAS_INSTANTIATIONS');
+    expect(dialog.contains(alert)).toBe(true);
+    expect(document.activeElement).toBe(alert);
+    expect(within(dialog).getByRole('button', { name: 'Delete Blueprint' })).not.toBeDisabled();
+
+    const axeConfig = { rules: { 'color-contrast': { enabled: false }, region: { enabled: false } } };
+    expect((await axe.run(document.body, axeConfig)).violations).toEqual([]);
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  test('navigates back to registry and refreshes list after deleting from Blueprint detail', async () => {
+    const user = userEvent.setup();
+    session.scopes = ['blueprints:read', 'blueprints:write'];
+    current.status = 'draft';
+    current.canDelete = true;
+    current.availableActions = ['edit', 'submit', 'delete'];
+    let deleted = false;
+
+    extra = (path, options) => {
+      if (path === '/blueprints') {
+        return Promise.resolve(json({ success: true, blueprints: deleted ? [] : [current] }));
+      }
+      if (path === `/blueprints/${current.id}` && options?.method === 'DELETE') {
+        deleted = true;
+        return Promise.resolve(json({ success: true, deleted: { id: current.id, key: current.key } }));
+      }
+      return undefined;
+    };
+
+    mount(`/blueprints?blueprint=${current.id}&version=2`);
+    await user.click(await screen.findByRole('button', { name: 'Delete Blueprint' }));
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete Blueprint' }));
+
+    expect(await screen.findByText(`Blueprint "${current.name}" deleted.`)).toBeInTheDocument();
+    expect(await screen.findByText('No Blueprints are visible to this session.')).toBeInTheDocument();
+  });
+
+  test('shows disabled Delete button with clear explanation when blocked by published status or instantiations', async () => {
+    session.scopes = ['blueprints:read', 'blueprints:write'];
+    current.status = 'published';
+    current.canDelete = false;
+    current.deleteBlockedReason = 'published';
+
+    mount();
+    const cardBtn = await screen.findByRole('button', { name: `Delete ${current.name}` });
+    expect(cardBtn).toBeDisabled();
+    expect(screen.getByText('Retire published versions before deleting.')).toBeInTheDocument();
+
+    cleanup();
+    current.status = 'retired';
+    current.canDelete = false;
+    current.instantiationCount = 2;
+    current.deleteBlockedReason = 'instantiated';
+    mount(`/blueprints?blueprint=${current.id}&version=2`);
+    const detailBtn = await screen.findByRole('button', { name: 'Delete Blueprint' });
+    expect(detailBtn).toBeDisabled();
+    expect(screen.getByText('Cannot delete: 2 instantiations exist.')).toBeInTheDocument();
+  });
 });

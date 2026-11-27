@@ -3,7 +3,7 @@
 Core baseline: release 1.0.0-beta.56 (first written for the four-plugin migration). Product contracts are deployment-neutral.
 
 ## Installation and trust
-Each plugin is a separate repository/service. Add manifest schema_version: "rh.plugin/1", relayhall: {api_version: 1, trust: "installed", capabilities: ["telemetry.sessions", "usage.quotas"]}. Existing legacy manifests remain compatible but do not get v1 bridge/assertions. Installed same-origin UI is fully trusted code with board-origin authority; this is NOT hostile-code sandboxing. Only install reviewed code.
+Each plugin is a separate repository/service. Add manifest schema_version: "rh.plugin/1", relayhall: {api_version: 1, trust: "installed", capabilities: ["telemetry.sessions", "usage.quotas"]}. Existing legacy manifests remain compatible but do not get v1 bridge/assertions. Installed same-origin UI is fully trusted code with board-origin authority; this is NOT hostile-code sandboxing. Only install reviewed code. Container hardening (network, filesystem, privileges) is installer guidance (docs/example-plugin/README.md), not a promise of this contract. The reference plugin for this contract is docs/example-plugin.
 
 Private plugin config adds access: {default: ["view"], accounts: {"<Account UUID>": ["view", "generate"]}, assertion_key_env: "<environment variable name>"}. default is optional and is absent, [] or exactly ["view"]; any other value refuses the installation at load. With ["view"] every active Account holds view (listing, view settings entries, the bridge, and GET/HEAD through view rules); it never satisfies a non-view capability, a non-view settings entry or any proxied write, and never sets hostProxyAccess.writeCapable: those need the explicit per-Account entry. Without a default, no accounts entry means no v1 access (root is also narrowed to its own Account here). Each api.allow rule may name capability; default is view. Writes must declare a non-view capability. The upstream verifies the HMAC-SHA256 assertion using its private per-plugin key, with issuer "relayhall", audience manifest.name, and expiration. Header X-RelayHall-Assertion is synthesized by core (client header is dropped); claims sub=Account UUID, actor=acting principal UUID, capability=selected rule capability. Token expires after 60 seconds. Upstream MUST scope stored data by sub and check capability. No board credential goes upstream. Serve the plugin only on the private installation network or enforce this assertion on its external ingress.
 
@@ -28,7 +28,7 @@ POST /telemetry/quotas requires telemetry:write and the existing Connector-deriv
  "status":"reported",
  "windows":[{"id":"weekly","label":"Weekly","unit":"percent","used":35,"limit":100,"resetsAt":"2026-09-17T19:00:00Z"}]
 }
-provider is a stable lowercase slug (e.g. openai, github-copilot, claude-code); providerAccountId is a stable nonsecret opaque identifier, never credential/email. status: reported | not-reported | unsupported | removed. Unknown states have empty windows. Window unit: percent | requests | tokens | credits; used and limit finite nonnegative, limit > 0; optional resetsAt timestamp. At most 16 windows, no duplicates. For reported status, observedAt is the successful quota measurement (not latest attempted refresh). For not-reported or unsupported, it is the account discovery/support-status observation and carries no quota measurement; windows must be empty. A discovered Account without a successful provider read must still emit this status receipt. Max body 16 KiB. No collection resets, purchases or account switching.
+provider is a stable lowercase slug (e.g. openai, github-copilot, claude-code); providerAccountId is a stable nonsecret opaque identifier, never credential/email. status: reported | not-reported | unsupported | removed. Unknown states have empty windows. Window unit: percent | requests | tokens | credits; used and limit finite nonnegative, limit > 0; optional resetsAt timestamp; optional durationMinutes, the window's own length in whole minutes (1 to 527040), when the source reports it, so a reader selects a weekly window by duration rather than by label or slot. Each window of an accepted reported snapshot is also kept as a quota observation (40-day default retention) that the Account and its hold Connector read under /connector-holds. At most 16 windows, no duplicates. For reported status, observedAt is the successful quota measurement (not latest attempted refresh). For not-reported or unsupported, it is the account discovery/support-status observation and carries no quota measurement; windows must be empty. A discovered Account without a successful provider read must still emit this status receipt. Max body 16 KiB. No collection resets, purchases or account switching.
 
 Server derives Account and Connector exclusively from authenticated chain; reporter body cannot name owner. Latest snapshot key is Account+Connector+provider+providerAccountId. Older timestamps do not overwrite; same timestamp exact replay idempotent, conflicting content rejected. GET /telemetry/quotas requires services:read and ALWAYS current caller Account (even root), returns {schemaVersion:"rh.usage-quota/1",accounts:[...],truncated:boolean}. Each row includes safe source identity, snapshot and stale derived from observedAt age (>15 minutes), never fake 0%. Maximum 200 rows, latest first. Removed snapshots are retained as tombstones and excluded from normal display. Unknown/unreported must not become zero. Providers without reporters are explicitly unsupported/not-reported when discovered by an authorized collector.
 
@@ -129,6 +129,14 @@ scope. Plugins without a registered settings UI are explicitly unavailable there
 not redirected to an unrelated operational page. Plugin authors must implement
 the destination before advertising it. `?plugin=<name>&setting=<id>` is a link,
 never authority; unregistered/revoked entries cannot mount a frame.
+
+Deployment-scoped entries and the host's plugin administration live in the
+dashboard's Administration area, at `/admin/plugins`, for a session that the
+Administration area is offered to; a session it is not offered to keeps its
+deployment entries in the Settings hub. A `/settings/plugins?plugin=<name>&setting=<id>`
+link to a deployment entry opens on `/admin/plugins` with the same query for a
+session that sees the entry there, and renders in place otherwise. Neither page
+changes what the registry lists or what the proxy admits.
 
 For a visible `rh.plugin/1` entry, `GET /api/plugins` adds
 `hostProxyAccess: { "writeCapable": boolean }` for the current authenticated
@@ -335,7 +343,12 @@ routes refuse every bearer credential, a root bearer included
 (`PLUGIN_ADMIN_REQUIRES_SESSION`), and every session that is not an `admin` or
 `operator` Account's (`PLUGIN_ADMIN_REQUIRES_ADMINISTRATOR`); each write also
 burns a single-use step-up bound to (`plugin.admin`, the plugin name),
-`403 STEP_UP_REQUIRED` otherwise. Every PUT requires `If-Match` with the
+`403 STEP_UP_REQUIRED` otherwise. Every refusal is audited as denied, except
+one: `GET /plugin-admin` (and `HEAD`, which Express answers with the same
+handler) is also the dashboard's capability question ("does
+this session administer plugins?"), so a login session refused there with
+`PLUGIN_ADMIN_REQUIRES_ADMINISTRATOR` gets the same answer and writes no audit
+row. Every PUT requires `If-Match` with the
 revision last read (an absent row is revision `0`): absent is
 `400 REVISION_REQUIRED`, stale is `412 REVISION_MISMATCH`. Every write honours
 `Idempotency-Key` (operations `plugin.settings.account.put`,

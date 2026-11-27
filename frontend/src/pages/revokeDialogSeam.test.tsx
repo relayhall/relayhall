@@ -63,7 +63,7 @@ vi.mock('../utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from './AccessManagerPage';
+import { AgentsAndWarrantsPage } from './AccessManagerPage';
 
 const WARRANT = {
   id: '55555555-0000-4000-8000-000000000005',
@@ -112,7 +112,7 @@ function seed(overrides: Record<string, unknown>) {
   for (const [suffix, body] of Object.entries(overrides)) routes.set(suffix, body);
 }
 
-const renderPage = () => render(<MemoryRouter><AccessManagerPage /></MemoryRouter>);
+const renderPage = () => render(<MemoryRouter><AgentsAndWarrantsPage /></MemoryRouter>);
 
 /** The warrant's own details panel, scoped: the revoke dialog renders the same
  * sentence, and an unscoped query would pass on whichever it found. */

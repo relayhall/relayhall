@@ -299,6 +299,14 @@ describe('onboarding packs (§7.4, AZ-13)', () => {
         return { rows: [{ kind: 'service', status: 'active', legacy_identity: false, parent_principal_id: ROOT }] };
       }
       if (/INSERT INTO principal_credentials/.test(text)) return { rows: [{ id: CRED }] };
+      // RF-4 4.5: the issue resolves the Connector's chain to decide its narrowing, and refuses when it cannot;
+      // the scripted database answers it (a Connector under the root Account, not an appointed Main).
+      if (/WITH RECURSIVE chain/.test(text) && params?.[0] === CONNECTOR) {
+        return { rows: [
+          { id: CONNECTOR, kind: 'service', role: null, status: 'active', parent_principal_id: ROOT, bound_task_id: null, legacy_identity: false, own_expression: { scopes: 'parent', objects: 'parent' }, owner_control_account_id: null, live_credential_count: 1, depth: 0 },
+          { id: ROOT, kind: 'human', role: 'admin', status: 'active', parent_principal_id: null, bound_task_id: null, legacy_identity: false, own_expression: null, owner_control_account_id: null, live_credential_count: 0, depth: 1 },
+        ] };
+      }
       return null;
     });
     const { status, json } = await call('POST', `/principals/${CONNECTOR}/credentials`, { scopes: ['tasks:read'] });

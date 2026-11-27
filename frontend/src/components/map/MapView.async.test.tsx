@@ -16,6 +16,12 @@ import retargetFixture from './__fixtures__/retarget.graph.json';
 import { ThemeProvider } from '../../contexts/ThemeContext';
 import { preferencesCacheKey } from '../../utils/theme';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 vi.mock('./mapGraphApi', () => ({ fetchMapGraph: vi.fn() }));
 const socket = vi.hoisted(() => ({ handlers: new Map<string, (value: unknown) => void>(),
   subscribe: (name: string, fn: (value: unknown) => void) => { socket.handlers.set(name, fn); return () => socket.handlers.delete(name); } }));
@@ -102,6 +108,12 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); clients.splice(0).forEach(c => c.clear()); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+// The two retarget tests run the layout and route workers' REAL computation on the
+// test thread (computeMapPlane/computeMapRoutes over four recorded cohorts), and the
+// first of them also pays this file's cold first render. That is CPU work with no
+// clock in it, so on a loaded runner it outgrows vitest's 5 s default without being
+// stuck. The budget is per test and bounded: a real hang still fails at 30 s.
+const LAYOUT_HEAVY_TIMEOUT_MS = 30_000;
 const motionOwner = '717413de-f888-4502-9808-bee3e97c2d71';
 const motionPill = `pill:battery-all-report-0:${motionOwner}`;
 function recorded(cohort: keyof typeof retargetFixture): MapGraphResponse {
@@ -121,7 +133,7 @@ test('retarget isolation: accepted replacements retain owner and pill when culli
   const owner=document.querySelector(`[data-task="${motionOwner}"]`),pill=document.querySelector(`[data-map-motion-id="${motionPill}"]`);
   expect(owner).not.toBeNull();expect(pill).not.toBeNull();
   for(const cohort of ['arrival','archive','retarget'] as const){await replaceAdmittedGraph(cohort);await settle();expect(document.querySelector(`[data-task="${motionOwner}"]`)).toBe(owner);expect(document.querySelector(`[data-map-motion-id="${motionPill}"]`)).toBe(pill);}
-});
+}, LAYOUT_HEAVY_TIMEOUT_MS);
 test('retarget isolation: recorded replacements retain DOM under the test viewport without refetch', async () => {
   canvasWidth = 3840; fetcher.mockResolvedValue(recorded('live'));
   sessionStorage.setItem('relayhall_map_view_v2', JSON.stringify({ organization:'organic',altitude:'task',scale:1.25423,offsetX:151.199,offsetY:-518.829 }));
@@ -130,7 +142,7 @@ test('retarget isolation: recorded replacements retain DOM under the test viewpo
   for(const cohort of ['arrival','archive','retarget'] as const){await replaceAdmittedGraph(cohort);await settle();}
   // Direct replacements isolate layout from authority/read lifecycle.
   expect(document.querySelector(`[data-task="${motionOwner}"]`)).toBe(owner);
-});
+}, LAYOUT_HEAVY_TIMEOUT_MS);
 // Owner deferred Organic; its archive-motion contract is retained for reactivation.
 test.skip('recorded destination outside cull margin retains committed task and pill during retarget', async () => {
   canvasWidth=3840;recordedDestination=1894;fetcher.mockResolvedValue(recorded('arrival'));
@@ -185,6 +197,26 @@ test('route worker keeps current relationships visibly pending then adopts exact
   const expected = computeMapRoutes(latest.sent.at(-1)!.input).map(row => row.route.d);
   const paths = [...document.querySelectorAll('path[data-route-state]')].map(path => path.getAttribute('d'));
   expect(paths.sort()).toEqual(expected.sort());
+});
+
+test('a live update keeps every connection drawn: no pending ink, no "Calculating connections…", same paths, no re-route (E804)', async () => {
+  await mount(); await settle();
+  const before = [...document.querySelectorAll('path.map-edge[data-route-state]')];
+  expect(before.length).toBeGreaterThan(0);
+  expect(before.every(path => path.getAttribute('data-route-state') !== 'pending')).toBe(true);
+  const sent = routePorts.reduce((total, port) => total + port.sent.length, 0);
+  act(() => socket.handlers.get('task.updated')?.({ task: { ...source().nodes[0], title: 'Edited live',
+    subtasks: [{ id: 's1', text: 'One', status: 'completed' }, { id: 's2', text: 'Two', status: 'in-progress' }] } }));
+  await waitFor(() => expect(document.querySelector('[data-task="a"]')?.textContent).toContain('Edited live'));
+  expect(document.querySelector('[data-route-state="pending"]')).toBeNull();
+  expect(screen.queryByText('Calculating connections…')).toBeNull();
+  expect(document.querySelectorAll('path.map-edge[data-route-state]')).toHaveLength(before.length);
+  await settle();
+  const after = [...document.querySelectorAll('path.map-edge[data-route-state]')];
+  expect(after).toHaveLength(before.length);
+  after.forEach((path, index) => expect(path).toBe(before[index]));
+  expect(document.querySelector('[data-route-state="pending"]')).toBeNull();
+  expect(routePorts.reduce((total, port) => total + port.sent.length, 0)).toBe(sent);
 });
 
 test('route error has explicit retry and does not silently drop pending connections', async () => {

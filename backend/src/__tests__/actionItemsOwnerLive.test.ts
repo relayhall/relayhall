@@ -14,20 +14,30 @@
  *       cannot read and a Skill review whose Skill it cannot read are kind, id,
  *       wait and link only, checked against the objects' own point routes (the
  *       outside anchor), a Decision keeps its approval's kind and requester only
- *       where the caller's own approval point read answers 200, and the queue
- *       never widens what any caller reads;
+ *       where the caller's own approval point read answers 200, a connector
+ *       hold is a Decision only on a login session that opens it at the hold's
+ *       own point route and never on a bearer's queue, and the queue never
+ *       widens what any caller reads;
  *   (4) one source: the owner queue equals the Account's own Action Center list
  *       item for item, a caller with no owning Account gets exactly its own
  *       plain list, and the caps are the Action Center's;
  *   (5) read only: no seen mark, no decision, no write by any caller or route,
  *       and the route ceiling (tasks:read) refuses a blind credential;
- *   (6) the MCP tool and the CLI print what the service answered.
+ *   (6) the MCP tool and the CLI print what the service answered;
+ *   (7) a Skill review's link (Skills as full pages, design section 3.3, rule
+ *       B1): the Version page only where the item, as it leaves the merge,
+ *       still carries the Version's number in its detail; every other Skill
+ *       item keeps the list link, over REST and over the MCP tool.
  *
  * DESTRUCTIVE: writes principals, sessions, projects, tasks, skills, approvals
  * and feed rows. It refuses any deployment database and any non-local host, and
  * FAILS - never skips - without a disposable one. It is SELF-ISOLATING: it
  * asserts only on the principals and rows it creates, so it reads the same on a
  * fresh database and on a full-tier job database that earlier steps filled.
+ * Where a check walks a whole list (an administrator's sees every request and
+ * every hold in force that an earlier step left), each Decision's point route
+ * is read from storage: a connector hold's is its own, never the approval's.
+ * The drill's own hold is released at the end.
  */
 
 /* eslint-disable @typescript-eslint/no-var-requires */
@@ -79,6 +89,9 @@ async function startApp(): Promise<App> {
       principals: require('../services/PrincipalService'),
       actions: require('../services/NotificationActionsService'),
       mcpHttp: require('../mcp/httpRoute'),
+      notificationsRoute: require('../routes/notifications'),
+      identityScopes: require('../utils/identityScopes'),
+      actorRole: require('../utils/taskAutomationRole'),
     };
   });
   const app = modules.express();
@@ -252,6 +265,7 @@ let P_SKILLS_READ: Caller; // P's Connector holding tasks:read and skills:read o
 let P_PROJECTS: Caller; // P's Connector holding tasks:read and projects:read
 let P_BLIND: Caller;    // P's Connector holding neither tasks:read nor anything of the queue
 let X_CONN: Caller;     // X's Connector
+let X_HELD: Caller;     // X's Connector under a connector hold in force
 let Q_CONN: Caller;     // Q's Connector, tasks:read
 let S_CONN: Caller;     // a Connector of a SERVICE Account holding the administrator role
 let AGENT: Caller;      // an Agent under P_CONN
@@ -268,6 +282,7 @@ let TX1: string;        // X's private Task in Review, P the Verifier: P_CONN ca
 let TX2: string;        // X's private Task, stuck, P the shepherd: P_CONN cannot read it
 let D_P: string;        // a Decision about TP
 let D_X: string;        // a Decision about TX1
+let H_X: string;        // a connector hold on X_HELD: a Decision of an administrator's and of X's login session only
 let SKILL: string;      // X's unpublished Skill, submitted for review
 let SKILL_VERSION: string;
 let PROJECT_PV: string; // P's shared Project, named
@@ -287,6 +302,7 @@ beforeAll(async () => {
   P_PROJECTS = await connectorFor(P, ['tasks:read', 'projects:read']);
   P_BLIND = await connectorFor(P, ['principals:read']);
   X_CONN = await connectorFor(X, ['tasks:read', 'tasks:write']);
+  X_HELD = await connectorFor(X, ['tasks:read']);
   Q_CONN = await connectorFor(Q, ['tasks:read']);
 
   PROJECT_PV = await makeProject(P, PROJECT_NAME, 'shared');
@@ -315,6 +331,16 @@ beforeAll(async () => {
 
   D_P = await pendingGrant(P_CONN, P, TP);
   D_X = await pendingGrant(X_CONN, X, TX1);
+  // A connector hold in force on X's own Connector, opened by X's Account. The hub lists a hold in force to an
+  // administrator's login session (every hold) and to the owning Account's (its own), never to a bearer
+  // credential; it has no approvals row, and its point route is the hold's own. Self-isolating: the
+  // longest-waiting Decision, so no earlier step's requests or holds push it past the list's per-kind cap.
+  H_X = String((await pool().query(
+    `INSERT INTO connector_holds (connector_id, account_id, holder_principal_id, holder_kind, reason_code, reason_text, opened_at)
+     VALUES ($1, $2, $2, 'account', 'oq-held', 'Owner queue drill: a hold in force.',
+             LEAST((SELECT min(requested_at) FROM approvals WHERE status = 'pending'),
+                   (SELECT min(opened_at) FROM connector_holds WHERE closed_at IS NULL), now()) - interval '2 minutes')
+     RETURNING id`, [X_HELD.principalId, X.principalId])).rows[0].id);
 
   const skillName = `oq-skill-${tag()}`;
   const skill = await call(X, 'POST', '/skills', { name: skillName, skill_md: skillMd(skillName), description: `${SECRET} draft` });
@@ -349,6 +375,8 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (APP) {
+    // The drill's hold is released, so no later step reads it in force.
+    if (H_X) await pool().query("UPDATE connector_holds SET closed_at = now(), closed_how = 'released' WHERE id = $1 AND closed_at IS NULL", [H_X]);
     await new Promise<void>((resolve) => APP.server.close(() => resolve()));
     await APP.pool.end();
   }
@@ -361,6 +389,14 @@ const EVERY_KEY = (): string[] => [
 
 /** Whether a caller reads this Task at its own point route (the outside anchor). */
 const readsTask = async (who: Caller, id: string): Promise<boolean> => (await call(who, 'GET', `/tasks/${id}`)).status === 200;
+
+/** Every connector hold id, from storage (not from the item): a Decision with no approvals row behind it. */
+const holdIds = async (): Promise<Set<string>> => new Set(
+  (await pool().query('SELECT id::text AS id FROM connector_holds')).rows.map((row: { id: string }) => row.id));
+
+/** Whether a caller opens a Decision at its own point route: a connector hold's, or else the approval's. */
+const opensDecision = async (who: Caller, id: string, holds: Set<string>): Promise<boolean> =>
+  (await call(who, 'GET', holds.has(id) ? `/connector-holds/${id}` : `/approvals/${id}`)).status === 200;
 
 describe('(1) the person\'s own Connector and the Agent under it', () => {
   it('lists every kind waiting on the Account, and the caller\'s own, with the person\'s seen state', async () => {
@@ -539,6 +575,30 @@ describe('(3) a title only where the caller can read the object', () => {
     expect([asPerson.readable, asPerson.reasons, asPerson.detail.approvalKind]).toEqual([true, ['grant'], 'grant']);
   });
 
+  it("a connector hold is a Decision only on a login session that opens it at its own point route, never on a bearer's queue", async () => {
+    const key = `decision:${H_X}`;
+    expect((await holdIds()).has(H_X)).toBe(true);
+    // The administrator's session (every hold) and the owning person's session (its own) list it with its kind,
+    // and both open it at the hold's own point route; neither opens it as an approval.
+    for (const who of [P, X]) {
+      const item = need((await owner(who)).json.items, key);
+      expect([item.readable, item.reasons, item.object.type, item.object.id]).toEqual([true, ['hold'], 'approval', H_X]);
+      expect(`${who.label} opens the hold: ${(await call(who, 'GET', `/connector-holds/${H_X}`)).status}`)
+        .toBe(`${who.label} opens the hold: 200`);
+      expect((await call(who, 'GET', `/approvals/${H_X}`)).status).not.toBe(200);
+    }
+    // Another person's session neither lists it nor opens it.
+    expect(byKey((await owner(Q)).json.items, key)).toBeUndefined();
+    expect((await call(Q, 'GET', `/connector-holds/${H_X}`)).status).toBe(404);
+    // No bearer lists it, stripped or not: the administrator's Connectors, the Agent, the owning person's Connector.
+    for (const who of [P_CONN, P_SKILLS, P_PROJECTS, AGENT, X_CONN, Q_CONN]) {
+      const answer = await owner(who);
+      expect(answer.status).toBe(200);
+      expect(`${who.label} lists the hold: ${byKey(answer.json.items, key) !== undefined}`).toBe(`${who.label} lists the hold: false`);
+      expect(answer.text).not.toContain(H_X);
+    }
+  });
+
   it('a Skill review is readable only where its Skill is: kind and id without skills:read, the name with it', async () => {
     for (const who of [P_CONN, P_SKILLS_READ, AGENT]) {
       const item = need((await owner(who)).json.items, `skill:${SKILL_VERSION}`);
@@ -590,13 +650,16 @@ describe('(3) a title only where the caller can read the object', () => {
 
     // A Decision (Task read and approval read are different reads): readable exactly when its Task reads, and
     // its approval kind (reasons) and requester (detail) are present exactly when the caller's own approval
-    // point route answers 200 - for each caller kind, bearers (the bound Agent among them) and sessions.
+    // point route answers 200 - for each caller kind, bearers (the bound Agent among them) and sessions. The point
+    // route is the approval's, or for a connector hold (no approvals row behind it) the hold's own; which one is read
+    // from storage, never from the item. The Decisions checked include every row an earlier step left in force.
     let opened = 0; let closed = 0; let titled = 0;
-    for (const who of [P_CONN, P_SKILLS, P_SKILLS_READ, P_PROJECTS, AGENT, Q_CONN, P, X]) {
+    const holds = await holdIds();
+    for (const who of [P_CONN, P_SKILLS, P_SKILLS_READ, P_PROJECTS, AGENT, Q_CONN, P, X, Q]) {
       const answer = await owner(who);
       expect(answer.status).toBe(200);
       for (const item of answer.json.items.filter((candidate: any) => candidate.kind === 'decision')) {
-        const opens = (await call(who, 'GET', `/approvals/${item.object.id}`)).status === 200;
+        const opens = await opensDecision(who, item.object.id, holds);
         if (!item.readable) {
           expect(`${who.label} ${item.key}: ${JSON.stringify([item.object.title, item.reasons, item.detail])}`)
             .toBe(`${who.label} ${item.key}: ${JSON.stringify([null, [], {}])}`);
@@ -621,16 +684,34 @@ describe('(4) one source, and the Action Center\'s caps', () => {
   it('the owner queue equals the Account\'s own Action Center list, item for item', async () => {
     const own = (await plain(P)).json;
     const queue = (await owner(P_CONN)).json;
-    // Every item on the person's list is on the queue, with the same kind, since and seen state.
+    const holds = await holdIds();
+    let held = 0;
+    // Every item on the person's list is on the queue, with the same kind, since and seen state - except a
+    // connector hold, which a bearer credential never lists, stripped or not (whose hold it is read from storage).
     for (const item of own.items) {
+      if (item.kind === 'decision' && holds.has(String(item.object.id))) {
+        held += 1;
+        expect(`${item.key} listed: ${byKey(queue.items, item.key) !== undefined}`).toBe(`${item.key} listed: false`);
+        continue;
+      }
       const found = need(queue.items, item.key);
       expect(`${item.key}: ${found !== undefined}`).toBe(`${item.key}: true`);
       expect([found.kind, found.since, found.seen]).toEqual([item.kind, item.since, item.seen]);
       expect(found.object.id).toBe(item.object.id);
-      expect(found.href).toBe(item.href);
+      // A Skill review's link is read from the item as it leaves the merge (design section 3.3): the queue's own
+      // detail decides it, so the person's Version link is not the queue's where the queue dropped the detail.
+      if (item.kind === 'skill') {
+        expect(found.href).toBe(typeof found.detail.version === 'number'
+          ? `/skills/${found.object.id}/versions/${found.detail.version}` : `/skills?skill=${found.object.id}`);
+      } else {
+        expect(found.href).toBe(item.href);
+      }
       // A Decision's reasons are the approval's kind: a bearer's queue does not carry them (its approval read is refused).
       if (found.readable) expect(found.reasons).toEqual(item.kind === 'decision' ? [] : expect.arrayContaining(item.reasons));
     }
+    // Not vacuous: the drill's own hold is on the person's list.
+    expect(byKey(own.items, `decision:${H_X}`)?.reasons).toEqual(['hold']);
+    expect(held).toBeGreaterThan(0);
     // And nothing is on the queue that is on neither list: the extras are the caller's own.
     const ownKeys = new Set(keysOf(own.items));
     const callerOwn = new Set(keysOf((await plain(P_CONN)).json.items));
@@ -650,6 +731,40 @@ describe('(4) one source, and the Action Center\'s caps', () => {
     }
     expect(forPerson.counts).toEqual(plainList.counts);
     expect(forPerson.capped).toEqual(plainList.capped);
+  });
+
+  it('two items in the same millisecond come in the Action Center\'s order on the owner queue (to the microsecond, then the id)', async () => {
+    // Machinery row 2086764: the list orders Verify by since to the microsecond, then id; the owner
+    // path re-sorted by the millisecond, then the key, so two items of one millisecond came back swapped.
+    const M = await sessionFor('microsecond', 'user');
+    const M_CONN = await connectorFor(M, ['tasks:read']);
+    const ids = (await pool().query(`SELECT gen_random_uuid()::text AS id FROM generate_series(1, 4)`))
+      .rows.map((row: any) => String(row.id)).sort();
+    // The HIGHER id waits from the earlier microsecond of one millisecond, so the millisecond-then-key
+    // order is the reverse of the database's; the last two share one microsecond and order by id.
+    const at = ['2026-01-02T03:04:05.678900Z', '2026-01-02T03:04:05.678100Z', '2026-01-02T03:04:06.000000Z', '2026-01-02T03:04:06.000000Z'];
+    const seeded = await pool().query(
+      `INSERT INTO tasks (id, title, description, status, visibility, creator_principal_id, verifier_principal_id, updated_at)
+       SELECT t.id, 'OQ microsecond ' || t.n, 'order fixture', 'review', 'private', $1::uuid, $1::uuid, t.ts
+         FROM unnest($2::uuid[], $3::timestamptz[]) WITH ORDINALITY AS t(id, ts, n)`,
+      [M.principalId, ids, at]);
+    expect(seeded.rowCount).toBe(4);
+    // Not vacuous: the first two share a millisecond and differ in the microsecond.
+    const stamps = new Map<string, bigint>();
+    for (const row of (await pool().query(
+      `SELECT id::text AS id, (EXTRACT(EPOCH FROM updated_at) * 1000000)::bigint::text AS us FROM tasks WHERE id = ANY($1::uuid[])`, [ids])).rows) {
+      stamps.set(String(row.id), BigInt(row.us));
+    }
+    expect(stamps.get(ids[0])! / 1000n).toBe(stamps.get(ids[1])! / 1000n);
+    expect(stamps.get(ids[1])! < stamps.get(ids[0])!).toBe(true);
+    const expected = [ids[1], ids[0], ids[2], ids[3]].map((id) => `verify:${id}`);
+    const centre = (await plain(M)).json;
+    const own = (await owner(M)).json;
+    const queue = (await owner(M_CONN)).json;
+    const verifyKeys = (answer: any): string[] => keysOf(answer.items.filter((item: any) => item.kind === 'verify'));
+    expect(verifyKeys(centre)).toEqual(expected);
+    expect([own.scope, verifyKeys(own)]).toEqual(['own', expected]);
+    expect([queue.scope, verifyKeys(queue)]).toEqual(['owning-account', expected]);
   });
 
   it('the caps are the Action Center\'s: the same 200, oldest first, capped flagged', async () => {
@@ -819,5 +934,119 @@ describe('(6) the MCP tool and the CLI print what the service answered', () => {
     for (const verb of ['decide', 'seen', 'mark-seen']) {
       expect((await cli(P_CONN.token!, ['actions', verb, TV])).code).not.toBe(0);
     }
+  });
+});
+
+describe('(7) a Skill review\'s link: the Version page only where the item still carries the Version', () => {
+  const key = (): string => `skill:${SKILL_VERSION}`;
+  const LIST_LINK = (): string => `/skills?skill=${SKILL}`;
+  const VERSION_LINK = (): string => `/skills/${SKILL}/versions/1`;
+  /** True when nothing in the item names a Version: no `version` field at any depth and no Version address. */
+  const namesNoVersion = (item: unknown): boolean => {
+    const walk = (value: unknown): boolean => {
+      if (Array.isArray(value)) return value.every(walk);
+      if (value && typeof value === 'object') {
+        return Object.entries(value as Record<string, unknown>).every(([name, inner]) => name !== 'version' && walk(inner));
+      }
+      return !(typeof value === 'string' && value.includes('/versions/'));
+    };
+    return walk(item);
+  };
+  /** The tool's concise text for Skill reviews names the list link and no Version address of this Skill. */
+  const conciseKeepsListLink = async (who: Caller): Promise<void> => {
+    const concise = await mcpTool(who.token!, 'relayhall_action_items_list', { kind: 'skill', limit: 50 });
+    expect(concise.isError).toBe(false);
+    expect(`${who.label}: ${concise.text.includes(LIST_LINK())}`).toBe(`${who.label}: true`);
+    expect(`${who.label}: ${concise.text.includes(`/skills/${SKILL}/versions/`)}`).toBe(`${who.label}: false`);
+  };
+
+  it("a Skill review on the caller's own list links its Version page, and its detail names that Version", async () => {
+    // The person's own Action Center and its owner form (a login session has no owning Account: its own list).
+    const forPerson = await owner(P);
+    expect([forPerson.status, forPerson.json.scope]).toEqual([200, 'own']);
+    for (const answer of [await plain(P), forPerson]) {
+      expect(answer.status).toBe(200);
+      const item = need(answer.json.items, key());
+      expect([item.object.id, item.detail.version, item.href]).toEqual([SKILL, 1, VERSION_LINK()]);
+    }
+    // The outside anchor: the Version the link names opens for this caller at its own point route.
+    expect((await call(P, 'GET', `/skills/${SKILL}/versions/1`)).status).toBe(200);
+  });
+
+  it('a Skill review the caller cannot read keeps the list link on REST and on the MCP tool, and names no Version', async () => {
+    for (const who of [P_CONN, P_SKILLS_READ, AGENT]) {
+      // The outside anchor: the caller's own point read of the Skill refuses.
+      expect(`${who.label} reads the Skill: ${(await call(who, 'GET', `/skills/${SKILL}`)).status === 200}`)
+        .toBe(`${who.label} reads the Skill: false`);
+      const rest = need((await owner(who)).json.items, key());
+      expect([rest.href, rest.detail]).toEqual([LIST_LINK(), {}]);
+      expect(`${who.label} REST: ${namesNoVersion(rest)}`).toBe(`${who.label} REST: true`);
+      const viaTool = need(await mcpItems(who.token!, { kind: 'skill' }), key());
+      expect([viaTool.href, viaTool.detail]).toEqual([LIST_LINK(), {}]);
+      expect(`${who.label} MCP: ${namesNoVersion(viaTool)}`).toBe(`${who.label} MCP: true`);
+      await conciseKeepsListLink(who);
+    }
+  });
+
+  it('a Skill review the caller reads but whose detail is dropped keeps the list link on REST and on the MCP tool', async () => {
+    // The outside anchor: this caller reads the Skill at its own point route; the merge still drops the review's detail.
+    expect((await call(P_SKILLS, 'GET', `/skills/${SKILL}`)).status).toBe(200);
+    const rest = need((await owner(P_SKILLS)).json.items, key());
+    expect([rest.readable, rest.object.title, rest.detail, rest.href]).toEqual([true, TITLES.skill, {}, LIST_LINK()]);
+    expect(namesNoVersion(rest)).toBe(true);
+    const viaTool = need(await mcpItems(P_SKILLS.token!, { kind: 'skill' }), key());
+    expect([viaTool.readable, viaTool.detail, viaTool.href]).toEqual([true, {}, LIST_LINK()]);
+    expect(namesNoVersion(viaTool)).toBe(true);
+    await conciseKeepsListLink(P_SKILLS);
+  });
+
+  it('an item on both lists links its Version exactly when its final detail carries the number', async () => {
+    // A Skill review is on both lists only where the caller holds one of its own, which only a login session does
+    // (F37), and the route answers a session with its own list alone. So the merge is driven at the service, with
+    // the route's own viewers for P's login session: once as a caller without the Skill read scope (its copy of the
+    // person's item is concealed, and its own copy, detail and all, takes its place), once with it (the person's
+    // item is readable, its detail dropped, and the caller's own copy changes nothing).
+    const route = APP.modules.notificationsRoute;
+    const account = await APP.modules.principals.principalService.getPrincipalByIdStrict(P.principalId);
+    const asSession = {
+      principal: account, userId: account.handle, sessionRole: null, authMethod: 'session',
+      scopes: APP.modules.identityScopes.scopesForRole(APP.modules.actorRole.resolveActorRole({ handle: account.handle, principalRole: account.role })),
+    };
+    const accountViewer = route.actionsViewer(asSession);
+    const withoutSkillRead = route.actionsViewer(asSession);
+    const withSkillRead = route.ownerQueueCaller(asSession);
+    expect(withSkillRead.skillScope).not.toBeNull();
+    const service = APP.modules.actions.notificationActionsService;
+
+    const takesOwnCopy = need((await service.listForOwner(withoutSkillRead, accountViewer)).items, key());
+    expect([takesOwnCopy.waitingOn, takesOwnCopy.readable, takesOwnCopy.detail.version, takesOwnCopy.href])
+      .toEqual(['both', true, 1, VERSION_LINK()]);
+    const dropped = need((await service.listForOwner(withSkillRead, accountViewer)).items, key());
+    expect([dropped.waitingOn, dropped.readable, dropped.detail, dropped.href]).toEqual(['both', true, {}, LIST_LINK()]);
+  });
+
+  it("on every surface a Skill review's link carries a Version exactly when its detail carries that number", async () => {
+    const forms = { version: 0, list: 0 };
+    const check = (label: string, items: any[]): void => {
+      for (const item of items.filter((candidate) => candidate.kind === 'skill')) {
+        const version = item.detail?.version;
+        const expected = typeof version === 'number'
+          ? `/skills/${item.object.id}/versions/${version}` : `/skills?skill=${item.object.id}`;
+        expect(`${label} ${item.key}: ${item.href}`).toBe(`${label} ${item.key}: ${expected}`);
+        if (typeof version === 'number') forms.version += 1; else forms.list += 1;
+      }
+    };
+    for (const who of [P, X, Q]) {
+      check(`${who.label} list`, (await plain(who)).json.items);
+      check(`${who.label} owner`, (await owner(who)).json.items);
+    }
+    for (const who of [P_CONN, P_SKILLS, P_SKILLS_READ, P_PROJECTS, AGENT, Q_CONN]) {
+      check(`${who.label} list`, (await plain(who)).json.items);
+      check(`${who.label} owner`, (await owner(who)).json.items);
+      check(`${who.label} MCP`, await mcpItems(who.token!, { kind: 'skill' }));
+    }
+    // Not vacuous: both forms occurred.
+    expect(forms.version).toBeGreaterThan(0);
+    expect(forms.list).toBeGreaterThan(0);
   });
 });

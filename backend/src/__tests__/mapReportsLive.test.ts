@@ -126,7 +126,9 @@ describe('(N) the Map\'s per-task Report count is the server\'s readable set, pe
   const sealedTitles: string[] = [];
 
   /** A Report written through the production route, then given the visibility under test. */
-  async function linkedReport(taskId: string, visibility: 'default' | 'private'): Promise<string> {
+  // Migration 206 (amendment E1006, Part 2) stores `default` as `private`; the open
+  // Reports here are written `shared`, the label that still opens them to Bob.
+  async function linkedReport(taskId: string, visibility: 'shared' | 'private'): Promise<string> {
     const title = `mr ${visibility} evidence ${tag()}`;
     const created = await call(alice, 'POST', '/reports', { title, content: `body of ${title}`, task_ids: [taskId] });
     expect(`create ${visibility}: ${created.status}`).toMatch(/^create \w+: 20[01]$/);
@@ -150,7 +152,7 @@ describe('(N) the Map\'s per-task Report count is the server\'s readable set, pe
        VALUES ($1, $2, $3, 'todo', 'shared') RETURNING id`, [title, projectId, alice.principalId])).rows[0].id);
     TASK = await task(`mr cited ${tag()}`);
     QUIET_TASK = await task(`mr quiet ${tag()}`);
-    for (let index = 0; index < 3; index += 1) open.push(await linkedReport(TASK, 'default'));
+    for (let index = 0; index < 3; index += 1) open.push(await linkedReport(TASK, 'shared'));
     for (let index = 0; index < 2; index += 1) sealed.push(await linkedReport(TASK, 'private'));
   });
 
@@ -210,11 +212,58 @@ describe('(N) the Map\'s per-task Report count is the server\'s readable set, pe
   });
 
   it('a Report Bob gains access to joins his count; one Alice loses stays out of hers', async () => {
-    await pool.query("UPDATE reports SET visibility = 'default' WHERE id = $1", [sealed[0]]);
+    await pool.query("UPDATE reports SET visibility = 'shared' WHERE id = $1", [sealed[0]]);
     expect(countsByTask((await graphOf(bob)).reports).get(TASK)).toBe(4);
     await pool.query('UPDATE reports SET deleted_at = now() WHERE id = $1', [open[0]]);
     expect(countsByTask((await graphOf(alice)).reports).get(TASK)).toBe(4);
     expect(countsByTask((await graphOf(bob)).reports).get(TASK)).toBe(3);
+  });
+});
+
+describe('(S) the Map card\'s Subtask bar counts every stored Subtask by state (E795)', () => {
+  let erin: Caller;
+  let projectName: string;
+  let TASK: string;
+  // Every state the subtasks CHECK admits, read from the database itself, so a
+  // new state is counted here without a list to keep in step.
+  let states: string[] = [];
+
+  beforeAll(async () => {
+    erin = await person('erin');
+    projectName = `mr-bar-${tag()}`;
+    const project = await pool.query(
+      `INSERT INTO projects (name, owner_principal_id, visibility) VALUES ($1, $2, 'shared') RETURNING id`,
+      [projectName, erin.principalId]);
+    TASK = String((await pool.query(
+      `INSERT INTO tasks (title, project_id, shepherd_principal_id, status, visibility)
+       VALUES ($1, $2, $3, 'todo', 'shared') RETURNING id`,
+      [`mr bar ${tag()}`, String(project.rows[0].id), erin.principalId])).rows[0].id);
+    const check = await pool.query(`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+      WHERE conname = 'subtasks_status_check'`);
+    states = [...String(check.rows[0].def).matchAll(/'([a-z-]+)'/g)].map((match) => match[1]);
+    // One Subtask in each state, and a second in the first, so no two counts are equal.
+    const rows = [...states, states[0]];
+    for (const [index, status] of rows.entries()) {
+      await pool.query('INSERT INTO subtasks (task_id, index, title, status) VALUES ($1, $2, $3, $4)',
+        [TASK, index, `mr step ${index}`, status]);
+    }
+  });
+
+  it('the graph\'s per-state counts equal the Task\'s own Subtasks, read point by point', async () => {
+    expect(states.length).toBeGreaterThanOrEqual(6);
+    const graph = await call(erin, 'GET', `/tasks/graph?lod=task&statuses=todo&projects=${encodeURIComponent(projectName)}`);
+    expect(graph.status).toBe(200);
+    const progress = graph.json.nodes.find((node: any) => node.id === TASK).progress;
+    // The outside anchor: the Task's point read lists its Subtasks.
+    const point = await call(erin, 'GET', `/tasks/${TASK}`);
+    expect(point.status).toBe(200);
+    const subtasks: Array<{ status: string }> = point.json.task?.subtasks ?? point.json.subtasks;
+    const expected: Record<string, number> = {};
+    for (const subtask of subtasks) expected[subtask.status] = (expected[subtask.status] ?? 0) + 1;
+    expect(subtasks.length).toBe(states.length + 1);
+    expect(progress.byStatus).toEqual(expected);
+    expect(progress.total).toBe(subtasks.length);
+    expect(progress.done).toBe((expected.completed ?? 0) + (expected.skipped ?? 0));
   });
 });
 

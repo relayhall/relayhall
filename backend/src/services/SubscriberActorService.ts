@@ -49,7 +49,6 @@ import type { Pool } from 'pg';
 import { pool as defaultPool } from '../db/connection';
 import type { AuthorizationActor } from './AuthorizationService';
 import { delegationService } from './DelegationService';
-import { scopesForRole } from '../utils/identityScopes';
 import { connectorRegistryPredicateSql } from '../utils/connectorRegistry';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import {
@@ -89,6 +88,8 @@ interface SubscriberRow {
   credential_id: string | null;
   credential_principal_id: string | null;
   credential_scopes: unknown;
+  credential_narrowed_scopes?: unknown;
+  credential_metadata?: unknown;
   credential_type: string | null;
   credential_key_id: string | null;
   credential_secret_hash: string | null;
@@ -110,6 +111,8 @@ const SUBSCRIBER_SELECT = `
          c.id AS credential_id,
          c.principal_id AS credential_principal_id,
          c.scopes AS credential_scopes,
+         c.narrowed_scopes AS credential_narrowed_scopes,
+         c.metadata AS credential_metadata,
          c.credential_type AS credential_type,
          -- The ROW, not a boolean: usability means addressable by key id AND
          -- a digest a presented token could match (review r3, B3).
@@ -255,8 +258,15 @@ export class SubscriberActorService {
     if (!chain?.alive) return { ok: false, refusal: 'SUBSCRIBER_CHAIN_DEAD' };
 
     const account = chain.links[chain.links.length - 1];
-    const accountScopes = scopesForRole(account.role);
-    const effective = delegationService.effectiveScopes(chain, credentialScopes, accountScopes);
+    const effective = delegationService.scopesInForce(
+      chain,
+      {
+        scopes: credentialScopes,
+        narrowedScopes: SubscriberActorService.readScopes(row.credential_narrowed_scopes),
+        metadata: row.credential_metadata,
+      },
+      account.role,
+    ).scopes;
 
     return {
       ok: true,

@@ -2,6 +2,8 @@
 // Card b595b3b0: the board reads task activity for the cards it shows, in one
 // bounded batch, and only those; card rendering is stubbed to expose what each
 // column receives. Card 30d198df (2): of those, only the In Progress cards.
+// Owner answer Q2 A: the board reads agent writes (contract v2), not the
+// Assignee heartbeat, which stays on Task details.
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
@@ -23,9 +25,9 @@ vi.mock('../hooks/usePrincipals', () => ({
   useMyPrincipal: () => ({ me: { id: 'viewer' } }),
 }));
 vi.mock('../components/tasks/TaskColumn', () => ({
-  TaskColumn: ({ status, tasks, taskActivity }: { status: string; tasks: Array<{ id: string; title: string }>; taskActivity?: Map<string, { state: string }> }) => (
+  TaskColumn: ({ status, tasks, agentWrites }: { status: string; tasks: Array<{ id: string; title: string }>; agentWrites?: Map<string, { state: string }> }) => (
     <section data-status={status}>
-      {tasks.map(task => <p key={task.id}>{`${task.title}: ${taskActivity?.get(task.id)?.state ?? 'none'}`}</p>)}
+      {tasks.map(task => <p key={task.id}>{`${task.title}: ${agentWrites?.get(task.id)?.state ?? 'unread'}`}</p>)}
     </section>
   ),
 }));
@@ -44,6 +46,7 @@ const TASKS: Record<string, Array<{ id: string; title: string; status: string }>
 const columns = () => Object.fromEntries(ALL_STATUSES.map(status => [status,
   { items: TASKS[status], total: TASKS[status].length, offset: 0, limit: 6, hasMore: false }]));
 let activityCalls: string[][] = [];
+let heartbeatCalls = 0;
 
 const flush = async () => {
   await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
@@ -65,18 +68,20 @@ beforeEach(() => {
   vi.useFakeTimers();
   localStorage.clear();
   activityCalls = [];
+  heartbeatCalls = 0;
   Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
   Object.defineProperty(document, 'hidden', { configurable: true, value: false });
   vi.mocked(authenticatedFetch).mockImplementation(async input => {
     const url = String(input);
-    if (url.includes('/tasks/activity?ids=')) {
+    if (url.includes('/tasks/activity?ids=')) { heartbeatCalls += 1; throw new Error('the board must not read the heartbeat'); }
+    if (url.includes('/tasks/agent-writes?ids=')) {
       const ids = url.split('ids=')[1].split(',');
       activityCalls.push(ids);
       const now = Date.now();
       return new Response(JSON.stringify({ success: true, observedAt: new Date(now).toISOString(), staleAfterMs: 540000,
-        activity: ids.map(taskId => taskId === uuid(3)
-          ? { taskId, state: 'active', kind: 'heartbeat', receivedAt: new Date(now - 1000).toISOString() }
-          : { taskId, state: 'unknown', kind: null, receivedAt: null }) }));
+        writes: ids.map(taskId => taskId === uuid(3)
+          ? { taskId, state: 'active', at: new Date(now - 1000).toISOString(), by: { kind: 'connector', label: 'Relay' } }
+          : { taskId, state: 'none', at: null, by: null }) }));
     }
     if (url.includes('/tasks/filter-options')) return new Response(JSON.stringify({ success: true, tags: [], projects: [] }));
     if (url.includes('/tasks/board?')) return new Response(JSON.stringify({ success: true, columns: columns() }));
@@ -98,9 +103,10 @@ test('the board reads activity for its visible In Progress cards in one batch an
   // visible cards outside In Progress (todo, review) are not read either.
   expect([...activityCalls[0]].sort()).toEqual([uuid(3), uuid(4)]);
   expect(screen.getByText('Working: active')).toBeInTheDocument();
-  expect(screen.getByText('Quiet: unknown')).toBeInTheDocument();
-  expect(screen.getByText('Planned: none')).toBeInTheDocument();
-  expect(screen.getByText('Reviewing: none')).toBeInTheDocument();
+  expect(screen.getByText('Quiet: none')).toBeInTheDocument();
+  expect(screen.getByText('Planned: unread')).toBeInTheDocument();
+  expect(screen.getByText('Reviewing: unread')).toBeInTheDocument();
+  expect(heartbeatCalls).toBe(0);
 });
 
 test('one timed refresh for the whole board, not one poller per card', async () => {
@@ -126,7 +132,7 @@ test('at narrow width only the open column\'s In Progress cards are read', async
   expect([...activityCalls[0]].sort()).toEqual([uuid(3), uuid(4)]);
 });
 
-test('a hidden tab makes no activity request until it is visible again', async () => {
+test('a hidden tab makes no agent-writes request until it is visible again', async () => {
   Object.defineProperty(document, 'hidden', { configurable: true, value: true });
   await renderBoard();
   await act(async () => { vi.advanceTimersByTime(120_000); });

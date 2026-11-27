@@ -112,9 +112,10 @@ import { logCaughtWarning } from '../utils/secretSafeLog';
 import { VERSION_RE } from '../utils/telemetryEnvelopeValidator';
 import { RELAYHALL_VERSION } from '../version';
 import {
-  buildMcpActionRow, mcpActionLog, mcpActionTarget,
+  buildMcpActionRow, mcpActionIsBoardWrite, mcpActionLog, mcpActionTarget,
   type McpActionErrorCode, type McpActionRow,
 } from './McpActionLog';
+import { SessionTaskLinkService, sessionTaskLinkService } from './SessionTaskLinkService';
 
 /** The fixed, server-written product key every MCP-derived row carries. */
 export const MCP_SESSION_SOURCE_PRODUCT = 'mcp';
@@ -210,6 +211,12 @@ export interface McpCallOutcome {
   errorCode: McpActionErrorCode | null;
   /** The handler's duration in milliseconds. */
   durationMs: number;
+  /**
+   * Board writes the call made, as `callBoard` counted them on the call's own
+   * context (card 62fc7bef): 2xx non-GET requests that were not dry runs.
+   * Absent counts as none.
+   */
+  boardWrites?: number;
 }
 
 /** The handle `tools/call` holds across one tool execution. */
@@ -240,6 +247,22 @@ export interface McpSessionTelemetryDeps {
   clock: () => Date;
   /** Queue one action-log row. Synchronous and fire-and-forget (`McpActionLog.enqueue`). */
   action: (row: McpActionRow | null) => void;
+  /**
+   * Link the session to a Task (telemetry design v3 section 4.1, source 1;
+   * migration 201). Fire-and-forget like `action`: it never changes the
+   * tool's result and a failure is a warning.
+   */
+  link: (input: McpTaskLinkInput) => Promise<void>;
+}
+
+/** One session-to-Task link the MCP door writes. Server-known values only. */
+export interface McpTaskLinkInput {
+  binding: Pick<TelemetryPrincipalBinding, 'accountId' | 'connectorId' | 'agentId'>;
+  sourceProduct: string;
+  sessionRef: string;
+  taskId: string;
+  write: boolean;
+  observedAt: Date;
 }
 
 const productionDeps = (): McpSessionTelemetryDeps => ({
@@ -250,6 +273,8 @@ const productionDeps = (): McpSessionTelemetryDeps => ({
   epoch: (credentialId) => readBootstrapEpoch(credentialId),
   clock: () => new Date(),
   action: (row) => { void mcpActionLog.enqueue(row); },
+  link: (input) => sessionTaskLinkService.linkMcp(input)
+    .catch((err) => { logCaughtWarning('[McpSessionTelemetry] session-task link write failed:', err); }),
 });
 
 /** The session seed: the credential plus the epoch it bootstrapped. Never stored raw. */
@@ -311,6 +336,13 @@ export class McpSessionTelemetry {
 
   constructor(deps: Partial<McpSessionTelemetryDeps> = {}) {
     this.deps = { ...productionDeps(), ...deps };
+    // A caller that supplies its own pool but no link writer gets the link
+    // writer on THAT pool, never the process-wide one.
+    if (deps.pool && !deps.link) {
+      const links = new SessionTaskLinkService(deps.pool as never);
+      this.deps.link = (input) => links.linkMcp(input)
+        .catch((err) => { logCaughtWarning('[McpSessionTelemetry] session-task link write failed:', err); });
+    }
   }
 
   /**
@@ -354,7 +386,10 @@ export class McpSessionTelemetry {
           const subject = bound === undefined ? await this.bind(resolveCaller) : bound;
           if (!subject) return;
           const session = await this.record(subject, toolName, args, isBootstrap, prior, succeeded);
-          if (session && outcome) this.logAction(subject, session, toolName, args, outcome);
+          if (session && outcome) {
+            this.logAction(subject, session, toolName, args, outcome);
+            await this.linkTask(subject, session, toolName, args, outcome);
+          }
         } catch (err) {
           this.warn('[McpSessionTelemetry] observation failed:', err);
         }
@@ -450,7 +485,37 @@ export class McpSessionTelemetry {
       errorCode: outcome.errorCode,
       durationMs: outcome.durationMs,
       observedAt: this.deps.clock(),
+      // Card 62fc7bef: a change tool that made a real board write.
+      boardWrite: mcpActionIsBoardWrite(toolName, outcome.boardWrites ?? 0),
     }));
+  }
+
+  /**
+   * Telemetry design v3 section 4.1, source 1 (migration 201): a SUCCESSFUL
+   * call whose allowlisted target is a Task links this session to it. Success
+   * is the board's own answer — the router authorized the call — so a refused
+   * or concealed Task never links; the target is the same allowlisted argument
+   * the action log records, never any other part of `args`. AWAITED inside
+   * `settle` (one bounded upsert), so no write outlives the call it belongs to;
+   * a failure is a warning and never changes the tool's result.
+   */
+  private async linkTask(
+    subject: Bound, epoch: Pick<BootstrapEpoch, 'bootstrappedAt'>, toolName: string, args: Record<string, unknown>,
+    outcome: McpCallOutcome,
+  ): Promise<void> {
+    const target = mcpActionTarget(toolName, args);
+    if (!target || target.type !== 'task' || outcome.errorCode !== null) return;
+    const sessionRef = telemetrySessionReference(
+      MCP_SESSION_SOURCE_PRODUCT, { conversation_id: mcpSessionSeed(subject.caller.credentialId, epoch) });
+    if (!sessionRef) return;
+    await this.deps.link({
+      binding: subject.binding,
+      sourceProduct: MCP_SESSION_SOURCE_PRODUCT,
+      sessionRef,
+      taskId: target.id,
+      write: mcpActionIsBoardWrite(toolName, outcome.boardWrites ?? 0),
+      observedAt: this.deps.clock(),
+    });
   }
 
   private async write(

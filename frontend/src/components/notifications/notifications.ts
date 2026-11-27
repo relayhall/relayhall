@@ -184,6 +184,10 @@ const STUCK_REASONS: Record<string, string> = {
 export function actionReason(item: ActionItem): string {
   switch (item.kind) {
     case 'decision': {
+      if (text(item.detail.approvalKind) === 'lifecycle-stale') {
+        const refusal = text(item.detail.lastRefusalReason);
+        return `Lifecycle snapshot stale (> 45s without renewal${refusal ? `; last refusal: ${refusal}` : ''}); clears automatically on next good renewal`;
+      }
       const kind = approvalKindLabel(text(item.detail.approvalKind) ?? 'agent-mint');
       const requester = text(item.detail.requesterHandle);
       return requester ? `${kind} from ${requester} waits for your decision` : `${kind} waits for your decision`;

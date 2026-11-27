@@ -271,9 +271,22 @@ export class PluginSettingsService {
   }
 
   /** Administrators: set the availability state, optionally clearing every Account's choice (N14). */
-  async putPolicy(input: { plugin: LoadedPlugin; availability: unknown; clearChoices: unknown; expected: number;
-    actor: AuditActor; principalId: string; stepUpToken: unknown }):
-    Promise<{ name: string; state: PluginAvailabilityState; revision: number; clearedChoices: number }> {
+  async putPolicy(
+    input: {
+      plugin: LoadedPlugin;
+      availability: unknown;
+      clearChoices: unknown;
+      expected: number;
+      actor: AuditActor;
+      principalId: string;
+      stepUpToken: unknown;
+    },
+    within?: {
+      client: PoolClient;
+      stepUp: { tokenId: string; method: string };
+      ledger: Record<string, unknown>;
+    },
+  ): Promise<{ name: string; state: PluginAvailabilityState; revision: number; clearedChoices: number }> {
     if (!PLUGIN_AVAILABILITY_STATES.includes(input.availability as PluginAvailabilityState)) {
       throw new PluginSettingsError(400, 'PLUGIN_POLICY_INVALID', 'availability must be required, default_on, available or disabled', 'availability');
     }
@@ -282,11 +295,11 @@ export class PluginSettingsService {
     }
     const state = input.availability as PluginAvailabilityState;
     const name = input.plugin.name;
-    return inTransaction(async (client) => {
+    const run = async (client: PoolClient) => {
       const current = await client.query('SELECT availability, version FROM plugin_policies WHERE plugin_name = $1 FOR UPDATE', [name]);
       checkRevision(input.expected, current.rows[0] ? Number(current.rows[0].version) : 0);
       const previous = current.rows[0] ? asState(current.rows[0].availability) : DEFAULT_PLUGIN_AVAILABILITY;
-      const stepUp = await burnStepUp(client, { stepUpToken: input.stepUpToken, principalId: input.principalId, plugin: name });
+      const stepUp = within ? within.stepUp : await burnStepUp(client, { stepUpToken: input.stepUpToken, principalId: input.principalId, plugin: name });
       const written = current.rows[0]
         ? await client.query(
           `UPDATE plugin_policies SET availability = $2, version = version + 1, updated_at = now()
@@ -305,26 +318,41 @@ export class PluginSettingsService {
           keys: ['availability'], previous, availability: state, revision,
           clearChoices: input.clearChoices === true, clearedChoices: cleared,
           stepUpTokenId: stepUp.tokenId, stepUpMethod: stepUp.method,
+          ...(within?.ledger ?? {}),
         },
       }, client);
       return { name, state, revision, clearedChoices: cleared };
-    });
+    };
+    return within ? run(within.client) : inTransaction(run);
   }
 
   /** Administrators: replace the deployment values and the lock list. */
-  async putDeployment(input: { plugin: LoadedPlugin; values: unknown; lockedKeys: unknown; expected: number;
-    actor: AuditActor; principalId: string; stepUpToken: unknown }):
-    Promise<{ name: string; revision: number; changedKeys: string[]; lockedKeys: string[] }> {
+  async putDeployment(
+    input: {
+      plugin: LoadedPlugin;
+      values: unknown;
+      lockedKeys: unknown;
+      expected: number;
+      actor: AuditActor;
+      principalId: string;
+      stepUpToken: unknown;
+    },
+    within?: {
+      client: PoolClient;
+      stepUp: { tokenId: string; method: string };
+      ledger: Record<string, unknown>;
+    },
+  ): Promise<{ name: string; revision: number; changedKeys: string[]; lockedKeys: string[] }> {
     const name = input.plugin.name;
     const schema = pluginSettingsSchemaOf(input.plugin);
     const values = validateSettingsValues(schema, input.values, 'deployment');
     const locked = validateLockedKeys(schema, input.lockedKeys);
-    return inTransaction(async (client) => {
+    const run = async (client: PoolClient) => {
       const current = await client.query(
         `SELECT settings_values, locked_keys, version FROM plugin_settings
           WHERE plugin_name = $1 AND layer = 'deployment' FOR UPDATE`, [name]);
       checkRevision(input.expected, current.rows[0] ? Number(current.rows[0].version) : 0);
-      const stepUp = await burnStepUp(client, { stepUpToken: input.stepUpToken, principalId: input.principalId, plugin: name });
+      const stepUp = within ? within.stepUp : await burnStepUp(client, { stepUpToken: input.stepUpToken, principalId: input.principalId, plugin: name });
       const before: Record<string, unknown> = current.rows[0]?.settings_values ?? {};
       const lockedBefore: string[] = current.rows[0]?.locked_keys ?? [];
       const written = current.rows[0]
@@ -344,10 +372,12 @@ export class PluginSettingsService {
         metadata: {
           keys, locked: locked.filter(key => !lockedBefore.includes(key)), unlocked: lockedBefore.filter(key => !locked.includes(key)),
           revision, stepUpTokenId: stepUp.tokenId, stepUpMethod: stepUp.method,
+          ...(within?.ledger ?? {}),
         },
       }, client);
       return { name, revision, changedKeys: keys, lockedKeys: locked };
-    });
+    };
+    return within ? run(within.client) : inTransaction(run);
   }
 
   /**
@@ -356,15 +386,21 @@ export class PluginSettingsService {
    * deployment row and from every Account's row, with stale locks. Nothing a
    * current schema still accepts is touched.
    */
-  async cleanup(input: { plugin: LoadedPlugin; actor: AuditActor; principalId: string; stepUpToken: unknown }):
-    Promise<{ name: string; rowsChanged: number; keysRemoved: string[] }> {
+  async cleanup(
+    input: { plugin: LoadedPlugin; actor: AuditActor; principalId: string; stepUpToken: unknown },
+    within?: {
+      client: PoolClient;
+      stepUp: { tokenId: string; method: string };
+      ledger: Record<string, unknown>;
+    },
+  ): Promise<{ name: string; rowsChanged: number; keysRemoved: string[] }> {
     const name = input.plugin.name;
     const schema = pluginSettingsSchemaOf(input.plugin);
-    return inTransaction(async (client) => {
+    const run = async (client: PoolClient) => {
       const rows = await client.query(
         `SELECT layer, account_principal_id, settings_values, locked_keys FROM plugin_settings
           WHERE plugin_name = $1 ORDER BY layer, account_principal_id FOR UPDATE`, [name]);
-      const stepUp = await burnStepUp(client, { stepUpToken: input.stepUpToken, principalId: input.principalId, plugin: name });
+      const stepUp = within ? within.stepUp : await burnStepUp(client, { stepUpToken: input.stepUpToken, principalId: input.principalId, plugin: name });
       const removed = new Set<string>();
       let changed = 0;
       for (const row of rows.rows) {
@@ -386,10 +422,17 @@ export class PluginSettingsService {
       const keysRemoved = [...removed].sort();
       await auditService.record({
         action: PLUGIN_AUDIT_ACTIONS.cleanup, actor: input.actor, resourceType: PLUGIN_AUDIT_RESOURCE_TYPE, resourceId: name,
-        metadata: { keys: keysRemoved, rowsChanged: changed, stepUpTokenId: stepUp.tokenId, stepUpMethod: stepUp.method },
+        metadata: {
+          keys: keysRemoved,
+          rowsChanged: changed,
+          stepUpTokenId: stepUp.tokenId,
+          stepUpMethod: stepUp.method,
+          ...(within?.ledger ?? {}),
+        },
       }, client);
       return { name, rowsChanged: changed, keysRemoved };
-    });
+    };
+    return within ? run(within.client) : inTransaction(run);
   }
 
   /** How many Account rows of a plugin hold values the current schema no longer accepts. */

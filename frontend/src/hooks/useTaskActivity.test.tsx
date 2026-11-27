@@ -58,6 +58,19 @@ test('hidden pages cancel and pause; resume fetches; offline clears to unavailab
   await settle(); expect(hook.result.current.get(id)).toEqual({ state: 'unavailable', receivedAt: null });
 });
 
+// The board reads agent writes now (owner answer Q2 A); Task details still
+// reads this hook, so the hidden-tab pause is held here, at the hook.
+test('a hidden tab makes no activity request until it is visible again', async () => {
+  vi.mocked(authenticatedFetch).mockResolvedValue(response(body()));
+  Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+  const hook = renderHook(() => useTaskActivity([task], 'viewer'));
+  await act(async () => { vi.advanceTimersByTime(120000); });
+  expect(authenticatedFetch).not.toHaveBeenCalled();
+  act(() => { Object.defineProperty(document, 'hidden', { configurable: true, value: false }); document.dispatchEvent(new Event('visibilitychange')); });
+  await settle(); expect(hook.result.current.get(id)?.state).toBe('active');
+  expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+});
+
 test('unmount aborts; a changed viewer never reads previous viewer snapshot', async () => {
   vi.mocked(authenticatedFetch).mockResolvedValue(response(body()));
   const hook = renderHook(({ viewer }) => useTaskActivity([task], viewer), { initialProps: { viewer: 'one' } });

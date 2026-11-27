@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom';
 import { Loader2, RefreshCw, Search, SlidersHorizontal, X } from 'lucide-react';
 import { Button } from '../Button';
-import { Select } from '../ui/Select';
+import { SearchableSelect } from '../ui/SearchableSelect';
 import { SegmentedControl } from '../ui/SegmentedControl';
 import { usePhaseOptions } from '../tasks/PhaseSelect';
 import { usePrincipals } from '../../hooks/usePrincipals';
@@ -220,17 +220,20 @@ export const TimelinePanel: React.FC<{ headPollMs?: number }> = ({ headPollMs = 
   // reader's own text until it is applied (after a pause, or on Enter).
   const [unfolded, setUnfolded] = useState(false);
   const [draft, setDraft] = useState(filters.q ?? '');
+  const prevFilterQRef = useRef(filters.q);
   useEffect(() => {
     // A search changed from outside the box (a chip, Clear filters, a link):
     // the box follows it. The box's own applied text is left as typed.
-    setDraft((typed) => (timelineSearchText(typed) === filters.q ? typed : (filters.q ?? '')));
-  }, [filters.q]);
-  useEffect(() => {
+    if (prevFilterQRef.current !== filters.q) {
+      prevFilterQRef.current = filters.q;
+      setDraft((typed) => (timelineSearchText(typed) === filters.q ? typed : (filters.q ?? '')));
+      return undefined;
+    }
     const next = timelineSearchText(draft);
     if (next === filtersRef.current.q) return undefined;
     const timer = setTimeout(() => setFilters({ q: next }), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [draft, setFilters]);
+  }, [draft, filters.q, setFilters]);
 
   // The first page, again whenever the filters change or a reload is asked for.
   useEffect(() => {
@@ -453,37 +456,51 @@ export const TimelinePanel: React.FC<{ headPollMs?: number }> = ({ headPollMs = 
               <legend>Project and phase</legend>
               <label className="timeline-panel-field">
                 Project
-                <Select value={filters.project ?? ''} onChange={(event) => setFilters({ project: event.target.value || null, phase: null })}>
-                  <option value="">Every project</option>
-                  {!projectKnown && <option value={filters.project!}>The linked project</option>}
-                  {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-                </Select>
+                <SearchableSelect
+                  value={filters.project ?? ''}
+                  searchPlaceholder="Search projects…"
+                  options={[
+                    { value: '', label: 'Every project' },
+                    ...(!projectKnown ? [{ value: filters.project!, label: 'The linked project' }] : []),
+                    ...projects.map((project) => ({ value: project.id, label: project.name })),
+                  ]}
+                  onChange={(nextValue) => setFilters({ project: nextValue || null, phase: null })}
+                />
               </label>
               <label className="timeline-panel-field">
                 Current phase
-                <Select
+                <SearchableSelect
                   value={filters.phase ?? ''}
                   disabled={!filters.project && !filters.phase}
                   title={!filters.project && !filters.phase ? 'Choose a project first' : undefined}
-                  onChange={(event) => setFilters({ phase: event.target.value || null })}
-                >
-                  <option value="">Every phase</option>
-                  {!phaseKnown && <option value={filters.phase!}>The linked phase</option>}
-                  {phases.map((phase) => <option key={phase.id} value={phase.id.toLowerCase()}>{phase.name}</option>)}
-                </Select>
+                  searchPlaceholder="Search phases…"
+                  options={[
+                    { value: '', label: 'Every phase' },
+                    ...(!phaseKnown ? [{ value: filters.phase!, label: 'The linked phase' }] : []),
+                    ...phases.map((phase) => ({ value: phase.id.toLowerCase(), label: phase.name })),
+                  ]}
+                  onChange={(nextValue) => setFilters({ phase: nextValue || null })}
+                />
               </label>
             </fieldset>
             <fieldset className="timeline-panel-group">
               <legend>Person</legend>
               <label className="timeline-panel-field">
                 Person
-                <Select value={filters.person ?? ''} onChange={(event) => setFilters({ person: event.target.value || null })}>
-                  <option value="">Everyone</option>
-                  {!personKnown && <option value={filters.person!}>The linked person</option>}
-                  {sortedPrincipals.map((principal) => (
-                    <option key={principal.id} value={principal.id.toLowerCase()}>{principal.handle}</option>
-                  ))}
-                </Select>
+                <SearchableSelect
+                  value={filters.person ?? ''}
+                  searchPlaceholder="Search people…"
+                  options={[
+                    { value: '', label: 'Everyone' },
+                    ...(!personKnown ? [{ value: filters.person!, label: 'The linked person' }] : []),
+                    ...sortedPrincipals.map((principal) => ({
+                      value: principal.id.toLowerCase(),
+                      label: principal.handle,
+                      keywords: [principal.displayName ?? '', principal.kind ?? ''],
+                    })),
+                  ]}
+                  onChange={(nextValue) => setFilters({ person: nextValue || null })}
+                />
               </label>
             </fieldset>
             <fieldset className="timeline-panel-group">

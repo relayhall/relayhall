@@ -98,6 +98,19 @@ export interface TelemetryPrincipalInput {
   delegationLinks: DelegationActorLink[] | null | undefined;
 }
 
+/**
+ * The Task an Agent presenter is bound to, read from the ACTING link of the
+ * authenticated chain (the link whose principal is the Agent itself), or null.
+ * A Connector presenter (`agentId === null`) is never bound.
+ */
+function boundTaskIdOf(agentId: string | null, links: DelegationActorLink[]): string | null {
+  if (!agentId) return null;
+  const acting = links[0];
+  if (!acting || acting.principalId !== agentId) return null;
+  const bound = acting.boundTaskId;
+  return typeof bound === 'string' && bound.length > 0 ? bound.toLowerCase() : null;
+}
+
 export class TelemetryPrincipalService {
   constructor(private readonly pool: Pool = defaultPool) {}
 
@@ -239,6 +252,11 @@ export class TelemetryPrincipalService {
         connectorId,
         agentId,
         policyTier: policyTier as TelemetryPolicyTier,
+        // Design v3 section 4.1 (BL-4 / R2-BL-2): the Agent's OWN delegation
+        // link names the Task it is bound to. A Connector presenter has none,
+        // so the attribution gate asks its selector instead. Absent means
+        // unbound, exactly as `null` does.
+        ...(boundTaskIdOf(agentId, links) ? { boundTaskId: boundTaskIdOf(agentId, links) } : {}),
       },
     };
   }

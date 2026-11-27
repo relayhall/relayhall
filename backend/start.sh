@@ -27,14 +27,16 @@ case "$delay" in
     ;;
 esac
 
-while ! node dist/db/migrate.js; do
-  if [ "$attempt" -ge "$max_attempts" ]; then
-    echo "Migration failed after $attempt attempts; refusing to start the API" >&2
-    exit 1
-  fi
-  echo "Migration attempt $attempt failed; retrying in ${delay}s" >&2
-  attempt=$((attempt + 1))
-  sleep "$delay"
-done
+if [ "${RELAYHALL_MIGRATE_ON_BOOT:-true}" != "false" ]; then
+  while ! node dist/db/migrate.js; do
+    if [ "$attempt" -ge "$max_attempts" ]; then
+      echo "Migration failed after $attempt attempts; refusing to start the API" >&2
+      exit 1
+    fi
+    echo "Migration attempt $attempt failed; retrying in ${delay}s" >&2
+    attempt=$((attempt + 1))
+    sleep "$delay"
+  done
+fi
 
 exec node dist/server.js

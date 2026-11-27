@@ -258,7 +258,8 @@ describe('AZ-S7 assignment remains outside the predicate; later AZ-A10 role rows
     expect(roleGrant).toContain('role_grant.verb = ANY(${verbs}::text[])');
     expect(roleGrant).toContain('role_grant.expires_at > clock_timestamp()');
     expect(roleGrant).toContain('role_link.expires_at > clock_timestamp()');
-    expect(predicate).toContain('sides.push(`(${capSql} AND (${sourceParts.join(\' OR \')}))`);');
+    expect(predicate).toContain('sides.push(capSql);');
+    expect(predicate.split('authorityCore(link.principalId)')).toHaveLength(2);
   });
 
   it('mints no scope string', () => {

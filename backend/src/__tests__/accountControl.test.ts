@@ -1,5 +1,15 @@
 jest.mock('../db/connection', () => ({ pool: { query: jest.fn() } }));
-jest.mock('../services/DelegationService', () => ({ delegationService: { resolveChain: jest.fn() } }));
+jest.mock('../services/DelegationService', () => {
+  const actual = jest.requireActual('../services/DelegationService');
+  return {
+    ...actual,
+    delegationService: {
+      resolveChain: jest.fn(),
+      effectiveScopes: actual.delegationService.effectiveScopes.bind(actual.delegationService),
+      scopesInForce: actual.delegationService.scopesInForce.bind(actual.delegationService),
+    },
+  };
+});
 jest.mock('../services/TaskAuthoritySnapshot', () => ({ taskAuthoritySnapshot: jest.fn() }));
 jest.mock('../services/AuthorizationRepository', () => ({ authorizationRepository: { authorizedIds: jest.fn() } }));
 jest.mock('../services/AuditService', () => ({ auditService: { record: jest.fn() } }));

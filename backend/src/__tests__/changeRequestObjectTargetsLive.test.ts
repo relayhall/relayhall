@@ -654,7 +654,9 @@ describe('(A) access and visibility targets (slice S5)', () => {
     expect((await call(OTHER, 'GET', `/reports/${R}`)).status).toBe(404);
     expect(codeOf(await fileSession(OWNER, { targetType: 'report.visibility', targetId: R, change: { visibility: 'team' } })))
       .toEqual([422, 'VISIBILITY_NOT_OPENING']);
-    const open = await report(OWNER, 'default');
+    // Migration 206 (amendment E1006, Part 2) stores `default` as `private`;
+    // `shared` is what `default` meant here (an already-open Report).
+    const open = await report(OWNER, 'shared');
     expect(codeOf(await fileSession(OWNER, { targetType: 'report.visibility', targetId: open, change: { visibility: 'public' } })))
       .toEqual([422, 'VISIBILITY_NOT_OPENING']);
     const id = await filedId(fileSession(OWNER, { targetType: 'report.visibility', targetId: R, change: { visibility: 'shared' } }));
@@ -757,16 +759,19 @@ describe('(R) authority never widens (slice S5)', () => {
       .toEqual(['APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR', false, 'the first goal']);
   });
 
-  it('R8: the principal a change puts on the object never decides it (section 5.5 (d)): a named default Verifier, a named Shepherd', async () => {
+  it('R8: the administrator a change puts on the object decides it as a self-approval (section 5.5 (d) lifted): a named default Verifier, a named Shepherd', async () => {
+    const stamp = async (approvalId: string) => parseJson((await pool.query(
+      `SELECT metadata FROM approval_events WHERE approval_id = $1 AND action = 'approval.approved'`, [approvalId])).rows[0]?.metadata);
     const P = await project(OWNER);
     const id = await filedId(fileSession(OWNER, { targetType: 'project.default_verifier', targetId: P, change: { defaultVerifierPrincipalId: OPERATOR2.principalId } }));
     const named = await decide(OPERATOR2, id);
-    expect([named.status, named.json?.code, named.json?.cases, await tokenConsumed(named.tokenId)]).toEqual([403, 'SELF_DECISION_REFUSED', ['d'], false]);
+    expect([named.status, (await approvalRow(id)).decider_standing, await tokenConsumed(named.tokenId)]).toEqual([200, 'administrator', true]);
+    expect(await stamp(id)).toMatchObject({ selfApproved: true, selfCases: ['d'] });
     const T = await task(OWNER, P);
     const roles = await filedId(fileSession(OWNER, { targetType: 'task.roles', targetId: T, change: { shepherdPrincipalId: OPERATOR2.principalId } }));
     const shepherd = await decide(OPERATOR2, roles);
-    expect([shepherd.status, shepherd.json?.code, shepherd.json?.cases]).toEqual([403, 'SELF_DECISION_REFUSED', ['d']]);
-    expect((await decide(OPERATOR, id)).status).toBe(200);
+    expect([shepherd.status, (await approvalRow(roles)).decider_standing]).toEqual([200, 'administrator']);
+    expect(await stamp(roles)).toMatchObject({ selfApproved: true, selfCases: ['d'] });
   });
 
   it('R9: a stale preview never applies: an object whose state moved after filing lapses the request TARGET_CHANGED', async () => {

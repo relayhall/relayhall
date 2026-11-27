@@ -1,7 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RequestStatus } from '../components/RequestStatus';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, ImageUp, Loader2, Palette, Plus, RotateCcw, Save, Trash2, Undo2 } from 'lucide-react';
 import { useMyPrincipal } from '../hooks/usePrincipals';
 import { BUILT_IN_THEMES, THEME_LABELS } from '../utils/theme';
+import { deriveAccentTokens, isAccentHex, readAccentGround } from '../utils/accentTokens';
 import {
   AppearanceLink,
   APPEARANCE_LINK_KINDS,
@@ -51,7 +53,7 @@ function dateLabel(value: string): string {
 }
 
 export const AppearancePage: React.FC = () => {
-  const { me, scopes, loading: authorityLoading } = useMyPrincipal();
+  const { me, scopes, loading: authorityLoading, failed: authorityFailed, reload: reloadAuthority } = useMyPrincipal();
   const [appearance, setAppearance] = useState<AppearanceView | null>(null);
   const [draft, setDraft] = useState<AppearanceOverrides | null>(null);
   const [versions, setVersions] = useState<AppearanceVersion[]>([]);
@@ -101,6 +103,23 @@ export const AppearancePage: React.FC = () => {
     };
   }, [appearance, draft]);
 
+  // E803 item 2: an explicit accent drives its whole family in the preview,
+  // derived against the previewed Theme exactly as the dashboard derives it
+  // (utils/accentTokens.ts): the Sign in label, focus ring and soft fills
+  // follow, not only the Continue fill. The family is written on the stage
+  // INSIDE the themed section, so the section's own grounds stay readable.
+  const previewRef = useRef<HTMLElement>(null);
+  const [previewFamily, setPreviewFamily] = useState<Record<string, string>>({});
+  const explicitAccent = draft?.accentColor && isAccentHex(draft.accentColor) ? draft.accentColor.trim() : null;
+  const previewTheme = preview?.defaultTheme;
+  useLayoutEffect(() => {
+    const node = previewRef.current;
+    const family = explicitAccent && node && typeof getComputedStyle === 'function'
+      ? deriveAccentTokens(explicitAccent, readAccentGround(getComputedStyle(node)))
+      : null;
+    setPreviewFamily(family ?? {});
+  }, [explicitAccent, previewTheme, loading, authorityLoading]);
+
   const commit = async () => {
     if (!draft || saving) return;
     setSaving(true); setError(null); setSaved(false);
@@ -141,6 +160,16 @@ export const AppearancePage: React.FC = () => {
     finally { setSaving(false); }
   };
 
+  // A FAILED identity read (429, 502/503, a network error) is not a refusal:
+  // say so and offer a retry, still showing nothing (review l29 R1 B1 sweep).
+  if (authorityFailed) {
+    return (
+      <div className="appearance-page">
+        <header className="appearance-header"><div><Palette aria-hidden="true" /><h1>Appearance</h1></div></header>
+        <RequestStatus loading={false} label="Checking authority…" error="Appearance could not be loaded. Please try again." onRetry={reloadAuthority} />
+      </div>
+    );
+  }
   if (loading || authorityLoading) {
     return <div className="appearance-state"><Loader2 className="appearance-spin" aria-hidden="true" /> Loading appearance…</div>;
   }
@@ -157,6 +186,7 @@ export const AppearancePage: React.FC = () => {
   }
 
   const previewStyle = { '--accent-color': preview.accentColor } as React.CSSProperties;
+  const previewStageStyle = previewFamily as React.CSSProperties;
 
   return (
     <div className="appearance-page">
@@ -224,10 +254,12 @@ export const AppearancePage: React.FC = () => {
         </form>
 
         <aside className="appearance-side">
-          <section className="appearance-card appearance-preview" data-theme={preview.defaultTheme} style={previewStyle} aria-labelledby="appearance-preview-heading">
+          <section ref={previewRef} className="appearance-card appearance-preview" data-theme={preview.defaultTheme} style={previewStyle} aria-labelledby="appearance-preview-heading">
             <h2 id="appearance-preview-heading">Live preview</h2>
-            <div className="appearance-preview-brand">{appearance.assets.logo ? <img src={appearance.assets.logo.url} alt="" /> : <Palette aria-hidden="true" />}<strong>{preview.displayName}</strong></div>
-            <div className="appearance-preview-login"><span>Sign in</span><h3>{preview.loginTitle}</h3><p>{preview.loginSubtitle}</p><button type="button">Continue</button></div>
+            <div className="appearance-preview-stage" style={previewStageStyle} data-testid="appearance-preview-stage">
+              <div className="appearance-preview-brand">{appearance.assets.logo ? <img src={appearance.assets.logo.url} alt="" /> : <Palette aria-hidden="true" />}<strong>{preview.displayName}</strong></div>
+              <div className="appearance-preview-login"><span>Sign in</span><h3>{preview.loginTitle}</h3><p>{preview.loginSubtitle}</p><button type="button">Continue</button></div>
+            </div>
           </section>
           <section className="appearance-card" aria-labelledby="appearance-history-heading">
             <h2 id="appearance-history-heading">Version history</h2>

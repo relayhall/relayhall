@@ -264,6 +264,17 @@ async function phaseVia(who: Bearer, project: string): Promise<Answer> {
   return mcpCall(who, 'relayhall_phase_create', { projectId: project, name: `AZ-A13 phase ${tag()}`, idempotencyKey: key('phase') });
 }
 
+/** An authority-edit filed over MCP (the door an mcp-pinned key uses), and the pending row it wrote. */
+async function fileEditMcp(who: Bearer, addScopes: string[]): Promise<{ answer: Answer; approvalId: string | null }> {
+  const answer = await mcpCall(who, 'relayhall_access_request', {
+    action: 'file', kind: 'authority-edit', object: { type: 'credential' }, addScopes, reason: REASON,
+  });
+  const row = (await pool.query(
+    `SELECT id FROM approvals WHERE kind = 'authority-edit' AND edit_object_id = $1 AND status = 'pending' ORDER BY requested_at DESC LIMIT 1`,
+    [who.credentialId])).rows[0];
+  return { answer, approvalId: row ? String(row.id) : null };
+}
+
 async function fileEdit(who: Bearer, body: Record<string, unknown>): Promise<Answer> {
   return call(who, 'POST', '/delegation/access-requests', {
     kind: 'authority-edit', object: { type: 'credential' }, reason: REASON, ...body,
@@ -473,38 +484,209 @@ describe('(M) migration 148: the authority-edit kind at the database', () => {
 
 describe('(C) a Connector credential edited in place by its owner, an administrator or root', () => {
   it('drill 1 / E95 acceptance: root adds phases:read and phases:write in place with step-up; the SAME token then creates a phase through MCP; the id, key_id, secret and Main appointment are unchanged', async () => {
-    const connector = await registerConnector(ROOT, BASE_SCOPES, 'mcp');
-    const appoint = await call(ROOT, 'POST', `/principals/${connector.principalId}/owner-control`, { enabled: true, reason: 'AZ-A13 drill Main' });
-    expect(appoint.status).toBe(200);
-    const before = await credentialRow(connector.credentialId);
-    const main = (await pool.query('SELECT owner_control_account_id FROM principals WHERE id = $1', [connector.principalId])).rows[0];
-    expect(mcpFailed(await mcpCall(connector, 'relayhall_brief_compile', { session: true }))).toBe(false);
-    const refused = await phaseVia(connector, ROOT_PROJECT);
-    expect(mcpFailed(refused)).toBe(true);
-    expect(mcpText(refused)).toContain('phases:write');
+    const prevDerivation = process.env.RELAYHALL_MAIN_DERIVATION;
+    process.env.RELAYHALL_MAIN_DERIVATION = 'on';
+    try {
+      const connector = await registerConnector(ROOT, BASE_SCOPES, 'mcp');
+      const appointToken = await stepUp(ROOT, 'principal.owner_control', connector.principalId);
+      const appoint = await call(ROOT, 'POST', `/principals/${connector.principalId}/owner-control`, {
+        enabled: true,
+        reason: 'AZ-A13 drill Main',
+        stepUpToken: appointToken,
+      });
+      expect(appoint.status).toBe(200);
+      // Narrow the appointed Main credential to BASE_SCOPES first so lifting phases:read and phases:write is a widening.
+      const initNarrow = await edit(ROOT, 'credential', connector.credentialId, { scopes: BASE_SCOPES });
+      expect(initNarrow.status).toBe(200);
+      const before = await credentialRow(connector.credentialId);
+      const main = (await pool.query('SELECT owner_control_account_id FROM principals WHERE id = $1', [connector.principalId])).rows[0];
+      expect(mcpFailed(await mcpCall(connector, 'relayhall_brief_compile', { session: true }))).toBe(false);
+      const refused = await phaseVia(connector, ROOT_PROJECT);
+      expect(mcpFailed(refused)).toBe(true);
+      expect(mcpText(refused)).toContain('phases:write');
 
-    const widened = await widen(ROOT, 'credential', connector.credentialId,
-      { scopes: [...BASE_SCOPES, 'phases:read', 'phases:write'] });
-    expect([widened.status, widened.json?.edit?.direction, widened.json?.edit?.changed]).toEqual([200, 'widening', ['scopes']]);
+      const widened = await widen(ROOT, 'credential', connector.credentialId,
+        { scopes: [...BASE_SCOPES, 'phases:read', 'phases:write'] });
+      expect([widened.status, widened.json?.edit?.direction, widened.json?.edit?.changed]).toEqual([200, 'widening', ['scopes']]);
 
-    const created = await phaseVia(connector, ROOT_PROJECT);
-    expect(mcpFailed(created)).toBe(false);
-    expect(mcpText(created)).toMatch(/phase/i);
-    const after = await credentialRow(connector.credentialId);
-    expect({
-      id: after.id, keyId: after.key_id, hash: after.secret_hash, cipher: Buffer.from(after.secret_ciphertext ?? '').toString('hex'),
-      encKey: after.encryption_key_id, revealCount: after.reveal_count, rotatedFrom: after.rotated_from_id, label: after.label,
-      expires: after.expires_at, transport: after.transport,
-    }).toEqual({
-      id: before.id, keyId: before.key_id, hash: before.secret_hash, cipher: Buffer.from(before.secret_ciphertext ?? '').toString('hex'),
-      encKey: before.encryption_key_id, revealCount: before.reveal_count, rotatedFrom: before.rotated_from_id, label: before.label,
-      expires: before.expires_at, transport: 'mcp',
-    });
-    expect(sorted(parseJson(after.scopes))).toEqual(sorted([...BASE_SCOPES, 'phases:read', 'phases:write']));
-    const mainAfter = (await pool.query('SELECT owner_control_account_id FROM principals WHERE id = $1', [connector.principalId])).rows[0];
-    expect(mainAfter.owner_control_account_id).toBe(main.owner_control_account_id);
-    expect(main.owner_control_account_id).toBe(ROOT.principalId);
-    expect((await pool.query('SELECT COUNT(*)::int AS n FROM principal_credentials WHERE principal_id = $1', [connector.principalId])).rows[0].n).toBe(1);
+      const created = await phaseVia(connector, ROOT_PROJECT);
+      expect(mcpFailed(created)).toBe(false);
+      expect(mcpText(created)).toMatch(/phase/i);
+      const after = await credentialRow(connector.credentialId);
+      expect({
+        id: after.id, keyId: after.key_id, hash: after.secret_hash, cipher: Buffer.from(after.secret_ciphertext ?? '').toString('hex'),
+        encKey: after.encryption_key_id, revealCount: after.reveal_count, rotatedFrom: after.rotated_from_id, label: after.label,
+        expires: after.expires_at, transport: after.transport,
+      }).toEqual({
+        id: before.id, keyId: before.key_id, hash: before.secret_hash, cipher: Buffer.from(before.secret_ciphertext ?? '').toString('hex'),
+        encKey: before.encryption_key_id, revealCount: before.reveal_count, rotatedFrom: before.rotated_from_id, label: before.label,
+        expires: before.expires_at, transport: 'mcp',
+      });
+      // Under §3.2 (F2-MAIN S3), scopes is never rewritten for an appointed Main; narrowed_scopes is updated so holdsNow equals the widened set.
+      expect(sorted(parseJson(after.scopes))).toEqual(sorted(BASE_SCOPES));
+      expect(sorted(widened.json?.holdsNow ?? [])).toEqual(sorted([...BASE_SCOPES, 'phases:read', 'phases:write']));
+      const mainAfter = (await pool.query('SELECT owner_control_account_id FROM principals WHERE id = $1', [connector.principalId])).rows[0];
+      expect(mainAfter.owner_control_account_id).toBe(main.owner_control_account_id);
+      expect(main.owner_control_account_id).toBe(ROOT.principalId);
+      expect((await pool.query('SELECT COUNT(*)::int AS n FROM principal_credentials WHERE principal_id = $1', [connector.principalId])).rows[0].n).toBe(1);
+    } finally {
+      if (prevDerivation === undefined) delete process.env.RELAYHALL_MAIN_DERIVATION;
+      else process.env.RELAYHALL_MAIN_DERIVATION = prevDerivation;
+    }
+  });
+
+  it('drill 1-off / E754: with the derivation switch OFF, widening an appointed Main edits its stored scopes (as at beta.128) and the SAME token then creates a phase; a narrowing writes narrowed_scopes as designed; the Main asks only for what it lacks', async () => {
+    const prevDerivation = process.env.RELAYHALL_MAIN_DERIVATION;
+    const prevAlias = process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+    process.env.RELAYHALL_MAIN_DERIVATION = 'off';
+    delete process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+    try {
+      // transport 'any': the E717 seed narrows every non-mcp key of an appointed Main.
+      const connector = await registerConnector(ROOT, BASE_SCOPES, 'any');
+      const appoint = await call(ROOT, 'POST', `/principals/${connector.principalId}/owner-control`, {
+        enabled: true,
+        reason: 'E754 switch-off drill Main',
+        stepUpToken: await stepUp(ROOT, 'principal.owner_control', connector.principalId),
+      });
+      expect(appoint.status).toBe(200);
+      // The E717 seed narrowed away everything of the Account role outside the stored list.
+      const seeded = await credentialRow(connector.credentialId);
+      expect((parseJson(seeded.narrowed_scopes) ?? [])).toEqual(expect.arrayContaining(['phases:read', 'phases:write']));
+      expect(mcpFailed(await mcpCall(connector, 'relayhall_brief_compile', { session: true }))).toBe(false);
+      const refused = await phaseVia(connector, ROOT_PROJECT);
+      expect(mcpFailed(refused)).toBe(true);
+      expect(mcpText(refused)).toContain('phases:write');
+
+      // The Main's own request for a scope it lacks is filed, never ALREADY_HELD.
+      const asked = await fileEdit(connector, { addScopes: ['phases:read'] });
+      expect([asked.status, asked.json?.code]).toEqual([202, undefined]);
+      await pool.query(`UPDATE approvals SET status = 'lapsed', lapse_reason = 'DRILL' WHERE id = $1`, [asked.json.approval.id]);
+
+      // Widening: the stored scopes gain the scopes, the narrowing lifts them, and the token holds them now.
+      const widened = await widen(ROOT, 'credential', connector.credentialId,
+        { scopes: [...BASE_SCOPES, 'phases:read', 'phases:write'] });
+      expect([widened.status, widened.json?.edit?.direction, widened.json?.edit?.changed]).toEqual([200, 'widening', ['scopes']]);
+      expect(sorted(widened.json?.holdsNow ?? [])).toEqual(sorted([...BASE_SCOPES, 'phases:read', 'phases:write']));
+      const after = await credentialRow(connector.credentialId);
+      expect(sorted(parseJson(after.scopes))).toEqual(sorted([...BASE_SCOPES, 'phases:read', 'phases:write']));
+      expect((parseJson(after.narrowed_scopes) ?? [])).not.toEqual(expect.arrayContaining(['phases:read']));
+      expect((parseJson(after.narrowed_scopes) ?? [])).not.toEqual(expect.arrayContaining(['phases:write']));
+      const created = await phaseVia(connector, ROOT_PROJECT);
+      expect(mcpFailed(created)).toBe(false);
+
+      // Narrowing: as designed, it writes narrowed_scopes (so it persists once the switch is on); the stored list is kept.
+      const narrowed = await edit(ROOT, 'credential', connector.credentialId, { scopes: [...BASE_SCOPES, 'phases:read'] });
+      expect(narrowed.status).toBe(200);
+      const afterNarrow = await credentialRow(connector.credentialId);
+      expect((parseJson(afterNarrow.narrowed_scopes) ?? [])).toEqual(expect.arrayContaining(['phases:write']));
+      expect((parseJson(afterNarrow.scopes) ?? [])).toEqual(expect.arrayContaining(['phases:write']));
+      const refusedAgain = await phaseVia(connector, ROOT_PROJECT);
+      expect(mcpFailed(refusedAgain)).toBe(true);
+      expect(mcpText(refusedAgain)).toContain('phases:write');
+    } finally {
+      if (prevDerivation === undefined) delete process.env.RELAYHALL_MAIN_DERIVATION;
+      else process.env.RELAYHALL_MAIN_DERIVATION = prevDerivation;
+      if (prevAlias === undefined) delete process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+      else process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT = prevAlias;
+    }
+  });
+
+  it('E754 P1 / P1b: with the switch OFF, an mcp-pinned appointed Main (never seeded) asks for a scope it lacks and is filed; root widens it and the stored scopes gain it, so the SAME token creates a phase', async () => {
+    const prevDerivation = process.env.RELAYHALL_MAIN_DERIVATION;
+    const prevAlias = process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+    process.env.RELAYHALL_MAIN_DERIVATION = 'off';
+    delete process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+    try {
+      const connector = await registerConnector(ROOT, BASE_SCOPES, 'mcp');
+      const appoint = await call(ROOT, 'POST', `/principals/${connector.principalId}/owner-control`, {
+        enabled: true, reason: 'E754 P1 drill Main (mcp key, never seeded)',
+        stepUpToken: await stepUp(ROOT, 'principal.owner_control', connector.principalId),
+      });
+      expect(appoint.status).toBe(200);
+      // The E717 seed skips mcp keys: nothing is narrowed, and the key holds its stored list only.
+      expect((parseJson((await credentialRow(connector.credentialId)).narrowed_scopes) ?? [])).toEqual([]);
+      expect(mcpFailed(await mcpCall(connector, 'relayhall_brief_compile', { session: true }))).toBe(false);
+      expect(mcpFailed(await phaseVia(connector, ROOT_PROJECT))).toBe(true);
+
+      // P1b: the Main's own MCP request for a scope it does not hold is filed, never ALREADY_HELD.
+      const asked = await fileEditMcp(connector, ['phases:read']);
+      expect(mcpText(asked.answer)).not.toContain('ALREADY_HELD');
+      expect([mcpFailed(asked.answer), Boolean(asked.approvalId)]).toEqual([false, true]);
+      await pool.query(`UPDATE approvals SET status = 'lapsed', lapse_reason = 'DRILL' WHERE id = $1`, [asked.approvalId]);
+
+      // P1: root's widening adds the scopes to what the key holds (its stored list), as at beta.128.
+      const widened = await widen(ROOT, 'credential', connector.credentialId, { scopes: [...BASE_SCOPES, 'phases:read', 'phases:write'] });
+      expect([widened.status, widened.json?.edit?.direction]).toEqual([200, 'widening']);
+      expect(sorted(widened.json?.holdsNow ?? [])).toEqual(sorted([...BASE_SCOPES, 'phases:read', 'phases:write']));
+      const after = await credentialRow(connector.credentialId);
+      expect(sorted(parseJson(after.scopes))).toEqual(sorted([...BASE_SCOPES, 'phases:read', 'phases:write']));
+      expect((parseJson(after.narrowed_scopes) ?? [])).not.toEqual(expect.arrayContaining(['phases:write']));
+      expect(mcpFailed(await phaseVia(connector, ROOT_PROJECT))).toBe(false);
+    } finally {
+      if (prevDerivation === undefined) delete process.env.RELAYHALL_MAIN_DERIVATION;
+      else process.env.RELAYHALL_MAIN_DERIVATION = prevDerivation;
+      if (prevAlias === undefined) delete process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+      else process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT = prevAlias;
+    }
+  });
+
+  it('E754 decide: with the switch OFF, an mcp-pinned appointed Main files for a scope it lacks, root approves it, and the SAME token then holds it (stored scopes gain it)', async () => {
+    const prevDerivation = process.env.RELAYHALL_MAIN_DERIVATION;
+    const prevAlias = process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+    process.env.RELAYHALL_MAIN_DERIVATION = 'off';
+    delete process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+    try {
+      const connector = await registerConnector(ROOT, BASE_SCOPES, 'mcp');
+      expect((await call(ROOT, 'POST', `/principals/${connector.principalId}/owner-control`, {
+        enabled: true, reason: 'E754 decide drill Main (mcp key, never seeded)',
+        stepUpToken: await stepUp(ROOT, 'principal.owner_control', connector.principalId),
+      })).status).toBe(200);
+      expect(mcpFailed(await mcpCall(connector, 'relayhall_brief_compile', { session: true }))).toBe(false);
+      const filed = await fileEditMcp(connector, ['phases:read', 'phases:write']);
+      expect([mcpFailed(filed.answer), Boolean(filed.approvalId)]).toEqual([false, true]);
+      const approved = await decide(ROOT, String(filed.approvalId), 'approve', { lifetime: KEEP });
+      expect(approved.status).toBe(200);
+      const after = await credentialRow(connector.credentialId);
+      expect(sorted(parseJson(after.scopes))).toEqual(sorted([...BASE_SCOPES, 'phases:read', 'phases:write']));
+      expect(mcpFailed(await phaseVia(connector, ROOT_PROJECT))).toBe(false);
+    } finally {
+      if (prevDerivation === undefined) delete process.env.RELAYHALL_MAIN_DERIVATION;
+      else process.env.RELAYHALL_MAIN_DERIVATION = prevDerivation;
+      if (prevAlias === undefined) delete process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+      else process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT = prevAlias;
+    }
+  });
+
+  it('E754 P2: with the switch OFF, a seeded appointed Main lacking a role scope that is neither stored nor narrowed (shipped after the seed) is widened to it: the stored scopes gain it', async () => {
+    const prevDerivation = process.env.RELAYHALL_MAIN_DERIVATION;
+    const prevAlias = process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+    process.env.RELAYHALL_MAIN_DERIVATION = 'off';
+    delete process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+    try {
+      const connector = await registerConnector(ROOT, BASE_SCOPES, 'any');
+      const appoint = await call(ROOT, 'POST', `/principals/${connector.principalId}/owner-control`, {
+        enabled: true, reason: 'E754 P2 drill Main (seeded key)',
+        stepUpToken: await stepUp(ROOT, 'principal.owner_control', connector.principalId),
+      });
+      expect(appoint.status).toBe(200);
+      // A scope the role gained after the seed: neither stored nor narrowed (the seed's narrowing lacks it).
+      const seeded = (parseJson((await credentialRow(connector.credentialId)).narrowed_scopes) ?? []) as string[];
+      expect(seeded).toEqual(expect.arrayContaining(['phases:read']));
+      await pool.query('UPDATE principal_credentials SET narrowed_scopes = $2::jsonb WHERE id = $1',
+        [connector.credentialId, JSON.stringify(seeded.filter((s) => s !== 'phases:read'))]);
+      expect(mcpFailed(await mcpCall(connector, 'relayhall_brief_compile', { session: true }))).toBe(false);
+
+      const widened = await widen(ROOT, 'credential', connector.credentialId, { scopes: [...BASE_SCOPES, 'phases:read'] });
+      expect([widened.status, widened.json?.code, widened.json?.edit?.direction]).toEqual([200, undefined, 'widening']);
+      const after = await credentialRow(connector.credentialId);
+      expect(parseJson(after.scopes)).toEqual(expect.arrayContaining(['phases:read']));
+      expect(sorted(widened.json?.holdsNow ?? [])).toEqual(sorted([...BASE_SCOPES, 'phases:read']));
+    } finally {
+      if (prevDerivation === undefined) delete process.env.RELAYHALL_MAIN_DERIVATION;
+      else process.env.RELAYHALL_MAIN_DERIVATION = prevDerivation;
+      if (prevAlias === undefined) delete process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT;
+      else process.env.RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT = prevAlias;
+    }
   });
 
   it('R-2 (credential): a narrowing by the owning Account saves at once with ONE audit row carrying before, after and the chain, and the next call with the same token is refused the removed scope', async () => {

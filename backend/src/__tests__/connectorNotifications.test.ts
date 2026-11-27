@@ -24,6 +24,7 @@ jest.mock('../services/DelegationService', () => ({
       { principalId: 'account', kind: 'account', role: 'user', parentPrincipalId: null, boundTaskId: null, boundTaskRole: null, legacyIdentity: false, ownExpression: null },
     ] }),
     effectiveScopes: (_chain: unknown, scopes: string[]) => scopes,
+    scopesInForce: (_chain: unknown, cred: any) => ({ scopes: Array.isArray(cred) ? cred : (cred?.scopes ?? []), source: 'credential', narrowed: [] }),
   },
   DelegationEvaluatorError: class extends Error {},
 }));

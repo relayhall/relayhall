@@ -135,7 +135,7 @@ describe('API-wide rate limiting (the generalized reviewed design)', () => {
   });
 
   test('the exemption set is exactly the probe surfaces', () => {
-    expect([...API_RATE_LIMIT_EXEMPT].sort()).toEqual(['/health', '/health/functional', '/health/orchestration', '/readiness']);
+    expect([...API_RATE_LIMIT_EXEMPT].sort()).toEqual(['/health', '/health/functional', '/health/orchestration', '/livez', '/readiness']);
   });
 });
 

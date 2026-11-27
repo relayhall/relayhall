@@ -20,6 +20,12 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { authenticatedFetch } from '../utils/auth';
 import { TasksPage } from './TasksPage';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const toastSuccess = vi.fn();
 const toastWarning = vi.fn();
 
@@ -52,6 +58,8 @@ const createBoardColumns = () => Object.fromEntries(
 let boardColumns = createBoardColumns();
 let scopeIds: string[] = [];
 const bulkCalls: Array<{ taskIds: string[] }> = [];
+// Card 2bc7b303 (E960 item 3): the retry key each bulk call carried, in call order.
+const bulkKeys: Array<string | undefined> = [];
 let bulkResponder: (body: { taskIds: string[] }) => { status: number; payload: unknown } = body => ({
   status: 200,
   payload: {
@@ -90,6 +98,7 @@ beforeEach(() => {
   boardColumns = createBoardColumns();
   scopeIds = [];
   bulkCalls.length = 0;
+  bulkKeys.length = 0;
   toastSuccess.mockReset();
   toastWarning.mockReset();
   Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
@@ -110,6 +119,7 @@ beforeEach(() => {
     if (url.endsWith('/tasks/bulk-archive')) {
       const body = JSON.parse(String(init?.body)) as { taskIds: string[] };
       bulkCalls.push(body);
+      bulkKeys.push((init?.headers as Record<string, string> | undefined)?.['Idempotency-Key']);
       const { status, payload } = bulkResponder(body);
       return new Response(JSON.stringify(payload), { status });
     }
@@ -354,4 +364,86 @@ test('duplicate returned diagnostics stay complete while outcome stays unconfirm
  for (const ref of refs) expect(screen.getByText(ref)).toBeInTheDocument();
  fireEvent.click(screen.getByRole('button', {name: 'Copy archive results'})); await flushRequests();
  for (const ref of refs) expect(writeText.mock.calls[0][0]).toContain(ref);
+});
+
+describe('keyed bulk archive retry and read-back (card 2bc7b303, E960 item 3)', () => {
+  // bulkResponder is file state: start every case here from a clean archive.
+  beforeEach(() => {
+    bulkResponder = body => ({ status: 200, payload: { success: true, results: body.taskIds.map(id => ({ id, archived: true, code: 'ARCHIVED' })) } });
+  });
+  const openAndConfirm = async (count: number) => {
+    await renderTasksPage();
+    fireEvent.click(screen.getByRole('button', { name: 'Archive completed' }));
+    await flushRequests();
+    fireEvent.click(screen.getByRole('button', { name: `Archive ${count}` }));
+    // A same-key retry adds a round trip to the batch, so settle a few more ticks.
+    for (let tick = 0; tick < 4; tick += 1) await flushRequests();
+  };
+
+  test('every batch carries its own retry key', async () => {
+    scopeIds = Array.from({ length: 60 }, (_, index) => uuid(index + 1));
+    await openAndConfirm(60);
+    expect(bulkCalls).toHaveLength(2);
+    expect(bulkKeys.every(key => typeof key === 'string' && key.length >= 16 && key.length <= 128)).toBe(true);
+    expect(new Set(bulkKeys).size).toBe(2);
+  });
+
+  test('a batch with a passing per-Task failure is sent once more with the SAME key', async () => {
+    scopeIds = [uuid(1), uuid(2)];
+    bulkResponder = body => ({
+      status: 200,
+      payload: {
+        success: true,
+        results: body.taskIds.map((id, index) => bulkCalls.length === 1 && index === 1
+          ? { id, archived: false, code: 'ERROR', errorId: uuid(9) }
+          : { id, archived: true, code: 'ARCHIVED', ...(bulkCalls.length === 2 && index === 0 ? { carried: true } : {}) }),
+      },
+    });
+    await openAndConfirm(2);
+    expect(bulkCalls).toHaveLength(2);
+    expect(bulkCalls[1].taskIds).toEqual(bulkCalls[0].taskIds);
+    expect(bulkKeys[1]).toBe(bulkKeys[0]);
+    expect(toastSuccess).toHaveBeenCalledWith('Archived 2 completed tasks');
+    expect(toastWarning).not.toHaveBeenCalled();
+  });
+
+  test('a lasting refusal is not retried', async () => {
+    scopeIds = [uuid(1)];
+    bulkResponder = body => ({ status: 200, payload: { success: true, results: body.taskIds.map(id => ({ id, archived: false, code: 'FORBIDDEN' })) } });
+    await openAndConfirm(1);
+    expect(bulkCalls).toHaveLength(1);
+  });
+
+  test('a call that did not answer is sent once more with the same key', async () => {
+    scopeIds = [uuid(1)];
+    const keys: Array<string | undefined> = [];
+    const passThrough = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/tasks/bulk-archive')) {
+        keys.push((init?.headers as Record<string, string>)['Idempotency-Key']);
+        if (keys.length === 1) throw new TypeError('network down');
+      }
+      return passThrough(input, init);
+    });
+    await openAndConfirm(1);
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+    expect(toastSuccess).toHaveBeenCalledWith('Archived 1 completed task');
+  });
+
+  test('the read-back drift is shown with the archive results', async () => {
+    scopeIds = [uuid(1)];
+    bulkResponder = body => ({
+      status: 200,
+      payload: {
+        success: true,
+        results: body.taskIds.map(id => ({ id, archived: true, code: 'ARCHIVED' })),
+        readBack: { checked: 1, clean: false, drift: [{ id: uuid(1), field: 'status', expected: 'archived', actual: 'todo' }] },
+      },
+    });
+    await openAndConfirm(1);
+    expect(toastWarning).toHaveBeenCalledWith('The read-back found 1 difference between the answer and the board. View archive results for details.', 10000);
+    const list = screen.getByRole('list', { name: 'Read-back differences' });
+    expect(list.textContent).toBe(`${uuid(1)} status: expected archived, found todo`);
+  });
 });

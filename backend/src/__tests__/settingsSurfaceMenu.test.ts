@@ -189,6 +189,11 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const NAVIGATION_TS = path.join(
   REPO_ROOT, 'frontend', 'src', 'config', 'settingsNavigation.ts',
 );
+// Card 5f1e5cdb (slice ADM-S1; design section 6.4): the Administration area's
+// own navigation names surface keys too, so it is read the same way.
+const ADMIN_NAVIGATION_TS = path.join(
+  REPO_ROOT, 'frontend', 'src', 'config', 'adminNavigation.ts',
+);
 
 /**
  * `settingsNavEntries` from the frontend, as `{ path, surfaceKey }`.
@@ -198,11 +203,15 @@ const NAVIGATION_TS = path.join(
  * on a list that can disagree with what ships. The parser is the compiler's,
  * so this reads the DECLARATION rather than matching text that looks like one.
  */
-function navigationEntries(): Array<{ path: string; surfaceKey: string | null }> {
+function navigationEntries(
+  file: string = NAVIGATION_TS,
+  arrayName = 'settingsNavEntries',
+): Array<{ path: string; surfaceKey: string | null }> {
   const source = ts.createSourceFile(
-    NAVIGATION_TS, fs.readFileSync(NAVIGATION_TS, 'utf8'), ts.ScriptTarget.Latest, true,
+    file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true,
   );
   const entries: Array<{ path: string; surfaceKey: string | null }> = [];
+  let found = 0;
   const literal = (node: ts.Node | undefined): string | null => {
     if (!node) return null;
     if (ts.isStringLiteralLike(node)) return node.text;
@@ -212,10 +221,11 @@ function navigationEntries(): Array<{ path: string; surfaceKey: string | null }>
     if (
       ts.isVariableDeclaration(node)
       && ts.isIdentifier(node.name)
-      && node.name.text === 'settingsNavEntries'
+      && node.name.text === arrayName
       && node.initializer
       && ts.isArrayLiteralExpression(node.initializer)
     ) {
+      found += 1;
       // ROUND-3 REVIEW C1. This used to `continue` past an element it could
       // not read, so an array of six entries where one is an identifier, a
       // spread or a call returned FIVE — a plausible, non-empty, WRONG set that
@@ -225,7 +235,7 @@ function navigationEntries(): Array<{ path: string; surfaceKey: string | null }>
       for (const element of node.initializer.elements) {
         if (!ts.isObjectLiteralExpression(element)) {
           throw new Error(
-            `settingsNavEntries contains an element this parser cannot read (${
+            `${arrayName} contains an element this parser cannot read (${
               ts.SyntaxKind[element.kind]}: ${element.getText(source).slice(0, 60)}). `
             + 'The drill below is derived from this array, so a subset would be a silently '
             + 'narrower drill. Teach the parser or change the source.',
@@ -242,7 +252,7 @@ function navigationEntries(): Array<{ path: string; surfaceKey: string | null }>
         const entryPath = literal(field('path'));
         if (entryPath === null) {
           throw new Error(
-            `settingsNavEntries has an entry whose 'path' is not a string literal: ${
+            `${arrayName} has an entry whose 'path' is not a string literal: ${
               element.getText(source).slice(0, 80)}`,
           );
         }
@@ -255,10 +265,35 @@ function navigationEntries(): Array<{ path: string; surfaceKey: string | null }>
     ts.forEachChild(node, visit);
   };
   visit(source);
+  // A renamed or moved array would otherwise read as an empty navigation.
+  if (found !== 1) throw new Error(`${path.basename(file)} declares ${found} '${arrayName}' arrays; expected exactly 1`);
   return entries;
 }
 
-const NAVIGATED = navigationEntries().filter((entry) => entry.surfaceKey !== null);
+/**
+ * The keyed entries of BOTH navigations, one per key. A key named by both
+ * (a page that still lives in Settings and is also listed in Administration)
+ * must name the same path in both, or the two menus disagree about where the
+ * surface is — which is refused here rather than silently picking one.
+ */
+function navigatedSurfaces(): Array<{ path: string; surfaceKey: string | null }> {
+  const byKey = new Map<string, { path: string; surfaceKey: string | null }>();
+  for (const entry of [
+    ...navigationEntries(NAVIGATION_TS, 'settingsNavEntries'),
+    ...navigationEntries(ADMIN_NAVIGATION_TS, 'adminNavEntries'),
+  ]) {
+    if (entry.surfaceKey === null) continue;
+    const seen = byKey.get(entry.surfaceKey);
+    if (seen && seen.path !== entry.path) {
+      throw new Error(`'${entry.surfaceKey}' is at '${seen.path}' in one navigation and '${entry.path}' in the other`);
+    }
+    byKey.set(entry.surfaceKey, entry);
+  }
+  return [...byKey.values()];
+}
+
+const NAVIGATED = navigatedSurfaces();
+const ADMIN_NAVIGATED = navigationEntries(ADMIN_NAVIGATION_TS, 'adminNavEntries');
 
 /**
  * One catalogue record per navigated surface, all at one governance.
@@ -573,8 +608,13 @@ describe('the menu agrees with what the request path actually does', () => {
     expect(NAVIGATED.length).toBeGreaterThanOrEqual(5);
     for (const entry of NAVIGATED) {
       expect(entry.surfaceKey).toMatch(/^settings\./);
-      expect(entry.path).toMatch(/^\/settings\//);
+      expect(entry.path).toMatch(/^\/(settings|admin)\//);
     }
+    // ...and the Administration navigation was read too, keys and all.
+    expect(ADMIN_NAVIGATED.length).toBeGreaterThanOrEqual(7);
+    expect(ADMIN_NAVIGATED.filter((entry) => entry.surfaceKey !== null).map((entry) => entry.surfaceKey))
+      .toEqual(expect.arrayContaining(['settings.identities', 'settings.access-grants', 'settings.appearance']));
+    expect(ADMIN_NAVIGATED.map((entry) => entry.path)).toEqual(expect.arrayContaining(['/admin/groups', '/admin/directory']));
     // The two keys the review used to defeat the hand fixture are in it now
     // BECAUSE the navigation names them, not because they were added.
     expect(NAVIGATED.map((entry) => entry.surfaceKey))

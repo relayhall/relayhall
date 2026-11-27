@@ -28,7 +28,10 @@ WHAT IS VERIFIED, ON WINDOWS
   them), an offline chain whose issuing CA matches the pinned subject pattern
   and whose remaining elements are the pinned policy CA and root, by thumbprint;
   the manifest identity equals the registration; the runtime copy the app runs
-  from is byte-identical to the verified package binary.
+  from is byte-identical to the verified package binary. When no copy matches
+  (the Store updated the package first, or the app was never opened), the
+  verified package binary itself runs, recorded as
+  `runtimeFallback: "package-binary"` (owner ruling E961, TQ3 A).
 - Claude Code (the npm package `@anthropic-ai/claude-code`, which ships a
   native `bin/claude.exe`): WinVerifyTrust status Valid on `claude.exe`; the
   signer subject is Anthropic, PBC's extended-validation subject; the
@@ -603,7 +606,8 @@ def _env_root(spec, environ):
 
 
 def select_runtime(root, name, digest, size):
-    """The app's per-user copy byte-identical to the verified package binary; exactly one, else refuse."""
+    """The app's per-user copy byte-identical to the verified package binary; exactly one, else refuse
+    (BINARY_UNAVAILABLE when none matches, which `measure_codex` answers with the package binary)."""
     root = Path(root)
     _plain_dirs(root / "x")
     try:
@@ -646,11 +650,23 @@ def measure_codex(publisher, identity, environ):
     need(manifest_identity(manifest) == (pk["name"], pk["publisher"], identity["version"], pk["architecture"]),
          "MANIFEST_IDENTITY")
     blockmap = checked_sha256(base / "AppxBlockMap.xml", 67108864)[0]
-    binary, size = checked_sha256(base.joinpath(*publisher["binary"]["packageRelativePath"].split("/")))
+    package_binary = base.joinpath(*publisher["binary"]["packageRelativePath"].split("/"))
+    binary, size = checked_sha256(package_binary)
     copy_spec = publisher["binary"]["runtimeCopy"]
-    runtime = select_runtime(_env_root(copy_spec, environ), copy_spec["name"], binary, size)
-    return {"appxManifestSha256": hashlib.sha256(manifest).hexdigest(), "appxBlockMapSha256": blockmap,
-            "binarySha256": binary, "binarySize": size, "runtimeBinary": runtime}
+    measured = {"appxManifestSha256": hashlib.sha256(manifest).hexdigest(), "appxBlockMapSha256": blockmap,
+                "binarySha256": binary, "binarySize": size}
+    try:
+        measured["runtimeBinary"] = select_runtime(_env_root(copy_spec, environ), copy_spec["name"], binary, size)
+    except TrustRefusal as refusal:
+        if refusal.code != "BINARY_UNAVAILABLE":
+            raise  # two matching copies, a linked folder: still refused
+        # TQ3 A (design v3 3.2(3)): the Store updated the package ahead of the app's per-user copy, or the app was
+        # never opened for this user. The package binary itself is what was verified above (registration, both
+        # signatures, manifest, block map, its own bytes), so it is what runs, and the ledger says so. Windows may
+        # still refuse a non-elevated start inside the package folder: the collector names that
+        # RUNTIME_COPY_STALE.
+        measured.update(runtimeBinary=str(package_binary).replace("\\", "/"), runtimeFallback="package-binary")
+    return measured
 
 
 def claude_package_facts(binary_path, publisher):

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Users, RefreshCw, Search, Plus, X } from 'lucide-react';
 import { usePrincipals, useMyPrincipal } from '../hooks/usePrincipals';
@@ -6,6 +6,11 @@ import { PrincipalAvatar } from '../components/PrincipalAvatar';
 import { Button } from '../components/Button';
 import { CreateIdentityWizard } from '../components/identity/CreateIdentityWizard';
 import { IdentityDetailPage } from './IdentityDetailPage';
+import { RequestChangeDrawerButton } from '../components/approvals/RequestChangeDrawer';
+import { SetPasswordPanel } from '../components/access/SetPasswordPanel';
+import { RolePanel } from './AccessManagerPage';
+import { adminAudienceFrom, identitiesDirectoryVisible } from '../config/adminNavigation';
+import { mayChangeRoles } from '../utils/administratorSession';
 import type { Principal, PrincipalKind } from '../types/task';
 import { authenticatedFetch } from '../utils/auth';
 import './PrincipalsPage.css';
@@ -45,14 +50,43 @@ function formatLastSeen(value?: string | null): string {
   return `${Math.floor(hours / 24)}d ago`;
 }
 
-/** Configured identity directory and bounded lifecycle controls. */
+/**
+ * Configured identity directory and bounded lifecycle controls, plus the two
+ * role acts that moved in from the Access manager (card 94e78d19, slice
+ * ADM-S3; design 3.2).
+ *
+ * TWO GATES ON ONE PAGE (design 5.1 rule 7). The page guard admits the union
+ * of its panels: the directory's gate or `mayChangeRoles`. The directory part
+ * — header with count and request-change button, intro, the table with
+ * Disable/Enable, the Create identity wizard and the `?identity=<id>` detail
+ * view in both its found and not-found states — sits behind its own guard,
+ * `identitiesDirectoryVisible`, and never relies on the page guard. Roles and
+ * Set password sit behind `mayChangeRoles`, exactly as in the Access manager.
+ * An operator therefore sees the role acts and none of the directory.
+ */
 export const PrincipalsPage: React.FC = () => {
-  const { principals, loading, unavailable, failed, reload } = usePrincipals();
-  const { me, scopes } = useMyPrincipal();
+  // Card 419b1909 (subtask 2085330): this page reads the directory through
+  // the server's pages (GET /principals?limit=200, then nextCursor), the same
+  // paging REST, MCP and the CLI expose; the count is the server's total of
+  // principals this session may list. The role acts pick their targets from
+  // the same read, as they did in the Access manager.
+  const { principals, total, loading, unavailable, failed, reload } = usePrincipals({ paged: true });
+  const { me, scopes, settingsSurfaces, loading: identityLoading } = useMyPrincipal();
+  const audience = adminAudienceFrom({ me, scopes, settingsSurfaces }, false);
+  const directoryVisible = identitiesDirectoryVisible({ surfaces: audience.surfaces, canManage: audience.canManage });
+  const roleActsVisible = mayChangeRoles(me?.role ?? null, scopes);
+  const [panelNotice, setPanelNotice] = useState<string | null>(null);
+  const [panelError, setPanelError] = useState<string | null>(null);
+  const surface = useCallback((kind: 'notice' | 'error', message: string) => {
+    if (kind === 'notice') { setPanelNotice(message); setPanelError(null); }
+    else { setPanelError(message); setPanelNotice(null); }
+  }, []);
   // Card caea70ef: `?identity=<id>` opens one identity's detail page inside
-  // this settings entry, so it stays behind the same Identities guard and
-  // needs no route of its own. The id is only ever matched against the
-  // directory below; nothing is asked about an id the directory lacks.
+  // this page, so it needs no route of its own. Since card 94e78d19 (ADM-S3)
+  // it is behind the directory's own guard, not only the page guard: a session
+  // that may not see the directory gets neither the detail view nor its
+  // not-found state. The id is only ever matched against the directory below;
+  // nothing is asked about an id the directory lacks.
   const [searchParams] = useSearchParams();
   const openId = searchParams.get('identity');
   const [query, setQuery] = useState('');
@@ -182,7 +216,41 @@ export const PrincipalsPage: React.FC = () => {
     </div>
   );
 
-  if (openId) {
+  // Nothing is drawn until the identity read has answered, so no gate decides
+  // on a partial answer.
+  if (identityLoading) {
+    return (
+      <div className="principals-page">
+        <div className="principals-empty" role="status">Loading…</div>
+      </div>
+    );
+  }
+
+  // The role acts, as the Access manager offered them (owner ruling 60307311
+  // §1.2; card bc5cd9f0): administrator-session acts bounded by
+  // `canAssignRole`, which the routes enforce.
+  const roleActs = roleActsVisible && (
+    <>
+      {panelError && <div className="principals-error" role="alert">{panelError}</div>}
+      {panelNotice && <div className="axm-notice" role="status">{panelNotice}</div>}
+      <RolePanel
+        principals={principals}
+        issuerRole={me?.role ?? null}
+        ownPrincipalId={me?.id ?? null}
+        onChanged={reload}
+        surface={surface}
+      />
+      <SetPasswordPanel
+        principals={principals}
+        issuerRole={me?.role ?? null}
+        ownPrincipalId={me?.id ?? null}
+        surface={surface}
+      />
+    </>
+  );
+
+  // THE DETAIL BRANCH, behind the directory's guard (design 5.1 rule 7).
+  if (directoryVisible && openId) {
     const opened = principals.find((p) => p.id === openId);
     if (opened) {
       return (
@@ -197,7 +265,7 @@ export const PrincipalsPage: React.FC = () => {
     }
     return (
       <div className="principals-page">
-        <Link className="principals-back" to="/settings/principals">Back to Identities</Link>
+        <Link className="principals-back" to="/admin/identities">Back to Identities</Link>
         {loading ? (
           <div className="principals-empty" role="status">Loading…</div>
         ) : failed ? (
@@ -211,15 +279,34 @@ export const PrincipalsPage: React.FC = () => {
     );
   }
 
+  // THE LIST BRANCH, behind the directory's guard (design 5.1 rule 7): a
+  // session that may not see the directory gets the page heading and the role
+  // acts only — no count, no request-change button, no intro, no table and no
+  // Create identity.
+  if (!directoryVisible) {
+    return (
+      <div className="principals-page">
+        <div className="principals-header">
+          <div className="principals-title">
+            <Users size={20} />
+            <h1>Identities</h1>
+          </div>
+        </div>
+        {roleActs}
+      </div>
+    );
+  }
+
   return (
     <div className="principals-page">
       <div className="principals-header">
         <div className="principals-title">
           <Users size={20} />
-          <h1>Principals</h1>
-          <span className="principals-count">{principals.length}</span>
+          <h1>Identities</h1>
+          <span className="principals-count">{total ?? principals.length}</span>
         </div>
         <div className="principals-header-actions">
+          <RequestChangeDrawerButton target={{ kind: 'identity', principals }} />
           <Button variant="primary" icon={<Plus size={16} />} onClick={() => setShowCreate(value => !value)}>
             Create identity
           </Button>
@@ -347,6 +434,7 @@ export const PrincipalsPage: React.FC = () => {
           ))}
         </>
       )}
+      {roleActs}
     </div>
   );
 };

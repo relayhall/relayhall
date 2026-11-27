@@ -23,6 +23,7 @@ let reloadCalls = 0;
 
 beforeEach(() => {
   const store = new Map<string, string>();
+  const sessionStore = new Map<string, string>();
   reloadCalls = 0;
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
@@ -31,6 +32,17 @@ beforeEach(() => {
       setItem: (key: string, value: string) => { store.set(key, value); },
       removeItem: (key: string) => { store.delete(key); },
       clear: () => { store.clear(); },
+    },
+  });
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      get length() { return sessionStore.size; },
+      key: (index: number) => [...sessionStore.keys()][index] ?? null,
+      getItem: (key: string) => (sessionStore.has(key) ? sessionStore.get(key)! : null),
+      setItem: (key: string, value: string) => { sessionStore.set(key, value); },
+      removeItem: (key: string) => { sessionStore.delete(key); },
+      clear: () => { sessionStore.clear(); },
     },
   });
   Object.defineProperty(globalThis, 'window', {
@@ -161,5 +173,21 @@ describe('ending a session', () => {
     await authenticatedFetch('/api/auth/sessions');
 
     expect((calls[0].init?.headers as Record<string, string>).Authorization).toBeUndefined();
+  });
+
+  it('KV-UX2: clearToken, logout and 401 sweep all rh_kn_cache_v1:* and rh_kn_opened_v1:* entries from sessionStorage', async () => {
+    sessionStorage.setItem('rh_kn_cache_v1:principal-a:?q=dns', '{"version":1}');
+    sessionStorage.setItem('rh_kn_cache_v1:principal-b:?tab=notes', '{"version":1}');
+    sessionStorage.setItem('rh_kn_opened_v1:principal-a', '["kh.1"]');
+    sessionStorage.setItem('unrelated_session_key', 'keep');
+    localStorage.setItem(SESSION_KEY, '1');
+    mockFetch({ ok: false, status: 401, body: {} });
+
+    await authenticatedFetch('/api/knowledge-sources');
+
+    expect(sessionStorage.getItem('rh_kn_cache_v1:principal-a:?q=dns')).toBeNull();
+    expect(sessionStorage.getItem('rh_kn_cache_v1:principal-b:?tab=notes')).toBeNull();
+    expect(sessionStorage.getItem('rh_kn_opened_v1:principal-a')).toBeNull();
+    expect(sessionStorage.getItem('unrelated_session_key')).toBe('keep');
   });
 });

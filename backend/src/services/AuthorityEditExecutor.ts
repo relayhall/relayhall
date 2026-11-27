@@ -38,7 +38,7 @@ import { principalService, CredentialPolicyError } from './PrincipalService';
 import { warrantService, WarrantError, type WarrantAnchorInput } from './WarrantService';
 import { grantService, GrantError, type GrantVerb } from './GrantService';
 import { accessVehicleService } from './AccessVehicleService';
-import { delegationService } from './DelegationService';
+import { delegationService, isAppointedMainConnector, isMainDerivationEnabled, parseOwnExpression, type DelegationChain } from './DelegationService';
 import { stepUpService, StepUpError, stepUpChallengeBody } from './StepUpService';
 import { feedEventService, type FeedObjectType } from './FeedEventService';
 import { AUTHORIZATION_ACTIONS, grantAllows } from './AuthorizationService';
@@ -46,6 +46,7 @@ import { issuingCeiling } from './ConnectorCredentialIssuance';
 import type { ProfileRule } from './AccessProfileService';
 import { validateRequestedScopes as validateIssuableScopes } from '../utils/credentialAuthority';
 import { delegableScopes, scopesForRole } from '../utils/identityScopes';
+import { holdsWriteExitNarrowing, mainKeySeedNarrowing, metadataAfterPromotion, narrowingDecided, promotionNarrowing, SEEDED_STAMP_KEY, SEEDED_STAMP_SQL } from '../utils/mainKeySeed';
 import { rulesCovered, sourcesFromRules } from '../utils/authorityContainment';
 import { logCaughtWarning } from '../utils/secretSafeLog';
 import type { Scope } from '../utils/scopeMap';
@@ -101,6 +102,14 @@ export interface EditRefusal {
 }
 
 /** clause 13: `{error:'Refused', code, message, rule, subject, clause}`. */
+/** A refusal of the Main appointment core (`lockMainAppointment`, `writeMainAppointmentWithin`). */
+export class MainAppointmentError extends Error {
+  constructor(public readonly status: number, public readonly code: string, message: string) {
+    super(message);
+    this.name = 'MainAppointmentError';
+  }
+}
+
 export class AuthorityEditError extends Error {
   constructor(
     public readonly status: number,
@@ -147,8 +156,13 @@ function asEditRefusal(e: unknown, subject: EditRefusal['subject'], clause: stri
  * (AGENT_CREDENTIAL_NOT_EDITABLE), so the bind stands on its own even if an
  * Agent credential ever becomes editable for something else. The record E2
  * requires is the mint itself: a fresh mint that asks for the scope.
+ *
+ * DD-5 (document door, Choice C19): `knowledge-documents:write` joins the
+ * set on the same terms; the design makes it mint-only for Agents. The
+ * census in `knowledgeWriteDoor.test.ts` derives the set it must equal from
+ * the scopes `RULES` requires on the knowledge write door.
  */
-export const AGENT_MINT_ONLY_SCOPES: ReadonlySet<Scope> = new Set<Scope>(['knowledge-contents:write']);
+export const AGENT_MINT_ONLY_SCOPES: ReadonlySet<Scope> = new Set<Scope>(['knowledge-contents:write', 'knowledge-documents:write']);
 
 /** E149: the named refusal of an edit that would add a mint-only scope to an
  * Agent credential, or null. `adding` is what the edit or the filing adds. */
@@ -159,13 +173,42 @@ export function agentMintOnlyRefusal(principalKind: unknown, adding: unknown, su
   if (mintOnly.length === 0) return null;
   return refuse(422, 'AGENT_SCOPE_MINT_ONLY',
     `${mintOnly.join(', ')} reaches an Agent only when its mint requests it explicitly, inside the parent's grants (answer E2); an edit never adds it to an Agent credential, root included (E149): mint a fresh Agent that asks for it`,
-    subject, '9e', 'knowledge-contents:write reaches an Agent credential only through an explicit request at mint (E2, E149), never by an edit',
+    subject, '9e', `${[...AGENT_MINT_ONLY_SCOPES].join(', ')} reach an Agent credential only through an explicit request at mint (E2, E149), never by an edit`,
     { mintOnly });
 }
 
 // ── states ─────────────────────────────────────────────────────────────────
 
-export interface CredentialState { scopes: string[]; transport: Transport }
+export interface CredentialState {
+  scopes: string[];
+  transport: Transport;
+  scopeSource?: 'account-role';
+  baseScopes?: string[];
+  storedScopes?: string[];
+  narrowedScopes?: string[];
+}
+
+/**
+ * THE ONE DEFINITION of the scope set an edit of an appointed Main's
+ * account-role key is measured against (owner rulings E754, E768).
+ *
+ * With RELAYHALL_MAIN_DERIVATION on it is the designed view: the Account
+ * role's base minus the key's narrowing. With the switch off it is what the
+ * key holds, as at beta.128: its stored scopes minus its narrowing (the set
+ * DelegationService.scopesInForce serves). A requested scope outside this set
+ * is added (a widening), a scope in it that the request leaves out is narrowed,
+ * and a request that does both is one act that does both; no request size or
+ * history changes that. credentialState and the revert's state are its only
+ * callers, so every reader of a credential's state (classify, caps, snapshot,
+ * apply, the decide and revert paths, the agent's filing and ALREADY_HELD, the
+ * change-request filing and stale check, the decider's view) reads this set.
+ */
+export function mainKeyEditView(input: { base: readonly string[]; stored: readonly string[]; narrowed: readonly string[] }): string[] {
+  const narrowed = new Set(input.narrowed);
+  const from = isMainDerivationEnabled() ? input.base : input.stored;
+  return [...new Set(from.filter((s) => !narrowed.has(s)))];
+}
+
 export interface WarrantState {
   ceilingProfileVersionId: string | null;
   ceilingScopes: string[] | null;
@@ -267,6 +310,8 @@ export interface EditResult {
   revokedAgents: Array<{ principalId: string; credentialId: string }>;
   revokedPredecessorIds: string[];
   releasedTaskIds: string[];
+  holdsNow?: string[];
+  holdsWhenDerivationOn?: string[];
 }
 
 type Queryable = { query: (text: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> };
@@ -430,7 +475,17 @@ interface LockedObject {
 function snapshot(object: LockedObject, state: Record<string, unknown>, extra: Record<string, unknown> = {}): Record<string, unknown> {
   if (object.type === 'credential') {
     const s = state as unknown as CredentialState;
-    return { scopes: [...s.scopes], transport: s.transport, keyId: object.identity.keyId ?? null };
+    const objState = object.state as unknown as CredentialState | undefined;
+    const scopeSource = s.scopeSource ?? objState?.scopeSource;
+    return {
+      scopes: [...s.scopes],
+      transport: s.transport,
+      keyId: object.identity.keyId ?? null,
+      ...(scopeSource === 'account-role' ? { scopeSource: 'account-role' } : {}),
+      ...(Array.isArray(extra.narrowedScopes) ? { narrowedScopes: extra.narrowedScopes } : {}),
+      ...(Array.isArray(extra.holdsNow) ? { holdsNow: extra.holdsNow } : {}),
+      ...(Array.isArray(extra.holdsWhenDerivationOn) ? { holdsWhenDerivationOn: extra.holdsWhenDerivationOn } : {}),
+    };
   }
   if (object.type === 'warrant') {
     const s = state as unknown as WarrantState;
@@ -447,8 +502,81 @@ function snapshot(object: LockedObject, state: Record<string, unknown>, extra: R
   };
 }
 
-function credentialState(row: any): CredentialState {
-  return { scopes: parseJson<string[]>(row.scopes, []), transport: (row.transport ?? 'any') as Transport };
+export function credentialState(
+  row: any,
+  chain?: DelegationChain | null,
+  accountRole?: string | null,
+): CredentialState {
+  const transport = (row?.transport ?? 'any') as Transport;
+  if (!row || !chain) {
+    return {
+      transport,
+      scopes: [],
+    };
+  }
+  const stored = parseJson<string[]>(row.scopes, []);
+  const narrowed = parseJson<string[]>(row.narrowed_scopes, []);
+  const metadata = parseJson<Record<string, unknown>>(row.metadata, {});
+  const appointed = isAppointedMainConnector(chain);
+  const acting = chain.links[0];
+  // Review 4.8: the live receipt (the chain's EXISTS) is the ONE source of a
+  // transition, exactly as DelegationService.scopesInForce reads it.
+  const hasLiveTransition = acting?.hasLiveOauthMainTransition === true;
+  const hasUntransitionedOauth =
+    !hasLiveTransition &&
+    (row.credential_type === 'oauth_access_token' ||
+      metadata.issued_by === 'oauth' ||
+      Boolean(acting?.hasOauthCredential));
+  const holdsWrite = stored.includes('holds:write');
+  if (appointed && !holdsWrite && !hasUntransitionedOauth) {
+    if (!chain.alive || !accountRole || typeof accountRole !== 'string') {
+      return {
+        transport,
+        scopes: [],
+        scopeSource: 'account-role',
+        baseScopes: [],
+        storedScopes: stored,
+        narrowedScopes: narrowed,
+      };
+    }
+    const accountScopes = scopesForRole(accountRole);
+    if (accountScopes.length === 0) {
+      return {
+        transport,
+        scopes: [],
+        scopeSource: 'account-role',
+        baseScopes: [],
+        storedScopes: stored,
+        narrowedScopes: narrowed,
+      };
+    }
+    const effectiveChain: DelegationChain = hasLiveTransition
+      ? {
+          ...chain,
+          links: chain.links.map((link, idx) =>
+            idx === 0
+              ? {
+                  ...link,
+                  ownExpression: { scopes: 'parent', objects: 'parent' },
+                  storedOwnExpression: { scopes: 'parent', objects: 'parent' },
+                }
+              : link,
+          ),
+        }
+      : chain;
+    const base = delegationService.effectiveScopes(effectiveChain, delegableScopes(accountScopes), accountScopes);
+    return {
+      transport,
+      // E754/E768: the switch-on designed view, or with the switch off what the key holds.
+      scopes: mainKeyEditView({ base, stored, narrowed }),
+      scopeSource: 'account-role',
+      baseScopes: base,
+      storedScopes: stored,
+      narrowedScopes: narrowed,
+    };
+  }
+  const scopes = stored;
+  return { scopes, transport };
 }
 
 function warrantState(row: any): WarrantState {
@@ -495,12 +623,22 @@ export class AuthorityEditExecutor {
       // Never a secret column (clause 14).
       const row = (await client.query(
         `SELECT id, principal_id, credential_type, key_id, label, scopes, transport, expires_at, revoked_at,
-                grace_until, rotated_from_id, metadata
+                grace_until, rotated_from_id, metadata, narrowed_scopes
            FROM principal_credentials WHERE id = $1${forUpdate}`,
         [id])).rows[0];
       if (!row) return null;
+      let chain: DelegationChain | null = null;
+      let accountRole: string | null = null;
+      try {
+        chain = await delegationService.resolveChain(String(row.principal_id), client);
+        const top = chain.links[chain.links.length - 1];
+        accountRole = top && !top.parentPrincipalId && top.kind === 'human' ? (top.role ?? null) : null;
+      } catch {
+        chain = null;
+        accountRole = null;
+      }
       return {
-        type, id: String(row.id), row, state: credentialState(row), holderPrincipalId: String(row.principal_id),
+        type, id: String(row.id), row, state: credentialState(row, chain, accountRole), holderPrincipalId: String(row.principal_id),
         identity: { keyId: row.key_id ?? null },
       };
     }
@@ -530,7 +668,12 @@ export class AuthorityEditExecutor {
   /** clause 2 and 9e: the targets an edit refuses. `liveOnly` false is the
    * revert's reading: a dead object closes its record instead. `adding` is
    * what the edit adds to a credential's scopes (E149). */
-  async editableProblem(client: Queryable, object: LockedObject, adding: string[] = []): Promise<AuthorityEditError | null> {
+  async editableProblem(
+    client: Queryable,
+    object: LockedObject,
+    adding: string[] = [],
+    options?: { allowTransitionedOauthSessionEdit?: boolean },
+  ): Promise<AuthorityEditError | null> {
     if (object.type === 'credential') {
       const row = object.row;
       const principal = (await client.query(
@@ -552,7 +695,11 @@ export class AuthorityEditExecutor {
           'an Agent credential is never edited: a fresh Agent is a fresh mint (§7.3); narrow it through its Connector or warrant, or revoke it',
           'target', '9e', 'an Agent credential is never the target of an edit');
       }
-      if (parseJson<Record<string, unknown>>(row.metadata, {}).issued_by === 'oauth') {
+      const isOauthIssued = parseJson<Record<string, unknown>>(row.metadata, {}).issued_by === 'oauth';
+      const isTransitionedAccountRole =
+        options?.allowTransitionedOauthSessionEdit === true &&
+        (object.state as CredentialState).scopeSource === 'account-role';
+      if (isOauthIssued && !isTransitionedAccountRole) {
         return refuse(409, 'OAUTH_CREDENTIAL_RECONSENT',
           'a connection made by OAuth sign-in is changed by re-authorizing the application: its own() holds the consented scopes (DD-6)',
           'target', '9e', 'an OAuth-issued credential is re-authorized, not edited');
@@ -619,6 +766,14 @@ export class AuthorityEditExecutor {
       if (typeof fields.transport !== 'string' || !(TRANSPORTS as readonly string[]).includes(fields.transport)) {
         throw refuse(422, 'INVALID_TRANSPORT', "transport must be 'any', 'mcp' or 'api'", 'editor', '8a',
           'the transport pin is any, mcp or api');
+      }
+      if (
+        parseJson<Record<string, unknown>>(object.row.metadata, {}).issued_by === 'oauth' &&
+        fields.transport !== 'mcp'
+      ) {
+        throw refuse(409, 'OAUTH_CREDENTIAL_RECONSENT',
+          'an OAuth-issued credential is pinned to the mcp transport and cannot change transport (§3.3)',
+          'target', '9e', 'an OAuth-issued credential keeps transport mcp');
       }
       transport = fields.transport as Transport;
     }
@@ -769,7 +924,11 @@ export class AuthorityEditExecutor {
       }
       // clause 8a: within the Connector's own() when it is a list.
       const connector = chain.links[0];
-      const own = connector.ownExpression;
+      const own =
+        (object.state as CredentialState).scopeSource === 'account-role' &&
+        connector.hasLiveOauthMainTransition
+          ? { scopes: 'parent' as const, objects: 'parent' as const }
+          : connector.ownExpression;
       if (!own || (own.scopes !== 'parent' && added.some((scope) => !(own.scopes as string[]).includes(scope)))) {
         const beyond = own && own.scopes !== 'parent' ? added.filter((scope) => !(own.scopes as string[]).includes(scope)) : added;
         throw refuse(403, 'EXCEEDS_CONNECTOR_OWN',
@@ -891,15 +1050,143 @@ export class AuthorityEditExecutor {
       narrowedAgents: [], revokedAgents: [], revokedPredecessorIds: [], releasedTaskIds: [],
     };
     let finalState: Record<string, unknown> = input.after;
+    let extraAfter: Record<string, unknown> = {};
     if (object.type === 'credential') {
       const target = input.after as unknown as CredentialState;
-      // clause 9a: the edit is made IN PLACE, on the credential's row, and
-      // writes nothing but the scope set and the pin.
-      await client.query(
-        `UPDATE principal_credentials SET scopes = $2::jsonb, transport = $3 WHERE id = $1`,
-        [object.id, JSON.stringify(target.scopes), target.transport],
-      );
-      finalState = { scopes: target.scopes, transport: target.transport };
+      const beforeState = object.state as unknown as CredentialState;
+      if (beforeState.scopeSource === 'account-role') {
+        const base = beforeState.baseScopes ?? [];
+        const existingNarrowed = beforeState.narrowedScopes ?? [];
+        const storedBefore = beforeState.storedScopes ?? [];
+        // Owner rulings E754/E768: with the switch OFF the edit is measured against what the key holds
+        // (beforeState.scopes, mainKeyEditView): a requested scope it does not hold is ADDED to the stored
+        // list and its narrowing lifted, a held scope the request leaves out is NARROWED, and a mixed edit
+        // does both in this one act. The narrowing of the role's base stays the designed one in either
+        // mode (base minus the requested set), so it persists when the switch is turned on; the stored list
+        // is written only when the edit adds to it (m23).
+        const switchOff = !isMainDerivationEnabled();
+        const addedToStored = switchOff ? target.scopes.filter((s) => !beforeState.scopes.includes(s)) : [];
+        const newNarrowed = switchOff
+          ? [
+            ...new Set([
+              ...existingNarrowed.filter((s) => !base.includes(s) && !target.scopes.includes(s)),
+              ...base.filter((s) => !target.scopes.includes(s)),
+              ...beforeState.scopes.filter((s) => !target.scopes.includes(s)),
+            ]),
+          ]
+          : [
+            ...new Set([
+              ...existingNarrowed.filter((s) => !base.includes(s)),
+              ...base.filter((s) => !target.scopes.includes(s)),
+            ]),
+          ];
+        const storedAfter = [...new Set([...storedBefore, ...addedToStored])];
+        if (addedToStored.length > 0) {
+          await client.query(
+            `UPDATE principal_credentials SET scopes = $2::jsonb, narrowed_scopes = $3::jsonb, transport = $4, metadata = ${SEEDED_STAMP_SQL} WHERE id = $1`,
+            [object.id, JSON.stringify(storedAfter), JSON.stringify(newNarrowed), target.transport],
+          );
+        } else {
+          await client.query(
+            `UPDATE principal_credentials SET narrowed_scopes = $2::jsonb, transport = $3, metadata = ${SEEDED_STAMP_SQL} WHERE id = $1`,
+            [object.id, JSON.stringify(newNarrowed), target.transport],
+          );
+        }
+        // §3.3: maintain the union of narrowed_scopes on any live oauth_main_transitions receipt
+        if (object.holderPrincipalId) {
+          const liveTransitionRes = await client.query(
+            `SELECT id, narrowed_scopes
+               FROM oauth_main_transitions
+              WHERE connector_principal_id = $1
+                AND withdrawn_at IS NULL
+              FOR UPDATE`,
+            [object.holderPrincipalId],
+          );
+          if (liveTransitionRes.rows[0]) {
+            const receiptNarrowed = parseJson<string[]>(liveTransitionRes.rows[0].narrowed_scopes, []);
+            const addedNarrowing = newNarrowed.filter((s) => !existingNarrowed.includes(s));
+            const liftedNarrowing = existingNarrowed.filter((s) => !newNarrowed.includes(s));
+            const stillNarrowedElsewhere = new Set<string>();
+            if (liftedNarrowing.length > 0) {
+              const otherLiveCreds = await client.query(
+                `SELECT narrowed_scopes
+                   FROM principal_credentials
+                  WHERE principal_id = $1
+                    AND id <> $2
+                    AND revoked_at IS NULL
+                    AND (expires_at IS NULL OR expires_at > clock_timestamp())
+                    AND (grace_until IS NULL OR grace_until > clock_timestamp())`,
+                [object.holderPrincipalId, object.id],
+              );
+              for (const credRow of otherLiveCreds.rows) {
+                for (const s of parseJson<string[]>(credRow.narrowed_scopes, [])) {
+                  stillNarrowedElsewhere.add(s);
+                }
+              }
+            }
+            const removedFromReceipt = new Set(
+              liftedNarrowing.filter((s) => !stillNarrowedElsewhere.has(s)),
+            );
+            const updatedReceiptNarrowed = [
+              ...new Set([
+                ...receiptNarrowed.filter((s) => !removedFromReceipt.has(s)),
+                ...addedNarrowing,
+                ...newNarrowed,
+              ]),
+            ].sort();
+            await client.query(
+              `UPDATE oauth_main_transitions
+                  SET narrowed_scopes = $2::jsonb
+                WHERE id = $1`,
+              [liveTransitionRes.rows[0].id, JSON.stringify(updatedReceiptNarrowed)],
+            );
+          }
+        }
+        const holdsWhenDerivationOn = base.filter((s) => !newNarrowed.includes(s));
+        const holdsNow = isMainDerivationEnabled()
+          ? holdsWhenDerivationOn
+          : storedAfter.filter((s) => !newNarrowed.includes(s) && base.includes(s));
+        finalState = {
+          transport: target.transport,
+          scopes: target.scopes,
+          scopeSource: 'account-role',
+        };
+        extraAfter = { narrowedScopes: newNarrowed, holdsNow, holdsWhenDerivationOn };
+        result.holdsNow = holdsNow;
+        result.holdsWhenDerivationOn = holdsWhenDerivationOn;
+      } else {
+        const leavingHolds = await this.narrowingLeavingHoldsWrite(client, object, target.scopes);
+        if (leavingHolds) {
+          // Owner ruling E773: a Main key taken off holds:write starts deriving its Account role, so the
+          // edit writes the narrowing that keeps it at what it requested, switch on or off, and stamps the
+          // key decided (E697 never re-seeds it).
+          await client.query(
+            `UPDATE principal_credentials SET scopes = $2::jsonb, transport = $3, narrowed_scopes = $4::jsonb, metadata = ${SEEDED_STAMP_SQL} WHERE id = $1`,
+            [object.id, JSON.stringify(target.scopes), target.transport, JSON.stringify(leavingHolds.next)],
+          );
+          // §3.3: a live OAuth Main transition receipt keeps the union of its Connector's narrowings.
+          const receipt = (await client.query(
+            `SELECT id, narrowed_scopes FROM oauth_main_transitions
+              WHERE connector_principal_id = $1 AND withdrawn_at IS NULL FOR UPDATE`,
+            [object.holderPrincipalId])).rows[0];
+          if (receipt) {
+            const receiptNarrowed = parseJson<string[]>(receipt.narrowed_scopes, []);
+            await client.query(
+              `UPDATE oauth_main_transitions SET narrowed_scopes = $2::jsonb WHERE id = $1`,
+              [receipt.id, JSON.stringify([...new Set([...receiptNarrowed, ...leavingHolds.next])].sort())],
+            );
+          }
+          extraAfter = { narrowedScopes: leavingHolds.next };
+        } else {
+          // clause 9a: the edit is made IN PLACE, on the credential's row, and
+          // writes nothing but the scope set and the pin.
+          await client.query(
+            `UPDATE principal_credentials SET scopes = $2::jsonb, transport = $3 WHERE id = $1`,
+            [object.id, JSON.stringify(target.scopes), target.transport],
+          );
+        }
+        finalState = { scopes: target.scopes, transport: target.transport };
+      }
     } else if (object.type === 'warrant') {
       const target = input.after as unknown as WarrantTarget;
       const ceilingMoves = input.classification.moves.ceiling !== 'same';
@@ -970,14 +1257,21 @@ export class AuthorityEditExecutor {
       );
       finalState = { verb: target.verb, expiresAt: target.expiresAt, resourceId: target.resourceId };
     }
-    result.after = snapshot(object, finalState, { releasedTaskIds: result.releasedTaskIds });
+    result.after = snapshot(object, finalState, { releasedTaskIds: result.releasedTaskIds, ...extraAfter });
 
     const chain = object.holderPrincipalId ? await auditChainFor(client, object.holderPrincipalId) : [];
+    const credBeforeState = object.type === 'credential' ? (object.state as unknown as CredentialState) : null;
     const audit = await auditService.record({
       action: EDIT_STEP_UP_ACTIONS[object.type], actor, resourceType: object.type, resourceId: object.id,
       metadata: {
         clause: 'AZ-A13', direction: input.classification.direction, path: input.path, approvalId: input.approvalId,
         entryPoint: input.entryPoint, changed: input.classification.changed, before: result.before, after: result.after,
+        ...(credBeforeState
+          ? {
+              scopeSource: credBeforeState.scopeSource ?? 'credential',
+              derivedScopes: result.holdsNow ?? credBeforeState.scopes,
+            }
+          : {}),
         deciderStanding: input.deciderStanding, stepUp: input.stepUp, lifetime: input.lifetime, follows: input.follows,
         ...(input.residual && input.residual.length > 0 ? { residual: input.residual } : {}),
         chain,
@@ -1164,7 +1458,7 @@ export class AuthorityEditExecutor {
         throw refuse(404, `${input.type.toUpperCase()}_NOT_FOUND`, `No such ${input.type}`, 'target', 15, 'the edited object exists');
       }
       holderForAudit = object.holderPrincipalId;
-      const problem = await this.editableProblem(client, object, this.scopesAdded(object, input.fields.scopes));
+      const problem = await this.editableProblem(client, object, this.scopesAdded(object, input.fields.scopes), { allowTransitionedOauthSessionEdit: true });
       if (problem) throw problem;
       const { after, classification } = await this.target(object, input.fields, actor);
       if (classification.changed.length === 0) {
@@ -1641,12 +1935,48 @@ export class AuthorityEditExecutor {
         kind: 'authority-edit', path: 'revert', outcome, objectType: type, objectId: String(row.edit_object_id), ...extra,
       });
     };
-    const object = await this.lockObject(client, type, String(row.edit_object_id));
-    const dead = !object || (await this.editableProblem(client, object)) !== null;
+    let object = await this.lockObject(client, type, String(row.edit_object_id));
+    const dead = !object || (await this.editableProblem(client, object, [], { allowTransitionedOauthSessionEdit: true })) !== null;
     if (!object || dead) {
       // "A revert on an object that is no longer live closes its record with nothing to apply."
       await stamp('closed', { reason: 'the object is no longer live' });
       return 'closed';
+    }
+    if (type === 'credential') {
+      const recordIsAccountRole =
+        before.scopeSource === 'account-role' || approved.scopeSource === 'account-role';
+      if (!recordIsAccountRole) {
+        // §3.2 revert discriminator (d8, m11): a record without scopeSource: 'account-role'
+        // reverts principal_credentials.scopes only and never touches narrowed_scopes.
+        object = {
+          ...object,
+          state: {
+            transport: (object.row.transport ?? 'any') as Transport,
+            scopes: parseJson<string[]>(object.row.scopes, []),
+          },
+        };
+      } else if ((object.state as CredentialState).scopeSource !== 'account-role') {
+        // §3.2 revert discriminator (d7, m10): a Main record with scopeSource: 'account-role'
+        // always reverts narrowed_scopes and never principal_credentials.scopes.
+        const chain = await delegationService.resolveChain(String(object.row.principal_id), client);
+        const top = chain.links[chain.links.length - 1];
+        const accountScopes = scopesForRole(top?.role ?? null);
+        const base = delegationService.effectiveScopes(chain, delegableScopes(accountScopes), accountScopes);
+        const narrowed = parseJson<string[]>(object.row.narrowed_scopes, []);
+        const stored = parseJson<string[]>(object.row.scopes, []);
+        object = {
+          ...object,
+          state: {
+            transport: (object.row.transport ?? 'any') as Transport,
+            // E754/E768: measured as the edit was (the switch-off view is what the key holds).
+            scopes: mainKeyEditView({ base, stored, narrowed }),
+            scopeSource: 'account-role',
+            baseScopes: base,
+            storedScopes: stored,
+            narrowedScopes: narrowed,
+          },
+        };
+      }
     }
     const plan = await this.revertPlan(object, before, approved);
     // E148: the residuals the revert keeps are named in the record it closes.
@@ -1822,6 +2152,457 @@ export class AuthorityEditExecutor {
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * THE MAIN APPOINTMENT'S OWN CORE (PR9), shared by the direct door
+   * `POST /principals/:id/owner-control` and the `identity.main_appointment`
+   * apply (section 8.3: an approval runs the direct act's own code as its
+   * decider). Locks the owning human and the Connector, and refuses unless the
+   * human is an active, parentless, non-legacy person and the Connector is its
+   * own direct, unbound, non-legacy Service child (active, when appointing).
+   */
+  async lockMainAppointment(client: PoolClient, humanId: string, connectorId: string, requireActiveConnector: boolean):
+    Promise<{ human: any; connector: any }> {
+    const rows = await client.query(
+      `SELECT id, kind, handle, display_name, role, status, parent_principal_id,
+              legacy_identity, bound_task_id, source_tag, own_expression, owner_control_account_id
+         FROM principals
+        WHERE id=ANY($1::uuid[])
+        ORDER BY id FOR UPDATE`,
+      [[humanId, connectorId]]);
+    const human = rows.rows.find((row: any) => String(row.id).toLowerCase() === humanId.toLowerCase());
+    const connector = rows.rows.find((row: any) => String(row.id).toLowerCase() === connectorId.toLowerCase());
+    if (!human || human.kind !== 'human' || human.status !== 'active' || human.parent_principal_id
+      || human.legacy_identity || !connector || connector.kind !== 'service'
+      || connector.parent_principal_id !== human.id || connector.legacy_identity || connector.bound_task_id
+      || requireActiveConnector && connector.status !== 'active') {
+      throw new MainAppointmentError(403, 'OWN_CONNECTOR_REQUIRED', 'Only a direct Service connector of this account can hold owner control');
+    }
+    await this.assertNotGatewayPrincipal(client, connector.id);
+    return { human, connector };
+  }
+
+  private async assertNotGatewayPrincipal(client: PoolClient, principalId: string): Promise<void> {
+    const gwCheck = await client.query('SELECT 1 FROM services WHERE principal_id = $1 AND kind = $2 LIMIT 1', [principalId, 'gateway']);
+    if (gwCheck.rows.length > 0) {
+      throw new MainAppointmentError(409, 'GATEWAY_CANNOT_BE_MAIN', 'A messaging gateway principal may never be appointed as Main');
+    }
+  }
+
+  /**
+   * The write of a Main appointment or withdrawal on rows `lockMainAppointment`
+   * locked: the OAuth-origin gate (an OAuth-provisioned Connector needs the
+   * OAuth Main transition review first, E714), the appointment column, the
+   * withdrawal of a live OAuth transition receipt, the E717 seed of the
+   * Connector's existing keys, and the `principal.owner_control` audit row.
+   * The caller clears the principal read cache after COMMIT.
+   */
+  async writeMainAppointmentWithin(client: PoolClient, input: {
+    human: any; connector: any; enabled: boolean; reason: string; actor: AuditActor;
+    stepUp: { tokenId: string; method: string } | null; metadata?: Record<string, unknown>;
+  }): Promise<{ seeded: Awaited<ReturnType<AuthorityEditExecutor['seedMainConnectorCredentials']>> | null }> {
+    const { human, connector } = input;
+    await this.assertNotGatewayPrincipal(client, connector.id);
+    if (input.enabled && await principalService.hasAnyOauthOrigin(client, connector)) {
+      throw new MainAppointmentError(409, 'OAUTH_MAIN_TRANSITION_REQUIRED',
+        'An OAuth-provisioned Connector requires the OAuth Main transition review before it can derive from your Account');
+    }
+    const previousParsedOwn = parseOwnExpression(connector.own_expression);
+    const previousObjectCap = previousParsedOwn ? previousParsedOwn.objects : null;
+    if (input.enabled) {
+      await client.query(
+        `UPDATE principals
+            SET owner_control_account_id = $2,
+                own_expression = CASE
+                  WHEN own_expression IS NULL
+                    THEN '{"scopes":"parent","objects":"parent"}'::jsonb
+                  ELSE jsonb_set(own_expression, '{objects}', '"parent"'::jsonb, true)
+                END
+          WHERE id = $1`,
+        [connector.id, human.id],
+      );
+    } else {
+      await client.query('UPDATE principals SET owner_control_account_id=$2 WHERE id=$1',
+        [connector.id, null]);
+    }
+    if (!input.enabled) {
+      await client.query(
+        `UPDATE oauth_main_transitions
+            SET withdrawn_at = clock_timestamp(),
+                withdrawn_reason = $2
+          WHERE connector_principal_id = $1
+            AND withdrawn_at IS NULL`,
+        [connector.id, input.reason],
+      );
+    }
+    const seeded = input.enabled
+      ? await this.seedMainConnectorCredentials(client, connector.id, { seed: 'E717', actor: input.actor })
+      : null;
+    const derivedScopes = delegableScopes(scopesForRole(human.role));
+    const keySources = await this.credentialScopeSources(client, connector.id);
+    await auditService.record({ action: 'principal.owner_control', actor: input.actor,
+      resourceType: 'principal', resourceId: connector.id,
+      metadata: {
+        accountPrincipalId: human.id,
+        enabled: input.enabled,
+        reason: input.reason,
+        ...(input.enabled ? { previousObjectCap } : {}),
+        // Review 4.7: the source follows the keys (scopesInForce on each live key
+        // after this write), never the switch alone.
+        scopeSource: Object.values(keySources).includes('account-role') ? 'account-role' : 'credential',
+        credentialScopeSources: keySources,
+        derivedScopes: input.enabled ? derivedScopes : [],
+        ...(input.stepUp ? { stepUpTokenId: input.stepUp.tokenId, stepUpMethod: input.stepUp.method } : {}),
+        ...(seeded ? { seededCredentialIds: seeded.filter((entry) => entry.updated).map((entry) => entry.credentialId) } : {}),
+        ...(input.metadata ?? {}),
+      } }, client);
+    return { seeded };
+  }
+
+  /**
+   * Review 4.7: what each live key of a Connector is sourced from right now,
+   * by the one resolver (`scopesInForce`), for an audit row's `scopeSource`.
+   */
+  async credentialScopeSources(client: Queryable, principalId: string): Promise<Record<string, 'account-role' | 'credential'>> {
+    const chain = await delegationService.resolveChain(principalId, client);
+    const account = chain.links[chain.links.length - 1];
+    const rows = await client.query(
+      `SELECT id, scopes, narrowed_scopes, metadata FROM principal_credentials
+        WHERE principal_id = $1 AND credential_type <> 'password' AND revoked_at IS NULL
+          AND (grace_until IS NULL OR grace_until > clock_timestamp())
+          AND (expires_at IS NULL OR expires_at > clock_timestamp())
+        ORDER BY created_at ASC, id ASC`,
+      [principalId],
+    );
+    const out: Record<string, 'account-role' | 'credential'> = {};
+    for (const row of rows.rows) {
+      out[String(row.id)] = delegationService.scopesInForce(chain, row, account?.role ?? null).source;
+    }
+    return out;
+  }
+
+  /**
+   * Shared seed helper for E697 (the pre-switch seed script) and E717 (every
+   * appointment door: the owner-control route, the identity.main_appointment
+   * approval, the OAuth Main transition).
+   *
+   * Every live key of `connectorId` (rotation grace included: a graced key is
+   * still accepted, review 4.2) that `mainKeySeedNarrowing` seeds gets
+   * `narrowed_scopes = existing ∪ (role base minus stored)` and the seeded
+   * stamp, audited `credential.edit` with `metadata.seed` when the narrowing
+   * changes. E697 never touches a key whose narrowing was already decided (the
+   * stamp, or a narrowing beyond what a promotion added: `narrowingDecided`), so
+   * a re-run never undoes a lift (review 4.3); an appointment seeds again by design (E717: a lift on such a key is
+   * repeated after a re-appointment). A failure to resolve the chain is
+   * thrown, never read as "nothing to seed" (review 4.5): the appointment it
+   * belongs to rolls back.
+   */
+  async seedMainConnectorCredentials(
+    client: Queryable,
+    connectorId: string,
+    options: { seed: 'E697' | 'E717'; dryRun?: boolean; actor?: AuditActor },
+  ): Promise<Array<{
+    credentialId: string;
+    keyId: string | null;
+    label: string | null;
+    connectorId: string;
+    transport: string;
+    storedScopes: string[];
+    beforeNarrowedScopes: string[];
+    afterNarrowedScopes: string[];
+    inForceAfter: string[];
+    updated: boolean;
+  }>> {
+    const chain = await delegationService.resolveChain(connectorId, client);
+    if (!chain.alive || !isAppointedMainConnector(chain)) return [];
+    const account = chain.links[chain.links.length - 1];
+    if (!account || account.kind !== 'human' || account.parentPrincipalId || !account.role) return [];
+    const accountScopes = scopesForRole(account.role);
+    const base = delegationService.effectiveScopes(chain, delegableScopes(accountScopes), accountScopes);
+
+    const rows = await client.query(
+      `SELECT id, principal_id, credential_type, key_id, label,
+              transport, scopes, expires_at, revoked_at,
+              grace_until, narrowed_scopes, metadata
+         FROM principal_credentials
+        WHERE principal_id = $1
+          AND credential_type <> 'password'
+          AND revoked_at IS NULL
+          AND (grace_until IS NULL OR grace_until > clock_timestamp())
+          AND (expires_at IS NULL OR expires_at > clock_timestamp())
+        ORDER BY created_at ASC, id ASC${options.dryRun ? '' : ' FOR UPDATE'}`,
+      [connectorId],
+    );
+
+    const actor: AuditActor = options.actor ?? { handle: 'system', authMethod: 'system' };
+    const seeded: Array<{
+      credentialId: string;
+      keyId: string | null;
+      label: string | null;
+      connectorId: string;
+      transport: string;
+      storedScopes: string[];
+      beforeNarrowedScopes: string[];
+      afterNarrowedScopes: string[];
+      inForceAfter: string[];
+      updated: boolean;
+    }> = [];
+
+    for (const row of rows.rows) {
+      const nextNarrowed = mainKeySeedNarrowing(row, account.role);
+      if (!nextNarrowed) continue;
+      const transport = String(row.transport ?? 'any');
+      const stored = parseJson<string[]>(row.scopes, []);
+      const metadata = parseJson<Record<string, unknown>>(row.metadata, {});
+      const existingNarrowed = parseJson<string[]>(row.narrowed_scopes, []);
+      if (options.seed === 'E697' && narrowingDecided(row)) {
+        continue;
+      }
+      const beforeScopes = base.filter((scope) => !existingNarrowed.includes(scope));
+      const afterScopes = base.filter((scope) => !nextNarrowed.includes(scope));
+      const changed = !sameSet(existingNarrowed, nextNarrowed);
+      if (!options.dryRun && (changed || metadata[SEEDED_STAMP_KEY] === undefined)) {
+        await client.query(
+          `UPDATE principal_credentials SET narrowed_scopes = $2::jsonb, metadata = ${SEEDED_STAMP_SQL} WHERE id = $1`,
+          [row.id, JSON.stringify(nextNarrowed)],
+        );
+      }
+      if (!changed) continue;
+      if (!options.dryRun) {
+        await auditService.record(
+          {
+            action: 'credential.edit',
+            actor,
+            resourceType: 'credential',
+            resourceId: String(row.id),
+            metadata: {
+              seed: options.seed,
+              connectorPrincipalId: connectorId,
+              keyId: row.key_id ?? null,
+              transport,
+              before: {
+                scopes: beforeScopes,
+                narrowedScopes: existingNarrowed,
+                transport,
+                keyId: row.key_id ?? null,
+                scopeSource: 'account-role',
+              },
+              after: {
+                scopes: afterScopes,
+                narrowedScopes: nextNarrowed,
+                transport,
+                keyId: row.key_id ?? null,
+                scopeSource: 'account-role',
+              },
+              chain: await auditChainFor(client, connectorId),
+            },
+          },
+          client as PoolClient,
+        );
+      }
+      seeded.push({
+        credentialId: String(row.id),
+        keyId: row.key_id ?? null,
+        label: row.label ?? null,
+        connectorId,
+        transport,
+        storedScopes: stored,
+        beforeNarrowedScopes: existingNarrowed,
+        afterNarrowedScopes: nextNarrowed,
+        inForceAfter: afterScopes,
+        updated: !options.dryRun,
+      });
+    }
+    return seeded;
+  }
+
+  /**
+   * Seed all active appointed Main Connectors across the board (E697 script).
+   */
+  async seedAllAppointedMainCredentials(options: {
+    seed?: 'E697' | 'E717';
+    dryRun?: boolean;
+    actor?: AuditActor;
+    client?: Queryable;
+  } = {}): Promise<{
+    dryRun: boolean;
+    seed: 'E697' | 'E717';
+    connectorsChecked: number;
+    credentialsSeeded: Array<{
+      credentialId: string;
+      keyId: string | null;
+      label: string | null;
+      connectorId: string;
+      transport: string;
+      storedScopes: string[];
+      beforeNarrowedScopes: string[];
+      afterNarrowedScopes: string[];
+      inForceAfter: string[];
+      updated: boolean;
+    }>;
+  }> {
+    const seedTag = options.seed ?? 'E697';
+    const dryRun = Boolean(options.dryRun);
+    const runOn = async (q: Queryable) => {
+      const mains = await q.query(
+        `SELECT p.id
+           FROM principals p
+           JOIN principals acct ON acct.id = p.parent_principal_id
+          WHERE p.kind = 'service'
+            AND p.status = 'active'
+            AND p.legacy_identity = FALSE
+            AND p.bound_task_id IS NULL
+            AND acct.kind = 'human'
+            AND acct.status = 'active'
+            AND acct.legacy_identity = FALSE
+            AND acct.parent_principal_id IS NULL
+            AND p.owner_control_account_id = acct.id
+          ORDER BY p.id ASC`,
+      );
+      const allSeeded = [];
+      for (const row of mains.rows) {
+        const items = await this.seedMainConnectorCredentials(q, String(row.id), {
+          seed: seedTag,
+          dryRun,
+          actor: options.actor,
+        });
+        allSeeded.push(...items);
+      }
+      return {
+        dryRun,
+        seed: seedTag,
+        connectorsChecked: mains.rows.length,
+        credentialsSeeded: allSeeded,
+      };
+    };
+
+    if (options.client || dryRun) {
+      return runOn(options.client ?? pool);
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const out = await runOn(client);
+      await client.query('COMMIT');
+      return out;
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Owner ruling E773: the narrowing an edit writes on an appointed Main's key
+   * that it takes off `holds:write` (`holdsWriteExitNarrowing`). Such a key
+   * never derived, so the edit was measured on its stored list; once off
+   * `holds:write` it derives its Account role. Null when the edit keeps
+   * `holds:write`, the key never held it, or its Connector is not an appointed
+   * Main. A chain that cannot be resolved refuses the edit (it is thrown),
+   * never read as "not a Main".
+   */
+  async narrowingLeavingHoldsWrite(client: Queryable, object: LockedObject, requested: string[]): Promise<{ next: string[] } | null> {
+    if (!object.holderPrincipalId) return null;
+    if (holdsWriteExitNarrowing(object.row, requested, null) === null) return null;
+    const chain = await delegationService.resolveChain(object.holderPrincipalId, client);
+    if (!isAppointedMainConnector(chain)) return null;
+    const top = chain.links[chain.links.length - 1];
+    const accountRole = top && !top.parentPrincipalId && top.kind === 'human' ? (top.role ?? null) : null;
+    const next = holdsWriteExitNarrowing(object.row, requested, accountRole);
+    return next === null ? null : { next };
+  }
+
+  /**
+   * Owner rulings E755, E773, E776: a key never gains scopes through a role
+   * change. Inside the role write's transaction (PrincipalRoleService.apply,
+   * both doors), every live credential of the Account's appointed Main
+   * Connectors (live keys, keys in rotation grace, OAuth tokens, mcp-pinned
+   * keys, stamped or not) gains in its narrowing the delegable scopes the new
+   * role adds to the old one (`promotionNarrowing`), so neither the switch-on
+   * view (base minus narrowed) nor the switch-off one (stored minus narrowed,
+   * capped by the role) grows. Revoked and expired keys, and keys whose grace
+   * has lapsed, are left alone. An unstamped key records what was added
+   * (`metadataAfterPromotion`), so the E697 seed still seeds it
+   * (`narrowingDecided`). Widening such a key afterwards is an explicit
+   * authority edit (step-up, the decider's caps). A scope narrowed here stays
+   * narrowed through a demotion and a later re-promotion: re-gaining it needs
+   * that explicit edit.
+   *
+   * A Connector's live OAuth Main transition receipt (section 3.3) is copied
+   * onto every token it is issued next, a fresh code exchange or a
+   * re-authorization. The receipt is the owner's decided narrowing for those
+   * tokens, so it gains what the new role adds in the same transaction, whether
+   * or not a live token is left.
+   */
+  async narrowMainKeysOnPromotion(client: Queryable, input: {
+    accountId: string; previousRole: string | null; role: string | null; actor: AuditActor;
+  }): Promise<{
+    keys: Array<{ credentialId: string; connectorId: string; addedNarrowing: string[] }>;
+    receipts: Array<{ transitionId: string; connectorId: string; addedNarrowing: string[] }>;
+  }> {
+    const before = new Set(delegableScopes(scopesForRole(input.previousRole)));
+    const gained = delegableScopes(scopesForRole(input.role)).filter((s) => !before.has(s));
+    const out: Array<{ credentialId: string; connectorId: string; addedNarrowing: string[] }> = [];
+    const receipts: Array<{ transitionId: string; connectorId: string; addedNarrowing: string[] }> = [];
+    if (gained.length === 0) return { keys: out, receipts };
+    const connectors = await client.query(
+      `SELECT id FROM principals
+        WHERE kind = 'service' AND parent_principal_id = $1 AND owner_control_account_id = $1
+        ORDER BY id`,
+      [input.accountId]);
+    for (const connector of connectors.rows) {
+      const connectorId = String(connector.id);
+      const keys = await client.query(
+        `SELECT id, key_id, transport, scopes, narrowed_scopes, metadata FROM principal_credentials
+          WHERE principal_id = $1 AND credential_type <> 'password' AND revoked_at IS NULL
+            AND (grace_until IS NULL OR grace_until > clock_timestamp())
+            AND (expires_at IS NULL OR expires_at > NOW())
+          ORDER BY created_at ASC, id ASC FOR UPDATE`,
+        [connectorId]);
+      for (const row of keys.rows) {
+        const addedNarrowing = promotionNarrowing(row, gained);
+        if (addedNarrowing.length === 0) continue;
+        const existing = parseJson<string[]>(row.narrowed_scopes, []);
+        const next = [...existing, ...addedNarrowing];
+        await client.query(
+          `UPDATE principal_credentials SET narrowed_scopes = $2::jsonb, metadata = $3::jsonb WHERE id = $1`,
+          [row.id, JSON.stringify(next), JSON.stringify(metadataAfterPromotion(row, addedNarrowing))],
+        );
+        await auditService.record({
+          action: 'credential.edit', actor: input.actor, resourceType: 'credential', resourceId: String(row.id),
+          metadata: {
+            seed: 'E755',
+            reason: 'a role promotion never widens a live credential of an appointed Main',
+            connectorPrincipalId: connectorId, keyId: row.key_id ?? null, transport: String(row.transport ?? 'any'),
+            previousRole: input.previousRole, role: input.role,
+            before: { narrowedScopes: existing }, after: { narrowedScopes: next }, addedNarrowing,
+            chain: await auditChainFor(client, connectorId),
+          },
+        }, client as PoolClient);
+        out.push({ credentialId: String(row.id), connectorId, addedNarrowing });
+      }
+      const receipt = await client.query(
+        `SELECT id, narrowed_scopes FROM oauth_main_transitions
+          WHERE connector_principal_id = $1 AND withdrawn_at IS NULL
+          FOR UPDATE`,
+        [connectorId]);
+      if (receipt.rows[0]) {
+        const receiptNarrowed = parseJson<string[]>(receipt.rows[0].narrowed_scopes, []);
+        const adds = gained;
+        const addedNarrowing = adds.filter((s) => !receiptNarrowed.includes(s));
+        if (addedNarrowing.length > 0) {
+          const next = [...new Set([...receiptNarrowed, ...addedNarrowing])].sort();
+          await client.query(
+            `UPDATE oauth_main_transitions SET narrowed_scopes = $2::jsonb WHERE id = $1`,
+            [receipt.rows[0].id, JSON.stringify(next)],
+          );
+          receipts.push({ transitionId: String(receipt.rows[0].id), connectorId, addedNarrowing: [...addedNarrowing].sort() });
+        }
+      }
+    }
+    return { keys: out, receipts };
   }
 }
 

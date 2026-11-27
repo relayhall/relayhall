@@ -63,7 +63,10 @@
 // door), which writes an Approval of this kind already approved.
 import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
-import { stepUpService } from './StepUpService';
+import { derivedBindingOf, stepUpRequiredError, stepUpService } from './StepUpService';
+import {
+  approvalBatchOn, approvalClassOfRow, decisionDigestOfRow, stepUpGraceOn, stepUpOffersFor, type StepUpOffer,
+} from '../utils/stepUpGrace';
 import { auditService, type AuditActor } from './AuditService';
 import { auditChainFor } from '../utils/auditChain';
 import { principalService } from './PrincipalService';
@@ -77,7 +80,7 @@ import {
   agentMintService, AgentMintError, validateRequestedScopes, normalizeMintRole,
   type MintedAgentPack,
 } from './AgentMintService';
-import { delegationService, type ChainLink } from './DelegationService';
+import { delegationService, isAppointedMainConnector, type ChainLink } from './DelegationService';
 import { grantService, GrantError, GRANT_RESOURCE_TYPES, type GrantResourceType, type GrantVerb } from './GrantService';
 import {
   ruleCovered, rulesCovered, scopesWithin, sourcesFromEffectiveAccess, sourcesFromRules,
@@ -181,6 +184,62 @@ export class ApprovalError extends Error {
 
 const err = (status: number, code: string, message: string) => new ApprovalError(status, code, message);
 
+/** The approve-time inputs that change what is approved; a grace or batch decision carries none of them. */
+const DECISION_EDIT_FIELDS = [
+  'editedScopes', 'editedRules', 'editedExpiresAt', 'editedGranteePrincipalId', 'editedKind', 'editedTransport',
+  'editedTargetPrincipalId', 'lifetime', 'editedObject', 'editedChange', 'fingerprintConfirmation',
+] as const;
+
+/**
+ * W95 (card 0ea090b2; design v1.4 section 3.4; owner ruling E988): a derived
+ * (`grace` or `batch`) step-up is spent only on what it was minted for, judged
+ * on the LOCKED row inside the decide transaction, before any arm runs:
+ *   - its switch is on now (G9; turning one off stops tokens already minted);
+ *   - the decision is approve (Q1 B, section 4.1), as requested (no edit,
+ *     narrowing, lifetime or fingerprint);
+ *   - the locked row's class, its predicate included, is L for grace and L or
+ *     B for a batch (G5, Q4 A);
+ *   - grace: the request predates the sign-in (G6), compared in SQL;
+ *   - the digest of the locked row is the one she was shown (G7).
+ * Every refusal throws, so the transaction rolls back and the token stays
+ * unspent; an interactive token passes untouched.
+ */
+async function assertDerivedDecision(client: PoolClient, row: any, input: DecideInput): Promise<void> {
+  const binding = derivedBindingOf(input.stepUp);
+  if (!binding) return;
+  const approvalId = String(row.id);
+  const refuseStepUp = async (why: string): Promise<never> => {
+    throw await stepUpRequiredError(input.deciderPrincipalId, 'approval.decide', approvalId, why, client);
+  };
+  const switchOn = binding.provenance === 'grace' ? stepUpGraceOn() : approvalBatchOn();
+  if (!switchOn) await refuseStepUp(`a ${binding.provenance} sign-in is switched off: sign in to decide this request`);
+  if (input.decision !== 'approve') await refuseStepUp(`a ${binding.provenance} sign-in only approves: sign in to deny this request`);
+  // Round-1 N1 (migration 204's binding facts): the token row's session and
+  // device key are the deciding request's own, or the token is not spent.
+  if (!binding.sessionId || binding.sessionId !== (input.deciderSession?.sessionId ?? null)) {
+    await refuseStepUp(`this ${binding.provenance} sign-in belongs to another session: sign in to decide this request`);
+  }
+  if (!binding.deviceKey || binding.deviceKey !== (input.deciderSession?.deviceKey ?? null)) {
+    await refuseStepUp(`this ${binding.provenance} sign-in was made on another device: sign in to decide this request`);
+  }
+  const edited = DECISION_EDIT_FIELDS.filter((field) => {
+    const value = (input as unknown as Record<string, unknown>)[field];
+    return value !== undefined && value !== null;
+  });
+  if (edited.length > 0) await refuseStepUp(`a ${binding.provenance} sign-in approves a request as it was shown: sign in to edit it`);
+  const cls = await approvalClassOfRow(client, row);
+  const admitted = binding.provenance === 'grace' ? cls === 'L' : (cls === 'L' || cls === 'B');
+  if (!admitted) await refuseStepUp(`this request is not decided with a ${binding.provenance} sign-in: sign in to decide it`);
+  if (binding.provenance === 'grace') {
+    const predates = await client.query(
+      'SELECT requested_at < $2::timestamptz AS predates FROM approvals WHERE id = $1', [approvalId, binding.authenticatedAt]);
+    if (predates.rows[0]?.predates !== true) await refuseStepUp('this request was filed after the sign-in: sign in to decide it');
+  }
+  if (decisionDigestOfRow(row) !== binding.shownDigest) {
+    throw err(409, 'APPROVAL_CHANGED_SINCE_SHOWN', 'this request changed after it was shown: review it again');
+  }
+}
+
 /** An AZ-A9 refusal: the code, the sentence, and the rule it names. */
 function refuse(
   status: number, code: string, message: string,
@@ -282,7 +341,8 @@ export interface AccessRequestRuleView {
 export interface ApprovalRecord {
   id: string;
   kind: ApprovalKind;
-  status: 'pending' | 'approved' | 'denied' | 'collected' | 'lapsed';
+  /** `fulfilled` (KA-4 part C, migration 177): a request for a new source a registration answered. */
+  status: 'pending' | 'approved' | 'denied' | 'collected' | 'lapsed' | 'fulfilled';
   requesterPrincipalId: string;
   requesterHandle: string | null;
   requestingCredentialId: string | null;
@@ -343,7 +403,7 @@ export interface AuthorityEditFields {
 
 function editDiff(before: Record<string, unknown>, after: Record<string, unknown>): Array<{ field: string; before: unknown; after: unknown }> {
   const fields = [...new Set([...Object.keys(before), ...Object.keys(after)])]
-    .filter((field) => !['keyId', 'releasedTaskIds', 'resourceType', 'granteeType', 'granteeId', 'ceilingRules'].includes(field));
+    .filter((field) => !['keyId', 'releasedTaskIds', 'resourceType', 'granteeType', 'granteeId', 'ceilingRules', 'scopeSource', 'narrowedScopes', 'holdsNow', 'holdsWhenDerivationOn'].includes(field));
   return fields
     .filter((field) => JSON.stringify(before[field] ?? null) !== JSON.stringify(after[field] ?? null))
     .map((field) => ({ field, before: before[field] ?? null, after: after[field] ?? null }));
@@ -701,6 +761,10 @@ export interface DecideInput {
   editedObject?: unknown;
   /** E325 section 5.4 (kind change): the narrowed change, field by field. */
   editedChange?: unknown;
+  /** KA-2 (the E597 amendment section 4.4.2, kind change): the decider's
+   * fingerprint confirmation of a knowledge-source item, {mode, value}. The
+   * route has checked it before the step-up; the apply checks it again. */
+  fingerprintConfirmation?: unknown;
   /** E325 section 5.1 (kind change): the deciding session, which the ordered
    * predicate reads on the locked row (root, administrator or owner tier). */
   deciderViewer?: ChangeDeciderViewer;
@@ -717,6 +781,8 @@ export interface DecideInput {
    * approved scopes must lie within what it may put on a credential; absent
    * reads as empty, which refuses (fail closed). */
   deciderScopes?: string[];
+  /** W95 round-1 N1: the deciding request's stored session and device key, re-checked against a derived token's row. */
+  deciderSession?: { sessionId: string | null; deviceKey: string | null };
   /** D-02 (E43 Q1): for an agent-mint item, who decided — root, the owning
    * Account over its own subtree (§6.1), or an administrator session. Recorded
    * in the decision AUDIT only; the mint validation is unchanged. */
@@ -783,7 +849,14 @@ export interface IdentityReached { principalId: string; handle: string; credenti
  * effectiveAfterEdit projection and identitiesReached").
  */
 export async function credentialReach(
-  connectorId: string, scopeSets: string[][], options: { identities?: boolean; queryable?: Queryable } = {},
+  connectorId: string,
+  scopeSets: string[][],
+  options: {
+    identities?: boolean;
+    queryable?: Queryable;
+    evaluateAs?: 'in-force' | 'hypothetical';
+    credentials?: Array<{ scopes?: unknown; narrowedScopes?: unknown; narrowed_scopes?: unknown; metadata?: unknown } | null>;
+  } = {},
 ): Promise<{ ownerAccount: { principalId: string; role: string | null } | null; effective: string[][]; identitiesReached: IdentityReached[] }> {
   const q = options.queryable ?? pool;
   let effective: string[][] = scopeSets.map(() => []);
@@ -792,7 +865,18 @@ export async function credentialReach(
     const chain = await delegationService.resolveChain(connectorId, q);
     const account = chain.links[chain.links.length - 1];
     ownerAccount = { principalId: account.principalId, role: account.role ?? null };
-    effective = scopeSets.map((scopes) => delegationService.effectiveScopes(chain, scopes, scopesForRole(account.role)));
+    const accountScopes = scopesForRole(account.role);
+    const evaluateAs = options.evaluateAs ?? 'in-force';
+    effective = scopeSets.map((scopes, idx) => {
+      if (evaluateAs === 'hypothetical') {
+        return delegationService.effectiveScopes(chain, scopes, accountScopes);
+      }
+      const credInput = options.credentials?.[idx];
+      if (!credInput && scopes.length === 0) {
+        return [];
+      }
+      return delegationService.scopesInForce(chain, credInput ?? { scopes }, account.role).scopes;
+    });
   } catch { effective = scopeSets.map(() => []); }
   if (options.identities === false) return { ownerAccount, effective, identitiesReached: [] };
   const agents = await q.query(
@@ -945,10 +1029,10 @@ export class ApprovalService {
       // and the object rules against the requester's live authority — one
       // function, so the refusal names the same failing rule as decide's.
       const credential = UUID_PATTERN.test(input.requestingCredentialId ?? '')
-        ? await pool.query('SELECT scopes FROM principal_credentials WHERE id = $1', [input.requestingCredentialId])
+        ? await pool.query('SELECT scopes, narrowed_scopes, metadata FROM principal_credentials WHERE id = $1', [input.requestingCredentialId])
         : { rows: [] as any[] };
       const effectiveNow = await agentMintService.currentEffectiveScopes(
-        input.requesterPrincipalId, parseJson<string[]>(credential.rows[0]?.scopes, []));
+        input.requesterPrincipalId, credential.rows[0] ?? []);
       agentMintService.assertScopesWithinEffective(effectiveNow, scopes);
       await agentMintService.assertObjectAuthorityCovers(input.requesterPrincipalId, rules);
     } catch (e) {
@@ -1082,6 +1166,8 @@ export class ApprovalService {
           targetId: input.approvalId,
         }) }
         : input;
+      // W95 section 3.4: after the row lock and before any arm.
+      await assertDerivedDecision(client, row, decidedInput);
       // AZ-A9: a grant or credential request is decided by its own arm, on
       // this locked row and in this transaction. Everything below is the
       // agent-mint decision, unchanged (clause 16).
@@ -1142,14 +1228,13 @@ export class ApprovalService {
       // the requester's CURRENT effective set. Refuse loudly; stay pending.
       await agentMintService.assertRequesterLive(String(row.requester_principal_id), row.requesting_credential_id ? String(row.requesting_credential_id) : null);
       await agentMintService.assertTaskMintable(client, String(row.target_task_id));
-      const credential = await client.query('SELECT scopes FROM principal_credentials WHERE id = $1', [row.requesting_credential_id]);
-      const credentialScopes = parseJson<string[]>(credential.rows[0]?.scopes, []);
+      const credential = await client.query('SELECT scopes, narrowed_scopes, metadata FROM principal_credentials WHERE id = $1', [row.requesting_credential_id]);
       // Review 1897c959 B2 (§6.1/T27): the decision compares against the
       // requester's CURRENT effective set — the production chain evaluator
       // over the bound credential — never the raw stored scopes, so an
       // own()/role narrowing between request and decision refuses HERE.
       const effectiveNow = await agentMintService.currentEffectiveScopes(
-        String(row.requester_principal_id), credentialScopes);
+        String(row.requester_principal_id), credential.rows[0] ?? []);
       agentMintService.assertScopesWithinEffective(effectiveNow, approvedScopes);
       await agentMintService.assertObjectAuthorityCovers(String(row.requester_principal_id), approvedRules, client);
 
@@ -1662,6 +1747,11 @@ export class ApprovalService {
    * E325 section 5.1 (2), section 12 Q20 (a): the decider of ANY kind is an
    * active, non-legacy Account acting as itself, read when it decides.
    */
+  /** W95 section 4.3: the step-up offers of these approvals (empty while both switches are off). */
+  async stepUpOffers(approvalIds: readonly string[]): Promise<Map<string, StepUpOffer>> {
+    return stepUpOffersFor(pool, approvalIds);
+  }
+
   async deciderLive(principalId: string): Promise<boolean> {
     if (!UUID_PATTERN.test(principalId ?? '')) return false;
     const row = (await pool.query(
@@ -1777,13 +1867,16 @@ export class ApprovalService {
       }
       const problem = await authorityEditExecutor.editableProblem(pool, locked);
       if (problem) throw editRefusal(problem.status, problem.code, problem.message, 'requester', '9e', problem.refusal.rule);
-      const before = locked.state as { scopes: string[]; transport: string };
+      const before = locked.state as { scopes: string[]; transport: string; scopeSource?: 'account-role' | 'credential' };
       if (!Array.isArray(input.addScopes) || input.addScopes.length === 0) {
         throw editRefusal(422, 'SCOPES_REQUIRED', 'addScopes must be a non-empty array of the scopes your credential lacks',
           'requester', '6c', 'addScopes is non-empty');
       }
       const added = credentialCheck(kind, () => assertConnectorCredentialScopes(input.addScopes, 'requester'));
-      const held = added.filter((scope) => before.scopes.includes(scope));
+      const chain = await delegationService.resolveChain(input.requesterPrincipalId);
+      const account = chain.links[chain.links.length - 1];
+      const inForceBefore = delegationService.scopesInForce(chain, locked.row, account.role).scopes;
+      const held = added.filter((scope) => inForceBefore.includes(scope) || before.scopes.includes(scope));
       if (held.length > 0) {
         throw refuse(409, 'ALREADY_HELD',
           `your credential already carries ${held.join(', ')}: ask only for the scopes it lacks`,
@@ -1801,13 +1894,21 @@ export class ApprovalService {
           'requester', '6b', 'one pending edit per object', { pendingApprovalId: String(pending.rows[0].id) });
       }
       await this.assertRequestQuota(input.requesterPrincipalId, kind);
-      const chain = await delegationService.resolveChain(input.requesterPrincipalId);
-      const account = chain.links[chain.links.length - 1];
       filed = {
         requesterHandle: requester.handle, granteeId: account.principalId, reason,
         relatedTaskId: related.taskId, relatedPhaseId: related.phaseId,
-        before: { scopes: [...before.scopes], transport: before.transport, keyId: locked.identity.keyId ?? null },
-        requested: { scopes: [...before.scopes, ...added], transport: before.transport, keyId: locked.identity.keyId ?? null },
+        before: {
+          scopes: [...before.scopes],
+          transport: before.transport,
+          keyId: locked.identity.keyId ?? null,
+          ...(before.scopeSource ? { scopeSource: before.scopeSource } : {}),
+        },
+        requested: {
+          scopes: [...before.scopes, ...added],
+          transport: before.transport,
+          keyId: locked.identity.keyId ?? null,
+          ...(before.scopeSource ? { scopeSource: before.scopeSource } : {}),
+        },
         keyId: (locked.identity.keyId as string | null) ?? null,
       };
     } catch (e) {
@@ -1977,12 +2078,21 @@ export class ApprovalService {
     if (record.kind === 'credential') {
       const issued = fields.issuedCredentialId
         ? (await pool.query(
-          `SELECT id, key_id, label, scopes, transport, expires_at, revoked_at FROM principal_credentials WHERE id = $1`,
+          `SELECT id, key_id, label, scopes, transport, expires_at, revoked_at, narrowed_scopes, metadata FROM principal_credentials WHERE id = $1`,
           [fields.issuedCredentialId])).rows[0] ?? null
+        : null;
+      const issuedChain = issued ? await delegationService.resolveChain(record.requesterPrincipalId).catch(() => null) : null;
+      const issuedAccountRole = issuedChain ? (issuedChain.links[issuedChain.links.length - 1]?.role ?? null) : null;
+      const issuedInForce = issued && issuedChain
+        ? delegationService.scopesInForce(issuedChain, issued, issuedAccountRole)
         : null;
       view.issuedCredential = issued ? {
         id: String(issued.id), keyId: issued.key_id ?? null, label: issued.label ?? null,
-        scopes: parseJson<string[]>(issued.scopes, []), transport: issued.transport ?? null,
+        scopes: parseJson<string[]>(issued.scopes, []),
+        narrowedScopes: issuedInForce ? issuedInForce.narrowed : parseJson<string[]>(issued.narrowed_scopes, []),
+        effectiveScopes: issuedInForce ? issuedInForce.scopes : parseJson<string[]>(issued.scopes, []),
+        scopeSource: issuedInForce ? issuedInForce.source : 'credential',
+        transport: issued.transport ?? null,
         expiresAt: iso(issued.expires_at), revokedAt: iso(issued.revoked_at),
       } : null;
     }
@@ -2198,14 +2308,18 @@ export class ApprovalService {
     queryable: Queryable, connectorId: string, scopes: string[], transport: string, kind: string,
   ): Promise<void> {
     const held = await queryable.query(
-      `SELECT id, label, key_id, scopes, transport, expires_at FROM principal_credentials
+      `SELECT id, label, key_id, scopes, transport, expires_at, narrowed_scopes, metadata FROM principal_credentials
         WHERE principal_id = $1 AND revoked_at IS NULL AND grace_until IS NULL
           AND (expires_at IS NULL OR expires_at > NOW())
         ORDER BY key_id`,
       [connectorId],
     );
+    const chain = held.rows.length > 0 ? await delegationService.resolveChain(connectorId, queryable) : null;
+    const accountRole = chain ? (chain.links[chain.links.length - 1]?.role ?? null) : null;
     for (const row of held.rows) {
-      const carried = parseJson<string[]>(row.scopes, []);
+      const carried = chain
+        ? delegationService.scopesInForce(chain, row, accountRole).scopes
+        : parseJson<string[]>(row.scopes, []);
       const covers = carried.includes('root') || scopes.every((scope) => carried.includes(scope));
       const pinCovers = String(row.transport ?? 'any') === 'any' || String(row.transport) === transport;
       if (!covers || !pinCovers) continue;
@@ -2312,11 +2426,14 @@ export class ApprovalService {
       const before = parseJson<string[]>(edit.before.scopes, []);
       const added = requested.filter((scope) => !before.includes(scope));
       const connectorId = String(current.holderPrincipalId);
-      const reach = await credentialReach(connectorId, [requested]);
+      const reach = await credentialReach(connectorId, [requested], { evaluateAs: 'hypothetical' });
       const effectiveAfter = reach.effective[0];
+      const currentState = (current.state as unknown as Record<string, unknown>) ?? {};
       Object.assign(view, {
         ownerAccount: reach.ownerAccount,
         added,
+        scopeSource: currentState.scopeSource ?? 'credential',
+        narrowedScopes: Array.isArray(currentState.narrowedScopes) ? currentState.narrowedScopes : [],
         effectiveAfterEdit: effectiveAfter,
         inertScopes: requested.filter((scope) => !effectiveAfter.includes(scope)),
         identitiesReached: reach.identitiesReached,
@@ -2380,8 +2497,13 @@ export class ApprovalService {
     // Never a secret column: the label, the keyId, the scopes and the pin.
     const credential = record.requestingCredentialId
       ? (await pool.query(
-        `SELECT id, label, key_id, scopes, transport, revoked_at, expires_at FROM principal_credentials WHERE id = $1`,
+        `SELECT id, label, key_id, scopes, transport, revoked_at, expires_at, narrowed_scopes, metadata FROM principal_credentials WHERE id = $1`,
         [record.requestingCredentialId])).rows[0] ?? null
+      : null;
+    const reqChain = credential ? await delegationService.resolveChain(record.requesterPrincipalId).catch(() => null) : null;
+    const reqAccountRole = reqChain ? (reqChain.links[reqChain.links.length - 1]?.role ?? null) : null;
+    const reqInForce = credential && reqChain
+      ? delegationService.scopesInForce(reqChain, credential, reqAccountRole)
       : null;
 
     // The grantee Account, and every identity under it whose own() admits the rows.
@@ -2481,7 +2603,12 @@ export class ApprovalService {
       requester: requester ? { ...requester, chain: links } : null,
       requestingCredential: credential ? {
         id: String(credential.id), label: credential.label ?? null, keyId: credential.key_id ?? null,
-        scopes: parseJson<string[]>(credential.scopes, []), transport: credential.transport ?? null,
+        scopes: reqInForce ? reqInForce.scopes : parseJson<string[]>(credential.scopes, []),
+        storedScopes: parseJson<string[]>(credential.scopes, []),
+        narrowedScopes: reqInForce ? reqInForce.narrowed : parseJson<string[]>(credential.narrowed_scopes, []),
+        effectiveScopes: reqInForce ? reqInForce.scopes : parseJson<string[]>(credential.scopes, []),
+        scopeSource: reqInForce ? reqInForce.source : 'credential',
+        transport: credential.transport ?? null,
         revoked: Boolean(credential.revoked_at), expiresAt: iso(credential.expires_at),
       } : null,
       grantee: grantee ? {
@@ -2529,17 +2656,28 @@ export class ApprovalService {
     const targetId = record.requesterPrincipalId;
     const target = (await pool.query('SELECT id, handle, kind, status FROM principals WHERE id = $1', [targetId])).rows[0] ?? null;
     const live = await pool.query(
-      `SELECT id, label, key_id, scopes, transport, expires_at FROM principal_credentials
+      `SELECT id, label, key_id, scopes, transport, expires_at, narrowed_scopes, metadata FROM principal_credentials
         WHERE principal_id = $1 AND revoked_at IS NULL AND grace_until IS NULL
           AND (expires_at IS NULL OR expires_at > NOW())
         ORDER BY key_id`,
       [targetId],
     );
-    const liveCredentials = live.rows.map((row) => ({
-      id: String(row.id), label: row.label ?? null, keyId: row.key_id ?? null,
-      scopes: parseJson<string[]>(row.scopes, []), transport: row.transport ?? null, expiresAt: iso(row.expires_at),
-      requesting: String(row.id) === record.requestingCredentialId,
-    }));
+    const chain = await delegationService.resolveChain(targetId).catch(() => null);
+    const accountRole = chain ? (chain.links[chain.links.length - 1]?.role ?? null) : null;
+    const liveCredentials = live.rows.map((row) => {
+      const inForce = chain ? delegationService.scopesInForce(chain, row, accountRole) : null;
+      const storedScopes = parseJson<string[]>(row.scopes, []);
+      return {
+        id: String(row.id), label: row.label ?? null, keyId: row.key_id ?? null,
+        scopes: inForce ? inForce.scopes : storedScopes,
+        storedScopes,
+        narrowedScopes: inForce ? inForce.narrowed : parseJson<string[]>(row.narrowed_scopes, []),
+        effectiveScopes: inForce ? inForce.scopes : storedScopes,
+        scopeSource: inForce ? inForce.source : 'credential',
+        transport: row.transport ?? null, expiresAt: iso(row.expires_at),
+        requesting: String(row.id) === record.requestingCredentialId,
+      };
+    });
     const requesting = liveCredentials.find((entry) => entry.requesting) ?? null;
     const asked = record.approvedScopes ?? record.requestedScopes;
     const requestedScopes = record.requestedScopes.map((scope) => ({
@@ -2550,7 +2688,7 @@ export class ApprovalService {
     // What the Connector could exercise with the new credential: its chain's
     // own() caps and its Account's role set bound every credential (§5.2 rule
     // 1), so a scope outside them would be carried and inert.
-    const effectiveAfterIssue = (await credentialReach(targetId, [asked], { identities: false })).effective[0];
+    const effectiveAfterIssue = (await credentialReach(targetId, [asked], { identities: false, evaluateAs: 'hypothetical' })).effective[0];
     const { ceiling, exceeding } = issuingCeiling({ scopes: decider.scopes ?? [] }, asked);
     const deciderCeiling = exceeding.length === 0
       ? { ok: true }
@@ -2581,6 +2719,8 @@ export class ApprovalService {
         newScopes: requestedScopes.filter((entry) => !entry.heldByAnyLiveCredential).map((entry) => entry.scope),
         requestedTransport: fields.requestedTransport,
         approvedTransport: fields.approvedTransport,
+        effectiveTransport: fields.approvedTransport ?? fields.requestedTransport ?? 'any',
+        scopeSource: chain && isAppointedMainConnector(chain) ? 'account-role' : 'credential',
         label: fields.credentialLabel,
         effectiveAfterIssue,
         inertScopes: asked.filter((scope) => !effectiveAfterIssue.includes(scope)),
@@ -2711,7 +2851,7 @@ export class ApprovalService {
         decision: input.decision, deciderPrincipalId: input.deciderPrincipalId,
         viewer: input.deciderViewer ?? { principalId: input.deciderPrincipalId, isRoot: false, administratorOk: false },
         deciderScopes: input.deciderScopes, stepUp: input.stepUp, editedChange: input.editedChange, denialReason: input.denialReason,
-        deciderRequest: input.deciderRequest,
+        deciderRequest: input.deciderRequest, lifetime: input.lifetime, fingerprintConfirmation: input.fingerprintConfirmation,
       }, actor);
       await client.query('COMMIT');
       // Card 9ce0b0b0 (S4): a decision that changed a principal publishes it to

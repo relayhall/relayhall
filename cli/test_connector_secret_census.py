@@ -36,18 +36,26 @@ MODULES = ["relayhall_connector.py", "relayhall_connector_mcp.py", "relayhall_co
            # Slice S3: the collector, its trust check and its owned child processes.
            "relayhall_connector_collector.py", "relayhall_connector_trust.py", "relayhall_connector_proc.py",
            # Slice S5: the ring (wake receiver, policy, runs) and its WebSocket client.
-           "relayhall_connector_ring.py", "relayhall_connector_ws.py"]
+           "relayhall_connector_ring.py", "relayhall_connector_ws.py",
+           # Telemetry design v3 section 2: the Antigravity sessions collector.
+           "relayhall_connector_antigravity.py",
+           # Telemetry design S-B: the loopback relay and the Claude Code telemetry switch.
+           "relayhall_connector_relay.py"]
 TOKEN_NAMES = {"token", "_token", "secret", "plaintext", "line", "credential", "_credential",
                # Slice S5: a run's Agent credential, the connector's token where the ring scrubs with it, and the
                # bearer a ring Board holds.
-               "agent_secret", "connector_secret", "_bearer", "bearer"}
+               "agent_secret", "connector_secret", "_bearer", "bearer",
+               # Telemetry design S-B: the relay's path secret and the endpoint that carries it.
+               "path_secret", "endpoint"}
 # Printers, the check report's `record`, and the exception classes whose text
 # `run()` prints.
 SINK_NAMES = {"print", "say", "_note", "record", "ConnectorError", "CustodyError", "UnsupportedPlatform",
               # Slice S3: the collector's refusals and every local record it writes.
               "Refusal", "TrustRefusal", "ChildError", "_write_json", "need",
               # Slice S5: the ring's refusals, its event record and its local state writer.
-              "RingError", "WebSocketError", "_record", "write_state", "_outcome", "_finish_decision"}
+              "RingError", "WebSocketError", "_record", "write_state", "_outcome", "_finish_decision",
+              # Telemetry design S-B: the relay's and the telemetry switch's refusals, and the relay's state writer.
+              "RelayError", "TelemetryRefusal", "TelemetryUnsupported", "_write_state"}
 SINK_ATTRS = {"write", "writelines", "debug", "info", "warning", "error", "exception", "critical", "log",
               "system", "popen", "run", "Popen", "call", "check_call", "check_output", "spawnv", "spawnve",
               "execv", "execve"}
@@ -399,6 +407,11 @@ def test_the_ring_leaks_neither_credential_anywhere(tmp_path, harness):
             if TOKEN in value or AGENT_TOKEN in value:
                 assert key.lower() == "authorization" and value in (f"Bearer {TOKEN}", f"Bearer {AGENT_TOKEN}")
     agent_calls = [c for c in routes.calls if c["who"] == "agent"]
+    # The run's usage envelopes (telemetry design S-A) are the Agent's too; neither credential is in their bytes
+    # (the board.requests census above), and the result text that quoted both is never in them.
     assert agent_calls and {c["path"] for c in agent_calls} <= {f"/api/tasks/{TASK_ID}/claim",
                                                                 f"/api/tasks/{TASK_ID}/reports",
-                                                                f"/api/tasks/{TASK_ID}/stream"}
+                                                                f"/api/tasks/{TASK_ID}/stream",
+                                                                "/api/telemetry/events"}
+    assert [t["body"]["kind"] for t in routes.telemetry] == ["session", "usage"]
+    assert all(b"echo" not in t["raw"] for t in routes.telemetry)

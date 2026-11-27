@@ -51,11 +51,18 @@ const REGISTRY_FILE = join(__dirname, '..', 'mcp', 'registry.ts');
  *     travels in the body; the route returns coverage and results.
  *   relayhall_blueprint_preview, relayhall_blueprint_setup_preview - POST
  *     .../preview: the plan travels in the body; the services only SELECT.
+ *   relayhall_knowledge_note_edges - POST /knowledge-contents/edges (backlinks
+ *     and graph design v1, slice G3): the held handles travel in the body; the
+ *     route relays a source read and returns the links among them.
  */
 const POST_AS_READ = [
   'relayhall_knowledge_source_search',
+  'relayhall_knowledge_note_edges',
+  'relayhall_knowledge_document_status',
   'relayhall_blueprint_preview',
   'relayhall_blueprint_setup_preview',
+  'relayhall_blueprint_validate',
+  'relayhall_gateway_access_check',
 ];
 
 const SELF_DECLARED_READ = /\bRead-only\b|\bWrites nothing\b/;

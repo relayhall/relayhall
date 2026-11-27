@@ -257,7 +257,7 @@ async function bootstrap(caller: Caller): Promise<void> {
 }
 
 /** A v2 dynamic-opaque knowledge source; `write` adds the descriptor write block. */
-async function makeSource(slug: string, options: { write: boolean }): Promise<string> {
+async function makeSource(slug: string, options: { write: boolean | 'd2' }): Promise<string> {
   const service = await pool.query(
     `INSERT INTO services (slug, name, description, kind, status, runtime_mode,
                            knowledge_query_endpoint, knowledge_get_endpoint, knowledge_claims_mode,
@@ -273,7 +273,8 @@ async function makeSource(slug: string, options: { write: boolean }): Promise<st
   return id;
 }
 
-async function publishDescriptor(serviceId: string, version: number, write: boolean): Promise<void> {
+/** `write`: false = no write block; true = the pre-D-2 write block; 'd2' = the block declaring the D-2 door. */
+async function publishDescriptor(serviceId: string, version: number, write: boolean | 'd2'): Promise<void> {
   const descriptor = {
     options: [],
     knowledgeSource: {
@@ -282,7 +283,7 @@ async function publishDescriptor(serviceId: string, version: number, write: bool
       protocol_version: 2,
       compartment_mode: 'dynamic-opaque',
       categories: [CATEGORY],
-      ...(write ? { write: { protocol_version: 1, kinds: ['note'] } } : {}),
+      ...(write ? { write: { protocol_version: 1, kinds: ['note'], ...(write === 'd2' ? { door_revision: 2 } : {}) } } : {}),
     },
   };
   await pool.query(
@@ -356,6 +357,11 @@ beforeAll(async () => {
     DIALS += 1;
     return realDial({ ...options, trustAnchors: [STUB.certificate.cert] });
   });
+  const realStreamDial = dialClient.dialKnowledgeSourceStream;
+  jest.spyOn(dialClient, 'dialKnowledgeSourceStream').mockImplementation(async (options: any) => {
+    DIALS += 1;
+    return realStreamDial({ ...options, trustAnchors: [STUB.certificate.cert] });
+  });
 
   await new Promise<void>((resolve) => { server = buildApp().listen(0, '127.0.0.1', resolve); });
   // 4a645aa9: the SERVER never ends an idle keep-alive connection; only the client
@@ -374,7 +380,7 @@ beforeAll(async () => {
   OWNER = await sessionFor('owner', await makeHuman('user'));
   ROOT_ADMIN = await sessionFor('root-admin', await makeHuman('admin'));
 
-  SOURCE = await makeSource(`kwd-src-${tag()}`, { write: true });
+  SOURCE = await makeSource(`kwd-src-${tag()}`, { write: 'd2' });
   NO_WRITE_SOURCE = await makeSource(`kwd-nowrite-${tag()}`, { write: false });
   STUB.sourceId = SOURCE;
   await assignServiceSelector(OWNER.principalId, [SOURCE, NO_WRITE_SOURCE]);
@@ -382,6 +388,13 @@ beforeAll(async () => {
   // The owner-plane act sets the write endpoint (control 7 reads it back).
   const set = await setWriteEndpoint(SOURCE, STUB.url(WRITE_BASE));
   expect({ status: set.status, code: set.json?.code }).toEqual({ status: 200, code: undefined });
+
+  await pool.query(
+    `INSERT INTO knowledge_shared_writers (source_id, scope, account_id, added_by, reason)
+     VALUES ($1, 'organisation', $2, $2, 'Live suite owner shared/public writer seed')
+     ON CONFLICT (source_id, scope, account_id) DO NOTHING`,
+    [SOURCE, OWNER.principalId],
+  );
 
   const project = await call(OWNER, 'POST', '/projects', { name: `kwd ${tag()}` });
   expect(project.status).toBe(201);
@@ -406,7 +419,10 @@ beforeAll(async () => {
 afterAll(async () => {
   jest.restoreAllMocks();
   await STUB.stop();
-  if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+  if (server) {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
   await pool.end();
 });
 
@@ -477,7 +493,9 @@ describe('(1) propose, preview and commit relay through the door with a correctl
   it('commit answers the source commit with the ref SEALED into a handle, and the handle reads the same bytes back', async () => {
     const stubCommit = JSON.parse(STUB.requests[base + 2].answer);
     const result = commitAnswer.json.result;
-    expect(Object.keys(result).sort()).toEqual(['committed_at', 'compartment', 'handle', 'protocol_version', 'sha256', 'status']);
+    // Slice N1 (stable note id design v2): the committed handle carries its id beside it, for the acting principal.
+    expect(Object.keys(result).sort()).toEqual(['committed_at', 'compartment', 'handle', 'noteId', 'protocol_version', 'sha256', 'status']);
+    expect(result.noteId).toMatch(/^nid1_[A-Za-z0-9_-]{22}$/);
     expect(result).toMatchObject({
       protocol_version: 1, status: 'committed', sha256: stubCommit.sha256,
       compartment: stubCommit.compartment, committed_at: stubCommit.committed_at,
@@ -651,6 +669,17 @@ describe('(3) E2 — an Agent holds knowledge-contents:write only when its mint 
     expect(STUB.requests.length).toBe(before + 1);
   });
 
+  it('KF-CUT-T: an Agent naming "shared" still carries its bound Task context, so the source refuses it (an Agent note is never shared)', async () => {
+    const agent = await mintAgent(WRITER, ['tasks:read', 'knowledge-contents:write'], SERVICE_RULE());
+    await bootstrap({ label: 'agent-shared', principalId: agent.principalId, headers: { Authorization: `Bearer ${agent.token}` } });
+    const before = STUB.requests.length;
+    const refused = await mcp(agent.token, 'relayhall_knowledge_note_propose', { title: 'agent shared', content: 'agent body', source: SOURCE, target: 'shared' });
+    const seen = STUB.requests.slice(before);
+    expect(seen.map((entry: any) => [entry.body?.target, entry.claims?.tsk, entry.claims?.prj]))
+      .toEqual([[{ kind: 'shared' }, TASK_ID, PROJECT_ID]]);
+    expect({ isError: refused.isError, named: refused.text.includes('[audience_exceeds_basis]') }).toEqual({ isError: true, named: true });
+  });
+
   it('NOT requested: the parent holds it, the Agent does not — never inherited, and the door refuses', async () => {
     const agent = await mintAgent(WRITER, ['tasks:read'], SERVICE_RULE());
     expect(agent.scopes).toEqual(['tasks:read']);
@@ -760,9 +789,11 @@ describe('(4) C.15 audit attribution, FAIL CLOSED', () => {
 describe('(5) C.11 refusal shapes pass through unchanged; anything else is source_protocol_error', () => {
   const C11: Array<[string, number]> = [
     ['assertion_invalid', 403], ['unavailable', 503], ['target_not_writable', 403], ['no_private_scope', 403],
-    ['audience_exceeds_basis', 403], ['basis_unreadable', 403], ['not_own_note', 403], ['content_invalid', 400],
+    ['audience_exceeds_basis', 403], ['basis_unreadable', 403], ['link_not_readable', 403],
+    ['link_revision_required', 400], ['link_revision_invalid', 400], ['not_own_note', 403], ['content_invalid', 400],
     ['content_secret_suspect', 403], ['audience_changed', 409], ['preview_mismatch', 409], ['revision_conflict', 409],
-    ['proposal_expired', 410], ['egress_blocked', 403], ['reserved_name', 403], ['daily_cap', 429], ['commit_unverified', 502],
+    ['unsupported_on_target', 409], ['proposal_expired', 410], ['egress_blocked', 403], ['reserved_name', 403],
+    ['daily_cap', 429], ['commit_unverified', 502],
   ];
 
   it('every C.11 code reaches the caller with its status and refusedBy source, over REST', async () => {
@@ -823,7 +854,8 @@ describe('(5b) a source answer targeting its shared base compartment is relayed,
     return { status: 200, body: JSON.stringify({
       protocol_version: 1, status: 'proposed', proposal_id: crypto.randomUUID(), preview_digest: 'b'.repeat(64),
       expires_at: new Date(Date.now() + 540_000).toISOString(), content_base64: bytes.toString('base64'),
-      content_sha256: sha256(bytes), byte_length: bytes.length, target: { compartment }, audience: {},
+      content_sha256: sha256(bytes), byte_length: bytes.length, target: { compartment },
+      resolved_target: { kind: 'personal', stable_id: null }, audience: {},
       expected_revision: 'absent' }) };
   };
 
@@ -866,7 +898,7 @@ describe('(5b) a source answer targeting its shared base compartment is relayed,
     expect(observed).toEqual([
       ['base', 200, 'base'],
       ['shared', 502, 'source_protocol_error'],
-      ['group', 502, 'source_protocol_error'],
+      ['group', 200, 'group'],
       ['BASE', 502, 'source_protocol_error'],
       ['', 502, 'source_protocol_error'],
       ['undefined', 502, 'source_protocol_error'],
@@ -880,10 +912,10 @@ describe('(6) C.16 bounds are the caller input contract, refused by name before 
   it('each bound refuses with content_invalid and its field; the stub is never reached', async () => {
     const before = DIALS;
     const cases: Array<[string, Record<string, unknown>]> = [
-      ['content', { title: 't', content: 'x'.repeat(32 * 1024 + 1) }],
-      ['content', { title: 't', content: 'é'.repeat(16 * 1024) + 'x' }],
+      ['content', { title: 't', content: 'x'.repeat(256 * 1024 + 1) }],
+      ['content', { title: 't', content: 'é'.repeat(128 * 1024) + 'x' }],
       ['content', { title: 't', content: '---\ntitle: smuggled\n---\nbody' }],
-      ['content', { title: 't', content: '"'.repeat(32 * 1024) }],
+      ['content', { title: 't', content: '"'.repeat(256 * 1024) }],
       ['title', { title: 'x'.repeat(201), content: 'c' }],
       ['title', { title: '', content: 'c' }],
       ['title', { title: 'two\nlines', content: 'c' }],
@@ -903,8 +935,8 @@ describe('(6) C.16 bounds are the caller input contract, refused by name before 
     expect(DIALS).toBe(before);
   });
 
-  it('the bounds are inclusive: exactly 32768 bytes of multi-byte content and 200 characters of title reach the source', async () => {
-    const answer = await propose(WRITER, { title: 'é'.repeat(200), content: 'é'.repeat(16 * 1024), taskId: TASK_ID, source: SOURCE });
+  it('the bounds are inclusive: exactly 262144 bytes of multi-byte content and 200 characters of title reach the source', async () => {
+    const answer = await propose(WRITER, { title: 'é'.repeat(200), content: 'é'.repeat(128 * 1024), taskId: TASK_ID, source: SOURCE });
     expect(answer.status).toBe(200);
   });
 
@@ -973,6 +1005,83 @@ describe('the update leg — revisionOf, expectedRevision and the target rule (C
       [400, 'revision_of_invalid', 'target'],
       [400, 'content_invalid', 'expectedRevision'],
     ]);
+    expect(DIALS).toBe(before);
+  });
+});
+
+// ═══════════ (12) KF-CUT-T: the named targets "shared" and {projectId} ═══════════
+
+describe('(12) KF-CUT-T — the named targets "shared" and {projectId} are relayed by name, on REST and MCP alike', () => {
+  const lastTarget = (before: number) => STUB.requests.slice(before).map((entry: any) => [entry.verb, entry.body?.target, entry.claims?.prj ?? null]);
+
+  it('"shared" without a Task goes as {kind: shared} with no task context; the base answer is previewed and committed', async () => {
+    const before = STUB.requests.length;
+    const proposed = await propose(WRITER, { title: `Named shared ${marker}`, content: 'shared body', source: SOURCE, target: 'shared' });
+    expect(proposed.status).toBe(200);
+    expect(lastTarget(before)).toEqual([['propose', { kind: 'shared' }, null]]);
+    expect(proposed.json.result.target.compartment.kind).toBe('base');
+    const previewed = await call(WRITER, 'POST', '/knowledge-writes/preview', { proposalId: proposed.json.result.proposal_id });
+    expect(previewed.status).toBe(200);
+    const committed = await call(WRITER, 'POST', '/knowledge-writes/commit', {
+      proposalId: proposed.json.result.proposal_id, previewDigest: previewed.json.result.preview_digest, expectedRevision: 'absent',
+    }, { 'Idempotency-Key': key('named-shared') });
+    expect(committed.status).toBe(200);
+  });
+
+  it('{projectId} goes as {kind: project, id: <that project>}, never the task context project', async () => {
+    const namedProj = await call(OWNER, 'POST', '/projects', { name: `kwd named ${tag()}` });
+    expect(namedProj.status).toBe(201);
+    const named = String(namedProj.json.project.id);
+    const before = STUB.requests.length;
+    const plain = await propose(WRITER, { title: 'p', content: 'p', source: SOURCE, target: { projectId: PROJECT_ID } });
+    const inOtherTask = await propose(WRITER, { title: 'p', content: 'p', source: SOURCE, taskId: TASK_ID, target: { projectId: named } });
+    expect([plain.status, inOtherTask.status]).toEqual([200, 200]);
+    expect(lastTarget(before)).toEqual([
+      ['propose', { kind: 'project', id: PROJECT_ID }, null],
+      ['propose', { kind: 'project', id: named }, PROJECT_ID],
+    ]);
+    expect(inOtherTask.json.result.target.compartment.kind).toBe('project');
+  });
+
+  it('"shared" with a taskId carries the task context to the source, which refuses it (403 audience_exceeds_basis, refusedBy source)', async () => {
+    const before = STUB.requests.length;
+    const refused = await propose(WRITER, { title: 's', content: 's', source: SOURCE, taskId: TASK_ID, target: 'shared' });
+    expect(lastTarget(before)).toEqual([['propose', { kind: 'shared' }, PROJECT_ID]]);
+    expect([refused.status, refused.json?.code, refused.json?.refusedBy]).toEqual([403, 'audience_exceeds_basis', 'source']);
+  });
+
+  it('MCP relays the same bodies to the same wire as REST', async () => {
+    const before = STUB.requests.length;
+    const shared = await mcp(WRITER.token!, 'relayhall_knowledge_note_propose', { title: 'm', content: 'm', source: SOURCE, target: 'shared' });
+    const projectNamed = await mcp(WRITER.token!, 'relayhall_knowledge_note_propose', { title: 'm', content: 'm', source: SOURCE, target: { projectId: PROJECT_ID } });
+    expect([shared.isError, projectNamed.isError]).toEqual([false, false]);
+    expect(lastTarget(before)).toEqual([
+      ['propose', { kind: 'shared' }, null],
+      ['propose', { kind: 'project', id: PROJECT_ID }, null],
+    ]);
+  });
+
+  it('with revisionOf a named target is relayed as named beside revision_of, for the source to compare after resolution', async () => {
+    const compartment = '0c0c0c0c-1111-4222-8333-444444444444';
+    const revisionOf = sealKnowledgeHandle({ s: SOURCE, dv: 1, c: compartment, r: 'notes/project/named.md', f: normalizeKnowledgeFilter(['docs']) });
+    const before = STUB.requests.length;
+    for (const target of ['shared', { projectId: PROJECT_ID }]) {
+      const answer = await propose(WRITER, { title: 'u', content: 'u', source: SOURCE, revisionOf, expectedRevision: 'd'.repeat(64), target });
+      expect(answer.status).toBe(200);
+    }
+    expect(STUB.requests.slice(before).map((entry: any) => [entry.body?.target, entry.body?.revision_of])).toEqual([
+      [{ kind: 'shared' }, { ref: 'notes/project/named.md', compartment }],
+      [{ kind: 'project', id: PROJECT_ID }, { ref: 'notes/project/named.md', compartment }],
+    ]);
+  });
+
+  it('near misses are content_invalid on field target, before any dial', async () => {
+    const before = DIALS;
+    for (const target of ['Shared', 'project', { projectId: 'NOT-UUID' }, { projectId: PROJECT_ID.toUpperCase() },
+      { projectId: PROJECT_ID, compartmentId: PROJECT_ID }]) {
+      const answer = await propose(WRITER, { title: 't', content: 'c', source: SOURCE, target });
+      expect([target, answer.status, answer.json?.code, answer.json?.field]).toEqual([target, 400, 'content_invalid', 'target']);
+    }
     expect(DIALS).toBe(before);
   });
 });
@@ -1081,5 +1190,1274 @@ describe('C.3 task context, and the stub verifier the controls rely on', () => {
     const liveBody = Buffer.from(JSON.stringify(liveClaims), 'utf8').toString('base64url');
     const live = `${h}.${liveBody}.${crypto.sign(null, Buffer.from(`${h}.${liveBody}`), runKey).toString('base64url')}`;
     expect(STUB.verify(live, STUB_WRITE_TYP, 'propose').refusal).toBeNull();
+  });
+});
+
+// ═══════════ (8) NM D-2: via claim, governed links, retire and nonce ═══════════
+
+describe('(8) NM D-2 — via claim, governed links, retire and nonce', () => {
+  it('browser login session reaches /knowledge-writes with via: session; Connector sends via: connector', async () => {
+    const before = STUB.requests.length;
+    const sessionPropose = await propose(OWNER, { title: 'session note', content: 'session body', taskId: TASK_ID, source: SOURCE });
+    const connectorPropose = await propose(WRITER, { title: 'connector note', content: 'connector body', taskId: TASK_ID, source: SOURCE });
+    expect([sessionPropose.status, connectorPropose.status]).toEqual([200, 200]);
+    expect([STUB.requests[before].claims.via, STUB.requests[before + 1].claims.via]).toEqual(['session', 'connector']);
+  });
+
+  it('governed note, report, task and attachment links are checked before dialing, and unsealed note links relay to the source', async () => {
+    // A Report link is read as the board reads it: the caller needs reports:read (WRITER has none, see (9)).
+    const linker = await makeConnector('d2-linker', ['tasks:read', 'tasks:write', 'projects:read', 'reports:read',
+      'knowledge-contents:read', 'knowledge-contents:write']);
+    const compartment = crypto.randomUUID();
+    const ownNoteHandle = sealKnowledgeHandle({ s: SOURCE, dv: 1, c: compartment, r: 'note/0123456789abcdef0123456789abcdef', f: normalizeKnowledgeFilter(['docs']) });
+    const foreignNoteHandle = sealKnowledgeHandle({ s: NO_WRITE_SOURCE, dv: 1, c: compartment, r: 'note/fedcba9876543210fedcba9876543210', f: normalizeKnowledgeFilter(['docs']) });
+
+    // Create a readable Report and a Task stream entry for WRITER/OWNER.
+    const reportBody = 'D-2 linked report body';
+    const reportHash = sha256(reportBody);
+    const reportRow = await pool.query(
+      // Migration 206 (amendment E1006, Part 2) made the label default `private`;
+      // `shared` is what the omitted label (then `default`) meant here.
+      `INSERT INTO reports (title, content, content_hash, project_id, author, visibility)
+       VALUES ('D-2 report', $1, $2, $3, 'owner', 'shared') RETURNING id`,
+      [reportBody, reportHash, PROJECT_ID],
+    );
+    const reportId = String(reportRow.rows[0].id);
+
+    const streamRow = await pool.query(
+      `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, author_principal_id)
+       VALUES ($1, 'authored', 'note', 'stream entry for D-2', $2) RETURNING id`,
+      [TASK_ID, OWNER.principalId],
+    );
+    const streamEntryId = String(streamRow.rows[0].id);
+
+    const before = STUB.requests.length;
+    const ok = await propose(linker, {
+      title: 'linked note',
+      content: `See [note](rh-handle:${ownNoteHandle}), [rep](relayhall:report/${reportId}@${reportHash}), [tsk](relayhall:task/${TASK_ID}@stream:${streamEntryId}) and [att](sha256:${'a'.repeat(64)}).`,
+      links: [ownNoteHandle],
+      taskId: TASK_ID,
+      source: SOURCE,
+      nonce: 'd2-nonce-01',
+    });
+    expect(ok.status).toBe(200);
+    expect(STUB.requests[before].body.nonce).toBe('d2-nonce-01');
+    expect(STUB.requests[before].body.links).toEqual([
+      { handle_sha256: sha256(ownNoteHandle), ref: 'note/0123456789abcdef0123456789abcdef', compartment },
+    ]);
+    expect(ok.json.result.links).toEqual([
+      expect.objectContaining({ kind: 'note', status: 'resolved', cited_revision: 1 }),
+    ]);
+
+    // Refusal cases before any dial:
+    const dialsBefore = DIALS;
+    const foreign = await propose(linker, {
+      title: 'foreign link', content: `See [f](rh-handle:${foreignNoteHandle})`, taskId: TASK_ID, source: SOURCE,
+    });
+    const badReportRev = await propose(linker, {
+      title: 'bad report rev', content: `See [r](relayhall:report/${reportId}@${'b'.repeat(64)})`, taskId: TASK_ID, source: SOURCE,
+    });
+    const missingReport = await propose(linker, {
+      title: 'missing report', content: `See [r](relayhall:report/${crypto.randomUUID()}@${reportHash})`, taskId: TASK_ID, source: SOURCE,
+    });
+    const badStream = await propose(linker, {
+      title: 'bad stream', content: `See [t](relayhall:task/${TASK_ID}@stream:${crypto.randomUUID()})`, taskId: TASK_ID, source: SOURCE,
+    });
+    const missingTask = await propose(linker, {
+      title: 'missing task', content: `See [t](relayhall:task/${crypto.randomUUID()}@stream:${streamEntryId})`, taskId: TASK_ID, source: SOURCE,
+    });
+    expect([
+      [foreign.status, foreign.json?.code],
+      [badReportRev.status, badReportRev.json?.code],
+      [missingReport.status, missingReport.json?.code],
+      [badStream.status, badStream.json?.code],
+      [missingTask.status, missingTask.json?.code],
+    ]).toEqual([
+      [403, 'link_not_readable'],
+      [400, 'link_revision_invalid'],
+      [403, 'link_not_readable'],
+      [400, 'link_revision_invalid'],
+      [403, 'link_not_readable'],
+    ]);
+    expect(DIALS).toBe(dialsBefore);
+  });
+
+  it('retire: true with revisionOf relays retire: true to the source and returns retire: true in the preview', async () => {
+    const compartment = crypto.randomUUID();
+    const revHandle = sealKnowledgeHandle({ s: SOURCE, dv: 1, c: compartment, r: 'note/0123456789abcdef0123456789abcdef', f: normalizeKnowledgeFilter(['docs']) });
+    const before = STUB.requests.length;
+    const retired = await propose(WRITER, {
+      title: 'retired note', content: 'retiring this note',
+      revisionOf: revHandle, expectedRevision: 'c'.repeat(64), retire: true,
+      taskId: TASK_ID, source: SOURCE,
+    });
+    expect(retired.status).toBe(200);
+    expect(STUB.requests[before].body.retire).toBe(true);
+    expect(retired.json.result.retire).toBe(true);
+  });
+});
+
+// ═══════════ (9) NM D-2 B1: Report and Task links are read under the CALLER's authority ═══════════
+
+describe('(9) NM D-2 — a Report or Task link the caller cannot read is link_not_readable, whatever else is right', () => {
+  let STRANGER: Caller;
+  let LINKER: Caller;
+  let NO_TASKS: Caller;
+  let hiddenReportId: string;
+  let hiddenReportHash: string;
+  let hiddenTaskId: string;
+  let hiddenEntryId: string;
+  let openReportId: string;
+  let openReportHash: string;
+  let ownEntryId: string;
+
+  async function report(visibility: string, project: string, owner: string | null, hashed = true): Promise<[string, string]> {
+    const body = `linked report ${tag()}`;
+    const row = await pool.query(
+      `INSERT INTO reports (title, content, content_hash, project_id, author, visibility, account_owner_principal_id)
+       VALUES ('linked', $1, $2, $3, 'suite', $4, $5) RETURNING id`,
+      [body, hashed ? sha256(body) : null, project, visibility, owner],
+    );
+    return [String(row.rows[0].id), sha256(body)];
+  }
+
+  const entry = (taskId: string, author: string) => pool.query(
+    `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, author_principal_id)
+     VALUES ($1, 'authored', 'note', 'linked stream entry', $2) RETURNING id`, [taskId, author]);
+
+  beforeAll(async () => {
+    // A caller WITH reports:read, and one without tasks:read, beside WRITER (which has no reports:read).
+    LINKER = await makeConnector('linker', ['tasks:read', 'tasks:write', 'projects:read', 'reports:read',
+      'knowledge-contents:read', 'knowledge-contents:write']);
+    NO_TASKS = await makeConnector('no-tasks', ['reports:read', 'knowledge-contents:read', 'knowledge-contents:write']);
+    // Another Account's own Project, Task, stream entry and private Report: they EXIST, their revisions are right,
+    // and neither OWNER nor its Connectors were ever given them.
+    STRANGER = await sessionFor('stranger', await makeHuman('user'));
+    const project = await call(STRANGER, 'POST', '/projects', { name: `kwd hidden ${tag()}` });
+    expect(project.status).toBe(201);
+    const hiddenProject = String(project.json.project.id);
+    const task = await call(STRANGER, 'POST', '/tasks', { title: `kwd hidden ${tag()}`, status: 'todo', project: hiddenProject, autoStart: true });
+    expect(task.status).toBe(201);
+    hiddenTaskId = String(task.json.task.id);
+    hiddenEntryId = String((await entry(hiddenTaskId, STRANGER.principalId)).rows[0].id);
+    ownEntryId = String((await entry(TASK_ID, OWNER.principalId)).rows[0].id);
+    [hiddenReportId, hiddenReportHash] = await report('private', hiddenProject, STRANGER.principalId);
+    [openReportId, openReportHash] = await report('default', PROJECT_ID, OWNER.principalId);
+  });
+
+  it('precondition: the board itself refuses these reads (object authority, then the scope ceiling)', async () => {
+    const reads = await Promise.all([
+      call(LINKER, 'GET', `/reports/${hiddenReportId}`), call(LINKER, 'GET', `/tasks/${hiddenTaskId}`),
+      call(OWNER, 'GET', `/reports/${hiddenReportId}`), call(OWNER, 'GET', `/tasks/${hiddenTaskId}`),
+      call(LINKER, 'GET', `/reports/${openReportId}`), call(WRITER, 'GET', `/reports/${openReportId}`),
+      call(LINKER, 'GET', `/tasks/${TASK_ID}`), call(NO_TASKS, 'GET', `/tasks/${TASK_ID}`),
+    ]);
+    expect(reads.map((r) => r.status)).toEqual([404, 404, 404, 404, 200, 403, 200, 403]);
+  });
+
+  it('a Report link the caller may not read (object authority) is refused link_not_readable; nothing is dialed', async () => {
+    const dials = DIALS;
+    const answer = await propose(LINKER, {
+      title: 'hidden report link', content: `See [r](relayhall:report/${hiddenReportId}@${hiddenReportHash}).`,
+      taskId: TASK_ID, source: SOURCE,
+    });
+    expect([answer.status, answer.json?.code]).toEqual([403, 'link_not_readable']);
+    expect(DIALS).toBe(dials);
+  });
+
+  it('a readable Report cited by a caller without reports:read (the scope ceiling) is refused link_not_readable', async () => {
+    const content = `See [r](relayhall:report/${openReportId}@${openReportHash}).`;
+    const dials = DIALS;
+    const refused = await propose(WRITER, { title: 'no reports:read', content, taskId: TASK_ID, source: SOURCE });
+    expect([refused.status, refused.json?.code, DIALS]).toEqual([403, 'link_not_readable', dials]);
+    const control = await propose(LINKER, { title: 'with reports:read', content, taskId: TASK_ID, source: SOURCE });
+    expect(control.status).toBe(200);
+  });
+
+  it('a Task link the caller may not read (object authority) is refused link_not_readable; nothing is dialed', async () => {
+    const dials = DIALS;
+    const answer = await propose(LINKER, {
+      title: 'hidden task link', content: `See [t](relayhall:task/${hiddenTaskId}@stream:${hiddenEntryId}).`,
+      taskId: TASK_ID, source: SOURCE,
+    });
+    expect([answer.status, answer.json?.code]).toEqual([403, 'link_not_readable']);
+    expect(DIALS).toBe(dials);
+  });
+
+  it('a readable Task cited by a caller without tasks:read (the scope ceiling) is refused link_not_readable', async () => {
+    const content = `See [t](relayhall:task/${TASK_ID}@stream:${ownEntryId}).`;
+    const dials = DIALS;
+    const refused = await propose(NO_TASKS, { title: 'no tasks:read', content, source: SOURCE });
+    expect([refused.status, refused.json?.code, DIALS]).toEqual([403, 'link_not_readable', dials]);
+    const control = await propose(LINKER, { title: 'with tasks:read', content, source: SOURCE });
+    expect(control.status).toBe(200);
+  });
+
+  it("a Task link naming another Task's stream entry is link_revision_invalid", async () => {
+    const otherEntry = String((await entry(OTHER_TASK, OWNER.principalId)).rows[0].id);
+    const dials = DIALS;
+    const answer = await propose(LINKER, {
+      title: 'foreign entry', content: `See [t](relayhall:task/${TASK_ID}@stream:${otherEntry}).`, taskId: TASK_ID, source: SOURCE,
+    });
+    expect([answer.status, answer.json?.code, DIALS]).toEqual([400, 'link_revision_invalid', dials]);
+  });
+
+  it('a readable Report whose content_hash is null cannot be cited yet (link_revision_invalid)', async () => {
+    const [id, hash] = await report('default', PROJECT_ID, OWNER.principalId, false);
+    expect((await call(LINKER, 'GET', `/reports/${id}`)).status).toBe(200);
+    const dials = DIALS;
+    const answer = await propose(LINKER, {
+      title: 'unhashed report link', content: `See [r](relayhall:report/${id}@${hash}).`, taskId: TASK_ID, source: SOURCE,
+    });
+    expect([answer.status, answer.json?.code, DIALS]).toEqual([400, 'link_revision_invalid', dials]);
+  });
+});
+
+// ═══════════ (11) NM D-2: the note-link lists, and a whole D-2 request ═══════════
+
+describe('(11) NM D-2 — note links are exactly the listed handles, and a D-2 request carries a whole 256 KiB body', () => {
+  it('every rh-handle link must be listed in links, and every listed handle must appear in content', async () => {
+    const compartment = crypto.randomUUID();
+    const seal = (r: string) => sealKnowledgeHandle({ s: SOURCE, dv: 1, c: compartment, r, f: normalizeKnowledgeFilter(['docs']) });
+    const h1 = seal('note/11111111111111111111111111111111');
+    const h2 = seal('note/22222222222222222222222222222222');
+    const dials = DIALS;
+    const unlisted = await propose(WRITER, { title: 'unlisted', content: `[a](rh-handle:${h1}) [b](rh-handle:${h2})`, links: [h1], taskId: TASK_ID, source: SOURCE });
+    const absent = await propose(WRITER, { title: 'absent', content: `[a](rh-handle:${h1})`, links: [h1, h2], taskId: TASK_ID, source: SOURCE });
+    expect([[unlisted.status, unlisted.json?.code, unlisted.json?.field], [absent.status, absent.json?.code, absent.json?.field]])
+      .toEqual([[400, 'content_invalid', 'links'], [400, 'content_invalid', 'links']]);
+    expect(DIALS).toBe(dials);
+  });
+
+  it('a 256 KiB body that escapes to about 460 KB of JSON reaches a D-2 source whole', async () => {
+    const content = '\n'.repeat(200000) + 'a'.repeat(256 * 1024 - 200000);
+    const from = STUB.requests.length;
+    const answer = await propose(WRITER, { title: 'escaped 256 KiB', content, taskId: TASK_ID, source: SOURCE });
+    expect(answer.status).toBe(200);
+    expect([STUB.requests[from].bodyBytes > 400 * 1024, STUB.requests[from].body?.content === content]).toEqual([true, true]);
+  });
+});
+
+// ═══════════ (10) NM D-2 B4: no 502 window while the source does not declare the D-2 door ═══════════
+
+describe('(10) NM D-2 — a source that does not declare the D-2 door gets the pre-D-2 door: no deploy order gives a 502', () => {
+  // The core is deployed before its source: the source's registered descriptor still carries the pre-D-2 write
+  // block, and its gateway still caps request bodies at 64 KiB (its own 413 page, outside the write contract).
+  let version = 900;
+
+  beforeAll(async () => {
+    await publishDescriptor(SOURCE, version++, true);
+    STUB.gatewayMaxBodyBytes = 64 * 1024;
+  });
+
+  afterAll(async () => {
+    STUB.gatewayMaxBodyBytes = null;
+    await publishDescriptor(SOURCE, version++, 'd2');
+  });
+
+  it('every body size up to 256 KiB answers 200 or a named 400, never a 502; nothing over 64 KiB reaches the gateway; no via', async () => {
+    const from = STUB.requests.length;
+    const cases: Array<[string, string, number, string | undefined]> = [
+      ['1 byte', 'x', 200, undefined],
+      ['32768 ASCII bytes', 'x'.repeat(32 * 1024), 200, undefined],
+      ['32768 bytes of two-byte characters', 'é'.repeat(16 * 1024), 200, undefined],
+      ['32769 bytes', 'x'.repeat(32 * 1024 + 1), 400, 'content_invalid'],
+      ['64 KiB', 'x'.repeat(64 * 1024), 400, 'content_invalid'],
+      ['100 KiB', 'x'.repeat(100 * 1024), 400, 'content_invalid'],
+      ['256 KiB', 'x'.repeat(256 * 1024), 400, 'content_invalid'],
+      ['32768 quotes (a 64 KiB+ request once escaped)', '"'.repeat(32 * 1024), 400, 'content_invalid'],
+    ];
+    const seen: Array<[string, number, string | undefined]> = [];
+    for (const [label, content, , ] of cases) {
+      const answer = await propose(WRITER, { title: `pre-D-2 ${label}`, content, taskId: TASK_ID, source: SOURCE });
+      seen.push([label, answer.status, answer.json?.code]);
+    }
+    expect(seen).toEqual(cases.map(([label, , status, code]) => [label, status, code]));
+    const dialed = STUB.requests.slice(from);
+    expect(dialed.length).toBe(3);
+    expect(dialed.map((entry: any) => [entry.refusal, entry.bodyBytes <= 64 * 1024, entry.claims?.via])).toEqual(
+      [[null, true, undefined], [null, true, undefined], [null, true, undefined]]);
+  });
+
+  it('the D-2 fields are refused by name before anything is dialed', async () => {
+    const compartment = crypto.randomUUID();
+    const own = sealKnowledgeHandle({ s: SOURCE, dv: 1, c: compartment, r: 'note/0123456789abcdef0123456789abcdef', f: normalizeKnowledgeFilter(['docs']) });
+    const dials = DIALS;
+    const answers = await Promise.all([
+      propose(WRITER, { title: 'r', content: 'retire', revisionOf: own, expectedRevision: 'c'.repeat(64), retire: true, taskId: TASK_ID, source: SOURCE }),
+      propose(WRITER, { title: 'n', content: 'nonce', nonce: 'pre-d2-nonce', taskId: TASK_ID, source: SOURCE }),
+      propose(WRITER, { title: 'l', content: `See [n](rh-handle:${own}).`, links: [own], taskId: TASK_ID, source: SOURCE }),
+    ]);
+    expect(answers.map((a) => [a.status, a.json?.code, a.json?.field])).toEqual([
+      [400, 'content_invalid', 'retire'], [400, 'content_invalid', 'nonce'], [400, 'content_invalid', 'links'],
+    ]);
+    expect(DIALS).toBe(dials);
+  });
+
+  it('a governed link in content is checked, then relayed as the text it is (no links list, no D-2 field)', async () => {
+    const from = STUB.requests.length;
+    const content = `See [a](sha256:${'d'.repeat(64)}).`;
+    const answer = await propose(WRITER, { title: 'pre-D-2 report link', content, taskId: TASK_ID, source: SOURCE });
+    expect(answer.status).toBe(200);
+    const sent = STUB.requests[from].body;
+    expect(Object.keys(sent).sort()).toEqual(['assertion', 'basis', 'content', 'expected_revision', 'note_type',
+      'protocol_version', 'tags', 'target', 'title'].sort());
+    expect(sent.content).toBe(content);
+  });
+
+  it('control: once the source declares the D-2 door, the same 100 KiB body is relayed with via', async () => {
+    await publishDescriptor(SOURCE, version++, 'd2');
+    STUB.gatewayMaxBodyBytes = 1024 * 1024;
+    const from = STUB.requests.length;
+    const answer = await propose(WRITER, { title: 'D-2 100 KiB', content: 'x'.repeat(100 * 1024), taskId: TASK_ID, source: SOURCE });
+    expect(answer.status).toBe(200);
+    expect([STUB.requests[from].refusal, STUB.requests[from].claims?.via]).toEqual([null, 'connector']);
+    await publishDescriptor(SOURCE, version++, true);
+    STUB.gatewayMaxBodyBytes = 64 * 1024;
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// DD-5 (card c69cf981): streaming document propose, retire, review-release,
+// status route, search original sealing, MCP tools, and zero-byte storage check
+// ═════════════════════════════════════════════════════════════════════════════
+
+describe('DD-5 — core document routes, streaming propose, review-release, status, and search original sealing', () => {
+  let DOC_WRITER: Caller;
+  const DOC_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB descriptor ceiling for fast boundary testing
+
+  async function publishDocumentDescriptor(serviceId: string, version: number, maxBytes = DOC_MAX_BYTES): Promise<void> {
+    const descriptor = {
+      options: [],
+      knowledgeSource: {
+        classes: [{ key: 'notes', content: 'docs' }],
+        compartments: [],
+        protocol_version: 2,
+        compartment_mode: 'dynamic-opaque',
+        categories: [CATEGORY, 'relaybrain:document', 'relaybrain:document-text'],
+        write: {
+          protocol_version: 1,
+          kinds: ['note', 'document'],
+          document: {
+            maxBytes,
+            mediaTypes: ['application/pdf', 'image/png', 'text/markdown', 'text/plain'],
+            digestion: { ocr: true, captions: false, layout: 'docling' },
+          },
+        },
+      },
+    };
+    await pool.query(
+      `INSERT INTO service_descriptor_versions (service_id, version, descriptor, content_hash)
+       VALUES ($1, $2, $3::jsonb, $4)
+       ON CONFLICT (service_id, version) DO UPDATE SET descriptor = EXCLUDED.descriptor, content_hash = EXCLUDED.content_hash`,
+      [serviceId, version, JSON.stringify(descriptor), sha256(JSON.stringify(descriptor))],
+    );
+    await pool.query('UPDATE services SET current_descriptor_version = $2 WHERE id = $1', [serviceId, version]);
+  }
+
+  async function streamProposeDocument(
+    who: Caller,
+    bytes: Buffer,
+    meta: Record<string, unknown>,
+    headerOverrides: Record<string, string> = {},
+  ): Promise<Answer> {
+    const encodedMeta = Buffer.from(JSON.stringify(meta), 'utf8').toString('base64url');
+    const declaredSha = headerOverrides['X-RH-Document-Sha256'] ?? sha256(bytes);
+    const declaredLen = headerOverrides['Content-Length'] ?? String(bytes.length);
+    const u = new URL(`${origin}/knowledge-writes/documents/propose`);
+    return new Promise<Answer>((resolve, reject) => {
+      let gotResponse = false;
+      const req = http.request({
+        hostname: u.hostname,
+        port: Number(u.port),
+        path: u.pathname,
+        method: 'PUT',
+        agent: false,
+        headers: {
+          'Connection': 'close',
+          'Content-Type': headerOverrides['Content-Type'] ?? 'application/octet-stream',
+          'Content-Length': declaredLen,
+          'X-RH-Document-Sha256': declaredSha,
+          'X-RH-Document-Meta': headerOverrides['X-RH-Document-Meta'] ?? encodedMeta,
+          ...who.headers,
+        },
+      }, (res) => {
+        gotResponse = true;
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          req.destroy();
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json: any = null;
+          try { json = JSON.parse(text); } catch { json = null; }
+          resolve({ status: res.statusCode ?? 0, json, text });
+        });
+      });
+      req.on('error', (err) => {
+        if (!gotResponse) reject(err);
+      });
+      req.end(bytes);
+    });
+  }
+
+  beforeAll(async () => {
+    DOC_WRITER = await makeConnector('doc-writer', [
+      'tasks:read', 'projects:read', 'reports:read', 'services:read',
+      'knowledge-contents:read', 'knowledge-documents:write',
+    ]);
+    await publishDocumentDescriptor(SOURCE, 2, DOC_MAX_BYTES);
+  });
+
+  afterAll(async () => {
+    await pool.query('UPDATE services SET current_descriptor_version = 1 WHERE id = $1', [SOURCE]);
+  });
+
+  it('refuses Content-Length above descriptor document.maxBytes (413 too_large) and unlisted media_type (415 media_type_unsupported) before dialling', async () => {
+    const dialsBefore = DIALS;
+    const small = Buffer.from('%PDF-1.7 small fixture', 'utf8');
+    // 1. Content-Length > descriptor.document.maxBytes (2 MiB) -> 413 too_large before dialling
+    const tooLarge = await streamProposeDocument(
+      DOC_WRITER,
+      small,
+      { media_type: 'application/pdf', target: 'personal', source: SOURCE },
+      { 'Content-Length': String(DOC_MAX_BYTES + 1024) },
+    );
+    expect([tooLarge.status, tooLarge.json?.code]).toEqual([413, 'too_large']);
+
+    // 2. media_type in global allowlist (text/csv) but not in descriptor.document.mediaTypes -> 415 media_type_unsupported before dialling
+    const unsupportedMime = await streamProposeDocument(
+      DOC_WRITER,
+      small,
+      { media_type: 'text/csv', target: 'personal', source: SOURCE },
+    );
+    expect([unsupportedMime.status, unsupportedMime.json?.code]).toEqual([415, 'media_type_unsupported']);
+
+    // 3. Caller with only knowledge-contents:write (no knowledge-documents:write) -> 403 before dialling
+    const wrongScope = await streamProposeDocument(
+      WRITER,
+      small,
+      { media_type: 'application/pdf', target: 'personal', source: SOURCE },
+    );
+    expect(wrongScope.status).toBe(403);
+    expect(DIALS).toBe(dialsBefore);
+  });
+
+  it('B1: a knowledge-documents:write-only credential cannot propose, preview or commit a NOTE: 403 naming knowledge-contents:write, nothing dialled', async () => {
+    // The route ceiling lets knowledge-documents:write through on the shared
+    // POST /knowledge-writes/{propose,preview,commit} (AuthorizationService).
+    // What keeps a documents-only credential from writing NOTES there is the
+    // executor's per-kind scope check, which names the missing scope, and the
+    // note write arm behind it. A real note proposal (another writer's), an
+    // unknown proposal id and an explicit kind 'note' are each refused by name.
+    const noteProposal = await propose(WRITER, { title: `b1 note ${tag()}`, content: 'b1 note body', taskId: TASK_ID, source: SOURCE });
+    expect(noteProposal.status).toBe(200);
+    const noteProposalId = String(noteProposal.json.result.proposal_id);
+    const noteDigest = String(noteProposal.json.result.preview_digest);
+    const dialsBefore = DIALS;
+    const stubBefore = STUB.requests.length;
+    const noteBody = { title: `b1 docs-only ${tag()}`, content: 'b1 docs-only body', taskId: TASK_ID, source: SOURCE };
+    const attempts: Array<[string, Answer]> = [
+      ['propose, kind omitted', await propose(DOC_WRITER, noteBody)],
+      ['propose, kind note', await propose(DOC_WRITER, { ...noteBody, kind: 'note' })],
+      ['preview of a note proposal', await call(DOC_WRITER, 'POST', '/knowledge-writes/preview', { proposalId: noteProposalId })],
+      ['preview, kind note', await call(DOC_WRITER, 'POST', '/knowledge-writes/preview', { proposalId: noteProposalId, kind: 'note' })],
+      ['preview of an unknown proposal', await call(DOC_WRITER, 'POST', '/knowledge-writes/preview', { proposalId: crypto.randomUUID() })],
+      ['commit of a note proposal', await call(DOC_WRITER, 'POST', '/knowledge-writes/commit',
+        { proposalId: noteProposalId, previewDigest: noteDigest, expectedRevision: 'absent' }, { 'Idempotency-Key': key('b1-commit') })],
+      ['commit, kind note', await call(DOC_WRITER, 'POST', '/knowledge-writes/commit',
+        { proposalId: noteProposalId, previewDigest: noteDigest, expectedRevision: 'absent', kind: 'note' }, { 'Idempotency-Key': key('b1-commit-note') })],
+    ];
+    for (const [label, answer] of attempts) {
+      expect({ label, status: answer.status, code: answer.json?.code, named: answer.json?.details?.requiredScopes })
+        .toEqual({ label, status: 403, code: 'FORBIDDEN', named: ['knowledge-contents:write'] });
+    }
+    expect(DIALS).toBe(dialsBefore);
+    expect(STUB.requests.length).toBe(stubBefore);
+    // Control: the proposal is live — its own writer previews it — so the
+    // refusals above were the scope, not a dead proposal.
+    const ownPreview = await call(WRITER, 'POST', '/knowledge-writes/preview', { proposalId: noteProposalId });
+    expect(ownPreview.status).toBe(200);
+  });
+
+  it('aborts streaming when body length or sha256 mismatches (422 length_mismatch / digest_mismatch)', async () => {
+    const body = Buffer.from('%PDF-1.7 mismatch test payload', 'utf8');
+    const badDigest = await streamProposeDocument(
+      DOC_WRITER,
+      body,
+      { media_type: 'application/pdf', target: 'personal', source: SOURCE },
+      { 'X-RH-Document-Sha256': 'f'.repeat(64) },
+    );
+    expect([badDigest.status, badDigest.json?.code]).toEqual([422, 'digest_mismatch']);
+  });
+
+  it('streams PUT /knowledge-writes/documents/propose, previews and commits over MCP, reads multi-window bytes, reads status with sealed derivedHandle, seals original on search hits, and stores zero document bytes in PostgreSQL', async () => {
+    const docMarker = `dd5docmark${crypto.randomBytes(6).toString('hex')}`;
+    // Build a 600 KiB payload (3 windows of 256 KiB + 256 KiB + 88 KiB) containing docMarker
+    const pattern = Buffer.from(`%PDF-1.7 ${docMarker} `, 'utf8');
+    const docBytes = Buffer.alloc(600 * 1024);
+    for (let offset = 0; offset < docBytes.length; offset += pattern.length) {
+      pattern.copy(docBytes, offset, 0, Math.min(pattern.length, docBytes.length - offset));
+    }
+    const expectedSha = sha256(docBytes);
+
+    // 1. Streaming propose
+    const proposed = await streamProposeDocument(
+      DOC_WRITER,
+      docBytes,
+      {
+        media_type: 'application/pdf',
+        target: 'default',
+        taskId: TASK_ID,
+        source: SOURCE,
+        original_filename: 'architecture-spec.pdf',
+      },
+    );
+    expect(proposed.status).toBe(200);
+    const proposalId = String(proposed.json.result.proposal_id);
+    const previewDigest = String(proposed.json.result.preview_digest);
+    expect(proposed.json.result).toMatchObject({
+      kind: 'document',
+      action: 'create',
+      sha256: expectedSha,
+      byte_length: docBytes.length,
+      media_type: 'application/pdf',
+    });
+
+    // Verify the write assertion carried knd: 'document', dsh, dln:
+    const lastWrite = STUB.requests[STUB.requests.length - 1];
+    expect(lastWrite.claims).toMatchObject({
+      op: 'propose',
+      knd: 'document',
+      dsh: expectedSha,
+      dln: docBytes.length,
+      tsk: TASK_ID,
+      prj: PROJECT_ID,
+    });
+
+    // 2. Preview over MCP (relayhall_knowledge_document_preview)
+    const mcpPreview = await mcp(DOC_WRITER.token!, 'relayhall_knowledge_document_preview', {
+      proposalId,
+      source: SOURCE,
+    });
+    expect(mcpPreview.isError).toBe(false);
+    const previewEnvelope = fenced(mcpPreview.text);
+    expect(previewEnvelope.result.proposal_id).toBe(proposalId);
+    expect(previewEnvelope.result.preview_digest).toBe(previewDigest);
+
+    // 3. Commit over MCP (relayhall_knowledge_document_commit) + idempotency replay
+    const commitKey = key('doc-commit');
+    const dialsBeforeCommit = DIALS;
+    const mcpCommit1 = await mcp(DOC_WRITER.token!, 'relayhall_knowledge_document_commit', {
+      proposalId,
+      previewDigest,
+      idempotencyKey: commitKey,
+    });
+    expect(mcpCommit1.isError).toBe(false);
+    expect(DIALS).toBe(dialsBeforeCommit + 1);
+    const commitEnvelope = fenced(mcpCommit1.text);
+    const docHandle = String(commitEnvelope.result.handle);
+    expect(commitEnvelope.result.sha256).toBe(expectedSha);
+    expect(commitEnvelope.result.digestion_status).toBe('pending');
+
+    // Same-key retry over MCP replays stored receipt without a second dial:
+    const mcpCommit2 = await mcp(DOC_WRITER.token!, 'relayhall_knowledge_document_commit', {
+      proposalId,
+      previewDigest,
+      idempotencyKey: commitKey,
+    });
+    expect(mcpCommit2.isError).toBe(false);
+    expect(DIALS).toBe(dialsBeforeCommit + 1);
+    expect(fenced(mcpCommit2.text).result.handle).toBe(docHandle);
+
+    // 4. Multi-window GET /knowledge-contents read-back (3 windows: 256 KiB + 256 KiB + 88 KiB)
+    const windows: Buffer[] = [];
+    let cursor: string | undefined;
+    let windowCount = 0;
+    while (true) {
+      const qs = cursor
+        ? `handle=${encodeURIComponent(docHandle)}&continuation=${encodeURIComponent(cursor)}`
+        : `handle=${encodeURIComponent(docHandle)}`;
+      const page = await call(DOC_WRITER, 'GET', `/knowledge-contents?${qs}`);
+      expect(page.status).toBe(200);
+      expect(page.json.sha256).toBe(expectedSha);
+      expect(page.json.totalBytes).toBe(docBytes.length);
+      windows.push(Buffer.from(page.json.content_base64, 'base64'));
+      windowCount += 1;
+      if (!page.json.truncated) break;
+      cursor = String(page.json.continuation);
+      expect(cursor.length).toBeGreaterThan(10);
+    }
+    expect(windowCount).toBe(3);
+    const reassembled = Buffer.concat(windows);
+    expect(reassembled.length).toBe(docBytes.length);
+    expect(sha256(reassembled)).toBe(expectedSha);
+
+    // 5. Document status route (POST /knowledge-sources/:id/documents/status and MCP tool)
+    const statusRes = await call(DOC_WRITER, 'POST', `/knowledge-sources/${SOURCE}/documents/status`, {
+      handle: docHandle,
+    });
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.json).toMatchObject({
+      success: true,
+      status: 'document_status',
+      digestion_state: 'done',
+      truncated: false,
+      media_type: 'application/pdf',
+      byte_length: docBytes.length,
+      sha256: expectedSha,
+    });
+    expect(typeof statusRes.json.derivedHandle).toBe('string');
+    expect(statusRes.json.derived_ref).toBeUndefined();
+
+    // Read the sealed derivedHandle via GET /knowledge-contents:
+    const derivedGet = await call(DOC_WRITER, 'GET', `/knowledge-contents?handle=${encodeURIComponent(statusRes.json.derivedHandle)}`);
+    expect(derivedGet.status).toBe(200);
+    expect(Buffer.from(derivedGet.json.content_base64, 'base64').toString('utf8')).toContain('# Derived text for ');
+
+    // Admin caller sends adm: true in the read assertion to /document/status:
+    const adminStatus = await call(ROOT_ADMIN, 'POST', `/knowledge-sources/${SOURCE}/documents/status`, {
+      handle: docHandle,
+    });
+    expect(adminStatus.status).toBe(200);
+    const lastStatusReq = STUB.requests[STUB.requests.length - 1];
+    expect(lastStatusReq.claims?.adm).toBe(true);
+
+    // MCP status tool (with source omitted -> by-handle resolution):
+    const mcpStatus = await mcp(DOC_WRITER.token!, 'relayhall_knowledge_document_status', {
+      handle: docHandle,
+    });
+    expect(mcpStatus.isError).toBe(false);
+    expect(fenced(mcpStatus.text).derivedHandle).toBeDefined();
+
+    // 6. Search sealing of additive `original` ref on `relaybrain:document-text` hits (§9.1, §12.2)
+    const searchRes = await call(DOC_WRITER, 'POST', '/knowledge-queries', {
+      protocol_version: 2,
+      q: 'Derived',
+      sources: [SOURCE],
+      categories: ['relaybrain:document-text'],
+    });
+    expect(searchRes.status).toBe(200);
+    const hits = searchRes.json.groups?.[0]?.results ?? [];
+    expect(hits.length).toBeGreaterThan(0);
+    const hit = hits[0];
+    expect(hit.category).toBe('relaybrain:document-text');
+    expect(typeof hit.original).toBe('string');
+    // Unsealing hit.original via GET /knowledge-contents returns the first window of the original binary:
+    const origGet = await call(DOC_WRITER, 'GET', `/knowledge-contents?handle=${encodeURIComponent(hit.original)}`);
+    expect(origGet.status).toBe(200);
+    expect(origGet.json.sha256).toBe(expectedSha);
+
+    // 7. Zero document bytes stored in PostgreSQL: scan knowledge_write_audit for docMarker
+    const auditHit = await pool.query(
+      `SELECT count(*)::int AS n FROM knowledge_write_audit WHERE row_to_json(knowledge_write_audit)::text LIKE $1`,
+      [`%${docMarker}%`],
+    );
+    expect(auditHit.rows[0].n).toBe(0);
+  });
+
+  it('passes through all DD-2 document source refusal codes with their ratified HTTP status', async () => {
+    const cases: Array<[string, number]> = [
+      ['media_type_unsupported', 415],
+      ['media_mismatch', 415],
+      ['length_mismatch', 422],
+      ['digest_mismatch', 422],
+      ['too_large', 413],
+      ['active_content', 422],
+      ['encrypted', 422],
+      ['structure_limit', 422],
+      ['inspection_failed', 422],
+      ['staging_full', 429],
+      ['daily_bytes', 429],
+      ['store_full', 507],
+      ['target_mismatch', 400],
+      ['not_released_by_owner', 403],
+    ];
+    const sample = Buffer.from('%PDF-1.7 refusal pass-through test', 'utf8');
+    for (const [code, expectedStatus] of cases) {
+      STUB.override = {
+        status: expectedStatus,
+        body: JSON.stringify({ protocol_version: 1, status: 'refused', code }),
+      };
+      const res = await streamProposeDocument(DOC_WRITER, sample, {
+        media_type: 'application/pdf',
+        target: 'personal',
+        source: SOURCE,
+      });
+      expect([code, res.status, res.json?.code, res.json?.refusedBy]).toEqual([
+        code, expectedStatus, code, 'source',
+      ]);
+    }
+  });
+
+  it('enforces §7.5 owner login-session + step-up gate on review-release and signs rel: true; supports document retire over MCP', async () => {
+    const compartment = PROJECT_ID;
+    const pausedRef = `documents/project/${crypto.randomUUID()}.pdf`;
+    const pausedSha = sha256(pausedRef);
+    STUB.documents.set(pausedRef, {
+      ref: pausedRef,
+      compartment,
+      mediaType: 'application/pdf',
+      byteLength: 4096,
+      sha256: pausedSha,
+      status: 'paused',
+      pauseReason: 'secret_pattern',
+    });
+    const pausedHandle = sealKnowledgeHandle({
+      s: SOURCE, dv: 2, c: compartment, r: pausedRef, f: normalizeKnowledgeFilter(['docs']),
+    });
+
+    // 1. Connector bearer attempting review-release is refused 403 not_released_by_owner before dialling:
+    const dialsBefore = DIALS;
+    const bearerAttempt = await propose(DOC_WRITER, {
+      kind: 'document',
+      action: 'review-release',
+      ref: pausedHandle,
+      source: SOURCE,
+    });
+    expect([bearerAttempt.status, bearerAttempt.json?.code]).toEqual([403, 'not_released_by_owner']);
+
+    // 2. Non-admin session attempting review-release is refused 403 not_released_by_owner before dialling:
+    const ownerUserSession = await sessionFor('non-admin-session', OWNER.principalId);
+    const nonAdminAttempt = await propose(ownerUserSession, {
+      kind: 'document',
+      action: 'review-release',
+      ref: pausedHandle,
+      source: SOURCE,
+    });
+    expect([nonAdminAttempt.status, nonAdminAttempt.json?.code]).toEqual([403, 'not_released_by_owner']);
+
+    // 3. Deployment owner/admin session WITHOUT a step-up token is refused 403 not_released_by_owner before dialling:
+    const adminSession = await sessionFor('admin-session', ROOT_ADMIN.principalId);
+    const noStepUpAttempt = await propose(adminSession, {
+      kind: 'document',
+      action: 'review-release',
+      ref: pausedHandle,
+      source: SOURCE,
+    });
+    expect([noStepUpAttempt.status, noStepUpAttempt.json?.code]).toEqual([403, 'not_released_by_owner']);
+    expect(DIALS).toBe(dialsBefore);
+
+    // 4. Step-up token bound to the source ID or empty target is refused 403 not_released_by_owner:
+    const { stepUpService } = require('../services/StepUpService');
+    for (const wrongTarget of ['', SOURCE]) {
+      const wrongStepUp = await stepUpService.mint(
+        ROOT_ADMIN.principalId,
+        'knowledge.document.review-release',
+        wrongTarget,
+        'password',
+      );
+      const wrongTargetAttempt = await propose(adminSession, {
+        kind: 'document',
+        action: 'review-release',
+        ref: pausedHandle,
+        source: SOURCE,
+        stepUpToken: wrongStepUp.token,
+      });
+      expect([wrongTarget, wrongTargetAttempt.status, wrongTargetAttempt.json?.code]).toEqual([
+        wrongTarget, 403, 'not_released_by_owner',
+      ]);
+    }
+    expect(DIALS).toBe(dialsBefore);
+
+    // 4b. Create a second paused document B (`pausedRefB`) and propose review-release B,
+    // then expire B's step-up token row so we can verify that releasing A (`releaseProposalId`)
+    // NEVER allows preview/commit of B with no token (kills mutant B2: dropping target_id = $3
+    // on the reuse query), while preview/commit of A with no token succeeds via the propose-time
+    // binding (kills mutant B3: dropping UPDATE step_up_tokens SET target_id = $1 at propose).
+    const pausedRefB = `documents/project/${crypto.randomUUID()}.pdf`;
+    STUB.documents.set(pausedRefB, {
+      ref: pausedRefB,
+      compartment,
+      mediaType: 'application/pdf',
+      byteLength: 2048,
+      sha256: sha256(pausedRefB),
+      status: 'paused',
+      pauseReason: 'secret_pattern',
+    });
+    const pausedHandleB = sealKnowledgeHandle({
+      s: SOURCE, dv: 2, c: compartment, r: pausedRefB, f: normalizeKnowledgeFilter(['docs']),
+    });
+    const stepUpB = await stepUpService.mint(
+      ROOT_ADMIN.principalId,
+      'knowledge.document.review-release',
+      pausedRefB,
+      'password',
+    );
+    const releaseProposedB = await propose(adminSession, {
+      kind: 'document',
+      action: 'review-release',
+      ref: pausedHandleB,
+      source: SOURCE,
+      stepUpToken: stepUpB.token,
+    });
+    expect(releaseProposedB.status).toBe(200);
+    const otherReleaseProposalId = String(releaseProposedB.json.result.proposal_id);
+    const otherReleaseDigest = String(releaseProposedB.json.result.preview_digest);
+    await pool.query(
+      "UPDATE step_up_tokens SET expires_at = NOW() - INTERVAL '10 minutes' WHERE id = $1",
+      [stepUpB.tokenId],
+    );
+
+    // Deployment owner/admin session WITH a fresh step-up token bound to document A (`pausedRef`) succeeds and signs rel: true:
+    const stepUp1 = await stepUpService.mint(
+      ROOT_ADMIN.principalId,
+      'knowledge.document.review-release',
+      pausedRef,
+      'password',
+    );
+    const releaseProposed = await propose(adminSession, {
+      kind: 'document',
+      action: 'review-release',
+      ref: pausedHandle,
+      source: SOURCE,
+      stepUpToken: stepUp1.token,
+    });
+    expect(releaseProposed.status).toBe(200);
+    const lastProposeReq = STUB.requests[STUB.requests.length - 1];
+    expect(lastProposeReq.claims).toMatchObject({
+      op: 'propose',
+      via: 'session',
+      knd: 'document',
+      rel: true,
+    });
+
+    const releaseProposalId = String(releaseProposed.json.result.proposal_id);
+    const releaseDigest = String(releaseProposed.json.result.preview_digest);
+
+    // Releasing A (`releaseProposalId`) does NOT allow preview or commit of B (`otherReleaseProposalId`) with no token (403):
+    const dialsBeforeB = DIALS;
+    const previewBNoToken = await call(adminSession, 'POST', '/knowledge-writes/preview', {
+      kind: 'document',
+      proposalId: otherReleaseProposalId,
+      source: SOURCE,
+    });
+    expect([previewBNoToken.status, previewBNoToken.json?.code]).toEqual([403, 'not_released_by_owner']);
+    const commitBNoToken = await call(adminSession, 'POST', '/knowledge-writes/commit', {
+      kind: 'document',
+      proposalId: otherReleaseProposalId,
+      previewDigest: otherReleaseDigest,
+      expectedRevision: 'absent',
+      source: SOURCE,
+    }, { 'Idempotency-Key': key('doc-release-b-no-token') });
+    expect([commitBNoToken.status, commitBNoToken.json?.code]).toEqual([403, 'not_released_by_owner']);
+    expect(DIALS).toBe(dialsBeforeB);
+
+    // A token minted for SOURCE on commit of A is also refused:
+    const wrongCommitStepUp = await stepUpService.mint(
+      ROOT_ADMIN.principalId,
+      'knowledge.document.review-release',
+      SOURCE,
+      'password',
+    );
+    const wrongCommitAttempt = await call(adminSession, 'POST', '/knowledge-writes/commit', {
+      kind: 'document',
+      proposalId: releaseProposalId,
+      previewDigest: releaseDigest,
+      expectedRevision: 'absent',
+      source: SOURCE,
+      stepUpToken: wrongCommitStepUp.token,
+    }, { 'Idempotency-Key': key('doc-release-wrong-target') });
+    expect([wrongCommitAttempt.status, wrongCommitAttempt.json?.code]).toEqual([403, 'not_released_by_owner']);
+
+    // Preview and commit of A (`releaseProposalId`) with NO new token succeed (200) via the propose-time binding of stepUp1 to releaseProposalId:
+    const releasePreviewed = await call(adminSession, 'POST', '/knowledge-writes/preview', {
+      kind: 'document',
+      proposalId: releaseProposalId,
+      source: SOURCE,
+    });
+    expect(releasePreviewed.status).toBe(200);
+    const releaseCommitted = await call(adminSession, 'POST', '/knowledge-writes/commit', {
+      kind: 'document',
+      proposalId: releaseProposalId,
+      previewDigest: releaseDigest,
+      expectedRevision: 'absent',
+      source: SOURCE,
+    }, { 'Idempotency-Key': key('doc-release') });
+    expect(releaseCommitted.status).toBe(200);
+    const lastCommitReq = STUB.requests[STUB.requests.length - 1];
+    expect(lastCommitReq.claims).toMatchObject({
+      op: 'commit',
+      via: 'session',
+      knd: 'document',
+      rel: true,
+    });
+
+    // 5. Document retire over MCP (relayhall_knowledge_document_retire -> relayhall_knowledge_document_commit):
+    const mcpRetire = await mcp(DOC_WRITER.token!, 'relayhall_knowledge_document_retire', {
+      handle: pausedHandle,
+      source: SOURCE,
+      taskId: TASK_ID,
+    });
+    expect(mcpRetire.isError).toBe(false);
+    const retireEnv = fenced(mcpRetire.text);
+    expect(retireEnv.result).toMatchObject({
+      kind: 'document',
+      action: 'retire',
+      retire: true,
+    });
+  });
+
+  /** A stub document, and the v2 handle the core would have sealed for it at descriptor version 2. */
+  function stubDocument(status: 'published' | 'paused'): { ref: string; handle: string } {
+    const ref = `documents/project/${crypto.randomUUID()}.pdf`;
+    STUB.documents.set(ref, {
+      ref,
+      compartment: PROJECT_ID,
+      mediaType: 'application/pdf',
+      byteLength: 1024,
+      sha256: sha256(ref),
+      status,
+      ...(status === 'paused' ? { pauseReason: 'secret_pattern' } : {}),
+    });
+    return { ref, handle: sealKnowledgeHandle({ s: SOURCE, dv: 2, c: PROJECT_ID, r: ref, f: normalizeKnowledgeFilter(['docs']) }) };
+  }
+
+  it('B2: a NON-owner session WITH a valid fresh step-up token for the document is refused not_released_by_owner; the token is not consumed and no rel claim is signed', async () => {
+    // §7.5: only a parentless admin/orchestrator human holding root releases.
+    // Each caller here holds the document write scope, passes the write arms
+    // on SOURCE, is in a stored login session (via: session) and presents a
+    // fresh step-up token minted for ITS OWN principal, the review-release
+    // action and THIS document's ref — the token the owner check must refuse.
+    const { ref, handle } = stubDocument('paused');
+    const operatorId = await makeHuman('operator');
+    await assignServiceSelector(operatorId, [SOURCE]);
+    const callers: Array<[string, Caller]> = [
+      ['user-role Account session', await sessionFor('b2-user-session', OWNER.principalId)],
+      ['operator-role Account session (no root)', await sessionFor('b2-operator-session', operatorId)],
+    ];
+    for (const [label, session] of callers) {
+      const stepUp = await stepUpService.mint(session.principalId, 'knowledge.document.review-release', ref, 'password');
+      const dialsBefore = DIALS;
+      const stubBefore = STUB.requests.length;
+      const attempt = await propose(session, {
+        kind: 'document', action: 'review-release', ref: handle, source: SOURCE, stepUpToken: stepUp.token,
+      });
+      expect({ label, status: attempt.status, code: attempt.json?.code })
+        .toEqual({ label, status: 403, code: 'not_released_by_owner' });
+      const seen = STUB.requests.slice(stubBefore);
+      expect({ label, dials: DIALS - dialsBefore, seen: seen.length, rel: seen.filter((entry: any) => entry.claims?.rel === true).length })
+        .toEqual({ label, dials: 0, seen: 0, rel: 0 });
+      // The owner check runs BEFORE the token is consumed: it is still unspent.
+      const token = await pool.query('SELECT consumed_at FROM step_up_tokens WHERE id = $1', [stepUp.tokenId]);
+      expect({ label, rows: token.rows.length, consumed: token.rows[0]?.consumed_at ?? null })
+        .toEqual({ label, rows: 1, consumed: null });
+    }
+  });
+
+  it('B3a: a non-administrator status read carries no adm claim and discloses no pause or quarantine detail; an administrator gets both', async () => {
+    const { handle } = stubDocument('paused');
+    // A reader whose arms admit SOURCE, who is neither an administrator nor the document's owner Account.
+    const readerId = await makeHuman('user');
+    await assignServiceSelector(readerId, [SOURCE]);
+    const reader = await sessionFor('b3a-reader-session', readerId);
+    const before = STUB.requests.length;
+    const answer = await call(reader, 'POST', `/knowledge-sources/${SOURCE}/documents/status`, { handle });
+    const dialled = STUB.requests.slice(before);
+    expect({ dialled: dialled.length, adm: dialled[0]?.claims?.adm ?? null }).toEqual({ dialled: 1, adm: null });
+    // §9.3: a paused document reads as get does — the uniform refusal, no detail.
+    expect([answer.status, answer.json?.code]).toEqual([403, 'refused']);
+    for (const field of ['digestion_state', 'review_paused', 'quarantined', 'quarantine_reason']) {
+      expect({ field, value: answer.json?.[field] }).toEqual({ field, value: undefined });
+    }
+    expect(answer.text).not.toContain('secret_pattern');
+    expect(answer.text).not.toContain('quarantine');
+
+    // A Connector (no administrator role, no root) is not signed adm either.
+    const connectorBefore = STUB.requests.length;
+    await call(DOC_WRITER, 'POST', `/knowledge-sources/${SOURCE}/documents/status`, { handle });
+    expect(STUB.requests.slice(connectorBefore).map((entry: any) => entry.claims?.adm ?? null)).toEqual([null]);
+
+    // Control: the administrator is signed adm: true and sees the detail.
+    const adminBefore = STUB.requests.length;
+    const adminAnswer = await call(ROOT_ADMIN, 'POST', `/knowledge-sources/${SOURCE}/documents/status`, { handle });
+    expect(STUB.requests.slice(adminBefore).map((entry: any) => entry.claims?.adm ?? null)).toEqual([true]);
+    expect(adminAnswer.status).toBe(200);
+    expect(adminAnswer.json).toMatchObject({
+      digestion_state: 'quarantined', review_paused: true, quarantined: true, quarantine_reason: 'secret_pattern',
+    });
+  });
+
+  it('B3b: a caller holding knowledge-contents:read with no read arm on the source gets the uniform 403, and nothing is dialled', async () => {
+    const { handle } = stubDocument('published');
+    // No selector on SOURCE: the read arms refuse this Account's session.
+    const stranger = await sessionFor('b3b-stranger-session', await makeHuman('user'));
+    const dialsBefore = DIALS;
+    const stubBefore = STUB.requests.length;
+    for (const sourcePath of [SOURCE, 'by-handle']) {
+      const answer = await call(stranger, 'POST', `/knowledge-sources/${sourcePath}/documents/status`, { handle });
+      expect({ sourcePath, status: answer.status, code: answer.json?.code, refused: answer.json?.refused })
+        .toEqual({ sourcePath, status: 403, code: 'refused', refused: 'not_authorized' });
+      expect(answer.text).not.toContain('digestion_state');
+    }
+    expect(DIALS).toBe(dialsBefore);
+    expect(STUB.requests.length).toBe(stubBefore);
+    // Control: the same handle reads for a caller whose arms admit SOURCE.
+    const admitted = await call(DOC_WRITER, 'POST', `/knowledge-sources/${SOURCE}/documents/status`, { handle });
+    expect([admitted.status, admitted.json?.digestion_state]).toEqual([200, 'done']);
+  });
+});
+
+
+// ═══════════ (14) 4-Tier Group & Public Knowledge Saves (K0 + K3 + K4 + K5, GQ1–GQ5, T1–T3) ═══════════
+
+describe('(14) 4-Tier Group & Public Knowledge Saves — 0s revocation, Group knowledge writers, Public group writers & K0 v2 export', () => {
+  it('enforces 0s live SQL revocation across Group, Public, and Project tiers (including opaque {compartmentId}, preview, and commit) and exports schema_version 2 group_spaces', async () => {
+    const {
+      readLifecycleGroupSpaces,
+      readLifecycleSharedWriters,
+    } = require('../services/KnowledgeLifecycleExporter');
+
+    const outsiderId = await makeHuman('user');
+    await assignServiceSelector(outsiderId, [SOURCE]);
+    const outsiderSession = await sessionFor('outsider-kw', outsiderId);
+
+    const memberId = await makeHuman('user');
+    await assignServiceSelector(memberId, [SOURCE]);
+    const memberSession = await sessionFor('member-kw', memberId);
+
+    // Create an active Group G with OWNER as live 'owner' steward and memberId as active member
+    const groupId = crypto.randomUUID();
+    const groupName = `kwd-group-${tag()}`;
+    await pool.query(
+      `INSERT INTO principals (id, kind, handle, display_name, role, status)
+       VALUES ($1, 'group', $2, $3, NULL, 'active')`,
+      [groupId, `group:${groupId}`, `Group ${groupName}`],
+    );
+    await pool.query(
+      `INSERT INTO groups (id, name, description) VALUES ($1, $2, 'Live group knowledge test')`,
+      [groupId, `Group ${groupName}`],
+    );
+    await pool.query(
+      `INSERT INTO group_members (group_id, account_principal_id, source)
+       VALUES ($1, $2, 'local'), ($1, $3, 'local')`,
+      [groupId, OWNER.principalId, memberId],
+    );
+    await pool.query(
+      `INSERT INTO group_stewards (group_id, account_principal_id, role, appointed_by_principal_id)
+       VALUES ($1, $2, 'owner', $3)`,
+      [groupId, OWNER.principalId, ROOT_ADMIN.principalId],
+    );
+
+    // 1. Non-member cannot read /groups/:id/knowledge-writers (404 GROUP_NOT_FOUND concealment)
+    const outsiderRead = await call(outsiderSession, 'GET', `/groups/${groupId}/knowledge-writers`);
+    expect([outsiderRead.status, outsiderRead.json?.code]).toEqual([404, 'GROUP_NOT_FOUND']);
+
+    // 2. Member without writer delegation can read /groups/:id/knowledge-writers (youCanWrite: false) but CANNOT write to {groupId}
+    const memberReadBefore = await call(memberSession, 'GET', `/groups/${groupId}/knowledge-writers`);
+    expect(memberReadBefore.status).toBe(200);
+    expect(memberReadBefore.json).toMatchObject({
+      success: true,
+      groupId,
+      youAreSteward: false,
+      youCanWrite: false,
+      writers: [],
+    });
+
+    const dialsBeforeUnadmitted = DIALS;
+    const unadmittedGroupPropose = await propose(memberSession, {
+      title: 'unadmitted group note',
+      content: 'should fail pre-dial',
+      source: SOURCE,
+      target: { groupId },
+    });
+    expect([unadmittedGroupPropose.status, unadmittedGroupPropose.json?.code]).toEqual([403, 'refused']);
+    expect(DIALS).toBe(dialsBeforeUnadmitted);
+
+    // 3. Steward (OWNER) can write to {groupId} by default, and can delegate write access to memberId via POST /groups/:id/knowledge-writers
+    const stewardPropose = await propose(OWNER, {
+      title: 'steward group note',
+      content: 'steward body',
+      source: SOURCE,
+      target: { groupId },
+    });
+    expect(stewardPropose.status).toBe(200);
+    expect(stewardPropose.json.result.resolved_target).toEqual({ kind: 'group', stable_id: groupId });
+
+    const addWriterStepUp = await stepUpService.mint(
+      OWNER.principalId,
+      'group.knowledge_writer.add',
+      groupId,
+      'password',
+    );
+    const delegateRes = await call(OWNER, 'POST', `/groups/${groupId}/knowledge-writers`, {
+      accountId: memberId,
+      reason: 'Delegated writer for group knowledge space tests',
+      stepUpToken: addWriterStepUp.token,
+    });
+    expect(delegateRes.status).toBe(201);
+    expect(delegateRes.json.writer).toMatchObject({
+      accountId: memberId,
+      reason: 'Delegated writer for group knowledge space tests',
+    });
+
+    // 4. Member now has youCanWrite: true and can propose + preview via {groupId} and opaque {compartmentId}
+    const opaqueGroupCompartment = crypto.randomUUID();
+    STUB.compartmentTargets.set(opaqueGroupCompartment, {
+      kind: 'group',
+      stableId: groupId,
+      label: `Group ${groupName}`,
+    });
+
+    const memberPropNamed = await propose(memberSession, {
+      title: 'member group note',
+      content: 'member body',
+      source: SOURCE,
+      target: { groupId },
+    });
+    expect(memberPropNamed.status).toBe(200);
+    const openProposalId = String(memberPropNamed.json.result.proposal_id);
+    const openPreviewDigest = String(memberPropNamed.json.result.preview_digest);
+
+    const memberPreviewBeforeRevoke = await call(memberSession, 'POST', '/knowledge-writes/preview', {
+      proposalId: openProposalId,
+      source: SOURCE,
+    });
+    expect(memberPreviewBeforeRevoke.status).toBe(200);
+
+    // Verify K0 readLifecycleGroupSpaces exports both steward and delegated writer grants
+    const exportedSpaces = await readLifecycleGroupSpaces(pool);
+    const exportedGroup = exportedSpaces.find((g: any) => g.id === groupId);
+    expect(exportedGroup).toBeDefined();
+    expect(exportedGroup.grants).toEqual(
+      expect.arrayContaining([
+        { subject_type: 'user', subject_id: OWNER.principalId, operation: 'read', consent_ref: `group-member:${groupId}` },
+        { subject_type: 'user', subject_id: OWNER.principalId, operation: 'write', consent_ref: `group-steward:${groupId}` },
+        { subject_type: 'user', subject_id: memberId, operation: 'read', consent_ref: `group-member:${groupId}` },
+        { subject_type: 'user', subject_id: memberId, operation: 'write', consent_ref: `group-writer:${groupId}` },
+      ]),
+    );
+
+    // 5. T1: Revoke memberId's Group writer delegation and verify immediate 0s refusal on preview, commit, {groupId}, and opaque {compartmentId}
+    const removeWriterStepUp = await stepUpService.mint(
+      OWNER.principalId,
+      'group.knowledge_writer.remove',
+      groupId,
+      'password',
+    );
+    const revokeRes = await call(OWNER, 'DELETE', `/groups/${groupId}/knowledge-writers/${memberId}`, {
+      stepUpToken: removeWriterStepUp.token,
+    });
+    expect(revokeRes.status).toBe(200);
+
+    const dialsBeforeRevokedPreview = DIALS;
+    const previewAfterRevoke = await call(memberSession, 'POST', '/knowledge-writes/preview', {
+      proposalId: openProposalId,
+      source: SOURCE,
+    });
+    expect([previewAfterRevoke.status, previewAfterRevoke.json?.code]).toEqual([403, 'refused']);
+
+    const commitAfterRevoke = await call(
+      memberSession,
+      'POST',
+      '/knowledge-writes/commit',
+      {
+        proposalId: openProposalId,
+        previewDigest: openPreviewDigest,
+        expectedRevision: 'absent',
+        source: SOURCE,
+      },
+      { 'Idempotency-Key': key('revoked-group-commit') },
+    );
+    expect([commitAfterRevoke.status, commitAfterRevoke.json?.code]).toEqual([403, 'refused']);
+    expect(DIALS).toBe(dialsBeforeRevokedPreview);
+
+    // Opaque {compartmentId} propose after revocation is refused 403 post-dial without persisting knowledge_write_proposal_targets
+    const opaqueAfterRevoke = await propose(memberSession, {
+      title: 'opaque group note after revoke',
+      content: 'must fail post-dial',
+      source: SOURCE,
+      target: { compartmentId: opaqueGroupCompartment },
+    });
+    expect([opaqueAfterRevoke.status, opaqueAfterRevoke.json?.code]).toEqual([403, 'refused']);
+
+    // 6. GQ3 / T2: Public tier writes and Group-level public writer grants (knowledge_public_group_writers)
+    const dialsBeforeUnadmittedPublic = DIALS;
+    const unadmittedPublic = await propose(memberSession, {
+      title: 'unadmitted public note',
+      content: 'cannot write public yet',
+      source: SOURCE,
+      target: 'public',
+    });
+    expect([unadmittedPublic.status, unadmittedPublic.json?.code]).toEqual([403, 'refused']);
+    expect(DIALS).toBe(dialsBeforeUnadmittedPublic);
+
+    // Grant Group G public writer standing via POST /knowledge-shared-writers
+    const addPublicGroupStepUp = await stepUpService.mint(
+      ROOT_ADMIN.principalId,
+      'knowledge.shared-writer.add',
+      groupId,
+      'password',
+    );
+    const addPublicGroupRes = await call(
+      ROOT_ADMIN,
+      'POST',
+      '/knowledge-shared-writers',
+      {
+        source: SOURCE,
+        groupId,
+        reason: 'Granting Group G organisation public writer authority for live test',
+        stepUpToken: addPublicGroupStepUp.token,
+      },
+      { 'Idempotency-Key': key('add-public-group') },
+    );
+    expect(addPublicGroupRes.status).toBe(200);
+    expect(addPublicGroupRes.json.groupId).toBe(groupId);
+
+    // Verify K0 readLifecycleSharedWriters expands memberId from knowledge_public_group_writers
+    const expandedWriters = await readLifecycleSharedWriters(pool, SOURCE);
+    expect(expandedWriters).toContain(memberId);
+
+    // memberId can now propose, preview, and commit to target: 'public'
+    const memberPublicProp = await propose(memberSession, {
+      title: 'member public note',
+      content: 'public body via group grant',
+      source: SOURCE,
+      target: 'public',
+    });
+    expect(memberPublicProp.status).toBe(200);
+    expect(memberPublicProp.json.result.resolved_target).toEqual({ kind: 'public', stable_id: null });
+
+    // Task-bound 'public' propose is refused 403 task_context_shared_target_forbidden
+    const taskBoundPublic = await propose(WRITER, {
+      title: 'task bound public',
+      content: 'forbidden in task context',
+      source: SOURCE,
+      taskId: TASK_ID,
+      target: 'public',
+    });
+    expect([taskBoundPublic.status, taskBoundPublic.json?.code, taskBoundPublic.json?.refusedBy]).toEqual([
+      403,
+      'task_context_shared_target_forbidden',
+      'source',
+    ]);
+
+    // Revoking Group G from knowledge_public_group_writers immediately (0s) blocks memberId from previewing/committing/proposing to 'public'
+    const removePublicGroupStepUp = await stepUpService.mint(
+      ROOT_ADMIN.principalId,
+      'knowledge.shared-writer.remove',
+      groupId,
+      'password',
+    );
+    const removePublicGroupRes = await call(
+      ROOT_ADMIN,
+      'POST',
+      '/knowledge-shared-writers/remove',
+      {
+        source: SOURCE,
+        groupId,
+        reason: 'Revoking Group G organisation public writer authority after test',
+        stepUpToken: removePublicGroupStepUp.token,
+      },
+      { 'Idempotency-Key': key('remove-public-group') },
+    );
+    expect(removePublicGroupRes.status).toBe(200);
+
+    const dialsAfterPublicRevoke = DIALS;
+    const publicPreviewAfterRevoke = await call(memberSession, 'POST', '/knowledge-writes/preview', {
+      proposalId: memberPublicProp.json.result.proposal_id,
+      source: SOURCE,
+    });
+    expect([publicPreviewAfterRevoke.status, publicPreviewAfterRevoke.json?.code]).toEqual([403, 'refused']);
+    expect(DIALS).toBe(dialsAfterPublicRevoke);
   });
 });

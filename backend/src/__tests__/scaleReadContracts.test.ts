@@ -415,6 +415,33 @@ describe('GET /tasks/graph — taxonomy data for the map tiles', () => {
     expect(json.nodes.find((n: any) => n.id === IN_B).progress).toBeNull();
   });
 
+  it('carries the Subtask count per state the read made, for the segmented bar (E795)', async () => {
+    const byStatus = { completed: 1, skipped: 1, review: 1, 'in-progress': 1, empty: 1 };
+    progressFixtures = [{ taskId: IN_A, done: 2, total: 5, byStatus } as any];
+    try {
+      const { json } = await request('/tasks/graph');
+      expect(json.nodes.find((n: any) => n.id === IN_A).progress).toEqual({ done: 2, total: 5, byStatus });
+      expect(json.nodes.find((n: any) => n.id === IN_B).progress).toBeNull();
+    } finally {
+      progressFixtures = [{ taskId: IN_A, done: 2, total: 5 }];
+    }
+  });
+
+  it('rotates the ETag when a Subtask changes state with done and total unchanged (E795)', async () => {
+    // in progress -> review leaves "2 of 5 done" as it was, but the bar the
+    // card draws changes, so a cached graph must not be served.
+    progressFixtures = [{ taskId: IN_A, done: 2, total: 5, byStatus: { completed: 2, 'in-progress': 1, empty: 2 } } as any];
+    try {
+      const before = await request('/tasks/graph');
+      progressFixtures = [{ taskId: IN_A, done: 2, total: 5, byStatus: { completed: 2, review: 1, empty: 2 } } as any];
+      const after = await request('/tasks/graph', { 'If-None-Match': before.etag! });
+      expect(after.status).toBe(200);
+      expect(after.json.nodes.find((n: any) => n.id === IN_A).progress.byStatus).toEqual({ completed: 2, review: 1, empty: 2 });
+    } finally {
+      progressFixtures = [{ taskId: IN_A, done: 2, total: 5 }];
+    }
+  });
+
   it('reads progress and reports only for AUTHORIZED ids', async () => {
     await request('/tasks/graph');
     for (const spy of [progressSpy, linkedReportsSpy]) {
@@ -723,7 +750,7 @@ describe('relayhall_task_graph — the same route, through the in-process MCP in
         tags: ['x'], includeArchived: true,
         // `mine` resolves to the CALLING principal the ingress authenticated —
         // never an id the tool could name.
-        ownerPrincipalId: PRINCIPAL_ID, unassigned: true, ownerHandle: 'scout',
+        minePrincipalId: PRINCIPAL_ID, unassigned: true, ownerHandle: 'scout',
       },
     ]);
   });

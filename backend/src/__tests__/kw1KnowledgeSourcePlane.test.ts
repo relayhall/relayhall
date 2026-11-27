@@ -548,6 +548,42 @@ describe('§5.5 limb (a) — the queryable set starts from CAPABLE sources only'
     expect(sources[0].inProcess).toBe(true);
   });
 
+  it('includes the notes capability flag when a v2 source declares knowledgeSource.notes, and omits it otherwise (notes design v1.2 §6 N9, F14 §3.6)', async () => {
+    const v2 = (notes?: { protocol_version: 1; neighbourhood: true }) => ({
+      options: [],
+      knowledgeSource: {
+        classes: KNOWLEDGE_BLOCK.classes,
+        compartments: [],
+        protocol_version: 2,
+        compartment_mode: 'dynamic-opaque',
+        categories: ['relaybrain:note-moc', 'relaybrain:note-session'],
+        ...(notes ? { notes } : {}),
+      },
+    });
+    (pool.query as jest.Mock).mockResolvedValueOnce({ rows: [row({ descriptor: v2({ protocol_version: 1, neighbourhood: true }) })] });
+    const [withNotes] = await service.listKnowledgeCapableSources();
+    expect(withNotes.notes).toEqual({ protocol_version: 1, neighbourhood: true });
+
+    (pool.query as jest.Mock).mockResolvedValueOnce({ rows: [row({ descriptor: v2() })] });
+    const [withoutNotes] = await service.listKnowledgeCapableSources();
+    expect(withoutNotes.notes).toBeUndefined();
+
+    // Knowledge views design v5 section 2.3 (V1): the links and list flags travel too; a links-only source is no
+    // neighbourhood source, so the Notes tab (which reads neighbourhood) stays hidden for it.
+    (pool.query as jest.Mock).mockResolvedValueOnce({ rows: [row({ descriptor: v2({ protocol_version: 1, links: true, list: true } as never) })] });
+    const [linksOnly] = await service.listKnowledgeCapableSources();
+    expect(linksOnly.notes).toEqual({ protocol_version: 1, links: true, list: true });
+    expect(linksOnly.notes?.neighbourhood).toBeUndefined();
+
+    // Backlinks and graph design v1 section 3.4 (G3): the backlinks and edges flags travel too, each only when declared.
+    (pool.query as jest.Mock).mockResolvedValueOnce({ rows: [row({ descriptor: v2({ protocol_version: 1, links: true, list: true, backlinks: true, edges: true } as never) })] });
+    const [graph] = await service.listKnowledgeCapableSources();
+    expect(graph.notes).toEqual({ protocol_version: 1, links: true, list: true, backlinks: true, edges: true });
+    (pool.query as jest.Mock).mockResolvedValueOnce({ rows: [row({ descriptor: v2({ protocol_version: 1, backlinks: true } as never) })] });
+    const [backlinksOnly] = await service.listKnowledgeCapableSources();
+    expect(backlinksOnly.notes).toEqual({ protocol_version: 1, backlinks: true });
+  });
+
   it('discloses no endpoint, credential reference, network or group to a caller', async () => {
     (pool.query as jest.Mock).mockResolvedValue({ rows: [row({})] });
     const [source] = await service.listKnowledgeCapableSources();
@@ -578,7 +614,9 @@ describe('A21 — knowledge-contents:read ships with its consuming surface', () 
       .split('\n')
       .filter((line) => line.trim().startsWith('{ pattern:') && line.includes("'knowledge-contents:read'"))
       .map((line) => (/\/\^\\\/([a-z-]+)/.exec(line) ?? [])[1]);
-    expect(patterns).toEqual(['knowledge-sources', 'knowledge-contents', 'knowledge-queries']);
+    // Knowledge views slice S4 adds the note list, which discloses the same contents object as the links read.
+    // Backlinks and graph design v1 (slice G3) adds POST /knowledge-contents/edges, a read of the same contents object.
+    expect(patterns).toEqual(['knowledge-sources', 'knowledge-sources', 'knowledge-contents', 'knowledge-contents', 'knowledge-notes', 'knowledge-queries']);
   });
 
   it('leaves every UNSHIPPED knowledge path failing closed to root', () => {
@@ -597,6 +635,12 @@ describe('A21 — knowledge-contents:read ships with its consuming surface', () 
     expect(requiredScopeFor('POST', '/knowledge-contents')).toBe('root');
   });
 });
+
+// Service ids are uuids. A point decision keeps only canonical uuid spellings
+// as its candidates (card 9b761f09: the only spellings the id ever matched), so
+// the stand-in sources carry uuid ids.
+const SOURCE_A = 'a0a0a0a0-a0a0-4a0a-8a0a-a0a0a0a0a0a0';
+const SOURCE_B = 'b0b0b0b0-b0b0-4b0b-8b0b-b0b0b0b0b0b0';
 
 // ═══ round-1 finding S2-B1 — limb (c) is a real conjunct ═════════════════
 
@@ -633,15 +677,15 @@ describe('S2-B1 (verdict 8981983f) — the selector limb can actually refuse', (
   }
 
   it('asks the SELECTOR question, not the visibility question', async () => {
-    const captured = captureSql([{ id: 'source-a' }]);
+    const captured = captureSql([{ id: SOURCE_A }]);
     const covered = await authorizationRepository.selectorCoveredIds(
       ACTOR as never,
       'service',
-      ['source-a', 'source-b'],
+      [SOURCE_A, SOURCE_B],
       'read',
       captured.queryable as never,
     );
-    expect([...covered]).toEqual(['source-a']);
+    expect([...covered]).toEqual([SOURCE_A]);
 
     // The two SHIPPED fragments are both present…
     expect(captured.sql).toContain('EXISTS (SELECT 1 FROM grants g');
@@ -668,7 +712,7 @@ describe('S2-B1 (verdict 8981983f) — the selector limb can actually refuse', (
     const covered = await authorizationRepository.selectorCoveredIds(
       { ...ACTOR, principalId: null } as never,
       'service',
-      ['source-a'],
+      [SOURCE_A],
     );
     expect(covered.size).toBe(0);
   });
@@ -743,7 +787,7 @@ describe('R2-F2 (verdict cd392c55) — the selector question is the SHIPPED pred
     await authorizationRepository.selectorCoveredIds(
       DELEGATED as never,
       'service',
-      ['source-a'],
+      [SOURCE_A],
       'read',
       captured.queryable as never,
     );

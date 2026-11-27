@@ -18,6 +18,8 @@ export interface ActorRoleInput {
   principalRole?: string | null;
   /** `auth_sessions.role_snapshot` for humans with a live server session (the Phase-2 OIDC binding wires the input). */
   sessionRole?: string | null;
+  /** Owning Account role when the request is a deriving Main with `tasks:admin` in force (§3.4, E203, E696). */
+  mainAccountRole?: string | null;
 }
 
 /**
@@ -68,6 +70,12 @@ export function resolveTaskAutomationRole(authenticatedUserId: unknown): TaskAut
 export function resolveTaskLifecycleRole(input: ActorRoleInput): TaskAutomationRole {
   const handle = String(input.handle || '').trim().toLowerCase();
   if (handle === 'dashboard_user') return 'reviewer';
+  if (input.mainAccountRole !== null && input.mainAccountRole !== undefined) {
+    if (input.mainAccountRole === 'admin' || input.mainAccountRole === 'orchestrator') {
+      return 'orchestrator';
+    }
+    return 'agent';
+  }
   const role = resolveActorRole(input);
   if (role === 'qa' || role === 'reviewer' || role === 'orchestrator' || role === 'agent') return role;
   if (role === 'admin') return 'orchestrator';

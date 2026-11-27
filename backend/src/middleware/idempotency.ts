@@ -167,9 +167,72 @@ export const IDEMPOTENT_OPERATIONS = {
   'plugin.policy.put':              { scope: 'credential', replay: 'return' },
   'plugin.settings.deployment.put': { scope: 'credential', replay: 'return' },
   'plugin.settings.cleanup':        { scope: 'credential', replay: 'return' },
+  // Card f3322b25 (owner ruling E767, design E830 section 2.7): the Task Report
+  // link door, `POST /tasks/:id/report-links` and
+  // `POST /tasks/:id/report-links/:reportId/unlink`, composed by
+  // `relayhall_task_report_link` and `_unlink`. CREDENTIAL-scoped by ruling 3's
+  // default: the handler decides link and unlink standing (Report read, Task
+  // write/Shepherd/Verifier, the implementation seat, evidence of record),
+  // which the guard chain does not. Replay `return`: the stored answer is the
+  // link or unlink receipt (ids, reference row, basis), never Report content.
+  // Forward migration 192 extends the closed SQL operation/policy/scope set.
+  'task.report.link':               { scope: 'credential', replay: 'return' },
+  'task.report.unlink':             { scope: 'credential', replay: 'return' },
+  // Card c3853d59 (owner ruling E832): `POST /projects/:id/phases/reorder`,
+  // composed by `relayhall_phase_reorder` and `relayhall phase reorder`.
+  // CREDENTIAL-scoped by ruling 3's default for an operation added after the
+  // closed set: the handler applies a per-Phase write check the guard chain
+  // does not (the route's point stage proves only Project read). Replay
+  // `return`: the stored answer is the Project's Phases in their new order.
+  // Forward migration 193 extends the closed SQL operation/policy/scope set.
+  'phase.reorder':                  { scope: 'credential', replay: 'return' },
+  // Card 2bc7b303 subtask 2085113 (owner ruling E960 item 3, option A):
+  // `POST /tasks/bulk-archive`, composed by `relayhall_task_archive_bulk`, the
+  // CLI `bulk-archive` and the dashboard's Archive completed. CREDENTIAL-scoped
+  // by ruling 3's default: the handler applies a per-Task write check the
+  // guard chain does not. Replay `return`, and RESUMABLE (below): a same-key
+  // retry whose stored per-Task list still holds a Task that was not archived
+  // applies only those Tasks. Forward migration 203 extends the closed SQL
+  // operation/policy/scope set.
+  'task.bulk.archive':              { scope: 'credential', replay: 'return' },
 } as const satisfies Record<string, IdempotentOperationDeclaration>;
 
 export type IdempotentOperation = keyof typeof IDEMPOTENT_OPERATIONS;
+
+/**
+ * RESUMABLE operations (card 2bc7b303, E960 item 3). For these, an exact
+ * same-key retry is NOT always served the stored answer. When the predicate
+ * says the stored answer is incomplete (a bulk act with items not yet done),
+ * the middleware re-claims the record (completed -> in_flight, same request
+ * hash, same request id, original expiry) and runs the handler again, handing
+ * it the stored answer through `resumedAnswer(req)`; the handler applies only
+ * the items not yet done and its new answer replaces the stored one. A
+ * refused or abandoned resume RESTORES the stored answer instead of deleting
+ * the record, so the earlier per-item results are never lost. When the
+ * predicate says the stored answer is complete, the ordinary replay runs.
+ *
+ * The SQL binding is unchanged: a resumable operation is a `return` operation
+ * in both CHECKs; resumption is middleware behaviour over the same record.
+ */
+export const RESUMABLE_OPERATIONS: Partial<Record<IdempotentOperation, (storedBody: string) => boolean>> = {
+  'task.bulk.archive': (storedBody) => {
+    try {
+      const answer = JSON.parse(storedBody) as { results?: unknown };
+      return Array.isArray(answer.results) && answer.results.some(
+        (row) => !row || typeof row !== 'object' || (row as { archived?: unknown }).archived !== true);
+    } catch {
+      return false;
+    }
+  },
+};
+
+const resumedAnswers = new WeakMap<Request, string>();
+
+/** The stored answer a resumed same-key retry continues from, or undefined
+ * when this request is a first attempt (or carries no key). */
+export function resumedAnswer(req: Request): string | undefined {
+  return resumedAnswers.get(req);
+}
 
 /** §3.6 — retention is stored on the row, not derived at read time (102's reasoning). */
 export const IDEMPOTENCY_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -183,6 +246,8 @@ export const IDEMPOTENCY_KEY_MAX = 128;
 export const IDEMPOTENCY_HEADER = 'idempotency-key';
 export const REPLAYED_HEADER = 'Retry-Replayed';
 export const REQUEST_ID_HEADER = 'Retry-Request-Id';
+/** Set on a same-key retry that resumed an incomplete stored answer. */
+export const RESUMED_HEADER = 'Retry-Resumed';
 
 interface IdempotencyRow {
   request_hash: string;
@@ -275,11 +340,41 @@ async function reserve(
 async function releaseReservation(
   pool: Pool, scope: string, operation: string, key: string,
 ): Promise<void> {
+  if (Object.prototype.hasOwnProperty.call(RESUMABLE_OPERATIONS, operation)) {
+    // A resumed record still carries the answer it resumed from: put it back
+    // rather than lose the earlier per-item results. A first attempt's
+    // reservation has no stored answer and is removed as for any operation.
+    await pool.query(
+      `UPDATE operation_idempotency_records SET state = 'completed'
+        WHERE scope = $1 AND operation = $2 AND idempotency_key = $3
+          AND state = 'in_flight' AND response_body IS NOT NULL`,
+      [scope, operation, key],
+    );
+  }
   await pool.query(
     `DELETE FROM operation_idempotency_records
       WHERE scope = $1 AND operation = $2 AND idempotency_key = $3 AND state = 'in_flight'`,
     [scope, operation, key],
   );
+}
+
+/**
+ * Re-claim a completed record of a RESUMABLE operation for an exact retry:
+ * completed -> in_flight on the same request hash and request id, inside the
+ * retention window. Answers the stored body when this request won the claim.
+ */
+async function claimResume(
+  pool: Pool, scope: string, operation: string, key: string, hash: string, requestId: string,
+): Promise<string | null> {
+  const result = await pool.query<{ response_body: string | null }>(
+    `UPDATE operation_idempotency_records SET state = 'in_flight', created_at = now()
+      WHERE scope = $1 AND operation = $2 AND idempotency_key = $3 AND state = 'completed'
+        AND request_hash = $4 AND request_id = $5 AND expires_at > now()
+        AND response_body IS NOT NULL
+      RETURNING response_body`,
+    [scope, operation, key, hash, requestId],
+  );
+  return result.rows[0]?.response_body ?? null;
 }
 
 /**
@@ -541,11 +636,26 @@ export function idempotent(operation: IdempotentOperation) {
       // observation still classifies a committed outcome before refusing.
       const MAX_ACQUISITION_WRITES = 4;
       let writes = 1;
+      const resumable = RESUMABLE_OPERATIONS[operation];
+      let resumedFrom: string | null = null;
       let requestId = await reserve(pool, scope, operation, key, hash, declaration.replay);
       acquiredReservation = requestId !== null;
       while (requestId === null) {
         const row = await readRow(pool, scope, operation, key);
         const decision = classifyRetryRow(row, hash, Date.now());
+        if (decision === 'replay' && resumable && row!.response_body !== null && resumable(row!.response_body)) {
+          if (writes >= MAX_ACQUISITION_WRITES) {
+            res.setHeader(REQUEST_ID_HEADER, row!.request_id);
+            sendApiError(res, 409, 'IDEMPOTENCY_KEY_IN_FLIGHT',
+              'The first call carrying that retry token is still running',
+              'Wait for it to answer, then retry with the same token.');
+            return;
+          }
+          writes++;
+          resumedFrom = await claimResume(pool, scope, operation, key, hash, row!.request_id);
+          if (resumedFrom !== null) { requestId = row!.request_id; acquiredReservation = true; }
+          continue;
+        }
         if (decision === 'replay') { serveReplay(res, row!); return; }
         if (decision === 'reused') {
           res.setHeader(REQUEST_ID_HEADER, row!.request_id);
@@ -583,24 +693,33 @@ export function idempotent(operation: IdempotentOperation) {
         if (decision === 'absent') {
           requestId = await reserve(pool, scope, operation, key, hash, declaration.replay);
         } else {
-          const takeover = await pool.query<{ request_id: string }>(
+          // A stale RESUMED record of a resumable operation still holds the
+          // answer it resumed from; only the same request may take it over,
+          // and it continues from that answer.
+          const takeover = await pool.query<{ request_id: string; response_body: string | null }>(
             `UPDATE operation_idempotency_records
                 SET request_hash = $4, created_at = now(),
                     expires_at = now() + ($5 || ' milliseconds')::interval
               WHERE scope = $1 AND operation = $2 AND idempotency_key = $3
                 AND state = 'in_flight'
                 AND created_at <= now() - ($6 || ' milliseconds')::interval
-              RETURNING request_id`,
+                ${resumable ? 'AND (response_body IS NULL OR request_hash = $4)' : ''}
+              RETURNING request_id, response_body`,
             [scope, operation, key, hash, String(IDEMPOTENCY_RETENTION_MS),
              String(IDEMPOTENCY_IN_FLIGHT_TAKEOVER_MS)],
           );
           requestId = takeover.rows[0]?.request_id ?? null;
+          if (resumable && takeover.rows[0]?.response_body) resumedFrom = takeover.rows[0].response_body;
         }
         acquiredReservation = requestId !== null;
       }
 
       // 6-7. Run the handler, capturing the bytes it sends.
       res.setHeader(REQUEST_ID_HEADER, requestId);
+      if (resumedFrom !== null) {
+        resumedAnswers.set(req, resumedFrom);
+        res.setHeader(RESUMED_HEADER, 'true');
+      }
       if (operation === 'report.create') reportCreateReservations.set(res, {scope, key, hash, requestId, committed: false});
       captureAndComplete(res, pool, scope, operation, key, declaration.replay);
       next();

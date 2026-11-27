@@ -16,9 +16,13 @@ import './SettingsPage.css';
  * THE ONE SETTINGS DESTINATION.
  *
  * Card `d0f030a9` (RH-UI.SETTINGS.2), contract `8dbc0b81`. One sidebar entry,
- * one shell, one stable left navigation in three groups — Preferences, Access
- * administration, Deployment. The information architecture itself is
- * `config/settingsNavigation`; this file renders it and nothing more.
+ * one shell, one stable left navigation. The information architecture itself
+ * is `config/settingsNavigation`; this file renders it and nothing more.
+ *
+ * Card 94e78d19 (slice ADM-S4; design "One Administration area" v3, section
+ * 9): Settings holds only a person's own things, in one Personal group, for
+ * root and member alike. The administrator pages are in the Administration
+ * area, which the sidebar offers by one link above Settings.
  *
  * ── WHAT DECIDES WHAT A PERSON SEES ──
  *
@@ -74,7 +78,8 @@ export const SettingsIndexRedirect: React.FC = () => {
  */
 export const SettingsRouteAlias: React.FC<{ alias: (typeof SETTINGS_ROUTE_ALIASES)[number] }> = ({ alias }) => {
   const location = useLocation();
-  return <Navigate to={settingsAliasTarget(alias, location)} replace />;
+  // Router state, never a query marker (design section 4 rule 4).
+  return <Navigate to={settingsAliasTarget(alias, location)} replace state={alias.state} />;
 };
 
 export const SettingsPage: React.FC = () => {
@@ -125,7 +130,7 @@ export const SettingsPage: React.FC = () => {
         <Settings aria-hidden="true" />
         <div>
           <h1>Settings</h1>
-          <p>Your preferences, and the administration this identity is authorised for.</p>
+          <p>Your own preferences, connections, plugins and agents.</p>
         </div>
       </header>
 

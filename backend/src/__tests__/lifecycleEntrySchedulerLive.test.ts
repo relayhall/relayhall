@@ -1,5 +1,8 @@
 export {};
 // Dedicated guarded entry only.
+// The owned fixture's endpoint rule, asserted in this file as well as in the guarded entry and its Jest config:
+// a direct run without the fixture's variables refuses here, before the pool exists, never reaching a default.
+require('../../scripts/completion-reference-endpoint').assertCompletionReferenceEndpoint(process.env);
 const {pool}=require('../db/connection'),{accessVehicleService:v}=require('../services/AccessVehicleService'),{runCreationTransaction}=require('../db/creationTransaction'),{taskManagerDB}=require('../services/TaskManagerDB'),{taskElementService:elements}=require('../services/TaskElementService'),{warrantService}=require('../services/WarrantService'),{runWarrantLifecycleSweep}=require('../utils/warrantLifecycleSchedule');
 // Card 5854f0d6 (C10): the file notifier is gone; a status move's notification IS its feed row.
 const statusMoves=async(t:string)=>Number((await pool.query("SELECT count(*)::int AS n FROM feed_events WHERE object_type='task' AND object_id=$1 AND name='task.updated' AND payload ? 'status'",[t])).rows[0].n);

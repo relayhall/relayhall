@@ -62,18 +62,44 @@ export function sourceProvenance(sourceId: string, sourceSlug: string): string {
  * or model) sees WHERE this came from before it sees any source bytes, and
  * the fenced blocks last.
  */
-export function renderResult(result: KnowledgeEmittedResult, provenance: string): string {
+/**
+ * SR-S1: true when a group has at least one hit, at least one hit carries
+ * `match.strength`, and no hit has `match.strength === 'strong'`. Empty groups
+ * and groups predating S4 thresholds (`strength` absent) return false.
+ */
+export function groupNoStrongMatch(
+  results: ReadonlyArray<{ match?: { strength?: string } }>,
+): boolean {
+  return results.length > 0
+    && results.some((r) => r.match?.strength === 'strong' || r.match?.strength === 'weak')
+    && !results.some((r) => r.match?.strength === 'strong');
+}
+
+export function renderResult(result: KnowledgeEmittedResult, provenance: string, rank?: number): string {
   const metadata = quotedJsonBlock({
+    ...(rank !== undefined ? { rank } : {}),
     handle: result.handle,
+    // Stable note id design v2 (slice N1): core-computed, the same values REST returns.
+    ...(result.noteId ? { noteId: result.noteId } : {}),
     compartment: result.compartment,
     contentKind: result.contentKind,
     ...(result.category ? { category: result.category } : {}),
     score: result.score,
     ...(result.updatedAt ? { updatedAt: result.updatedAt } : {}),
     ...(result.parentHandle ? { parentHandle: result.parentHandle } : {}),
+    ...(result.parentNoteId ? { parentNoteId: result.parentNoteId } : {}),
+    // Search ratings (selector amendment v1.4 & v1.5): core-validated fields
+    // and sealed handles; every source-authored string stays inside the fence.
+    ...(result.explain ? { explain: result.explain } : {}),
+    ...(result.authorityClass ? { authorityClass: result.authorityClass } : {}),
+    ...(result.superseded ? { superseded: result.superseded } : {}),
+    ...(result.match ? { match: result.match } : {}),
   });
+  const compartmentId = typeof result.compartment === 'string' ? result.compartment : result.compartment.id;
   return [
-    `- result from ${provenance}, compartment ${typeof result.compartment === 'string' ? result.compartment : result.compartment.id}`,
+    rank !== undefined
+      ? `- Rank ${rank} — result from ${provenance}, compartment ${compartmentId}`
+      : `- result from ${provenance}, compartment ${compartmentId}`,
     metadata,
     untrusted(`${provenance} title`, result.title),
     untrusted(`${provenance} snippet`, result.snippet),
@@ -84,7 +110,15 @@ export function renderResult(result: KnowledgeEmittedResult, provenance: string)
 export function renderGroup(group: KnowledgeGroup): string {
   const provenance = sourceProvenance(group.sourceId, group.sourceSlug);
   const heading = `## ${provenance} — ${group.results.length} result(s)`;
-  return [heading, ...group.results.map((result) => renderResult(result, provenance))].join('\n');
+  const lines = [heading];
+  if (group.reading) lines.push(quotedJsonBlock({ reading: group.reading }));
+  if (group.results.length === 0) {
+    lines.push('no matching authorized results');
+  } else {
+    if (groupNoStrongMatch(group.results)) lines.push('No strong match');
+    lines.push(...group.results.map((result, index) => renderResult(result, provenance, index + 1)));
+  }
+  return lines.join('\n');
 }
 
 /**

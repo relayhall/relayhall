@@ -1,3 +1,4 @@
+import { RequestStatus } from '../components/RequestStatus';
 import React, { useCallback, useEffect } from 'react';
 import { Navigate, useLocation, useSearchParams } from 'react-router-dom';
 import { Inbox, Loader2 } from 'lucide-react';
@@ -104,7 +105,7 @@ const TAB_IDS = { tabId: notificationsTabId, panelId: notificationsPanelId };
  * visible tab ignores and a stale `?approval=` never reopens a drawer.
  */
 export const NotificationsPage: React.FC = () => {
-  const { me, loading: authorityLoading } = useMyPrincipal();
+  const { me, loading: authorityLoading, failed: authorityFailed, reload: reloadAuthority } = useMyPrincipal();
   const { config } = useRelayHallConfig();
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = notificationsTab(searchParams.get('tab'));
@@ -131,6 +132,11 @@ export const NotificationsPage: React.FC = () => {
 
   if (authorityLoading) {
     return <div className="notifications-page-state" role="status"><Loader2 className="axm-spin" aria-hidden="true" /> Checking authority…</div>;
+  }
+  // A FAILED identity read (429, 502/503, a network error) is not a refusal:
+  // say so and offer a retry, still showing nothing (review l29 R1 B1 sweep).
+  if (authorityFailed) {
+    return <RequestStatus loading={false} label="Checking authority…" error="The Action Center could not be loaded. Please try again." onRetry={reloadAuthority} />;
   }
   if (!me) {
     return <div className="notifications-page-failed" role="alert">The Action Center needs a resolved identity for this session.</div>;

@@ -9,6 +9,9 @@ const groups = [
   { id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', name: 'Platform team', featured: true },
   { id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', name: 'Research', featured: false },
 ];
+// The owner selector is the control-kit Select, which forwards its props to a
+// native select: find the host element, not the wrapper that shares its id.
+const ownerSelect = (tree: ReactTestRenderer) => tree.root.find(node => node.type === 'select' && node.props.id === 'project-owner-group');
 const submit = (tree: ReactTestRenderer) => tree.root.findByType('form').props.onSubmit({ preventDefault: () => undefined });
 
 test('without Groups the create form shows no owner selector and creates as before', async () => {
@@ -26,10 +29,10 @@ test('with Groups the create form offers them and passes the chosen Group as own
   const onCreate = vi.fn();
   let tree!: ReactTestRenderer;
   await act(async () => { tree = renderer.create(<CreateProjectModal onClose={vi.fn()} onCreate={onCreate} ownerGroups={groups} />); });
-  const select = tree.root.findByProps({ id: 'project-owner-group' });
+  const select = ownerSelect(tree);
   expect(select.findAllByType('option').map(option => option.props.value)).toEqual(['', groups[0].id, groups[1].id]);
   await act(async () => { tree.root.findByProps({ id: 'project-name' }).props.onChange({ target: { value: 'Beta' } }); });
-  await act(async () => { tree.root.findByProps({ id: 'project-owner-group' }).props.onChange({ target: { value: groups[1].id } }); });
+  await act(async () => { ownerSelect(tree).props.onChange({ target: { value: groups[1].id } }); });
   expect(JSON.stringify(tree.toJSON())).toContain('confirm it is you');
   await act(async () => { submit(tree); });
   expect(onCreate).toHaveBeenCalledWith({ name: 'Beta', description: undefined, status: 'active', ownerGroupId: groups[1].id });

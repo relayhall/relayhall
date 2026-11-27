@@ -37,8 +37,6 @@ const COMMITTED_REPLAYS: Record<string, string> = {
     'scripts/group-principal-mutations.py edits 146 and relies on this replay to land and restore it',
   'groupStewardsLive.test.ts 152_lenses_c_group_stewards.sql':
     'scripts/lenses-stewards-mutations.py edits 152 and relies on this replay to land and restore it',
-  'notificationReadStateLive.test.ts 144_notification_read_state.sql':
-    'the backfill is measured through the router on another connection; scripts/notification-hub-mutations.py edits 144',
   'personalityVersionLive.test.ts 130_personality_versions.sql':
     'PV-L9 measures that a replay preserves recorded history on committed rows',
 };

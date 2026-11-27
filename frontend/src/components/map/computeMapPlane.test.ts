@@ -1,8 +1,14 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { computeMapPlane, type MapPlaneInput } from './computeMapPlane';
 import type { MapGraph, MapOrganization } from './mapGraphModel';
 import { EMPTY_PLANE_ANCHORS, layoutContinuousPlane } from './mapPlaneModel';
 import recorded from './__fixtures__/organic-density.json';
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 
 // The worker, its synchronous fallback and a switch target all lay the plane
 // out through this wrapper, so it must BE the engine: the same result for the

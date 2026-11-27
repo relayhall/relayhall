@@ -164,6 +164,7 @@ function armPool(): void {
       return { rows: [{ total: rowsFor(sql, params).length }] };
     }
     if (sql.startsWith('SELECT DISTINCT task_id, role FROM access_vehicle_links')) return { rows: [] };
+    if (sql.startsWith('UPDATE principal_credentials pc') && sql.includes('FROM gateway_obo_credentials goc')) return { rows: [], rowCount: 0 };
     if (sql.includes('FROM directory_provisioned_accounts d JOIN principals p')) {
       return { rows: rowsFor(sql, params).map((row) => ({ ...row, status: principalStatus[String(row.id)] ?? 'active' })) };
     }

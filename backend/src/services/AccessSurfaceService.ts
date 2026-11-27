@@ -238,6 +238,26 @@ export const UNGOVERNED_ROOT_FAMILIES: ReadonlyArray<{ family: string; reason: s
     reason:
       'Owner ruling E413: the bulk revoke of grants that change no access is a ROOT LOGIN-SESSION act with a step-up per batch, "root scope like DELETE /grants/:id". Declared ungoverned rather than surfaced: placing it on an Access surface would make a batch revoke reachable through a bundle, a widening no ruling makes.',
   },
+  {
+    family: 'POST /gateway/installations',
+    reason:
+      'F8 Messaging Gateway border (E743 / E944): binding a messaging workspace installation to a gateway Service is an owner-plane root login-session act with step-up (GW1); declared ungoverned rather than surfaced so no Access bundle can widen who binds gateway installations.',
+  },
+  {
+    family: 'DELETE /gateway/installations/:id',
+    reason:
+      'F8 Messaging Gateway border (E743 / E944): revoking a messaging workspace installation and cascade-revoking its OBO credentials is an owner-plane root login-session act with step-up (GW2); declared ungoverned rather than surfaced.',
+  },
+  {
+    family: 'POST /gateway/venues',
+    reason:
+      'F8 Messaging Gateway border (E743 / E944): binding a multi-party room disclosure clearance perimeter is an owner-plane root login-session act with step-up (GW3); protective narrowing stays on services:admin, while binding remains ungoverned and root-only.',
+  },
+  {
+    family: 'POST /gateway/venues/:id/clearance',
+    reason:
+      'F8 Messaging Gateway border (E743 / E944): raising or widening a room disclosure clearance ceiling is an owner-plane root login-session act with step-up (GW4); declared ungoverned rather than surfaced so no Access bundle can raise room clearances.',
+  },
 ];
 
 interface SurfaceRow {

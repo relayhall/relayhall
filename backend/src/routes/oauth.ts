@@ -51,6 +51,10 @@ import { oauthEndpointThrottle, oauthClientKey } from '../middleware/oauthRateLi
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import type { AuditActor } from '../services/AuditService';
 import { isFullUuid } from '../middleware/validate';
+import { acceptPrincipalKey, type AuthRequest } from '../middleware/auth';
+import { scopesSatisfy } from '../utils/scopeMap';
+import { gatewayOboService } from '../services/gateway/GatewayOboService';
+import { GatewayError } from '../services/gateway/GatewaySecurity';
 
 const router = Router();
 
@@ -251,6 +255,84 @@ router.post('/authorization-requests/:requestId/decision', async (req: Request, 
 
 router.post('/token', async (req: Request, res: Response): Promise<void> => {
   const body = (req.body ?? {}) as Record<string, unknown>;
+  if (body.grant_type === 'urn:ietf:params:oauth:grant-type:token-exchange') {
+    const authorization = req.headers.authorization;
+    if (!authorization || !authorization.startsWith('Bearer rh_')) {
+      res.status(401).json({ error: 'invalid_client', error_description: 'Active gateway Bearer credential required' });
+      return;
+    }
+    const probe = { method: req.method } as AuthRequest;
+    const outcome = await acceptPrincipalKey(probe, authorization, '/oauth/token', 'api');
+    if (outcome.kind !== 'ok') {
+      res.status(outcome.kind === 'denied' ? outcome.status : 401).json({
+        error: outcome.kind === 'denied' && outcome.status === 403 ? 'unauthorized_client' : 'invalid_client',
+        error_description: 'Gateway credential rejected',
+      });
+      return;
+    }
+    if (!probe.isGatewayService || !probe.gatewayServiceId || !probe.credentialId || !scopesSatisfy(probe.scopes, 'services:invoke')) {
+      res.status(403).json({
+        error: 'unauthorized_client',
+        error_description: 'An active gateway service credential with services:invoke is required for token-exchange',
+      });
+      return;
+    }
+    const subjectToken = typeof body.subject_token === 'string' ? body.subject_token.trim() : '';
+    const subjectTokenType = body.subject_token_type === undefined ? undefined : String(body.subject_token_type).trim();
+    if (!subjectToken || (subjectTokenType !== undefined && subjectTokenType !== 'urn:ietf:params:oauth:token-type:access_token')) {
+      res.status(400).json({
+        error: 'invalid_request',
+        error_description: 'subject_token (and optional access_token subject_token_type) is required',
+      });
+      return;
+    }
+    let requestedScopes: string[] | null = null;
+    if (body.scope !== undefined) {
+      if (typeof body.scope !== 'string' || !body.scope.trim()) {
+        res.status(400).json({ error: 'invalid_scope', error_description: 'scope must be a space-delimited string' });
+        return;
+      }
+      requestedScopes = body.scope.trim().split(/\s+/).filter(Boolean);
+    }
+    try {
+      const minted = await gatewayOboService.mintExchangedOboToken({
+        subjectOboToken: subjectToken,
+        callingGatewayServiceId: probe.gatewayServiceId,
+        callingSourceCredentialId: probe.credentialId,
+        callingSourceScopes: probe.scopes ?? [],
+        requestedScopes,
+        ttlSeconds: body.ttl_seconds,
+      });
+      const expiresIn = Math.max(1, Math.floor((new Date(minted.expiresAt).getTime() - Date.now()) / 1000));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      res.json({
+        access_token: minted.oboToken,
+        issued_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+        token_type: 'Bearer',
+        expires_in: expiresIn,
+        scope: minted.scopes.join(' '),
+        project_filter_ids: minted.projectFilterIds,
+        venue_ref: minted.venueRef,
+        clearance_epoch: minted.clearanceEpoch,
+        session_isolation_key: minted.sessionIsolationKey,
+      });
+    } catch (error) {
+      if (error instanceof GatewayError) {
+        const oauthErr = error.code === 'INVALID_SCOPE'
+          ? 'invalid_scope'
+          : error.status === 401
+            ? 'invalid_token'
+            : error.status === 503
+              ? 'temporarily_unavailable'
+              : 'invalid_grant';
+        res.status(error.status).json({ error: oauthErr, code: error.code, error_description: error.message });
+        return;
+      }
+      sendOAuthError(res, error, 'token-exchange');
+    }
+    return;
+  }
   try {
     const issued = await oauthAuthorizationService.exchangeCode({
       grantType: body.grant_type,
@@ -267,6 +349,7 @@ router.post('/token', async (req: Request, res: Response): Promise<void> => {
       token_type: issued.tokenType,
       expires_in: issued.expiresInSeconds,
       scope: issued.scope,
+      ...(issued.effectiveAuthority ? { effective_authority: issued.effectiveAuthority } : {}),
     });
   } catch (error) {
     sendOAuthError(res, error, 'token');

@@ -295,6 +295,66 @@ describe('dependency metadata follows current caller authority', () => {
   });
 });
 
+describe('the dashboard Dependency controls follow the doors (card a5ff4546, owner ruling E766)', () => {
+  // The dashboard shows add/remove only when GET /tasks/{id} says
+  // dependencyAccess allows them, and then sends the REST request itself. On
+  // real PostgreSQL, for each standing, the hint equals what the REST door does
+  // and the MCP door answers the same; a Task the caller cannot read is a 404
+  // on the read and on both writes, with no hint to show.
+  test.each([
+    ['writer', ['read', 'write'], true, false],
+    ['administrator', ['read', 'write', 'admin'], true, true],
+    ['reader', ['read'], false, false],
+    ['stranger', [], false, false],
+  ] as Array<[string, string[], boolean, boolean]>)('%s: hint == REST == MCP', async (_label, verbs, canAdd, canRemove) => {
+    const source = await task(); const target = await task();
+    await grant(reader, target, ['read']); if (verbs.length) await grant(reader, source, verbs);
+    const read = await rest(reader, 'GET', `/tasks/${source}`);
+    if (verbs.includes('read')) {
+      expect(read.status).toBe(200);
+      expect(read.json.task.dependencyAccess).toEqual({
+        add: { allowed: canAdd, reason: canAdd ? null : 'TASK_WRITE_REQUIRED' },
+        remove: { allowed: canRemove, reason: canRemove ? null : 'TASK_ADMIN_REQUIRED' },
+      });
+    } else {
+      expect(read.status).toBe(404); expect(read.json.code).toBe('RESOURCE_NOT_FOUND');
+    }
+    const refusal = verbs.includes('read') ? 'FORBIDDEN' : 'RESOURCE_NOT_FOUND';
+    // add: REST, then the edge is cleared and MCP is asked the same act.
+    const restAdd = await rest(reader, 'POST', `/tasks/${source}/dependencies`, { dependsOn: target });
+    expect(restAdd.status).toBe(canAdd ? 201 : verbs.includes('read') ? 403 : 404);
+    if (!canAdd) expect(restAdd.json.code).toBe(refusal);
+    expect(await edges([source])).toHaveLength(canAdd ? 1 : 0);
+    if (canAdd) await taskManagerDB.removeDependency(source, target, actor);
+    const mcpAdd = await tool('relayhall_task_dependency_add', { taskId: source, dependsOnTaskId: target });
+    expect(mcpAdd.error).toBe(!canAdd); if (!canAdd) expect(mcpAdd.content).toContain(refusal);
+    expect(await edges([source])).toHaveLength(canAdd ? 1 : 0);
+    // remove: the edge exists for each door's attempt.
+    if (!canAdd) await taskManagerDB.addDependency(source, target, actor);
+    const restRemove = await rest(reader, 'DELETE', `/tasks/${source}/dependencies/${target}`);
+    expect(restRemove.status).toBe(canRemove ? 200 : verbs.includes('read') ? 403 : 404);
+    if (!canRemove) expect(restRemove.json.code).toBe(refusal);
+    if (canRemove) await taskManagerDB.addDependency(source, target, actor);
+    const mcpRemove = await tool('relayhall_task_dependency_remove', { taskId: source, dependsOnTaskId: target });
+    expect(mcpRemove.error).toBe(!canRemove); if (!canRemove) expect(mcpRemove.content).toContain(refusal);
+    expect(await edges([source])).toHaveLength(canRemove ? 0 : 1);
+  });
+  test('the dashboard session plane: an administrator is offered both acts, and self and cycle refusals carry the codes the dashboard words', async () => {
+    const a = await task(); const b = await task();
+    const read = await rest(owner, 'GET', `/tasks/${a}`);
+    expect(read.json.task.dependencyAccess).toEqual({ add: { allowed: true, reason: null }, remove: { allowed: true, reason: null } });
+    const self = await rest(owner, 'POST', `/tasks/${a}/dependencies`, { dependsOn: a });
+    expect({ status: self.status, code: self.json.code }).toEqual({ status: 400, code: 'SELF_DEPENDENCY' });
+    expect((await rest(owner, 'POST', `/tasks/${a}/dependencies`, { dependsOn: b })).status).toBe(201);
+    const cycle = await rest(owner, 'POST', `/tasks/${b}/dependencies`, { dependsOn: a });
+    expect({ status: cycle.status, code: cycle.json.code }).toEqual({ status: 400, code: 'CIRCULAR_DEPENDENCY' });
+    const listed = await rest(owner, 'GET', `/tasks/${b}/dependencies`);
+    expect(listed.json.blockedBy.map((row: any) => row.id)).toEqual([a]);
+    expect((await rest(owner, 'DELETE', `/tasks/${a}/dependencies/${b}`)).status).toBe(200);
+    expect(await edges([a, b])).toEqual([]);
+  });
+});
+
 function blueprint(name: string) {
   return { schemaVersion: 'rh.blueprint/1.0', blueprint: { key: `dependency-${tag()}`, name, version: 1, summary: '', description: '', tags: [], provenance: 'human-authored' },
     parameters: [], target: { mode: 'new-project', project: { name } }, phases: [{ key: 'prepare', name: 'Prepare', position: 0 }],

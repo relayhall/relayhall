@@ -177,10 +177,11 @@ export class ProjectService {
       // it does not invent a skip reason. Ordinary creation retains that act.
       if (transaction?.source !== 'blueprint') await this.applyCreationDefault(client, id, actor);
 
-      // Dispatcher ruling D7: the actual-creator Grant pair is a policy of ORDINARY Project
-      // creation only; the server-owned Blueprint channel writes no creator pair, so it is
-      // guarded by the same clause as the home-group act above.
-      if (transaction?.source !== 'blueprint' && caller?.principalId) {
+      // Owner ruling E679: the actual creator's Grant pair and the owner column are written
+      // on EVERY channel, the server-owned Blueprint channel included. Only the home-group
+      // act above stays off that channel. Blueprint creation reaches this under READ
+      // COMMITTED so the principal row locks below read current rows.
+      if (caller?.principalId) {
         if (!caller.authorization || caller.authorization.principalId !== caller.principalId
           || !authorizationService.authorizeRoute(caller.authorization, 'projects:write').allowed) {
           throw new ResourceContractError(403, 'PROJECT_CREATOR_REQUIRED', 'The authenticated creation authority is required');

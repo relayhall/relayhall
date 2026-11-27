@@ -20,7 +20,7 @@ CASES=[
  ('pointer-control','backend/src/migrations/130_personality_versions.sql',"    IF NEW.id IS DISTINCT FROM OLD.id OR NEW.current_version IS DISTINCT FROM OLD.current_version THEN\n      RAISE EXCEPTION 'Personality identity and version pointer are maintained by the database';\n    END IF;",'', 'PV-L5'),
  ('parent-retention','backend/src/migrations/130_personality_versions.sql','  FOR EACH STATEMENT EXECUTE FUNCTION personality_guard_history();','  FOR EACH STATEMENT EXECUTE FUNCTION personality_guard_history();\nALTER TABLE personality_versions DROP CONSTRAINT personality_versions_personality_id_fkey;', 'PV-L5'),
  ('sequence','backend/src/migrations/130_personality_versions.sql','NEW.current_version := OLD.current_version+1;','NEW.current_version := OLD.current_version+2;','PV-L6'),
- ('retirement-write','backend/src/services/PersonalityService.ts',"WHERE id = $1 AND source = 'managed' AND retired_at IS NULL RETURNING *","WHERE id = $1 AND source = 'managed' RETURNING *",'PV-L7'),
+ ('retirement-write','backend/src/services/PersonalityService.ts',"          WHERE id = $1 AND source = 'managed' AND retired_at IS NULL RETURNING *","          WHERE id = $1 AND source = 'managed' RETURNING *",'PV-L7'),
  ('feed-commit','backend/src/services/PersonalityService.ts',"      if (current) {\n        await feedEventService.emit(client, {\n          name: 'personality.updated'","      if (current) {\n        await client.query('COMMIT');\n        await feedEventService.emit(client, {\n          name: 'personality.updated'",'PV-L8'),
  ('replay-preservation','backend/src/migrations/130_personality_versions.sql','UPDATE personalities SET current_version=1 WHERE current_version IS NULL;','UPDATE personalities SET current_version=1;','PV-L9'),
 ]

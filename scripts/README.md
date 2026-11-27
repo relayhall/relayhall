@@ -19,6 +19,7 @@ documents the current `database/backup.sh` / `database/restore.sh` helpers.
 | `test-public-residue-gate.py` | Self-proof of the residue gate's pattern loader (malformed sets must exit 2) |
 | `test-deployment-safety.sh` | Deployment-procedure safety checks |
 | `test-first-install.py` | Fresh install: `setup.sh` generates the four key sets once in the parsers' formats, never changes them, keeps values supplied another way, keeps `relayhall.config.json` readable, and Compose forwards them; `--self-proof` runs its mutants |
+| `test-line-endings.py` | A `core.autocrlf=true` clone of the committed tree is byte-identical to what is stored, every executable, `#!`, Dockerfile and COPY'd file is LF, and `git add --renormalize` stages nothing; a clone without `.gitattributes` must show CRLF (negative control); `--self-proof` runs its mutants |
 | `test-publish-gate.sh` | Publication gate self-test (rejects symlinks, archive payloads; secret-scans expanded content) |
 | `test-github-config.sh` | Public repository configuration checks |
 

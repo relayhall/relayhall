@@ -1,7 +1,9 @@
 import { resourceAccountControl } from './AccountControlService';
 import type { TaskActor } from './TaskHistoryService';
-import { ForbiddenFault } from '../utils/httpErrors';
-import { auditService } from './AuditService';
+import { ForbiddenFault, ProjectTargetNotFoundFault } from '../utils/httpErrors';
+import { isReportsProjectAccessEnabled } from './AuthorizationService';
+import type { AuthorizedProjectTarget } from '../middleware/sharedAuthorization';
+import { auditService, type AuditActor } from './AuditService';
 import { blueprintProvenanceOf, type BlueprintProvenanceFields } from '../utils/blueprintProvenance';
 import type { CreationTransaction } from '../db/creationTransaction';
 // ReportManager.ts - PostgreSQL-backed report/notes management
@@ -9,8 +11,10 @@ import crypto from 'crypto';
 import { Pool, type PoolClient } from 'pg';
 import { pool as defaultPool } from '../db/connection';
 import { normalizeReportHandover, ReportHandover } from '../types/ReportHandover';
+import { SUPERSEDES_REPORT_METADATA_KEY } from '../utils/reportSupersession';
 import { feedEventService, feedActorFields, type FeedActorRef } from './FeedEventService';
 import { creationFeedActor, creationTransactionOf, type CreationWriter } from '../db/creationWriter';
+import { currentGatewayOboContext, gatewayViaSummary } from '../utils/gatewayOboContext';
 
 /** One Report as the bounded Task Report context sees it: metadata, no body. */
 export interface ReportContextRow {
@@ -43,6 +47,8 @@ export interface Report extends BlueprintProvenanceFields {
   summary: string | null;
   tags: string[];
   project_id: string | null;
+  projectId?: string | null;
+  project?: string | null;
   project_name?: string;
   task_ids: string[];
   /** Free-form, client-supplied author label. NOT verified — see author_actor_id. */
@@ -93,6 +99,10 @@ export interface Report extends BlueprintProvenanceFields {
   updated_at: string;
   /** Tombstone timestamp (migration 060). Non-null rows are hidden unless include_deleted. */
   deleted_at: string | null;
+  via_gateway_service_id?: string | null;
+  via_gateway_slug?: string | null;
+  last_updated_via_gateway_service_id?: string | null;
+  last_updated_via_gateway_slug?: string | null;
 }
 
 export type ReportSortField = 'updated_at' | 'created_at';
@@ -126,7 +136,7 @@ export interface ReportCreateData {
   content: string;
   summary?: string;
   tags?: string[];
-  project_id?: string;
+  project_id?: string | null;
   task_ids?: string[];
   author?: string;
   /** Set by the route layer from the authenticated identity only — never from the request body. */
@@ -174,7 +184,32 @@ export interface ReviewerReportSummary {
   title: string;
   summary: string | null;
   content: string;
+  status?: 'active' | 'archived';
+  pinned?: boolean;
+  origin?: string;
+  visibility?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  handover?: ReportHandover | null;
+  accessible?: boolean;
 }
+
+/**
+ * One supersession link the server recorded on a Task: a Task Reference of
+ * kind `report` whose target is the superseding Report and whose
+ * `metadata.supersedesReportId` names the superseded one. The link is written
+ * only through the Task Reference route (`TaskElementService.createReference`,
+ * which validates both ends) and Task References are never edited afterwards.
+ */
+export interface ReportSupersessionLink {
+  referenceId: string;
+  supersedingReportId: string;
+  supersededReportId: string;
+  createdByPrincipalId: string | null;
+  createdAt: string | null;
+}
+
+export { SUPERSEDES_REPORT_METADATA_KEY };
 
 export interface StructuredHandoverReport {
   id: string;
@@ -237,6 +272,8 @@ export class ReportManager {
       summary: row.summary || null,
       tags: row.tags || [],
       project_id: row.project_id || null,
+      projectId: row.project_id || null,
+      project: row.project_id || null,
       project_name: row.project_name || undefined,
       task_ids: row.task_ids || [],
       author: row.author || 'system',
@@ -291,6 +328,10 @@ export class ReportManager {
       created_at: row.created_at,
       updated_at: row.updated_at,
       deleted_at: row.deleted_at || null,
+      via_gateway_service_id: row.via_gateway_service_id || null,
+      via_gateway_slug: row.via_gateway_slug || null,
+      last_updated_via_gateway_service_id: row.last_updated_via_gateway_service_id || null,
+      last_updated_via_gateway_slug: row.last_updated_via_gateway_slug || null,
     };
   }
 
@@ -328,22 +369,6 @@ export class ReportManager {
       conditions.push(`r.status = 'active'`);
     }
 
-    // Text search on title and content — except when q IS a report id/prefix:
-    // ids are exchanged constantly (agents cite them in every report), so a
-    // pasted id means "this exact report", not "reports that mention this id".
-    if (opts.q) {
-      if (isReportIdQuery(opts.q)) {
-        conditions.push(`r.id::text ILIKE $${paramIndex}`);
-        params.push(`${opts.q.trim().toLowerCase()}%`);
-        paramIndex++;
-      } else {
-        const searchPattern = `%${opts.q}%`;
-        conditions.push(`(r.title ILIKE $${paramIndex} OR r.content ILIKE $${paramIndex})`);
-        params.push(searchPattern);
-        paramIndex++;
-      }
-    }
-
     // Tag filter (contains all specified tags)
     if (opts.tags && opts.tags.length > 0) {
       conditions.push(`r.tags @> $${paramIndex}::text[]`);
@@ -377,6 +402,7 @@ export class ReportManager {
            WHERE tr.task_id = $${paramIndex}::uuid
              AND tr.kind = 'report'
              AND tr.target_id = r.id
+             AND tr.unlinked_at IS NULL
         )
       )`);
       params.push(opts.taskId);
@@ -392,6 +418,24 @@ export class ReportManager {
       paramIndex++;
     }
 
+    // Text search on title and content — except when q IS a report id/prefix:
+    // ids are exchanged constantly (agents cite them in every report), so a
+    // pasted id means "this exact report", not "reports that mention this id".
+    // It is the LAST filter and binds the LAST parameter, so the narrowed
+    // read below can drop it whole (row 2086755).
+    let textSearch: string | null = null;
+    if (opts.q) {
+      if (isReportIdQuery(opts.q)) {
+        textSearch = `r.id::text ILIKE $${paramIndex}`;
+        params.push(`${opts.q.trim().toLowerCase()}%`);
+      } else {
+        textSearch = `(r.title ILIKE $${paramIndex} OR r.content ILIKE $${paramIndex})`;
+        params.push(`%${opts.q}%`);
+      }
+      conditions.push(textSearch);
+      paramIndex++;
+    }
+
     // Narrow lightweight candidates before COUNT/LIMIT/OFFSET. Filtering a
     // source page afterwards strands readable rows beyond hidden candidates
     // and makes totals describe only one page. Use the caller's shared rule,
@@ -404,6 +448,18 @@ export class ReportManager {
         params,
       );
       const visible = await narrowVisibility(candidates.rows);
+      // The text match is decided ONCE, by the candidate read above (row
+      // 2086755). Every visible id is a candidate that read matched, so
+      // repeating the ILIKE in the COUNT and in the page re-read and
+      // re-lowercased every matching Report body twice more: for a term most
+      // bodies contain, two thirds of the search. Only the text conjunct is
+      // dropped; the lifecycle, scope and filter conjuncts are applied again
+      // below, and the route re-authorizes the fetched page.
+      if (textSearch !== null) {
+        conditions.pop();
+        params.pop();
+        paramIndex--;
+      }
       conditions.push(`r.id = ANY($${paramIndex}::uuid[])`);
       params.push(visible.map(row => row.id));
       paramIndex++;
@@ -433,10 +489,14 @@ export class ReportManager {
     const dataResult = await this.pool.query(
       `SELECT r.*, p.name as project_name,
               ap.display_name AS author_actor_display_name,
-              ap.handle AS author_actor_handle
+              ap.handle AS author_actor_handle,
+              gwc.slug AS via_gateway_slug,
+              gwu.slug AS last_updated_via_gateway_slug
        FROM reports r
        LEFT JOIN projects p ON r.project_id = p.id
        LEFT JOIN principals ap ON ap.id = r.author_principal_id
+       LEFT JOIN services gwc ON gwc.id = r.via_gateway_service_id
+       LEFT JOIN services gwu ON gwu.id = r.last_updated_via_gateway_service_id
        ${whereClause}
        ${orderClause}
        LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
@@ -460,10 +520,14 @@ export class ReportManager {
     const result = await queryable.query(
       `SELECT r.*, p.name as project_name,
               ap.display_name AS author_actor_display_name,
-              ap.handle AS author_actor_handle
+              ap.handle AS author_actor_handle,
+              gwc.slug AS via_gateway_slug,
+              gwu.slug AS last_updated_via_gateway_slug
        FROM reports r
        LEFT JOIN projects p ON r.project_id = p.id
        LEFT JOIN principals ap ON ap.id = r.author_principal_id
+       LEFT JOIN services gwc ON gwc.id = r.via_gateway_service_id
+       LEFT JOIN services gwu ON gwu.id = r.last_updated_via_gateway_service_id
        WHERE r.id = $1${opts.includeDeleted ? '' : ' AND r.deleted_at IS NULL'}`,
       [id]
     );
@@ -477,19 +541,71 @@ export class ReportManager {
 
   async getByTaskId(taskId: string): Promise<ReviewerReportSummary[]> {
     const result = await this.pool.query(
-      `SELECT id, title, summary, content
-       FROM reports
-       WHERE $1::uuid = ANY(task_ids) AND deleted_at IS NULL
-       ORDER BY pinned DESC, created_at DESC`,
+      `SELECT DISTINCT r.id, r.title, r.summary, r.content, r.status, r.pinned, r.origin, r.visibility, r.created_at, r.updated_at, r.handover
+       FROM reports r
+       LEFT JOIN task_references tr
+         ON tr.kind = 'report'
+        AND tr.task_id = $1::uuid
+        AND tr.target_id = r.id
+        AND tr.unlinked_at IS NULL
+       WHERE ($1::uuid = ANY(r.task_ids) OR tr.id IS NOT NULL)
+         AND r.deleted_at IS NULL
+       ORDER BY r.pinned DESC, r.updated_at DESC, r.created_at DESC`,
       [taskId]
     );
 
-    return result.rows.map((row: any) => ({
-      id: row.id,
-      title: row.title,
-      summary: row.summary || null,
-      content: row.content,
-    }));
+    return result.rows.map((row: any) => {
+      const item: ReviewerReportSummary = {
+        id: row.id,
+        title: row.title,
+        summary: row.summary || null,
+        content: row.content,
+      };
+      if (row.status !== undefined && row.status !== null) item.status = row.status;
+      if (row.pinned !== undefined && row.pinned !== null) item.pinned = Boolean(row.pinned);
+      if (row.origin !== undefined && row.origin !== null) item.origin = row.origin;
+      if (row.visibility !== undefined && row.visibility !== null) item.visibility = row.visibility;
+      if (row.created_at) {
+        item.createdAt = row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at);
+      }
+      if (row.updated_at) {
+        item.updatedAt = row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at);
+      }
+      if (row.handover && typeof row.handover === 'object') {
+        item.handover = row.handover;
+      }
+      return item;
+    });
+  }
+
+  /**
+   * The supersession links recorded on one Task (see ReportSupersessionLink).
+   * Both ends must still be live Reports; a value that is not a UUID is
+   * never returned, so a malformed row can never supersede anything.
+   */
+  async getSupersessionLinksForTask(taskId: string): Promise<ReportSupersessionLink[]> {
+    const result = await this.pool.query(
+      `SELECT tr.id, tr.target_id, tr.metadata->>'${SUPERSEDES_REPORT_METADATA_KEY}' AS superseded_id,
+              tr.created_by_principal_id, tr.created_at
+       FROM task_references tr
+       JOIN reports b ON b.id = tr.target_id AND b.deleted_at IS NULL
+       WHERE tr.task_id = $1::uuid
+         AND tr.kind = 'report'
+         AND tr.unlinked_at IS NULL
+         AND tr.metadata ? '${SUPERSEDES_REPORT_METADATA_KEY}'
+       ORDER BY tr.created_at, tr.id`,
+      [taskId],
+    );
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    return result.rows
+      .filter((row: any) => typeof row.superseded_id === 'string' && uuid.test(row.superseded_id))
+      .map((row: any) => ({
+        referenceId: String(row.id),
+        supersedingReportId: String(row.target_id),
+        supersededReportId: String(row.superseded_id).toLowerCase(),
+        createdByPrincipalId: row.created_by_principal_id ? String(row.created_by_principal_id) : null,
+        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : (row.created_at ? String(row.created_at) : null),
+      }));
   }
 
   /**
@@ -564,9 +680,10 @@ export class ReportManager {
     let createdId: string;
     try {
       if (!transaction) await client.query('BEGIN');
+      const gwCtx = currentGatewayOboContext();
       const result = await client.query(
-        `INSERT INTO reports (title, content, content_hash, summary, tags, project_id, task_ids, author, author_actor_id, author_principal_id, origin, visibility, handover, pinned)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14)
+        `INSERT INTO reports (title, content, content_hash, summary, tags, project_id, task_ids, author, author_actor_id, author_principal_id, origin, visibility, handover, pinned, via_gateway_service_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15)
          RETURNING id, project_id, author_principal_id`,
         [
           data.title,
@@ -592,6 +709,7 @@ export class ReportManager {
           data.visibility || 'default',
           data.handover == null ? null : JSON.stringify(data.handover),
           data.pinned || false,
+          gwCtx?.gatewayServiceId ?? null,
         ]
       );
       createdId = result.rows[0].id;
@@ -604,6 +722,20 @@ export class ReportManager {
         ownerPrincipalId: this.ownerPrincipalId(result.rows[0]),
         payload: {},
       });
+      if (gwCtx) {
+        await auditService.record({
+          action: 'report.create',
+          actor: {
+            principalId: transaction?.actor.principalId ?? data.author_principal_id ?? null,
+            handle: transaction?.actor.handle ?? data.author_actor_id ?? 'unknown',
+            authMethod: 'gateway_obo',
+            credentialId: gwCtx.credentialId,
+          },
+          resourceType: 'report',
+          resourceId: createdId,
+          metadata: { origin: data.origin || 'gateway', viaGateway: gatewayViaSummary(gwCtx) },
+        }, client);
+      }
       if (!transaction) await client.query('COMMIT');
     } catch (error) {
       if (!transaction) await client.query('ROLLBACK');
@@ -626,7 +758,7 @@ export class ReportManager {
    * decision applying an approved report.visibility; its owner commits or
    * rolls back. Absent, this method opens and commits its own.
    */
-  async update(id: string, data: ReportUpdateData, actor?: FeedActorRef, outer?: PoolClient): Promise<Report | null> {
+  async update(id: string, data: ReportUpdateData, actor?: FeedActorRef, outer?: PoolClient, resolveProjectTarget?: AuthorizedProjectTarget): Promise<Report | null> {
     // Check if report exists
     const existing = await this.getById(id, {}, outer ?? this.pool);
     if (!existing) {
@@ -667,6 +799,9 @@ export class ReportManager {
     }
     if (data.pinned !== undefined) addField('pinned', data.pinned);
 
+    const gwCtx = currentGatewayOboContext();
+    addField('last_updated_via_gateway_service_id', gwCtx ? gwCtx.gatewayServiceId : null);
+
     // Always update updated_at
     addField('updated_at', new Date().toISOString());
 
@@ -681,6 +816,23 @@ export class ReportManager {
     let result;
     try {
       if (!outer) await client.query('BEGIN');
+      if (isReportsProjectAccessEnabled('reportFiling') && resolveProjectTarget && data.project_id !== undefined) {
+        const currentProjectId = existing.project_id ? String(existing.project_id) : null;
+        const wantedRaw =
+          data.project_id !== null && String(data.project_id).trim() !== ''
+            ? String(data.project_id).trim()
+            : null;
+        if (wantedRaw !== currentProjectId) {
+          if (currentProjectId !== null) {
+            const allowedOld = await resolveProjectTarget(currentProjectId, client);
+            if (!allowedOld) throw new ProjectTargetNotFoundFault();
+          }
+          if (wantedRaw !== null) {
+            const allowedNew = await resolveProjectTarget(wantedRaw, client);
+            if (!allowedNew) throw new ProjectTargetNotFoundFault();
+          }
+        }
+      }
       result = await client.query(
         `UPDATE reports SET ${fields.join(', ')}
          WHERE id = $${paramIndex} AND deleted_at IS NULL AND status = 'active'
@@ -698,6 +850,20 @@ export class ReportManager {
           ownerPrincipalId: this.ownerPrincipalId(result.rows[0]),
           payload: {},
         });
+        if (gwCtx) {
+          await auditService.record({
+            action: 'report.update',
+            actor: {
+              principalId: actor?.principalId ?? null,
+              handle: actor?.handle ?? 'unknown',
+              authMethod: 'gateway_obo',
+              credentialId: gwCtx.credentialId,
+            },
+            resourceType: 'report',
+            resourceId: id,
+            metadata: { viaGateway: gatewayViaSummary(gwCtx) },
+          }, client);
+        }
       }
       if (!outer) await client.query('COMMIT');
     } catch (error) {
@@ -805,29 +971,58 @@ export class ReportManager {
    * Soft delete: tombstone the report (deleted_at = NOW()). Already-deleted
    * rows are not re-stamped — they behave as missing (false).
    */
-  async softDelete(id: string): Promise<boolean> {
-    // RH-P3.C1: soft and hard deletion both emit the content-free
-    // report.deleted tombstone — either way the Report leaves every
-    // consumer's view, and downstream indexes must drop it (§2.6.1).
+  async softDeleteWithin(client: PoolClient, id: string, actor?: AuditActor, ledger?: Record<string, unknown>): Promise<boolean> {
+    const result = await client.query(
+      'UPDATE reports SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING project_id, author_principal_id',
+      [id]
+    );
+    if (result.rowCount === 0) {
+      return false;
+    }
+    await feedEventService.emit(client, {
+      name: 'report.deleted',
+      objectType: 'report',
+      objectId: id,
+      projectId: result.rows[0]?.project_id ?? null,
+      ownerPrincipalId: this.ownerPrincipalId(result.rows[0]),
+      payload: {},
+    });
+    await auditService.record(
+      {
+        action: 'report.soft_delete',
+        actor: actor ?? {
+          principalId: null,
+          handle: 'unknown',
+          authMethod: 'unknown',
+          credentialId: null,
+        },
+        resourceType: 'report',
+        resourceId: id,
+        metadata: {
+          projectId: result.rows[0]?.project_id ?? null,
+          ...(ledger ?? {}),
+        },
+      },
+      client,
+    );
+    return true;
+  }
+
+  /**
+   * `guard` (card f3322b25, E767 Q8): runs first inside the delete's own
+   * transaction, so a Report that is live evidence on a Task cannot be deleted
+   * by a caller without unlink standing there; it throws to refuse.
+   */
+  async softDelete(id: string, actor?: AuditActor, guard?: (client: PoolClient) => Promise<void>): Promise<boolean> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const result = await client.query(
-        'UPDATE reports SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING project_id, author_principal_id',
-        [id]
-      );
-      if (result.rowCount === 0) {
+      if (guard) await guard(client);
+      const ok = await this.softDeleteWithin(client, id, actor);
+      if (!ok) {
         await client.query('ROLLBACK');
         return false;
       }
-      await feedEventService.emit(client, {
-        name: 'report.deleted',
-        objectType: 'report',
-        objectId: id,
-        projectId: result.rows[0]?.project_id ?? null,
-        ownerPrincipalId: this.ownerPrincipalId(result.rows[0]),
-        payload: {},
-      });
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
@@ -840,49 +1035,59 @@ export class ReportManager {
     return true;
   }
 
+  async hardDeleteWithin(client: PoolClient, id: string, actor?: TaskActor, ledger?: Record<string, unknown>): Promise<boolean> {
+    const locked = await client.query('SELECT id, account_owner_principal_id FROM reports WHERE id=$1 FOR UPDATE', [id]);
+    if (!locked.rows.length) return false;
+    if (actor) {
+      const accountId = await resourceAccountControl(client, 'report', id, actor);
+      if (!accountId && actor.handle !== 'dashboard_user' && !ledger) {
+        throw new ForbiddenFault('Hard delete requires account owner or authorized Main control', 'HARD_DELETE_FORBIDDEN');
+      }
+      await auditService.record({ action: 'report.hard_delete',
+        actor: { principalId: actor.principalId, handle: actor.handle,
+          authMethod: actor.authMethod ?? 'unknown', credentialId: actor.credentialId ?? null },
+        resourceType: 'report', resourceId: id,
+        metadata: {
+          accountPrincipalId: accountId ?? (locked.rows[0].account_owner_principal_id ? String(locked.rows[0].account_owner_principal_id) : null),
+          basis: accountId ? 'account-owner-control' : (ledger ? 'change-approval' : 'legacy-dashboard'),
+          ...(ledger ?? {}),
+        },
+      }, client);
+    }
+    const result = await client.query(
+      'DELETE FROM reports WHERE id = $1 RETURNING project_id, author_principal_id, deleted_at',
+      [id]
+    );
+    if (result.rowCount === 0) {
+      return false;
+    }
+    if (result.rows[0].deleted_at === null) {
+      await feedEventService.emit(client, {
+        name: 'report.deleted',
+        objectType: 'report',
+        objectId: id,
+        projectId: result.rows[0]?.project_id ?? null,
+        ownerPrincipalId: this.ownerPrincipalId(result.rows[0]),
+        payload: {},
+      });
+    }
+    return true;
+  }
+
   /**
    * Hard delete: destroy the row. Route layer restricts this to the
    * dashboard_user identity (?hard=true escape hatch). Works on tombstoned
    * rows too, so soft-deleted reports can still be purged.
    */
-  async hardDelete(id: string, actor?: TaskActor): Promise<boolean> {
+  async hardDelete(id: string, actor?: TaskActor, guard?: (client: PoolClient) => Promise<void>): Promise<boolean> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      if (actor) {
-        const locked = await client.query('SELECT id FROM reports WHERE id=$1 FOR UPDATE', [id]);
-        if (!locked.rows.length) { await client.query('ROLLBACK'); return false; }
-        const accountId = await resourceAccountControl(client, 'report', id, actor);
-        if (!accountId && actor.handle !== 'dashboard_user') {
-          throw new ForbiddenFault('Hard delete requires account owner or authorized Main control', 'HARD_DELETE_FORBIDDEN');
-        }
-        await auditService.record({ action: 'report.hard_delete',
-          actor: { principalId: actor.principalId, handle: actor.handle,
-            authMethod: actor.authMethod ?? 'unknown', credentialId: actor.credentialId ?? null },
-          resourceType: 'report', resourceId: id,
-          metadata: { accountPrincipalId: accountId, basis: accountId ? 'account-owner-control' : 'legacy-dashboard' },
-        }, client);
-      }
-      const result = await client.query(
-        'DELETE FROM reports WHERE id = $1 RETURNING project_id, author_principal_id, deleted_at',
-        [id]
-      );
-      if (result.rowCount === 0) {
+      if (guard) await guard(client);
+      const ok = await this.hardDeleteWithin(client, id, actor);
+      if (!ok) {
         await client.query('ROLLBACK');
         return false;
-      }
-      // A row that was already soft-deleted has already emitted its
-      // tombstone; re-emitting on the physical removal would double-announce
-      // one disappearance.
-      if (result.rows[0].deleted_at === null) {
-        await feedEventService.emit(client, {
-          name: 'report.deleted',
-          objectType: 'report',
-          objectId: id,
-          projectId: result.rows[0]?.project_id ?? null,
-          ownerPrincipalId: this.ownerPrincipalId(result.rows[0]),
-          payload: {},
-        });
       }
       await client.query('COMMIT');
     } catch (error) {

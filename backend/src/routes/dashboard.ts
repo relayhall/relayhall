@@ -17,7 +17,6 @@ import { Router, Response } from 'express';
 import type { AuthRequest } from '../middleware/auth';
 import { authorizedListScope, filterAuthorizedResources } from '../middleware/sharedAuthorization';
 import { taskManagerDB } from '../services/TaskManagerDB';
-import { taskHistoryService } from '../services/TaskHistoryService';
 import { countVisibleReports } from '../services/ReportVisibility';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 
@@ -113,31 +112,6 @@ router.get('/active', async (req: AuthRequest, res: Response): Promise<void> => 
   } catch (err) {
     const errorId = logCaughtFailure('[Dashboard API] Error getting active tasks:', err);
     res.status(500).json({ error: 'Active Tasks could not be read', code: 'ACTIVE_TASKS_FAILED', errorId });
-  }
-});
-
-/**
- * GET /dashboard/activity?limit=10
- * Recent changes to the Tasks the caller may read, newest first.
- */
-router.get('/activity', async (req: AuthRequest, res: Response): Promise<void> => {
-  try {
-    const limit = Math.min(Math.max(parseInt(req.query.limit as string, 10) || 10, 1), 100);
-    // The scope rides into the query, not around the result: `ORDER BY … LIMIT`
-    // over the whole estate followed by a filter would hand this caller the
-    // BOARD\'s newest events and then show her the few she may read.
-    const events = await taskHistoryService.getRecentActivity(
-      limit,
-      authorizedListScope(req, 'task', 'read'),
-    );
-    res.json({ events });
-  } catch (err) {
-    const errorId = logCaughtFailure('[Dashboard API] Error getting activity:', err);
-    res.status(500).json({
-      error: 'The activity feed could not be read',
-      code: 'ACTIVITY_READ_FAILED',
-      errorId,
-    });
   }
 });
 

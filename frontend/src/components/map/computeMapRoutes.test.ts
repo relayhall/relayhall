@@ -75,3 +75,21 @@ test('signature distinguishes non-finite numbers and signed zero across snapshot
   });
   expect(new Set(keys).size).toBe(keys.length);
 });
+
+test('a fixed route is returned untouched, crosses the worker boundary, and still claims its corridor (E804)', () => {
+  // A recorded layout where the first link's corridor changes how the second is routed.
+  const boxes = [[640, 360], [240, 240], [320, 280], [0, 240], [160, 160], [80, 120]].map(([x, y]) => ({ x, y, w: 100, h: 60 }));
+  const batch: MapRoutesInput = { organization: 'vertical', envelope: { x: -100, y: -100, w: 900, h: 700 }, scale: 1,
+    obstacles: boxes, requests: [
+      { key: 'first', mode: 'flow', source: boxes[0], target: boxes[1] },
+      { key: 'second', mode: 'flow', source: boxes[2], target: boxes[3] }] };
+  const fresh = computeMapRoutes(batch);
+  const corridorless = computeMapRoutes({ ...batch, requests: [{ ...batch.requests[0], fixed: { ...fresh[0].route, clipped: true } }, batch.requests[1]] });
+  expect(corridorless[1].route.d).not.toBe(fresh[1].route.d); // the control: the corridor matters here
+  const reused = computeMapRoutes(structuredClone(snapshotMapRoutes({ ...batch,
+    requests: [{ ...batch.requests[0], fixed: fresh[0].route }, batch.requests[1]] })));
+  expect(reused).toEqual(fresh);
+  const marked = { ...fresh[0].route, d: fresh[0].route.d + ' ' };
+  expect(answerMapRoutes({ id: 1, input: snapshotMapRoutes({ ...batch, requests: [{ ...batch.requests[0], fixed: marked }] }) }))
+    .toEqual({ id: 1, ok: true, result: [{ key: 'first', route: marked }] });
+});

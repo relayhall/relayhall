@@ -104,6 +104,18 @@
   --violet-300: #c4b5fd;
   --violet-400: #a78bfa;
   --violet-700: #6d28d9;
+  /* 7-status lifecycle ramps (E938: Ideas -> To Do -> In Progress -> Review -> Stuck -> Completed -> Archived). */
+  --blue-300: #7cc4ff;
+  --blue-400: #38a8ff;
+  --blue-700: #0369a1;
+  --yellow-300: #fde047;
+  --yellow-400: #facc15;
+  --yellow-800: #6d5806;
+  --orange-300: #fd9b4e;
+  --orange-400: #fb923c;
+  --orange-700: #c2410c;
+  --emerald-300: #34d399;
+  --emerald-500: #2ea063;
 }
 
 :root {
@@ -202,6 +214,11 @@
      ======================================== */
   --z-modal: 400;
   --z-tooltip: 500;
+  /* A sheet or dialog opened from inside a window (the change request panel, the
+     Share dialog) draws above every window overlay, the highest of which is the
+     Project resources editor at 10200; a later portal alone does not win against a
+     higher z-index. */
+  --z-sheet: 10300;
 
   /* ========================================
      LAYOUT
@@ -276,6 +293,16 @@ html:not([data-theme]),
   --status-info-soft: rgba(34, 211, 238, 0.15);
   --status-idea: var(--violet-400);
   --status-idea-soft: rgba(167, 139, 250, 0.15);
+  --status-ideas: var(--cyan-400);
+  --status-ideas-soft: rgba(34, 211, 238, 0.18);
+  --status-todo: var(--blue-400);
+  --status-todo-soft: rgba(56, 168, 255, 0.18);
+  --status-in-progress: var(--yellow-400);
+  --status-in-progress-soft: rgba(250, 204, 21, 0.18);
+  --status-review: var(--orange-400);
+  --status-review-soft: rgba(251, 146, 60, 0.18);
+  --status-archived: var(--emerald-500);
+  --status-archived-soft: rgba(22, 101, 52, 0.28);
 
   /* Focus ring — accent-derived, desaturated (S-F9); never suppressed
      without a :focus-visible replacement */
@@ -300,6 +327,9 @@ html:not([data-theme]),
      A colour-only token is never valid in a shadow property — enforced by
      scripts/check-design-tokens.py's shadow-composite rule. */
   --glow-accent: 0 8px 32px var(--accent-soft);
+  /* The ground the sidebar Orb (a light particle cloud) is drawn on (E803).
+     The rail is already dark here, so the stage IS the rail's own ground. */
+  --orb-stage: var(--bg-app);
   --glow-success: 0 8px 32px var(--status-success-soft);
   --glow-warning: 0 8px 32px var(--status-warning-soft);
   --glow-danger: 0 8px 32px var(--status-danger-soft);
@@ -379,6 +409,16 @@ html:not([data-theme]),
   --status-info-soft: rgba(14, 116, 144, 0.10);
   --status-idea: var(--violet-700);
   --status-idea-soft: rgba(109, 40, 217, 0.10);
+  --status-ideas: var(--cyan-700);
+  --status-ideas-soft: rgba(14, 116, 144, 0.12);
+  --status-todo: var(--blue-700);
+  --status-todo-soft: rgba(3, 105, 161, 0.12);
+  --status-in-progress: var(--yellow-800);
+  --status-in-progress-soft: rgba(109, 88, 6, 0.12);
+  --status-review: var(--orange-700);
+  --status-review-soft: rgba(194, 65, 12, 0.12);
+  --status-archived: var(--green-900);
+  --status-archived-soft: rgba(20, 83, 45, 0.12);
 
   /* Focus ring — accent-derived and SOLID. relay-dark's translucent ring
      works because it composites over dark surfaces; the same alpha over
@@ -403,6 +443,9 @@ html:not([data-theme]),
 
   /* Glows */
   --glow-accent: 0 8px 32px var(--accent-soft);
+  /* The ground the sidebar Orb (a light particle cloud) is drawn on (E803).
+     On paper the cloud washes out, so it gets a dark stage of its own. */
+  --orb-stage: var(--slate-800);
   --glow-success: 0 8px 32px var(--status-success-soft);
   --glow-warning: 0 8px 32px var(--status-warning-soft);
   --glow-danger: 0 8px 32px var(--status-danger-soft);
@@ -479,6 +522,16 @@ html:not([data-theme]),
   --status-info-soft: rgba(103, 232, 249, 0.20);
   --status-idea: var(--violet-300);
   --status-idea-soft: rgba(196, 181, 253, 0.20);
+  --status-ideas: var(--cyan-300);
+  --status-ideas-soft: rgba(103, 232, 249, 0.22);
+  --status-todo: var(--blue-300);
+  --status-todo-soft: rgba(124, 196, 255, 0.22);
+  --status-in-progress: var(--yellow-300);
+  --status-in-progress-soft: rgba(253, 224, 71, 0.22);
+  --status-review: var(--orange-300);
+  --status-review-soft: rgba(253, 155, 78, 0.22);
+  --status-archived: var(--emerald-300);
+  --status-archived-soft: rgba(52, 211, 153, 0.20);
 
   /* Focus ring — solid, not alpha, and accent-derived (S-F9). */
   --focus-ring-color: var(--teal-300);
@@ -500,6 +553,9 @@ html:not([data-theme]),
 
   /* Glows */
   --glow-accent: 0 8px 32px var(--accent-soft);
+  /* The ground the sidebar Orb (a light particle cloud) is drawn on (E803).
+     The rail is already black here, so the stage IS the rail's own ground. */
+  --orb-stage: var(--bg-app);
   --glow-success: 0 8px 32px var(--status-success-soft);
   --glow-warning: 0 8px 32px var(--status-warning-soft);
   --glow-danger: 0 8px 32px var(--status-danger-soft);

@@ -24,7 +24,7 @@ const RECORD_TTL_MS = 10 * 60_000;
 const MAX_TRACKED_SOURCES = 10_000;
 
 /** Paths exempt from the ceiling: liveness/readiness/functional probes. */
-export const API_RATE_LIMIT_EXEMPT = new Set(['/health', '/readiness', '/health/functional', '/health/orchestration']);
+export const API_RATE_LIMIT_EXEMPT = new Set(['/health', '/livez', '/readiness', '/health/functional', '/health/orchestration']);
 
 interface WindowRecord {
   windowStartedAt: number;

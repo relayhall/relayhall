@@ -51,6 +51,13 @@ import {
   describeTelemetryRawBlob,
   rawBlobParams,
 } from './TelemetryRawStore';
+import {
+  telemetryOtlpExporter,
+  type TelemetryOtlpExporter,
+} from './TelemetryOtlpExporter';
+import { attributionCandidates, type TaskAttributionResolver } from './TaskAttributionAuthorityService';
+import { sessionTaskLinkService } from './SessionTaskLinkService';
+import { logCaughtWarning } from '../utils/secretSafeLog';
 
 export type TelemetryEnvelopeStoreOutcome =
   | {
@@ -74,6 +81,12 @@ export type TelemetryEnvelopeStoreOutcome =
        * that was not written (review `d9697a35` F1).
        */
       rawRef: string | null;
+      /**
+       * 1.2, present only when the record CLAIMED Task ids: how many it
+       * claimed and how many the attribution gate admitted. Counts only — the
+       * refused ids themselves are never echoed.
+       */
+      taskAttribution?: { claimed: number; admitted: number };
     }
   | {
       accepted: false;
@@ -103,6 +116,24 @@ export interface TelemetryEnvelopeStoreOptions {
    * contract, unchanged.
    */
   identity?: 'source' | 'content_hash';
+  /**
+   * 1.2 (telemetry design v3 section 4.1): the attribution gate for
+   * `correlation.task_ids`, built by the route from ITS request's authenticated
+   * actor (`TaskAttributionAuthorityService.resolverFor`). Absent means NO id is
+   * admitted: a write path that supplies no gate attributes nothing.
+   */
+  resolveAuthorizedTaskIds?: TaskAttributionResolver;
+}
+
+/** The session-to-Task link writer the store calls after a NEW event is stored. */
+export interface TelemetryEnvelopeLinkWriter {
+  linkEnvelope(input: {
+    binding: TelemetryPrincipalBinding;
+    sourceProduct: string;
+    sessionRef: string;
+    taskIds: readonly string[];
+    observedAt: Date;
+  }): Promise<void>;
 }
 
 /**
@@ -150,7 +181,41 @@ export function telemetryRecordIdentity(
 }
 
 export class TelemetryEnvelopeStore {
-  constructor(private readonly pool: Pool = defaultPool) {}
+  constructor(
+    private readonly pool: Pool = defaultPool,
+    private readonly exporter: TelemetryOtlpExporter = telemetryOtlpExporter,
+    private readonly links: TelemetryEnvelopeLinkWriter | null = null,
+  ) {}
+
+  /**
+   * 1.2 — THE ATTRIBUTION GATE, run BEFORE the policy (design v3 section 4.1,
+   * step 3). Returns the envelope with `correlation.task_ids` cut to the ids the
+   * resolver admits (removed entirely when none survive), so the policy, the
+   * payload hash, the content-hash identity and the raw blob all cover the
+   * admitted list only. Refused ids are dropped silently — no per-id answer.
+   */
+  private async gateTaskIds(
+    binding: TelemetryPrincipalBinding,
+    envelope: TelemetryEnvelope,
+    resolver: TaskAttributionResolver | undefined,
+  ): Promise<{ envelope: TelemetryEnvelope; claimed: number; admitted: string[] }> {
+    const claimedList = envelope.correlation?.task_ids;
+    if (!Array.isArray(claimedList) || claimedList.length === 0) {
+      return { envelope, claimed: 0, admitted: [] };
+    }
+    const candidates = attributionCandidates(claimedList);
+    const allowed = resolver && candidates.length > 0 ? await resolver(binding, candidates) : new Set<string>();
+    const admitted = candidates.filter((id) => allowed.has(id));
+    const { task_ids: _claimed, ...correlation } = envelope.correlation ?? {};
+    return {
+      envelope: {
+        ...envelope,
+        correlation: admitted.length > 0 ? { ...correlation, task_ids: admitted } : correlation,
+      },
+      claimed: claimedList.length,
+      admitted,
+    };
+  }
 
   /**
    * Normalize and persist ONE envelope under an already-derived principal
@@ -174,7 +239,9 @@ export class TelemetryEnvelopeStore {
     const validation = validateTelemetryEnvelope(
       input, { identity: contentHashIdentity ? 'content_hash' : 'source' });
     if (!validation.ok) return failure(validation);
-    const envelope: TelemetryEnvelope = validation.envelope;
+    // 1.2: the attribution gate, before identity, policy and hashing.
+    const gated = await this.gateTaskIds(binding, validation.envelope, options.resolveAuthorizedTaskIds);
+    const envelope: TelemetryEnvelope = gated.envelope;
 
     // 2 — DEDUPE KEY (connector-namespaced, §4.3). The source arms key on the
     // validated record, as TW1a froze them; the content-hash arm cannot be
@@ -272,6 +339,35 @@ export class TelemetryEnvelopeStore {
     // when the event lost its `ON CONFLICT`. That is the duplicate signal, and
     // a null `rawRef` alongside it is the truth: this call stored no blob.
     const row = inserted.rows[0] as { event_id: string | null; raw_ref: string | null };
+    // RH-TW1d (card 097c9b79, Q2 Option A): strictly non-blocking O(1) ring
+    // enqueue on committed inserts when outbound OTLP export is active at boot.
+    // 1.2 — LINK the admitted Tasks to this session, after the event row is
+    // stored and only for a NEW event (a duplicate already linked). The ids
+    // are the gate's, never the reporter's; a link failure is a warning, the
+    // event stays stored and the next event of the session links again.
+    const admittedTaskIds = record.correlation.task_ids ?? [];
+    if (row.event_id !== null && this.links && admittedTaskIds.length > 0 && policy.sessionRef) {
+      await this.links.linkEnvelope({
+        binding,
+        sourceProduct: envelope.source.product,
+        sessionRef: policy.sessionRef,
+        taskIds: admittedTaskIds,
+        observedAt: policyOptions.observedAt as Date,
+      }).catch((err) => logCaughtWarning('[TelemetryEnvelopeStore] session-task link write failed:', err));
+    }
+    if (row.event_id !== null && this.exporter.isActive()) {
+      this.exporter.enqueue({
+        eventId: row.event_id,
+        connectorId: binding.connectorId,
+        accountId: binding.accountId,
+        agentId: binding.agentId,
+        sourceProduct: envelope.source.product,
+        policyTier: binding.policyTier,
+        observedAt: record.observed_at,
+        sessionRef: policy.sessionRef,
+        record,
+      });
+    }
     return {
       accepted: true,
       duplicate: row.event_id === null,
@@ -282,6 +378,7 @@ export class TelemetryEnvelopeStore {
       counts: policy.counts,
       record,
       rawRef: row.raw_ref,
+      ...(gated.claimed > 0 ? { taskAttribution: { claimed: gated.claimed, admitted: gated.admitted.length } } : {}),
     };
   }
 }
@@ -297,4 +394,4 @@ function failure(validation: TelemetryValidationFailure): TelemetryEnvelopeStore
   };
 }
 
-export const telemetryEnvelopeStore = new TelemetryEnvelopeStore();
+export const telemetryEnvelopeStore = new TelemetryEnvelopeStore(defaultPool, telemetryOtlpExporter, sessionTaskLinkService);

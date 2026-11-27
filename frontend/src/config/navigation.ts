@@ -11,39 +11,40 @@ import {
   ClipboardList,
   Bot,
   BookOpen,
-  Network,
   UsersRound,
-  Users,
-  KeyRound,
-  SlidersHorizontal,
-  ShieldCheck,
   LucideIcon
 } from 'lucide-react';
 import { MEMBER_ONLY, type MyLenses } from '../types/lenses';
-import {
-  settingsEntryVisible,
-  settingsNavEntries,
-  type SettingsNavAudience,
-  type SettingsNavEntryId,
-} from './settingsNavigation';
 
 /**
  * Navigation configuration - Single source of truth for all navigation items.
  * Used by Sidebar and Dashboard HeroCard quick actions.
  */
 
-/** Sidebar menu group identifiers */
-export type NavGroup = 'main' | 'workspace' | 'administration';
+/**
+ * Sidebar menu group identifiers.
+ *
+ * Card 94e78d19 (slice ADM-S4; design "One Administration area" v3, ratified
+ * E988, sections 3.1 and 9): the `administration` group is gone. The
+ * administrator pages live in the Administration area, reached by ONE
+ * Administration link above Settings at the foot of the rail, which the
+ * Sidebar offers by the area's own rule (`adminAreaVisible`).
+ */
+export type NavGroup = 'main' | 'workspace';
 
 /**
  * Which lens OFFERS an entry (RH-LENSES-d, card 4e159741; design 96f0bd3d
- * s8.4). `member` is every signed-in person; `admin` is a root LOGIN SESSION,
- * as `GET /principals/me/lenses` decides it; `manager` (LENSES-c c1-B, card
+ * s8.4). `member` is every signed-in person; `manager` (LENSES-c c1-B, card
  * b5c83682; design delta C.8) is a holder of a live owner or manager role in a
- * Group. A lens decides only whether the entry is RENDERED: every page behind
- * it keeps its own server ceiling.
+ * Group, as `GET /principals/me/lenses` decides it. A lens decides only whether
+ * the entry is RENDERED: every page behind it keeps its own server ceiling.
+ *
+ * Slice ADM-S4: the admin lens no longer offers sidebar entries. Its group
+ * gave way to the Administration link, whose rule is the board's own answers
+ * (design 5.1 rules 3, 4 and 6); the lens API stays and is still read inside
+ * Directory and Groups.
  */
-export type NavLens = 'member' | 'manager' | 'admin';
+export type NavLens = 'member' | 'manager';
 
 export interface NavItem {
   /** Unique identifier for the nav item */
@@ -66,13 +67,6 @@ export interface NavItem {
   group: NavGroup;
   /** The lens that offers it; absent means `member`. */
   lens?: NavLens;
-  /**
-   * The Settings entry this destination IS, when it is one. A lens is
-   * NECESSARY, NEVER SUFFICIENT (design s8.4 rule 2): such an entry is offered
-   * only when the Settings shell would also show it to this session, which is
-   * the Access-surface arm's own answer (`settingsSurfaces`).
-   */
-  settingsEntry?: SettingsNavEntryId;
 }
 
 /** Group metadata for rendering collapsible sections */
@@ -98,9 +92,6 @@ export const navGroups: NavGroupMeta[] = [
   // capability word would be false about the last two); the owner can replace
   // this one string without touching anything else.
   { id: 'workspace', label: 'More', icon: Briefcase, collapsible: true, defaultCollapsed: false, order: 1 },
-  // RH-LENSES-d: the admin lens's sections (design 96f0bd3d s8.4; owner design
-  // record 99d6b0ad s3.3). Rendered only for a session the server names admin.
-  { id: 'administration', label: 'Administration', icon: ShieldCheck, collapsible: true, defaultCollapsed: false, order: 2 },
 ];
 
 /**
@@ -237,61 +228,26 @@ export const navigationItems: NavItem[] = [
     order: 10,
     group: 'workspace',
   },
-  // === Administration group (the admin lens; RH-LENSES-d) ===
-  // Directory: Identity providers, their sync health and the remote-group
-  // catalog. Groups: board Groups, their directory binding and the featured
-  // flag. People, Access and Advanced are the Settings pages that already
-  // administer those things, offered here only when Settings would show them.
-  {
-    id: 'admin-directory', path: '/directory', label: 'Directory', icon: Network,
-    showInSidebar: true, showInHero: false, order: 20, group: 'administration', lens: 'admin',
-  },
-  {
-    id: 'admin-groups', path: '/groups', label: 'Groups', icon: UsersRound,
-    showInSidebar: true, showInHero: false, order: 21, group: 'administration', lens: 'admin',
-  },
-  {
-    id: 'admin-people', path: '/settings/principals', label: 'People', icon: Users,
-    showInSidebar: true, showInHero: false, order: 22, group: 'administration', lens: 'admin', settingsEntry: 'identities',
-  },
-  {
-    id: 'admin-access', path: '/settings/access', label: 'Access', icon: KeyRound,
-    showInSidebar: true, showInHero: false, order: 23, group: 'administration', lens: 'admin', settingsEntry: 'access-grants',
-  },
-  {
-    id: 'admin-advanced', path: '/settings/access-manager', label: 'Advanced', icon: SlidersHorizontal,
-    showInSidebar: true, showInHero: false, order: 24, group: 'administration', lens: 'admin', settingsEntry: 'access-manager',
-  },
 ];
 
 /**
- * Who the sidebar is drawn for: the server's lens answer and the Settings
- * shell's own audience. The default is a member whose Settings surfaces are
- * unknown, which is the narrowest navigation there is.
+ * Who the sidebar's sections are drawn for: the server's lens answer. The
+ * default is a member, which is the narrowest navigation there is.
  */
 export interface NavAudience {
   lenses: MyLenses;
-  settings: SettingsNavAudience;
 }
 
 export const MEMBER_AUDIENCE: NavAudience = {
   lenses: MEMBER_ONLY,
-  settings: { surfaces: null, canManage: false },
 };
 
 /**
- * Is this entry OFFERED to this audience? The lens first (an `admin` entry
- * needs the admin lens), then, for an entry that is a Settings page, the
- * Access-surface arm's answer for that page. Both must hold: the lens is
- * necessary, never sufficient.
+ * Is this entry OFFERED to this audience? A `manager` entry needs the manager
+ * lens in the server's answer; every other entry is a member's.
  */
 export function navItemOffered(item: NavItem, audience: NavAudience = MEMBER_AUDIENCE): boolean {
-  if ((item.lens ?? 'member') === 'admin' && !audience.lenses.admin) return false;
   if (item.lens === 'manager' && !audience.lenses.lenses.includes('manager')) return false;
-  if (item.settingsEntry) {
-    const entry = settingsNavEntries.find((candidate) => candidate.id === item.settingsEntry);
-    if (!entry || !settingsEntryVisible(entry, audience.settings)) return false;
-  }
   return true;
 }
 

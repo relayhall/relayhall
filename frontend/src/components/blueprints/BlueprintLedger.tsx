@@ -5,6 +5,7 @@ import { formatDateTime } from '../../utils/dateFormat';
 import { blueprintError, blueprintRequest } from './api';
 import { BlueprintSetup } from './BlueprintSetup';
 import { BlueprintData } from './BlueprintPlan';
+import { projectPath } from '../../utils/projectRoutes';
 export function BlueprintLedger({ blueprintId, instantiationId }: { blueprintId: string; instantiationId?: string }) {
   const [rows, setRows] = useState<BlueprintLedgerRow[]>([]); const [error, setError] = useState<string | null>(null); const [loading, setLoading] = useState(true);
   const seq = useRef(0);
@@ -20,7 +21,7 @@ export function BlueprintLedger({ blueprintId, instantiationId }: { blueprintId:
     {loading && <p role="status">Loading visible ledger entries…</p>}{error && <p role="alert" className="blueprint-error">{error}</p>}
     {!loading && !error && !rows.length && <p>No visible instantiations.</p>}
     {rows.map(row => <details key={row.id} open={!!instantiationId}><summary>{row.blueprint_key} v{row.blueprint_version} — {formatDateTime(row.created_at)}</summary>
-      <p>Project: <Link to={`/projects?open=${encodeURIComponent(row.root_project_id)}`}>{row.root_project_id}</Link></p>
+      <p>Project: <Link to={projectPath(row.root_project_id)}>{row.root_project_id}</Link></p>
       <p>Instantiation: {row.id}</p><p>Actor: {row.actor_principal_id}</p>
       <h4>Parameter projection</h4><BlueprintData value={row.parameter_projection} />
       {row.parameter_values == null ? <p>Raw answers are restricted to the original instantiator or a root login session. This is an access projection.</p> : <details><summary>Raw answers visible to this session</summary><BlueprintData value={row.parameter_values} /></details>}

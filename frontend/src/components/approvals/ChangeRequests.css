@@ -100,7 +100,7 @@
 .change-request-scrim {
   position: fixed;
   inset: 0;
-  z-index: var(--z-modal);
+  z-index: var(--z-sheet);
   display: flex;
   justify-content: flex-end;
   background: var(--scrim);

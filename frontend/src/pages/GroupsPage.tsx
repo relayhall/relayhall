@@ -4,6 +4,9 @@ import { Loader2, UsersRound } from 'lucide-react';
 import { authenticatedFetch } from '../utils/auth';
 import { readJson } from '../components/access/accessShared';
 import { useMyLenses } from '../hooks/useMyLenses';
+import { useMyPrincipal, usePrincipals } from '../hooks/usePrincipals';
+import { adminAudienceFrom } from '../config/adminNavigation';
+import { GroupStewardsPanel } from '../components/access/GroupStewardsPanel';
 import './AdministrationPages.css';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -35,8 +38,28 @@ interface GroupRow {
 
 type Load = { state: 'loading' } | { state: 'ready'; groups: GroupRow[] } | { state: 'failed'; message: string };
 
+/**
+ * THE GROUP ROLES PANEL'S OWN GATE (card 94e78d19, slice ADM-S3; design 3.2
+ * and 5.1 rule 7), moved with the panel from the Access manager unchanged: the
+ * read rides `principals:read`, as `GET /groups` does, and root reaches
+ * everything; appoint and remove are offered to root only, as the server
+ * allows (`GroupStewardsPanel` takes `isRoot`).
+ */
+export function groupRolesVisible(rootSession: boolean, scopes: string[] | null | undefined): boolean {
+  return rootSession
+    || (Array.isArray(scopes) && (scopes.includes('principals:read') || scopes.includes('principals:admin')));
+}
+
 export const GroupsPage: React.FC = () => {
   const { lenses } = useMyLenses();
+  const { me, scopes, settingsSurfaces, loading: identityLoading } = useMyPrincipal();
+  const { principals } = usePrincipals();
+  const rootSession = adminAudienceFrom({ me, scopes, settingsSurfaces }, false).canManage;
+  const showGroupRoles = !identityLoading && groupRolesVisible(rootSession, scopes);
+  const surface = useCallback((kind: 'notice' | 'error', message: string) => {
+    if (kind === 'notice') { setNotice(message); setError(null); }
+    else { setError(message); setNotice(null); }
+  }, []);
   const [load, setLoad] = useState<Load>({ state: 'loading' });
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -93,9 +116,8 @@ export const GroupsPage: React.FC = () => {
           <div className="admin-page-empty">
             <p><strong>No groups yet.</strong></p>
             <p>
-              Start from the <Link to="/directory">Directory</Link>: using a directory group creates a board group that
-              follows the directory&apos;s membership. Local groups are created under{' '}
-              <Link to="/settings/access-manager">Advanced</Link>.
+              Start from the <Link to="/admin/directory">Directory</Link>: using a directory group creates a board group that
+              follows the directory&apos;s membership.
             </p>
           </div>
         )}
@@ -145,6 +167,8 @@ export const GroupsPage: React.FC = () => {
           </table>
         )}
       </section>
+
+      {showGroupRoles && <GroupStewardsPanel isRoot={rootSession} principals={principals} surface={surface} />}
     </div>
   );
 };

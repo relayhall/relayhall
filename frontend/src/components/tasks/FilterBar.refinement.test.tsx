@@ -19,9 +19,15 @@ import { useState } from 'react';
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { FilterBar, type TaskFilters } from './FilterBar';
 import type { PhaseFilterOption, PhaseFilterProject } from './phaseFilterScope';
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 
 const RELAYHALL_ID = '11111111-1111-4111-8111-111111111111';
 const SHOP_ID = '22222222-2222-4222-8222-222222222222';

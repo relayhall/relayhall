@@ -102,18 +102,18 @@ CONTROLS = [
     # The proxy's write branch consults the default: a write rule labelled
     # view (unloadable, so only a bypassed rule) admits an Account with no entry.
     ('the proxy write path admits the default', PROXY,
-     '          ? pluginAccountHasExplicitGrant(plugin!.config,account,capability)\n',
-     '          ? (pluginAccountHasExplicitGrant(plugin!.config,account,capability) || pluginAccountCan(plugin!.config,account,capability))\n',
+     '          ? pluginAccountHasExplicitGrant(plugin!.config,account,capability,entries)\n',
+     '          ? (pluginAccountHasExplicitGrant(plugin!.config,account,capability,entries) || pluginAccountCan(plugin!.config,account,capability,entries))\n',
      {P_DEFAULT}),
     # The registry's write description consults view (default or explicit).
     ('the write description admits the default', CONTRACT,
-     '        !pluginAccountHasExplicitGrant(config, accountId, rule.capability)) continue;\n',
-     '        !(pluginAccountHasExplicitGrant(config, accountId, rule.capability) || pluginAccountCan(config, accountId))) continue;\n',
+     '        !pluginAccountHasExplicitGrant(config, accountId, rule.capability, entries)) continue;\n',
+     '        !(pluginAccountHasExplicitGrant(config, accountId, rule.capability, entries) || pluginAccountCan(config, accountId))) continue;\n',
      {U_NO_WRITE, L_DESCRIBE, R_VIEW_MANAGE, R_ROOT, R_NEXT, U_ROOT}),
     # The settings filter applies the default to a non-view entry.
     ('the settings filter applies the default to a non-view entry', ROUTES,
-     '      ? (entry.settings ?? []).filter(setting => pluginAccountCan(plugin.config, account, setting.capability))\n',
-     "      ? (entry.settings ?? []).filter(setting => pluginAccountCan(plugin.config, account, plugin.config.access?.default?.length ? 'view' : setting.capability))\n",
+     '      ? (entry.settings ?? []).filter(setting => pluginAccountCan(plugin.config, account, setting.capability, entries))\n',
+     "      ? (entry.settings ?? []).filter(setting => pluginAccountCan(plugin.config, account, plugin.config.access?.default?.length ? 'view' : setting.capability, entries))\n",
      {L_SETTINGS}),
     # Load validation accepts any array as a default: the array-shaped
     # malformed rows load, and the installation that must refuse is listed.
@@ -129,15 +129,15 @@ CONTROLS = [
      {U_USE_TIME}),
     # The Account guard goes: a request with no active Account gets the default.
     ('the default reaches a request without an Account', CONTRACT,
-     '  if (!accountId) return false;\n  if (pluginAccountHasExplicitGrant(config, accountId, capability)) return true;\n',
-     '  if (pluginAccountHasExplicitGrant(config, accountId, capability)) return true;\n',
+     '  if (!accountId) return false;\n  if (pluginAccountHasExplicitGrant(config, accountId, capability, entries)) return true;\n',
+     '  if (pluginAccountHasExplicitGrant(config, accountId, capability, entries)) return true;\n',
      {U_NO_ACCOUNT, L_INACTIVE}),
     # Card bedf50cc: the per-entry readOnly flag consults view (default or
     # explicit): an Account holding only view is told it can change an entry
     # whose write rule needs a capability it does not hold.
     ('the settings read-only flag admits the default', CONTRACT,
-     '    if (pluginAccountHasExplicitGrant(config, accountId, rule.capability)) return false;\n',
-     '    if (pluginAccountHasExplicitGrant(config, accountId, rule.capability) || pluginAccountCan(config, accountId)) return false;\n',
+     '    if (pluginAccountHasExplicitGrant(config, accountId, rule.capability, entries)) return false;\n',
+     '    if (pluginAccountHasExplicitGrant(config, accountId, rule.capability, entries) || pluginAccountCan(config, accountId)) return false;\n',
      {S_VIEW_POST, S_PRECEDENCE, S_SCOPE, S_DEFAULT, R_PER_ENTRY, L_SETTINGS, L_READ_ONLY}),
 ]
 

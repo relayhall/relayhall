@@ -5,6 +5,7 @@ import { Button } from '../components/Button';
 import { Select } from '../components/ui/Select';
 import { PrincipalAvatar } from '../components/PrincipalAvatar';
 import { RoleSelectionExplanation } from '../components/access/RoleExplanation';
+import { RequestChangeDrawerButton } from '../components/approvals/RequestChangeDrawer';
 import {
   isRoleChangeTarget, roleChangeNotice, roleChangeRefusalReason, RoleChangeConfirmation,
   ROLE_CHANGE_STEP_UP_DESCRIPTION, sendRoleChange,
@@ -16,6 +17,8 @@ import type { Principal } from '../types/task';
 import { authenticatedFetch } from '../utils/auth';
 import { assignableBy, mayChangeRoles } from '../utils/administratorSession';
 import { formatDateTime } from '../utils/dateFormat';
+// E802 item 3: scopes wear the product's scope chip (.axm-scope), owned here.
+import './AccessManagerPage.css';
 import './IdentityDetailPage.css';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -26,7 +29,7 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
  * Read-only facts first — kind, role, status, the connectors under it and
  * their credentials with scopes, the grants and Warrants it holds, and the
  * last audit rows about it or by it — then, for an administrator, the role
- * change as an action on the identity itself. The Access manager's Roles panel
+ * change as an action on the identity itself. The Roles section of Identities
  * stays the bulk view; both doors call the same act (`roleChange.tsx`).
  *
  * EVERY FACT IS A ROUTE THAT ALREADY EXISTS. There is no single-identity read
@@ -41,7 +44,7 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
  * What the routes do not carry, the page does not invent: a principal's
  * creation time and a service's declared purpose are not in the public
  * principal shape, and authority that reaches it through a Group or a profile
- * is the Access manager's inventory, not a grant row of its own.
+ * is the Access review inventory, not a grant row of its own.
  */
 
 type Read<T> =
@@ -165,7 +168,7 @@ const CredentialList: React.FC<{ read: Read<CredentialRow[]>; empty: string; lab
           <span className={`idd-state${credential.revokedAt ? ' idd-state--off' : ''}`}>{credentialState(credential)}</span>
           {credential.lastUsedAt && <span className="idd-muted">last used {when(credential.lastUsedAt)}</span>}
           <ul className="idd-scopes" aria-label={`Scopes of ${credential.keyId}`}>
-            {credential.scopes.map((scope) => <li key={scope} className="idd-scope">{scope}</li>)}
+            {credential.scopes.map((scope) => <li key={scope} className="axm-scope idd-scope">{scope}</li>)}
           </ul>
         </li>
       ))}
@@ -334,6 +337,15 @@ export const IdentityDetailPage: React.FC<{
       <header className="idd-header">
         <PrincipalAvatar principal={principal} size="md" showLabel={false} />
         <h1 ref={heading} tabIndex={-1}>{principal.handle}</h1>
+        <RequestChangeDrawerButton
+          target={{
+            kind: 'identity',
+            principalId: principal.id,
+            principalHandle: principal.handle,
+            principalKind: principal.kind,
+            principals: directory,
+          }}
+        />
       </header>
 
       <section className="idd-section" aria-labelledby="idd-facts-heading">
@@ -387,7 +399,7 @@ export const IdentityDetailPage: React.FC<{
           <p className="idd-muted">
             Changing a role is an administrator-session act: it can never grant more than you hold, it is
             audited with the before and after roles, and it takes effect on the identity&rsquo;s next
-            request. Every Account&rsquo;s role is also on the Access manager&rsquo;s Roles section.
+            request. Every Account&rsquo;s role is also on the Roles section of Identities.
           </p>
         )}
       </section>
@@ -429,7 +441,7 @@ export const IdentityDetailPage: React.FC<{
         )}
         <p className="idd-muted">
           Direct grant rows only. Authority that reaches this identity through a Group or an access profile is
-          on the Access manager&rsquo;s granted-access inventory.
+          on the granted-access inventory of Access review.
         </p>
       </section>
 

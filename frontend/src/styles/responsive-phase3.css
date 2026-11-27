@@ -20,10 +20,6 @@
 
 /* Mobile: stats 6 compact in single row */
 @media (max-width: 767px) {
-  .dashboard-page {
-    padding: var(--space-4);
-    gap: var(--space-5);
-  }
   .dashboard-stats-grid {
     grid-template-columns: repeat(6, 1fr);
     gap: var(--space-1);
@@ -285,22 +281,15 @@
     margin: 0 !important;
   }
 
-  /* Project Detail Modal */
+  /* Project detail overlay */
   .project-detail-overlay {
     padding: 0;
-  }
-  .project-detail-modal {
-    width: 100% !important;
-    max-height: 100% !important;
-    height: 100%;
-    border-radius: 0;
   }
   .modal-overlay,
 .create-project-modal-modal-overlay {
     z-index: 10000 !important; /* Above sidebar on all mobile browsers */
   }
-  .project-detail-header,
-.project-detail-modal-project-detail-header {
+  .project-detail-header {
     padding-top: calc(var(--space-6) + 12px); /* Extra breathing room on mobile */
   }
 

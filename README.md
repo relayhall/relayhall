@@ -189,6 +189,10 @@ always written in full. See [docs/terminology.md](docs/terminology.md).
 - Git
 - 2 GB RAM and one CPU core for a small installation
 
+On Windows, run the install inside WSL2 (or clone with Git configured for LF
+line endings). The repository pins LF in `.gitattributes`, so a clone made with
+`core.autocrlf=true` still checks `setup.sh` and the entrypoints out as LF.
+
 ### Install
 
 ```bash
@@ -410,10 +414,11 @@ Give each client its own narrow credential. The CLI ships in the repository at
 put `cli/` on your `PATH` to call it as `relayhall`. Point it at your
 deployment with `--api http://<host>:<backend-port>` or the
 `RELAYHALL_API_URL` environment variable (default `http://localhost:3001`),
-then authenticate once with `relayhall login` — the token is cached at
-`~/.config/relayhall/token.json` (override the directory with
-`RELAYHALL_CONFIG_DIR`) and picked up automatically; `--token` and
-`RELAYHALL_TOKEN` take precedence over the cache.
+then authenticate once with `relayhall login` (it asks for the password at a
+terminal prompt; the CLI never reads one from the environment) — the token is
+cached at `~/.config/relayhall/token.json`, readable by you only (override the
+directory with `RELAYHALL_CONFIG_DIR`), and picked up automatically; `--token`
+and `RELAYHALL_TOKEN` take precedence over the cache.
 
 A new connection's one-time pack also carries a short bootstrap prompt for a
 fresh session, and `relayhall connection-skill install --harness claude-code`

@@ -30,12 +30,30 @@
 //
 // Redirects are never followed (§4.2): a 3xx is a policy refusal, because
 // following one would dial an address no set-time or dial-time check ever saw.
+//
+// ── TRUST: THE DEFAULT STORE, OR EXACTLY ONE PINNED CERTIFICATE ──
+//
+// A dial trusts Node's default trust store, unless its Service row is pinned
+// (the D1 container-profile design, choice C5, owner ruling E500; migration
+// 175; KnowledgeEndpointTrust.ts). A pinned dial trusts exactly the one
+// certificate the row records: `ca` is that PEM and nothing else, the hostname
+// check against its SAN stays on, the presented certificate's sha256 must equal
+// the pinned one, `agent: false` reuses no socket or session, and the
+// certificate's validity dates are checked before anything is dialed. The trust
+// comes from the row through `options.trust`; nothing here reads it from the
+// environment.
 
 import https from 'https';
 import dns from 'dns';
 import net from 'net';
+import tls from 'tls';
+import crypto from 'crypto';
 import type { LookupAddress } from 'dns';
+import type { PeerCertificate } from 'tls';
 import { classifyAddress, normalizeAddress, validateKnowledgeEndpoint } from './KnowledgeSourcePolicy';
+import { certificateCurrent, type KnowledgeDialTrust } from './KnowledgeEndpointTrust';
+
+export type { KnowledgeDialTrust } from './KnowledgeEndpointTrust';
 
 /**
  * Unwrap the IPv4-MAPPED form for PEER COMPARISON ONLY.
@@ -87,10 +105,17 @@ export type KnowledgeDialResult = KnowledgeDialSuccess | KnowledgeDialRefusal;
 
 export interface KnowledgeDialOptions {
   url: string;
-  method?: 'GET' | 'POST';
+  method?: 'GET' | 'POST' | 'PUT';
   /** Core-authored request body (a knowledge query). Never caller bytes verbatim. */
   body?: string;
   headers?: Record<string, string>;
+  /**
+   * Read the bounded response body on HTTP 429 instead of collapsing immediately
+   * to `rate-limited`. Used by the write door (DD-5 §3.3), where 429 distinguishes
+   * `daily_cap`, `staging_full`, and `daily_bytes`. Default false preserves read
+   * fan-out behaviour byte-for-byte.
+   */
+  readBodyOn429?: boolean;
   /** §4.2 `knowledge_allowed_networks`. Empty ⇒ public addresses only. */
   allowedNetworks: readonly string[];
   /** Per-source deadline; candidate C supplies the ruled 500..8000 range. */
@@ -103,13 +128,21 @@ export interface KnowledgeDialOptions {
    * production configuration BY CONSTRUCTION: no environment variable, no
    * descriptor field and no database column feeds it — the only way to supply
    * one is for a caller to pass this option, and the guard below refuses that
-   * outside `NODE_ENV=test`. The production dial path therefore leaves `ca`
-   * undefined, which is Node's DEFAULT TRUST STORE. Both halves of D7's drill
-   * live in `__tests__/kw1KnowledgeOutboundPolicy.test.ts`: remove the anchor
-   * and the fixture dial fails; census the tree and no production file passes
-   * this option.
+   * outside `NODE_ENV=test`. A production dial leaves `ca` undefined (Node's
+   * DEFAULT TRUST STORE) unless its Service row is pinned (`trust` below), and
+   * a pinned dial ignores this seam: its `ca` is the pinned certificate alone.
+   * The D7(a) drill lives in `__tests__/kw1KnowledgeOutboundPolicy.test.ts`:
+   * remove the anchor and the fixture dial fails; census the tree and no
+   * production file passes this option; and the pinned path accepts exactly
+   * one certificate.
    */
   trustAnchors?: string | string[];
+  /**
+   * The trust of the Service row being dialed (migration 175), from
+   * `KnowledgeEndpointTrust.dialTrustFor(row)`. Absent or `default`: Node's
+   * default trust store. `pinned`: exactly the row's one certificate.
+   */
+  trust?: KnowledgeDialTrust;
   /**
    * §4.2's core→source channel authentication, mutual-TLS form: the client
    * identity core presents to the source. Supplied by
@@ -129,6 +162,57 @@ const refusal = (failure: KnowledgeDialFailure, reason: string, retryAfterSecond
   reason,
   ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
 });
+
+/** The error a pinned dial's identity check raises for a certificate that is not the pinned one. */
+const PINNED_CERTIFICATE_MISMATCH = 'pinned-certificate-mismatch';
+
+/** The one certificate a pinned dial trusts, checked before anything is dialed. */
+interface PinnedAnchor { pem: string; sha256: string }
+
+/**
+ * Read the pinned trust of a row: the PEM must be one readable certificate
+ * whose sha256 is the recorded fingerprint, and today must lie inside its
+ * validity dates. Anything else refuses the dial before a socket opens.
+ */
+function pinnedAnchorFor(trust: Extract<KnowledgeDialTrust, { mode: 'pinned' }>):
+  { ok: true; anchor: PinnedAnchor } | { ok: false; reason: string } {
+  if (typeof trust.certificatePem !== 'string' || typeof trust.certificateSha256 !== 'string'
+    || !/^[0-9a-f]{64}$/.test(trust.certificateSha256)) {
+    return { ok: false, reason: 'pinned-certificate-missing' };
+  }
+  let x509: crypto.X509Certificate;
+  try {
+    x509 = new crypto.X509Certificate(trust.certificatePem);
+  } catch {
+    return { ok: false, reason: 'pinned-certificate-invalid' };
+  }
+  if (crypto.createHash('sha256').update(x509.raw).digest('hex') !== trust.certificateSha256) {
+    return { ok: false, reason: 'pinned-certificate-invalid' };
+  }
+  if (!certificateCurrent({ notBefore: new Date(x509.validFrom), notAfter: new Date(x509.validTo) })) {
+    return { ok: false, reason: 'pinned-certificate-outside-validity' };
+  }
+  return { ok: true, anchor: { pem: x509.toString(), sha256: trust.certificateSha256 } };
+}
+
+/**
+ * The TLS options of a pinned dial: the one certificate as the only anchor,
+ * no shared agent, and an identity check that keeps the hostname check and
+ * then demands the pinned fingerprint.
+ */
+function pinnedTlsOptions(anchor: PinnedAnchor): https.RequestOptions {
+  return {
+    ca: [anchor.pem],
+    agent: false,
+    checkServerIdentity: (hostname: string, certificate: PeerCertificate): Error | undefined => {
+      const nameMismatch = tls.checkServerIdentity(hostname, certificate);
+      if (nameMismatch) return nameMismatch;
+      const presented = certificate.raw ? crypto.createHash('sha256').update(certificate.raw).digest('hex') : '';
+      if (presented !== anchor.sha256) return new Error(PINNED_CERTIFICATE_MISMATCH);
+      return undefined;
+    },
+  };
+}
 
 /**
  * Resolve a host and validate EVERY record. Returns the validated set, or a
@@ -178,7 +262,55 @@ export async function resolveAndValidate(
  * Dial a knowledge source under the full §4.2 policy. Every refusal is a
  * core-authored token; nothing the source wrote is ever part of one.
  */
-export async function dialKnowledgeSource(options: KnowledgeDialOptions): Promise<KnowledgeDialResult> {
+export interface KnowledgeStreamDialOptions {
+  url: string;
+  method?: 'PUT';
+  /** Raw caller byte stream for `PUT /knowledge-writes/documents/propose` (DD-5 §3.1). */
+  stream: NodeJS.ReadableStream;
+  /** Declared `Content-Length` (`1..16777216`), verified on the fly. */
+  declaredLength: number;
+  /** Declared `X-RH-Document-Sha256` (lowercase 64-hex), verified on the fly. */
+  expectedSha256: string;
+  headers?: Record<string, string>;
+  allowedNetworks: readonly string[];
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+  readBodyOn429?: boolean;
+  /**
+   * TEST-ONLY seam (D7(a)): forwarded only from test options, refused outside NODE_ENV=test.
+   */
+  trustAnchors?: string | string[];
+  trust?: KnowledgeDialTrust;
+  clientCertificate?: { certificate: string; privateKey: string };
+}
+
+export type KnowledgeStreamDialInputFailure = {
+  ok: false;
+  failure: 'input';
+  reason: 'length_mismatch' | 'digest_mismatch' | 'client_aborted';
+  streamedBytes: number;
+  computedSha256?: string;
+};
+
+export type KnowledgeStreamDialResult =
+  | (KnowledgeDialSuccess & { streamedBytes: number; computedSha256: string })
+  | (KnowledgeDialRefusal & { streamedBytes?: number; computedSha256?: string })
+  | KnowledgeStreamDialInputFailure;
+
+/** Default streaming upload timeout matching `frontend/nginx.conf` (300 s, DD-5 §3.4). */
+export const KNOWLEDGE_STREAM_DIAL_DEFAULT_TIMEOUT_MS = 300_000;
+
+type InternalDialOptions = KnowledgeDialOptions & {
+  streamInput?: {
+    stream: NodeJS.ReadableStream;
+    declaredLength: number;
+    expectedSha256: string;
+  };
+};
+
+async function dialKnowledgeSourceCore(
+  options: InternalDialOptions,
+): Promise<KnowledgeDialResult | KnowledgeStreamDialResult> {
   if (options.trustAnchors !== undefined && process.env.NODE_ENV !== 'test') {
     // D7(a): the seam exists for the hostile fixture and nothing else.
     throw new Error('KnowledgeDialClient: trustAnchors is a test-only seam and is refused outside NODE_ENV=test');
@@ -193,18 +325,48 @@ export async function dialKnowledgeSource(options: KnowledgeDialOptions): Promis
     return refusal('refusedByPolicy', 'endpoint-policy-refused');
   }
 
+  // A pinned row's certificate is read and its validity dates checked BEFORE
+  // anything is resolved or dialed. A pinned row never falls back to the
+  // default store: a missing, unreadable or expired pin refuses the dial.
+  let pinned: PinnedAnchor | null = null;
+  if (options.trust?.mode === 'pinned') {
+    const anchor = pinnedAnchorFor(options.trust);
+    if (!anchor.ok) return refusal('refusedByPolicy', anchor.reason);
+    pinned = anchor.anchor;
+  }
+
   const resolved = await resolveAndValidate(url.hostname, options.allowedNetworks);
   if (!('addresses' in resolved)) return resolved;
   const validatedSet = new Set(resolved.addresses.map((a) => a.address));
 
-  const timeoutMs = options.timeoutMs ?? KNOWLEDGE_DIAL_DEFAULT_TIMEOUT_MS;
+  const streamInput = options.streamInput;
+  const timeoutMs = options.timeoutMs ?? (streamInput ? KNOWLEDGE_STREAM_DIAL_DEFAULT_TIMEOUT_MS : KNOWLEDGE_DIAL_DEFAULT_TIMEOUT_MS);
   const maxBytes = options.maxResponseBytes ?? KNOWLEDGE_DIAL_MAX_RESPONSE_BYTES;
 
-  return new Promise<KnowledgeDialResult>((resolve) => {
+  return new Promise<KnowledgeDialResult | KnowledgeStreamDialResult>((resolve) => {
     let settled = false;
-    const settle = (result: KnowledgeDialResult) => {
+    let responseReceived = false;
+    let pumpingStopped = false;
+    let streamEnded = false;
+    let streamedBytes = 0;
+    let computedSha256 = '';
+    let pendingChunk: Buffer | null = null;
+    const hasher = streamInput ? crypto.createHash('sha256') : null;
+
+    const cleanupStream = () => {
+      if (!streamInput) return;
+      pumpingStopped = true;
+      streamInput.stream.removeListener('data', onData);
+      streamInput.stream.removeListener('end', onEnd);
+      streamInput.stream.removeListener('error', onStreamError);
+      streamInput.stream.removeListener('aborted', onStreamAborted);
+      streamInput.stream.removeListener('close', onStreamClose);
+    };
+
+    const settle = (result: KnowledgeDialResult | KnowledgeStreamDialResult) => {
       if (settled) return;
       settled = true;
+      cleanupStream();
       resolve(result);
     };
 
@@ -214,7 +376,7 @@ export async function dialKnowledgeSource(options: KnowledgeDialOptions): Promis
         hostname: url.hostname,
         port: url.port || 443,
         path: `${url.pathname}${url.search}`,
-        method: options.method ?? 'GET',
+        method: options.method ?? (streamInput ? 'PUT' : 'GET'),
         headers: options.headers ?? {},
         // SNI names a HOST, not an address: sending an IP literal as a server
         // name is invalid and makes identity verification fail for a reason
@@ -234,12 +396,22 @@ export async function dialKnowledgeSource(options: KnowledgeDialOptions): Promis
           const first = resolved.addresses[0];
           callback(null, first.address, first.family);
         }) as unknown as typeof dns.lookup,
-        ...(options.trustAnchors !== undefined ? { ca: options.trustAnchors } : {}),
+        // TEST-ONLY seam (D7(a)): never for a pinned row, whose `ca` is its pin.
+        ...(pinned === null && options.trustAnchors !== undefined ? { ca: options.trustAnchors } : {}),
+        // The pinned trust dial: exactly one certificate (see the header).
+        ...(pinned !== null ? pinnedTlsOptions(pinned) : {}),
         ...(options.clientCertificate !== undefined
           ? { cert: options.clientCertificate.certificate, key: options.clientCertificate.privateKey }
           : {}),
       },
       (response) => {
+        responseReceived = true;
+        cleanupStream();
+        if (streamInput && !streamEnded && typeof (streamInput.stream as { resume?: () => void }).resume === 'function') {
+          streamInput.stream.on('error', () => undefined);
+          (streamInput.stream as { resume: () => void }).resume();
+        }
+
         const status = response.statusCode ?? 0;
         // §4.2: redirects are NOT followed. Following one would dial an
         // address neither the set-time nor the dial-time check ever saw.
@@ -249,7 +421,7 @@ export async function dialKnowledgeSource(options: KnowledgeDialOptions): Promis
           settle(refusal('refusedByPolicy', 'redirect-not-followed'));
           return;
         }
-        if (status === 429) {
+        if (status === 429 && !options.readBodyOn429) {
           const header = response.headers['retry-after'];
           const raw = Array.isArray(header) ? header[0] : header;
           const parsed = raw !== undefined && /^[0-9]{1,6}$/.test(raw.trim()) ? Number(raw.trim()) : undefined;
@@ -272,17 +444,33 @@ export async function dialKnowledgeSource(options: KnowledgeDialOptions): Promis
           chunks.push(chunk);
         });
         response.on('end', () => {
-          settle({
+          const base: KnowledgeDialSuccess = {
             ok: true,
             status,
             headers: response.headers,
             body: Buffer.concat(chunks).toString('utf8'),
             peerAddress: peerAddressForComparison(response.socket?.remoteAddress ?? '') ?? '',
-          });
+          };
+          settle(streamInput ? { ...base, streamedBytes, computedSha256 } : base);
         });
         response.on('error', () => settle(refusal('transport', 'response-stream-failed')));
       },
     );
+
+    let pumpingStarted = false;
+    const startPumping = () => {
+      if (pumpingStarted || settled || pumpingStopped || responseReceived || !streamInput) return;
+      pumpingStarted = true;
+      streamInput.stream.on('data', onData);
+      streamInput.stream.on('end', onEnd);
+      if (typeof (streamInput.stream as { resume?: () => void }).resume === 'function') {
+        (streamInput.stream as { resume: () => void }).resume();
+      }
+      const readableState = streamInput.stream as { readableEnded?: boolean; readableLength?: number };
+      if (readableState.readableEnded && (readableState.readableLength ?? 0) === 0) {
+        onEnd();
+      }
+    };
 
     request.on('socket', (socket) => {
       const check = () => {
@@ -293,9 +481,18 @@ export async function dialKnowledgeSource(options: KnowledgeDialOptions): Promis
           socket.destroy();
           request.destroy();
           settle(refusal('refusedByPolicy', 'peer-not-in-validated-set'));
+          return;
+        }
+        if (streamInput) {
+          const tlsSocket = socket as typeof socket & { encrypted?: boolean; _secureEstablished?: boolean };
+          if (tlsSocket.encrypted && !tlsSocket._secureEstablished) {
+            tlsSocket.once('secureConnect', startPumping);
+          } else {
+            startPumping();
+          }
         }
       };
-      if (socket.remoteAddress) check();
+      if (socket.remoteAddress && !socket.connecting) check();
       else socket.once('connect', check);
     });
 
@@ -303,9 +500,135 @@ export async function dialKnowledgeSource(options: KnowledgeDialOptions): Promis
       request.destroy();
       settle(refusal('timedOut', 'per-source-deadline'));
     });
-    request.on('error', () => settle(refusal('transport', 'connect-failed')));
+    request.on('error', (error: Error) => {
+      if (streamInput && responseReceived) return;
+      settle(refusal('transport',
+        error?.message === PINNED_CERTIFICATE_MISMATCH ? PINNED_CERTIFICATE_MISMATCH : 'connect-failed'));
+    });
+
+    const onData = (chunk: Buffer | string) => {
+      if (!streamInput || settled || pumpingStopped) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) return;
+
+      const nextTotal = streamedBytes + buf.length;
+      if (nextTotal > streamInput.declaredLength) {
+        streamedBytes = nextTotal;
+        pendingChunk = null;
+        request.destroy();
+        if (typeof (streamInput.stream as { pause?: () => void }).pause === 'function') {
+          (streamInput.stream as { pause: () => void }).pause();
+        }
+        settle({ ok: false, failure: 'input', reason: 'length_mismatch', streamedBytes });
+        return;
+      }
+
+      if (pendingChunk !== null) {
+        const toWrite = pendingChunk;
+        pendingChunk = null;
+        const canContinue = request.write(toWrite);
+        if (!canContinue && typeof (streamInput.stream as { pause?: () => void }).pause === 'function') {
+          (streamInput.stream as { pause: () => void }).pause();
+          request.once('drain', () => {
+            if (!settled && !pumpingStopped && typeof (streamInput.stream as { resume?: () => void }).resume === 'function') {
+              (streamInput.stream as { resume: () => void }).resume();
+            }
+          });
+        }
+      }
+
+      streamedBytes = nextTotal;
+      hasher!.update(buf);
+      pendingChunk = buf;
+    };
+
+    const onEnd = () => {
+      if (streamEnded) return;
+      streamEnded = true;
+      if (!streamInput || settled || pumpingStopped || responseReceived) return;
+      if (streamedBytes !== streamInput.declaredLength) {
+        pendingChunk = null;
+        request.destroy();
+        settle({ ok: false, failure: 'input', reason: 'length_mismatch', streamedBytes });
+        return;
+      }
+      computedSha256 = hasher!.digest('hex');
+      if (computedSha256 !== streamInput.expectedSha256) {
+        pendingChunk = null;
+        request.destroy();
+        settle({ ok: false, failure: 'input', reason: 'digest_mismatch', streamedBytes, computedSha256 });
+        return;
+      }
+      const finalChunk = pendingChunk;
+      pendingChunk = null;
+      if (finalChunk !== null) request.write(finalChunk);
+      request.end();
+    };
+
+    const onStreamError = () => {
+      if (settled || pumpingStopped || responseReceived) return;
+      pendingChunk = null;
+      request.destroy();
+      settle({ ok: false, failure: 'input', reason: 'client_aborted', streamedBytes });
+    };
+
+    const onStreamAborted = () => {
+      if (settled || pumpingStopped || responseReceived) return;
+      pendingChunk = null;
+      request.destroy();
+      settle({ ok: false, failure: 'input', reason: 'client_aborted', streamedBytes });
+    };
+
+    const onStreamClose = () => {
+      if (streamEnded || settled || pumpingStopped || responseReceived) return;
+      const incoming = streamInput?.stream as { complete?: boolean; readableEnded?: boolean } | undefined;
+      if (incoming?.complete === true || incoming?.readableEnded === true) return;
+      pendingChunk = null;
+      request.destroy();
+      settle({ ok: false, failure: 'input', reason: 'client_aborted', streamedBytes });
+    };
+
+    if (streamInput) {
+      const incoming = streamInput.stream as { aborted?: boolean; errored?: unknown; pause?: () => void };
+      if (incoming.aborted || incoming.errored) {
+        request.destroy();
+        settle({ ok: false, failure: 'input', reason: 'client_aborted', streamedBytes: 0 });
+        return;
+      }
+      if (typeof incoming.pause === 'function') {
+        incoming.pause();
+      }
+      streamInput.stream.on('error', onStreamError);
+      streamInput.stream.on('aborted', onStreamAborted);
+      streamInput.stream.on('close', onStreamClose);
+      request.flushHeaders();
+      return;
+    }
 
     if (options.body !== undefined) request.write(options.body);
     request.end();
   });
+}
+
+export async function dialKnowledgeSource(options: KnowledgeDialOptions): Promise<KnowledgeDialResult> {
+  return await dialKnowledgeSourceCore(options) as KnowledgeDialResult;
+}
+
+/**
+ * Stream a document upload to a knowledge source under the full §4.2 outbound
+ * policy (DD-5 §3.1, §3.3). Counts bytes and computes SHA-256 on the fly while
+ * holding at most one stream chunk in memory (zero disk files, zero full-body
+ * buffers), aborts immediately at `declaredLength + 1` bytes, and aborts before
+ * flushing the final chunk if total length or SHA-256 disagrees with the
+ * caller's declared headers.
+ */
+export async function dialKnowledgeSourceStream(
+  options: KnowledgeStreamDialOptions,
+): Promise<KnowledgeStreamDialResult> {
+  const { stream, declaredLength, expectedSha256, ...rest } = options;
+  return await dialKnowledgeSourceCore({
+    ...rest,
+    method: options.method ?? 'PUT',
+    streamInput: { stream, declaredLength, expectedSha256 },
+  }) as KnowledgeStreamDialResult;
 }

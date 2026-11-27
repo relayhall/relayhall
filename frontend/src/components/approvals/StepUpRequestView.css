@@ -1,0 +1,11 @@
+/* W95: one request shown in full before a grace or batch approval (StepUpRequestView.tsx). */
+.stepup-request { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border-default); border-radius: var(--radius-md); color: var(--text-primary); background: var(--bg-elevated); font-size: var(--text-sm); }
+.stepup-request-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-1) var(--space-3); margin: 0; }
+.stepup-request-facts dt { color: var(--text-secondary); }
+.stepup-request-facts dd { margin: 0; overflow-wrap: anywhere; }
+.stepup-request-flag { display: flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--status-danger); border-radius: var(--radius-md); color: var(--text-error); background: var(--status-danger-soft); }
+.stepup-request-diff { width: 100%; border-collapse: collapse; font-size: var(--text-xs); }
+.stepup-request-diff caption { margin-bottom: var(--space-1); color: var(--text-secondary); text-align: left; }
+.stepup-request-diff th, .stepup-request-diff td { padding: var(--space-1) var(--space-2); border-top: 1px solid var(--border-default); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.stepup-request-rules { margin: 0; padding-left: var(--space-4); }
+.stepup-request-expiry { margin: 0; color: var(--text-secondary); }

@@ -603,7 +603,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
             className={`filter-ownership-toggle ${filters.mine ? 'filter-ownership-toggle--active' : ''}`}
             icon={<UserCheck size={16} />}
             ariaPressed={Boolean(filters.mine)}
-            title="Only tasks assigned to me"
+            title="My work: tasks of you, your Connectors and your Agents (Assignee, account owner, creator, Shepherd or Verifier)"
             onClick={() => setOwnership({ mine: !filters.mine })}
           >
             Mine

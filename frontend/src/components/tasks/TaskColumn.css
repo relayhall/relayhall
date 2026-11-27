@@ -2,10 +2,13 @@
 @import '../../styles/variables.css';
 
 .task-column {
+  --column-accent: var(--text-secondary);
+  --column-tint: var(--overlay-weak);
   display: flex;
   flex-direction: column;
   background: var(--overlay-weak);
-  border: 2px solid var(--border-subtle);
+  border: 1px solid color-mix(in srgb, var(--column-accent) 42%, var(--border-subtle));
+  border-top: 3px solid var(--column-accent);
   border-radius: var(--radius-lg);
   backdrop-filter: blur(var(--glass-blur));
   isolation: isolate;
@@ -16,13 +19,35 @@
   min-height: 0;
 }
 
-/* Colored borders per column status */
-.task-column[data-status="ideas"] { border-color: var(--accent-color); }
-.task-column[data-status="todo"] { border-color: var(--status-info); }
-.task-column[data-status="in-progress"] { border-color: var(--status-success); }
-.task-column[data-status="stuck"] { border-color: var(--status-warning-strong); }
-.task-column[data-status="completed"] { border-color: var(--status-success); }
-.task-column[data-status="archived"] { border-color: var(--border-default); }
+/* 7-status column frames via Layer-3 component tokens (E938) */
+.task-column[data-status="ideas"] {
+  --column-accent: var(--status-ideas);
+  --column-tint: var(--status-ideas-soft);
+}
+.task-column[data-status="todo"] {
+  --column-accent: var(--status-todo);
+  --column-tint: var(--status-todo-soft);
+}
+.task-column[data-status="in-progress"] {
+  --column-accent: var(--status-in-progress);
+  --column-tint: var(--status-in-progress-soft);
+}
+.task-column[data-status="review"] {
+  --column-accent: var(--status-review);
+  --column-tint: var(--status-review-soft);
+}
+.task-column[data-status="stuck"] {
+  --column-accent: var(--status-danger);
+  --column-tint: var(--status-danger-soft);
+}
+.task-column[data-status="completed"] {
+  --column-accent: var(--status-success);
+  --column-tint: var(--status-success-soft);
+}
+.task-column[data-status="archived"] {
+  --column-accent: var(--status-archived);
+  --column-tint: var(--status-archived-soft);
+}
 
 /* Expanded Column - flex with min-width, fills available width */
 .task-column-expanded {
@@ -77,7 +102,8 @@
 /* Column Header */
 .task-column-header {
   padding: var(--space-3) var(--space-4);
-  border-bottom: 1px solid var(--border-subtle);
+  background: var(--column-tint);
+  border-bottom: 1px solid color-mix(in srgb, var(--column-accent) 32%, var(--border-subtle));
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -134,10 +160,11 @@
   flex-direction: column;
 }
 
-/* Column Count Badge */
+/* Column Count Badge — opaque elevated ground keeps status ink >= 4.5:1 across all 3 Themes */
 .task-column-count {
-  background: var(--accent-color);
-  color: var(--text-on-fill);
+  background: var(--bg-elevated);
+  border: 1px solid var(--column-accent);
+  color: var(--column-accent);
   font-size: var(--text-xs);
   font-weight: var(--font-bold);
   padding: 2px 8px;

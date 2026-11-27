@@ -18,6 +18,7 @@ import { telemetryEventExpiry } from '../utils/telemetryRetention';
 import { ConflictFault, ForbiddenFault, InvalidRequestFault, NotFoundFault } from '../utils/httpErrors';
 import { exactFields, reviewDigest } from '../utils/nativeReview';
 import { feedEventService, feedActorFields } from './FeedEventService';
+import { auditService, type AuditActor } from './AuditService';
 import { CORRELATION_ID_RE } from '../utils/telemetryEnvelopeValidator';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -400,6 +401,118 @@ export class NativeExecutionService {
     const finished=await client.query(`UPDATE task_native_generations SET state='finished' WHERE ${JOINT_FINISH_OPEN}`,[latest.id,execution.hard_deadline]);
     if(finished.rowCount!==1) throw new ConflictFault('Original joint finish deadline exhausted');
   }
+  async quarantineImportWithClient(
+    client: PoolClient,
+    taskId: string,
+    body: unknown,
+    actorPrincipalId: string | null,
+    dryRun: boolean,
+    options?: { decisionLedger?: Record<string, unknown>; auditActor?: AuditActor },
+  ) {
+    validateLegacyNativeImport(body);
+    const b = body as any;
+    if (b.deploymentId !== this.deployment() || b.taskId !== taskId) {
+      throw new InvalidRequestFault('Exact deployment and Task required');
+    }
+    const taskRow = (await client.query('SELECT id FROM tasks WHERE id = $1 FOR UPDATE', [uuid(taskId)])).rows[0];
+    if (!taskRow) throw new NotFoundFault('Task not found');
+    const digest = reviewDigest(b);
+    if (dryRun) {
+      if (options?.decisionLedger) {
+        await auditService.record(
+          {
+            action: 'task.native_quarantine.dry_run',
+            actor: options.auditActor ?? { principalId: actorPrincipalId ?? undefined, handle: 'decider', authMethod: 'session' },
+            resourceType: 'task',
+            resourceId: taskId,
+            metadata: {
+              taskId,
+              deploymentId: b.deploymentId,
+              storeId: b.storeId,
+              snapshotSha256: b.snapshotSha256,
+              manifestSha256: digest,
+              dryRun: true,
+              decisionLedger: options.decisionLedger,
+            },
+          },
+          client,
+        );
+      }
+      return {
+        schemaVersion: 1,
+        valid: true,
+        manifestSha256: digest,
+        cutoverAuthorized: false,
+        artifactPresenceVerified: false,
+        backendIngestionVerified: false,
+      };
+    }
+    const prior = (
+      await client.query(
+        'SELECT * FROM task_native_import_quarantine WHERE deployment_id=$1 AND store_id=$2 AND task_id=$3',
+        [b.deploymentId, b.storeId, taskId],
+      )
+    ).rows[0];
+    if (prior) {
+      if (prior.manifest_digest !== digest) throw new ConflictFault('Quarantine snapshot differs');
+      if (options?.decisionLedger) {
+        await auditService.record(
+          {
+            action: 'task.native_quarantine',
+            actor: options.auditActor ?? { principalId: actorPrincipalId ?? undefined, handle: 'decider', authMethod: 'session' },
+            resourceType: 'task',
+            resourceId: taskId,
+            metadata: {
+              taskId,
+              quarantineId: prior.id,
+              deploymentId: b.deploymentId,
+              storeId: b.storeId,
+              snapshotSha256: b.snapshotSha256,
+              manifestSha256: digest,
+              dryRun: false,
+              decisionLedger: options.decisionLedger,
+            },
+          },
+          client,
+        );
+      }
+      return { id: prior.id, manifestSha256: digest, cutoverAuthorized: false };
+    }
+    const row = (
+      await client.query(
+        `INSERT INTO task_native_import_quarantine(deployment_id,store_id,task_id,snapshot_digest,manifest_digest,manifest,imported_by) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+        [b.deploymentId, b.storeId, taskId, b.snapshotSha256, digest, JSON.stringify(b), actorPrincipalId],
+      )
+    ).rows[0];
+    if (options?.decisionLedger) {
+      await auditService.record(
+        {
+          action: 'task.native_quarantine',
+          actor: options.auditActor ?? { principalId: actorPrincipalId ?? undefined, handle: 'decider', authMethod: 'session' },
+          resourceType: 'task',
+          resourceId: taskId,
+          metadata: {
+            taskId,
+            quarantineId: row.id,
+            deploymentId: b.deploymentId,
+            storeId: b.storeId,
+            snapshotSha256: b.snapshotSha256,
+            manifestSha256: digest,
+            dryRun: false,
+            decisionLedger: options.decisionLedger,
+          },
+        },
+        client,
+      );
+    }
+    return {
+      id: row.id,
+      manifestSha256: digest,
+      cutoverAuthorized: false,
+      artifactPresenceVerified: false,
+      backendIngestionVerified: false,
+    };
+  }
   async quarantineImport(taskId:string,body:unknown,actor:TaskActor,dryRun:boolean) {
     validateLegacyNativeImport(body);const b=body as any;
     if(b.deploymentId!==this.deployment()||b.taskId!==taskId) throw new InvalidRequestFault('Exact deployment and Task required');
@@ -407,12 +520,7 @@ export class NativeExecutionService {
       await this.task(client,taskId,actor);
       const actors=await taskAuthoritySnapshot(client,actor,taskId);
       if(!actors||actors.some(x=>!x.scopes?.includes('root'))) throw new ForbiddenFault('Current privileged owner session required');
-      const digest=reviewDigest(b);
-      if(dryRun) return {schemaVersion:1,valid:true,manifestSha256:digest,cutoverAuthorized:false,artifactPresenceVerified:false,backendIngestionVerified:false};
-      const prior=(await client.query('SELECT * FROM task_native_import_quarantine WHERE deployment_id=$1 AND store_id=$2 AND task_id=$3',[b.deploymentId,b.storeId,taskId])).rows[0];
-      if(prior) {if(prior.manifest_digest!==digest) throw new ConflictFault('Quarantine snapshot differs');return {id:prior.id,manifestSha256:digest,cutoverAuthorized:false};}
-      const row=(await client.query(`INSERT INTO task_native_import_quarantine(deployment_id,store_id,task_id,snapshot_digest,manifest_digest,manifest,imported_by) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,[b.deploymentId,b.storeId,taskId,b.snapshotSha256,digest,JSON.stringify(b),actor.principalId])).rows[0];
-      return {id:row.id,manifestSha256:digest,cutoverAuthorized:false,artifactPresenceVerified:false,backendIngestionVerified:false};
+      return this.quarantineImportWithClient(client,taskId,b,actor.principalId ?? null,dryRun);
     });
   }
   async readQuarantine(taskId:string,id:string,actor:TaskActor) {

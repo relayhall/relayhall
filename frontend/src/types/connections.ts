@@ -575,6 +575,14 @@ export function kindLabelForDescription(description: string | null | undefined):
   return templateForDescription(description)?.label ?? 'Connector';
 }
 
+export function isOauthConnection(connection: Pick<Connection, 'connectorOrigin' | 'service'>): boolean {
+  return connection.connectorOrigin === 'oauth' || connection.service?.runtimeMode === 'oauth';
+}
+
+export function kindLabelForConnection(connection: Pick<Connection, 'connectorOrigin' | 'service'>): string {
+  return isOauthConnection(connection) ? 'OAuth client' : kindLabelForDescription(connection.service.description);
+}
+
 /** Which bootstrap tabs a transport class admits, and why the others do not. */
 export const MCP_TABS: BootstrapTab[] = ['claudeCode', 'codex', 'generic'];
 
@@ -628,6 +636,9 @@ export interface ConnectionCredential {
   keyId: string | null;
   label: string | null;
   scopes: string[];
+  narrowedScopes?: string[];
+  effectiveScopes?: string[];
+  scopeSource?: 'account-role' | 'credential';
   transport: string;
   createdAt: string | null;
   expiresAt: string | null;
@@ -637,6 +648,8 @@ export interface ConnectionCredential {
   revealCount: number;
   revealable: boolean;
   state: 'live' | 'graced' | 'replaced' | 'expired' | 'revoked';
+  /** CLI step-up design C15: when this Connector credential was enabled as a CLI hand-off requester, else null. */
+  cliHandoffRequesterAt?: string | null;
 }
 
 export interface ConnectionAgent {
@@ -651,7 +664,20 @@ export interface ConnectionAgent {
   credentials: ConnectionCredential[];
 }
 
+export interface ConnectionObjectCap {
+  mode: 'parent' | 'none' | 'projects' | 'custom';
+  rules: Array<{
+    resourceType: string;
+    selectorForm: string;
+    selectorIds: string[];
+    verbs: string[];
+  }>;
+  projectIds: string[];
+}
+
 export interface Connection {
+  connectorOrigin?: 'registry' | 'oauth';
+  objectCap?: ConnectionObjectCap;
   ownerControl?: boolean;
   principalId: string;
   handle: string;

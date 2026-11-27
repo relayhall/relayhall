@@ -1,40 +1,53 @@
 {
-  "name": "claw-hello",
-  "version": "1.0.0",
-  "description": "A minimal example RelayHall plugin",
-
+  "schema_version": "rh.plugin/1",
+  "name": "example-plugin",
+  "version": "2.0.0",
+  "description": "The reference plugin for the RelayHall plugin host contract v1: per-Account notes behind the core's assertion",
   "docker": {
-    "image": "claw-hello",
+    "image": "example-plugin",
     "build": ".",
-    "ports": {
-      "3020": "3020"
-    },
+    "ports": {},
     "environment": {
       "NODE_ENV": "production",
-      "PORT": "3020"
-    },
-    "networks": ["relayhall_network"]
+      "PORT": "3020",
+      "DATA_DIR": "/data"
+    }
   },
-
   "api": {
-    "base_path": "/api/plugins/hello",
+    "base_path": "/plugins/example-plugin",
     "internal_port": 3020,
     "health": "/health",
     "endpoints": [
-      {
-        "method": "GET",
-        "path": "/",
-        "description": "Returns a greeting"
-      }
+      { "method": "GET", "path": "/notes", "description": "The calling Account's notes and its effective greeting" },
+      { "method": "GET", "path": "/notes/{id}", "description": "One of the calling Account's notes" },
+      { "method": "POST", "path": "/notes", "description": "Add a note for the calling Account (capability generate)" }
+    ],
+    "allow": [
+      { "path": "/", "methods": ["GET", "HEAD"], "capability": "view" },
+      { "path": "/notes", "methods": ["POST"], "match": "exact", "capability": "generate" }
     ]
   },
-
   "ui": {
-    "sidebar": {
-      "label": "Hello",
-      "icon": "👋",
-      "order": 100
-    },
-    "iframe_path": "/plugins/hello/"
+    "enabled": true,
+    "sidebar": [
+      { "label": "Example plugin", "icon": "box", "path": "/example-plugin" }
+    ],
+    "routes": [
+      { "path": "/example-plugin", "proxy_to": "/ui" }
+    ],
+    "embedding": "proxy",
+    "settings_schema": [
+      { "key": "greeting", "label": "Greeting", "help": "Shown above the notes.", "type": "string",
+        "scope": "account_overridable", "default": "Hello", "max_length": 80 },
+      { "key": "note-limit", "label": "Notes shown", "help": "How many of the newest notes the plugin returns.", "type": "integer",
+        "scope": "deployment", "deliver": "backend", "default": 20, "min": 1, "max": 100 }
+    ]
+  },
+  "license": "MIT",
+  "relayhall": {
+    "api_version": 1,
+    "trust": "installed",
+    "capabilities": [],
+    "min_version": "1.0.0-beta.60"
   }
 }

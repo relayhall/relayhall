@@ -504,7 +504,7 @@ export const CreateIdentityWizard: React.FC<CreateIdentityWizardProps> = ({
                 under a basename ('/dashboard/' in production), so a root-absolute
                 anchor lands on a 404 in every deployment that is not served
                 from the site root. */}
-            <Link className="conn-linkbtn" to="/settings/principals">Open Identities</Link>
+            <Link className="conn-linkbtn" to="/admin/identities">Open Identities</Link>
             {' · '}
             <Link className="conn-linkbtn" to="/settings/connections">My connections</Link>
           </p>

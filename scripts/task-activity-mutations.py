@@ -15,6 +15,13 @@ Task activity is decided in three places:
                                        across a board update; the board reads and the
                                        card shows activity only for In Progress, and
                                        only what the read said
+  frontend/src/hooks/useTaskAgentWrites.ts, frontend/src/components/tasks/TaskAgentWriteLine.tsx,
+  frontend/src/components/dashboard/ActiveWorkPreview.tsx
+                                       contract v2 (card 3f14b57a): the agent-write
+                                       line the board card, the Map tile and the
+                                       working list show in place of the heartbeat
+                                       badge, which stays on Task details (owner
+                                       answer Q2 A)
 
 Each control below edits literal anchors of ONE of those places in a disposable
 copy of the tree and runs the suites that guard it:
@@ -23,6 +30,9 @@ copy of the tree and runs the suites that guard it:
   frontend  frontend/src/hooks/useTaskActivity.test.tsx
             frontend/src/components/tasks/TaskActivityBadge.test.tsx
             frontend/src/pages/TasksPage.activity.test.tsx
+            frontend/src/hooks/useTaskAgentWrites.test.tsx
+            frontend/src/components/tasks/TaskAgentWriteLine.test.tsx
+            frontend/src/components/dashboard/ActiveWorkPreview.test.tsx
 
 The controls are the regressions the card forbids: another Task's activity
 returned to a reader who may not read it; an absent observation presented as
@@ -31,7 +41,16 @@ card inferring liveness from the lifecycle status; a hidden tab still polling;
 an older read overwriting a newer one. The follow-ups of card 30d198df add five:
 a board update emptying every badge; the board reading cards outside In
 Progress; a card outside In Progress showing a badge; clock skew refusing the
-whole batch; a row kept across a set change losing its own deadline.
+whole batch; a row kept across a set change losing its own deadline. Card
+3f14b57a (contract v2 on the four surfaces) re-anchors the card and board
+controls on the agent-write line, which replaced the heartbeat badge on the
+card (the hidden-tab control now declares the hook's own test, since Task
+details is where the heartbeat is still read), and adds ten: the label
+rendered as markup; an active write that never expires; an omitted Task shown
+as "none"; colour as the only signal; a hidden page still reading agent
+writes; no skew tolerance; a failed read keeping the earlier answer; the
+working list ignoring the write time; no nine-minute divider; the Map slot
+keeping the old name-only words.
 
 Each run gets one of three verdicts:
   RED           every test ran, exactly the declared tests failed, each at an
@@ -71,12 +90,18 @@ FRONTEND_SUITES = [
     'src/hooks/useTaskActivity.test.tsx',
     'src/components/tasks/TaskActivityBadge.test.tsx',
     'src/pages/TasksPage.activity.test.tsx',
+    'src/hooks/useTaskAgentWrites.test.tsx',
+    'src/components/tasks/TaskAgentWriteLine.test.tsx',
+    'src/components/dashboard/ActiveWorkPreview.test.tsx',
 ]
 ROUTE = 'backend/src/routes/tasks.ts'
 SERVICE = 'backend/src/services/TelemetryService.ts'
 HOOK = 'frontend/src/hooks/useTaskActivity.ts'
 CARD = 'frontend/src/components/tasks/TaskCard.tsx'
 PAGE = 'frontend/src/pages/TasksPage.tsx'
+WRITES = 'frontend/src/hooks/useTaskAgentWrites.ts'
+LINE = 'frontend/src/components/tasks/TaskAgentWriteLine.tsx'
+WORKLIST = 'frontend/src/components/dashboard/ActiveWorkPreview.tsx'
 
 # The declared tests, by their full names.
 ATTRIBUTION = 'task activity attribution uses current server-owned assignment '
@@ -102,6 +127,24 @@ OUTSIDE = {f'a {status} card shows no activity badge and takes no activity style
            for status in ('ideas', 'todo', 'review', 'stuck', 'completed', 'archived')}
 SKEW = 'a receivedAt up to 5 s after observedAt is clock skew: accepted at age zero, never extra lifetime'
 KEPT_DEADLINE = 'a kept row keeps its own deadline across a set change and still turns stale'
+# Card 3f14b57a: contract v2 on the card, the Map slot and the working list.
+OMITTED_CARD = 'a Task the read said nothing about shows no line on its card, not "No agent write recorded"'
+MAP_OUTSIDE = 'a Map tile outside In Progress, or with nothing read, has no agent slot'
+HOSTILE = 'a markup-shaped label is rendered as text, never as markup or a link'
+EXPIRY = 'an active write turns stale at nine minutes with no refresh, on the monotonic clock'
+RENEW = 'reading the same write again cannot renew its lifetime'
+OMITTED_HOOK = 'an omitted id gets no row: never "none", and never an earlier answer'
+WORKLIST_NAME = 'Currently working on, by agent write (contract v2) '
+OMITTED_LIST = WORKLIST_NAME + 'a Task the answer omitted shows no line and sorts after what was answered'
+NON_COLOUR = "the state is said by the words and by the dot's form, never by colour alone"
+HIDDEN_WRITES = 'a hidden page makes no agent-writes request until it is visible again, and shows nothing meanwhile'
+HIDDEN_WRITES_BOARD = 'a hidden tab makes no agent-writes request until it is visible again'
+SKEW_WRITES = 'a write up to 5 s after observedAt is clock skew: age zero, never extra lifetime'
+FAILED_WRITES = 'the fixed 503 shows nothing and the loop carries on'
+ORDER = WORKLIST_NAME + 'freshest agent write first, with the writer named on each row'
+DIVIDER = WORKLIST_NAME + 'a divider sits at nine minutes, between the fresh writes and the rest'
+MAP_SLOT = "the Map slot says the same words with a dot, and the tile's opener is named with them"
+MAP_QUIET = 'the Map slot turns grey with a hollow ring when no agent wrote in nine minutes'
 
 # (name, suite kind, [(file, anchor, replacement)], the exact set of tests that must fail)
 CONTROLS = [
@@ -123,12 +166,15 @@ CONTROLS = [
        "        ORDER BY f.task_id,")],
      {REASSIGNED}),
     # (4) The board card infers liveness from the lifecycle status when the read
-    # said nothing.
+    # said nothing. Re-anchored by card 3f14b57a on the agent-write line, which
+    # replaced the heartbeat badge on the card (owner answer Q2 A); the line's
+    # own "nothing read, nothing shown" test is red with it.
     ('the card infers activity from the lifecycle status', 'frontend',
-     [(CARD, '          <TaskActivityBadge activity={taskActivity} />\n',
-       "          <TaskActivityBadge activity={taskActivity ?? (task.status === 'in-progress' ? { state: 'active', receivedAt: null } : undefined)} />\n")],
-     {CARD_LIFECYCLE}),
-    # (5) A hidden tab still reads.
+     [(CARD, '          <TaskAgentWriteLine write={agentWrite} />\n',
+       "          <TaskAgentWriteLine write={agentWrite ?? (task.status === 'in-progress' ? { state: 'active', at: new Date().toISOString(), by: null, ageAtRead: 0, readAt: performance.now() } : undefined)} />\n")],
+     {CARD_LIFECYCLE, OMITTED_CARD}),
+    # (5) A hidden tab still reads. The board reads agent writes since card
+    # 3f14b57a, so the declared test is the hook's own (Task details reads it).
     ('a hidden tab still reads activity', 'frontend',
      [(HOOK, '      if (disposed || document.hidden || ids.length === 0) return;\n',
        '      if (disposed || ids.length === 0) return;\n')],
@@ -156,7 +202,7 @@ CONTROLS = [
     # (9) Card 30d198df (2): a card outside In Progress shows a badge.
     ('a card outside In Progress shows a badge', 'frontend',
      [(CARD, '  const activityShown = activityApplies(task);\n', '  const activityShown = true;\n')],
-     OUTSIDE),
+     OUTSIDE | {MAP_OUTSIDE}),
     # (10) Card 30d198df (5): no skew tolerance, so a database clock a little
     # ahead of the API clock refuses the whole batch.
     ('clock skew refuses the whole batch', 'frontend',
@@ -168,6 +214,58 @@ CONTROLS = [
     ('a kept row loses its deadline', 'frontend',
      [(HOOK, '    if (kept.size > 0 && !document.hidden) publish(kept);\n', '')],
      {KEPT_DEADLINE}),
+    # Card 3f14b57a (contract v2 on the four surfaces).
+    # (12) The server's label is rendered as markup.
+    ('the label is rendered as markup', 'frontend',
+     [(LINE, "            {words.label !== null ? <>{' · '}<span className=\"task-agent-write-label\">{words.label}</span></> : null}\n",
+       "            {words.label !== null ? <>{' · '}<span className=\"task-agent-write-label\" dangerouslySetInnerHTML={{ __html: words.label }} /></> : null}\n")],
+     {HOSTILE}),
+    # (13) An active write never turns stale on the client.
+    ('an active write never expires', 'frontend',
+     [(WRITES, "    row.state === 'active' && row.freshUntil !== undefined && row.freshUntil <= now ? { ...row, state: 'stale' as const } : row]));\n",
+       '    row]));\n')],
+     {EXPIRY, RENEW}),
+    # (14) A Task the answer omitted is shown as "none".
+    ('an omitted Task is shown as none', 'frontend',
+     [(WRITES, '    // "none", and never a value an earlier read returned.\n',
+       '    // "none", and never a value an earlier read returned.\n'
+       "    for (const id of batch) if (!seen.has(id)) result.set(id, { state: 'none', at: null, by: null });\n")],
+     {OMITTED_HOOK, OMITTED_LIST}),
+    # (15) The dot has one form in every state: colour is the only signal left
+    # beside the words.
+    ('colour is the only signal', 'frontend',
+     [(LINE, "      <span className={state === 'active' ? 'task-agent-write-dot task-agent-write-dot--filled' : 'task-agent-write-dot task-agent-write-dot--hollow'} aria-hidden=\"true\" />\n",
+       "      <span className={state === 'active' ? 'task-agent-write-dot task-agent-write-dot--filled' : 'task-agent-write-dot task-agent-write-dot--filled'} aria-hidden=\"true\" />\n")],
+     {NON_COLOUR}),
+    # (16) A hidden page still reads agent writes.
+    ('a hidden page still reads agent writes', 'frontend',
+     [(WRITES, '      if (disposed || document.hidden || scopeIds.length === 0) return;\n',
+       '      if (disposed || scopeIds.length === 0) return;\n')],
+     {HIDDEN_WRITES, HIDDEN_WRITES_BOARD}),
+    # (17) No skew tolerance on agent writes.
+    ('agent writes refuse clock skew', 'frontend',
+     [(WRITES, '          : !Number.isFinite(at) || at > observedAt + CLOCK_SKEW_TOLERANCE_MS || !validBy(row.by));\n',
+       '          : !Number.isFinite(at) || at > observedAt || !validBy(row.by));\n')],
+     {SKEW_WRITES}),
+    # (18) A failed read (the fixed 503) keeps showing the earlier answer.
+    ('a failed read keeps the earlier answer', 'frontend',
+     [(WRITES, '        if (!disposed && !document.hidden && current === generation) publish(new Map());\n',
+       '        if (!disposed && !document.hidden && current === generation) publish(new Map(shown));\n')],
+     {FAILED_WRITES}),
+    # (19) The working list keeps the server's order, not the write time.
+    ('the working list ignores the write time', 'frontend',
+     [(WORKLIST, '    .sort((a, b) => rank(a.write) - rank(b.write)\n',
+       '    .sort((a, b) => a.index - b.index || rank(a.write) - rank(b.write)\n')],
+     {ORDER, OMITTED_LIST}),
+    # (20) The working list has no nine-minute divider.
+    ('the working list has no divider', 'frontend',
+     [(WORKLIST, '  return { ordered: ordered.map(row => row.task), dividerAt: answered > 0 && firstQuiet >= 0 ? firstQuiet : null };\n',
+       '  return { ordered: ordered.map(row => row.task), dividerAt: null };\n')],
+     {DIVIDER}),
+    # (21) The Map slot keeps its old name-only words.
+    ('the Map slot shows only a name', 'frontend',
+     [(CARD, '              {mapWords.sentence}\n', '              {mapWrite.by?.label}\n')],
+     {MAP_SLOT, MAP_QUIET}),
 ]
 
 IGNORED = ('.git', 'graphify-out', 'node_modules', 'dist', 'coverage', '__pycache__', '.pytest_cache')

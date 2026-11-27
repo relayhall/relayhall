@@ -22,6 +22,8 @@ import { GrantError } from '../services/GrantService';
 import { projectStatsService } from '../services/ProjectStatsService';
 import { skillManager, SkillContractError } from '../services/SkillManager';
 import { pool } from '../db/connection';
+import { authorizationRepository } from '../services/AuthorizationRepository';
+import { scopesSatisfy } from '../utils/scopeMap';
 import { isStringTooLongError, sendStringTooLongError, sendApiError, requiredScopesDetail } from '../utils/apiErrors';
 import {
   projectResourceService,
@@ -29,6 +31,7 @@ import {
   ResourceKind,
 } from '../services/ProjectResourceService';
 import { projectAuthorization } from '../services/ProjectAuthorization';
+import { objectRoleService } from '../services/ObjectRoleService';
 import { charterService, CharterError } from '../services/CharterService';
 import { phaseService, PhaseError } from '../services/PhaseService';
 import { resolveBriefPhase, RESTRICTED_PHASE_NOTICE, type BriefPhase } from '../utils/briefPhase';
@@ -629,7 +632,22 @@ router.get('/:id/phases', async (req: Request, res: Response): Promise<void> => 
       includeArchived: req.query.includeArchived === 'true',
     });
     const phases = await filterReadablePhases(req as AuthRequest, listedPhases);
-    res.json({ success: true, phases });
+    // Card c3853d59 (E832): the server's hint for the dashboard's reorder
+    // controls, decided by the same predicate POST .../phases/reorder applies
+    // (phases:write, an active Project, write on every non-archived Phase).
+    // A hint only: the act itself re-decides inside its transaction. So a
+    // failed authority read never fails the list: the hint falls back to
+    // false (the controls are simply not offered), the failure is logged and
+    // its correlation id rides along as viewer.canReorderErrorId.
+    let canReorder = false;
+    let canReorderErrorId: string | null = null;
+    try {
+      canReorder = await callerMayReorderPhases(req as AuthRequest, id, listedPhases);
+    } catch (hintErr) {
+      canReorderErrorId = logCaughtFailure('[Projects API] The Phase reorder hint could not be decided; it falls back to false', hintErr);
+    }
+    const viewer = canReorderErrorId === null ? { canReorder } : { canReorder, canReorderErrorId };
+    res.json({ success: true, phases, viewer });
   } catch (err) {
     if (sendContractError(res, err)) return;
     if (err instanceof PhaseError) {
@@ -638,6 +656,68 @@ router.get('/:id/phases', async (req: Request, res: Response): Promise<void> => 
     }
     const errorId = logCaughtFailure('[Projects API] Error listing project phases', err);
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to list the project phases', undefined, { errorId });
+  }
+});
+
+/**
+ * Whether this caller may reorder the Project's Phases (card c3853d59): the
+ * route ceiling (phases:write), an active Project, and write on EVERY
+ * non-archived Phase through the shared repository predicate. `listed` is the
+ * service's unfiltered list, so a Phase the caller cannot read makes the
+ * answer false rather than being skipped.
+ */
+async function callerMayReorderPhases(req: AuthRequest, projectId: string, listed: Array<{ id: string; status: string }>): Promise<boolean> {
+  if (!scopesSatisfy(req.scopes, 'phases:write')) return false;
+  const project = await pool.query('SELECT status FROM projects WHERE id = $1', [projectId]);
+  if (project.rows.length === 0 || project.rows[0].status === 'archived') return false;
+  const active = listed.filter((phase) => phase.status !== 'archived').map((phase) => phase.id);
+  if (active.length === 0) return false;
+  const actor = req.authorizationActor ?? actorFromRequest(req);
+  const writable = await authorizationRepository.authorizedIds(actor, 'phase', active, 'write');
+  return active.every((phaseId) => writable.has(phaseId));
+}
+
+/**
+ * POST /api/projects/:id/phases/reorder — body { order: [every non-archived
+ * Phase id of the Project, first to last] } (card c3853d59, owner ruling E832).
+ *
+ * One atomic act per Project, so one drag on the dashboard never becomes N
+ * racing per-Phase PATCHes. The route ceiling is phases:write (scopeMap); the
+ * point stage proves Project READ, so an unreadable Project is concealed; the
+ * service then requires write on EVERY Phase it orders through the shared
+ * repository predicate, the same point authority PATCH /phases/{id} asks of
+ * one Phase, before it compares the set.
+ */
+router.post('/:id/phases/reorder', idempotent('phase.reorder'), async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (!checkQueryKeys(req, res, [])) return;
+    const unknownFields = Object.keys(req.body ?? {}).filter((key) => key !== 'order').sort();
+    if (unknownFields.length > 0) {
+      sendApiError(res, 400, 'UNKNOWN_FIELD', `Unknown fields: ${unknownFields.join(', ')} — the accepted field is: order`, undefined, { fields: unknownFields });
+      return;
+    }
+    const authReq = req as AuthRequest;
+    const actor = authReq.authorizationActor ?? actorFromRequest(authReq);
+    const result = await phaseService.reorder(
+      req.params.id,
+      (req.body ?? {}).order,
+      (phaseIds, client) => authorizationRepository.authorizedIds(actor, 'phase', phaseIds, 'write', client),
+      {
+        principalId: authReq.principal?.id ?? null,
+        handle: authReq.principal?.handle ?? authReq.userId ?? null,
+        authMethod: authReq.authMethod ?? 'unknown',
+        credentialId: authReq.credentialId ?? null,
+      },
+    );
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (sendContractError(res, err)) return;
+    if (err instanceof PhaseError) {
+      sendApiError(res, err.status, err.code, err.message, undefined, err.field ? { field: err.field } : undefined);
+      return;
+    }
+    const errorId = logCaughtFailure('[Projects API] Error reordering project phases', err);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to reorder the project phases', undefined, { errorId });
   }
 });
 
@@ -673,6 +753,11 @@ router.post('/:id/archive', async (req: Request, res: Response): Promise<void> =
       return;
     }
     const { id } = req.params;
+    const gate = await objectRoleService.requireProjectAdminOrOwner(req as AuthRequest, id, 'archive');
+    if (!gate.allowed) {
+      sendApiError(res, gate.status, gate.code, gate.message);
+      return;
+    }
     const project = await projectService.archive(id, ifMatchRevision(req));
 
     res.json({ success: true, project, message: 'Project archived successfully' });
@@ -704,6 +789,11 @@ router.post('/:id/unarchive', async (req: Request, res: Response): Promise<void>
       return;
     }
     const { id } = req.params;
+    const gate = await objectRoleService.requireProjectAdminOrOwner(req as AuthRequest, id, 'unarchive');
+    if (!gate.allowed) {
+      sendApiError(res, gate.status, gate.code, gate.message);
+      return;
+    }
     const project = await projectService.unarchive(id, ifMatchRevision(req));
 
     res.json({ success: true, project, message: 'Project restored from archive' });
@@ -1552,6 +1642,13 @@ router.patch('/:id', async (req: Request, res: Response): Promise<void> => {
     if (invalid) {
       sendApiError(res, 422, invalid.code, invalid.message);
       return;
+    }
+    if (name !== undefined) {
+      const gate = await objectRoleService.requireProjectAdminOrOwner(req as AuthRequest, id, 'rename');
+      if (!gate.allowed) {
+        sendApiError(res, gate.status, gate.code, gate.message);
+        return;
+      }
     }
 
     // Revision-bound (If-Match); the service enforces the archived gate

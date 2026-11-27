@@ -300,6 +300,8 @@ describe('(F) freshness and the existing fields', () => {
     expect(answer.metricsSources).toEqual({ truncated: false, sources: [] });
     // Card bedf50cc (E380, C7): two ungated members join every bridge answer,
     // availability and settings; every other field is unchanged.
-    expect(Object.keys(answer).sort()).toEqual(['availability', 'boardMetrics', 'metrics', 'metricsSources', 'observedAt', 'schemaVersion', 'sessions', 'settings']);
+    // Telemetry design v3 section 3.4 item 3 (E961): telemetryStats joins under the SAME telemetry.sessions
+    // capability (no third capability, C7); every other field is unchanged.
+    expect(Object.keys(answer).sort()).toEqual(['availability', 'boardMetrics', 'metrics', 'metricsSources', 'observedAt', 'schemaVersion', 'sessions', 'settings', 'telemetryStats']);
   });
 });

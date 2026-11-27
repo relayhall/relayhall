@@ -7,6 +7,7 @@ import type { AuthRequest } from '../middleware/auth';
 import { authorizedProjectTarget, filterAuthorizedResources } from '../middleware/sharedAuthorization';
 import { resolveTaskLifecycleRole } from '../utils/taskAutomationRole';
 import { normalizeTaskNotesWrite, sendTaskFieldRefusal } from '../utils/taskWriteFields';
+import { RequestFaultError } from '../utils/httpErrors';
 
 /**
  * Batch task updates: PATCH /tasks/batch (task 3c7da35b).
@@ -68,7 +69,9 @@ router.patch('/batch', validateBody(batchSchema), async (req: Request, res: Resp
       handle: authReq.userId || '',
       principalRole: authReq.principal?.role ?? null,
       sessionRole: authReq.sessionRole ?? null,
+      mainAccountRole: authReq.mainAccountRole ?? null,
     }),
+    authMethod: authReq.authMethod,
   };
 
   // Card 9c177e6a. `project` is a batch-updatable field, so this route is a
@@ -78,7 +81,7 @@ router.patch('/batch', validateBody(batchSchema), async (req: Request, res: Resp
   // rebuilding it per row would suggest the decision differs per row.
   const projectTarget = authorizedProjectTarget(authReq);
 
-  const results: Array<{ id: string; success: boolean; error?: string; errorId?: string }> = [];
+  const results: Array<{ id: string; success: boolean; error?: string; code?: string; errorId?: string }> = [];
   const existingTasks = (await Promise.all(ids.map((id) => taskManager.getTask(id))))
     .filter((task): task is NonNullable<typeof task> => Boolean(task));
   const authorizedTasks = await filterAuthorizedResources(
@@ -116,7 +119,10 @@ router.patch('/batch', validateBody(batchSchema), async (req: Request, res: Resp
       results.push(updated ? { id, success: true } : { id, success: false, error: 'TASK_NOT_FOUND' });
     } catch (err) {
       const errorId = logCaughtFailure('[Tasks API] Batch update failed for a task:', err);
-      results.push({ id, success: false, error: 'TASK_UPDATE_FAILED', errorId });
+      // Card RF-5: the archive check's refusal keeps its code on the row, so
+      // the standard block names the act (T11 archive, T15 restore).
+      const code = err instanceof RequestFaultError && err.code === 'TASK_ARCHIVE_FORBIDDEN' ? err.code : undefined;
+      results.push({ id, success: false, error: 'TASK_UPDATE_FAILED', ...(code ? { code } : {}), errorId });
     }
   }
   const succeeded = results.filter(r => r.success).length;

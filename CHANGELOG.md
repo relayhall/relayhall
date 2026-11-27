@@ -2,7 +2,2015 @@
 
 All notable changes to RelayHall.
 
+## [v1.0.0-beta.189] — 2026-11-28
+
+### Public Beta release cut: Core-only version-truth bump and catch-up changelog (E1095; zero migration)
+
+- Version truth and provenance parity (`backend/package.json`, `frontend/package.json`, `backend/package-lock.json`, `frontend/package-lock.json`, `DEPLOYMENT.md`, `docs/build-identity.md`): aligns Core package and lockfile root versions, build-identity fallback examples, and deployment provenance examples to `1.0.0-beta.189` (0 migrations; database schema stays at 187 migrations through `206_private_report_defaults.sql`).
+- `CHANGELOG.md` catch-up (`v1.0.0-beta.174` through `v1.0.0-beta.189`): documents RelayBrain knowledge gateway & vault/graph/memory follow-ups, the Blueprints visual builder/validation/delete suite, Permission Map v1.4 Slice 1, Approvals/Permissions/Proxy hardening, Connector & Telemetry performance optimizations, and Security/Docs updates since `v1.0.0-beta.173`.
+- MCP model-facing text unchanged from `v1.0.0-beta.188`: `142` MCP tools, `MODEL_FACING_TEXT_DIGEST` pinned.
+
+## [v1.0.0-beta.188] — 2026-11-28
+
+### Permission Map v1.4 Slice 1 and live Blueprint validation in the builder (E1084, E1077; zero migration)
+
+- Permission Map v1.4 Slice 1 (`backend/src/services/AccessMapService.ts`, `backend/src/routes/accessMap.ts`, `backend/src/openapi/accessMap.ts`, `backend/src/services/AccessExplorerService.ts`, `backend/src/utils/objectPageScope.ts`, `frontend/src/pages/AccessMapPage.tsx`, `frontend/src/components/accessMap/accessMapModel.ts`, `cli/relayhall_access_preview.py`, `docs/api.md`, `docs/mcp.md`; E1084): adds read-only, active-only relationship and authority exploration via `GET /api/access-map/neighbours`, `GET /api/access-map/why`, and root-session-only `GET /api/access-map/simulate` (running in `BEGIN TRANSACTION READ ONLY` with a per-caller concurrency cap), enforcing per-object page read scopes, concealment-safe pagination, and label-only non-navigable compartment subjects for Project owners. Adds CLI verbs `relayhall access map`, `why`, and `simulate`, plus 3 MCP tools (`relayhall_access_map_neighbours`, `relayhall_access_map_why`, `relayhall_access_map_simulate`), bringing the MCP tool count from `139` to `142`.
+- `BP-VALIDATE` builder UI (`frontend/src/pages/BlueprintBuilderPage.tsx`, `frontend/src/components/blueprints/BlueprintGateInspector.tsx`, `frontend/src/components/blueprints/BlueprintMap.tsx`, `frontend/src/components/blueprints/BlueprintTaskTile.tsx`; E1077): adds debounced live `POST /blueprints/validate` calls in `BlueprintBuilderPage` with indexed element error highlighting on the map, task tiles, and gate inspector.
+
+## [v1.0.0-beta.187] — 2026-11-27
+
+### Telemetry projection fast slice, Antigravity pre-2026-11-18 model fallback, and ChatGPT telemetry gap docs (E1089, E1090, E1050; zero migration)
+
+- Telemetry projection fast slice (`backend/src/services/TelemetryProjectionService.ts`, `backend/src/openapi/spec.ts`, `frontend/src/pages/StatsPage.tsx`, `frontend/src/pages/SessionsPage.tsx`, `frontend/src/utils/telemetryProjection.ts`; E1089 Part 1): merges `stats()` totals, `shortSplit`, and `effortMix` into one `summaryQuery` using `BIT_OR(effort_mask)`, computes `modelMix` and `modelMixByHarness` in one scan, skips `tally` CTE on `sessions()` `offset > 0` pages, bounds concurrent stats queries (`TELEMETRY_STATS_QUERY_CONCURRENCY`), and pauses frontend polling while the browser tab is hidden.
+- Antigravity model resolution fix (`cli/relayhall_connector_antigravity.py`, `cli/test_antigravity_collector.py`; E1090): resolves pre-2026-11-18 protobuf field-11 model enums (26-model table) and `lastModel` fallback in Antigravity transcript ingestion.
+- ChatGPT harness documentation (`docs/harness-support.md`; E1050): documents the ChatGPT desktop and web telemetry gap and what structured export/hook surfaces would be required.
+
+## [v1.0.0-beta.186] — 2026-11-27
+
+### Skills mobile layout and top-chrome clearance (E1028; zero migration)
+
+- Skills mobile layout fix (`frontend/src/pages/SkillsPage.css`, `frontend/src/components/objectPage/ObjectPageShell.css`, `frontend/src/components/Button.css`, `scripts/mobile-overflow-census.mjs`; E1028): fixes horizontal overflow, top chrome clearance, and link button underline styling on mobile viewports, verified by `mobileOverflow.geometry.test.ts`.
+
+## [v1.0.0-beta.185] — 2026-11-26
+
+### Blueprint delete API, safety guards, and accessible UI (E1026; zero migration)
+
+- Blueprint delete API and UI (`backend/src/routes/blueprints.ts`, `backend/src/services/BlueprintRegistryService.ts`, `backend/src/openapi/blueprints.ts`, `backend/src/utils/connectorHoldClassifier.ts`, `backend/src/utils/scopeMap.ts`, `frontend/src/components/blueprints/BlueprintDeleteDialog.tsx`, `frontend/src/components/blueprints/BlueprintTile.tsx`, `frontend/src/pages/BlueprintsPage.tsx`, `frontend/src/pages/BlueprintBuilderPage.tsx`, `scripts/blueprints-delete-mutations.py`; E1026): adds `DELETE /blueprints/{id}` with instantiation guards (`deleteBlockedReason`, `canDelete`), Connector hold classification, accessibility-tested confirmation dialog, and mutation drill coverage.
+
+## [v1.0.0-beta.184] — 2026-11-26
+
+### Blueprint provenance, author/publisher root separation, and review withdrawal fixes (`BP-FIX`, E1017, E1022, E1024; zero migration)
+
+- Blueprint lifecycle and provenance hardening (`backend/src/services/BlueprintRegistryService.ts`, `frontend/src/pages/BlueprintsPage.tsx`, `docs/blueprints/README.md`, `scripts/blueprints-lifecycle-mutations.py`): stamps `human-authored`, `agent-drafted`, or `imported` provenance server-side via recursive Principal lineage resolution, enforces root-account separation on `publish` actions, preserves `withdraw` and `BP-VALIDATE` behavior, and retires `BlueprintDraftEditor`.
+
+## [v1.0.0-beta.183] — 2026-11-26
+
+### Blueprint validation core, 10 Blueprint MCP tools, and 3 CLI verbs (`BP-VALIDATE`; zero migration)
+
+- `BP-VALIDATE` core (`backend/src/routes/blueprints.ts`, `backend/src/utils/blueprintDocument.ts`, `backend/src/openapi/blueprints.ts`, `backend/src/mcp/registry.ts`, `cli/relayhall_blueprints.py`, `docs/api.md`, `docs/mcp.md`): adds zero-DB `POST /blueprints/validate` with indexed element error codes, adds 10 Blueprint MCP tools (`relayhall_blueprint_validate`, `relayhall_blueprint_create`, `relayhall_blueprint_version_create`, `relayhall_blueprint_draft_edit`, `relayhall_blueprint_capture`, `relayhall_blueprint_import`, `relayhall_blueprint_export`, `relayhall_blueprint_submit`, `relayhall_blueprint_withdraw`, `relayhall_blueprint_ledger`) bringing MCP tools from `129` to `139`, and adds CLI verbs `relayhall blueprint validate`, `edit`, and `ledger`.
+
+## [v1.0.0-beta.182] — 2026-11-26
+
+### Blueprint use-side workflow map, Must fill badges, and tile thumbnails (`BP-USE`, E1017, E1022; zero migration)
+
+- Use-side Blueprint map and thumbnails (`frontend/src/components/blueprints/BlueprintUse.tsx`, `frontend/src/components/blueprints/blueprintUseModel.ts`, `frontend/src/components/blueprints/BlueprintMapThumbnail.tsx`, `frontend/src/components/blueprints/BlueprintTile.tsx`, `frontend/src/components/blueprints/BlueprintParameters.tsx`): adds the interactive use-side workflow map, **Must fill** parameter badges, preview overlays, and mini map thumbnails on Blueprint tiles.
+
+## [v1.0.0-beta.181] — 2026-11-26
+
+### Blueprint human gates, arm Shepherd locks, and target/Reports settings (`BP-GATES`, E1017, E1022; zero migration)
+
+- Blueprint gates and settings (`frontend/src/components/blueprints/BlueprintGateInspector.tsx`, `frontend/src/components/blueprints/BlueprintReportsEditor.tsx`, `frontend/src/components/blueprints/BlueprintMap.tsx`, `frontend/src/pages/BlueprintBuilderPage.tsx`): adds pure-frontend human gate inspection, deterministic Arm/Report key reconciliation, `gate.decider` arm Shepherd locking, and target/Reports configuration in the builder.
+
+## [v1.0.0-beta.180] — 2026-11-26
+
+### Blueprint three-mark parameter wiring, pickers, and references panel (`BP-MARKS`, E1017, E1022; zero migration)
+
+- Blueprint parameter marks (`frontend/src/components/blueprints/blueprintMarks.ts`, `frontend/src/components/blueprints/FieldMarkAdornment.tsx`, `frontend/src/components/blueprints/BlueprintReferencesPanel.tsx`, `frontend/src/components/tasks/TaskForm.tsx`): adds the three-mark parameterization model, inline field adornments and pickers, and the Blueprint references panel.
+
+## [v1.0.0-beta.179] — 2026-11-26
+
+### BlueprintMap and BlueprintBuilderPage canvas (`BP-MAP`, E1017, E1022; zero migration)
+
+- Blueprint builder canvas and map (`frontend/src/components/blueprints/BlueprintMap.tsx`, `frontend/src/components/blueprints/BlueprintTaskTile.tsx`, `frontend/src/components/blueprints/blueprintToMapGraph.ts`, `frontend/src/pages/BlueprintBuilderPage.tsx`, `frontend/src/components/map/useMapCanvasControls.ts`, `frontend/src/components/map/useMapMeasurements.ts`): adds the visual `BlueprintBuilderPage` canvas, `BlueprintMap` node/edge layout, scoped implicit-gate edges, and shared map canvas measurement hooks.
+
+## [v1.0.0-beta.178] — 2026-11-26
+
+### Shared TaskForm and People section extraction (`BP-FORM`, E1017, E1022; zero migration)
+
+- Shared `TaskForm` (`frontend/src/components/tasks/TaskForm.tsx`, `frontend/src/hooks/useTaskFormOptions.ts`, `frontend/src/pages/TaskCreatePage.tsx`, `frontend/src/components/tasks/AccessVehiclePicker.tsx`, `frontend/src/components/tasks/ExecutionProfileEditor.tsx`): extracts the shared `TaskForm` and People section for reuse across task creation and Blueprint authoring, resolving inbox warrants in one `useTaskFormOptions` call and resetting stale service options.
+
+## [v1.0.0-beta.177] — 2026-11-25
+
+### Reports follow Projects amendment (`l52`) and private Report default migration (E1006, E1014, W146; migration 206)
+
+- `l52` Reports project-read amendment (`backend/src/services/AuthorizationService.ts`, `backend/src/migrations/206_private_report_defaults.sql`, `docs/authorization.md`, `scripts/project-task-inheritance-mutations.py`; card a4ee4a62): removes the visibility label conjunct from Project-attached Report reads so a Project reader reads every Report of the Project (`private` labels still close Reports with no Project, and restricted-link guards still apply on every delegated link). Adds additive migration `206_private_report_defaults.sql` (`relayhall_private_report_default` trigger and `reports.visibility DEFAULT 'private'`, bringing Core to 187 migrations).
+
+## [v1.0.0-beta.176] — 2026-11-25
+
+### Unified timeline and event stream follow-up fixes (E394 Slice A leftovers; zero migration)
+
+- Event feed and timeline alignment (`backend/src/routes/phases.ts`, `backend/src/routes/tasks.ts`, `backend/src/services/ChangeRequestService.ts`, `backend/src/services/FeedEventService.ts`, `backend/src/services/PhaseService.ts`, `backend/src/services/TaskAccessService.ts`, `backend/src/services/taskAnalyzer.ts`): resolves Slice A review follow-ups across phase/task access writers, feed event emission, and notifications timeline contract tests.
+
+## [v1.0.0-beta.175] — 2026-11-25
+
+### Claude Code OTLP http/protobuf export, W142 narrow detach controls, and full-tier CI repair (`TEL-2`, `W142`, `P1`; zero migration)
+
+- `TEL-2` `http/protobuf` OTLP relay (`cli/relayhall_connector_relay.py`, `cli/test_connector_relay.py`, `docs/connector-onboarding.md`): switches Claude Code OTel exporter configuration to `http/protobuf`.
+- `W142` knowledge repository detach leftovers (`backend/src/services/KnowledgeRepositoryChangeTargets.ts`, `backend/src/__tests__/knowledgeRepositoriesLive.test.ts`, `scripts/knowledge-repository-mutations.py`): completes narrow detach and self-decision lift controls.
+- Full-tier CI and test repairs (`.github/workflows/ci-full.yml`, `backend/src/__tests__/notificationActionsOrder.test.ts`, `backend/src/__tests__/taskReportAcceptanceLive.test.ts`, `backend/src/__tests__/c6OAuthAuthorizationServer.test.ts`): repairs action-items ordering tests, report-link lock race checks, and `l37` workflow/DNS checks.
+
+## [v1.0.0-beta.174] — 2026-11-24
+
+### Proxy address-pin precedence over service name (`TRUSTED_PROXY_IPS` / `TRUSTED_PROXY_HOSTS`; zero migration)
+
+- Proxy pin precedence (`backend/src/middleware/loginRateLimit.ts`, `.env.example`, `DEPLOYMENT.md`, `scripts/trust-proxy-address-mutations.py`): pins and documents `TRUSTED_PROXY_IPS` precedence over `TRUSTED_PROXY_HOSTS` service-name resolution in login rate-limiting.
+
+## [v1.0.0-beta.173] — 2026-11-24
+
+### Every Connector in the chain bounds its Agent's Project Reports, a plain IPv4 proxy pin matches the mapped peer, Report reads without JIT (cards a4ee4a62, da3419ee; no migration)
+
+- `l46` every intermediate Connector bounds its Agent's Project Reports (`backend/src/services/AuthorizationService.ts`; card a4ee4a62): the bound-Task Report arm bounded a bound Agent by its root Account only, so an Agent minted under a narrower Connector read Project Reports that Connector cannot. Each intermediate link now applies the two gates the Account gets, built for that link's own authority (own() ∩ parent up to the Account): it must read the Report's Project, and its restricted-link guard applies. A Connector whose own() is `parent` changes nothing; the dormant in-memory twin applies the link's stored own() rules the same way, failing closed.
+- First-hop pin fix: a plain IPv4 `TRUSTED_PROXY_IPS` entry matches the IPv4-mapped peer (`backend/src/middleware/loginRateLimit.ts`, `backend/src/middleware/trustProxy.ts`, `.env.example`, `DEPLOYMENT.md`; card a4ee4a62): Node reports the frontend container as `::ffff:x.y.z.w` on the dual-stack listener, so a pin written as the plain IPv4 address never matched and every caller fell back onto the frontend's address (one shared rate-limit bucket; never a forged value). The pin now uses the edge list's parser, so an IPv4 entry also matches its `::ffff:` form. No CIDR or range change; `TRUSTED_PROXY_HOSTS` (the frontend's Compose service name) is the preferred pin.
+- `l48` Report list, search and count read without JIT (`backend/src/services/ReportVisibility.ts`, `backend/src/middleware/sharedAuthorization.ts`, `DEPLOYMENT.md`; card da3419ee): the Report narrowing passed PostgreSQL's default JIT thresholds on a seeded board and spent seconds compiling a statement that runs in about 0.1 s. It now runs in one READ ONLY transaction with `SET LOCAL jit = off`, as the Timeline and Access Explorer reads do; the statement is unchanged.
+- MCP model-facing text unchanged: no tool description, input schema or server instruction moves, `MODEL_FACING_TEXT_DIGEST` (`backend/src/__tests__/c4McpPostureGate.test.ts`) stays `sha256-7b7f338fc9106d37641959282fbdae7cd98579d77caf54e75d137d6ae5c5b7ee`, and the tool count is unchanged at `129`.
+
+## [v1.0.0-beta.172] — 2026-11-24
+
+### Linked agent sessions on the board, an Agent never reads a Report its parent is refused, the edge proxy trusted by address (cards 5854f0d6, a4ee4a62; no migration)
+
+- `TEL-6` linked agent sessions on the board, Map, Task details, Sessions and Stats (`frontend/src/hooks/useTaskSessionActivity.ts`, `frontend/src/components/tasks/TaskCard.tsx`, `frontend/src/components/tasks/TaskAgentSessionsPanel.tsx`, `frontend/src/components/map/MapView.tsx`, `frontend/src/pages/SessionsPage.tsx`, `frontend/src/pages/StatsPage.tsx`; card 5854f0d6): each surface runs one `GET /tasks/session-activity` loop (30 s poll, paused while the page is hidden, batches of 100). A Kanban card shows the session line (count, products, token spend, or the stale nudge) on In Progress, and on Review or Stuck while a session is active; a Map tile shows a liveness dot and the active count; Task details gain "Agent Sessions & Spend"; Sessions shows adapter health per source with Duration, All tokens and Linked Tasks; Stats shows adapter health and all tokens per provider. Frontend only, reading the routes shipped in beta.167.
+- `l42` an Agent never reads a Report its parent Account is refused (`backend/src/services/AuthorizationService.ts`; card a4ee4a62): the bound-Task arm checked only that the parent Account reads the Project, so an Agent bound to any Task in a Project read that Project's non-private Reports linked to a restricted Task or to a Task in a confidential Phase. The arm now applies the parent Account's own restricted-link guard, so authority is own ∩ parent's on the Report list, search, count, point read, the Project and Task Briefs, the Task Report list and MCP `relayhall_report_search`, `relayhall_report_get` and `relayhall_task_report_list`. The bound Task's own links get no exemption. Every other arm is unchanged.
+- `W140(d)` the edge proxy is trusted by address, not by hop count (`backend/src/middleware/trustProxy.ts`, `backend/src/server.ts`, `frontend/nginx.conf`, `docker-compose.yml`, `.env.example`, `DEPLOYMENT.md`; card a4ee4a62): with the new deployment setting `TRUSTED_EDGE_PROXY_IPS` (comma-separated exact addresses), the hop count becomes a ceiling and a forwarded hop is believed only when it names a configured edge, so a direct caller can no longer choose its rate-limit bucket, login throttle key or audit address with a forged `X-Forwarded-For`. Unset or empty, `trust proxy` is the hop count exactly as before. The scoped notification door now appends `X-Forwarded-For` and sends `X-Real-IP` like every other proxied location.
+- MCP model-facing text unchanged: no tool description, input schema or server instruction moves, `MODEL_FACING_TEXT_DIGEST` (`backend/src/__tests__/c4McpPostureGate.test.ts`) stays `sha256-7b7f338fc9106d37641959282fbdae7cd98579d77caf54e75d137d6ae5c5b7ee`, and the tool count is unchanged at `129`.
+
+## [v1.0.0-beta.171] — 2026-11-24
+
+### Step-up grace and batch approval (both off), one Administration area, CodeMap v2 core contract, faster Report search and reads (cards 0ea090b2, 94e78d19, 9c73ea38, da3419ee, 9b761f09; migrations 202, 204, 205)
+
+- Step-up grace window and batch approval, shipped switched off (`backend/src/utils/stepUpGrace.ts`, `backend/src/services/ApprovalService.ts`, `backend/src/routes/auth.ts`, the approvals hub and migration `204_step_up_token_provenance.sql`; card 0ea090b2): with `RELAYHALL_STEP_UP_GRACE` on, `POST /auth/step-up {method:'grace'}` mints one derived token to approve a low-risk (class L) approval within 120 s of an interactive approval sign-in by the same Account, session and device; it never chains. With `RELAYHALL_APPROVAL_BATCH` on, one sign-in approves a manifest of at most 10 class L or B approvals, each as shown (a changed approval answers `409 APPROVAL_CHANGED_SINCE_SHOWN`), from a batch review page that is never framed. Both switches default to off and the boot audit records their state; every change target now declares its class (L 2, B 21, H 55) and whether it is destructive, and an unknown target reads as H. Migration 204 adds token provenance columns to `step_up_tokens` and `step_up_auth_time` to `sso_authentication_requests`.
+- `ADM-S3` the Access manager is split (`frontend/src/pages/AccessManagerPage.tsx`, `frontend/src/pages/PrincipalsPage.tsx`, `frontend/src/pages/AccessReviewPage.tsx` and migration `205_admin_area_menu_paths.sql`; card 94e78d19): Agents and warrants live at `/settings/agents`, Access review at `/admin/access-review`, the Identity providers editor and Directory bindings on Directory, and Group roles on Groups. The Identities directory sits behind the same guard it had in Settings. `/settings/access-manager` stays as an alias: `?approval=` opens the approvals hub's drawer and any other visit lands on Agents and warrants. Access review and Agents and warrants show "could not be loaded" with Retry when the identity read fails, and mount no panel meanwhile. Migration 205 moves four stored menu paths and renames one menu label (data only, each update guarded on its old value).
+- `ADM-S4` Plugins under Administration (`frontend/src/pages/AdminPage.tsx`, `frontend/src/pages/AdminPluginsPage.tsx`, `frontend/src/pages/PluginSettingsPage.tsx` and `frontend/src/components/Sidebar.tsx`; card 94e78d19): plugin administration and the deployment plugin settings move to `/admin/plugins`; Settings keeps only personal pages, and an old deployment-setting link is redirected there. The sidebar shows one Administration link above Settings, offered from the board's answers.
+- `W139` the plugin-admin question writes no denied row (`backend/src/routes/pluginAdmin.ts`; card 94e78d19): a dashboard login session refused at `GET /plugin-admin` gets the same `403` but no denied audit row, so an ordinary dashboard load no longer writes one. Bearer refusals and every refusal of the per-plugin reads and writes are audited as before.
+- `CM-1` CodeMap v2 core contract (`backend/src/services/KnowledgeRepositoryService.ts`, `backend/src/services/KnowledgeRepositoryChangeTargets.ts`, `backend/src/openapi/spec.ts`, `docs/api.md` and migration `202_codemap_cq2_cq3_contract.sql`; card 9c73ea38): a repository registration binds an Owner, a Project and 1 to 32 Groups in one act, with a branch policy; forge hosts and credentials carry their provider; `POST /knowledge-repositories/:id/rebuild` sits behind step-up and a new `knowledge.repository_rebuild` change target (class H); `POST /forge-credentials/:id/discover` is gated by who may use the credential; `/code-map/*` reads conceal first and then answer `503 CODEMAP_EXTENSION_NOT_ENABLED` until the extension ships. A Steward detaches only its own Group's attachment (W142). Migration 202 adds the new columns, the sync-state table and the 78th approval target.
+- Report search matches the text once (`backend/src/services/ReportManager.ts`; card da3419ee): `GET /reports?q=` and `relayhall_report_search` matched each body in the candidate read, the count and the page; the count and the page now reuse the candidate ids. Ids, order and totals are unchanged.
+- Report reads behind a restricted Task are cheaper (`backend/src/services/AuthorizationService.ts`; card da3419ee): the guard builds the linked Task ids from the Report's own links and joins Tasks on their key. The readable Report set is unchanged.
+- The owner action queue lists items in the Action Center's order (`backend/src/services/NotificationActionsService.ts`; card 9b761f09): two items from the same millisecond no longer swap places.
+- Access Explorer verdict timeout for its live suite only (`backend/src/services/AccessExplorerService.ts`; card 9b761f09): a test-only override, honoured only under `NODE_ENV=test`; production keeps 5 s.
+- MCP model-facing text unchanged: no tool description, input schema or server instruction moves, `MODEL_FACING_TEXT_DIGEST` (`backend/src/__tests__/c4McpPostureGate.test.ts`) stays `sha256-7b7f338fc9106d37641959282fbdae7cd98579d77caf54e75d137d6ae5c5b7ee`, and the tool count is unchanged at `129`.
+
+## [v1.0.0-beta.170] — 2026-11-23
+
+### Claude Code telemetry through a loopback relay, Skill review links to the Version page, and Administration that recovers from a failed identity read (cards dac2ca71, a27caef5, 5f1e5cdb, e0d9c82a, 7cd79040; zero migration)
+
+- `TEL-2` Claude Code telemetry through the connector, Claude half (`cli/relayhall_connector_relay.py`, `cli/relayhall_connector.py`, `cli/relayhall_connector_ring.py`, `docs/connector-onboarding.md` and `docs/cli.md`; card dac2ca71): `relayhall connector telemetry on [--port] | off | status` for Claude Code. `on` writes four managed keys into the `env` of the Claude Code settings file and points the export at a standing relay on `127.0.0.1` that answers only one secret path, takes JSON or protobuf up to 4 MiB, holds no spool and forwards to `POST /api/telemetry/otlp/v1/logs` under the connector's own credential at most once every 5 s. A foreign `OTEL_*` or `CLAUDE_CODE_ENABLE_TELEMETRY` key is refused by name and nothing is changed; prompt text is never exported; `off` removes exactly what `on` wrote. A running connector daemon notices a later `on`, `off`, port change or ring enable and stops, and its task starts it again in the new shape. Every ring run strips `OTEL_*` and `CLAUDE_CODE_ENABLE_TELEMETRY` from the harness environment in any letter case, and a Claude Code run gets a `--settings` file that switches its own telemetry off, so a run never exports twice. Ring envelopes carry the run's Task id under `rh.ai.telemetry/1.2` only to a board that accepts it. Codex, VS Code and Antigravity answer "not yet supported" and change nothing.
+- `SK-S3` Skill review links open the Version page (`backend/src/services/NotificationActionsService.ts`, `frontend/src/components/approvals/ApprovalsQueue.tsx` and `frontend/src/components/notifications/timeline.ts`; card a27caef5): a Skill review item on the caller's own Action Center list, over REST and `relayhall_action_items_list`, links `/skills/<id>/versions/<n>` when its detail carries the version; an item whose detail is concealed or dropped keeps `/skills?skill=<id>`. The approvals hub links the Version page the same way, and a Skill row in the timeline links `/skills/<id>`.
+- `ADM-S1` follow-up, a failed identity read no longer refuses Administration (`frontend/src/pages/AdminPage.tsx`, `frontend/src/hooks/useAdminAudience.ts` and `frontend/src/hooks/usePrincipals.ts`; card 5f1e5cdb): one failed `/principals/me` read (a `429`, a `5xx` or no answer) used to leave every `/admin` page on the refusal for good. Administration now shows "Administration could not be loaded. Please try again." with Retry, mounts no page or menu meanwhile, and asks again on its own at most twice (after 1 s and 3 s, never sooner than `Retry-After`, and not at all past 60 s). The Approvals, Action Center, Access manager, Access grants, Appearance, New Skill and Skill draft pages show the same kind of failure state with Retry instead of a refusal sentence.
+- `K11` `/skills` is reserved for the dashboard (`backend/src/services/PluginLoader.ts`, `backend/src/services/PluginHostContract.ts` and `docs/plugin-development.md`; card e0d9c82a): plugin authors, a plugin manifest whose `ui.routes[].path` is at or under `/skills` is now refused at load with `PLUGIN_UI_ROUTE_RESERVED`, the same as `/admin` and `/settings`. `/skillset` and `/my-skills` stay free.
+- Mobile overflow census and a node scripts gate (`scripts/mobile-overflow-census.mjs`, `.github/workflows/ci.yml`, `.gitea/workflows/ci.yml` and `scripts/ci-gate-steps.txt`; card e0d9c82a): the census script parses again, and the repository contract job gains "Validate node scripts", which runs `node --check` on every `scripts/*.mjs` and fails when there is none.
+- `SK-S1` file modes (`frontend/src/components/objectPage/`; card 7cd79040): the eight object page shell files added as executable now have mode `100644`; their content is unchanged.
+- MCP model-facing text unchanged: no tool description, input schema or server instruction moves, `MODEL_FACING_TEXT_DIGEST` (`backend/src/__tests__/c4McpPostureGate.test.ts`) stays `sha256-7b7f338fc9106d37641959282fbdae7cd98579d77caf54e75d137d6ae5c5b7ee`, and the tool count is unchanged at `129`.
+
+## [v1.0.0-beta.169] — 2026-11-23
+
+### Skills as full pages on a shared object page shell, one Administration area, and the over-budget delete refetch scoped to Project readers (cards 7cd79040, e0d9c82a, 5f1e5cdb, 94e78d19, e2362ec9; zero migration)
+
+- `SK-S1` One shared object page shell, with the Project page on it (`frontend/src/components/objectPage/`, `frontend/src/pages/ProjectDetailPage.tsx`, `frontend/src/components/projects/ProjectDetailView.tsx` and `frontend/src/utils/projectRoutes.ts`; card 7cd79040): `ObjectPageShell` draws the header, the section navigation and the content region, moves focus to the heading and sets the document title on every section change; `useObjectPageLoader` answers a concealed `400`, `403` or `404` point read with the same "not found" page and makes no request for an invalid id. The Project page reads the same address and shows the same texts; its header row now wraps on a narrow screen instead of shrinking its buttons.
+- `SK-S2` Skills are full pages (`frontend/src/pages/SkillDetailPage.tsx`, `frontend/src/pages/skill/`, `frontend/src/pages/SkillCreatePage.tsx`, `frontend/src/utils/skillRoutes.ts` and `frontend/src/components/skills/`; card e0d9c82a): `/skills/:id` with Overview, Versions and Access & sharing sections, `/skills/:id/versions/:versionNumber`, `/skills/:id/draft` and `/skills/new`, all behind the Skills feature flag. The Skill pop-up is gone; `?skill=<full id>` replaces itself with the Skill's own address, and any other `?skill=` value or malformed id shows "Skill not found" without a request. Write, publish and administration controls follow the server's own ceilings, and no Skill address offers Delete. No backend source change.
+- `ADM-S1` One Administration shell (`frontend/src/pages/AdminPage.tsx`, `frontend/src/config/adminNavigation.ts`, `frontend/src/config/adminRoutes.tsx`, `frontend/src/config/guardedChildRoutes.tsx`, the frontend nginx configuration and `backend/src/services/PluginLoader.ts`; card 5f1e5cdb): `/admin` with an overview and generated, guarded children; Directory and Groups move to `/admin/directory` and `/admin/groups`, and `/directory` and `/groups` stay as aliases that keep the query and the fragment. A hidden page, an empty `/admin` and a made-up `/admin/x` show the unknown-path page. A plugin manifest whose `ui.routes[].path` is at or under `/admin` or `/settings` is refused with `PLUGIN_UI_ROUTE_RESERVED`. The Access surface catalogue oracle now checks every key against its entry's path.
+- `ADM-S2` Identities, Access grants, Services and Appearance move into the Administration area (`frontend/src/App.tsx`, `frontend/src/config/adminNavigation.ts`, `frontend/src/config/settingsNavigation.ts`, `frontend/src/config/settingsRouteAliases.ts`, `backend/src/services/KnowledgeSourceRegistration.ts`, `setup.sh` and `docs/`; card 94e78d19): `/admin/identities`, `/admin/access`, `/admin/services` and `/admin/appearance`, each behind the gate it had in Settings, unchanged. `/settings/principals`, `/settings/access`, `/settings/services`, `/settings/appearance`, `/principals` and `/appearance` are aliases that keep the query and the fragment, so every published link still lands. The Identities heading now matches its menu label, and the knowledge-source registration grant step, `setup.sh` and the docs name the new addresses. Published server values (`surface: '/settings/access'` and the Services notification link) are unchanged and resolve through the aliases.
+- `W135-B` The over-budget delete refetch reaches only Project readers in multi-replica mode (`backend/src/services/websocket.ts`, `backend/src/services/realtimeTransport.ts` and `backend/src/services/TaskManagerDB.ts`; card e2362ec9): past 100 pre-delete readers the cross-pod `task.deleted` envelope now carries the Task's Project id, and each receiving pod sends the id-less `{ "type": "task.deleted" }` frame only to a connected principal that can read that Project. An envelope without a Project id reaches no socket. The frame never carries a Task id, the under-100 per-id path is unchanged, and the single-replica path is unchanged.
+- MCP model-facing text unchanged: no tool description, input schema or server instruction moves, `MODEL_FACING_TEXT_DIGEST` (`backend/src/__tests__/c4McpPostureGate.test.ts`) stays `sha256-7b7f338fc9106d37641959282fbdae7cd98579d77caf54e75d137d6ae5c5b7ee`, and the tool count is unchanged at `129`.
+
+## [v1.0.0-beta.168] — 2026-11-22
+
+### Task filters kept across navigation, gateway path ids refused before configuration checks, and full-tier drill and live-suite repairs (cards 20242a20, 86508d90; zero migration)
+
+- `MINE-FILTER` Mine, the Assignee choice and the Verifier filter are kept across navigation (`frontend/src/pages/TasksPage.tsx`, `frontend/src/pages/TasksPage.filterPersist.test.tsx` and `frontend/src/pages/TasksPage.filterPersistLoading.test.tsx`; card 20242a20): the Tasks page now stores "Mine", the Assignee select, "Unassigned" and "Without a usable Verifier" with the Project and search filters it already kept, and restores each only in its own shape (`=== true`, a non-empty handle; one Assignee choice, Mine before a handle before Unassigned). A restored Assignee choice is judged once identity has loaded: a handle no longer in the principal directory falls back to "Any assignee" and a stored Mine with nobody signed in falls back to off; a failed lookup changes nothing. Clear All still clears all four.
+- `GATEWAY-4XX` Malformed gateway and identity-link path ids answer `400 INVALID_ID` before the hand-off origin and border checks (`backend/src/routes/gateway.ts`, `backend/src/routes/identityLinks.ts`, `backend/src/__tests__/nonUuidPathIdLive.test.ts` and `scripts/non-uuid-path-id-mutations.py`; card 86508d90): both routers validate `:id` with `router.param`, so `POST /gateway/verifications/{id}/approve-browser` no longer answers `503 HANDOFF_ORIGIN_UNCONFIGURED`, and the other path-id routes no longer answer `503 GATEWAY_BORDER_DISABLED`, for a non-UUID id. Authentication still comes first (an anonymous caller gets `401` on every route of both routers), a well-formed id gets the same answer as before, and authorization is unchanged. The non-UUID path-id live census also gains the `GET /tasks/{id}/sessions` row added in beta.167, and its drill gains two live mutants.
+- `K8S-NOTIFY` Test-only: the cross-pod LISTEN/NOTIFY live suite scopes its pre-delete readers to its own principals (`backend/src/__tests__/k8sRealtimeListenNotifyLive.test.ts` and `backend/src/services/websocket.ts`): on a shared full-tier database with more than 100 readable principals the delete was sent in the designed over-budget shape without an id, so the suite timed out. Both pod wirings now run the real default pre-delete query and keep only the suite's own principals, the suite asserts that the query ran, and it prints one `k8sNotify precheck` count line. `queryDefaultPreDeleteCandidates` is now exported; there is no runtime change.
+- `DRILL-ANCHOR` Test-only: drill anchors re-pointed past the beta.166 gateway border (`backend/scripts/dashboard-authorization-mutation-drill.ts` and `scripts/authority-edit-mutations.py`): the dashboard authorization drill's M13 and M18 now span the two gateway joins and slug columns in the Report reads, and the authority-edit drill's C-2 names the widened bearer auth signature. The protections they test are unchanged; each mutant still reddens its declared controls.
+- MCP model-facing text unchanged: no tool description, input schema or server instruction moves, `MODEL_FACING_TEXT_DIGEST` (`backend/src/__tests__/c4McpPostureGate.test.ts`) stays `sha256-7b7f338fc9106d37641959282fbdae7cd98579d77caf54e75d137d6ae5c5b7ee`, and the tool count is unchanged at `129`.
+
+## [v1.0.0-beta.167] — 2026-11-22
+
+### TEL-1 session-to-Task linkage (`201`), keyed bulk archive retry (`203`), TEL-4a Antigravity sessions collector and SK-FIX Share layer (rulings E960, E961, E964; cards dac2ca71, 2bc7b303, 5ff1b997; migrations 201 and 203)
+
+- `TEL-1` Session-to-Task linkage, `rh.ai.telemetry/1.2` and honest adapter health (`201_task_session_telemetry.sql`, `backend/src/services/SessionTaskLinkService.ts`, `backend/src/services/TaskAttributionAuthorityService.ts`, `backend/src/services/TaskSessionActivityService.ts`, `backend/src/services/McpSessionTelemetry.ts`, `backend/src/services/Telemetry*.ts`, `backend/src/routes/tasks.ts`, `backend/src/routes/telemetry.ts`, `backend/src/mcp/registry.ts`, `backend/src/openapi/spec.ts`, `cli/relayhall`, `docs/observability.md` and unit/live suites; ruling E961, cards dac2ca71 / 5854f0d6): adds additive migration `201` (one table `session_task_links` with three indexes, written only by the MCP action log door (`mcp_read` / `mcp_write`) and by attribution-gated envelope `correlation.task_ids` (`envelope_correlation`), swept with a receipt at the telemetry event retention bound). Envelope minor 2 adds `correlation.task_ids` (at most 16 canonical UUIDs) and `parent_session_id`; a bound Agent may name only its own Task and a Connector only Tasks its selector covers, checked before the Tier-0 policy. New reads `GET /tasks/session-activity`, `GET /tasks/{id}/sessions` and `GET /telemetry/adapter-health`, `linkedTasks` on `GET /telemetry/sessions` (dropped once the viewer loses read on the Task), CLI `task-session-activity` and `task-sessions`.
+- `L4b` Keyed bulk archive retry (`203_task_bulk_archive_retry.sql`, `backend/src/middleware/idempotency.ts`, `backend/src/routes/tasks.ts`, `backend/src/services/TaskManagerDB.ts`, `backend/src/mcp/registry.ts`, `backend/src/openapi/spec.ts`, `cli/relayhall`, `frontend/src/pages/TasksPage.tsx`, `frontend/src/utils/bulkArchiveFailure.ts`, `docs/api.md`, `docs/mcp.md`, `docs/cli.md` and unit/live suites; ruling E960 item 3, card 2bc7b303): adds additive migration `203`, which restates the two retry-contract CHECKs (`operation_idempotency_operation_policy`, `operation_idempotency_operation_scope`) from `193` plus the credential-scoped operation `task.bulk.archive` (replay `return`); no table, row or column changes. `POST /tasks/bulk-archive` takes an `Idempotency-Key`; a same-key retry of the same body re-checks every Task under current authority, reports the Tasks already archived as `carried: true` and archives only the rest (`Retry-Resumed: true`); a changed body is `IDEMPOTENCY_KEY_REUSED`. Every answer carries `readBack { checked, clean, drift }`. The MCP tool requires `idempotencyKey`, the CLI sends or mints one and prints the read-back, and the dashboard retries a batch once with the same key.
+- `TEL-4a` Antigravity sessions collector (`cli/relayhall_connector_antigravity.py`, `cli/relayhall_connector.py`, `cli/test_antigravity_collector.py` and `docs/connector-onboarding.md`; ruling E961 TQ2 A, card dac2ca71): CLI only, no backend change. Only an allowlist of each complete transcript line leaves the machine, with deterministic event ids, and `task_ids` / `parent_session_id` are sent only when the board's discovery says `acceptedMinor >= 2`. No daemon, port or hub file is read: every Antigravity account posts the `unsupported` quota row and `quotaMode` `local-daemon-rpc` is refused (`QUOTA_MODE_UNAVAILABLE`).
+- `SK-FIX` Share opens above the Skill pop-up (`frontend/src/components/access/ShareDialog.css`, `frontend/src/components/skills/SkillDetailModal.tsx`, `frontend/src/components/skills/SkillDetailModal.css`, `frontend/src/pages/SkillsPage.tsx`, `frontend/src/styles/variables.css`, `scripts/authority-edit-frontend-mutations.py` and UI suites; card 5ff1b997): the Share backdrop moves to the sheet layer token, a share change re-reads the open Skill instead of closing the pop-up, and the Skill header labels wrap without breaking inside a word.
+- MCP model-facing digest moved: TEL-1 adds 2 read tools (`relayhall_task_session_activity_list`, `relayhall_task_sessions_get`; `129` total tools), and L4b rewrites the `relayhall_task_archive_bulk` description (it names the read-back, requires `idempotencyKey` and states what a same-key retry acts on). `MODEL_FACING_TEXT_DIGEST` (`backend/src/__tests__/c4McpPostureGate.test.ts`) moves from `sha256-8dd28093576985a65eb62eada8ec058cbaee110cd6e5b1a792fd3f718ac3ca27` to `sha256-7b7f338fc9106d37641959282fbdae7cd98579d77caf54e75d137d6ae5c5b7ee`; back-digests are taken with the two TEL-1 tools removed and the earlier bulk-archive description restored.
+
+## [v1.0.0-beta.166] — 2026-11-21
+
+### F8 messaging gateway core contract (`199`, `200`) and TEL-3 connector collector fixes (rulings E944, E961; cards 86508d90, dac2ca71; migrations 199–200)
+
+- `F8` Messaging gateway core contract and plugin border (`199_gateway_core_contract.sql`, `200_gateway_change_targets.sql`, `backend/src/services/gateway/*`, `backend/src/services/GatewayChangeTargets.ts`, `backend/src/services/identity/IdentityLinkService.ts`, `backend/src/routes/gateway.ts`, `backend/src/routes/identityLinks.ts`, `backend/src/middleware/auth.ts`, `backend/src/middleware/sharedAuthorization.ts`, `backend/src/mcp/*`, `backend/src/openapi/spec.ts`, `cli/relayhall`, `GatewayBorderPanel.tsx`, `LinkedChatIdentitiesPanel.tsx`, `GatewayVerifyPage.tsx`, `docs/gateway-border.md` and unit/live/security suites; ruling E944, card 86508d90): adds additive migrations `199` (gateway installations, venue bindings, verification challenges, event de-duplication and on-behalf-of credentials, plus gateway columns and constraints on identity links, audit events, Task stream entries and Reports) and `200` (the gateway change-request targets, 73 to 77 approval target types), the gateway installation, venue clearance, identity-link verification and on-behalf-of services with a fail-closed two-link authorization intersection on REST and `/mcp`, and the dashboard, CLI, REST/OpenAPI and MCP surfaces for them. A gateway Service `rh_` key is refused inside `acceptPrincipalKey` on every door except the gateway control endpoints and the MCP envelope (`403 GATEWAY_OBO_CREDENTIAL_REQUIRED`; the `/events/ws` upgrade, CLI hand-off requester and OTLP ingress included). The gateway is inert until a gateway installation is bound, which is an owner root act.
+- `F8` Gateway pre-bind fixes are included (`backend/src/services/gateway/*`, card 86508d90): `confirm_link` confirms only the named challenge; token acceptance and mint cross-check subject, link, installation, workspace and source credential; mint and confirm audit rows name the gateway as actor with the human in metadata; a root source credential no longer passes work-plane scopes, the result is capped at the 7-scope gateway ceiling, and a token dies when the owning Account is not live.
+- `TEL-3` Connector collector fixes (`cli/relayhall_connector_collector.py`, `cli/relayhall_connector_trust.py`, `cli/relayhall_connector_proc.py`, `cli/test_connector_collector.py`, `cli/test_connector_trust.py` and `docs/connector-onboarding.md`; ruling E961 TQ3 A, card dac2ca71): every harness event names a product; Claude usage with no readable window refuses `QUOTA_WINDOWS_UNAVAILABLE`; `matchActiveAccount` reads only the signed-in registered Claude account (others are `ACCOUNT_SWITCHED_INACTIVE`); a failed snapshot keeps a prior reading only when it satisfies the reported-iff-windows rule. CLI trust code changed: when no per-user Codex copy matches, the Store package binary runs behind every provenance check (registration, both signatures, manifest, block map, its own bytes), recorded as `runtimeFallback: "package-binary"`; an OS access denial starting it is `RUNTIME_COPY_STALE`.
+- MCP model-facing digest moved: F8 adds 5 tools (`relayhall_gateway_verify_identity`, `relayhall_gateway_confirm_link`, `relayhall_gateway_access_check`, `relayhall_gateway_execute`, `relayhall_identity_links_list`); `MODEL_FACING_TEXT_DIGEST` (`backend/src/__tests__/c4McpPostureGate.test.ts`) moves from `sha256-4c74366db8c87dd8ecf748ed5221d2af65fac9b81108765b3701bcbd0cf8569b` to `sha256-8dd28093576985a65eb62eada8ec058cbaee110cd6e5b1a792fd3f718ac3ca27`; back-digests are taken with the five tools removed.
+
+## [v1.0.0-beta.165] — 2026-11-21
+
+### Test and drill repairs only, no product change: full-tier drift repair for run 8680 (machinery queue 9b761f09; zero migration)
+
+- Test and drill repairs only, no product change: full-tier drift repair for run 8680 (X3/X3b E299 F3 negative, X1 count, 24 re-anchored mutation anchors in 9 scripts, GQ3 declared in the shared-writer drill, two live-suite test fixes) (`backend/src/__tests__/changeRequestsLive.test.ts`, `backend/src/__tests__/knowledgeSourceAccessLive.test.ts`, `backend/src/__tests__/idempotencyContract.test.ts` and `scripts/*-mutations.py`): `X1` counts the elements the read-back compared and digested, the Project owner's implicit grants included; `X3` asserts the full shipped list and new `X3b` proves an owner outside the selection ships no `system:project-owner` row, with a positive twin; the drills whose anchor lines were rewritten are re-anchored onto the current sites (each mutant compiles and is killed by a declared test), and declared must-fail sets gain the tests added after their drills.
+
+## [v1.0.0-beta.164] — 2026-11-21
+
+### Steward refusal audit rows (`F2` (a)+(c)) and server-side Principal directory paging (`F11`) on all four planes (cards 2fabebec, 419b1909; zero migration)
+
+- `F2` (a)+(c) Steward refusal audit rows name the manager role and a UUID owner only (`backend/src/routes/groups.ts`, `backend/src/services/GroupOwnerStewardTransfer.ts`, `backend/src/__tests__/lensesGatesLive.test.ts` and `backend/src/__tests__/groupOwnerReaderRegister.test.ts`; card 2fabebec, subtask 2085328): denied `group.steward_appoint` rows written by `POST /groups/:id/managers` record `role: 'manager'` (the role that route appoints by definition) instead of `null` or a refused body `role`, and the one writer of a steward transfer's denied row records the requested owner only as a lowercase principal UUID (a non-UUID string is recorded as `null`, never as raw text); no refusal status, code or error body changes.
+- `F11` Server-side paging for `GET /principals` on dashboard, MCP, CLI and REST/OpenAPI (`backend/src/services/PrincipalService.ts`, `backend/src/routes/principals.ts`, `backend/src/openapi/spec.ts`, `backend/src/mcp/registry.ts`, `cli/relayhall`, `frontend/src/hooks/usePrincipals.ts`, `frontend/src/pages/PrincipalsPage.tsx`, `docs/api.md`, `docs/mcp.md`, `docs/cli.md`, `scripts/group-principal-mutations.py` and unit/parity/UI/CLI suites; card 419b1909, subtask 2085330): adds optional `limit` (`1`–`200`), `offset` or keyset `cursor` over (`kind`, `handle`) answering one page in the `GET /grants` envelope plus `offset` (`pagination { limit, offset, sort, returned, total, hasMore, nextCursor }`), read under the same visibility filter as the unpaged list so `total` counts only principals the caller may list; without paging parameters the legacy unbounded list is unchanged; malformed values, unissued cursors and `cursor` + `offset` answer `400 INVALID_QUERY_VALUE`. `relayhall principals` gains `--limit`, `--offset | --cursor` and `--json`; the Identities page follows `nextCursor` at `limit=200` and shows the server total.
+- MCP model-facing digest moved: `relayhall_principal_list` description (`MODEL_FACING_TEXT_DIGEST`, `backend/src/__tests__/c4McpPostureGate.test.ts`) now says the board pages the directory; back-digests are taken with the earlier description restored.
+
+## [v1.0.0-beta.163] — 2026-11-20
+
+### My Connections row badge layout fix (`UI-1`) and Project object-access self-inheritance suppression (`UI-2`) (zero migration)
+
+- `UI-1` Separate My Connections row badge grid-areas (`frontend/src/pages/MyConnectionsPage.tsx`, `frontend/src/pages/MyConnectionsPage.css` and `frontend/src/pages/MyConnectionsPage.test.tsx`): prepends `conn-item-cap` as the object-cap badge's leading class and assigns `.conn-item-row > .conn-item-cap` its own `cap` grid-area on desktop (`"title meta cap state"`) and wrapped mobile row (`<= 640px`, `"title state" "cap cap"`), eliminating the `grid-area: state` overlap with `.conn-status`.
+- `UI-2` Omit self-referential project inheritance banner on Project access reads (`backend/src/services/ObjectRoleService.ts`, `backend/src/__tests__/objectRoleSharing.test.ts` and `backend/src/__tests__/objectRoleSharingLive.test.ts`): guards `inheritedSummary` with `meta.projectId && meta.objectType !== 'project'` so `GET /api/object-access/project/:id` returns `inheritedSummary: null` while child `phase`, `task` and `report` snapshots continue to report parent Project inheritance.
+
+## [v1.0.0-beta.162] — 2026-11-20
+
+### Unified sharing UX & delegated object roles (`197`) and D1 Option A2 Connector per-object cap & OAuth-A default (`198`) (rulings E744, E945, E950; cards fce79f19, 33329326; migrations 197–198)
+
+- `Unified Sharing UX` Delegated object roles and unified Share dialog (`197_unified_object_role_grants.sql`, `ObjectRoleService.ts`, `AuthorizationService.ts`, `AuthorizationRepository.ts`, `sharedAuthorization.ts`, `KnowledgeLifecycleExporter.ts`, `routes/objectAccess.ts`, `routes/accessExplorer.ts`, `routes/blueprints.ts`, `mcp/registry.ts`, `ShareDialog.tsx`, `ShareButton.tsx`, `SearchableMultiSelect.tsx`, `BlueprintOwnerPanel.tsx`, `ProjectDetailView.tsx`, `cli/relayhall_object_access.py` and unit/live/security suites; ruling E950, card fce79f19): adds additive `object_role_grants` (`admin` / `manager` / `user` across `project`, `phase`, `task`, `report`, `skill`, `blueprint`) and `blueprints.owner_principal_id` without touching legacy `grants`, wires read-only MCP tool `relayhall_access_object_get` (`122` total tools), exposes `/api/object-access/*` and `/api/access-explorer/*` snapshot/preview/grant endpoints (dashboard/CLI only for mutations, preserving self-grant and cross-Account concealment guards), dispatches `publishProjectAuthorityChanged` for multi-replica `/ws` invalidation parity, and splits `/projects/:id/access` into `Access & sharing` and `Capabilities`.
+- `D1-A2` Connector per-object capability caps & fail-closed OAuth-A default (`198_connector_object_cap_target.sql`, `OwnConnectorsService.ts`, `IdentityAndConnectorChangeTargets.ts`, `AuthorityEditExecutor.ts`, `AccessVehicleService.ts`, `OAuthAuthorizationService.ts`, `routes/principals.ts`, `utils/changeTargetTable.ts`, `MyConnectionsPage.tsx`, `ChangeRequestDetail.tsx`, `cli/relayhall` and unit/live/UI/CLI suites; rulings E744, E945, card 33329326): restates `approvals_target_type_check` to `73` target types adding `'connector.object_cap'`, supports optional `own_expression.objects` caps on non-Main registry and `oauth:%` Connectors via `PATCH /api/principals/me/connectors/:id` (stored session + `connector.object_cap.widen` step-up) and `connector.object_cap` change requests, resolves `AccessVehicleService.resolveChainForTask` through `rulesCoveredWithCoordinates` SQL lookup, atomically restores `objects: 'parent'` with `previousObjectCap` audit on Main appointment, and preserves fail-closed `objects: []` on initial OAuth consent while retaining configured caps across re-consent.
+
+## [v1.0.0-beta.161] — 2026-11-20
+
+### Outbound OTLP/HTTP JSON telemetry export, sealed attachment search hits & CSP-safe preview, multi-replica `/ws` LISTEN/NOTIFY & readiness probes, and Project-scoped Report access Compose activation (rulings E537, E943, E947, E950; cards 097c9b79, d22f5519, 82ceab15, eeb383da, f2437acd; no migration)
+
+- `TW1d` Outbound OTLP/HTTP JSON telemetry export (`TelemetryOtlpExporter.ts`, `TelemetryExportTransport.ts`, `TelemetryEnvelopeStore.ts`, `TelemetryPolicyEngine.ts`, `telemetryExportConfig.ts`, `telemetryOtlpExport.ts`, `telemetrySchedules.ts`, `telemetryEnvelopeValidator.ts`, `failureClassification.ts`, `server.ts`, `docs/observability.md` and unit/allowlist suites; ruling E943, card 097c9b79): adds disabled-by-default environment configuration (`RELAYHALL_TELEMETRY_EXPORT_*`), a closed 73-coordinate Tier-0 OTLP/HTTP JSON mapper (`outcome.error_fingerprint`), an SSRF-hardened DNS-pinned outbound transport with redirect refusal, and a non-blocking bounded in-memory ring queue wired post-insert with `.unref()`ed background flush scheduling.
+- `MM-8 + F14-ATTACH` Sealed `kf:attachment` search hit metadata and CSP-safe attachment preview UI (`KnowledgeResultValidator.ts`, `KnowledgeFanoutExecutor.ts`, `docs/contracts/knowledge-v2/selector-v2.schema.json` `v1.6`, `docs/contracts/knowledge-v2/selector-amendment-v1.6.md`, `KnowledgeAttachmentPreview.tsx`, `KnowledgeReader.tsx`, `KnowledgeReader.css`, `KnowledgePage.tsx` and sealing/preview suites; ruling E947, cards d22f5519, 82ceab15): validates and seals `kf:attachment` `hit.original` metadata (`attachmentId`, `mimeType`, `byteLength`, `sha256`, `pageNumber`, `startMs`, `endMs`) in selector schema `v1.6` while keeping `kindPriority` order (`note` -> `document` -> `report` -> `task`), and renders inline CSP-safe image, audio, video and PDF/download previews verified against `hit.original.sha256` before blob URL creation with pure-JS SHA-256 fallback.
+- `ESTATE-K8S-SCALE` Track B1 multi-replica `/ws` `LISTEN`/`NOTIFY` fan-out, `/livez` & `/readiness` probes and advisory-locked sweepers (`realtimeTransport.ts`, `websocket.ts`, `routes/health.ts`, `middleware/apiRateLimit.ts`, `db/migrate.ts`, `backend/start.sh`, `TaskManagerDB.ts`, `TaskOrchestrationService.ts`, `autoArchive.ts`, `server.ts` and unit/two-backend live suites; ruling E950, card eeb383da): introduces `RealtimeTransport` (`memory` default or `postgres` `LISTEN`/`NOTIFY` via `RELAYHALL_REALTIME_TRANSPORT`) with compact `<= 1024 B` invalidation envelopes (`id`-less `principals: null` fallback above 100 recipients), unified `resolveAuthorizedRecipients` for `tasks:read` and `projects:read`, synchronous `/livez`, drain-aware and `RELAYHALL_STRICT_SCHEMA_READINESS` `/readiness` (`RELAYHALL_SHUTDOWN_DRAIN_MS`), `RELAYHALL_MIGRATE_ON_BOOT=false` startup gate, and `withPgAdvisoryLock` across periodic background sweepers.
+- `PAK R1` Project-scoped Report access Solo-Compose default activation (`docker-compose.yml` and `.env.example`; ruling E537, card f2437acd): defaults `RELAYHALL_REPORTS_PROJECT_ACCESS` to `on` (`${RELAYHALL_REPORTS_PROJECT_ACCESS:-on}`) in Solo-Compose and `.env.example` with documented `off` runtime override while leaving `AuthorizationService.ts` unset-env fallback unchanged.
+
+## [v1.0.0-beta.160] — 2026-11-18
+
+### Connector authority via owning Account chain, driven default knowledge host command and Galaxy Graph 2.0 boundary physics & batch context menu (rulings E744, E820, E941; cards 33329326, f7572d1d, d45e0824; no migration)
+
+- `D1-A1` Option A1 Connector object authority via the owning Account delegation chain (`AuthorizationService.ts`, `AccessVehicleService.ts`, `BlueprintResolutionService.ts`, `GrantEffectService.ts`, `GrantService.ts`, `docs/authorization.md`, `docs/grants.md`, `docs/api.md`, `.gitea/workflows/ci-full.yml`, `.github/workflows/ci-full.yml` and unit/live/mutation suites; ruling E744, card 33329326): resolves parented non-legacy Connector SQL link evaluation through `capSql` over the owning Account chain (preserving Account-side `roleGrantSql` AZ-A10 and legacy `!chain` evaluation), verifies live delegation-chain object authority in `AccessVehicleService.attachWarrant` (`R3`, refusing dead `assignerChain` links) via `AgentMintService.assertObjectAuthorityCovers`, writes creator grants for Connector/Agent-created Projects, Tasks and Reports solely to `sponsor.principalId` (aligned with `BlueprintResolutionService` prospective preview), refuses manual object grants on parented non-legacy principals with `422 CONNECTOR_OBJECT_GRANT_NOT_SUPPORTED` (preserving parentless human/service Accounts, legacy `409 LEGACY_FROZEN` and AZ-A10 assignment grants), and marks containment bypassed for parented non-legacy principals in `GrantEffectService` (`OAuthAuthorizationService.ts` untouched, `0` SQL migrations, `0` deleted `grants` rows).
+- `F14` Driven Solo-Compose host command for the built-in default knowledge connector (`setup.sh`, `scripts/test-deployment-safety.sh`, `backend/src/__tests__/knowledgeDefaultConnector.test.ts`, `docs/services.md` and `docs/knowledge-search.md`; ruling E820 `C0(b)`, card f7572d1d): extends `./setup.sh --with-default-knowledge` with `--install` (`--estate <dir>`, `--non-interactive`, `--dry-run`, `--init-arg` and binary overrides) while keeping read-only `./setup.sh --with-default-knowledge` unchanged; drives RelayBrain Solo-Compose lifecycle steps (`init`, `register`, `apply-return`, `verify`) in strict order, pauses cleanly with exit status `2` at every human or root gate (`soak-clock`, format `/2` registration and certificate fingerprint step-up with propagated `allowedNetworks` flags, `N4` lifecycle exporter confirmation, manual channel bearer placement and Core restart without reading `secrets/channel.secret`, authenticated `rh.knowledge-source.return/1` `lifecycleKey: {kid, jwk}` validation, and `soak-lifecycle` from authoritative `install-state.json`), and guards existing bundles against `N5` key regeneration.
+- `KV-G10` Galaxy Graph 2.0 expanded-bubble boundary physics, `orphanRing` removal and right-click batch expansion context menu (`KnowledgeVaultGraphTab.tsx`, `KnowledgeVaultGraphTab.css`, `knowledgeGraph.ts`, `knowledgeGraphLayout.ts`, `KnowledgeVaultGraphTab.test.tsx` and `knowledgeGraphModel.test.ts`; ruling E941, card d45e0824): keeps hub `collideRadius` at the core disc (`Math.max(24, hub.radius + 16)`) so own children pack inside their bubble, enforces membership-aware `expandedBubbleExclusion` and `enforceExpandedBubbleBoundaries()` projection separating unrelated hubs/non-members and sibling expanded bubbles without overlap, removes the decorative SVG `orphanRing` guide while retaining scalar `unlinked` counts and framing actual hubs on `Fit View`, raises `GRAPH_GALAXY_MAX_NODES` and `GRAPH_LOAD_ALL_MAX_BATCH` to `1,000` (keeping `GRAPH_CLUSTER_BATCH_SIZE = 50` per HTTP page), and adds viewport-clamped right-click context menus with `Expand +50`, `Expand +100`, `Expand +200` and `Load all`.
+
+## [v1.0.0-beta.159] — 2026-11-18
+
+### Security & identity: per-principal `/ws` task stream isolation, group-only OIDC admission hardening and 1 MiB JSON body-ceiling regression suites (ruling E940; cards 016bf025, c005f090, 0a42b17d; no migration)
+
+- `WS-ACTOR-ISOLATION` Per-principal `/ws` task stream authorization and cross-project dependency filtering (`websocket.ts`, `server.ts`, `TaskManagerDB.ts` and `websocketTaskIsolation.test.ts`; card 016bf025): replaces blind `wsService.broadcast(...)` listeners with `wireTaskWebSocketEvents`, enforcing the `GET /tasks` (`tasks:read`) route ceiling and per-principal `authorizationRepository.authorizedIds` read checks across `tasks.updated`, `task.created`, `task.updated` (including `dependentTasks` and `dependsOn` cascades), `task.archived` and `task.deleted` (capturing pre-delete authorized readers inside `TaskManagerDB.deleteTaskWithin`), stripping unreadable cross-project dependency lists while keeping `blocked` accurate, re-verifying live session tokens and JWT expiry on open sockets (`1008` eviction), and refusing `task.*` / `tasks.*` on blind `broadcast()`.
+- `SSO-GROUP-ADMISSION` Group-only OIDC admission hardening, operator runbook and `1 MiB` JSON body-ceiling regression suites (`IdentityProviderService.ts`, `ssoGroupClaims.ts`, `ssoGroupOnlyAdmission.test.ts`, `knowledgeSourceRegistration.test.ts`, `knowledgeSourceRegistrationLive.test.ts`, `telemetryOtlpEndpoint.test.ts`, `docs/sso-group-admission.md`, `docs/README.md`, `docs/api.md` and `docs/observability.md`; cards c005f090, 0a42b17d): bounds OIDC `groups` claim entry octets (`MAX_GROUP_CLAIM_VALUE_OCTETS = 1024`), records `group_binding_mode`, `groups_claim`, `login_group_whitelist_enabled` and `required_claims_keys` (`_before` / `_after` without claim values) across `IdentityProviderService` `create` / `update` and transactional `createWithin` / `updateWithin` audit payloads, documents group-only OIDC relying-party admission and offboarding, and covers the `300 KiB` registration bundle cap alongside the `1 MiB` global JSON body ceiling.
+
+## [v1.0.0-beta.158] — 2026-11-17
+
+### Automatic project compartment access, full-workspace Galaxy Graph, 7-state Map & Overview palette and searchable entity selectors (rulings E938, E939; card d509cb0d; no migration)
+
+- `CORE-ACCESS-P6` Automatic project compartment access for administrators and owners (`KnowledgeLifecycleExporter.ts`, `KnowledgeSourceAccess.ts` and `knowledgeAutoProjectAccess.test.ts`): exports active and archived projects as readable lifecycle compartments (`active: true`) and grants implicit read/write project access to active parentless human administrators (`ROLE_ACT_ISSUER_ROLES`), human project owners and active group stewards on active projects while restricting archived projects to read-only grants (`write` excluded with `project-inactive`) and emitting `0` implicit grants to delegated, disabled, non-human or ungranted accounts.
+- `KV-G9-WORKSPACE` Full-workspace Galaxy Graph layout, `50`-page cursor MOC lookup and 3-tier LRU eviction (`KnowledgeVaultGraphTab.tsx`, `KnowledgeVaultGraphTab.css`, `KnowledgePage.tsx`, `KnowledgePage.css` and `knowledgeGraph.ts`): widens the Knowledge page layout on the Graph tab with viewport-bounded stage sizing, expands Topic maps hubs directly across up to `50` cursor-resumed note pages, and preserves pinned/active hubs during 3-tier LRU canvas node eviction.
+- `MAP-PALETTE-P6` & `UI-TASK-DETAIL-RAIL` Coherent 7-state task palette, archived Map progress, tier statistics cards and Task Detail rail layout (`variables.css`, `MapView.css`, `MapAggregateCard.tsx`, `MapViewportCard.tsx`, `mapGraphModel.ts`, `mapLegend.ts`, `mapLegendCascade.ts`, `StatsCard.css`, `TaskCard.css`, `TaskColumn.css`, `SubtaskList.css`, `TaskDetailPage.css`, `DashboardPage.tsx` and `docs/design-system.md`; rulings E938, E939): aligns semantic task state tokens across Map, board cards, subtask bars and tier statistics cards across `relay-dark`, `relay-light` and `high-contrast`, preserves archived project/phase progress counts on the Map, and keeps Task Detail rail action buttons from wrapping character-by-character next to long dependency labels.
+- `UI-SEARCHABLE-SELECTS` Control-kit `SearchableSelect` combobox disclosure and portal entity-list adoptions (`SearchableSelect.tsx`, `SearchableSelect.css`, `ProjectOwnerPanel.tsx`, `TimelinePanel.tsx` and `AccessManagerPage.tsx`; ruling E939, card d509cb0d): adds a keyboard-accessible portal listbox disclosure with live search across option labels, group headings and keywords while leaving native `Select.tsx` unchanged, adopts it across Project Owner, Timeline (`Project`, `Current phase`, `Person`, plus external search-chip reset guard) and Access Manager entity pickers, and hardens test scroll/chunk timing (`KnowledgePage.tabs.test.tsx`, `KnowledgeReadPage.backlinks.test.tsx`).
+
+## [v1.0.0-beta.157] — 2026-11-17
+
+### Knowledge views: Galaxy Graph 2.0 real-browser pointer-capture threshold and SVG focus outline fix (cards 47d15b74, 13c2a8d9; no migration)
+
+- `KV-G8` Galaxy Graph 2.0 pointer-capture drag threshold and SVG focus box fix (`KnowledgeVaultGraphTab.tsx`, `KnowledgeVaultGraphTab.css` and `KnowledgeVaultGraphTab.test.tsx`): defers `svg.setPointerCapture(pointerId)`, `physics.dragStart(...)` and stage-pan capture from `pointerdown` until `>= 4px` pointer movement (`handleStagePointerMove`) so W3C Pointer Events do not retarget stationary or sub-threshold native `click` (1-click Quick-Peek) and `dblclick` (`+50` containment bubble expansion) onto `<svg>`, binds `onPointerCancel` alongside `onPointerUp` for clean release/reset, and suppresses browser rectangular `:focus` outlines on `.knowledge-vault-graph-cluster`, `.kv-galaxy-note-node` and `.kv-galaxy-ref-node` while preserving `:focus-visible` keyboard focus rings.
+
+## [v1.0.0-beta.156] — 2026-11-16
+
+### Knowledge views: Galaxy Graph 2.0 elastic physics, navigation & containment bubbles and governed Quick-Peek Topic Map fallback (cards bd9b400d, 47d15b74, 13c2a8d9; no migration)
+
+- `KV-MOC-UX` Governed Quick-Peek Topic Map (MOC) fallback, navigation stack and title unescaping (`KnowledgeReader.tsx`, `KnowledgeReader.css`, `knowledgeModel.ts`, `KnowledgeReadPage.tsx`, `KnowledgeBrowse.tsx` and `KnowledgeNotes.tsx`): probes `GET /api/knowledge-contents/links` when raw `GET /knowledge-contents` is refused on a source declaring outgoing links, renders readable Map of Content entries with category/compartment badges, `More outgoing links` pagination and an internal `← Back to map` Quick-Peek navigation stack (preserving the exact refusal alert and audit reference on non-MOC refusals), and decodes `\uXXXX` printable BMP escapes (`\u2014` -> `—`) across displayed titles.
+- `KV-G8-ENGINE` Galaxy Graph 2.0 physics engine, cursor wheel zoom, fullscreen mode and AABB label collision culling (`KnowledgeVaultGraphTab.tsx`, `KnowledgeVaultGraphTab.css`, `knowledgeGraph.ts`, `knowledgeGraphLayout.ts` and `KnowledgeGraphPage.tsx`): removes the `1.55x` zoom auto-expand burst in favour of a 2-slot epoch-isolated list-fetch semaphore with `AbortController` cancellation, adds native `{ passive: false }` cursor-centred wheel zoom (`25%..350%`), runs a live `d3-force` elastic simulation (`alpha < 0.005` auto-pause, hub-drag child & wikilink entrainment), adds `Full screen` (`f` / `Escape`) mode with isolated stage stacking (`isolation: isolate`), and culls overlapping labels in screen space with an opaque Pop-Forward hover/tap card (`.kv-galaxy-pop-card`).
+- `KV-G8-NAV` Galaxy Graph 2.0 1-click Quick-Peek, `+50` containment bubble expansion and right-click Focus View (`KnowledgeVaultGraphTab.tsx`, `knowledgeGraph.ts` and `knowledgeGraphLayout.ts`): opens `<KnowledgeReader>` Quick-Peek on single-click of note/document/MOC nodes (suppressing Pop-Forward cards and context menus while Quick-Peek is open), expands hubs in `+50` batches (`type=moc` first, up to `350` canvas nodes) inside a monotonically growing `.kv-galaxy-containment-bubble` with live remaining counters, and enters right-click Focus View (`All Galaxy -> Hub -> Subnode [Exit focus]`).
+
+## [v1.0.0-beta.155] — 2026-11-16
+
+### Knowledge views: Second Brain Overview dashboard, interactive Galaxy Graph explorer and Quick-Peek sticky header fix (cards 6adf965d, 6ba73235, 459229d9; no migration)
+
+- `KV-S8` Second Brain content & digestion overview (`GET /api/knowledge-source-content-statistics/:id`, MCP `relayhall_knowledge_content_statistics_get`, CLI `relayhall knowledge-content-statistics <source_id>` and Dashboard `/dashboard/knowledge?tab=overview`): derives audience (`estate` vs `own`) server-side under `services:read`, reads `POST /knowledge/stats` via outbound endpoint trust (`KnowledgeContentStatistics.ts`, fail-closed on `/` or `.md`), updates `MODEL_FACING_TEXT_DIGEST` to `sha256-c8f1f781745c6b179cae40675ef85007cbab4b50ea41a523f9fb03416cb47c83` (`121` tools) and renders live vault health pills, note/tier breakdowns, vector ledger/live collection counts, retrieval evaluation metrics, notes-over-time trend and digestion counters (strictly scoped to own readable counts for non-administrator callers).
+- `KV-G7b` Interactive Second-Brain galaxy graph (`KnowledgeVaultGraphTab.tsx`, `KnowledgeGraphPage.tsx`, `knowledgeGraph.ts`, `knowledgeGraphLayout.ts`, `KnowledgeNotesListExecutor.ts`, `KnowledgeBoardAdapter.ts` and `KnowledgeNeighbourhoodExecutor.ts`): extends grouped `POST /api/knowledge-contents/notes/list` validation with bounded `noteCount`, `documentCount`, `mocCount`, `orphanCount` and up to `240` `clusterEdges`, enriches linked `task` references with `title`, `status` and subtask counts, and renders a zoomable/pannable galaxy canvas (`25%..350%`, proportional save/MOC node sizing, `Canvas | List view` toggle and live multi-hop neighbourhood links).
+- `KV-UX3` Quick-Peek sticky header fix (`KnowledgeReader.css`): removes top scroll bleed above the sticky `.knowledge-reader-head` (`padding-top: 0` on `.knowledge-reader`, full-bleed header margin/border and `z-index: 3`) across desktop and mobile viewports.
+
+## [v1.0.0-beta.154] — 2026-11-16
+
+### Knowledge writes & Group spaces: 4-tier Group & Public knowledge saves, `v2` lifecycle `group_spaces`, live write-door tier checks and Group writer management (cards 83d4b807, db650d03; migration 196)
+
+- `KnowledgeLifecycleExporter` emits `schema_version: 2` with `group_spaces` (active Group principals, active members, live stewards, delegated `group_knowledge_writers` and active human grants bounded by the `10,000` combined entity cap) and unions direct `knowledge_shared_writers` rows with active human members of active Groups listed in `knowledge_public_group_writers`.
+- Migration `196_knowledge_group_and_public_writes.sql` adds `group_knowledge_writers`, `knowledge_public_group_writers` and `knowledge_write_proposal_targets`; `KnowledgeArmEvaluator` and `KnowledgeWriteExecutor` enforce instant (`0 s`) pre-dial and post-dial live SQL write tiers across `group`, `project`, `public` and `base` targets (including opaque `{compartmentId}` targets, `revisionOf` with omitted target and `403 task_context_shared_target_forbidden`), strictly requiring listed human Account or active Group writer standing for `public` writes.
+- Signed-in step-up routes (`GET`/`POST`/`DELETE /api/groups/:id/knowledge-writers` via live steward standing and `/api/knowledge-shared-writers` `groupWriters`), MCP (`relayhall_knowledge_note_propose` `public` and `{groupId}` target arms and `relayhall_knowledge_shared_writers_list` `groupWriters` output, keeping `MODEL_FACING_TEXT_DIGEST` unchanged), CLI (`relayhall knowledge shared-writers` Group flags and `knowledge propose`/`upload`), OpenAPI and Dashboard (`Team` Group Knowledge Space & Writers card and `Knowledge -> Access` Group public-area writers).
+
+## [v1.0.0-beta.153] — 2026-11-16
+
+### Knowledge reader & search ergonomics: collapsed properties, sticky sidebars and back-navigation session cache (knowledge views KV-UX1 and KV-UX2; cards 75674dff, 11bd00b4; no migration)
+
+- Quick-Peek and Full Reader collapse note metadata properties by default (`defaultOpen=false`), remove the duplicate Quick-Peek Expand toggle and nested Full Reader side drawer, make `.knowledge-reader-head` and Full Reader left TOC / right links sidebars sticky on desktop with bounded scroll and mobile hamburger clearance (`padding-left: 60px` at `<=1279px` and top clearance at `<=767px`), and switch `.app-layout`, `.main-content` and `.page-content` horizontal overflow to `clip`.
+- Search tab query and filters (`q`, `sources`, `kinds`, `categories`, `archive`, `superseded`) sync into URL search parameters and return paths (`location.state.fromSearch`); a bounded per-principal `sessionStorage` back-cache (`15`-minute TTL, up to `10` LRU entries, `256 KiB` UTF-8 cap, up to `100` opened handles, cleared on logout or `401` expiry) restores Search and Browse results, post-commit scroll position (`scrollY`), `Opened` badges and a `Restored` banner with `Refresh` when returning from Full Reader or Graph.
+
+### Knowledge notes: grouped overview relay, four-plane `group` filter and 3-level Graph tab explorer (knowledge views KV-G6b+TAB; owner rulings E899, E904, E906, E918, E930; card 24aee854; no migration)
+
+- `POST /api/knowledge-contents/notes/list` accepts `view: "overview"`, optional `group` (`"shared"` or a `GROUP_SLUG_RE` compartment slug) and `limit` up to `200`, validates and relays source `groups[]` (`group`, `label`, `noteCount`, `mapCount`, `hub`), and surfaces `--group` / `group` across CLI (`relayhall knowledge notes`), MCP (`relayhall_knowledge_note_list`), REST and OpenAPI.
+- The Knowledge page adds a fourth `Graph` tab (`/dashboard/knowledge?tab=graph`) alongside the standalone `/dashboard/knowledge/graph` Neighbourhood Explorer (`KV G5`), providing a 3-level progressive drilldown (Vault Overview compartments -> Compartment maps & hub -> Note local neighbourhood graph) with graceful inline fallback on pre-`G6a` sources.
+
+### Reports & Project access: dormant Project-scoped Report access rules and four-plane dry-run preview (PAK-R1; owner ruling E537; card f2437acd; no migration; shipped off by default)
+
+- Behind the runtime switch `RELAYHALL_REPORTS_PROJECT_ACCESS` (and alias `RELAYHALL_REPORTS_FOLLOW_PROJECTS`, default `false` when unset), Project-attached Reports (`cardinality(task_ids) > 0` with tasks in a Project) require Project read authority alongside `reports:read` across list, point-read, Task reference and Access Explorer surfaces while preserving standalone Report behavior (`cardinality(task_ids) = 0`) and Connector `own(project)` caps.
+- Administrator four-plane dry-run preview across REST (`GET /api/reports/access-dry-run` and `/api/reports/access-preview`), OpenAPI, MCP (`relayhall_reports_access_dry_run`), CLI (`relayhall reports access-dry-run` and `--json`) and Dashboard (`Settings -> Access -> Preview Reports follow Projects`) compares current vs Project-scoped Report visibility (`summary`, `reportsReaderImpact`, `perProjectImpact`, `accountImpact`, `connectorImpact`, `wildcardAndProfileHolders`, `perReportImpact`, `attachedProjectReports`) without mutating grants or turning the switch on.
+
+## [v1.0.0-beta.152] — 2026-11-15
+
+### Knowledge search ratings: honest meaning and word match shares and deterministic query reading in label mode (search ratings SR-S1 and SR-S2; owner rulings E908, E929, E537; card 44f6f690; selector amendment v1.5; no migration)
+
+- Selector contract v1.5 (`docs/contracts/knowledge-v2/selector-v2.schema.json`, `selector-amendment-v1.5.md`, `fixtures-ratings-v1.5.json`) adds optional per-hit `match` (`words` `0..1` share of distinct `kf-bm25-v1` query terms, optional `meaning` `0..1` semantic cosine, optional `strength` `"strong" | "weak"`, optional finite `wordScoreRaw` including negative BM25 IDF values, and optional `rules`) and optional per-group `reading` (`kinds`, `rules`, optional `hint`, and optional `reranker`) for deterministic query reading (`label` mode) and prefix narrowing; malformed optional subfields drop individually without dropping the hit or setting `invalidResults`, protocol v1 responses strip both fields, `reading` counts toward per-source and `900 KiB` response byte caps, and provenance rendering keeps source text JSON-quoted and inert inside `BEGIN_UNTRUSTED_...` fences.
+- Four-plane parity (`E537`) across REST/OpenAPI, MCP (`relayhall_knowledge_source_search`), CLI (`relayhall knowledge search` and `--explain`), and the Dashboard knowledge console and notes views: result cards replace raw RRF `Score: 0.02` with `Rank n`, render `Meaning 0.xx · Words x of y` (`Meaning not measured` when semantic cosine is omitted, `not measured` when `match` is omitted, `raw BM25` in detail and `--explain` when `wordScoreRaw` is present), surface per-group `Read as: ...`, `rules`, `re-ranker not applied`, `hint`, and per-hit `match.rules`, and display `No strong match` on non-empty weak-only groups while preserving `No matching authorized results.` / `no matching authorized results` on empty groups.
+
+## [v1.0.0-beta.151] — 2026-11-15
+
+### Knowledge lifecycle exporter: state-digest pinning, offline helper and status record (lifecycle pin race S1; owner ruling E901; card 4ab89a3c; no migration)
+
+- The knowledge lifecycle exporter pins a source to one or two accepted `sha256:<64 hex>` canonical Service state digests (`acceptedServiceStates`, mutually exclusive with legacy `expectedServiceRevision` for the transition release), cross-checks the published descriptor `content_hash` and the eight owner-plane knowledge columns before issuing a generation, records non-secret `LifecyclePinStatus` (`currentServiceState`, `acceptedServiceStates`, `acceptedStateCount`, `lastGoodRenewalAt`, `lastRefusalReason`, `lastRefusalAt`) in process memory, and provides `scripts/lifecycle-state-digest.py` (used by `setup.sh --with-knowledge-exporter`) with 39 cross-language test vectors.
+
+### Services & knowledge sources: lifecycle state-digest write refusal guard, deliberate-stop override, dry-run preview and four-plane pin status (lifecycle pin race S2; owner ruling E901; card 4c2c4868; no migration)
+
+- When `RELAYHALL_KNOWLEDGE_LIFECYCLE_CONFIG` is set, descriptor publish (`PUT /services/:id/descriptor`), owner-plane Service updates (`PATCH /services/:id`), knowledge-source registration and change-request approvals fail closed with `503 LIFECYCLE_STATE_UNKNOWN` when exporter config is invalid or the validation snapshot is missing or older than 30 seconds, and refuse with `409 LIFECYCLE_STATE_NOT_ACCEPTED` (naming the would-be `lifecycleStateDigest` and recording the refusal on the pin status) when the source is in `acceptedServiceStates` mode and the resulting digest is not accepted (`expectedServiceRevision` sources remain unblocked during transition).
+- Signed-in human dashboard sessions with a fresh single-use `knowledge.source.lifecycle_deliberate_stop` step-up token can explicitly override `409 LIFECYCLE_STATE_NOT_ACCEPTED` for a deliberate stop (refused with `403 BEARER_ACT_REQUIRES_SESSION` on bearer, Connector, Agent, API key and `cli_session` credentials, and absent from MCP tools); `?dryRun=true` returns the resulting `lifecycleStateDigest` and acceptance preview inside a rolled-back transaction, and `lifecyclePin` status is surfaced across REST, OpenAPI, MCP (`relayhall_knowledge_source_status_get`), CLI and Dashboard.
+
+### Knowledge sources & Action Center: per-lapse `staleSinceAt` and zero-migration owner action item (lifecycle pin race S3; owner ruling E901; card ce5cc236; no migration)
+
+- When a configured knowledge source's lifecycle renewal lapses past 45 seconds (`LIFECYCLE_STALE_SNAPSHOT_THRESHOLD_MS = 45_000`), the exporter latches `staleSinceAt` once for that lapse (frozen across repeated failed ticks and cleared on the next good renewal), surfaces `staleSinceAt` across REST, OpenAPI, MCP, CLI and Dashboard, and emits at most one open `decision:lifecycle-stale-<sourceId>` owner action item (visible only to root/administrator login sessions, markable seen per lapse, and resolved automatically on renewal).
+
+### Knowledge notes: seeded local graph explorer (knowledge views KV G5; owner rulings E899, E904, E906, E918; card 5fb5eb64; no migration; shipped dark)
+
+- Adds `/knowledge/graph?s=<source>&h=<handle>` and "Open in graph" entry points on the note reader, search rows and browse rows when a source's descriptor declares both `neighbourhood: true` and `edges: true`: keys nodes in memory by `noteId` (`N8` handle healing on re-read, one newest handle per `noteId` in `POST /knowledge-contents/edges`, clean seed reload on mixed-`dv` `invalid_handles`), supports Focus, paged Expand (`24` per page), Collapse, seed-only Depth 2, Re-centre, and on-demand pairwise link checks (`12`-node groups, concurrency `4`, one run per shown node set with cool-down) within caps (`150` nodes, `400` edges, `2` hops), and runs a bounded `<= 300`-tick `d3-force@3.0.0` Web Worker layout with automatic fallback to the keyboard-accessible list view and hostile-text-safe SVG `<text>` rendering.
+
+## [v1.0.0-beta.150] — 2026-11-15
+
+### Knowledge notes: note properties from the leading metadata block and back navigation to the source view (knowledge views KV-8; card 4efb6f86; no migration)
+
+- The full-page reader and side panel split a note's leading `---` metadata block off before rendering (strict scalar, list, boolean, number and ISO-date subset, bounded to 200 lines / 16 KiB, unparsed fallback for other dash-closed blocks) and render parsed properties under "About this note" without turning the block into a heading, table-of-contents entry or page title; Raw view stays exact.
+- Knowledge page views (`?tab=sources|notes`, `view=explore`, Browse `source`/`show`/`area`/`order`) are addressable and carried as `knReadOrigin` across Browse links, "Open full page", wikilink hops, trail steps and in-note anchors so the reader's back arrow returns to the originating view.
+
+### Services: knowledge-source descriptor publish and metadata update require a signed-in session (lifecycle pin race S0; card 4851f4fb; no migration)
+
+- `PUT /services/:id/descriptor` and `PATCH /services/:id` on a Service that is a knowledge source refuse bearer credentials with `403 BEARER_ACT_REQUIRES_SESSION` and record `service.descriptor_publish` and `service.update` audit rows in the act's transaction; signed-in sessions, initial registration and non-knowledge Services are unchanged.
+
+### Knowledge notes: auto-load backlinks pages at the end of the list (knowledge views KV-9; card 3b0f677c; no migration; shipped dark)
+
+- The reader's backlinks panel automatically loads up to 8 pages (`AUTO_PAGE_READ_CEILING`) per opened note as the end of the list enters view (each cursor once, one read in flight, stopping on failure or a looping cursor), while keeping "More backlinks" for manual paging and retry.
+
+### Telemetry: `otlp.codex` translation for recorded Codex exec shapes (telemetry S-C1; card 75de0b6b; no migration)
+
+- Adds the `otlp.codex` product profile (`codex_exec` aliased to `codex`) for recorded Codex runs: session start with provider, model and stated reasoning effort, user turns, and counted `response.completed` model calls with exact token figures, while refusing the recorded prewarm shape under `OTLP_CODEX_PREWARM`.
+
+### Knowledge notes: principal-scoped stable note ids and sealed cursor page counter (stable note id N1; owner ruling E918; card 2ee4003b; no migration)
+
+- Every content handle returned to an authenticated principal carries a 27-character `nid1_` HMAC-SHA256 `noteId` (`parentNoteId`, `originalNoteId`, `superseded.byNoteId`, `derivedNoteId` where present) derived from the active handle key, principal id, source id and ref; `noteId` is never issued without a principal and never accepted as an input.
+- Sealed page cursors (`neighbourhood`, `links`, `list`, `backlinks`) carry page counter `p`, refuse cursors at `KNOWLEDGE_CURSOR_PAGE_CAP` (1000) as `cursor_limit` before dialling the source, and refuse a source that returns the same cursor as `source_protocol_error`; dashboard "no note twice" deduplication keys on `noteId` first.
+
+### Telemetry: derived `allTokens` keyed on translation and provider (telemetry S-D3; owner ruling E919; card d0526009; no migration)
+
+- Read-time `allTokens` across sessions, session detail and stats counts `input + output` for `otlp.openinference` and `otlp.genai` rows regardless of provider (`allTokensUnknownConvention = 0`), `input + cache_read + cache_write + output` for other `anthropic` rows, `input + output` for `openai` rows, and `input + output` (repeated in `allTokensUnknownConvention`) for any other row across REST, OpenAPI, MCP, CLI and Stats.
+
+## [v1.0.0-beta.149] — 2026-11-14
+
+### Telemetry: real harness recordings as test fixtures (telemetry second wave S-B0; card fd45804f; no migration)
+
+- Sanitized recordings of four Claude Code print runs and two Codex exec runs (one thread, two turns) back backend and CLI tests: event and field names, the Codex service name, reasoning effort, prompt redaction, the prewarm response, and that Codex turn usage is cumulative per thread.
+
+### Connector ring: Codex usage is the last running total, never a sum (telemetry S-A fix; card 1c9bf639; no migration)
+
+- Codex prints the thread's running total on each `turn.completed`, so the ring now posts the last one whole instead of summing turns. A count the last turn did not print, or printed malformed, is null; counts are read as integers or ASCII-digit strings. Claude Code usage is unchanged.
+- The ring mutation drill's Codex sum control is re-anchored on the new code (it restores the per-turn sum) and names the renamed Codex usage test.
+
+### Telemetry: reasoning effort under envelope 1.1 (telemetry S-D1; card 1147c1dc; no migration)
+
+- `model.reasoning_effort` (none, minimal, low, medium, high, xhigh, max) is accepted under any 1.x label; any other value is refused as `INVALID_ENVELOPE`. `GET /telemetry/discovery` says `acceptedMinor` 1.
+- The connector ring reads `acceptedMinor` once per start and sends the effort Codex states only to a board that advertises it; any other board gets the 1.0 envelope without it. The ring mutation drill gains three effort controls.
+
+### Telemetry reads on every plane, with effort and All tokens (telemetry S-D2; owner ruling E888; card 0edd72e4; no migration)
+
+- Sessions, session events and Stats carry stated efforts, `effortMix` and `allTokens` (by provider; other providers counted as unknown convention), derived from stored rows.
+- MCP `relayhall_telemetry_presence_list`, `_sessions_list`, `_session_get` and `_stats_get` (introspection, `services:read`), OpenAPI entries, and CLI `relayhall telemetry presence | sessions | session | stats`, each one GET of the REST read route.
+- The dashboard shows an Effort column on Sessions and the session timeline, and an All tokens tile and a Reasoning effort table on Stats.
+
+### Knowledge notes: backlinks and edges relays (backlinks and graph G3; card 800cf823; no migration; shipped dark)
+
+- Descriptor notes flags `backlinks` and `edges`. `GET /knowledge-contents/backlinks` relays a note's backlinks (at most 24, no total, a sealed cursor); `POST /knowledge-contents/edges` answers the edges among 1 to 25 held handles of one source.
+- MCP `relayhall_knowledge_note_links` view `backlinks` and the read-only `relayhall_knowledge_note_edges`; CLI `relayhall knowledge backlinks` and `relayhall knowledge edges`.
+
+### Knowledge notes: backlinks panel in the reader (backlinks and graph G4; card b84ef9bd; no migration; shipped dark)
+
+- The full-page reader shows a Backlinks panel only for a source that declares `notes.backlinks`: 24 a page, no count, each title opening that note, further pages on a "More backlinks" click only.
+
+## [v1.0.0-beta.148] — 2026-11-14
+
+### Knowledge notes: browse a note's outgoing links (knowledge views slice S2; card dc72ced5; no migration)
+
+- `GET /knowledge-contents/links` relays a note's outgoing links from a source that declares `notes.links`: in body order, at most 24 per page, each a sealed handle with its title; an opaque cursor continues the same view. A source whose link index is not updated yet answers `not_available_yet`, shown as "Available after the link index update", never as an error or an empty list. MCP `relayhall_knowledge_note_links` gains the `outgoing` view; CLI `knowledge links`.
+- The full-page reader turns a note's wikilinks into reader links from the released pages, shows the rest as grey text, reads further pages on demand with a bounded automatic walk, and walks hops through history.
+
+### Agent writes: whether an agent wrote to a Task, and when (task-activity contract v2, owner ruling E864; card 62fc7bef; migration 194)
+
+- Migration 194 adds `mcp_action_log.board_write` (nullable; older rows never count) and a partial index for ok Task writes. A change tool's call counts as a write only when it made a 2xx non-GET board request that was not a dry run and whose answer did not say that nothing changed.
+- `GET /tasks/agent-writes?ids=` reads the newest agent write per readable Task (active, stale or none) beside the unchanged v1 activity route; MCP `relayhall_task_agent_writes_list` (introspection, `tasks:read`) reads the same route.
+
+### Agent writes on the dashboard (card 3f14b57a; no migration)
+
+- The In Progress Kanban card, the Map tile, "Currently working on" and Task details show "Agent wrote 3 min ago", "No agent write for 2 h" or "No agent write recorded" from one shared refresh, green under nine minutes and grey after. The card's agent-write line replaces the heartbeat badge.
+
+### CLI: `task-agent-writes`, and board text is inert in every human error (card 4d822b40; no migration)
+
+- `relayhall task-agent-writes <id>...` reads `GET /tasks/agent-writes` and prints state, age, exact time and who; `--json` prints the board's body unchanged.
+- Every human-mode error and refusal printer strips control characters from server text through one shared helper, and keeps a server message on one line. `--json` output, exit codes and the CLI's own wording are unchanged.
+
+### Connector ring: a run's usage on the board (telemetry design S-A; card 1c9bf639; no migration)
+
+- A ring run posts a session envelope as the harness starts and a usage envelope when it ends (model, token counts, Claude Code's estimated cost; null for a value the harness did not print), under the run's Agent, before its Report and its revoke. A failed post is named in the run Report and never fails the run.
+- No board-client failure skips a run's revoke; Retry-After is read as ASCII digits only and capped.
+
+### Knowledge notes: Browse a source's notes (knowledge views slice S4; card 864da0f4; owner ruling E869; no migration)
+
+- `GET /knowledge-notes` relays a source's note list (a source that declares `notes.list`): one page of at most 24 notes the caller may read, by title or path, each a sealed handle with its title, kind, category, compartment and snippet, narrowed by compartment, category or type; an opaque cursor continues the list. A note the caller cannot read is never listed or counted; an archive category is refused like an unknown one (E869). MCP `relayhall_knowledge_note_list`; CLI `relayhall knowledge notes`.
+- The dashboard Notes tab gains Browse: maps of content first, then topic hubs or every note, each title opening the full-page reader. `GET /knowledge-sources` carries each source's `archiveCategories`, which Browse never offers.
+
+### Report delete through a change request runs the direct delete's evidence check (owner rulings E767 A1 and E865; card 5752ccb0; no migration)
+
+- Approving a `report.delete` change runs the direct delete's lock order and evidence check inside the decide: a requester that is an implementation seat of any live-linked Task, or a decider the direct delete would refuse, is answered 409 `REPORT_IS_TASK_EVIDENCE`; lock contention is the retryable 409 `TASK_REVIEW_EVIDENCE_BUSY`. The request stays pending and the step-up is not consumed.
+- Task terminal writers (delete, a completing verdict, a move into completed or archived, finish without verification, owner completion) lock the Task's related requests before the feed lock, so a decide and a terminal act on the same Task no longer deadlock.
+
+### CI: the Knowledge search console drill has its own full-tier job (machinery queue 9b761f09)
+
+- The drill moves unchanged into `knowledge_console_controls` (120 minutes, its own database); the full tier now has thirteen jobs.
+
+## [v1.0.0-beta.146] — 2026-11-13
+
+### Task detail Relations: editable, linked Dependencies (owner ruling E766; card a5ff4546; no migration)
+
+- Task detail › Relations lists each Dependency and each Dependent as a link to its Task. A caller the server allows gets an Add Dependency picker (a board search narrowed to Tasks the caller can read) and a Remove control per edge; both send the same `POST /tasks/{id}/dependencies` and `DELETE /tasks/{id}/dependencies/{depTaskId}` the CLI and the MCP tools send, so the door decides. Its refusals (cycle, self, duplicate, not found, forbidden, hold) are shown in plain words.
+- `GET /tasks/{id}` carries `dependencyAccess.{add,remove}` (`allowed`, `reason`): a caller-scoped display hint asked of the same authorization stages the two routes pass. It is never a gate. It does not consult the Connector hold, so a Task read stays free of hold reads; a held Connector may be shown a control, and the act is answered 423 `USAGE_HOLD`.
+- The account-control arm of the shared authorization stage is one function used by the stage and the hint; its behaviour is unchanged.
+- `scripts/non-uuid-path-id-mutations.py`: the account-owner shape control names the full-UUID test in that function again.
+
+### Task detail Reports: link and unlink a Report through one door (owner ruling E767; card f3322b25; migrations 191 and 192)
+
+- A Task's Report link is now a soft, reversible fact: a live `task_references` row of kind `report`, kept equal to the Report's `task_ids` (native verdict Reports keep `task_ids` only). New routes `POST /tasks/{id}/report-links`, `POST /tasks/{id}/report-links/{reportId}/unlink` (a `reason` is required) and `GET /tasks/{id}/report-links[?include=unlinked]`.
+- Linking needs Report read plus Task write, Shepherd or Verifier standing. An implementation seat never unlinks; a link that is evidence of record needs the Verifier or the account owner; a completed Task admits only the account owner. A verifier Agent may link and unlink on its own bound Task only; every other act stays capped. Each act writes a stream entry, a `task.report_linked` / `task.report_unlinked` feed event and an audit record.
+- The older writers go through the door: `PATCH /reports` adds links and refuses removals, `POST /reports` with `task_ids` needs door standing on each Task, and deleting a live-linked Report needs unlink standing on every Task.
+- Both writes are keyed on the shared retry middleware (`task.report.link`, `task.report.unlink`; credential-scoped, replay `return`). Migration 191 adds the unlink columns and backfills both directions; migration 192 restates the two retry-contract CHECKs. `database/release-review-drain-preflight.sh` is the read-only release drain check.
+- Dashboard: Task detail "Reports & handovers" gains Link a Report, a per-row Unlink that asks for a reason, and an Unlinked group. MCP `relayhall_task_report_link`, `relayhall_task_report_unlink` and `relayhall_task_report_links_list`; CLI `relayhall task-report-link`, and `report update --add-task/--remove-task` use the door.
+- Lock order: a Report delete (hard and soft) and the Report-side door (`POST /reports` and `PATCH /reports` naming Tasks) lock the linked Tasks first, in ascending id order, then the Report, as link and unlink do, so they serialise with review entry, completion and review attempts and never deadlock. Lock contention (a deadlock, a lock timeout or a serialization failure), or links that keep changing during a delete, answers the retryable 409 `TASK_REVIEW_EVIDENCE_BUSY`, never a refusal of standing.
+
+### Knowledge search ratings on every plane (knowledge views slice S9; card 9d12548f; selector amendment v1.4; no migration)
+
+- A knowledge search result may carry, additively, `explain` (the retrievers that matched, its rank per leg, the source's own score and the best possible score in that mode), `authorityClass`, and `superseded` (a newer version exists; `by` is its sealed handle, sent only when the caller may read it). `score` is unchanged.
+- `includeSuperseded: true` asks a source for the older versions it hides by default. Each new field is validated on its own: a malformed or over-size value drops the field, never the result.
+- REST/OpenAPI, MCP (`relayhall_knowledge_source_search`), CLI `knowledge search --explain` and `--include-superseded`, and the dashboard console (rank, a score bar, Words/Meaning, Canonical/Wrap-up, Superseded, Show older versions).
+
+### Reorder a Project's Phases in one act (owner ruling E832; card c3853d59; migration 193)
+
+- `POST /projects/{id}/phases/reorder {order}` puts every non-archived Phase of the Project in a new order in one transaction. The set must match exactly (409 `PHASE_ORDER_MISMATCH`, nothing moves); authority is the Phase edit's on every Phase (403 `PHASE_REORDER_FORBIDDEN`); an unreadable Project is concealed, an archived one refused. Moved Phases rotate their revision; one `project.updated` event and one audit row per act.
+- Optional `Idempotency-Key` as the credential-scoped `phase.reorder` operation; migration 193 restates the two retry-contract CHECKs with it.
+- MCP `relayhall_phase_reorder`, CLI `relayhall phase reorder PROJECT PHASE_ID...`, and the dashboard: drag handles and Move up / Move down, shown only when `GET /projects/{id}/phases` says `viewer.canReorder`; keyboard focus follows the moved Phase.
+
+### Knowledge notes read as Markdown, on a full page of their own (knowledge views slices S1 and S3; card d1063d31; no migration)
+
+- The knowledge reader renders a note as Markdown (headings, lists, tables, footnotes, highlighted code, in-note anchors including non-ASCII headings). Mermaid diagrams are drawn in an isolated frame, `<iframe sandbox="allow-scripts">` loading `/dashboard/diagram-frame.html`, which nginx serves from one exact location with its own stricter policy (no network, scripts from this origin only, framed only by this origin). The dashboard's own policy and anti-framing headers are unchanged, and Mermaid is loaded only by the frame page, never by the dashboard bundle.
+- A note has a full-page reader with its own link, `/dashboard/knowledge/read?s=SOURCE&h=HANDLE`, opened from the reader panel. CLI `relayhall knowledge open HANDLE` prints that link after the same one read `knowledge get` makes, so a handle the caller cannot read gets the same refusal and no link.
+- New pinned frontend dependencies: `mermaid` 11.17.2 (frame page only), `highlight.js` 11.12.0 and `marked-footnote` 1.4.0.
+
+### Map: links route through local corridors and never get longer (owner ruling E833; card cf7d9c83; dashboard only, no API change, no migration)
+
+- A link between small projects stacked over a wide one no longer detours through a gap inside the wide project or past its far end: each routing run also considers the gaps of the boxes it can actually meet, and every candidate is still checked segment by segment.
+- The local search runs only when the plane-wide corridor would run more than 960 units beyond the plain elbow between the ports, and its route is kept only when it is strictly shorter. A repaired link never pushes another link longer, and the Map's route cache keeps the pre-repair claim of a held route, so Fit and zoom in the same band draw no link longer than before.
+
+### Knowledge sources may declare the note links and list reads (knowledge views slice V1; card cf631cb1; no migration)
+
+- A knowledge source descriptor's `notes` block is now `{protocol_version: 1}` with at least one of `neighbourhood`, `links` and `list`, each exactly `true` when present; before, it had to be exactly `{protocol_version: 1, neighbourhood: true}`. The source list passes the declared flags through. The Notes tab still reads only `neighbourhood`; the links, list and edges relays ship with later slices. No descriptor or default changes: nothing is switched on.
+
+### Knowledge note writes: named targets "shared" and {projectId} (F5 KF-CUT-T, core half; card 5d7859f8; no migration)
+
+- The note propose `target` also takes `"shared"` (the source's shared area) and `{projectId}` (that RelayHall project), relayed to the source as named targets. The core decides no authority: the source resolves a named target to the compartment the opaque `{compartmentId}` form names, with its unchanged checks; the caller's task context is always attested, so `"shared"` in a Task context stays refused. A project write still needs that project's task context.
+- REST and OpenAPI, MCP `relayhall_knowledge_note_propose` (schema and description), CLI `knowledge propose --target shared|project:<uuid>`, and docs `api.md`, `mcp.md` and the write-door contract.
+
+## [v1.0.0-beta.145] — 2026-11-12
+
+### Erase one knowledge document through a change request: `knowledge.document_erase` (document door design v1.2 section 10, card DD-7; owner ruling E536; migration 190)
+
+- A new change target `knowledge.document_erase` asks that one original document (`doc/<32 hex>`) of one native knowledge source be physically erased, on the note erasure machinery: the same filing arms (the document's owner Account or its own Connector or Agent, or an administrator with admin reach on the source), the same signed 7-day erasure order and the same receipt route `POST /approvals/{id}/erasure-receipt`.
+- The owner is proven from the core's write audit of DOCUMENT commits only (a commit whose intent row carries a document proposal marker); a note erasure now reads note commits only, so neither target reaches the other kind's records. Only the document's owner Account decides, on its own stored login session, with step-up and `knowledge-documents:write`.
+- A source's descriptor may declare `erasure: {protocol_version: 1, kinds: ['note', 'document']}`; the core accepts it before any source announces it. A request is fileable only on a source that declares `document`; a handle of a document's derived text is refused `DOCUMENT_HANDLE_DERIVED`.
+- The receipt must name both `governor_proposal_titles` and `governor_document_proposals` and carry the run's post-erasure `document_verification` (`{status, basis, failures}`, checked against the source executor's closed lists); a run whose own check failed (the executor's exit 4) is recorded and reads `erased_verification_failed`, with its failures, on the request page and the API, never plain `erased`. The recordable refusal codes are the source executor's document literals. Every reader is told what was erased and that no copy remains reachable through this record; only root and an administrator session read whether the bytes were retained because another record references them (`bytes retained: referenced elsewhere`). The dashboard request page shows the same section for a document.
+
+### Knowledge documents write door, status route, and CLI upload/download/status (F5 DD-5, DD-6; owner rulings E536, E789; no migration)
+
+- Streaming raw document upload (`PUT /api/knowledge-writes/documents/propose`), shared `POST /api/knowledge-writes/{propose,preview,commit}` with `kind: "document"` (including document `action: "retire"` and owner quarantine release `action: "review-release"`), and document digestion status (`POST /api/knowledge-sources/:id/documents/status` on `knowledge-contents:read`).
+- New delegable scope `knowledge-documents:write` (Agent mint-only; user role base; route allowance to `knowledge-contents:write` strictly on `POST /knowledge-writes/{propose,preview,commit}` via `mountedPath`), human act `KD1` (`knowledge.document.review-release`, code-only match `not_released_by_owner`, step-up bound to the proposal `target_id = proposalId`), and deployment-owner standing for `review-release` (§7.5: a parentless human Account holding role `admin` or `orchestrator` and the `root` scope in a stored login session).
+- Metadata-only MCP tools `relayhall_knowledge_document_preview`, `relayhall_knowledge_document_commit`, `relayhall_knowledge_document_retire`, and `relayhall_knowledge_document_status`, plus CLI commands `relayhall knowledge upload`, `relayhall knowledge download` (`-o`/`--output`, multi-window reassembly up to 128 windows and full SHA-256 verification before atomic file replacement), and `relayhall knowledge status`.
+
+## [v1.0.0-beta.144] — 2026-11-11
+
+### "Mine" covers your Connectors and Agents (owner ruling E826; card f6325cbb; no migration)
+
+- "Mine" on the Task surfaces (`GET /tasks?mine=true`, the board, ids, aggregates and `GET /tasks/graph`; MCP `relayhall_task_graph` `mine`; CLI `--mine`; the dashboard filter) now means My work for the caller and every principal under it: an Account's Connectors and their Agents at any depth, a Connector's own Agents. The roles are the Timeline's `scope=mine` rule: Assignee or claimant, account owner, creator, Shepherd, Verifier, and a Group owner the caller stewards.
+- Authorization is unchanged: the filter only narrows the rows the caller may already read. The walk goes down from the caller only; a Connector or Agent never reads its parent Account's tree.
+- Dashboard: a live update under Mine that is not plainly the viewer's goes to the bounded reconcile instead of being dropped.
+
+### Dashboard home: the section cards pack as masonry (owner ruling E825; card cb9b3624; dashboard presentation only, no API change)
+
+- A short home section card no longer leaves a tall gap under it: each card keeps a fixed column (by its id, for two and for three columns) and starts right under the card above it. A busy board's section is shorter (1962 to 1390px at two columns, 1389 to 1005px at three) and never taller than the plain grid.
+- Placement never depends on a card's height, so a card whose data arrives late moves no other card to another column. The DOM, tab and screen-reader order, the gap tokens and the one-column phone layout are unchanged; without ResizeObserver the plain grid stands.
+
+### Dashboard home: "Currently working on" shows 8 Tasks first (owner ruling E828; card cb9b3624; dashboard only, no API change)
+
+- The panel shows the first 8 in-progress Tasks in the same order, then **Show N more** (N = the rest), which expands the list, and **Show fewer**, which collapses it. The heading keeps the full total; with 8 or fewer there is no button.
+
+## [v1.0.0-beta.143] — 2026-11-10
+
+### Notes D-2: the note write door (card 0a42b17d; notes design v1.2 §3 and §4, owner rulings E498, E499 (2))
+
+- `POST /knowledge-writes/propose` (MCP `relayhall_knowledge_note_propose`, CLI `relayhall knowledge propose`) takes a note body of up to 256 KiB, an optional `retire` (with `revisionOf` and `expectedRevision`; the note is retired, never deleted), an optional `nonce` (1–128 printable ASCII characters; a retried propose returns the same proposal) and an optional `links` list of the sealed note handles the body cites as Markdown links whose target is `rh-handle:` and the handle.
+- Governed links in the body are checked before anything is sent: a note handle must be listed and of the same source; a Report link `relayhall:report/<id>@<content_hash>` and a Task link `relayhall:task/<id>@stream:<entry id>` must be readable by the caller exactly as the board would read them (the `reports:read` / `tasks:read` ceiling, then the object authority), else `link_not_readable`; a Report whose `content_hash` is null, a hash that is not the Report's, or an entry of another Task is `link_revision_invalid`; a missing revision is `link_revision_required`.
+- The signed write assertion carries `via` (`session` for a browser login session, `connector` for a Connector or a CLI login, `agent` for an Agent); the source stamps `authority: human-authored` only for `session`.
+- New source refusal codes pass through: `link_not_readable`, `link_revision_required`, `link_revision_invalid`, `unsupported_on_target`.
+- Deploy order (no 502 in either order): all of this is spoken only to a source whose registered descriptor declares `knowledgeSource.write.door_revision: 2`. A source without it keeps the pre-D-2 door: a 32 KiB body inside a 64 KiB request, no `via`, and `retire`, `nonce` and note links refused `content_invalid` by name before anything is sent. Register the `door_revision: 2` descriptor version only after the source and its gateway accept 1 MiB write requests.
+- Four planes: REST/OpenAPI, MCP and the CLI carry the new fields; the dashboard has no note editor yet (notes design §8, "later").
+- `scripts/knowledge-write-door-mutations.py` (full tier): one control per guard above, each red on exactly its declared tests.
+
+## [v1.0.0-beta.142] — 2026-11-10
+
+- CI: the full tier's ring drill moved to the blueprint controls job so the drill job stays inside its time limit.
+
+### Dashboard visual leftovers, batch 1 (presentation only, no API or behaviour change)
+
+- Home › Active Projects: a long unbroken project name wraps inside its card instead of running past it; the percentage keeps its own width beside it.
+- Access manager › Group directory bindings: the table has its own four-column layout, like the Identity providers table. Every column keeps a content floor, the External group reference field fills its column, the Bind button stays inside the table at 1280 and wider, and the rows collapse to two columns and then one on the width the table really has.
+- Create Project › Owner and a credential's Transport selector (My connections › Edit permissions) are the shared themed select; the form's own field styling no longer paints over it.
+- A custom accent's hover and active fills are always visibly different from the accent and from each other, wherever the contrast pairs allow it. A dark accent in relay-dark (a deep red, for example) used to get the same colour for all three, so a pointer or a press showed nothing. Contrast is unchanged: the on-fill ink stays at 4.5:1 and each fill at 3:1 on the surface.
+
+### The built-in default knowledge connector on a fresh install (owner rulings E543, E820; design amendment F14-DKC, no migration)
+
+- `GET /knowledge-source-administration` and `GET /knowledge-source-registrations` carry `defaultConnector`: RelayBrain (slug `relaybrain`, profile `solo-compose`, plugin `relaybrain`, credential reference NAME `knowledge-source/relaybrain`, default endpoints on `relaybrain-gateway:8443`, no write endpoint), derived on every read from the Services, registration and grant tables. Nothing is seeded. Its `status` is `available`, `registered-pending-operator`, `core-side-ready` (the core holds the bearer and has signed a lifecycle generation, nothing more) or `by-hand`; it carries `serviceId`, `origin`, `trustMode`, `pinnedCertificate`, `credentialResolves`, `credentialEntryConflict` (an entry placed under the name before registration: a problem, registration would refuse), `lifecycleExport` and six `setupSteps`. The core ticks only steps it can see; the two only the RelayBrain host observes are `hostOnly` and never ticked. Each source and registration row gains `builtInDefault` (true iff its slug is `relaybrain`). The same gates as before decide who reads; no route, scope or authorization file changed, and no principal, credential or grant is created.
+- Dashboard: Knowledge, Sources shows a RelayBrain card after the board's own source while it is available (the six steps with copy buttons, a link to `/settings/services?connector=relaybrain`, and the plugin's settings when installed); a registered `relaybrain` source is badged "Built-in default connector". Settings, Services shows the checklist banner and **Use RelayBrain defaults**, which fills in the slug only; the registration form gains an optional slug field.
+- MCP: the concise answers of `relayhall_knowledge_source_administration_list` and `relayhall_knowledge_source_registration_list` start with the default connector's status and next step (as data); detailed answers carry the whole envelope. Stated omission (E537, E549): registering the source and replacing its certificate stay off MCP.
+- CLI: `relayhall knowledge-sources admin` and `relayhall knowledge-source-registrations list` print the default connector (and, with no registration yet, its six steps).
+- `setup.sh`: the first-run Next Steps name the default connector; `./setup.sh --with-default-knowledge` is a read-only host check that prints the six steps; `sudo ./setup.sh --with-knowledge-exporter` may leave out `--service` when exactly one published, registered `relaybrain` Service exists, after a y/N on its name, endpoint and pinned fingerprint.
+
+## [v1.0.0-beta.141] — 2026-11-10
+
+### Dashboard home: sections side by side, a shorter page (owner ruling E802; dashboard presentation only, no API change)
+
+- The home page's section cards (Needs your action, Reports, Currently working on, Activity, Active Projects, System Status) now share one responsive grid instead of each spanning the whole page: one column on phones and narrow windows, two from 44rem of page width (tablets, desktop with the sidebar open), three from 78rem (wide screens, or the sidebar collapsed). The column count follows the width the page has, not the viewport, so collapsing the sidebar is taken into account. Cards keep their own height, and the cards are placed row by row in their existing order, so reading and keyboard order follow what is on screen.
+- Tighter spacing from the existing spacing tokens: the page no longer adds a second inset inside the app shell's, the greeting band is shorter, and the section cards use one step less inner padding. Below 1280px the page starts below the floating menu button. At 1440px the page is about a third shorter.
+- Every section, heading, landmark and read is unchanged; no permission or behaviour changes.
+
+### Map: live updates no longer flash the connections (owner ruling E804; dashboard only)
+
+- A Task or Subtask change arriving live no longer redraws every connection on the Map. Before, each update threw away every routed path, drew all of them as dashed placeholders with "Calculating connections…", and routed the whole Map again. Now a route is kept in a cache under its relationship and both ends' positions: an update that moves nothing re-routes nothing, and the paths on screen stay exactly as they are.
+- When cards do move, only the connections whose ends moved, or that a newly placed card now sits on, are routed again; every other path rides along unchanged. The old path stays drawn until its new route is ready.
+- A burst of updates is routed once: routing waits until changes have paused for half a second (and at most two seconds while they keep coming). Routing still runs in its background worker, off the page's main thread. "Calculating connections…" now appears only while a view is routed for the first time.
+
+### Map cards: the Subtask bar by state, and every tile opens in a new tab (owner rulings E795, E796, E797)
+
+- A Task card on the Map now draws its Subtask bar exactly as Task detail does: one segment per state (completed, skipped, to be reviewed, in progress, stuck) on the not-started track, with Task detail's colours. Both bars read one table (`SubtaskProgressBar`), so they cannot drift. The bar's accessible name says every state it shows ("3 of 7 subtasks done: 2 completed, 1 skipped, 1 in progress, 3 not started"), and the Map legend explains each segment.
+- `GET /tasks/graph` (REST, and MCP `relayhall_task_graph`, which dispatches through the same route; described in `docs/api.md` and `docs/mcp.md`, as the route has no OpenAPI schema) adds `progress.byStatus`, the count of Subtasks in each state, beside the existing `done` and `total`. It is read in the same query over the same authorized Task ids; no new read, scope or authorization. The graph's ETag now rotates when a Subtask changes state with `done` unchanged.
+- Every Map tile that opens a page is now a real link: a Task card and its far-zoom shape to the Task's page, a Project tile to the Project's page, a Phase tile to the Phase's page. Middle-click, Ctrl+click (Cmd+click on macOS) and the browser's "Open link in new tab" open it in a new tab; a plain click opens in place as before, and a drag still pans the Map and opens nothing.
+- A Project or Phase tile opens its page on a plain click (before, a click only selected it); focusing it still selects it and lights its chain. A tile whose Project or Phase the Map cannot name (Tasks with no Project or no Phase, or a Project name two Projects share) keeps its selection control.
+
+## [v1.0.0-beta.140] — 2026-11-10
+
+### Erase one knowledge note through a change request: `knowledge.note_erase` (note erase design v1.4; owner rulings E784-E786, E794; migration 189)
+
+- A new change-request target asks that ONE note of ONE native knowledge source be physically erased. It names the source as `targetId` and the note by `{refSha256}` (the sha256 of its ref) or by `{handle}` (a sealed note handle of that source, unsealed only to compute the sha and never stored); a raw `ref` is refused `422 RAW_REF_REFUSED`. The request stores `{erase: true, refSha256}` and a 20-2,000 character reason, on every filing.
+- Who files: the note's owner Account, or its own Connector or Agent, or an administrator holding `services:admin` with admin reach on that source (root, an administrator login session, or an administrator Connector with an admin Grant on the source; never an Agent). The owner is proven from the core's own write audit: a committed (or `commit_unverified`) write of that ref sha on that source, every such row naming one Account. Anyone else, and any note without that proof, is answered `404 TARGET_NOT_FOUND` exactly as an absent note. A source whose descriptor does not declare `knowledgeSource.erasure = {protocol_version: 1, kinds: ['note']}` (a new optional descriptor block, v2 dynamic-opaque sources only) is refused `422 unsupported_on_target`. One request per note is open at a time: pending, or approved with an unexpired order that has not run (`409 NOTE_ERASE_PENDING`).
+- Who decides: only the note's owner Account, on its own stored dashboard session, with step-up and `knowledge-contents:write` (decider tier `account`). Root, administrators, the break-glass session and the owner's Connectors and Agents never decide it. The owner deciding its own request (or its own Connector's or Agent's) is the design: that self-decision is lifted for this target only. An administrator's filing is a Decision item waiting on the owner in the Action Center (bell, `GET /notifications/actions`, `GET /notifications/actions/owner`, `relayhall_action_items_list`, `relayhall actions`), content-free on a bearer.
+- Approving it erases nothing and dials nothing: the decision signs an erasure ORDER with the knowledge assertion keyset under its own token type `rh-knowledge-erasure-order+jwt` (claims `iss`, `act`, `aud`, `rid`, `src`, `rsh`, `iat`, `nbf`, `exp`, `jti`; valid for 7 days), records its nonce in the emitted-nonce set inside the decide transaction, and writes `applied_effect.order` with the signed order. Without the keyset the decision is refused and nothing is written. The signed order is returned only by the session reads under `/approvals` (to the owner, root and administrators); the requester's status read on REST and MCP, the decision's event and its audit row never carry it. A person runs the order on the source's host.
+- `POST /approvals/{id}/erasure-receipt` (login session of the owner, root or an administrator, step-up `knowledge.note.erasure.receipt` bound to the approval) records the run's receipt envelope, verified against the order (request, source, ref sha, the receipt ref's sha, order nonce and key id, the canonical receipt sha256 and the receipt id), keeping only the receipt id and sha, the close time, the backup and WAL-archive deadlines, whether shared bytes were retained and the residual `governor_proposal_titles`; or one refusal code from a closed list. The request page shows the residuals (the receipt's residuals, host snapshots, past titles in the source's write-proposal records) before and after the run, and the order's state (`ordered`, `refused`, `lapsed` after its expiry, `erased`).
+- Planes: filing on the dashboard, REST (`POST /delegation/access-requests`, `POST /approvals/requests`), MCP (`relayhall_access_request`) and the CLI (`relayhall access-request file --target-type knowledge.note_erase`). Deciding, reading the signed order and recording the receipt are dashboard and REST session acts only: never on MCP, and not CLI hand-off acts in this version (the type is unrendered, `HANDOFF_KIND_NOT_RENDERABLE`). The CLI's read-only Action Center command `relayhall actions` gains the name `relayhall action-items`. The target is excluded from every revert (lifetime `keep` only).
+- The recordable refusal codes are the source executor's own printed strings, byte for byte: its ten order verification codes, `unknown reference`, `order ref_sha256 does not match ref`, `erasure needs a tombstoned head: retire the live note first`, and the two run-level request checks `order ref_sha256 does not match existing request` and `order request_id mismatch`. Recording one changes no authority; it marks the order refused with that code. Configuration, host and database messages the executor prints are not recordable.
+- The dashboard's request page and the decider's drawer show the note's facts (source, the first 12 hex of its ref sha256, compartment, first commit, filer), the order's state (`not decided`, `ordered` until its expiry, `refused <code>`, `lapsed`, `erased` with the receipt id), and the three residual lines, before the decision and after the run (with the backup and WAL-archive deadlines once the receipt holds them). The signed order is shown, with a copy control, only where the session point read returns it and the server names the viewer as the note's owner, root or an administrator (`decision.noteErase.mayHandleOrder`). The same people record the run's receipt envelope or a refusal code from a step-up form that posts `POST /approvals/{id}/erasure-receipt` and shows the API's error codes as they are.
+- An erasure order is signed only under an active key id of 1-64 characters of letters, digits, dot, underscore or hyphen; any other is refused at the decision `503 ERASURE_ORDER_KID_INVALID`, and nothing is written. Two concurrent filings on one note are serialised inside the filing transaction (an advisory lock on the source and ref sha, then the open-request check again): exactly one is filed.
+- Migration 189 restates `approvals_target_type_check` with 71 target types (187's 70 plus `knowledge.note_erase`). The owner approved it by sha (owner ruling E799).
+
+## [v1.0.0-beta.139] — 2026-11-10
+
+### Dashboard visual fixes A (owner ruling E802 items 1–4; presentation only, no API or behaviour change)
+
+- Access manager › Identity providers: the table has its own column layout. The Declarations badges wrap inside the widest column instead of running under the Discovery column, the three actions (Check connection, Allowed groups, Step-up) stack as one group, and the rows collapse to two columns and then one on the width the table really has, not the window's. Every column keeps a content floor and the first collapse starts at the sum of those floors, so the Status pill never runs over Declarations on a wide screen. The bind select (Identity provider) and the "Allow a group" select are the shared themed select.
+- Access grants › Current grants: the rows collapse on the list's own width, so the Edit and Revoke pair is never cut off and nothing runs outside the card; as a last resort the table scrolls inside itself, never the page.
+- Identities › an identity: links (Connectors, parent, audit log) use the accent link colour, and every scope is the same scope chip the Access manager and the approvals queue use.
+- Project › Access & capabilities › Project owner: the "Assign, transfer or clear owner" selector is the shared themed select, so it follows the theme like every other select instead of a white native box.
+
+### Dashboard visual fixes C (owner ruling E803; presentation only, no API or behaviour change)
+
+- Settings › My connections: every connection row has one composition — name and kind, last seen and state on the first line, the actions on their own line beneath — whatever the name's length. A Main connection's keys are a padded block with one row per live key, and every scope list (the keys' scopes and the Advanced tab's issued and effective scopes) is a row of the same scope chips the Access manager uses. The text inputs and selects use the shared form fields.
+- Settings › Appearance: a custom accent colour now drives the whole accent family, not only filled buttons: accent text and labels, links, chips and soft fills, hover and active steps and the focus ring follow it in the dark and light Themes (high contrast keeps its own accent, as before). Each derived colour is kept inside the contrast pairs the design system declares for it, moving towards the Theme's own ink only as far as a pair needs. The live preview derives the same family for the Theme it shows, so its Sign in label follows the accent too.
+- Sidebar: the Orb (Activity Status) sits on a dark stage in the light Theme, so its light particle cloud no longer washes out on the pale rail; the dark and high-contrast Themes are unchanged.
+- Rendered Markdown (Project Charter, its version view and the About page's team notes): lists are indented and paragraphs keep their spacing, so numbers and bullets no longer sit on the card's edge. The Charter's Versions, Edit and Request a change actions are one button size.
+
+## [v1.0.0-beta.138] — 2026-11-10
+
+### Each Phase has its own page inside the Project page (owner ruling E797; dashboard only, no API change)
+
+- A Phase now opens at `/projects/<id>/phases/<phaseId>`, drawn inside its Project's page: the Project heading and section navigation stay, Phases is the current section, and "Back to Phases" and the browser's Back return to the Project's Phases list. A deep link and a reload open the same Phase.
+- The page shows the Phase's name, goal and description, its Tasks (the Project Work view's read narrowed to the Phase, with the same rows), and the Phase form. The Phases list and the Phase page now share that one form: the same fields, validation, `PATCH /phases/{id}` update, default Verifier field and change request for the goal.
+- The Phases list names each Phase as a link to its page; Edit, Archive and Delete stay in the list.
+- A Phase the reader cannot read (400, 403 or 404), an unknown id and a Phase of another Project all show "Phase not found", with nothing of the Phase in the heading or the page title and no Task read behind it. Focus moves to the page heading.
+- Four planes: presentation only. The Phase reads and the update already exist on REST/OpenAPI, MCP (`relayhall_phase_get`, `relayhall_phase_update`) and the CLI (`relayhall phase get`, `relayhall phase update`); no route, scope or authorization changed.
+
+### The Knowledge page has a Notes tab (card 6f1e7d16, slice D-5; no migration)
+
+- The Knowledge page shows a **Notes** tab when at least one knowledge source you may search says it supports note links (`notes: {protocol_version: 1, neighbourhood: true}` in its description). `GET /knowledge-sources` now passes that flag on for such a source; nothing else in the answer changed.
+- The tab lists maps of content (MOCs) and authored notes (session, decision, architecture, how-to and general notes) through `POST /knowledge-queries` under your read scope, narrowed by note type and source, with a compartment filter that only narrows what is shown. A note's title opens it in the same reader the Search tab uses.
+- **Explore links** on a note, or a sealed handle typed in, shows the note's neighbourhood through `GET /knowledge-contents/neighbourhood`: its outbound links and backlinks to depth 1 or 2, up to 24 per page with more loaded on request, a walk trail to step into a neighbour and back again, and the note's readable Report and Task references with the revision each one cites. Notes, Reports and Tasks you cannot read are never counted or marked.
+- Four planes: the neighbourhood read already exists on MCP (`relayhall_knowledge_note_links`) and the CLI (`relayhall knowledge neighbours`); no route, scope or authorization changed.
+- The connector bootstrap Skill (`relayhall-connector-bootstrap`), `docs/knowledge-search.md` and `docs/connector-onboarding.md` now describe how sessions keep notes: one `session` note per Account, Project and bound Task or Connector; the Project's MOC updated once, at a session's end, and never wider in audience than the narrowest note it links; note links written as `rh-handle:<sealed-handle>`, Reports and Tasks cited with their revision, and `[[wikilinks]]` left as plain text.
+
+## [v1.0.0-beta.137] — 2026-11-09
+
+### Project detail is a full page with its own link (owner ruling E792; dashboard only, no API change)
+
+- A Project now opens as a full page at `/projects/<id>`, like Task details, instead of a window over the Projects list. The page carries the Project's name, its status and actions, and a section navigation on the left: Overview, Work, Resources, Records, Access & capabilities, Charter and Phases.
+- Every sub-view has its own address under the Project's link (`/projects/<id>/work`, `/resources`, `/records`, `/access`, `/charter`, `/phases`), so a deep link and a reload open the same sub-view, and Back from the Charter or Phases returns to the same Project rather than to the Projects list. Focus moves to the page heading on every move.
+- Every entry point opens the page: the Projects list cards (the card's name is a real link), Blueprint results and ledger rows, the activity timeline, Report cards and Report details, and the approval queue's Charter and Phase links. The old `/projects?open=<id or name>` address redirects to the page and replaces its history entry; links that only know a Project's name (the task card badge, Reports without a project id) still use it.
+- The page reads the same `GET /projects/:id` and the same sub-view reads as before. A Project the reader cannot read shows "Project not found" on every sub-view, on a deep link and after a reload, exactly as the API conceals it, and nothing behind it is requested.
+
+## [v1.0.0-beta.136] — 2026-11-09
+
+### Role promotions narrow every live credential of an appointed Main (RF-4 slice C; owner ruling E776; no migration)
+
+- A role promotion now narrows the scopes the new role adds on every live credential of the Account's appointed Main Connectors, stamped or not: an mcp-pinned key issued before the appointment and an old key with no seeded stamp and an empty narrowing no longer gain them. With the derivation switch on, those keys stay at what they held; a demotion and a later re-promotion give nothing back; a widening still needs an explicit authority edit with step-up. Revoked and expired keys and keys whose rotation grace has lapsed are left alone, and a key that holds only `holds:write` gets no narrowing. This applies whether the switch is on or off; with it off, a key still holds exactly what it held before the promotion.
+- The pre-switch seed script (`backend/scripts/seed-main-narrowing.js`) still seeds a key whose only narrowing came from a promotion: such a key records what the promotion added in `metadata.promotion_narrowed_scopes`, and rotation copies the record. A stamped key, or a key with a narrowing beyond that record, stays decided, so a scope the owner lifted stays lifted.
+- An authority edit that takes an appointed Main's key off `holds:write` (owner ruling E773) now writes the narrowing that keeps the key at the scopes the edit requested (the role's scopes minus the requested ones) and stamps it decided. Before, such a key started deriving its whole Account role with the derivation switch on, `*:admin` scopes included. An earlier narrowing on a scope the key already stored stays; a scope the edit adds beyond the stored list is the edit's decided widening.
+
+### Full tier: `live_gates` split in two (CI wiring only; no product change)
+
+- The full-tier job `live_gates` outgrew its 150-minute limit once the review fix batch wired more live suites into it, so the later steps never ran. The change-request target drills, the F2-MAIN live suites and the RF-4 Main key seeding steps now run in a new job `live_gates_targets` (own PostgreSQL service, same set-up steps, timeout 150 minutes); `live_gates` keeps the rest (timeout 120 minutes). Every gate step keeps its name and appears once.
+
+## [v1.0.0-beta.135] — 2026-11-08
+
+### Role promotions narrow every seeded credential (RF-4 slice B; owner ruling E755; no migration)
+
+- A role promotion never widens a key already seeded with a narrowing: the scopes the new role adds are narrowed on every live seeded credential of the Account's appointed Main Connectors, in the role change's transaction, on both doors (`POST /principals/:id/role` and an approved `identity.role` change), with one `credential.edit` audit row per credential (`seed: E755`). A credential is seeded when it carries the seeded stamp (so a key seeded to, asked for, or lifted to the whole role, whose narrowing is empty, is included), when its narrowing is non-empty, or when it is an OAuth-issued token. Widening such a credential needs an explicit authority edit. A scope narrowed this way stays narrowed through a demotion and a later re-promotion; it comes back only with a new explicit authority edit. An unstamped key with an empty narrowing (an mcp-pinned key, which derives in full) is left as it is.
+- The same promotion keeps a transitioned OAuth Main's live transition receipt in step: the receipt gains what the new role adds whether or not a live token is left, so a fresh OAuth code exchange or a re-authorization after the promotion derives no scope the narrowed token lacks. The `principal.role.changed` audit row names the receipts it narrowed (`narrowedReceiptsOnPromotion`).
+
+### Every appointment door seeds the Main keys; the derivation switch is checked at boot (RF-4 slice B; owner rulings E717, E697, E703; no migration)
+
+- The OAuth Main transition (`POST /principals/:id/owner-control/oauth-transition`) now seeds the Connector's existing `any` and `api` keys to their stored lists in its transaction, as the owner-control route and an approved `identity.main_appointment` change already do; the review shows each key as it will be after that seed. OAuth tokens follow the transition receipt and are not seeded.
+- The seed covers keys in rotation grace, which are still accepted, and measures each key against the Account role's whole delegable set.
+- A key whose narrowing has been decided (by a seed, by the narrowing of a new key on an appointed Main, or by an edit of a Main key) carries `metadata.narrowed_scopes_seeded_at`, and rotation copies it. The pre-switch seed script (`backend/scripts/seed-main-narrowing.js`) never changes a stamped key or a key that already carries a narrowing, so a scope the owner lifted stays lifted. A re-appointment still seeds again (E717).
+- Issuing a key on an appointed Main is refused (`503 MAIN_NARROWING_UNRESOLVED`) when its narrowing cannot be worked out, and an appointment whose seed cannot run is refused; a key is never stored or seeded un-narrowed.
+- My connections (`GET /principals/me/connectors`) reads the same two OAuth facts as the request path, so its source and effective scopes agree with `GET /principals/me`, MCP whoami and the CLI.
+- The audit `scopeSource` of `task.account_disposition` and `principal.owner_control` follows the key (the one resolver), not the switch.
+- A live OAuth Main transition receipt is the only source of a transition: the credential-metadata flags (`oauth_main_transitioned`, `oauthMainTransitioned`, `mainDerivation: v1`), which nothing writes, are no longer read.
+- The derivation switch is read and validated once at boot, before the server binds: conflicting `RELAYHALL_MAIN_DERIVATION` and `RELAYHALL_MAIN_DERIVES_FROM_ACCOUNT` stop the process, and one line names the mode. A request path no longer throws on a mismatch; it reads the switch as off.
+- New full-tier steps: the live suite `npm run test:main-key-seeding` and `scripts/main-key-seeding-mutations.py` (seeding, resolver and narrowing controls).
+
+## [v1.0.0-beta.134] — 2026-11-08
+
+### Main key edits with the derivation switch off; role promotions (owner rulings E754, E768, E755; no migration)
+
+- With `RELAYHALL_MAIN_DERIVATION` off, every edit of an appointed Main's key is measured against what the key holds (its stored scopes minus its narrowing), as at beta.128: a requested scope it does not hold is added to the stored scopes, a held scope the request leaves out is narrowed, and a request that does both is one act that does both (a widening, with step-up and a lifetime). A remove-only request is a narrowing. The size of the request never changes this. The Main's own authority-edit ask, the change request `credential.scopes`, the decider's view and the dated revert measure the key the same way. With the switch on nothing changes.
+- A role promotion never widens a key already seeded with a narrowing: the scopes the new role adds are narrowed on every live key of the Account's appointed Main Connectors whose narrowing is non-empty, in the role change's transaction, on both doors (`POST /principals/:id/role` and an approved `identity.role` change), with one `credential.edit` audit row per key (`seed: E755`). Widening such a key needs an explicit authority edit.
+- The same promotion keeps a transitioned OAuth Main's live transition receipt in step: the narrowing it adds to the keys is added to the receipt (and a receipt that already carries a narrowing gains what the new role adds), so a fresh OAuth code exchange or a re-authorization after the promotion derives no scope the narrowed token lacks. The `principal.role.changed` audit row names the receipts it narrowed (`narrowedReceiptsOnPromotion`).
+
+### A bearer cannot restore an archived Task through another door (card RF-5; no migration)
+
+- A bearer's status move out of Archived is a restore whichever door sends it: the generic edit (`PATCH /tasks/{id}`, also sent by `relayhall_task_move` and the CLI's `move`) and the batch edit (`PATCH /tasks/batch`). It meets the same check as `POST /tasks/{id}/unarchive`, under the Task row lock: a Connector or Agent without account control of the Task is refused `403 TASK_ARCHIVE_FORBIDDEN` and the Task stays archived; the Account's own Main passes, as it does on the restore door. Human sessions are unchanged.
+- The human-act catalogue names the new doors, `T14` (generic edit) and `T15` (batch edit), each with the standard refusal and a fileable `task.archive` restore request. A batch row refused by the archive check now carries `code: TASK_ARCHIVE_FORBIDDEN`, so its block names the act (`T11` archive, `T15` restore).
+- A census (`taskRestoreDoorsCensus.test.ts`) derives the writers from `TaskManagerDB`, the REST doors from the routers the server mounts, the MCP doors from the MCP tool list and the CLI doors from the CLI source, and is red for a door out of Archived that no restore row names.
+
+## [v1.0.0-beta.133] — 2026-11-08
+
+### Action for operators: identity-provider secret variables (no migration)
+
+- An identity provider's secret variables (`clientSecretEnv`, `clientPrivateKeyEnv`) must now be named `RELAYHALL_IDP_SECRET_<NAME>`. Rename every such variable in the deployment environment before filing.
+- A pending `identity_provider.policy` change request that names any other variable is refused at decide (`INVALID_SECRET_ENV_REF`) and must be filed again with the new name. Identity providers already stored are unaffected.
+
+### Change-request deciders are no weaker than the direct door (design 8.3; no migration)
+
+- Every change-request target's decider is now at least as strict as the act's direct door, and the apply runs the direct act's own code as the decider. Root-only doors are decided by a root session only: `identity.terminate`, `personality.rows`, `identity_provider.policy`, `appearance.change`, `webhook.change`, `litellm.change`, `notification.endpoint`, `directory_group.reference`, `profile.definition`, `group.home_pointer`, `identity.home_group` and `task.native_quarantine`.
+- New decider tier `account`: `identity.main_appointment` and `connector.hold_enrolment` are decided only by the Account the change is about, on its own stored session, never by root or an administrator for it. A Main appointment applies through the owner-control door's own core (the OAuth-origin gate, the E717 key seed, the audit row and the read-cache publish); Budgets enrolment and leave apply through the enrolment service's own core.
+- `task.owner_completion` applies only for a decider with account control of the Task (or, for a whole Task, its independent Verifier in review), and the audit names the Account that controls the Task. `connector.register` refuses an approval that registers under another Account unless root decides it, and bounds the first credential by the decider's own scopes. `connector.hold` never applies a clear (a person releases a hold).
+- `knowledge.repository_register` is decided by root or an administrator, and the repository applies run as the deciding session's own authorization and scopes, never as a synthetic root actor; the decider's tier, declared self-decision mode and required scopes are re-checked for every target in the table, including those without a runtime apply.
+- A target's declared `selfDecision` mode is enforced at runtime, and a family module that re-declares a seeded target with a different decider refuses to load. The owner tiers of `project.owner`, `charter.revision`, `task.roles`, `task.access`, `phase.access`, `knowledge.repository_attach` and `knowledge.repository_unregister` now also require the scope their direct door requires.
+- `identity.terminate` refuses a termination whose subtree holds the decider and one that would leave no active root Account.
+- `identity_provider.policy` reads a provider secret only by a reference in the `RELAYHALL_IDP_SECRET_` namespace, at filing and again at decide, with one refusal that does not depend on whether a variable exists.
+  **Action for operators:** rename every provider secret variable a change request names (`clientSecretEnv`, `clientPrivateKeyEnv`) to `RELAYHALL_IDP_SECRET_<NAME>` in the deployment environment. A pending `identity_provider.policy` request that names any other variable is refused at decide (`INVALID_SECRET_ENV_REF`) and must be filed again with the new name. Identity providers already stored are unaffected: their secrets were stored at apply and are not re-read.
+- A census test derives every target's direct doors from the human-act catalogue and the scope map and fails when a decider is weaker.
+
+### CI wiring and test honesty for the F2-MAIN live suites (review batch, card 9981e981; no migration)
+
+- Each of the thirteen live suites of the Main derivation train that no tier ran (`S0`-`S6`, `T2a`-`T3d`) is now a named full-tier step with its own `npm run test:*` script (`S1`, `S3` and `T2a`-`T3d` had none), registered in `scripts/ci-gate-steps.txt`; both forges carry the same workflow.
+- A live suite that may be picked up by a plain jest run now follows one rule (`support/liveSuiteDatabase.ts`): it skips only when nothing live was asked for, and fails, naming the database only (never the URL or the password), when `RELAYHALL_LIVE_REQUIRED` (set by every full-tier step) or an explicit `RELAYHALL_TEST_DB_URL` asks for it and the database is missing or unusable. The CI service database `relayhall_ci` is accepted by `S1`, `T2a`, `T2b` and `T3a`.
+- A census (`liveSuiteCiWiringCensus.test.ts`) reads the suite files, the full-tier steps, the npm scripts and the jest ignore list, and is red for a live suite no full-tier step runs or a skippable one run without `RELAYHALL_LIVE_REQUIRED`.
+- Test fixes: the Group vocabulary check derives both sides from the constant and the live CHECK; the E705 appointment step-up test dropped by a merge is back; the human-act catalogue validator is fed bad rows; the notification-delivery check asserts its exact status; the lifecycle-policy coverage reads the `...Within` body that carries the mutation.
+- Mutation drills: the Group roles drill and the change-request target drill are re-anchored on the code they now measure, so every control runs.
+
+### Automated Verifier: a failing Report is superseded only through a recorded link (review fix RF-2, card `3ed090df`; owner ruling E752; no migration)
+
+- `TaskReviewerService` no longer treats a failing test/build line as resolved because of a Report's title, summary or section heading, or because the line calls itself historical; the fixture-fitted phrase list is gone. A line that itself says the check then passed is still resolved in place, as before the disposition contract.
+- An older failing Report is superseded only through a supersession link the server recorded: a Task Reference of kind `report` whose `metadata.supersedesReportId` names it, pointing at a clean Report created after it. A newer Report with one positive line, a recorded rejection, an archived status, an older commit SHA or prose naming the Report no longer supersede it (an older Report saying `jest: 3 tests failed` and a newer one saying only `lint passed` now reject again).
+- Recording a supersession link is a verify act (owner ruling E762): only the Task's Verifier or the account owner/Main may write it. The point stage classifies the write as `verify` (`403 FORBIDDEN` without it) and the handler refuses an implementation seat (claimant/Assignee, executing Service, finisher, implementer Agent and their chains) or any other caller, administrators included (`403 SUPERSESSION_LINK_FORBIDDEN`); a plain Task Reference keeps its Task write authority. The Verifier honours a stored link only while its recorded writer still holds that standing, so a row written by an implementer, directly or before this rule, is ignored. `GET /tasks/{id}` carries the caller-scoped `supersessionLinkAccess` display hint, and the dashboard offers **Mark superseded** only when it is true.
+- `POST /tasks/{id}/references` (and `relayhall_task_reference_create`, which dispatches through it) refuses a supersession link by name, `INVALID_SUPERSESSION_LINK`, unless both are live Reports, the superseded one is already linked to the Task and the superseding one was created after it; `dryRun` runs the same checks. Same route, same Task authority on every plane: the CLI gains `task-reference add --supersedes REPORT_ID`, and the dashboard's Verifier evidence panel gains **Mark superseded** beside a current failure.
+- New live suite `npm run test:reviewer-supersession` runs the Verifier's Report read (the `task_references.target_id` UUID join), the link writer and reader, and a dry-run review on a disposable PostgreSQL.
+
 ## [v1.0.0-beta.102] — public beta
+
+### F2-MAIN: Account-role derivation, narrowing, OAuth transition, and full 70-target change-request vocabulary (`S1`–`S6`, `T2a`–`T2b`, `T3a`–`T3d`; owner rulings E454, E689, E695–E721, E737; migrations 180–188)
+
+- Added the remaining 31 change-request target types across `S1` (`180_main_s1_tranche1_targets.sql`), `T2a` (`182_main_t2a_task_targets.sql`), `T2b` (`183_main_t2b_registry_targets.sql`), `T3a` (`184_main_t3a_identity_targets.sql`), `T3b` (`185_main_t3b_config_targets.sql`), `T3c` (`186_main_t3c_rest_targets.sql`), and `T3d` (`187_main_t3d_e716_targets.sql`), bringing `approvals_target_type_check` to all 70 target types in full by name, with foreign task archive closed to bearers (`E702`) and Main appointment gated by single-use `principal.owner_control` step-up (`E705`).
+- Added `principal_credentials.narrowed_scopes` (`181_principal_credentials_narrowed_scopes.sql`), the `scopesInForce` Account-role derivation resolver gated on `RELAYHALL_MAIN_DERIVATION` (`S2`), narrowing and `E697`/`E717` non-MCP Main credential seeding (`S3`), `mainAccountRole` task-lifecycle resolution (`S4`, `E696`), OAuth Main transitions (`188_oauth_main_transitions.sql`, `S5`), and full scope-source and narrowing disclosure across `/principals/me`, MCP, CLI, dashboard, decider views, and audit events (`S6`).
+
+### Retire legacy `/tasks/notifications*` and `/dashboard/activity` endpoints (DV `48095ad2`; owner ruling E394 §5; no migration)
+
+- Removed the legacy `/tasks/notifications*` and `/dashboard/activity` routes, `NotificationHistoryService` polling helpers, and associated tests in favor of the unified task timeline and event stream surfaces.
+
+### Review evidence disposition contract separates current failures from resolved historical evidence (DV `acbbefb4` / `bd528a01`; no migration)
+
+- `TaskReviewerService` now classifies linked Report evidence with an explicit
+  reviewable disposition (`current_pass`, `current_failure`,
+  `resolved_historical`, `conflicting`, `inaccessible`, `informational`) so
+  historical failed attempts and resolved qualification findings are
+  distinguished from active unresolved failures while preserving all historical
+  Reports linked and unchanged.
+- Same-candidate conflicting pass/failure signals and inaccessible or restricted
+  linked Reports fail closed (`reject`), and prose claims without positive test
+  signals continue to fail test-required criteria.
+- Dry-run Verifier executions (`dryRun: true`) leave task status, `attemptCount`
+  retry budgets, and `reviewHistory` untouched in both persisted state and the
+  returned `applied` summary.
+- The Task detail Verifier settings section renders current unresolved failures,
+  current verification evidence, and preserved resolved historical evidence in
+  separate regions with direct Report links.
+
+### Change requests: remaining surfaces and docs (F1 · T3 S9, card 7b012ba6; owner ruling E325; no migration)
+
+- Added `RequestChangeDrawer` and `RequestChangeDrawerButton` (`frontend/src/components/approvals/RequestChangeDrawer.tsx`) so every remaining object and settings surface named in section 9.4 carries a `"Request a change"` entry (Phase edit form, Task detail rail, Report detail, Skill modal, Personality detail page, Identities/Services list and detail, Charter page), `"File a request instead"` on My connections Advanced when a credential edit is refused `EXCEEDS_ACCOUNT_AUTHORITY`, and updated owner-plane prose refusals (`ProjectOwnerPanel.tsx`, `TaskAccountOwnershipPanel.tsx`, `CharterPage.tsx`).
+- Extended `frontend/src/a11y.hub.test.tsx` with populated axe audits across all remaining change-request drawer targets (`phase`, `task`, `report`, `skill`, `personality`, `identity`, `charter`, `credential`, Group roles, and My plugins).
+- Updated `docs/api.md` and `docs/contracts/knowledge-v2/lifecycle-exporter.md` for the full dashboard surface set, core-table export of `knowledge_compartment_grants` and `knowledge_shared_writers`, and the `shared_notes` precedence rule.
+
+### Human-act refusals, target table and attributed audits (F2-MAIN S0, owner rulings E700, E708, E720; no migration)
+
+- Bearer callers refused at a login-session or role-token gate now receive a
+  standard `BEARER_ACT_REQUIRES_SESSION` block (`actId`, `suggestion`, and
+  `file` with `targetType`, `fields` and `hint` when fileable today, or
+  `notFileable` with `reason`, `plannedTargetType` and `slice` when not) across
+  REST, MCP (`errorFromRest`) and the CLI (`cli/relayhall` stderr).
+- Change-request targets are registered in `changeTargetTable.ts` through
+  `defineChangeTarget` with `FAMILY_SCOPE_MAP` and explicit per-target
+  `selfDecision` metadata (`N6`).
+- Direct human acts for task/phase access, subtask skip/reject, task/phase/report
+  deletion and service retire/descriptor-retire/delete now record attributed
+  `audit_events` rows (`E708`).
+
+### Change requests: plugin capabilities (T3 S8, owner ruling E325; no migration)
+
+- `plugin.capability` can be filed and decided: one non-view capability on one
+  plugin for one Account, `{capability, expiresAt?}` on the plugin named by
+  `targetId`. An ordinary Account asks for itself; root and an administrator name
+  any Account; root or an administrator on the dashboard decides, with step-up. The
+  capability is checked against the loaded manifest's allow rules; `view` stays
+  the default and is not requestable. The table and the target name have been in
+  the schema since migration 158, so there is no migration and no CHECK change.
+- A non-view capability is now the deployment plugin file's per-Account list OR a
+  live `plugin_access_entries` row, at the host proxy (reads and writes), the
+  registry's settings and write description, and the plugin backend's effective
+  settings read. A row takes effect at the next request with no restart, and
+  stops at its expiry whether or not the sweep has removed it.
+- A row carries an expiry (default 14 days, at most 90; `keep` refused), a decider
+  may shorten it, and the revert sweep or a task terminal removes it while it is
+  still the row that decision wrote. Audited `plugin.access.set` and
+  `approval.revert`.
+- All four planes file: `relayhall_access_request`, `relayhall access request file`,
+  REST on `POST /approvals/requests` and `/delegation/access-requests`, and a
+  "Request a change" entry on each plugin in My plugins. Deciding stays on
+  `/approvals`. **Omission, by design:** MCP has no plugin tool; a capability is
+  asked for through `relayhall_access_request` (change-request design section 9.1).
+
+### Change requests: the Group plane (T3 S7, owner ruling E325; no migration)
+
+- Five more targets can be filed and decided: `group.member` (local rows; a
+  directory row is refused `DIRECTORY_MEMBERSHIP_MANAGED`, and a local row on a
+  directory-bound Group is the audited exception), `group.steward` (owner and
+  manager appointment, manager removal; gate (iii): a live owner of the Group
+  files and decides a manager row), `group.lifecycle` (create, rename, delete),
+  `group.ownership_status` and `profile.assignment`. All five were in the
+  vocabulary since migration 158, so the CHECK is unchanged.
+- A root session alone decides them, but a manager row, which root, an
+  administrator on the dashboard or a live Group owner decides. Filing: root
+  and an administrator file all of them; a live owner or manager files a
+  membership on its Group; a live owner files a manager row, a rename and the
+  ownership status of its Group. Bind and unbind stay out.
+- An approved change runs the direct act's own code on the decide transaction
+  with the decider as the acting principal; its existing audit row carries the
+  decision, and the decision's one step-up is its evidence. The direct doors
+  are unchanged.
+- A row a request adds carries an expiry (default 14 days, at most 90; `keep`
+  refused) and the revert sweep removes it on that date while it is still that
+  row. A removal, a lifecycle act and a status change are `keep` only.
+- All four planes file: `relayhall_access_request` and `relayhall access request
+  file` with `targetType`, REST on `POST /approvals/requests` and
+  `/delegation/access-requests`, and a "Request a change" entry on the Group
+  roles panel. Deciding stays on `/approvals`, never MCP.
+
+### Blueprints: the creator holds what they created (owner ruling E679)
+
+- A Project created by a Blueprint now carries the ordinary Project creator
+  policy on REST, MCP, the CLI and the dashboard alike: read and write to the
+  actual authenticated creating principal, its policy audit in the same
+  transaction, and the owner recorded as ordinary creation records it. A row is
+  written only when it adds access or a delegation source, so an administrator
+  session writes none and audits both verbs as held (E407 item 2). No
+  management, wildcard, Group or home-group authority is added.
+- A plain user with Blueprint use now succeeds where preview said allowed and
+  instantiate answered 503 `BLUEPRINT_OPERATION_UNAVAILABLE`. A Connector of a
+  plain Account, whose preview answered `project.read` false, now instantiates
+  as it can `POST /projects`.
+- Preview evaluates the prospective owner and the creator chain test. A legacy
+  or inactive creator chain is refused at preview and instantiate with
+  `BLUEPRINT_AUTHORITY_REQUIRED`, where instantiation used to go ahead with no
+  creator policy at all; `POST /projects` still answers it with 409
+  `PROJECT_CREATOR_UNAVAILABLE`.
+- Blueprint instantiation runs at READ COMMITTED, so asynchronous last-seen
+  telemetry on the caller's principal chain delays the creator's row locks
+  rather than refusing with a 409 `ASSIGNMENT_REFERENCE_BUSY`. A real status
+  change in flight is waited for and refuses with 409
+  `PROJECT_CREATOR_UNAVAILABLE`. A concurrent Project or Blueprint change now
+  waits rather than refusing that way too. Blueprint setup keeps its snapshot.
+- New: `blueprintCreatorAccessLive.test.ts` under `npm run test:blueprints`.
+
+### Dashboard: the Map explains its colours and line styles (owner ruling E682)
+
+- A "Legend" button on the Map toolbar opens a dialog that names every colour
+  and line style the Map draws: connections, task tiles, badges, and project and
+  phase regions. Each entry says in words how it looks and what it means, and
+  its sample is drawn with the Map's own classes. A test resolves the declared
+  cascade of every stylesheet under `frontend/src` against the legend's words
+  (importance, specificity, longhands, at-rules, tokens redefined away from the
+  theme blocks, and colour written inline in the drawing files) and fails on a
+  changed colour or dash that an entry states, or on a painting rule in the Map's
+  families with no entry. It reads declarations and draws nothing. Not bound:
+  computed values; values set while running, such as a deployment's accent colour;
+  styles in `frontend/index.html`, which is outside what it reads; a painting
+  property added to a selector an entry already uses, when the entry states nothing
+  about that property, such as box-shadow or opacity; the word "faded" on the
+  completed row, so `opacity: 1 !important` there stays green; and the meaning
+  sentences, so swapping the meaning of two rows or regions stays green.
+  `MapLegend.test.tsx` lists what is and is not bound.
+- Tasks with high or low priority change appearance. Two `.priority-high` and
+  `.priority-low` rules from the Project detail modal reached every task on the
+  board and the Map once that stylesheet had loaded; they now stay inside the
+  modal, which looks as it did. On the Map a task card with high priority no longer
+  takes a teal tint, and one with low priority no longer loses its status tint. The
+  H and L chips, on the board and on the Map, now show the chip colours their own
+  rule always named: H on green, L on grey. No colour was added.
+- The letters on priority chips, on the board and the Map, now use each chip's own
+  on-fill colour. An `!important` text colour on the chip used to override it, which
+  left U, N and S below 3.5:1 in every Theme. At rest the solid letters U, H, N and
+  S now reach at least 4.5:1 in all three Themes. The translucent L chip does on most
+  tiles, but reads 4.19:1 on a stuck tile in High Contrast. A completed tile is faded
+  on purpose, and there some letters stay below 4.5:1: U in Dark; U, H, N and S in
+  Light; and L in Dark (3.64:1) and High Contrast (2.74:1). The on-fill contrast test
+  covers the solid chips only.
+- Rows say what is drawn today: a line between tasks takes its colour from the
+  task it depends on; a rolled-up line between phases or projects has no state
+  colour.
+- Dashboard only, by ruling. MCP, the CLI and REST/OpenAPI draw no Map, so they
+  gain nothing: no new tool, verb, route, scope, field or migration.
+
+### Workers are told where leftovers go: their own Report (10cd42d3)
+
+- The built-in workflow guidance now says, in its Worker paragraph: A Worker does not create Tasks: leftovers, nice-to-haves and findings go in a "Leftovers" section of its own Report, and the human or Orchestrator coordinating the board files them. MCP initialization instructions, the session, Task and Phase Briefs and MCP Task and Phase reads all carry that guidance, so a Worker receives the sentence from the board. `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` say it too.
+- The guidance, the packs and `docs/task-orchestration.md` use one constant, and suites hold each of them to it byte for byte.
+- The Task Brief's inbox section and the docs now say who files: follow-ups and release blockers of authorised work, filed by the human or Orchestrator coordinating the board, go straight to To-Do in their active Phase.
+- Guidance only: no route, scope, field or migration, and no change to what a principal may do. `relayhall_task_create` and its description are unchanged; a principal holding `tasks:write` keeps it. The model-facing text digest moves for the server instructions alone. This is text, not a function, so no plane gains or loses one.
+
+### Knowledge: a knowledge source's configuration is prepared on every plane and decided by root (KA-3, owner ruling E612; migration 179)
+
+- A knowledge Service's owner-plane configuration can now be PREPARED by
+  anyone, an agent included, as a change request: target
+  `knowledge.source_configuration` on the Service (`targetId`), with change
+  `{before, after}`, each an object of the same knowledge owner-plane fields
+  (`knowledgeQueryEndpoint`, `knowledgeGetEndpoint`, `knowledgeWriteEndpoint`,
+  `knowledgeCoreCredentialRef`, `knowledgeClaimsMode`, `knowledgeSubjectMode`,
+  `knowledgeRelevantGroups`, `knowledgeAllowedNetworks`) and `before` the value
+  the filer believes each holds now. Filing changes nothing and reads no
+  owner-plane value. A secret value is refused `SECRET_VALUE_REFUSED`
+  (`deliverySecret` anywhere in the change, or an endpoint carrying URL
+  credentials); a field without its `before` value, an unknown field or a
+  change that changes nothing is refused by name; a Service that is no
+  knowledge source keeps the `service.owner_plane` rule
+  (`TARGET_NOT_REQUESTABLE`); a Service the filer cannot read answers as an
+  absent one.
+- A ROOT session alone decides it (`ROOT_SESSION_ONLY_TARGETS`, K-C6), on a
+  stored login session (K-C7: the break-glass session is refused
+  `DECIDER_SESSION_KIND`), with one step-up and no fingerprint. An
+  administrator who is not root (role operator) sees the item on the hub and
+  is refused `APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR` with the step-up unspent,
+  her own filing included: administrator self-approval lifts self-decision
+  cases, never the standing. The decider edits nothing (K-C15: approve or
+  deny as filed).
+- At decide every filed `before` field is compared with the live row under
+  its lock; one that moved lapses the request `TARGET_CHANGED` (`EDIT_STALE`)
+  and nothing is applied. The decision runs the owner-plane act's own code
+  (`PATCH /services/{id}/owner-plane`) in the decision's transaction as the
+  decider, over the effective row, so the act's own refusals stand (a refusal
+  rolls the decision back and the item stays pending); its
+  `subscription.configuration.update` audit row now carries the approval id
+  and the consumed step-up. The apply refuses `DECIDER_CEILING_EXCEEDED` to a
+  session without `root`, which a root decider never reaches.
+- The approvals drawer renders the target: the source, every field before and
+  after, and each channel credential reference NAME with whether it resolves
+  on the server (read for the decider when shown, never stored, never a
+  value; the hub item carries `credentialReferences`). Without its facts the
+  item is not approvable.
+- Migration 179 widens `approvals_target_type_check` with the one type,
+  restating migration 176's constraint by name (158 and 176 are not reworded).
+- Planes (E537): filing on MCP (`relayhall_access_request`, its description
+  updated), REST (`/delegation/access-requests`), the session door
+  (`/approvals/requests`, the dashboard's) and the CLI (`relayhall
+  access-request file --kind change --target-type
+  knowledge.source_configuration --target-id <service> --change-file`).
+  Deciding is the dashboard's (and its REST session route's) on a root
+  session: never over MCP or a bearer (stated omission, E549/E612), and not
+  through the CLI hand-off, which has no renderer for it
+  (`HANDOFF_KIND_NOT_RENDERABLE`, the E597 amendment section 4.4.3).
+
+### CLI: decide, revoke, register and change writers through a hand-off you approve in your browser (E550, E549, E560 CS-4)
+
+- New CLI verbs carry the acts the dashboard keeps for a signed-in person with
+  a step-up, through the CLI hand-off: `relayhall approvals list`, `approvals
+  show <id>` (a read hand-off, one browser confirmation without step-up per
+  command), `approvals decide <id> approve|deny` (on approve, `--edits-file`
+  carries every field the dashboard drawer sends: `editedScopes`,
+  `editedRules`, `editedExpiresAt`, `editedGranteePrincipalId`, `editedKind`,
+  `editedTransport`, `editedTargetPrincipalId`, `lifetime`, `editedObject`,
+  `editedChange`, exactly as given, and any other key is refused before
+  anything is sent; `--change-file` and `--lifetime`/`--revert-at` still work;
+  `--reason` on deny), `grant
+  bulk-revoke <id>...` (at most 500; the dry run runs on the confirmation page
+  and the step-up binds exactly that set), `knowledge source register
+  --bundle-file F [--slug] [--allowed-network ...] [--fulfils]` (E549: the
+  fingerprint is confirmed on the page and the CLI sends the final body the
+  board returns) and `handoff status <id>`. `grant remove <id>` and
+  `shared-writers add|remove` now go through the hand-off instead of a
+  `SESSION_ONLY` hint and a password step-up.
+- The client (`cli/relayhall_handoff.py`, standard library only): it asks with
+  your requester credential (an `rh_` credential of your own Connector that
+  you enabled as a requester), a PKCE S256 challenge and either a loopback
+  listener at exactly `http://127.0.0.1:<port>/relayhall-cli/callback` (or
+  `[::1]`) or, with `--no-browser`, the eight-character code you type back.
+  It prints the confirmation URL, the pairing phrase (checked against its own
+  derivation) and the body digest (RFC 8785), refuses a URL on another origin
+  than `--api` (`HANDOFF_URL_FOREIGN`), exchanges with the same credential,
+  refuses an exchange that answers another route or another body, sends the
+  act once and never again after a lost answer. Nothing is written to disk;
+  the act session, the code and the step-up are never printed.
+- The CLI no longer reads `RELAYHALL_PASSWORD` anywhere (design C9, ruling R8):
+  not to log in automatically, not in `relayhall login`, not for a step-up.
+  `relayhall login` (break-glass) asks at a terminal prompt only (`--password`
+  goes with `--account` only), and `token.json` is written readable by its
+  owner only (0600).
+- Passwords on the CLI are typed at a hidden prompt on a terminal only (owner
+  ruling E645): `login --account`, `approval approve|deny` and `holds
+  release|enrol|leave` no longer take `--password`. Without a terminal they
+  refuse with a clear message and send nothing. Under `--json` the hand-off
+  verifier is never printed, the lost-answer path included (E644). `approvals`
+  (hand-off) and `approval` (login session) stay side by side and name each
+  other in their help (E646).
+- `relayhall agent mint` keeps the bearer arm only: with an `rh_` Connector
+  credential it mints under a containing Warrant or files a request a person
+  approves; minting as yourself with a step-up (the session arm) is on the
+  dashboard only, because its new key would go to the asking program
+  (design N3). It takes no password.
+- Planes (E537): every hand-off act is on the dashboard (the act itself and
+  the confirmation page), the CLI and REST, with the same handler and
+  authority; MCP carries none of them (stated omission: no hand-off route,
+  act sessions refused, and deciding, grant mutation and trust mutation are
+  off MCP by ratified rule). `cli/test_cli_handoff.py` holds a parity test per
+  registry row; the live suite drives the CLI as a separate process through a
+  full hand-off against the real routes and PostgreSQL.
+
+### Knowledge: Request access can ask for the read grant on a knowledge source (owner ruling E622)
+
+- A `grant.rows` read row on a knowledge source is no longer refused
+  `ALREADY_HELD` for every Account. "Already held" for that row now asks what
+  the knowledge set asks: whether a grant or an access-profile selector of the
+  grantee covers the source (`AuthorizationRepository.selectorCoveredIds`, the
+  condition `GET /knowledge-sources` asks; root covers every source), not the
+  point read every Account has on every Service. An Account without the source
+  files the request and it is pending; one that holds it by a grant, a selector
+  or root is still refused `ALREADY_HELD`. An operator without a covering
+  selector now files it too.
+- Narrow by construction: only the `read` verb, only an exact row on a Service
+  the knowledge-capability predicate admits. Every other resource type, verb
+  and Service (one that is no knowledge source) keeps the point-read answer.
+  Filing changes nothing; who decides, and how, is unchanged. No new name,
+  route, scope, field or migration. One path is newly reachable through it: an
+  operator (an administrator who is not root) can now file a knowledge-source
+  read for herself and decide it under the existing change-request rules,
+  including her own one-step-up self-approval, so she can confer that read
+  through a change request while the direct `POST /grants` route stays
+  root-only.
+- Filing on a source outside the filer's set answers as it does for a source
+  nobody holds and carries nothing about the source.
+- Planes (E537): the dashboard dialog's door (`POST /approvals/requests`),
+  REST (`POST /delegation/access-requests`), MCP `relayhall_access_request`
+  and the CLI `relayhall access-request file --kind change --target-type
+  grant.rows` all file it; the live suite `knowledgeSourcesUsableLive.test.ts`
+  proves each door, the held cases, a non-knowledge Service and the
+  concealment. The registration suite's operator filing now lands pending.
+
+### CLI hand-off confirmation page and anti-framing headers (E560 CS-3)
+
+- New dashboard page `/dashboard/cli-handoff/{id}`: the URL the CLI prints when
+  it asks for a hand-off. Signed in with her own account (a stored login
+  session; the break-glass sign-in is told to sign in properly), the person
+  sees the act in plain words and by registry name, the request and route,
+  the body digest the terminal also prints, the expiry, the requesting
+  program as the board verified it (Connector, credential label, since when
+  it may ask, source address, CLI version, and its machine label "as the
+  program describes itself"), the pairing phrase to check against her
+  terminal and "If you did not just ask for this in your own terminal, choose
+  Deny". Then Deny, or Approve.
+- What the act names is rendered as the dashboard renders it, read under her
+  own session: an approval through the approvals drawer's own detail (mint,
+  grant, credential, authority edit and change requests) with every field the
+  program asks the decision to carry; a single grant revoke with its effect;
+  a bulk revoke as the live dry-run list run in her browser session, every
+  verdict and the id-set hash her step-up binds; a knowledge source
+  registration with its endpoint and fingerprint and the dashboard's
+  fingerprint confirmation (tick or type), which the approval carries; the
+  shared-writer verbs; and the approvals read hand-off ("Allow reading", no
+  step-up). The page FAILS CLOSED: an approval kind or change target it has no
+  exact renderer for, a renderer it does not know, or a request missing its
+  facts offers Deny only and says it is decided on the dashboard. Its kind and
+  change-target lists are pinned to the board's registry by a test.
+- Approve opens the step-up dialog with the hand-off arm policy (design
+  section 4.5): an Account with single sign-on confirms through its Identity
+  provider only (no password field, no "Use password instead"); any other
+  Account types its own password, which goes to the hand-off approve route
+  itself and never to `POST /auth/step-up`; a methods read that fails offers
+  no proof. After approval the page returns to a loopback terminal only at
+  the exact shape the board accepted (`http://127.0.0.1` or `[::1]`, a port,
+  `/relayhall-cli/callback`, this hand-off), else it shows the one-time code
+  with "Type this only into a terminal you are using yourself".
+- My connections, Advanced: a "CLI hand-off requester" control for the
+  credential shown. It says whether the credential may ask (and since when)
+  and allows or stops it with the dashboard step-up bound to
+  `(credential.cli_handoff_requester, credential)`. `GET
+  /principals/me/connectors` now reports `cliHandoffRequesterAt` on each
+  credential so the control shows the state it changes.
+- `frontend/nginx.conf` (design section 9.2): the dashboard policy gains
+  `frame-ancestors 'self'`, and every location that sends it, the nested
+  asset location included, also sends `X-Frame-Options: SAMEORIGIN`. The
+  confirmation page has its own `location ^~ /dashboard/cli-handoff/` with
+  the same policy but `frame-ancestors 'none'`, `X-Frame-Options: DENY`,
+  `Cache-Control: no-store` and nosniff. It serves the shell from that
+  location (`try_files /index.html =404`): a fallback URI into
+  `/dashboard/` would be an internal redirect, and the page would leave
+  with the dashboard's SAMEORIGIN headers instead. Every install's served
+  headers change.
+- Proofs: `scripts/check-theme-boot-hash.py` now also holds the framing rules
+  (13 new self-test fixtures), and `src/nginx-frame-headers.test.ts` asserts
+  them on the real config with a mutant per rule. The page's route matches
+  case-sensitively, so only the exact spelling nginx serves with DENY renders
+  it (nginx prefix locations are case-sensitive; React Router is not by
+  default).
+- Planes (E537): the page is the dashboard half of the hand-off; the routes
+  are REST (CS-2), the CLI verbs ship in CS-4. **MCP: stated omission**
+  (design section 10). The requester flag is dashboard-only by design.
+
+### Frontend unit-test files carry bounded time budgets, held by a census (9b761f09)
+
+- Test only; no product change. Every frontend unit-test file that renders a
+  whole page, lays out the map plane or runs axe sets a per-file
+  `vi.setConfig({ testTimeout: 30_000 })` (never a global change), and
+  `src/testTimeBudgetCensus.test.ts` holds the rule. The roles-writer wake
+  test rings only from that writer's own event, the never-rung negatives wait
+  for the event's positive marker, and the connector-holds and
+  notification-hub drills say they need a fresh database.
+
+### Repository map, core half: knowledge repository records, forge declarations and attachments (RM-1, owner ruling E538; migration 178)
+
+- A **knowledge repository** is one registered git repository, owned by the
+  knowledge Service that maps it: `serviceId`, `displayName`, `url`, `branch`
+  (null: the forge default), `intervalHours` (1-168, default 24),
+  `quietWindow` (UTC `HH:MM-HH:MM`), `credentialRef`, `enabled`,
+  `registrant` (the Account; for a Connector or Agent its owning Account),
+  `sourceResourceId` and `state` (`registered | active | disabled |
+  unregistered`). A new record has no attachment and is not pulled; records per
+  Service are capped at 200 by default (`RELAYHALL_KNOWLEDGE_REPOSITORY_LIMIT`,
+  at most 1,000).
+- **Forge declarations**, names and policy only, never a value: a forge host
+  (`host`, `port`, `schemes`, `sshHostKey`, `allowPrivateAddress`,
+  `requireCredential`) and a credential reference (`forge/<name>`, its host,
+  `allowedUrlPrefixes`, `usableBy` Groups and the `audienceCeiling` of Groups
+  and Projects). Declared and changed by an administrator login session with a
+  step-up; a ceiling widening is its own audited change. A record's URL must be
+  on a declared host; a credential is named only by a member of a Group in its
+  `usableBy`, for a URL inside its prefixes; a host that requires a credential
+  takes no credential-less record.
+- **Two-authority attach** to a Group or a Project: the authority over the
+  record (its registrant, or `knowledge-repositories:admin`) AND over the
+  target (a Project's owner, `projects:admin` or a Project administrator; a live
+  Group owner row, or an administrator login session), inside the credential's
+  audience ceiling (never waived; enforced again by the store), and a Group
+  must be relevant to the Service. A login session holding both attaches
+  directly with a step-up; otherwise it is a `knowledge.repository_attach`
+  change request decided on `/approvals` by a holder of the authority the
+  requester lacks, never by its own filer unless it holds both; the ceiling,
+  the Group's relevance and the record's lock are re-checked at decide. Detach
+  is direct, by either authority.
+- **Immutability**: `url`, `branch` and `credentialRef` are frozen once a
+  record has an attachment or a pending attach request (`422
+  REPOSITORY_LOCKED`), in the service and by a store trigger; the Service and
+  the registrant never change; an unregistered record is terminal.
+- **Unregister** (registrant or administrator; a login session with a step-up,
+  or a `knowledge.repository_unregister` change request decided by the
+  registrant or an administrator) removes the attachments, so the map leaves
+  the snapshot. **Erase** (`knowledge.repository_erase`) is filed by the
+  registrant or an administrator for an unregistered record only and decided
+  by an administrator; approving it records the order `{requestId, sourceId,
+  repositoryId}` for the operator on the Service's host. The core erases
+  nothing.
+- **Reads** (`knowledge-repositories:read`): only records whose map the caller
+  reads (a member of an attached Group, or a read grantee of an attached
+  Project's compartment on the same Service), the records it registered, or
+  every record for an administrator; anything else answers `404
+  REPOSITORY_NOT_FOUND`, exactly as an unknown id.
+- **New scope object** `knowledge-repositories` (`read | write | admin`),
+  mintable; `admin` never reaches the Agent layer.
+- **Audit**: `knowledge.repository.register | update | attach.request |
+  attach.decide | detach | unregister`, `knowledge.forge.host.declare |
+  change`, `knowledge.forge.credential.declare | change`, each refused act as
+  denied; `knowledge.repository.export` when a record's export status changes.
+- **The lifecycle snapshot's repository section** (`repositories`,
+  `forge_hosts`, `forge_credentials`, additive under schema_version 1 and
+  absent when nothing is exported): built per record beside the existing
+  checks; a record that fails is omitted with `omitted:<reason>` and the
+  snapshot is still published; grantees pass the project-grant filter; its own
+  grant cap (`LIFECYCLE_REPOSITORY_GRANT_CAP`, 20,000 by default) and byte
+  budget (7 MiB), omitting the most recently attached records first. One
+  shared fixture, `docs/contracts/knowledge-v2/lifecycle-repositories-v1.json`,
+  is the contract with the knowledge Service's loader (RM-2).
+- **Planes (E537)**: this slice ships REST/OpenAPI
+  (`/knowledge-repositories`, and the three change-request targets on the
+  universal doors, which MCP's `relayhall_access_request` and the session door
+  already reach). The dashboard pages, the MCP repository tools and the
+  `relayhall repository` CLI verbs, with the four-plane parity tests, are slice
+  RM-5, as the design's slice table says. Refresh and rebuild-at-sha are not in
+  this slice (they need the Service's build rows, RM-3). Deletes and
+  declarations stay off MCP by design.
+- Migration 178 goes to the owner by sha before merge (E454).
+
+### Change requests: an administrator may approve her own requests (administrator self-approval, owner rulings E625–E627)
+
+- A root or administrator session (roles admin and operator) on a stored login
+  session (the dashboard session, or the CLI act session) now decides a change
+  request whatever the self-approval cases (a)–(d): the request she, or her
+  Connector or Agent, filed; a grant or writer-list entry for her; a credential
+  of her own Connector; a warrant on her own Agent; a change that names her.
+  One step-up, as before. The decision's `approval.approved` event and
+  `approval.approve` audit row carry `selfApproved: true` and `selfCases` (the
+  lifted cases); a decision that lifts nothing carries neither.
+- Unchanged: bearers are refused `SESSION_ONLY`; Agents never approve; no scope
+  or ceiling changes; the break-glass session gets no exemption; the standing
+  arm (an operator still cannot decide a root-only target) and the executor's
+  own refusals stay, so an administrator still never changes her own role
+  (`SELF_ROLE_CHANGE_REFUSED`); ordinary Accounts, owner-tier deciders and
+  managers keep every self-decision refusal. A knowledge-source item filed under
+  her own Account still needs its fingerprint typed.
+- Her own filings now read as a decider's item: the hub item and the point
+  read's `decision` carry `selfCases`, and the queue list (`GET /approvals`) no
+  longer cuts the record for her. The dashboard's decide form says "You, or
+  your Connector/Agent, filed this: approving records a self-approval."
+- Planes: deciding stays a signed-in act (dashboard and REST on a session, the
+  CLI act session); MCP never decides. The MCP `relayhall_access_request`
+  description now says that root or an administrator decides on the board even
+  where she, or an Account above the principal, is named.
+
+### Knowledge: "Request a new source" (KA-4 part C, owner rulings E622 and E629-E635; migration 177)
+
+- A `knowledge.source_register` change with an empty change `{}` is a request
+  for a new source: its text is the filing's mandatory reason (20-2,000
+  characters, shown to the decider as untrusted data), and it is keyed by the
+  sha256 of that reason after Unicode NFC and white-space folding, stored as
+  `target_id` and as its one change object. The same words from the same
+  Account answer `CHANGE_PENDING` with her own request; another Account's
+  identical words file their own. Filing reads nothing about the registry. Any
+  other bundle-less change (`{allowedNetworks}`, `{slug}`, `{fulfils}`) stays
+  `INVALID_ACCESS_REQUEST`. The shared quota (5 pending, 20 a day) bounds it.
+- Approving a request for a new source writes nothing: `422
+  APPROVAL_WRITES_NOTHING`, with no fingerprint asked and the step-up unspent
+  (a self-filed one answers the same code). Deny (with a reason) and withdraw
+  work as for any request.
+- A registration closes it: a bundle-carrying register change, or the direct
+  act `POST /knowledge-source-registrations`, may carry `fulfils` (a request
+  id; its shape is checked and nothing is read at filing). When the
+  registration applies, in the same transaction and under a row lock, the
+  request is closed as the new state `fulfilled` when it is a pending request
+  for a new source inside its 7 days and the person registering is root or an
+  administrator on a stored login session; its `applied_effect` records
+  `fulfilledBy {approvalId, serviceId, tokenId, method}` (the registration's
+  own step-up, never consumed twice), the ledger `approval.fulfilled` and the
+  audit `approval.decide` with `decision: fulfilled`. Otherwise the
+  registration still applies and records `fulfils {approvalId, closed: false,
+  code}` (`APPROVAL_NOT_PENDING`, `PENDING_EXPIRED`, `TARGET_NOT_FOUND`,
+  `DECIDER_SESSION_KIND`). `fulfils` is not a narrowing. No "Mark fulfilled"
+  route (E633).
+- The filer reads `fulfilled` and its time on every plane; never the decider,
+  the real request or the step-up; the Service is named only when it is in her
+  own `GET /knowledge-sources` set (E634).
+- Migration 177 restates by name 098's `approvals_status_check` (adds
+  `fulfilled`), 158's `approvals_lifecycle_stamps` (a fulfilled row is a decided
+  register change with `applied_effect` and no `applied_at`),
+  `enforce_approval_one_way` (`fulfilled` is terminal) and
+  `approval_events_action_check` (adds `approval.fulfilled`). 098 and 158 are
+  not reworded; the oracles that read them are repaired by name.
+- Planes (E537): filing on all four (dashboard **Request a new source** on
+  Sources I can use, MCP `relayhall_access_request` with `change: {}`, CLI
+  `relayhall access-request file --kind change --target-type
+  knowledge.source_register` with no bundle, REST/OpenAPI). Closing rides on
+  registration only, a session or CLI hand-off act: never MCP or a bearer
+  (deciding stays off them). The drawer shows a request for a new source with
+  Deny, **Register this source** (Settings, Services, with the request
+  prefilled) and its id to copy; no Approve and no fingerprint control. Status
+  filters on every plane take `fulfilled`.
+
+### Knowledge: "Sources I can use", with why and Request access (KA-4 part A, owner ruling E622)
+
+- `GET /knowledge-sources` lists exactly the sources it listed before, and each
+  now carries `usableBecause`: why the caller may use it, from the arm of the
+  selector limb that admitted it (`root`, `administrator`, `grant` for an access
+  grant, `selector` for an access profile rule) plus the caller's own
+  knowledge compartment rows on that source (its Account's or a Group's; a
+  Project the caller cannot read is not listed). Nothing is read about a source
+  outside the set, so the route stays no oracle over the registry; a caller with
+  no grant still gets an empty list. One decision, explained: the reasons come
+  from `AuthorizationRepository.selectorCoverageBases`, the same condition
+  `selectorCoveredIds` asks.
+- Dashboard: for a person who is not an administrator the Sources tab is
+  **Sources I can use**: each card says why, keeps its own-searches line
+  (E574), and has **Request access**, which opens the existing Request-a-change
+  dialog on that source's `knowledge.compartment`; with no source it offers the
+  existing `grant.rows` read on a knowledge Service.
+- MCP: `relayhall_knowledge_access_get` takes `source` as optional; without it
+  it reads the same view (the list with why, and each source's own-searches
+  status), detailed output `{sources, ownSearches}`. No new tool name (E110).
+- CLI: `relayhall knowledge-access` without a source id prints the same view;
+  `--json` prints the MCP tool's detailed body.
+- Request access files the existing change kinds through the existing doors
+  (`POST /approvals/requests`, `POST /delegation/access-requests`,
+  `relayhall_access_request`); no new authority, target or migration.
+- Known and not changed here: a `grant.rows` read row on a Service is refused
+  `ALREADY_HELD` by the existing filing, because every Account already reads
+  every Service row at the point; the knowledge set needs a grant or selector.
+  Recorded as an open item (fixed later: see "Request access can ask for the
+  read grant on a knowledge source" above).
+- New suites: `knowledgeSourcesUsableLive.test.ts` (in `npm run
+  test:knowledge-source-access`, full tier) and `knowledgeSourceUse.test.ts`.
+
+### Knowledge-source management is prepared on every plane and approved by a person (KA-2, owner ruling E612)
+
+- Registering a knowledge source and replacing a pinned source's endpoint
+  certificate can now be PREPARED by anyone, an agent included, as a change
+  request: target `knowledge.source_register` (`{bundle, allowedNetworks?,
+  slug?}`, the installer's registration bundle; no `targetId`, one pending
+  request per bundle fingerprint) and target `knowledge.source_certificate`
+  (`{certificatePem, certificateSha256, expectedCurrentSha256}` on the Service).
+  Filing changes nothing and reads no registry state; a fingerprint
+  confirmation or a step-up in a filing is refused `FIELD_RESERVED`. A bundle
+  is required in this slice.
+- A person decides it on `/approvals`: root or an administrator, on a STORED
+  dashboard session (the break-glass session is refused
+  `DECIDER_SESSION_KIND`), with ONE step-up bound to `approval.decide` and a
+  new approve input `fingerprintConfirmation {mode: checked | typed, value}`,
+  checked against the stored request BEFORE the step-up is spent (absent or
+  malformed `FINGERPRINT_CONFIRMATION_REQUIRED`, wrong `FINGERPRINT_MISMATCH`;
+  the token stays usable). When the request was filed under the decider's own
+  Account (by her or her agent) she may decide it, and the confirmation must
+  be typed (`FINGERPRINT_CONFIRMATION_TYPED_REQUIRED`). The field on any other
+  item, or on a deny, is `UNKNOWN_FIELD`.
+- The decision runs the act's own code as the decider, in the decision's
+  transaction, with the decision's step-up as its evidence: no second step-up
+  is consumed. Registration is split into a core function
+  (`applyKnowledgeSourceRegistration`, which re-checks the confirmation) and
+  the direct path, which keeps its behaviour and burns its own step-up; the
+  replacement calls D1-d's `applyEndpointCertificateReplacement`. The act's
+  audit row names the approval and the consumed token. A refusal there rolls
+  the decision back and the item stays pending; a register whose endpoint or
+  fingerprint is taken meanwhile, or a replacement whose pin moved, lapses
+  `TARGET_CHANGED`.
+- The decider may narrow the allowed networks to a subset and rename the slug
+  (the register target's one named edit); nothing else, and nothing on a
+  certificate replacement.
+- The approvals drawer renders both targets: what would be registered or
+  replaced (endpoints, names, fingerprints, validity, the pinned-for-life
+  note), the instruction to read the fingerprint from the host, and the
+  confirmation control (typed only on her own Account's request). The hub item
+  carries `fingerprintConfirmation {required, typedRequired}`.
+- Migration 176 widens `approvals_target_type_check` with the two types,
+  restating migration 158's constraint by name (158 is not reworded).
+- Planes (E537): filing on MCP (`relayhall_access_request`, its description
+  updated), REST (`/delegation/access-requests`), the session door
+  (`/approvals/requests`) and the CLI (`relayhall access-request file --kind
+  change --bundle-file` or `--certificate-file`). Deciding is the dashboard's
+  (and its REST session route's): never over MCP or a bearer (stated omission,
+  E549/E612). The CLI does not decide these items in this slice (stated
+  omission): `relayhall approval approve` sends no confirmation and is refused
+  `FINGERPRINT_CONFIRMATION_REQUIRED`, and the CLI hand-off has no renderer
+  for them in v1 (`HANDOFF_KIND_NOT_RENDERABLE`; `fingerprintConfirmation` is
+  a reserved field there, `HANDOFF_FIELD_RESERVED`).
+
+### Fast-tier test budgets under a loaded runner (9b761f09)
+
+- Test only; no product change. Under a loaded runner four frontend unit
+  tests timed out at vitest's 5 s default and the CLI ring back-off test saw
+  one connect attempt; none was stuck. The telemetry projection short-session
+  block, the Access Manager mint and step-up flows and the two map retarget
+  tests get a bounded 30 s budget each (no global `testTimeout` change); the
+  telemetry poll test fakes only the interval timers, the mint test pastes
+  the Task id, and the ring back-off is counted on the ring's own injected
+  clock instead of a wall-clock window.
+
+### The reference example plugin on the current plugin contract (bedf50cc slice 4)
+
+- `docs/example-plugin` is now one `rh.plugin/1` plugin, `example-plugin`
+  2.0.0, and replaces the legacy hello-world manifest. It keeps short notes
+  per Account: every path but `/health` needs the core-signed
+  `X-RelayHall-Assertion` (HS256, issuer, audience, expiry, its own key);
+  notes are scoped by the assertion's Account, never by a body; adding one
+  needs the `generate` capability; it reads each Account's effective host
+  settings with the assertion alone. Node built-ins only.
+- New live suite `pluginExampleLive.test.ts` (`npm run test:plugin-example`,
+  full tier) proves the contract as written with a negative control per
+  clause: no board credential (login session cookie, `rh_` bearer, a
+  client-supplied assertion) reaches the plugin; another Account's and
+  another plugin's requests are refused; the deployment view default never
+  writes; a revoked credential, a withdrawn write scope and a withdrawn
+  Account grant are refused on the next request; a disabled plugin (by an
+  administrator or `enabled: false`) is refused; removing the plugin keeps
+  the core's rows and the plugin's own data. `scripts/plugin-example-mutations.py`
+  holds eighteen controls, each red at exactly its declared tests.
+- Container hardening (an internal network, no published port, no database
+  or board credentials, a read-only root filesystem, a non-root user, no
+  capabilities) is written as installer guidance in the example's README and
+  the plugin development guide. It is not a core promise: the core does not
+  run plugin containers and is not a sandbox for hostile code.
+- No new contract surface, route, scope or MCP tool. Planes: the example's
+  reads and writes go through the existing REST host proxy and its dashboard
+  frame; it adds no MCP tool (plugin routes are not on MCP) and no `relayhall`
+  CLI verb, because it adds no core function.
+
+### Action Center queue suite: a connector hold is read at its own point route
+
+- Test only; no product change. The live Action Center queue suite (E467)
+  checked every Decision on an administrator's list against
+  `GET /approvals/{id}` and expected every one of them on a bearer's queue. A
+  connector hold in force (E492 section 3.2) is a Decision with no approvals
+  row behind it: its point route is `GET /connector-holds/{id}`, and a bearer
+  credential never lists it. A hold an earlier full-tier step left in force
+  turned the suite red on the shared job database. The suite now reads each
+  Decision's point route from storage, files and releases its own hold (listed
+  to an administrator's and the owning person's login session, never to a
+  bearer), and its drill gains two controls, each red alone: a hold listed on
+  a bearer's queue, and a hold listed to a session that does not open it.
+
+### Knowledge: a pinned certificate for private sources, and the exporter's root act (D1-d, owner ruling E500)
+
+- Registration bundle format `rh.knowledge-source.registration/2` carries
+  `certificatePem`, the endpoint's certificate. The board recomputes its sha256
+  and refuses unless it equals the fingerprint the administrator confirms; it
+  must be exactly one certificate, name every endpoint's host and be current.
+  In the same act the Service is pinned to that certificate for its whole life.
+  Format /1 is unchanged and still dials the default trust store.
+- A pinned Service's searches, reads and writes trust exactly its one
+  certificate: no certificate authority (not the default store, not
+  `NODE_EXTRA_CA_CERTS`), the host name still checked, the presented
+  certificate's sha256 must match (a different certificate with the same name
+  is refused, even one the pinned certificate signed), no connection reuse,
+  and an expired pin refused before anything is dialed. An undotted compose
+  service name is a valid endpoint. Every other Service is unchanged.
+- "Replace endpoint certificate": `POST
+  /knowledge-source-registrations/{id}/endpoint-certificate` and a form on the
+  source's card on Settings > Services. Root or an administrator, signed in,
+  with a single-use step-up bound to `knowledge.source.certificate_replace` and
+  the new fingerprint; one audit row with the old and the new fingerprint; the
+  Service revision is unchanged. It is built as a core function
+  (`applyEndpointCertificateReplacement`, taking the confirmation, the
+  expected current fingerprint and the step-up evidence) behind a direct
+  wrapper that burns the step-up (owner ruling E612). Refusals are audited and named
+  (`REGISTRATION_NOT_PINNED`, `REGISTRATION_CERTIFICATE_STALE`,
+  `REGISTRATION_CERTIFICATE_UNCHANGED`, the
+  certificate codes, `REGISTRATION_FINGERPRINT_TAKEN`).
+- The registration state gains `trust` (mode, the pinned certificate's
+  fingerprint and dates, and the replace act); the return bundle names the
+  certificate the board trusts now. The CLI's `relayhall
+  knowledge-source-registrations show|list` prints the trust line.
+- Planes (E537): the reads are on the dashboard, REST and the CLI as before,
+  and on MCP for an administrator credential (KA-1, below).
+  Registration and certificate replacement are trust mutations: not on MCP and
+  not on the CLI (stated omission, owner rulings E549 and E612: their CLI and
+  agent-prepared forms are the later slices of the E597 amendment).
+- `sudo ./setup.sh --with-knowledge-exporter --service <id>`: the core host's
+  root act for a registered source. It reads PUID:PGID from the running backend,
+  creates the `relayhall-lifecycle` volume (PUID:PGID 0700, generation seeded
+  once for a new identity), generates the dedicated Ed25519 lifecycle key and
+  writes the exporter configuration (root:PGID 0640, explicit selection by
+  default), and writes `docker-compose.knowledge-exporter.yml` into
+  `COMPOSE_FILE`. Only directories it creates are given root ownership; the
+  volume is seeded last, so an earlier failure leaves a re-run open. A re-run
+  changes nothing; a second Service is refused.
+- The administration read (the Knowledge page's Sources tab) reports a pinned
+  source's trust and pinned fingerprint, from the same Service-row read the
+  registration routes use.
+- Migration 175 adds `services.knowledge_endpoint_trust` (`default` or
+  `pinned`, pinned for life by a trigger), `knowledge_endpoint_certificate_pem`
+  and `knowledge_endpoint_certificate_sha256`. Every existing Service stays
+  `default`. Replay-safe.
+- The D7(a) drill is rewritten: the test trust seam is still unreachable from
+  production (a census of every shipped file), and the pinned path accepts
+  exactly one certificate, each control with a mutant that fails alone.
+
+### Knowledge-source administration reads follow the person (KA-1, owner ruling E612)
+
+- An administrator now reads the knowledge-source administration views on
+  every plane with a credential that is hers, not only on a dashboard session:
+  her Account's own `rh_` credential, her appointed Main Connector, or a
+  Connector holding `services:admin`. The rule (`administratorBearerOf`) is
+  evaluated live on every request from the stored chain: the Account must be
+  active, parentless, human, with the role `admin`, `operator` or
+  `orchestrator` (the set administrator sessions use), and the credential must
+  hold `services:read`. An Agent is never one, whatever its credential holds; a
+  demoted Account, a withdrawn Main appointment and an administrator's other
+  Connectors are not either.
+- It covers the four administrator reads (`GET /knowledge-source-administration`
+  and the three registration reads) and the administrator arms of
+  `GET /knowledge-source-status/{id}` (the estate), `GET /knowledge-source-access/{id}`
+  (the administrator view) and `GET /knowledge-source-statistics` (the estate).
+  Every other bearer keeps the view it had and is refused the four reads by the
+  act's own code, unchanged (`KNOWLEDGE_SOURCE_ADMINISTRATION_REQUIRES_SESSION`,
+  `KNOWLEDGE_SOURCE_REGISTER_REQUIRES_SESSION`), with a message that says who may
+  read them.
+- The three registration reads now carry the `services:read` route ceiling
+  (they were `authenticated` with the gate in the handler); registering a
+  source stays a login-session act with a step-up, never performed by a
+  credential.
+- MCP: five new read-only tools on the bootstrap-gated work plane, under
+  `services:read`: `relayhall_knowledge_source_administration_list`,
+  `relayhall_knowledge_source_registration_list`,
+  `relayhall_knowledge_source_registration_get`,
+  `relayhall_knowledge_source_return_bundle_get` and
+  `relayhall_knowledge_source_status_get`. The descriptions of
+  `relayhall_knowledge_access_get` and `relayhall_knowledge_statistics_get` now
+  say an administrator credential reads the administrator view and the estate.
+- CLI: the commands carry the ratified names: `relayhall knowledge-sources admin`
+  (was `knowledge-administration`), `relayhall knowledge-source-registrations
+  list|show|return-bundle` (was `knowledge-registration list|get|return-bundle`)
+  and `relayhall knowledge-status <id>`; each reads with a login or with an
+  administrator credential in `RELAYHALL_TOKEN`.
+- Stated omission (K-C10): administrator credentials READ only. Registering a
+  source, replacing its endpoint certificate and changing its settings are not
+  on MCP or the CLI token; they stay dashboard and REST login-session acts.
+  The dashboard is unchanged: it already reads with the session.
+
+### CLI step-up hand-off routes and the act session (E560 CS-2)
+
+- New `/auth/cli-handoffs` routes: start (an enabled requester Connector
+  credential asks), the confirmation page model read under the approver,
+  approve and deny (her stored login session, exact `Origin`, JSON, a fresh
+  step-up: the Identity-provider arm where the Account has one, otherwise her
+  own password checked by the route, never the deployment password), exchange
+  (same credential, code and PKCE verifier) and status. A closed act registry
+  carries approval approve/deny, grant revoke (single and bulk), knowledge
+  source registration, the shared-writer verbs and the approvals read
+  hand-off; nothing else.
+- The act session (`Authorization: Bearer rhca_…`) authenticates exactly one
+  request (method, server-normalized route and the RFC 8785 hash of the final
+  stored body) within 120 seconds, once, as the approver on her live session;
+  anywhere else it answers like an unauthenticated call. `cli_session` joins
+  the login-session classification (both kinds), never the bearer one, and
+  maps to the requester's kind for `via`, never `session`.
+- A step-up bound to a hand-off is spendable only inside its own act session,
+  and an act session spends no other step-up.
+- Audit: lifecycle rows `auth.cli_handoff.start|approve|deny|close|exchange|use|refused`
+  and `credential.cli_handoff_requester.set|clear`; the act's own row carries
+  `auth_method = cli_session`, `transport = cli`, the hand-off id and the
+  requester. Ids only, never a code, token, verifier or password. Every
+  other audit row now records its ingress in `transport`, set in one place:
+  `api` for a REST request, `mcp` for the MCP endpoint and its in-process
+  ingress; `system` actors and writers outside a request stay NULL.
+- `POST /credentials/{id}/cli-handoff-requester`: the owning Account enables
+  one of its own Connector credentials as a requester, with a step-up.
+- Throttles: start 10 per minute per credential and per source, 5 pending per
+  Account and 200 in all; the page, approve, deny and the requester flag under
+  the login throttle per source and per Account; exchange and status failures
+  5 per 10 minutes per source, then the login backoff (a failure never ends a
+  hand-off).
+- A sweeper closes expired hand-offs, purges bodies 10 minutes after close and
+  after 24 hours deletes a hand-off's spent step-up rows before the hand-off.
+- A requester Connector under a connector hold is refused at start and at
+  exchange with the hold gate's `423 USAGE_HOLD` body (Budgets design 3.1,
+  C2): the hand-off routes sit on the public `/auth` mount, where the gate
+  does not run, so they read the same holds themselves. Status stays open; a
+  failed hold read passes, as at the gate (C3). The refusal is audited as
+  `auth.cli_handoff.refused` with `USAGE_HOLD`.
+- Planes (E537): REST and the dashboard's own routes now; the dashboard page
+  ships in CS-3 and the CLI verbs in CS-4. **MCP: stated omission** (design
+  section 10): no hand-off tool, and an `rhca_` act session is refused at the
+  MCP endpoint. The requester flag is dashboard-only by design.
+
+### CLI step-up foundations: step-up throttle, mint audit, hand-off origin and schema (E560 CS-0, CS-1)
+
+- `POST /auth/step-up` (both arms) and `POST /auth/step-up/collect` are now
+  throttled like the login doors, per source and per Account, before any
+  password compare or collection: `429 STEP_UP_THROTTLED` with `Retry-After`.
+  The source bucket is the one the login doors use; a step-up success clears
+  only the Account's count, never the source's. Of the collection answers only
+  `404 STEP_UP_REQUEST_UNKNOWN` counts as a failure. Reading recorded:
+  `AccountPasswordService` has no lockout of its own, so this per-Account
+  throttle is the only per-Account limit on password guesses at step-up.
+- The password arm of `POST /auth/step-up` now writes the
+  `auth.step_up.mint` audit event the Identity-provider arm already wrote
+  (method, action, target id and token row id; never the token or the
+  password).
+- A helper for the coming CLI hand-off approve and deny routes takes the one
+  accepted `Origin` from `RELAYHALL_PUBLIC_APP_URL` (else one exact
+  `CORS_ORIGIN`) and refuses by name: `HANDOFF_ORIGIN_MISMATCH`,
+  `HANDOFF_JSON_REQUIRED`, `HANDOFF_ORIGIN_UNCONFIGURED` (fail closed). The
+  server logs one boot line naming that origin, or the variable to set. No
+  route uses it yet.
+- Migration 174 (`174_cli_handoffs.sql`): the `cli_handoffs` table,
+  `step_up_tokens.handoff_id`, the requester flag
+  `principal_credentials.cli_handoff_requester_at`, and on `audit_events` the
+  `cli_session` authentication method plus nullable `transport`,
+  `handoff_id` and `requested_by_principal_id`. Schema only: nothing writes
+  these until the hand-off routes ship (CS-2). Existing rows read NULL.
+- Planes (E537): the throttle and the audit row apply to the step-up routes,
+  which only a login session reaches (the dashboard; the CLI's own step-up
+  calls the same routes). MCP has no step-up route by design (AZ-18). The
+  hand-off itself reaches the CLI, REST and the dashboard in CS-2 to CS-4;
+  MCP stays without it (a stated omission of the design).
+
+### Connector holds: the holds list on MCP (F15, owner ruling E603)
+
+- New read-only MCP tool `relayhall_usage_hold_list` (introspection plane,
+  `services:read`): one in-process `GET /connector-holds` with the route's own
+  filters (`state` open | all, `connectorId`) and no other argument, so it
+  lists exactly what REST lists to the same credential: a Connector or its
+  Agent the holds on that Connector, an Account's own credential the holds on
+  its connectors, any other caller none. Detailed output is the REST envelope;
+  a refusal is the route's own (403 without `services:read`, 400
+  `CONNECTOR_HOLD_FILTER_INVALID`). It sets, clears and releases nothing.
+- Planes (E537): REST/OpenAPI (`GET /connector-holds`), the CLI (`relayhall
+  holds list`) and now MCP list the same holds, byte for byte, to the same
+  credential. The dashboard plane is the Action Center's hold items, which
+  show only the holds IN FORCE: a hold past its expiry that no one has closed
+  yet is still listed under `state=open` by REST, the CLI and MCP, but not on
+  the dashboard. The live parity test pins exactly that: the bearer planes are
+  equal, and the dashboard set is their in-force subset.
+- Stated omissions: setting, clearing and releasing a hold are not on MCP
+  (E553, unchanged), and the hold Connector's holder and Account reads stay
+  off MCP (Budgets design 3.3, unchanged). The model-facing digest pin in
+  `c4McpPostureGate` covers the tool's description but not the property
+  descriptions inside its `inputSchema` (`state`, `connectorId`); those were
+  reviewed by hand, and `c4McpSurface` pins only the property list.
+
+### Knowledge: a note's neighbourhood, its links and backlinks (notes design v1.2 section 6, slice D-3)
+
+- `GET /knowledge-contents/neighbourhood?handle=…&depth=1|2&after=…` lists the
+  notes a note links to and the notes that link to it, to depth 1 or 2, one
+  page of at most 24, each as a sealed handle, with the note's Report and Task
+  links (id and cited revision). It rides the `/knowledge-contents` mount and
+  its `knowledge-contents:read` rule.
+- The order is the get's: the handle is unsealed, the full arm set and the
+  pinned compartment check run, and only then is the read relayed, under a
+  fresh caller assertion, to a source whose current descriptor declares
+  `knowledgeSource.notes = {protocol_version: 1, neighbourhood: true}` (a new,
+  strict descriptor block; any other source answers `not_supported` and is
+  never dialled). The source walks only the notes the caller may read, so a
+  note the caller cannot read is never listed, counted or passed through.
+- No disclosure at the core: every note leaves sealed, the page cursor is a
+  sealed token bound to its start handle, a Report or Task link the caller
+  cannot read is dropped with no marker, and an unreadable start note, an
+  absent one and a source refusal give one answer (`refused`). The source's
+  answer is checked field by field before anything is sealed.
+- Planes (E537). REST and OpenAPI: the route above. CLI: `relayhall knowledge
+  neighbours HANDLE [--depth 2] [--after CURSOR]`, one GET of the route,
+  printed unchanged. MCP: `relayhall_knowledge_note_links`, the name the
+  ratified notes design gives the read (its section 4.1, section 6 and D-3 row,
+  E498), one GET of the route under `knowledge-contents:read`; its answer is the
+  REST body inside the untrusted-data fence, and its refusals are the route's.
+  The MCP surface and the model-facing text digest move for this one tool.
+  Dashboard: the Notes tab is slice D-5, which reads this route.
+- No migration in the core. The source half (RelayBrain) needs its own owner
+  ruling for its read functions before a production source can answer.
+
+### Connector holds: the hold Connector, holds:write and the reads a budget plugin needs (F15 H2, owner ruling E492)
+
+- New scope `holds:write` (the Budgets design's vocabulary amendment, ratified
+  with it). A credential that carries it carries no other scope
+  (`HOLDS_WRITE_EXCLUSIVE`), it never reaches an Agent (`AGENT_EXCLUDED_SCOPE`)
+  and it is required by exactly one route family, the hold Connector's reads.
+- Enrolling in Budgets: an Account's own login session with a step-up
+  (`POST /connector-holds/enrolment`) creates that Account's hold Connector and
+  its one credential, exactly `holds:write`, pinned to REST, the secret shown
+  once for the budget plugin's own secret store; a viewer session never enrols.
+  Leaving (`POST /connector-holds/enrolment/leave`, with a step-up) revokes it
+  and closes the holds it opened (`budget-removed`). One live enrolment per
+  Account; `GET /connector-holds/enrolment` reads it. Migration 173 adds
+  `connector_hold_enrolments` and the quota observation history; it is
+  replay-safe and changes no existing table.
+- The hold Connector sets holds (holder kind plugin) and clears its own
+  (`reset` or `budget-removed`) through `batch-set` and `batch-clear`, on its
+  own Account's connectors only; any other bearer is still refused
+  `SESSION_ONLY`. It never releases: a person does. The hold Connector itself
+  is exempt from holds (`CONNECTOR_HOLD_EXEMPT`), so it may never carry work:
+  its credentials carry exactly `holds:write` and no Agent is issued under it
+  (`HOLD_CONNECTOR_SCOPES_FIXED`). It is kept out of My connections.
+- The reads (design 3.3), narrowed to one Account: quota observations (every
+  window of an accepted reported snapshot is now kept, 40 days by default,
+  `RELAYHALL_USAGE_QUOTA_RETENTION_DAYS`), per-connector hourly usage rollups
+  from stored telemetry (tokens by kind, requests, cost per currency), release
+  windows, the Account's connectors and one batched read per evaluator pass,
+  at `GET /connector-holds/holder/*` for the hold Connector (`holds:write`) and
+  `GET /connector-holds/account/*` for the Account's own session
+  (`services:read`). A foreign connector id selects nothing.
+- The quota window shape gains an optional `durationMinutes`. The connector
+  collector sends it for Codex windows only, from the length the source
+  reports, so a reader selects a Codex weekly window by duration instead of by
+  label or slot. Claude Code windows carry no `durationMinutes` (the source
+  reports no length).
+- An administrator's rotation of the hold Connector's credential
+  (`POST /credentials/{id}/rotate`) is an exact copy: it keeps exactly
+  `holds:write` and the `api` pin. Any edit or issuance that would put another
+  scope on it is refused (`HOLD_CONNECTOR_SCOPES_FIXED`, `HOLDS_WRITE_EXCLUSIVE`).
+- A hold Connector whose Account is demoted below a write role (to a viewer)
+  holds and reads nothing more: its chain no longer reaches `holds:write`.
+- Planes (E537): REST/OpenAPI (every route), CLI (`relayhall holds enrol |
+  leave | enrolment | observations | rollups | windows | readings`), dashboard
+  (My connections: the Budgets enrolment card with Enrol and Leave; the
+  dashboard plane for the reads is the Budgets plugin's own pages, design
+  section 7, slices P1/P2). Stated omission: none of this is on MCP. The
+  design's audiences for the reads (section 3.3) are the Account's hold
+  Connector and the Account's own login session, and Accounts hold no bearer
+  credentials (A17.1), so no principal that can call MCP is an audience; no MCP
+  tool reaches the hold Connector family, whatever transport an administrator
+  may loosen its credential to (it is issued pinned to REST). Enrolment and
+  leaving are credential mutation, which is absent from MCP.
+
+### Change requests end on time, and the requester is told (universal change requests T2 S6, owner ruling E325)
+
+- A change request's authority now ends when it should (design section 7.4).
+  Every 60 seconds the server reverts each approved change whose approved
+  expiry has passed, removing only what the decision added: the grant rows of
+  a `grant.rows` change (deleted with an automatic `grant.revoke` by `system`,
+  or handed over to an assignment that links them), the compartment rows of a
+  `knowledge.compartment` change, and the writer row of a
+  `knowledge.shared_writer` change. The request stays approved, is stamped
+  reverted once, and records `approval.reverted`. Two sweeps at once revert a
+  request once.
+- The same sweep deletes every expired grant row a request made, of any
+  request kind, with a `system` `grant.revoke` naming the request and the
+  expiry. A row no request made, or one that has not expired, is never
+  touched.
+- A `grant.rows` change filed for a task or phase is revoked when that task or
+  phase is completed, archived or deleted, in the same act; a collected
+  `credential.issue` filed for it has its credential revoked, and an approved
+  one not yet collected lapses. Reopening restores nothing.
+- When a change is approved or denied, the requester's own Account (for a
+  Connector or Agent, the Account above it) is sent `approval.decided` on its
+  own enabled webhook endpoint, with the approval id, the target type, the
+  outcome and the board link; never who decided, and never to anybody else.
+- The CLI signs in as a named Account: `relayhall login --account <handle>`
+  (on `POST /auth/session`; the session cookie is kept for the board that
+  issued it, readable by its owner only) and `relayhall logout`. With it,
+  `relayhall access request preview|file|status|withdraw` files on the session
+  door and `relayhall approval list|show|approve|deny` decides with the
+  password step-up. An explicit `--token` or `RELAYHALL_TOKEN` still takes
+  precedence, and an `rh_` credential is refused before anything is sent for a
+  login-session act, so signing in never widens a configured credential.
+- Planes: the revert, the deletion and the terminal act are server acts; their
+  result reads the same on the dashboard (the request drawer's "undone at the
+  end of its approved lifetime"), REST, MCP (`status`) and the CLI. Deciding
+  stays off MCP by design (section 9.1), and the named-Account login is a CLI
+  verb (the dashboard has its own sign-in; MCP admits bearer credentials only).
+- The lifetime choice of design section 5.4, as the earlier change-request
+  release promised with this sweep: a filing names how long the change lasts
+  (keep, until a task ends, or until a date) on the dashboard, REST, MCP (the
+  `lifetime` field of `relayhall_access_request`) and the CLI, checked against
+  its target (a row that expires lasts until its date or also until a task
+  ends; a role may be kept, or held for a higher role until a date or a task;
+  everything else is kept). The decide form preselects the filed choice and
+  the decider may choose a shorter one, never a longer one.
+- A role held "until a date" or "until the task ends" goes back to the
+  previous role at its end, but only while the approved role is still held; a
+  role someone changed since is left alone and the reason is recorded. Any
+  change decided "until the task ends" is reverted at that task's terminal.
+- The decision notice is never dropped by the endpoint's 60-second interval
+  floor.
+
+### Connector holds: the core hold switch per connector (F15 H1, owner rulings E492, E553)
+
+- The core now keeps a hold switch per connector, the enforcement half of the
+  ratified Budgets design (section 3): a budget plugin decides when a
+  connector is ahead of plan, the core holds it. The core never computes a
+  budget. A hold is opened by a holder (a person in a login session now; the
+  per-Account hold Connector a budget plugin uses arrives with the next slice),
+  with a short reason code and text, an optional expiry and an agents-only
+  option. Migration 171 adds `connector_holds`, the release windows and the
+  hold events; it is replay-safe and changes no existing table.
+- While a hold is in force, the held Connector and every Agent under it are
+  refused `423 USAGE_HOLD` for starting or advancing work, over REST and MCP
+  alike: claims, creates, `GET /tasks/next`, the verify act, and Agent mints
+  and collects (the act that starts an unattended run). Reads, the session
+  bootstrap, lease heartbeats and releases, stream entries, notes, Reports,
+  references, parking a Task, finishing and telemetry stay allowed. An
+  agents-only hold leaves the Connector's own token working but still refuses
+  its Agents and its mints. Login sessions, an Account's own bearer and API
+  keys are never held. A failed hold read lets the request pass (fail open).
+  The refusal names no other object, so a concealed not-found stays concealed.
+- A person lifts a hold with `POST /connector-holds/{id}/release` (signed in,
+  with a step-up bound to the hold): the connector's own Account for a hold a
+  plugin or the Account opened, an administrator for any hold. The release
+  writes a release window with the extra granted and its end (at most 7 days);
+  inside it, the same holder setting the same connector again is refused
+  `HOLD_RELEASED_UNTIL` unless it states a new crossing. A person never clears
+  a hold; a holder clears only its own, with reason `reset` or
+  `budget-removed`.
+- Visibility: a hold in force is an Action Center item (kind "Connector hold")
+  for the connector's Account and administrators, with a Release form; every
+  set, clear, release and expiry is a Timeline row ("Connector hold") for the
+  same readers; `GET /connector-holds`, `GET /connector-holds/{id}` and
+  `GET /connector-holds/self` read the holds with their audience.
+- A viewer session never sets a hold (its role reaches only `:read`;
+  `CONNECTOR_HOLD_READ_ONLY_ROLE`). A Connector or Agent reading its own holds
+  sees the holder's kind and the times, never the principal ids of who held,
+  closed or released it; the connector's Account and administrators see them.
+- Planes (E537): dashboard (My connections, Hold; the Action Center item with
+  Release; Timeline rows),
+  REST/OpenAPI (every route), CLI (`relayhall holds self | list | get | set |
+  release`, with REST's authority, owner ruling E553), MCP
+  (`relayhall_usage_hold_get`, the own-hold read only). Stated omissions:
+  setting, clearing and releasing a hold are not on MCP, so an agent can never
+  lift its own hold (E553); clearing has no plane for people (a person
+  releases instead), and the plugin holder's clear arrives with the next slice.
+### Knowledge: the Sources tab reads and the registration reads on MCP and the CLI (owner rulings E548, E549)
+
+- The Sources tab's per-source line (`GET /knowledge-source-status/{id}`) now
+  answers an `rh_` bearer as well as a login session. A bearer never reads the
+  estate, a root bearer and an administrator's Connector included: it reads only
+  its OWN principal's searches and reads of the source, never its Account's or
+  a parent's, and only for a source of its own `GET /knowledge-sources` set that
+  it may read (that route's ceiling) and that its own authority reads at
+  `GET /services/{id}`. Every other source, an unknown id and a malformed id are
+  the same 404. A bearer whose chain does not resolve is refused
+  `PRINCIPAL_REQUIRED`; the legacy API key is still refused.
+- The status read and the administrator source list now have a real route
+  ceiling, `services:read`, on every plane (they were `authenticated` with the
+  whole gate in the handler). Every person's role holds it.
+- MCP: `relayhall_knowledge_statistics_get` takes an optional `source` and then
+  reads that source's status line; detailed output is the REST envelope. No new
+  tool name.
+- CLI: `relayhall knowledge-status SOURCE`, `relayhall knowledge-administration`
+  and `relayhall knowledge-registration list|get|return-bundle`, each one GET of
+  the route the dashboard reads, refusals passed through by name.
+- Planes. Dashboard and REST unchanged in what they show. The administrator
+  source list and the three registration reads are on the CLI after `relayhall
+  login` (an `rh_` token there is refused by name) and are **not on MCP yet**:
+  these are administrator login-session reads, MCP admits only bearer
+  credentials, and the MCP form waits on an owner decision. Registering a
+  knowledge source and replacing its endpoint certificate stay off MCP (trust
+  mutation, E549) and off the CLI until its signed-in step-up path exists.
+
+### Authorization: a point check no longer compiles JIT code on a large board (card 9b761f09)
+
+- Every point decision (may this caller read, write or verify this Task, and
+  the same for every other object type) filtered its candidate ids as
+  `id::text = ANY(...)`, which no index serves. PostgreSQL therefore costed the
+  whole authorization predicate once per row of the table, and since the
+  verification modes (E462 S4b) added the correlated `verifier-agent` arm and
+  its recursive chain guard G(Task), the estimate for an Agent's check reached
+  millions on a production-sized board, far past PostgreSQL's default
+  `jit_above_cost` (100000). Each check then spent seconds compiling JIT code
+  for a millisecond of work, and it grew with the board. A database that sets
+  `jit = off` was not affected; a default PostgreSQL (a fresh or public
+  install, CI) was.
+- The candidate ids are now compared as uuids, through the primary key. Only
+  the canonical lowercase spelling of a uuid ever matched the old text
+  comparison, so only those spellings are kept: the same rows match, and a
+  malformed id still matches nothing.
+- The `verifier-agent` arm is now decided once per statement instead of once
+  per Task row. It can only ever admit the acting Agent's own bound Task, so it
+  reads as "this Task is the Agent's bound Task, and the unchanged eligibility
+  rule holds there". `verifierAgentEligibleSql` itself is unchanged.
+- One edge differs, and it only matters for a caller that was already wrong: a
+  point decision asked about an object type that has no authorization shape
+  (a plugin or a surface) with ONLY malformed ids used to throw, and now
+  decides nothing, because the malformed ids are dropped before the type is
+  looked up. A caller that reached that edge answered 500 and now answers
+  not-found or an empty result. Decisions for well-formed ids and for every
+  supported type are unchanged: no allow or deny changes there.
+- Measured on a seeded board of 3403 Tasks and 605
+  principals, an Agent's point read estimate falls from about 6,660,000 to
+  about 3,600 (about 3.4 s of JIT per check before, none after), and doubling
+  the Tasks leaves it flat. The chain guard's recursive walk is still costed
+  against the principals table, so an Agent's estimate grows by about 3.7 per
+  principal; it would reach the default threshold at roughly 25,000
+  principals. A new live suite pins this
+  (`npm run test:authorization-planner-cost`, full tier).
+- Planes: no plane changes. The same predicate serves the dashboard, MCP, the
+  CLI and REST, so every plane gets the faster check.
+
+### Knowledge: the Search tab is one compact block (owner ruling E583)
+
+- The Knowledge page's Search tab no longer spreads its filters over four
+  checkbox blocks. It is one search row (the box with a search icon, and the
+  Search button on the same line), one line of filter chips, and one muted line
+  saying where the query goes. This is a layout change only: the query, every
+  filter, every default (all sources, all categories, code + docs + data,
+  archive off, remembered per Account in this browser), the routing and the
+  authorization are exactly what they were, and each filter sends the same
+  request parameters as before.
+- The chips: "Sources: all", "Kinds: code, docs, data" and "Categories: all"
+  each open a small checkbox popover and read the current selection;
+  "Include archive" (the old Scope block) is a toggle chip. Request a change
+  for a Project's notes moved into the Sources popover, with the same action.
+  The routing sentence became "Searching <sources>" with an info tip that
+  carries the identity-filter sentence. The intro is one line. Source status
+  is collapsed until you open it; its content is unchanged.
+- Keyboard and screen readers: a chip opens with Enter or Space and moves focus
+  into its popover; Escape closes it and returns focus to the chip; the popover
+  is a labelled dialog; the toggle chip is a pressed button; Source status is a
+  disclosure button. The chips are the control-kit buttons and the Tasks board
+  filter look; no new colour, font or visual language.
+- Planes: dashboard only. There is no API, MCP or CLI change, so the four-plane
+  rule is untouched (the same search is reachable on every plane as before).
+
+### Knowledge: the Sources tab's "your searches" line counts your own Connectors and Agents too
+
+- On the Knowledge page's Sources tab, each source's reachability line for a
+  signed-in person now counts the searches and reads made by the Account itself
+  AND by its own Connectors and Agents (owner ruling E574), exactly as the status
+  panel's recorded figures do. It says so: "Your searches and reads of this
+  source, and those of your own Connectors and Agents, last 7 days." The board
+  reads that set from its own stored principal chain, never from the request,
+  and never reaches a principal under another Account. A session that resolved to
+  a Connector or an Agent counts only that principal's own rows. The
+  administrator estate view is unchanged. `GET /knowledge-source-status/{id}`
+  keeps its answer shape (`audience: "own"`); no migration.
+- Both reads now take the set from ONE shared walk, so any later rule about it
+  changes both at once. Two rules apply to it:
+  - A disabled, revoked or terminated Connector's or Agent's PAST searches stay
+    in its Account's view (owner ruling E575: history, not access).
+  - Only principals of kind Connector or Agent count as the Account's own (owner
+    ruling E577, a rule by principal kind only). **This changes the status
+    panel's recorded figures** for an Account that has any other kind of
+    principal under it (for example a person's row kept from before the
+    delegation model): those rows, and anything under them, are no longer
+    counted in the Account's view. Each such principal still sees its own.
+- Planes: the dashboard and the session `relayhall login` opens (REST) read the
+  line alike, and a plane-parity suite pins it. The read stays a login-session
+  read: an rh_ credential (MCP, the CLI with `RELAYHALL_TOKEN`) is still refused
+  `KNOWLEDGE_SOURCE_STATUS_REQUIRES_SESSION` before anything is read, and no MCP
+  tool or CLI verb carries it yet (a stated omission: its MCP and CLI form is its
+  own slice under owner ruling E548). The live suites of both reads, their
+  mutation drills (new controls for the shared walk, its principal kinds, its
+  history and the parentless-Account test) and the frontend test cover it.
+
+### Knowledge: "your searches" counts your own Connectors and Agents too
+
+- For a signed-in person, the recorded figures of the Knowledge status panel ("Last
+  7 days, as recorded by the core") now count the searches and reads made by the
+  Account itself AND by its own Connectors and Agents (owner ruling E563). The
+  board reads that set from its own stored principal chain, never from the
+  request: the Account, the Connectors and Agents it parents, and the Agents of
+  those Connectors; never a principal under another Account. The panel says so
+  ("Your own searches and reads, and those of your own Connectors and Agents.").
+- A Connector or an Agent reading its own figures (an rh_ credential, over REST,
+  MCP or the CLI with RELAYHALL_TOKEN) still sees only its own rows, never its
+  Account's, its parent's or a sibling's. The administrator estate view is
+  unchanged, and no credential ever reads it. The source list keeps the
+  knowledge-contents:read ceiling.
+- All four planes answer alike: the dashboard and `relayhall knowledge-statistics`
+  in the session `relayhall login` opens read the Account view;
+  `relayhall_knowledge_statistics_get` takes only rh_ credentials, so on MCP the
+  answer stays the credential's own rows (a stated omission: MCP carries no
+  Account session). GET /knowledge-source-statistics keeps its answer shape
+  (`audience: "own"`); no migration. The plane-parity suite, the live suite and
+  the mutation drill cover the new arm, with controls that drop the subtree,
+  widen it to another Account, cut its depth and start it below an Account.
+
+### Knowledge: the status panel shows the core's own record of the last seven days
+
+- The Knowledge page's **Source status** panel gains **Last 7 days, as recorded by
+  the core**, opened with **Show recorded figures**: the queries per day for the
+  seven UTC days ending today, and for each source how often it answered (the share
+  of requests it reached against those that failed), with refusals of the caller
+  counted apart and never as failures. A source nobody asked says "Not asked in 7
+  days", never 0%. An administrator signed in to the dashboard sees every caller's
+  searches; everyone else sees only their own. Nothing is read until the section is
+  opened, so the rest of the panel still makes no request of its own.
+- `GET /knowledge-source-statistics` is the new read behind it, under
+  services:read, aggregates only (no query text, audit reference, caller,
+  credential, compartment, result count or time finer than a day). Root and
+  administrator login sessions read the estate; every other session reads its own
+  Account's rows, and every rh_ credential only the rows of its own principal, over
+  the sources of its own knowledge-source list. A credential never reads the estate,
+  an administrator's Connector or Agent and a root credential included (a stated
+  omission: the estate is a signed-in view only). The source list of a non-estate
+  caller is given only when it passes GET /knowledge-sources' own ceiling
+  (knowledge-contents:read): a credential holding services:read without it gets
+  its own queries per day and no source. An Agent counts only its own searches,
+  never its parent Connector's, and a row dated in the future is counted nowhere.
+- `relayhall knowledge-statistics` reads the same figures from the command line, in
+  the session `relayhall login` opens or with an rh_ token, and the board decides
+  the audience. Agents read it through the MCP tool `relayhall_knowledge_statistics_get`
+  (its name is provisional, for the owner to confirm), with the same audience: a
+  credential reads its own principal's figures only. A plane-parity suite proves the
+  dashboard, the CLI, REST and MCP answer alike. A fast suite, a live suite over stored audit rows of several
+  Accounts and Connectors, and a mutation drill with one control per guard prove
+  it; the full tier runs the live suite and the drill.
+
+### Knowledge: an Access tab shows who may use each source
+
+- The Knowledge page gains an **Access** tab, for administrators and for people who
+  own a Project. Per knowledge source it shows the Projects exported to it, each
+  Project's compartment grants (who, read or write, who added it, the expiry, the
+  approval), the shared-area writers and, for administrators, whether each grant is
+  actually delivered to the source and why not, the account selection and the
+  personal-consent count. A Project owner sees only their own Projects, "added by a
+  person" rather than a name, and no consent count or account selection. The export
+  snapshot is shown with its time, marked stale after 60 seconds, and "no live
+  export" when the core does not export the source. Request a change on an exported
+  Project opens the source's compartment request; the tab itself writes nothing.
+- The shared-area writer panel moved here from the Access manager, which now links to
+  the tab. Its gate, step-up and audit are unchanged.
+- `relayhall knowledge-access <source-id>` reads the same view from the command line,
+  in the session `relayhall login` opens or with an rh_ token; the board decides the
+  viewer and conceals what the dashboard conceals. Agents read it through the MCP tool
+  `relayhall_knowledge_access_get` (owner ruling E548). An rh_ credential (MCP, or the
+  CLI with RELAYHALL_TOKEN) gets at most the owner view, through its own scopes and
+  objects; the administrator view is a signed-in session view only and is not served
+  to a credential (a stated omission). A plane-parity suite proves the planes answer
+  alike, allowed and concealed.
+- `GET /knowledge-source-access/{id}` is a new read under services:read (a login session,
+  or an rh_ bearer with at most the owner view): root and administrator sessions read every row; a Project owner, on the
+  change-request owner tier exactly, reads its own Projects' rows with limited fields;
+  anyone else gets empty rows. The board source, a hidden source, an unknown id and a
+  malformed id answer one 404. A fast suite, a live suite over stored ownership, Group
+  steward, grant and writer rows, and a mutation drill (one control per guard) prove
+  it; the full tier runs the live suite and the drill.
+
+### Group owners and managers can share what they hold with their own Group (AUTHZ amendment AZ-A8)
+
+- New `POST /groups/{id}/grants`: a live owner or manager of a Group, signed
+  in, shares one project, skill or service it already holds with that Group,
+  as `read`, `write`, `use` or `invoke`. The grantee is always the Group in the
+  path; `admin`, the type-wide wildcard and every other resource type are
+  refused, and a manager stays inside the write set. The steward must hold the
+  verb on the object through a live grant or a published Access-profile rule,
+  checked at the write by the same conditions every request uses, and must be
+  able to use that verb on it itself, by the same decision every request gets
+  (so a viewer holding a write grant cannot share write); the share may not
+  outlive the latest of those sources. A project shared as `read` or `write`
+  also reaches the project's Tasks, so it must stand on a live grant naming
+  that project (the steward's own or a Group's it belongs to) whose verb
+  covers the share, and may not outlive that grant: a project held only
+  through an Access-profile rule or a type-wide grant is refused
+  (`STEWARD_GRANT_CONTENT_CAP`; the `steward.refuse` audit row names the
+  condition `content_cap_exact`), since neither reaches a Task. That grant is
+  held from the check until the share commits and then looked up again through
+  the same grant condition the cap uses, so a revoke, an in-place edit or a
+  handover to a task-bounded role at the same moment waits for the share or
+  refuses it. One step-up per act, bound to the Group
+  (`group.steward_grant`); no refusal spends it.
+- New `DELETE /groups/{id}/grants/{grantId}`: any live owner or manager of the
+  Group revokes any grant a steward shared there (step-up
+  `group.steward_revoke`, bound to the Group, so one token revokes any one
+  steward row there). Grants written any other way (manual, creation default)
+  are not a steward's to revoke.
+- These rows are the first with `origin: "steward"`. Bearers, Connectors,
+  Agents and MCP never reach either act, administrators and operators hold no
+  live role row, and `/grants` keeps `root` on every method. Every refusal is
+  audited `steward.refuse` with the condition that failed. New full-tier live
+  suite `npm run test:steward-grants` and its mutation drill
+  `scripts/steward-grant-mutations.py`.
+
+### Request a change: the panel opens above the window that opened it
+
+- As a member, Project detail, Access & capabilities, Request a change opened the
+  change request panel underneath the open window's backdrop, so the form was dimmed
+  and could not be used. The panel sat on the modal layer (400) while the Project
+  window draws on a higher one (1000, and 10000 on a phone), and a panel added to the
+  page later does not win against a higher layer. The panel now has its own layer
+  token, `--z-sheet`, above every window overlay in the dashboard. It is usable at
+  once: focus moves into it, Escape closes the panel and leaves the window open, and
+  focus returns to the Request a change button. The Knowledge page opens the same
+  panel and is covered the same way.
+- `RequestChangePanelLayer.test.tsx` reads every stylesheet, resolves each layer the way a
+  browser does (tokens and `calc` included) and fails if any window overlay, scrim or
+  backdrop would draw over the panel, and it fails when a new component starts opening
+  the panel without being listed with what draws behind it. Four mutants in the
+  frontend authority-edit drill each turn exactly the tests that guard them red.
+
+### Windows clones: the repository pins LF line endings
+
+- A clone made with `core.autocrlf=true` (the Git for Windows default, and what a
+  Windows checkout used through WSL commonly carries) wrote `setup.sh`, the container
+  entrypoints and the other scripts with CRLF line endings, and the stack failed on
+  first start; only a fresh clone with LF fixed it. A new `.gitattributes` stores and
+  checks out text as LF on every platform and marks images, fonts and archives binary.
+  Seven files that were stored with CRLF are pinned byte for byte, so no stored file
+  changes. If you hit the failure, clone again; the Windows install note in the README
+  and the getting-started guide says how.
+- `scripts/test-line-endings.py` clones the committed tree with `core.autocrlf=true` and
+  requires the checkout to equal the stored files, every executable, `#!`, Dockerfile
+  and COPY'd file to be LF, and `git add --renormalize` to stage nothing. Without
+  `.gitattributes` the same clone must show CRLF (negative control), and `--self-proof`
+  runs five mutants. Both steps are in the repository contract job.
 
 ### About and the sign-in page: the product links are live in every build
 

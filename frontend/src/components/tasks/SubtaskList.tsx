@@ -3,6 +3,7 @@ import { Subtask, SubtaskStatus, SubtaskTransitionDetails } from '../../types/ta
 import { AlertCircle, Check, CheckCircle2, ChevronDown, ChevronUp, Circle, Clock, Loader2, Pencil, RefreshCw, SkipForward, Square } from 'lucide-react';
 import { SubtaskStatusSelect } from './SubtaskStatusSelect';
 import { IconButton } from '../ui/IconButton';
+import { countSubtaskStatuses, SubtaskProgressBar, subtaskStatusOf as getSubtaskStatus } from './SubtaskProgressBar';
 import './SubtaskList.css';
 
 interface SubtaskListProps {
@@ -14,21 +15,6 @@ interface SubtaskListProps {
   readOnly?: boolean;
   ownerControl?: boolean;
 }
-
-// Helper to get effective status (handles legacy field and old status names)
-const getSubtaskStatus = (subtask: Subtask): SubtaskStatus => {
-  let status = subtask.status;
-  // Legacy fallback
-  if (!status) {
-    return subtask.completed ? 'completed' : 'empty';
-  }
-  // Normalize old status names
-  if (status === 'empty' as any) return 'empty';
-  if (status === 'in_review' as any) return 'review';
-  return status;
-};
-
-// Statuses that count as "done"
 
 export const SubtaskList: React.FC<SubtaskListProps> = ({ 
   subtasks, 
@@ -55,12 +41,8 @@ export const SubtaskList: React.FC<SubtaskListProps> = ({
 
   if (!subtasks || subtasks.length === 0) return null;
 
-  // Phase 4: Count by status (6-state)
-  const statusCounts = subtasks.reduce((acc, s) => {
-    const status = getSubtaskStatus(s);
-    acc[status] = (acc[status] || 0) + 1;
-    return acc;
-  }, {} as Record<SubtaskStatus, number>);
+  // Phase 4: Count by status (6-state), with the mapping the Map card shares.
+  const statusCounts = countSubtaskStatuses(subtasks);
   
   const completed = statusCounts.completed || 0;
   const skipped = statusCounts.skipped || 0;
@@ -70,7 +52,6 @@ export const SubtaskList: React.FC<SubtaskListProps> = ({
   const empty = statusCounts.empty || 0;
   const total = subtasks.length;
   const done = completed + skipped;
-  // Progress bar widths calculated from done/review/inProgress/stuck/total
 
   const handleStartEdit = (subtask: Subtask) => {
     if (readOnly || !onEditText) return;
@@ -166,33 +147,8 @@ export const SubtaskList: React.FC<SubtaskListProps> = ({
     <div className={`subtask-list ${compact ? 'subtask-list-compact' : ''} ${stuck > 0 ? 'has-blocked' : ''}`}>
       {/* Progress summary */}
       <div className="subtask-progress">
-        <div className="subtask-progress-bar">
-          {/* Completed segment (green) */}
-          <div
-            className="subtask-progress-fill subtask-progress-completed"
-            style={{ width: `${(completed / total) * 100}%` }}
-          />
-          {/* Skipped segment (gray) */}
-          <div
-            className="subtask-progress-fill subtask-progress-skipped"
-            style={{ width: `${(skipped / total) * 100}%`, left: `${(completed / total) * 100}%` }}
-          />
-          {/* Review segment (yellow) */}
-          <div
-            className="subtask-progress-fill subtask-progress-review"
-            style={{ width: `${(review / total) * 100}%`, left: `${((completed + skipped) / total) * 100}%` }}
-          />
-          {/* In-progress segment (blue) */}
-          <div
-            className="subtask-progress-fill subtask-progress-in-progress"
-            style={{ width: `${(inProgress / total) * 100}%`, left: `${((completed + skipped + review) / total) * 100}%` }}
-          />
-          {/* Stuck segment (red) */}
-          <div
-            className="subtask-progress-fill subtask-progress-blocked"
-            style={{ width: `${(stuck / total) * 100}%`, left: `${((completed + skipped + review + inProgress) / total) * 100}%` }}
-          />
-        </div>
+        {/* E795: one segment per state, from the table the Map card draws too. */}
+        <SubtaskProgressBar counts={statusCounts} total={total} />
         {/* E388: each count carries its word for a screen reader; the icons
             stay decorative, so "2 1 2" became "2 completed 1 in progress…". */}
         <span className="subtask-progress-text">

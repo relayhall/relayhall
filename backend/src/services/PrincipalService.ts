@@ -13,6 +13,10 @@ import { encryptCredentialSecret } from '../utils/credentialCrypto';
 import { evaluateCredentialAcceptance, isUsableBearerKeyMaterial } from '../utils/credentialAcceptance';
 import { auditChainFor } from '../utils/auditChain';
 import { invalidateApprovalsForCredentials, lapseApprovalsForDisabledGrantee } from '../utils/approvalInvalidation';
+type DelegationMod = typeof import('./DelegationService');
+function getDelegationMod(): DelegationMod { return require('./DelegationService') as DelegationMod; }
+import { delegableScopes, scopesForRole } from '../utils/identityScopes';
+import { carriedPromotionRecord, mainKeySeedNarrowing, mainRoleBase, SEEDED_STAMP_KEY } from '../utils/mainKeySeed';
 
 /** A status change the account-status seam refuses (both doors). */
 export class AccountStatusError extends Error {
@@ -50,6 +54,146 @@ export type PrincipalKind = (typeof PRINCIPAL_KINDS)[number];
 /** The directory's default exclusion (AZ-A12 clause 3(h)). */
 const EXCLUDE_GROUP_PRINCIPALS = "kind <> 'group'";
 
+/**
+ * THE DIRECTORY'S VISIBILITY FILTER, in one place: the unpaged list, the page
+ * and the page's count all read through it, so a page can never count or
+ * show a row the list would not. Hidden compatibility rows only when
+ * `includeHidden` (the route admits it only with management authority);
+ * Group principals only when the caller asks for kind=group (AZ-A12 clause
+ * 3(h)).
+ */
+function directoryConditions(
+  includeHidden: boolean, kind: PrincipalKind | undefined,
+  within: { principalIds?: readonly string[]; parentPrincipalId?: string },
+  params: unknown[],
+): string[] {
+  const conditions: string[] = [];
+  if (!includeHidden) {
+    conditions.push(`COALESCE((metadata->>'internal')::boolean, false) = false`);
+    conditions.push(`COALESCE((metadata->>'hidden_until_configured')::boolean, false) = false`);
+  }
+  if (kind !== undefined) {
+    params.push(kind);
+    conditions.push(`kind = $${params.length}`);
+  } else {
+    conditions.push(EXCLUDE_GROUP_PRINCIPALS);
+  }
+  if (within.principalIds !== undefined) {
+    params.push([...within.principalIds]);
+    conditions.push(`id = ANY($${params.length}::uuid[])`);
+  }
+  if (within.parentPrincipalId !== undefined) {
+    params.push(within.parentPrincipalId);
+    conditions.push(`parent_principal_id = $${params.length}::uuid`);
+  }
+  return conditions;
+}
+
+// ── Principal directory paging (card 419b1909, subtask 2085330) ─────────────
+//
+// The envelope is the one `GET /grants` answers for a page (card ff410dc4,
+// E407 item 1): `pagination { limit, sort, returned, total, hasMore,
+// nextCursor }`, plus `offset`, the position of the page's first row, which
+// the MCP list renderer already reports. Every parameter is ADDITIVE: with
+// none of them the route answers the legacy unbounded list.
+
+export const PRINCIPAL_PAGE_DEFAULT_LIMIT = 50;
+export const PRINCIPAL_PAGE_MAX_LIMIT = 200;
+/** The one order the directory has: kind, then handle. */
+export const PRINCIPAL_PAGE_SORT = 'kind';
+const PRINCIPAL_CURSOR_PREFIX = 'pc1.';
+/** kind is VARCHAR(16) and handle VARCHAR(64): a cursor the server issues is
+ * at most base64url of `{"k":<16>,"h":<64>}` with every character escaped. */
+const PRINCIPAL_CURSOR_MAX_LENGTH = PRINCIPAL_CURSOR_PREFIX.length + Math.ceil(((16 + 64) * 6 + 16) / 3) * 4;
+
+export interface PrincipalPageRequest {
+  limit: number;
+  offset: number;
+  cursor?: { kind: string; handle: string };
+}
+
+export interface PrincipalPagination {
+  limit: number;
+  offset: number;
+  sort: typeof PRINCIPAL_PAGE_SORT;
+  returned: number;
+  total: number;
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface PrincipalPage {
+  principals: Principal[];
+  pagination: PrincipalPagination;
+}
+
+/** A refused paging parameter, answered 400 INVALID_QUERY_VALUE naming the
+ * field. A value, not an exception: the route never catches it. */
+export interface PrincipalPageRefusal {
+  field: 'limit' | 'offset' | 'cursor';
+  message: string;
+}
+
+export type PrincipalPageQuery =
+  | { ok: true; page: PrincipalPageRequest | null }
+  | { ok: false; refusal: PrincipalPageRefusal };
+
+export function encodePrincipalCursor(kind: string, handle: string): string {
+  return PRINCIPAL_CURSOR_PREFIX + Buffer.from(JSON.stringify({ k: kind, h: handle }), 'utf8').toString('base64url');
+}
+
+/** The position a cursor this list issued carries; null for anything else. */
+export function decodePrincipalCursor(cursor: string): { kind: string; handle: string } | null {
+  if (!cursor.startsWith(PRINCIPAL_CURSOR_PREFIX) || cursor.length > PRINCIPAL_CURSOR_MAX_LENGTH) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor.slice(PRINCIPAL_CURSOR_PREFIX.length), 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  const record = parsed as { k?: unknown; h?: unknown } | null;
+  if (!record || typeof record !== 'object' || Array.isArray(record)
+    || typeof record.k !== 'string' || typeof record.h !== 'string'
+    || record.k.length === 0 || record.k.length > 16 || record.h.length === 0 || record.h.length > 64
+    || Object.keys(record).length !== 2) {
+    return null;
+  }
+  return { kind: record.k, handle: record.h };
+}
+
+/**
+ * Reads `limit`, `offset` and `cursor` off the route's query object. `page`
+ * is null when none is present: the caller keeps the legacy unbounded list.
+ * A repeated parameter, a non-integer or out-of-range value, a cursor this
+ * list did not issue, or a cursor together with an offset is refused.
+ */
+export function parsePrincipalPageQuery(query: Record<string, unknown>): PrincipalPageQuery {
+  const { limit, offset, cursor } = query;
+  if (limit === undefined && offset === undefined && cursor === undefined) return { ok: true, page: null };
+  const refuse = (field: PrincipalPageRefusal['field'], message: string): PrincipalPageQuery => ({ ok: false, refusal: { field, message } });
+  const integer = (value: unknown, min: number, max: number): number | null =>
+    (typeof value === 'string' && /^[0-9]{1,9}$/.test(value) && Number(value) >= min && Number(value) <= max ? Number(value) : null);
+  const page: PrincipalPageRequest = { limit: PRINCIPAL_PAGE_DEFAULT_LIMIT, offset: 0 };
+  if (limit !== undefined) {
+    const parsed = integer(limit, 1, PRINCIPAL_PAGE_MAX_LIMIT);
+    if (parsed === null) return refuse('limit', `limit must be an integer from 1 to ${PRINCIPAL_PAGE_MAX_LIMIT}`);
+    page.limit = parsed;
+  }
+  if (offset !== undefined) {
+    const parsed = integer(offset, 0, 999_999_999);
+    if (parsed === null) return refuse('offset', 'offset must be an integer from 0 to 999999999');
+    page.offset = parsed;
+  }
+  if (cursor !== undefined) {
+    if (typeof cursor !== 'string' || cursor.length === 0) return refuse('cursor', 'cursor must be text');
+    if (offset !== undefined) return refuse('offset', 'send cursor or offset, not both');
+    const position = decodePrincipalCursor(cursor);
+    if (!position) return refuse('cursor', 'cursor is not a cursor this list issued; pass back pagination.nextCursor exactly');
+    page.cursor = position;
+  }
+  return { ok: true, page };
+}
+
 /** Raised when anything but a Group writer tries to create a Group principal. */
 export class GroupPrincipalWriterError extends Error {
   readonly code = 'GROUP_PRINCIPAL_WRITER_ONLY';
@@ -84,6 +228,7 @@ export interface PrincipalCredential {
   credentialType: string;
   keyId: string | null;
   scopes: string[];
+  narrowedScopes?: string[];
   expiresAt: string | null;
   revokedAt: string | null;
   transport: 'any' | 'mcp' | 'api';
@@ -103,6 +248,12 @@ export interface PrincipalCredential {
  * back to the generic sentence. Both doors import this constant.
  */
 export const ROOT_NOT_MINTABLE = 'ROOT_NOT_MINTABLE';
+/** Budgets design 3.2 (E492, vocabulary amendment A-n): the hold Connector's one scope. */
+export const HOLDS_WRITE_SCOPE = 'holds:write';
+/** A credential carrying holds:write carries nothing else. */
+export const HOLDS_WRITE_EXCLUSIVE = 'HOLDS_WRITE_EXCLUSIVE';
+/** An Account's hold Connector carries exactly holds:write and has no Agents. */
+export const HOLD_CONNECTOR_SCOPES_FIXED = 'HOLD_CONNECTOR_SCOPES_FIXED';
 
 /** Typed refusals for the §5.2/§7 credential policy (AZ-S3). */
 export class CredentialPolicyError extends Error {
@@ -292,26 +443,8 @@ class PrincipalService {
     // this list's own filter and never a second one.
     within: { principalIds?: readonly string[]; parentPrincipalId?: string } = {},
   ): Promise<Principal[]> {
-    const conditions: string[] = [];
     const params: unknown[] = [];
-    if (!includeHidden) {
-      conditions.push(`COALESCE((metadata->>'internal')::boolean, false) = false`);
-      conditions.push(`COALESCE((metadata->>'hidden_until_configured')::boolean, false) = false`);
-    }
-    if (kind !== undefined) {
-      params.push(kind);
-      conditions.push(`kind = $${params.length}`);
-    } else {
-      conditions.push(EXCLUDE_GROUP_PRINCIPALS);
-    }
-    if (within.principalIds !== undefined) {
-      params.push([...within.principalIds]);
-      conditions.push(`id = ANY($${params.length}::uuid[])`);
-    }
-    if (within.parentPrincipalId !== undefined) {
-      params.push(within.parentPrincipalId);
-      conditions.push(`parent_principal_id = $${params.length}::uuid`);
-    }
+    const conditions = directoryConditions(includeHidden, kind, within, params);
     const result = await pool.query(
       `SELECT * FROM principals
         WHERE ${conditions.join(' AND ')}
@@ -319,6 +452,73 @@ class PrincipalService {
       params,
     );
     return result.rows.map(rowToPrincipal);
+  }
+
+  /**
+   * ONE PAGE of the principal directory (card 419b1909, subtask 2085330: the
+   * principals half of E407 item 1, left over from ff410dc4).
+   *
+   * The page, its `total` and its position are read under the SAME visibility
+   * filter `listPrincipals` applies (`directoryConditions`: hidden
+   * compatibility rows only with management authority, Group principals only
+   * when asked for kind=group), and the LIMIT runs after that filter in the same
+   * statement, so no count, cursor or page reveals a principal the unpaged
+   * list would not show this caller. The order is the unpaged list's (`kind`,
+   * then `handle`, which is UNIQUE) and the keyset cursor carries that pair,
+   * so principals created between two pages never shift a cursor.
+   */
+  async pagePrincipals(
+    includeHidden: boolean, kind: PrincipalKind | undefined, page: PrincipalPageRequest,
+  ): Promise<PrincipalPage> {
+    const filterParams: unknown[] = [];
+    const where = directoryConditions(includeHidden, kind, {}, filterParams).join(' AND ');
+
+    const params = [...filterParams];
+    let keyset = '';
+    if (page.cursor) {
+      params.push(page.cursor.kind, page.cursor.handle);
+      keyset = ` AND (kind, handle) > ($${params.length - 1}::text, $${params.length}::text)`;
+    }
+    params.push(page.limit + 1);
+    let paging = `LIMIT $${params.length}`;
+    if (!page.cursor && page.offset > 0) {
+      params.push(page.offset);
+      paging += ` OFFSET $${params.length}`;
+    }
+    const result = await pool.query(
+      `SELECT * FROM principals
+        WHERE ${where}${keyset}
+        ORDER BY kind, handle
+        ${paging}`,
+      params,
+    );
+
+    const countParams = [...filterParams];
+    let before = '0';
+    if (page.cursor) {
+      countParams.push(page.cursor.kind, page.cursor.handle);
+      before = `count(*) FILTER (WHERE (kind, handle) <= ($${countParams.length - 1}::text, $${countParams.length}::text))`;
+    }
+    const counted = await pool.query(
+      `SELECT count(*)::int AS total, (${before})::int AS before FROM principals WHERE ${where}`,
+      countParams,
+    );
+    const total = Number(counted.rows[0]?.total ?? 0);
+    const rows = result.rows.slice(0, page.limit);
+    const hasMore = result.rows.length > page.limit;
+    const last = rows[rows.length - 1];
+    return {
+      principals: rows.map(rowToPrincipal),
+      pagination: {
+        limit: page.limit,
+        offset: page.cursor ? Number(counted.rows[0]?.before ?? 0) : page.offset,
+        sort: PRINCIPAL_PAGE_SORT,
+        returned: rows.length,
+        total,
+        hasMore,
+        nextCursor: hasMore && last ? encodePrincipalCursor(String(last.kind), String(last.handle)) : null,
+      },
+    };
   }
 
   /**
@@ -344,15 +544,17 @@ class PrincipalService {
    * unavailable substrate — so the middleware maps every failure to the same
    * generic 401 the pre-change code returned for a malformed bearer.
    */
-  async authenticatePrincipalKey(parts: PrincipalKeyParts): Promise<{ principal: Principal; credential: PrincipalCredential } | undefined> {
+  async authenticatePrincipalKey(parts: PrincipalKeyParts): Promise<{ principal: Principal; credential: PrincipalCredential; gatewayService?: { id: string; status: string; retiredAt: string | null } } | undefined> {
     if (parts.env !== expectedKeyEnv()) return undefined;
     try {
       const result = await pool.query(
         `SELECT c.id AS credential_id, c.principal_id, c.credential_type, c.key_id, c.secret_hash,
                 c.scopes, c.expires_at, c.revoked_at, c.transport, c.grace_until,
-                c.metadata AS credential_metadata, p.*
+                c.narrowed_scopes, c.metadata AS credential_metadata, p.*,
+                gws.id AS gateway_service_id, gws.status AS gateway_service_status, gws.retired_at AS gateway_service_retired_at
            FROM principal_credentials c
            JOIN principals p ON p.id = c.principal_id
+           LEFT JOIN services gws ON gws.principal_id = p.id AND gws.kind = 'gateway'
           WHERE c.key_id = $1 AND c.revoked_at IS NULL AND c.credential_type = 'api_key'`,
         [parts.keyId]
       );
@@ -399,6 +601,7 @@ class PrincipalService {
         credentialType: String(row.credential_type),
         keyId: row.key_id ? String(row.key_id) : null,
         scopes: parseScopes(row.scopes),
+        narrowedScopes: parseScopes(row.narrowed_scopes),
         expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
         revokedAt: null,
         transport: (row.transport as 'any' | 'mcp' | 'api') ?? 'any',
@@ -406,7 +609,14 @@ class PrincipalService {
         metadata: (row.credential_metadata as Record<string, unknown>) ?? {},
       };
       this.bumpCredentialLastUsed(credential.id);
-      return { principal, credential };
+      const gatewayService = row.gateway_service_id
+        ? {
+            id: String(row.gateway_service_id),
+            status: String(row.gateway_service_status),
+            retiredAt: row.gateway_service_retired_at ? new Date(row.gateway_service_retired_at).toISOString() : null,
+          }
+        : undefined;
+      return { principal, credential, ...(gatewayService ? { gatewayService } : {}) };
     } catch (err) {
       this.warnSubstrateMissing(`rh_ key auth ${parts.keyId}`, err);
       return undefined;
@@ -466,6 +676,13 @@ class PrincipalService {
     // the agent-mint paths create the principal and its credential in ONE
     // transaction (§6.1 collect contract), so the fresh row is visible only
     // on that connection.
+    // Budgets design 3.2 (E492, A-n): `holds:write` is carried ALONE. Decided
+    // before the lookup, from the request itself.
+    const holdsWrite = input.scopes.includes(HOLDS_WRITE_SCOPE);
+    if (holdsWrite && new Set(input.scopes).size > 1) {
+      await refuse(422, HOLDS_WRITE_EXCLUSIVE,
+        'holds:write is carried alone: a credential that carries it carries no other scope (Budgets design 3.2)');
+    }
     const targetRow = await (transaction ?? pool).query(
       'SELECT kind, status, legacy_identity, parent_principal_id FROM principals WHERE id = $1', [input.principalId]);
     const target = targetRow.rows[0];
@@ -502,6 +719,25 @@ class PrincipalService {
       await refuse(422, 'ADMIN_NOT_AGENT_DELEGABLE',
         '*:admin scopes never reach the Agent layer (design 4d961e37 §5.2 rule 3)');
     }
+    if (target.kind === 'agent' && holdsWrite) {
+      // The issuance and edit twin of AGENT_EXCLUDED_SCOPES at the mint seam.
+      await refuse(422, 'AGENT_EXCLUDED_SCOPE', 'holds:write never reaches the Agent layer (Budgets design 3.2)');
+    }
+    // Whether the target IS an Account's hold Connector, or an Agent under one
+    // (migration 173), on the same connection: both are fixed below.
+    const holdFlags = (await (transaction ?? pool).query(
+      `SELECT EXISTS (SELECT 1 FROM connector_hold_enrolments e WHERE e.connector_id = $1::uuid) AS hold_connector,
+              EXISTS (SELECT 1 FROM connector_hold_enrolments e WHERE e.connector_id = $2::uuid) AS under_hold_connector`,
+      [input.principalId, target.parent_principal_id ?? null])).rows[0] ?? {};
+    if (holdFlags.hold_connector === true && !(holdsWrite && new Set(input.scopes).size === 1)) {
+      // The hold Connector is exempt from holds, so it may never carry work
+      // scopes: its credentials carry exactly holds:write, by any path.
+      await refuse(422, HOLD_CONNECTOR_SCOPES_FIXED,
+        "An Account's hold Connector carries exactly holds:write and nothing else (Budgets design 3.2)");
+    }
+    if (holdFlags.under_hold_connector === true) {
+      await refuse(422, HOLD_CONNECTOR_SCOPES_FIXED, "An Account's hold Connector has no Agents (Budgets design 3.2)");
+    }
     const transport = input.transport ?? 'any';
     if (!['any', 'mcp', 'api'].includes(transport)) {
       await refuse(422, 'INVALID_TRANSPORT', "transport must be 'any', 'mcp' or 'api'");
@@ -515,6 +751,7 @@ class PrincipalService {
   async issueCredential(input: {
     principalId: string;
     scopes: string[];
+    narrowedScopes?: string[];
     label?: string | null;
     expiresAt?: Date | null;
     transport?: 'any' | 'mcp' | 'api';
@@ -542,13 +779,39 @@ class PrincipalService {
       // FULL token (rh_<env>_<keyId>.<secret>), not just the suffix — so
       // reveal returns the exact token issued and any prefix/key-id/env
       // tamper fails authentication and the canary.
+      // E703 (§2.3, d15, m24): when issuing a fresh key on an appointed Main
+      // Connector with a scope list narrower than its Account-role base, seed
+      // narrowed_scopes = base minus asked so the new key holds only what was
+      // requested. Rotation passes narrowedScopes explicitly from the source key.
+      let narrowedScopes: string[] = Array.isArray(input.narrowedScopes)
+        ? [...new Set(input.narrowedScopes.map(String))].sort()
+        : [];
+      let metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
+      if (!input.rotatedFromId && input.narrowedScopes === undefined && !input.scopes.includes(HOLDS_WRITE_SCOPE) && input.metadata?.issued_by !== 'oauth') {
+        // Review 4.5: a failure to work out the narrowing refuses the issue; a
+        // key on an appointed Main is never stored un-narrowed.
+        let resolvedChain;
+        try {
+          resolvedChain = await getDelegationMod().delegationService.resolveChain(input.principalId, client);
+        } catch {
+          throw new CredentialPolicyError(503, 'MAIN_NARROWING_UNRESOLVED',
+            'The credential was not issued: the delegation chain needed to narrow a key on an appointed Main could not be evaluated');
+        }
+        if (getDelegationMod().isAppointedMainConnector(resolvedChain)) {
+          const account = resolvedChain.links[resolvedChain.links.length - 1];
+          // The role's whole delegable set (mainRoleBase), never today's own():
+          // the key holds what was asked even after own() or the role widens.
+          narrowedScopes = mainRoleBase(account?.role ?? null).filter((s) => !input.scopes.includes(s)).sort();
+          metadata = { ...metadata, [SEEDED_STAMP_KEY]: new Date().toISOString() };
+        }
+      }
       const { ciphertext, encryptionKeyId } = encryptCredentialSecret(fullKey, credentialRowId);
       const result = await client.query(
         `INSERT INTO principal_credentials
            (id, principal_id, credential_type, key_id, secret_hash, label, scopes, expires_at,
             transport, secret_ciphertext, encryption_key_id, rotated_from_id,
-            created_by_principal_id, metadata)
-         VALUES ($1, $2, 'api_key', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            created_by_principal_id, metadata, narrowed_scopes)
+         VALUES ($1, $2, 'api_key', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)
          RETURNING id`,
         [
           credentialRowId,
@@ -563,7 +826,8 @@ class PrincipalService {
           encryptionKeyId,
           input.rotatedFromId ?? null,
           input.createdByPrincipalId ?? actor.principalId ?? null,
-          JSON.stringify(input.metadata ?? {}),
+          JSON.stringify(metadata),
+          JSON.stringify(narrowedScopes),
         ]
       );
       const credentialId = String(result.rows[0].id);
@@ -576,6 +840,7 @@ class PrincipalService {
           principalId: input.principalId,
           keyId,
           scopes: input.scopes,
+          ...(narrowedScopes.length > 0 ? { narrowedScopes } : {}),
           expiresAt: input.expiresAt?.toISOString() ?? null,
           rotatedFrom: input.metadata?.rotated_from ?? null,
           chain,
@@ -682,7 +947,7 @@ class PrincipalService {
     updates: { displayName?: string; status?: 'active' | 'disabled'; role?: string },
     client: PoolClient | typeof pool = pool,
   ): Promise<Principal | undefined> {
-    if (updates.status === 'disabled' && client === pool) {
+    if ((updates.status === 'disabled' || updates.role !== undefined) && client === pool) {
       const owned = await pool.connect();
       try {
         await owned.query('BEGIN');
@@ -709,6 +974,9 @@ class PrincipalService {
       params.push(updates.role);
       sets.push(`role = $${params.length}`);
     }
+    if (updates.status !== undefined || updates.role !== undefined) {
+      sets.push('clearance_epoch = clearance_epoch + 1');
+    }
     if (sets.length === 0) return this.getPrincipalById(principalId);
 
     const result = await client.query(
@@ -722,6 +990,14 @@ class PrincipalService {
       await accessVehicleService.detachRoleHolder(
         client as PoolClient, principalId, { handle: 'system', authMethod: 'system' },
         'AZ-A10: role holder disabled');
+    }
+    if (updates.status === 'disabled' || updates.role !== undefined) {
+      const { gatewayOboService } = await import('./gateway/GatewayOboService');
+      await gatewayOboService.revokeActiveOboBySubjectWithin(
+        client,
+        principalId,
+        updates.status === 'disabled' ? 'subject principal disabled' : 'subject principal role changed',
+      );
     }
     // Refresh rather than invalidate. The rh_ auth path reads status live from
     // its own JOIN, so disabling takes effect on the next request regardless;
@@ -813,31 +1089,48 @@ class PrincipalService {
    */
   async listCredentials(principalId: string): Promise<Array<Record<string, unknown>>> {
     const result = await pool.query(
-      `SELECT id, key_id, label, scopes, credential_type,
+      `SELECT id, key_id, label, scopes, narrowed_scopes, metadata, credential_type,
               created_at, expires_at, revoked_at, last_used_at,
               reveal_count, grace_until, transport, secret_ciphertext IS NOT NULL AS revealable
          FROM principal_credentials
-        WHERE principal_id = $1 AND credential_type <> 'password'
+        WHERE principal_id = $1 AND credential_type NOT IN ('password', 'obo_token')
         ORDER BY created_at DESC`,
       [principalId]
     );
-    return result.rows.map((row) => ({
-      id: row.id,
-      keyId: row.key_id,
-      label: row.label,
-      scopes: parseScopes(row.scopes),
-      credentialType: row.credential_type,
-      createdAt: row.created_at,
-      expiresAt: row.expires_at,
-      revokedAt: row.revoked_at,
-      lastUsedAt: row.last_used_at,
-      // §7.2 (AZ-S4): reveal counters are Access-manager surface data;
-      // graced predecessors and pre-encryption rows show as unrevealable.
-      revealCount: Number(row.reveal_count ?? 0),
-      graceUntil: row.grace_until ?? null,
-      transport: row.transport ?? 'any',
-      revealable: Boolean(row.revealable) && !row.revoked_at && !row.grace_until,
-    }));
+    const resolved = result.rows.length > 0
+      ? await getDelegationMod().delegationService.resolveChain(principalId).catch(() => null)
+      : null;
+    const chain = resolved && resolved.links[0]?.principalId === principalId ? resolved : null;
+    const accountRole = chain ? (chain.links[chain.links.length - 1]?.role ?? null) : null;
+    return result.rows.map((row) => {
+      const storedScopes = parseScopes(row.scopes);
+      const rawNarrowed = parseScopes(row.narrowed_scopes);
+      const inForce = chain
+        ? getDelegationMod().delegationService.scopesInForce(chain, row, accountRole)
+        : {
+            scopes: storedScopes.filter((s) => !rawNarrowed.includes(s)),
+            source: 'credential' as const,
+            narrowed: rawNarrowed,
+          };
+      return {
+        id: row.id,
+        keyId: row.key_id,
+        label: row.label,
+        scopes: storedScopes,
+        narrowedScopes: inForce.narrowed,
+        effectiveScopes: inForce.scopes,
+        scopeSource: inForce.source,
+        credentialType: row.credential_type,
+        createdAt: row.created_at,
+        expiresAt: row.expires_at,
+        revokedAt: row.revoked_at,
+        lastUsedAt: row.last_used_at,
+        revealCount: Number(row.reveal_count ?? 0),
+        graceUntil: row.grace_until ?? null,
+        transport: row.transport ?? 'any',
+        revealable: Boolean(row.revealable) && !row.revoked_at && !row.grace_until,
+      };
+    });
   }
 
   /** A single credential with its principal, for authorisation decisions. */
@@ -914,6 +1207,7 @@ class PrincipalService {
       await client.query('BEGIN');
       const result = await client.query(
         `SELECT c.id AS cred_id, c.principal_id, c.key_id, c.label, c.scopes, c.transport,
+                c.narrowed_scopes, c.metadata AS credential_metadata,
                 c.credential_type, c.expires_at, c.revoked_at, c.grace_until, c.rotated_from_id, p.*
            FROM principal_credentials c JOIN principals p ON p.id = c.principal_id
           WHERE c.id = $1 FOR UPDATE OF c`,
@@ -931,6 +1225,12 @@ class PrincipalService {
         await auditRotateRefusal('PASSWORD_NOT_ROTATABLE');
         throw new CredentialPolicyError(422, 'PASSWORD_NOT_ROTATABLE',
           'A login password is not a bearer credential and does not rotate (design 4d961e37 §7.1): set a new password instead');
+      }
+      if (row.credential_type === 'obo_token') {
+        await client.query('ROLLBACK');
+        await auditRotateRefusal('OBO_CREDENTIAL_NOT_ROTATABLE');
+        throw new CredentialPolicyError(400, 'OBO_CREDENTIAL_NOT_ROTATABLE',
+          'Gateway OBO credentials are short-lived and do not rotate; re-verify to obtain a new OBO token');
       }
       if (row.revoked_at || row.grace_until) {
         // §7.3 (review 2fcd548c B5): a retired source never rotates —
@@ -970,11 +1270,21 @@ class PrincipalService {
       const issued = await this.issueCredential({
         principalId: String(row.principal_id),
         scopes: parseScopes(row.scopes),
+        narrowedScopes: parseScopes(row.narrowed_scopes),
         label: (row.label as string | null) ?? null,
         expiresAt: row.expires_at ? new Date(row.expires_at) : null,
         transport: (row.transport as 'any' | 'mcp' | 'api') ?? 'any',
         rotatedFromId: credentialId,
-        metadata: { rotated_from: credentialId },
+        // Review 4.3: the successor's narrowing was decided with its source's,
+        // so it carries the source's seeded stamp too.
+        metadata: {
+          rotated_from: credentialId,
+          ...(row.credential_metadata && typeof row.credential_metadata === 'object'
+            && (row.credential_metadata as Record<string, unknown>)[SEEDED_STAMP_KEY] !== undefined
+            ? { [SEEDED_STAMP_KEY]: (row.credential_metadata as Record<string, unknown>)[SEEDED_STAMP_KEY] }
+            : {}),
+          ...carriedPromotionRecord(row.credential_metadata),
+        },
       }, actor, client);
       // Grace: only ever shortens. grace_until and the (legacy) expiry cap
       // are both evaluated LIVE in the auth path.
@@ -1057,6 +1367,8 @@ class PrincipalService {
       // AZ-31c (AZ-S4): revocation invalidates every outstanding Approval
       // bound to this credential, in the same transaction.
       await invalidateApprovalsForCredentials(client, [credentialId], 'revoked', actor);
+      const { gatewayOboService } = await import('./gateway/GatewayOboService');
+      await gatewayOboService.revokeActiveOboBySourceCredentialWithin(client, credentialId, `source credential revoked: ${reason}`);
       const { accessVehicleService } = await import('./AccessVehicleService');
       await accessVehicleService.syncAgentRoleExpiry(client, String(result.rows[0].principal_id), actor);
       await auditService.record({
@@ -1209,6 +1521,222 @@ class PrincipalService {
       ).catch((err) => this.warnSubstrateMissing(`last_used bump ${credentialIdOrEnvName}`, err)),
     );
   }
+  async hasAnyOauthOrigin(client: PoolClient, connector: { id: string; source_tag?: unknown }): Promise<boolean> {
+    if (typeof connector.source_tag === 'string' && connector.source_tag.startsWith('oauth:')) {
+      return true;
+    }
+    const oauthCheck = await client.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM principal_credentials oc
+          WHERE oc.principal_id = $1
+            AND oc.metadata ->> 'issued_by' = 'oauth'
+       ) AS has_oauth_credential`,
+      [connector.id],
+    );
+    return Boolean(oauthCheck.rows[0]?.has_oauth_credential);
+  }
+
+  async buildOauthTransitionReview(client: PoolClient, human: any, connector: any, lockCredentials = false) {
+    const parseJsonArrayStrings = (raw: unknown): string[] => {
+      if (Array.isArray(raw)) return raw.filter((s): s is string => typeof s === 'string');
+      if (typeof raw === 'string') {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return parsed.filter((s): s is string => typeof s === 'string');
+        } catch {
+          return [];
+        }
+      }
+      return [];
+    };
+    const parseJsonObject = (raw: unknown): Record<string, unknown> => {
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
+      if (typeof raw === 'string') {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+        } catch {
+          return {};
+        }
+      }
+      return {};
+    };
+    const lockClause = lockCredentials ? ' FOR UPDATE' : '';
+    const liveCredsRes = await client.query(
+      `SELECT id, key_id, label, scopes, narrowed_scopes, transport, metadata, credential_type, created_at, expires_at
+         FROM principal_credentials
+        WHERE principal_id = $1
+          AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > clock_timestamp())
+          AND (grace_until IS NULL OR grace_until > clock_timestamp())
+        ORDER BY created_at ASC, id ASC${lockClause}`,
+      [connector.id],
+    );
+    const allOauthCredsRes = await client.query(
+      `SELECT id, scopes, narrowed_scopes, metadata, created_at
+         FROM principal_credentials
+        WHERE principal_id = $1
+          AND metadata ->> 'issued_by' = 'oauth'
+        ORDER BY created_at DESC, id DESC`,
+      [connector.id],
+    );
+    const authReqRes = await client.query(
+      `SELECT client_id, granted_scopes
+         FROM oauth_authorization_requests
+        WHERE connector_principal_id = $1
+        ORDER BY decided_at DESC NULLS LAST, created_at DESC
+        LIMIT 1`,
+      [connector.id],
+    );
+    const liveReceiptRes = await client.query(
+      `SELECT id, narrowed_scopes
+         FROM oauth_main_transitions
+        WHERE connector_principal_id = $1
+          AND withdrawn_at IS NULL
+        LIMIT 1`,
+      [connector.id],
+    );
+
+    let clientId = '';
+    for (const row of liveCredsRes.rows) {
+      const meta = parseJsonObject(row.metadata);
+      if (typeof meta.oauth_client_id === 'string' && meta.oauth_client_id.trim()) {
+        clientId = meta.oauth_client_id.trim();
+        break;
+      }
+    }
+    if (!clientId) {
+      for (const row of allOauthCredsRes.rows) {
+        const meta = parseJsonObject(row.metadata);
+        if (typeof meta.oauth_client_id === 'string' && meta.oauth_client_id.trim()) {
+          clientId = meta.oauth_client_id.trim();
+          break;
+        }
+      }
+    }
+    if (!clientId && authReqRes.rows[0]?.client_id) {
+      clientId = String(authReqRes.rows[0].client_id).trim();
+    }
+    if (!clientId && typeof connector.display_name === 'string' && connector.display_name.startsWith('OAuth client ')) {
+      clientId = connector.display_name.slice('OAuth client '.length).trim();
+    }
+    if (!clientId && typeof connector.source_tag === 'string' && connector.source_tag.startsWith('oauth:')) {
+      clientId = connector.source_tag;
+    }
+
+    const consentScopeSet = new Set<string>();
+    for (const row of liveCredsRes.rows) {
+      const meta = parseJsonObject(row.metadata);
+      if (meta.issued_by === 'oauth') {
+        for (const s of parseJsonArrayStrings(row.scopes)) consentScopeSet.add(s);
+      }
+    }
+    if (consentScopeSet.size === 0) {
+      for (const row of allOauthCredsRes.rows) {
+        for (const s of parseJsonArrayStrings(row.scopes)) consentScopeSet.add(s);
+      }
+    }
+    if (consentScopeSet.size === 0) {
+      const ownObj = parseJsonObject(connector.own_expression);
+      for (const s of parseJsonArrayStrings(ownObj.scopes)) consentScopeSet.add(s);
+    }
+    const consentScopes = [...consentScopeSet].sort();
+
+    const narrowedSet = new Set<string>();
+    for (const row of liveCredsRes.rows) {
+      for (const s of parseJsonArrayStrings(row.narrowed_scopes)) narrowedSet.add(s);
+    }
+    if (liveReceiptRes.rows[0]) {
+      for (const s of parseJsonArrayStrings(liveReceiptRes.rows[0].narrowed_scopes)) narrowedSet.add(s);
+    }
+    const narrowedScopes = [...narrowedSet].sort();
+
+    const roleScopes = scopesForRole(human.role ?? null);
+    const accountBaseScopes = delegableScopes(roleScopes).sort();
+    const resultingScopes = accountBaseScopes.filter((s) => !narrowedSet.has(s));
+    const roleReach: 'orchestrator' | 'agent' =
+      (human.role === 'admin' || human.role === 'orchestrator') && resultingScopes.includes('tasks:admin')
+        ? 'orchestrator'
+        : 'agent';
+    const objectReach = 'parent' as const;
+    const transport = 'mcp' as const;
+
+    const liveCredentials = liveCredsRes.rows.map((row) => {
+      const credScopes = parseJsonArrayStrings(row.scopes).sort();
+      // Review 4.1: the approval seeds every non-mcp, non-OAuth key to its
+      // stored list (E717) in its transaction, so the review shows each key's
+      // narrowing and resulting scopes AFTER that seed, by the seed's own rule.
+      const seededNarrowing = mainKeySeedNarrowing(row, human.role ?? null);
+      const credNarrowed = (seededNarrowing ?? parseJsonArrayStrings(row.narrowed_scopes)).sort();
+      const credNarrowedSet = new Set(credNarrowed);
+      return {
+        id: String(row.id),
+        keyId: row.key_id ? String(row.key_id) : null,
+        label: row.label ? String(row.label) : null,
+        transport: row.transport ? String(row.transport) : 'mcp',
+        scopes: credScopes,
+        narrowedScopes: credNarrowed,
+        resultingScopes: accountBaseScopes.filter((s) => !credNarrowedSet.has(s)),
+        createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
+        expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+      };
+    });
+    const credentialIdsAtApproval = liveCredentials.map((c) => c.id);
+
+    const canonicalPayload = JSON.stringify({
+      connectorPrincipalId: String(connector.id),
+      accountPrincipalId: String(human.id),
+      accountRole: human.role ?? null,
+      clientId,
+      credentialIdsAtApproval,
+      liveCredentials: liveCredentials.map((c) => ({
+        id: c.id,
+        scopes: c.scopes,
+        narrowedScopes: c.narrowedScopes,
+        transport: c.transport,
+      })),
+      consentSnapshot: consentScopes,
+      narrowedScopes,
+      resultingScopes,
+      roleReach,
+      objectReach,
+      transport,
+    });
+    const reviewToken = `rhot_${sha256Hex(canonicalPayload)}`;
+
+    return {
+      connectorId: String(connector.id),
+      connectorHandle: String(connector.handle),
+      connectorDisplayName: connector.display_name ? String(connector.display_name) : null,
+      alreadyAppointed: connector.owner_control_account_id === human.id,
+      clientId,
+      client: {
+        clientId,
+        clientName: connector.display_name ? String(connector.display_name) : clientId,
+        clientUri: /^https?:\/\//i.test(clientId) ? clientId : null,
+      },
+      accountPrincipalId: String(human.id),
+      accountRole: human.role ? String(human.role) : null,
+      account: {
+        id: String(human.id),
+        handle: String(human.handle),
+        displayName: human.display_name ? String(human.display_name) : null,
+        role: human.role ? String(human.role) : null,
+      },
+      liveCredentials,
+      credentialIdsAtApproval,
+      consentScopes,
+      consentSnapshot: consentScopes,
+      narrowedScopes,
+      accountBaseScopes,
+      resultingScopes,
+      roleReach,
+      objectReach,
+      transport,
+      reviewToken,
+    };
+  }
+
 }
 
 export const principalService = new PrincipalService();

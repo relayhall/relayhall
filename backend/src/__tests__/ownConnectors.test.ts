@@ -30,7 +30,7 @@ jest.mock('../db/connection', () => ({
 
 import { pool } from '../db/connection';
 import principalsRouter from '../routes/principals';
-import { credentialState } from '../services/OwnConnectorsService';
+import { credentialState, summarizeObjectCap } from '../services/OwnConnectorsService';
 import { composeBootstrapPrompt, composeConfigurationGuidance } from '../utils/onboardingPack';
 
 const ALICE = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -144,7 +144,7 @@ beforeEach(() => {
     statements.push({ sql, params });
     if (sql.includes('JOIN services s ON s.principal_id = p.id')) return { rows: connectorRows };
     if (sql.includes("kind = 'agent'")) return { rows: [AGENT_ROW] };
-    if (sql.includes('FROM principal_credentials')) {
+    if (sql.includes(CREDENTIAL_QUERY)) {
       return { rows: [LIVE_CREDENTIAL, REVOKED_CREDENTIAL, AGENT_CREDENTIAL] };
     }
     throw new Error(`unexpected sql: ${sql.slice(0, 120)}`);
@@ -152,6 +152,10 @@ beforeEach(() => {
 });
 
 const get = () => fetch(`${baseUrl}/principals/me/connectors`);
+
+// The credential read of the page (RF-4 4.6: the Connector read now carries the resolver's OAuth
+// facts, whose EXISTS subqueries also name principal_credentials, so the credential read is named exactly).
+const CREDENTIAL_QUERY = 'FROM principal_credentials WHERE principal_id = ANY';
 
 describe('GET /principals/me/connectors — the caller own chain', () => {
   it('returns a server-verified transport standing for root and administrator sessions only', async () => {
@@ -209,7 +213,7 @@ describe('GET /principals/me/connectors — the caller own chain', () => {
     expect(connectorQuery.params).not.toContain(ALICE);
     // An empty chain short-circuits: no credential or agent query is issued
     // with an empty id list, so an empty array can never be read as "every row".
-    expect(statements.filter((s) => s.sql.includes('FROM principal_credentials'))).toHaveLength(0);
+    expect(statements.filter((s) => s.sql.includes(CREDENTIAL_QUERY))).toHaveLength(0);
   });
 
   it('NO SECRET LEAVES — the body carries no credential-shaped string', async () => {
@@ -233,11 +237,11 @@ describe('GET /principals/me/connectors — the caller own chain', () => {
 
   it('NO SECRET LEAVES — the SQL names a secret column only as the revealability test', async () => {
     await get();
-    const credentialQuery = statements.find((s) => s.sql.includes('FROM principal_credentials'))!;
+    const credentialQuery = statements.find((s) => s.sql.includes(CREDENTIAL_QUERY))!;
     expect(credentialQuery.sql).toContain('secret_ciphertext IS NOT NULL AS revealable');
     expect(credentialQuery.sql).not.toContain('secret_hash');
     expect(credentialQuery.sql.match(/secret_ciphertext/g)).toHaveLength(1);
-    expect(credentialQuery.sql).toContain("credential_type <> 'password'");
+    expect(credentialQuery.sql).toContain("credential_type NOT IN ('password', 'obo_token')");
   });
 
   it('re-showable instructions carry the PLACEHOLDER where the one-time token was', async () => {
@@ -335,5 +339,40 @@ describe('credentialState', () => {
     expect(credentialState({
       revokedAt: null, graceUntil: '2026-09-05T00:00:00.000Z', expiresAt: '2026-09-06T00:00:00.000Z',
     }, now)).toBe('graced');
+  });
+});
+
+describe('summarizeObjectCap (S2 canonical project vector parity)', () => {
+  const p1 = '11111111-1111-4111-8111-111111111111';
+  const mkRules = (verbs: Array<'read' | 'write' | 'admin'>) => [
+    { resourceType: 'project', selectorForm: 'exact', selectorIds: [p1], verbs },
+    { resourceType: 'phase', selectorForm: 'all-in-project', selectorIds: [p1], verbs },
+    { resourceType: 'task', selectorForm: 'all-in-project', selectorIds: [p1], verbs },
+  ];
+
+  it("recognizes §2.2 item 1 canonical 3-rule vector with ['read', 'write'] as mode 'projects'", () => {
+    expect(summarizeObjectCap({ scopes: 'parent', objects: mkRules(['read', 'write']) })).toEqual({
+      mode: 'projects',
+      rules: mkRules(['read', 'write']),
+      projectIds: [p1],
+    });
+  });
+
+  it("recognizes { projectIds } expanded 3-rule vector with ['admin', 'read', 'write'] as mode 'projects'", () => {
+    expect(summarizeObjectCap({ scopes: 'parent', objects: mkRules(['admin', 'read', 'write']) })).toEqual({
+      mode: 'projects',
+      rules: mkRules(['admin', 'read', 'write']),
+      projectIds: [p1],
+    });
+  });
+
+  it("classifies mixed verb sets across the 3 rules or ['read']-only as mode 'custom'", () => {
+    const mixed = [
+      { resourceType: 'project', selectorForm: 'exact', selectorIds: [p1], verbs: ['read', 'write'] },
+      { resourceType: 'phase', selectorForm: 'all-in-project', selectorIds: [p1], verbs: ['admin', 'read', 'write'] },
+      { resourceType: 'task', selectorForm: 'all-in-project', selectorIds: [p1], verbs: ['read', 'write'] },
+    ];
+    expect(summarizeObjectCap({ scopes: 'parent', objects: mixed }).mode).toBe('custom');
+    expect(summarizeObjectCap({ scopes: 'parent', objects: mkRules(['read']) }).mode).toBe('custom');
   });
 });

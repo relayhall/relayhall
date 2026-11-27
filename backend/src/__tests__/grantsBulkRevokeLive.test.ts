@@ -55,8 +55,6 @@ const { principalService } = require('../services/PrincipalService');
 const { grantService } = require('../services/GrantService');
 const { authorizationRepository } = require('../services/AuthorizationRepository');
 const { warrantService } = require('../services/WarrantService');
-const { accessProfileService } = require('../services/AccessProfileService');
-const { rulesCovered, sourcesFromEffectiveAccess } = require('../utils/authorityContainment');
 const { AUTHORIZATION_ACTIONS } = require('../services/AuthorizationService');
 const mcpRoutes = require('../mcp/httpRoute').default;
 const { MCP_ROUTE_PATH } = require('../mcp/httpRoute');
@@ -227,12 +225,12 @@ afterAll(async () => {
 export const W_ADMIN = 'W admin: no grant is written for an administrator on a private Report of another Account';
 export const W_TYPE_WIDE = 'W type-wide: no exact Task grant is written for a holder of the type-wide grant';
 export const W_OWNER = 'W owner: the owning Account keeps its grant, its only source for the warrant ceiling it may set on the Task';
-export const W_CONNECTOR = "W Connector: a Connector keeps its grant, its only source for the assignment cap (R3) it is checked against";
+export const W_CONNECTOR = "W Connector (E744): non-assignment Connector grants are refused by the writer and historical rows are redundant";
 export const W_OPERATOR = 'W operator: an operator keeps its grant, because no root session lets its warrants past the ceiling check';
 export const W_ADDS = 'W adds access: the grant is written when it adds access, and the grantee then reads through the router';
 export const W_DESCENDANT = 'W descendants: a read grant is written for a Task initiator, whose Connectors would gain it';
-export const W_ROUTES = ("W through the routes: an administrator's creations write no creator or sponsor grant, its Connector's "
-  + 'write only the Connector pair, and access is unchanged');
+export const W_ROUTES = ("W through the routes (E744): an administrator and its Connector write no creator or sponsor grant, "
+  + "a plain Account's Connector writes only the owning Account pair, and access is unchanged");
 
 /** The rule a non-escalation reader checks for one exact grant. */
 const exactRule = (resourceType: string, id: string, verb: string) =>
@@ -263,16 +261,15 @@ describe('(W) the writer writes a grant only when it changes access or what its 
     expect(await warrantService.ceilingContainmentProblem(USER_A.principalId, [], [exactRule('task', task, 'read')], null)).toBeNull();
   });
   test(W_CONNECTOR, async () => {
-    // The Connector reaches its Account's Task through the Account, and its own
-    // grant adds no access; the assignment cap reads the Connector's own
-    // grants and profiles (AccessVehicleService R3), so the row is kept.
+    // E744 (Option A1): R3 evaluates the delegation chain rather than raw
+    // Connector grants, so manual/writer grants on a parented non-legacy
+    // Connector are refused 422 and any historical row is redundant.
     const owned = await taskOwnedBy(USER_A.principalId);
     expect((await call(CONNECTOR_A, 'GET', `/tasks/${owned}`)).status).toBe(200);
-    const inventory = async () => rulesCovered(sourcesFromEffectiveAccess(await accessProfileService.effectiveAccess(CONNECTOR_A.principalId)),
-      [exactRule('task', owned, 'write')]).covered;
-    expect(await inventory()).toBe(false);
-    expect(await writer(CONNECTOR_A.principalId, 'task', owned, 'write', true)).toBe(true);
-    expect(await inventory()).toBe(true);
+    await expect(writer(CONNECTOR_A.principalId, 'task', owned, 'write', true))
+      .rejects.toMatchObject({ status: 422, code: 'CONNECTOR_OBJECT_GRANT_NOT_SUPPORTED' });
+    const historical = await grantRow(CONNECTOR_A.principalId, 'task', owned, 'write');
+    expect(verdicts(await bulk(ROOT, { ids: [historical] }))).toEqual({ [historical]: 'redundant' });
   });
   test(W_OPERATOR, async () => {
     // An operator is admitted by the engine's administrator arm, but its
@@ -306,26 +303,28 @@ describe('(W) the writer writes a grant only when it changes access or what its 
     expect(viaConnector.status).toBe(201);
     const report = await call(ROOT_CONNECTOR, 'POST', '/reports', { title: `E413 report ${tag()}`, content: 'body', summary: 'summary' });
     expect([200, 201]).toContain(report.status);
+    const userViaConnector = await call(CONNECTOR_A, 'POST', '/tasks', { title: `E744 user connector ${tag()}`, status: 'todo' });
+    expect(userViaConnector.status).toBe(201);
     const reportId = String(report.json.report?.id ?? report.json.id);
     const ownId = String(own.json.task.id);
     const connectorTask = String(viaConnector.json.task.id);
+    const userTask = String(userViaConnector.json.task.id);
     // Rows another act writes, such as an assignment's provenance rows, are not this writer's.
     const written = await pool.query(
       `SELECT grantee_id::text AS grantee, resource_id::text AS resource, verb, provenance FROM grants
-        WHERE resource_id = ANY($1::uuid[]) ORDER BY resource_id, verb`, [[ownId, connectorTask, reportId]]);
+        WHERE resource_id = ANY($1::uuid[]) ORDER BY resource_id, verb`, [[ownId, connectorTask, reportId, userTask]]);
     const policyRows = written.rows.filter((row: any) => !row.provenance).map((row: any) => [row.grantee, row.resource, row.verb]);
     expect(policyRows.sort()).toEqual([
-      [ROOT_CONNECTOR.principalId, connectorTask, 'read'], [ROOT_CONNECTOR.principalId, connectorTask, 'write'],
-      [ROOT_CONNECTOR.principalId, reportId, 'read'], [ROOT_CONNECTOR.principalId, reportId, 'write'],
+      [USER_A.principalId, userTask, 'read'], [USER_A.principalId, userTask, 'write'],
     ].sort());
     expect(Number((await pool.query('SELECT count(*)::int AS n FROM grants')).rows[0].n) - before).toBe(written.rows.length);
     // The policy audit rows still record every act, and say which wrote no row.
     const policy = await auditRows("action IN ('task.creator_access','task.sponsor_access','report.creator_access','report.sponsor_access') AND resource_id = ANY($1::text[])",
-      [[ownId, connectorTask, reportId]]);
-    expect(policy.length).toBe(10);
+      [[ownId, connectorTask, reportId, userTask]]);
+    expect(policy.length).toBe(8);
     expect(policy.filter((row: any) => row.metadata.alreadyHeld === true && row.metadata.grantId === null)
       .map((row: any) => row.metadata.granteePrincipalId)).toEqual(Array(6).fill(ROOT.principalId));
-    // Access is what it was: the administrator and its Connector read and write all three.
+    // Access is what it was: the administrator and its Connector read and write all three, and USER_A + CONNECTOR_A reach userTask.
     for (const id of [ownId, connectorTask]) {
       for (const who of [ROOT, ROOT_CONNECTOR]) {
         expect((await call(who, 'GET', `/tasks/${id}`)).status).toBe(200);
@@ -333,6 +332,8 @@ describe('(W) the writer writes a grant only when it changes access or what its 
       }
     }
     expect((await call(ROOT_CONNECTOR, 'GET', `/reports/${reportId}`)).status).toBe(200);
+    expect((await call(USER_A, 'GET', `/tasks/${userTask}`)).status).toBe(200);
+    expect((await call(CONNECTOR_A, 'PATCH', `/tasks/${userTask}`, { description: `touched ${tag()}` })).status).toBe(200);
   });
 });
 

@@ -30,7 +30,7 @@ test('D3 live pinned descriptor string values are literal; enum substitutions re
  const receipt=ok(await call(author,'POST',`/blueprints/${id}/instantiations`,input,tag()),201);
  expect(receipt.executionSetup).toEqual({required:true,taskCount:1});
  expect((await pool.query('SELECT execution_service_id,auto_start FROM tasks WHERE id=$1',[receipt.tasks.inspect])).rows[0]).toEqual({execution_service_id:null,auto_start:false});
- // D7: the server-owned Blueprint channel writes no ordinary creator Grant pair.
+ // Owner rulings E679 and E407 item 2: this administrator creator is already admitted, so its pair adds no row.
  expect((await pool.query('SELECT count(*)::int AS n FROM grants')).rows[0].n).toBe(before);
  expect((await pool.query('SELECT * FROM access_vehicle_links WHERE task_id=$1',[receipt.tasks.inspect])).rows).toEqual([]);
  const bad=document(service.slug);bad.tasks[0].defaults.executionProfile.options={mode:'{{answer}}'};const badId=await publish(bad);

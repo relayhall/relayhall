@@ -102,7 +102,10 @@ describe('the catch-all is wired, and wired last (source pin)', () => {
 
   it('keeps it below the plugin routes for readability (ordering is NOT what makes it safe)', () => {
     const plugins = app.indexOf('{!pluginsLoading && pluginRoutes.map');
-    const catchAll = app.indexOf('<Route path="*"');
+    // The APP's catch-all by its element: card 5f1e5cdb added a second
+    // `path="*"` inside the /admin shell (its concealing catch-all), which
+    // sits above the plugin routes and is not this route.
+    const catchAll = app.indexOf('<Route path="*" element={<RouteUnavailablePage');
     expect(plugins).toBeGreaterThan(-1);
     expect(catchAll).toBeGreaterThan(plugins);
   });

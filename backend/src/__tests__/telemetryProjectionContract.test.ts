@@ -50,10 +50,25 @@ import {
   TELEMETRY_SESSION_STATES,
   TELEMETRY_TIMELINE_MAX_EVENTS,
   TelemetryProjectionService,
+  ALL_TOKENS_CACHE_ADDITIVE_ADAPTERS,
+  ALL_TOKENS_CACHE_IN_INPUT_TRANSLATIONS,
+  ALL_TOKENS_KNOWN_PROVIDERS,
   clampBound,
   derivePresenceState,
   deriveSessionState,
+  statedEfforts,
 } from '../services/TelemetryProjectionService';
+import { TELEMETRY_REASONING_EFFORTS } from '../types/TelemetryEnvelope';
+import { decodeOtlpJson, decodeOtlpProtobuf } from '../utils/otlp/otlpDecode';
+import {
+  OTLP_ATTRIBUTE_PROFILE,
+  OTLP_TRANSLATIONS,
+  otlpProductOf,
+  translateOtlpItem,
+} from '../services/otlp/otlpTranslation';
+import { applyTelemetryPolicy } from '../services/TelemetryPolicyEngine';
+import { validateTelemetryEnvelope } from '../utils/telemetryEnvelopeValidator';
+import { loadOtlpFixtures } from './support/otlpFixtures';
 import {
   describeTelemetryReadScope,
   renderTelemetryScopeSql,
@@ -285,8 +300,8 @@ describe('the narrowing reaches the SQL — every statement, not a sample', () =
     await service.sessions(OWN);
     const [sessions] = statements;
     const correlated = readsOf(sessions.text).slice(1);
-    // The phase pick and the model set. If a lateral were dropped this drops
-    // to one and the assertion notices.
+    // Phase pick + windowed models stay lateral on the 50 page rows; efforts
+    // use parallelizable BOOL_OR flags in `grouped` (eliminating the efforts lateral).
     expect(correlated).toHaveLength(2);
     for (const [index, read] of correlated.entries()) {
       const carries = ['e.session_ref = g.session_ref', 'e.connector_id = g.connector_id',
@@ -354,13 +369,8 @@ describe('the narrowing reaches the SQL — every statement, not a sample', () =
   });
 
   test('the model set is WINDOWED and ORDERED before it is capped', async () => {
-    // Unwindowed, a caller that narrowed to one day still received model names
-    // from older rows; unordered, a session past the cap returned a
-    // planner-dependent subset that could differ between two identical calls.
     const { statements, service } = recordingPool();
     await service.sessions(OWN);
-    // The subquery is isolated by its own SELECT and its own closing alias,
-    // not by splitting on a phrase that also appears in the outer select list.
     const MODELS_SUBQUERY = /SELECT e\.payload->'model'->>'resolved' AS model([\s\S]*?)\) m/;
     const between = MODELS_SUBQUERY.exec(statements[0].text);
     expect(between).not.toBeNull();
@@ -369,12 +379,125 @@ describe('the narrowing reaches the SQL — every statement, not a sample', () =
     expect(models).toMatch(/ORDER BY e\.observed_at DESC, e\.event_id DESC\s+LIMIT \d+/);
   });
 
+  test('S-D2: the effort set is derived via single-pass parallelizable BIT_OR mask over the closed list in grouped', async () => {
+    const { statements, service } = recordingPool();
+    await service.sessions(OWN);
+    expect(statements[0].text).toContain('AS efforts');
+    expect(statements[0].text).toContain('AS effort_mask');
+    expect(statements[0].text).toContain('e.observed_at >= $1');
+    for (const effort of TELEMETRY_REASONING_EFFORTS) {
+      expect(statements[0].text).toContain(`WHEN '${effort}' THEN`);
+    }
+  });
+
+  test('S-D2: the effort mix is merged into one narrowed, windowed, capped summary read keyed by the TRIPLE', async () => {
+    const { statements, service } = recordingPool();
+    await service.stats(OWN);
+    const mix = statements.find((statement) => /efforts_mix AS/.test(statement.text));
+    expect(mix).toBeDefined();
+    expect(readsOf(mix!.text)).toHaveLength(1);
+    expect(mix!.text).toContain('GROUP BY e.session_ref, e.connector_id, e.source_product');
+    expect(mix!.text).toContain('e.observed_at >= $1');
+    expect(mix!.text).toContain(`LIMIT ${TELEMETRY_REASONING_EFFORTS.length + 1}`);
+    expect(mix!.params).toContain(ACCOUNT);
+  });
+
+  test('S-D3: All tokens keys on source.adapter and model.provider across every projection read', async () => {
+    const ref = `${TELEMETRY_PSEUDONYM_PREFIX}${'z'.repeat(27)}`;
+    const head = {
+      session_ref: ref, connector_id: CONNECTOR, source_product: PRODUCT,
+      started_at: new Date(), last_seen_at: new Date(), event_count: 1, error_count: 0,
+      input_tokens: 0, output_tokens: 0, requests: 0, all_tokens: 0, all_tokens_unknown_convention: 0,
+      models: [], efforts: [], connector_handle: 'c', last_phase: 'running',
+    };
+    const { statements, service } = recordingPool((text) => (/WITH grouped/.test(text) && /e\.session_ref = \$1/.test(text) ? [head] : []));
+    await service.sessions(OWN);
+    await service.session(OWN, key(ref));
+    await service.stats(OWN);
+
+    // Telemetry design v3 section 2.3 (BL-5, E961): google joins the known providers, and the
+    // Antigravity transcript adapter is cache-ADDITIVE for every model it runs.
+    expect(ALL_TOKENS_KNOWN_PROVIDERS).toEqual(['anthropic', 'openai', 'google']);
+    expect(ALL_TOKENS_CACHE_ADDITIVE_ADAPTERS).toEqual(['antigravity-transcript']);
+    expect(ALL_TOKENS_CACHE_IN_INPUT_TRANSLATIONS).toEqual(['otlp.openinference', 'otlp.genai']);
+    for (const translation of ALL_TOKENS_CACHE_IN_INPUT_TRANSLATIONS) {
+      expect(OTLP_TRANSLATIONS).toContain(translation);
+    }
+    expect(ALL_TOKENS_CACHE_IN_INPUT_TRANSLATIONS).not.toContain('otlp.claude-code');
+
+    const computing = statements.filter((statement) => /AS all_tokens_unknown_convention/.test(statement.text));
+    // sessions(), session() header + timeline, and stats() merged summary + merged modelMix.
+    expect(computing).toHaveLength(5);
+    const usage = (field: string) => `e.payload->'usage'->>'${field}'`;
+    // The ORDER is the contract (M-AGY-3): the cache-in-input arm FIRST, so an OTel GenAI or
+    // OpenInference row stays inclusive even when its provider is google; the additive arm second,
+    // keyed on the anthropic provider OR the antigravity-transcript adapter (every model it runs).
+    const armsPattern = /WHEN e\.payload->'source'->>'adapter' IN \('otlp\.openinference', 'otlp\.genai'\)\n\s+THEN ([^\n]*)\n\s+WHEN e\.payload->'model'->>'provider' = 'anthropic' OR e\.payload->'source'->>'adapter' IN \('antigravity-transcript'\)\n\s+THEN ([^\n]*)\n\s+ELSE ([^\n]*) END\)/;
+    const unknownPattern = /WHEN e\.payload->'source'->>'adapter' IN \('otlp\.openinference', 'otlp\.genai', 'antigravity-transcript'\) OR e\.payload->'model'->>'provider' IN \('anthropic', 'openai', 'google'\)\n\s+THEN 0 ELSE ([^\n]*) END\)/;
+
+    for (const statement of computing) {
+      const arms = armsPattern.exec(statement.text);
+      expect(arms).not.toBeNull();
+      // GenAI and OpenInference arm: input + output only (cache reads sit inside input by convention).
+      expect(arms![1]).toContain(usage('input_tokens'));
+      expect(arms![1]).toContain(usage('output_tokens'));
+      expect(arms![1]).not.toContain('cached_');
+      // Other anthropic rows (Claude Code, connector ring, native): input + output + cache read + cache write.
+      expect(arms![2]).toContain(usage('input_tokens'));
+      expect(arms![2]).toContain(usage('output_tokens'));
+      expect(arms![2]).toContain(usage('cached_read_tokens'));
+      expect(arms![2]).toContain(usage('cached_write_tokens'));
+      // Else arm (openai and any other row): input + output.
+      expect(arms![3]).toContain(usage('input_tokens'));
+      expect(arms![3]).toContain(usage('output_tokens'));
+      expect(arms![3]).not.toContain('cached_');
+
+      const unknown = unknownPattern.exec(statement.text);
+      expect(unknown).not.toBeNull();
+      expect(unknown![1]).toContain(usage('input_tokens'));
+      expect(unknown![1]).toContain(usage('output_tokens'));
+      expect(unknown![1]).not.toContain('cached_');
+    }
+  });
+
+  test('S-D2: a value off the closed list is never shown; "not stated" is always its own row', async () => {
+    expect(statedEfforts(['high', 'turbo', 'low', 'low', null, 7])).toEqual(['low', 'high']);
+    expect(statedEfforts(null)).toEqual([]);
+    const { service } = recordingPool((text) => (/efforts_mix AS/.test(text)
+      ? [
+          { row_kind: 'effort', effort: 'xhigh', effort_sessions: 2 },
+          { row_kind: 'effort', effort: 'turbo', effort_sessions: 9 },
+          { row_kind: 'effort', effort: 'low', effort_sessions: '3' },
+        ]
+      : []));
+    const stats = await service.stats(OWN);
+    expect(stats.effortMix).toEqual([
+      { effort: 'low', sessions: 3 }, { effort: 'xhigh', sessions: 2 }, { effort: null, sessions: 0 },
+    ]);
+    const ref = `${TELEMETRY_PSEUDONYM_PREFIX}${'h'.repeat(27)}`;
+    const head = {
+      session_ref: ref, connector_id: CONNECTOR, source_product: PRODUCT,
+      started_at: new Date(), last_seen_at: new Date(), event_count: 2, error_count: 0,
+      input_tokens: 10, output_tokens: 5, requests: 1, all_tokens: 40, all_tokens_unknown_convention: 0,
+      models: [], efforts: ['max', 'bogus'], connector_handle: 'c', last_phase: 'running',
+    };
+    const events = [
+      { event_id: '1', observed_at: new Date(), event_kind: 'usage', reasoning_effort: 'medium', all_tokens: '40', all_tokens_unknown_convention: '0' },
+      { event_id: '2', observed_at: new Date(), event_kind: 'usage', reasoning_effort: 'ultra', all_tokens: null, all_tokens_unknown_convention: null },
+    ];
+    const detail = (await recordingPool((text) => (/WITH grouped/.test(text) ? [head] : events)).service.session(OWN, key(ref)))!;
+    expect(detail.session.efforts).toEqual(['max']);
+    expect([detail.session.allTokens, detail.session.allTokensUnknownConvention]).toEqual([40, 0]);
+    expect(detail.events.map((event) => [event.reasoningEffort, event.allTokens])).toEqual([['medium', 40], [null, null]]);
+  });
+
   test('the estate-wide totals count the COMPOSITE grain, not the pseudonym', async () => {
     const { statements, service } = recordingPool();
     await service.stats(OWN);
     const totals = statements.find((statement) => /AS sessions/.test(statement.text))!;
-    expect(totals.text).toContain('COUNT(DISTINCT (e.connector_id, e.source_product, e.session_ref))');
-    expect(totals.text).toContain('COUNT(DISTINCT (e.connector_id, e.source_product))');
+    expect(totals.text).toContain('GROUP BY e.session_ref, e.connector_id, e.source_product');
+    expect(totals.text).toContain('COUNT(*) FILTER (WHERE c.session_ref IS NOT NULL)                   AS sessions');
+    expect(totals.text).toContain('COUNT(DISTINCT (c.connector_id, c.source_product))                  AS sources');
     // And the defect it replaces is gone rather than merely joined: a bare
     // pseudonym count would collapse two Connectors' sessions into one.
     expect(totals.text).not.toMatch(/COUNT\(DISTINCT e\.session_ref\)/);
@@ -629,28 +752,42 @@ describe('short sessions, the filter and paging — the statement (card 0ac41d40
     return statements[0];
   };
 
-  test('the short filter sits in the PAGE, ahead of its ORDER BY, its LIMIT and its OFFSET', async () => {
-    const statement = await listWith({ limit: 7, offset: 3 });
-    const page = cte(statement.text, 'page');
-    expect(page).not.toBeNull();
-    const at = (pattern: RegExp): number => page!.search(pattern);
+  test('the short filter sits in the PAGE, ahead of its ORDER BY, its LIMIT and its OFFSET (and offset > 0 skips tally)', async () => {
+    const firstPageStmt = await listWith({ limit: 7, offset: 0 });
+    const page1 = cte(firstPageStmt.text, 'page');
+    expect(page1).not.toBeNull();
+    const at = (sql: string, pattern: RegExp): number => sql.search(pattern);
     const order = {
-      filter: at(/WHERE \$\d+::boolean OR NOT c\.is_short/),
-      orderBy: at(/ORDER BY/),
-      limit: at(/LIMIT \$\d+/),
-      offset: at(/OFFSET \$\d+/),
+      filter: at(page1!, /WHERE \$\d+::boolean OR NOT c\.is_short/),
+      orderBy: at(page1!, /ORDER BY/),
+      limit: at(page1!, /LIMIT \$\d+/),
+      offset: at(page1!, /OFFSET \$\d+/),
     };
     expect(Object.values(order).every((position) => position >= 0)).toBe(true);
     expect(order.filter < order.orderBy && order.orderBy < order.limit && order.limit < order.offset).toBe(true);
-    // The page reads the classified set, and the bounds are BOUND, not inlined.
-    expect(page).toContain('FROM classified c');
-    const limitParam = Number(/LIMIT \$(\d+)/.exec(page!)![1]);
-    const offsetParam = Number(/OFFSET \$(\d+)/.exec(page!)![1]);
-    const includeParam = Number(/WHERE \$(\d+)::boolean/.exec(page!)![1]);
+    expect(page1).toContain('FROM classified c');
+    const limitParam1 = Number(/LIMIT \$(\d+)/.exec(page1!)![1]);
+    const offsetParam1 = Number(/OFFSET \$(\d+)/.exec(page1!)![1]);
+    const includeParam1 = Number(/WHERE \$(\d+)::boolean/.exec(page1!)![1]);
     expect({
-      limit: statement.params[limitParam - 1],
-      offset: statement.params[offsetParam - 1],
-      includeShort: statement.params[includeParam - 1],
+      limit: firstPageStmt.params[limitParam1 - 1],
+      offset: firstPageStmt.params[offsetParam1 - 1],
+      includeShort: firstPageStmt.params[includeParam1 - 1],
+    }).toEqual({ limit: 7, offset: 0, includeShort: false });
+
+    // On offset > 0, `tally` is omitted (no full-window COUNT) and LIMIT uses (limit + 1) lookahead.
+    const nextPageStmt = await listWith({ limit: 7, offset: 3 });
+    expect(cte(nextPageStmt.text, 'tally')).toBeNull();
+    const page2 = cte(nextPageStmt.text, 'page');
+    expect(page2).not.toBeNull();
+    expect(page2).toMatch(/LIMIT \(\$\d+::int \+ 1\)/);
+    const limitParam2 = Number(/LIMIT \(\$(\d+)::int \+ 1\)/.exec(page2!)![1]);
+    const offsetParam2 = Number(/OFFSET \$(\d+)/.exec(page2!)![1]);
+    const includeParam2 = Number(/WHERE \$(\d+)::boolean/.exec(page2!)![1]);
+    expect({
+      limit: nextPageStmt.params[limitParam2 - 1],
+      offset: nextPageStmt.params[offsetParam2 - 1],
+      includeShort: nextPageStmt.params[includeParam2 - 1],
     }).toEqual({ limit: 7, offset: 3, includeShort: false });
   });
 
@@ -745,5 +882,833 @@ describe('short sessions, the filter and paging — the statement (card 0ac41d40
     const shown = await recordingPool(() => [counts]).service.sessions(OWN, { includeShort: true } as never) as any;
     expect({ hiddenCount: shown.hiddenCount, shortCount: shown.shortCount })
       .toEqual({ hiddenCount: 0, shortCount: 4 });
+  });
+});
+// ─────────────── S-D3: rendered SQL against every translation ───────────────
+
+describe('S-D3: All tokens contract across every translation and connector envelope', () => {
+  const NUMERIC_RE = /^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/;
+  const USAGE_KEYS = ['input_tokens', 'output_tokens', 'cached_read_tokens', 'cached_write_tokens'] as const;
+
+  let prevPeppers: string | undefined;
+  let prevActive: string | undefined;
+
+  beforeAll(() => {
+    prevPeppers = process.env.RELAYHALL_TELEMETRY_PEPPERS;
+    prevActive = process.env.RELAYHALL_TELEMETRY_ACTIVE_PEPPER;
+    process.env.RELAYHALL_TELEMETRY_PEPPERS = JSON.stringify({ t: Buffer.alloc(32, 9).toString('base64') });
+    process.env.RELAYHALL_TELEMETRY_ACTIVE_PEPPER = 't';
+  });
+
+  afterAll(() => {
+    if (prevPeppers === undefined) delete process.env.RELAYHALL_TELEMETRY_PEPPERS;
+    else process.env.RELAYHALL_TELEMETRY_PEPPERS = prevPeppers;
+    if (prevActive === undefined) delete process.env.RELAYHALL_TELEMETRY_ACTIVE_PEPPER;
+    else process.env.RELAYHALL_TELEMETRY_ACTIVE_PEPPER = prevActive;
+  });
+
+  /**
+   * Collapse the exact `jsonNumber("e.payload->'usage'->>'<k>'")` SQL idiom into
+   * `__USAGE_<k>__` only when it matches character-for-character, then evaluate
+   * the rendered SQL expression with PostgreSQL three-valued boolean semantics
+   * (`true | false | null`) and zero `eval` / `Function`.
+   */
+  function collapseJsonNumbers(sqlExpr: string): string {
+    let out = sqlExpr;
+    for (const field of USAGE_KEYS) {
+      const jsonPath = `e.payload->'usage'->>'${field}'`;
+      const exactCast = `CASE WHEN (${jsonPath}) ~ '^-?[0-9]+(\\.[0-9]+)?([eE][-+]?[0-9]+)?$' THEN (${jsonPath})::numeric ELSE NULL END`;
+      out = out.split(exactCast).join(`__USAGE_${field}__`);
+    }
+    return out;
+  }
+
+  type SqlToken =
+    | { kind: 'kw'; value: string }
+    | { kind: 'str'; value: string }
+    | { kind: 'num'; value: number }
+    | { kind: 'usage'; field: string }
+    | { kind: 'path'; first: string; second: string }
+    | { kind: 'sym'; value: string };
+
+  function tokenizeSql(expr: string): SqlToken[] {
+    const tokens: SqlToken[] = [];
+    let i = 0;
+    while (i < expr.length) {
+      if (/\s/.test(expr[i])) { i += 1; continue; }
+      const usageMatch = /^__USAGE_([a-z_]+)__/.exec(expr.slice(i));
+      if (usageMatch) {
+        tokens.push({ kind: 'usage', field: usageMatch[1] });
+        i += usageMatch[0].length;
+        continue;
+      }
+      const pathMatch = /^e\.payload->'([a-z_]+)'->>'([a-z_]+)'/.exec(expr.slice(i));
+      if (pathMatch) {
+        tokens.push({ kind: 'path', first: pathMatch[1], second: pathMatch[2] });
+        i += pathMatch[0].length;
+        continue;
+      }
+      if (expr[i] === "'") {
+        const end = expr.indexOf("'", i + 1);
+        if (end < 0) throw new Error(`unterminated SQL literal in ${expr}`);
+        tokens.push({ kind: 'str', value: expr.slice(i + 1, end) });
+        i = end + 1;
+        continue;
+      }
+      if (/[0-9]/.test(expr[i])) {
+        const numMatch = /^[0-9]+/.exec(expr.slice(i))!;
+        tokens.push({ kind: 'num', value: Number(numMatch[0]) });
+        i += numMatch[0].length;
+        continue;
+      }
+      if ('(),+='.includes(expr[i])) {
+        tokens.push({ kind: 'sym', value: expr[i] });
+        i += 1;
+        continue;
+      }
+      const wordMatch = /^[A-Za-z_]+/.exec(expr.slice(i));
+      if (wordMatch) {
+        tokens.push({ kind: 'kw', value: wordMatch[0].toUpperCase() });
+        i += wordMatch[0].length;
+        continue;
+      }
+      throw new Error(`unexpected SQL syntax at ${JSON.stringify(expr.slice(i, i + 30))}`);
+    }
+    return tokens;
+  }
+
+  function sqlOr(a: boolean | null, b: boolean | null): boolean | null {
+    if (a === true || b === true) return true;
+    if (a === false && b === false) return false;
+    return null;
+  }
+
+  function sqlAnd(a: boolean | null, b: boolean | null): boolean | null {
+    if (a === false || b === false) return false;
+    if (a === true && b === true) return true;
+    return null;
+  }
+
+  function evaluateRenderedSql(rawSqlExpr: string, payload: Record<string, any>): number | null {
+    const tokens = tokenizeSql(collapseJsonNumbers(rawSqlExpr));
+    let pos = 0;
+    const peek = () => tokens[pos];
+    const take = () => tokens[pos++];
+    const expectKw = (kw: string) => {
+      const t = take();
+      if (!t || t.kind !== 'kw' || t.value !== kw) throw new Error(`expected keyword ${kw}, got ${JSON.stringify(t)}`);
+    };
+    const expectSym = (sym: string) => {
+      const t = take();
+      if (!t || t.kind !== 'sym' || t.value !== sym) throw new Error(`expected symbol ${sym}, got ${JSON.stringify(t)}`);
+    };
+
+    const readJsonText = (first: string, second: string): string | null => {
+      const parent = payload?.[first];
+      if (!parent || typeof parent !== 'object') return null;
+      const value = parent[second];
+      if (value === null || value === undefined) return null;
+      return String(value);
+    };
+
+    const readUsageNumber = (field: string): number | null => {
+      const raw = readJsonText('usage', field);
+      if (raw === null || !NUMERIC_RE.test(raw)) return null;
+      return Number(raw);
+    };
+
+    function parseScalar(): number | string | null {
+      let left = parseAtom();
+      while (peek()?.kind === 'sym' && (peek() as { kind: 'sym'; value: string }).value === '+') {
+        take();
+        const right = parseAtom();
+        if (left === null || right === null) left = null;
+        else left = Number(left) + Number(right);
+      }
+      return left;
+    }
+
+    function parseAtom(): number | string | null {
+      const t = peek();
+      if (!t) throw new Error('unexpected end of SQL expression');
+      if (t.kind === 'sym' && t.value === '(') {
+        take();
+        const inner = parseScalar();
+        expectSym(')');
+        return inner;
+      }
+      if (t.kind === 'num') { take(); return t.value; }
+      if (t.kind === 'str') { take(); return t.value; }
+      if (t.kind === 'usage') { take(); return readUsageNumber(t.field); }
+      if (t.kind === 'path') { take(); return readJsonText(t.first, t.second); }
+      if (t.kind === 'kw' && t.value === 'COALESCE') {
+        take();
+        expectSym('(');
+        const values: Array<number | string | null> = [parseScalar()];
+        while (peek()?.kind === 'sym' && (peek() as { kind: 'sym'; value: string }).value === ',') {
+          take();
+          values.push(parseScalar());
+        }
+        expectSym(')');
+        return values.find((v) => v !== null) ?? null;
+      }
+      if (t.kind === 'kw' && t.value === 'CASE') {
+        take();
+        const branches: Array<{ cond: boolean | null; val: number | string | null }> = [];
+        while (peek()?.kind === 'kw' && (peek() as { kind: 'kw'; value: string }).value === 'WHEN') {
+          take();
+          const cond = parseBool();
+          expectKw('THEN');
+          const val = parseScalar();
+          branches.push({ cond, val });
+        }
+        let elseVal: number | string | null = null;
+        if (peek()?.kind === 'kw' && (peek() as { kind: 'kw'; value: string }).value === 'ELSE') {
+          take();
+          elseVal = parseScalar();
+        }
+        expectKw('END');
+        for (const branch of branches) {
+          if (branch.cond === true) return branch.val;
+        }
+        return elseVal;
+      }
+      throw new Error(`unexpected SQL atom ${JSON.stringify(t)}`);
+    }
+
+    function parseBool(): boolean | null {
+      let left = parseAnd();
+      while (peek()?.kind === 'kw' && (peek() as { kind: 'kw'; value: string }).value === 'OR') {
+        take();
+        left = sqlOr(left, parseAnd());
+      }
+      return left;
+    }
+
+    function parseAnd(): boolean | null {
+      let left = parsePredicate();
+      while (peek()?.kind === 'kw' && (peek() as { kind: 'kw'; value: string }).value === 'AND') {
+        take();
+        left = sqlAnd(left, parsePredicate());
+      }
+      return left;
+    }
+
+    function parsePredicate(): boolean | null {
+      const lhs = parseScalar();
+      const op = peek();
+      if (op?.kind === 'sym' && op.value === '=') {
+        take();
+        const rhs = parseScalar();
+        if (lhs === null || rhs === null) return null;
+        return lhs === rhs;
+      }
+      if (op?.kind === 'kw' && op.value === 'IN') {
+        take();
+        expectSym('(');
+        const members: Array<number | string | null> = [parseScalar()];
+        while (peek()?.kind === 'sym' && (peek() as { kind: 'sym'; value: string }).value === ',') {
+          take();
+          members.push(parseScalar());
+        }
+        expectSym(')');
+        if (lhs === null) return null;
+        if (members.includes(lhs)) return true;
+        return members.includes(null) ? null : false;
+      }
+      if (op?.kind === 'kw' && op.value === 'IS') {
+        take();
+        expectKw('NOT');
+        expectKw('NULL');
+        return lhs !== null;
+      }
+      throw new Error(`unexpected SQL predicate operator ${JSON.stringify(op)}`);
+    }
+
+    const result = parseScalar();
+    if (pos !== tokens.length) throw new Error(`unconsumed SQL tokens starting at ${JSON.stringify(tokens[pos])}`);
+    return result === null ? null : Number(result);
+  }
+
+  async function extractRenderedExpressions() {
+    const ref = `${TELEMETRY_PSEUDONYM_PREFIX}${'y'.repeat(27)}`;
+    const head = {
+      session_ref: ref, connector_id: CONNECTOR, source_product: PRODUCT,
+      started_at: new Date(), last_seen_at: new Date(), event_count: 1, error_count: 0,
+      input_tokens: 0, output_tokens: 0, requests: 0, all_tokens: 0, all_tokens_unknown_convention: 0,
+      models: [], efforts: [], connector_handle: 'c', last_phase: 'running',
+    };
+    const { statements, service } = recordingPool((text) => (/WITH grouped/.test(text) && /e\.session_ref = \$1/.test(text) ? [head] : []));
+    await service.sessions(OWN);
+    await service.session(OWN, key(ref));
+    await service.stats(OWN);
+
+    const extractColumnExpr = (sql: string, alias: string): string | null => {
+      const m = new RegExp(`\\s+AS\\s+${alias}\\b`).exec(sql);
+      if (!m) return null;
+      let depth = 0;
+      let inStr = false;
+      for (let i = m.index - 1; i >= 0; i -= 1) {
+        const ch = sql[i];
+        if (ch === "'") inStr = !inStr;
+        else if (!inStr) {
+          if (ch === ')') depth += 1;
+          else if (ch === '(') depth -= 1;
+          else if (ch === ',' && depth === 0) {
+            return sql.slice(i + 1, m.index).trim();
+          }
+        }
+      }
+      return null;
+    };
+
+    const unwrapSum = (colExpr: string | null): string | null => {
+      if (!colExpr || !colExpr.startsWith('COALESCE(SUM(')) return null;
+      const suffix = /\),\s*0\)$/.exec(colExpr);
+      if (!suffix) return null;
+      return colExpr.slice('COALESCE(SUM('.length, suffix.index).trim();
+    };
+
+    const sumExprs = (sql: string) => ({
+      all: unwrapSum(extractColumnExpr(sql, 'all_tokens')),
+      unknown: unwrapSum(extractColumnExpr(sql, 'all_tokens_unknown_convention')),
+    });
+
+    const sumSites = statements.filter((s) => /COALESCE\(SUM\(\(CASE WHEN/.test(s.text));
+    // sessions(), session() header, stats() merged summary, stats() merged modelMix.
+    expect(sumSites).toHaveLength(4);
+    const first = sumExprs(sumSites[0].text);
+    expect(first.all).not.toBeNull();
+    expect(first.unknown).not.toBeNull();
+    for (const site of sumSites.slice(1)) {
+      expect(sumExprs(site.text)).toEqual(first);
+    }
+
+    const timelineSql = statements.find((s) => /AS context_utilization/.test(s.text))!.text;
+    const eventAll = extractColumnExpr(timelineSql, 'all_tokens');
+    const eventUnknown = extractColumnExpr(timelineSql, 'all_tokens_unknown_convention');
+    expect(eventAll).not.toBeNull();
+    expect(eventUnknown).not.toBeNull();
+    expect(eventAll!).toContain(first.all!);
+    expect(eventUnknown!).toContain(first.unknown!);
+
+    return {
+      sumRow: (record: Record<string, any>) => [
+        evaluateRenderedSql(first.all!, record),
+        evaluateRenderedSql(first.unknown!, record),
+      ],
+      eventRow: (record: Record<string, any>) => [
+        evaluateRenderedSql(eventAll!, record),
+        evaluateRenderedSql(eventUnknown!, record),
+      ],
+    };
+  }
+
+  function oTelAttrs(entries: Record<string, string | number | undefined>) {
+    return Object.entries(entries)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => ({
+        key: k,
+        value: typeof v === 'number' ? { intValue: String(v) } : { stringValue: v },
+      }));
+  }
+
+  function storeOtlpJson(signal: 'traces' | 'logs' | 'metrics', body: Record<string, unknown>) {
+    const decoded = decodeOtlpJson(signal, body);
+    expect(decoded.items).toHaveLength(1);
+    const [item] = decoded.items;
+    const product = otlpProductOf(item);
+    expect(product).toBeTruthy();
+    const translated = translateOtlpItem(item, product!);
+    if (!translated.ok) throw new Error(`unexpected refusal: ${translated.code} ${translated.message}`);
+    const valid = validateTelemetryEnvelope(translated.envelope, { identity: 'content_hash' });
+    if (!valid.ok) throw new Error(`invalid translated envelope: ${valid.field} ${valid.message}`);
+    const policy = applyTelemetryPolicy(0, translated.envelope, {
+      observedAt: new Date('2026-11-14T12:00:00.000Z'),
+      attributeAllowlist: OTLP_ATTRIBUTE_PROFILE,
+    });
+    return { translation: translated.translation, record: policy.record };
+  }
+
+  function storeNativeEnvelope(envelope: Record<string, unknown>) {
+    const valid = validateTelemetryEnvelope(envelope);
+    if (!valid.ok) throw new Error(`invalid native envelope: ${valid.field} ${valid.message}`);
+    return applyTelemetryPolicy(0, valid.envelope, { observedAt: new Date('2026-11-14T12:00:00.000Z') }).record;
+  }
+
+  test('otlp.claude-code: recorded captures and Anthropic cache read/write count once on top of input + output', async () => {
+    const { sumRow, eventRow } = await extractRenderedExpressions();
+    const claudeLogs = loadOtlpFixtures()
+      .filter((f) => f.producer === 'claude-code' && f.signal === 'logs')
+      .flatMap((f) => [...(f.json ? decodeOtlpJson(f.signal, f.json) : decodeOtlpProtobuf(f.signal, f.body)).items]);
+    const apiRequests = claudeLogs.filter((item) => {
+      const ev = item.attributes.get('event.name')?.value;
+      return ev?.kind === 'string' && ev.value === 'api_request';
+    });
+    expect(apiRequests.length).toBeGreaterThanOrEqual(4);
+    for (const item of apiRequests) {
+      const translated = translateOtlpItem(item, otlpProductOf(item)!);
+      if (!translated.ok) throw new Error(translated.message);
+      const record = applyTelemetryPolicy(0, translated.envelope, {
+        observedAt: new Date('2026-11-14T12:00:00.000Z'),
+        attributeAllowlist: OTLP_ATTRIBUTE_PROFILE,
+      }).record;
+      expect(record.source.adapter).toBe('otlp.claude-code');
+      expect(record.model.provider).toBe('anthropic');
+      const expected = Number(record.usage.input_tokens ?? 0)
+        + Number(record.usage.output_tokens ?? 0)
+        + Number(record.usage.cached_read_tokens ?? 0)
+        + Number(record.usage.cached_write_tokens ?? 0);
+      expect(sumRow(record)).toEqual([expected, 0]);
+      expect(eventRow(record)).toEqual([expected, 0]);
+    }
+
+    // Explicit non-zero cache read AND cache write on an otlp.claude-code api_request.
+    const crafted = storeOtlpJson('logs', {
+      resourceLogs: [{
+        resource: { attributes: oTelAttrs({ 'service.name': 'claude-code', 'service.version': '2.0.0' }) },
+        scopeLogs: [{
+          logRecords: [{
+            timeUnixNano: '1763121600000000000',
+            attributes: oTelAttrs({
+              'event.name': 'api_request',
+              'session.id': 'sess-cc-1',
+              model: 'claude-opus-5',
+              input_tokens: 100,
+              output_tokens: 20,
+              cache_read_tokens: 50,
+              cache_creation_tokens: 30,
+            }),
+          }],
+        }],
+      }],
+    });
+    expect(crafted.translation).toBe('otlp.claude-code');
+    expect([crafted.record.source.adapter, crafted.record.model.provider]).toEqual(['otlp.claude-code', 'anthropic']);
+    expect(sumRow(crafted.record)).toEqual([200, 0]);
+    expect(eventRow(crafted.record)).toEqual([200, 0]);
+  });
+
+  test('otlp.openinference: counts input + output whatever the provider, never double-counting Anthropic cache reads', async () => {
+    const { sumRow, eventRow } = await extractRenderedExpressions();
+    for (const provider of ['anthropic', 'openai', 'vertexai', undefined]) {
+      const { translation, record } = storeOtlpJson('traces', {
+        resourceSpans: [{
+          resource: { attributes: oTelAttrs({ 'service.name': 'custom-agent' }) },
+          scopeSpans: [{
+            spans: [{
+              traceId: '0102030405060708090a0b0c0d0e0f10',
+              spanId: '0102030405060708',
+              name: 'ChatAnthropic',
+              startTimeUnixNano: '1763121600000000000',
+              endTimeUnixNano: '1763121601000000000',
+              status: { code: 1 },
+              attributes: oTelAttrs({
+                'openinference.span.kind': 'LLM',
+                'llm.provider': provider,
+                'llm.model_name': 'claude-sonnet-5',
+                'llm.token_count.prompt': 100,
+                'llm.token_count.completion': 20,
+                'llm.token_count.prompt_details.cache_read': 50,
+                'llm.token_count.prompt_details.cache_write': 30,
+              }),
+            }],
+          }],
+        }],
+      });
+      expect(translation).toBe('otlp.openinference');
+      expect(record.source.adapter).toBe('otlp.openinference');
+      expect(record.model.provider).toBe(provider);
+      expect([record.usage.cached_read_tokens, record.usage.cached_write_tokens]).toEqual([50, 30]);
+      // Prompt already contains cache reads under OpenInference: 100 + 20 = 120, unknown = 0.
+      expect([provider ?? null, ...sumRow(record)]).toEqual([provider ?? null, 120, 0]);
+      expect([provider ?? null, ...eventRow(record)]).toEqual([provider ?? null, 120, 0]);
+    }
+  });
+
+  test('otlp.genai: spans and delta token histograms count input + output whatever the provider, never double-counting Anthropic cache reads', async () => {
+    const { sumRow, eventRow } = await extractRenderedExpressions();
+    for (const provider of ['anthropic', 'openai', 'gcp.vertex_ai', undefined]) {
+      const { translation, record } = storeOtlpJson('traces', {
+        resourceSpans: [{
+          resource: { attributes: oTelAttrs({ 'service.name': 'genai-service' }) },
+          scopeSpans: [{
+            spans: [{
+              traceId: '1102030405060708090a0b0c0d0e0f10',
+              spanId: '1102030405060708',
+              name: 'chat claude-sonnet-5',
+              startTimeUnixNano: '1763121600000000000',
+              endTimeUnixNano: '1763121601000000000',
+              status: { code: 1 },
+              attributes: oTelAttrs({
+                'gen_ai.operation.name': 'chat',
+                'gen_ai.provider.name': provider,
+                'gen_ai.response.model': 'claude-sonnet-5',
+                'gen_ai.usage.input_tokens': 100,
+                'gen_ai.usage.output_tokens': 20,
+                'gen_ai.usage.cache_read.input_tokens': 50,
+                'gen_ai.usage.cache_creation.input_tokens': 30,
+              }),
+            }],
+          }],
+        }],
+      });
+      expect(translation).toBe('otlp.genai');
+      expect(record.source.adapter).toBe('otlp.genai');
+      expect(record.model.provider).toBe(provider);
+      expect([record.usage.cached_read_tokens, record.usage.cached_write_tokens]).toEqual([50, 30]);
+      expect([provider ?? null, ...sumRow(record)]).toEqual([provider ?? null, 120, 0]);
+      expect([provider ?? null, ...eventRow(record)]).toEqual([provider ?? null, 120, 0]);
+    }
+
+    // Delta gen_ai.client.token.usage histogram (with anthropic and with no provider).
+    for (const provider of ['anthropic', undefined]) {
+      const { translation, record } = storeOtlpJson('metrics', {
+        resourceMetrics: [{
+          resource: { attributes: oTelAttrs({ 'service.name': 'genai-service' }) },
+          scopeMetrics: [{
+            metrics: [{
+              name: 'gen_ai.client.token.usage',
+              histogram: {
+                aggregationTemporality: 1,
+                dataPoints: [{
+                  timeUnixNano: '1763121600000000000',
+                  count: '2',
+                  sum: 60,
+                  attributes: oTelAttrs({
+                    'gen_ai.token.type': 'input',
+                    'gen_ai.provider.name': provider,
+                  }),
+                }],
+              },
+            }],
+          }],
+        }],
+      });
+      expect(translation).toBe('otlp.genai');
+      expect(record.source.adapter).toBe('otlp.genai');
+      expect(sumRow(record)).toEqual([60, 0]);
+      expect(eventRow(record)).toEqual([60, 0]);
+    }
+  });
+
+  test('connector ring, codex, native anthropic, NULL-adapter safety, unknown providers and tokenless rows', async () => {
+    const { sumRow, eventRow } = await extractRenderedExpressions();
+    // Pin the connector ring's adapter and provider constants directly from cli/relayhall_connector_ring.py.
+    const ringSource = readFileSync(
+      path.join(__dirname, '..', '..', '..', 'cli', 'relayhall_connector_ring.py'), 'utf8');
+    expect(ringSource).toContain('TELEMETRY_ADAPTER = "relayhall-connector-ring"');
+    expect(ringSource).toMatch(/TELEMETRY_PROVIDER\s*=\s*\{\s*"claude-code":\s*"anthropic",\s*"codex":\s*"openai"\s*\}/);
+
+    const ringAnthropic = storeNativeEnvelope({
+      schema_version: 'rh.ai.telemetry/1.1',
+      event_id: 'ring-cc-1',
+      occurred_at: '2026-11-14T12:00:00.000Z',
+      source: { product: 'claude-code', adapter: 'relayhall-connector-ring', adapter_version: '1.0.0', mechanism: 'push', support_level: 'tested' },
+      correlation: { session_id: 'sess-ring-cc' },
+      kind: 'usage',
+      phase: 'completed',
+      model: { provider: 'anthropic', resolved: 'claude-opus-5', reasoning_effort: 'high' },
+      usage: { input_tokens: 100, output_tokens: 20, cached_read_tokens: 50, cached_write_tokens: 30, requests: 1 },
+      outcome: { status: 'ok' },
+    });
+    expect(sumRow(ringAnthropic)).toEqual([200, 0]);
+    expect(eventRow(ringAnthropic)).toEqual([200, 0]);
+
+    const ringOpenAi = storeNativeEnvelope({
+      schema_version: 'rh.ai.telemetry/1.1',
+      event_id: 'ring-cx-1',
+      occurred_at: '2026-11-14T12:00:00.000Z',
+      source: { product: 'codex', adapter: 'relayhall-connector-ring', adapter_version: '1.0.0', mechanism: 'push', support_level: 'tested' },
+      correlation: { session_id: 'sess-ring-cx' },
+      kind: 'usage',
+      phase: 'completed',
+      model: { provider: 'openai', resolved: 'gpt-6', reasoning_effort: 'low' },
+      usage: { input_tokens: 100, output_tokens: 10, cached_read_tokens: 40, requests: 1 },
+      outcome: { status: 'ok' },
+    });
+    expect(sumRow(ringOpenAi)).toEqual([110, 0]);
+    expect(eventRow(ringOpenAi)).toEqual([110, 0]);
+
+    const codexOtlp = storeNativeEnvelope({
+      schema_version: 'rh.ai.telemetry/1.1',
+      event_id: 'otlp-cx-1',
+      occurred_at: '2026-11-14T12:00:00.000Z',
+      source: { product: 'codex', adapter: 'otlp.codex', adapter_version: '1.0.0', mechanism: 'push', support_level: 'experimental' },
+      correlation: { session_id: 'sess-otlp-cx' },
+      kind: 'model_call',
+      phase: 'completed',
+      model: { provider: 'openai', resolved: 'gpt-6', reasoning_effort: 'medium' },
+      usage: { input_tokens: 100, output_tokens: 10, cached_read_tokens: 40, requests: 1 },
+      outcome: { status: 'ok' },
+    });
+    expect(sumRow(codexOtlp)).toEqual([110, 0]);
+    expect(eventRow(codexOtlp)).toEqual([110, 0]);
+
+    // SQL three-valued NULL safety: if source.adapter is NULL on a stored row,
+    // `NULL IN ('otlp.openinference', 'otlp.genai')` is UNKNOWN, so the second
+    // WHEN branch (`provider = 'anthropic'`) MUST still fire and `NULL OR TRUE`
+    // in ALL_TOKENS_UNKNOWN MUST still yield TRUE (0 unknown).
+    expect(sumRow({
+      source: { adapter: null },
+      model: { provider: 'anthropic' },
+      usage: { input_tokens: 100, output_tokens: 20, cached_read_tokens: 50, cached_write_tokens: 30 },
+    })).toEqual([200, 0]);
+
+    // Non-GenAI / non-OpenInference unknown provider or missing provider -> input + output, all unknown.
+    const unknownVendor = storeNativeEnvelope({
+      schema_version: 'rh.ai.telemetry/1.0',
+      event_id: 'other-1',
+      occurred_at: '2026-11-14T12:00:00.000Z',
+      source: { product: 'custom', adapter: 'custom-adapter', adapter_version: '1.0.0', mechanism: 'push', support_level: 'experimental' },
+      correlation: { session_id: 'sess-other' },
+      kind: 'usage',
+      phase: 'completed',
+      model: { provider: 'acme', resolved: 'acme-1' },
+      usage: { input_tokens: 5, output_tokens: 5, cached_read_tokens: 9, requests: 1 },
+      outcome: { status: 'ok' },
+    });
+    expect(sumRow(unknownVendor)).toEqual([10, 10]);
+    expect(eventRow(unknownVendor)).toEqual([10, 10]);
+    expect(sumRow({
+      source: { adapter: 'custom-adapter' },
+      model: { provider: null },
+      usage: { input_tokens: 5, output_tokens: 5 },
+    })).toEqual([10, 10]);
+
+    // A row with no token figures at all: null on timeline events, 0 in SUM aggregates.
+    const sessionStart = storeNativeEnvelope({
+      schema_version: 'rh.ai.telemetry/1.0',
+      event_id: 'sess-start-1',
+      occurred_at: '2026-11-14T12:00:00.000Z',
+      source: { product: 'claude-code', adapter: 'otlp.claude-code', adapter_version: '1.0.0', mechanism: 'push', support_level: 'experimental' },
+      correlation: { session_id: 'sess-cc-start' },
+      kind: 'session',
+      phase: 'started',
+      outcome: { status: 'ok' },
+    });
+    expect(sumRow(sessionStart)).toEqual([0, 0]);
+    expect(eventRow(sessionStart)).toEqual([null, null]);
+  });
+
+  test('M-AGY-3 (design v3 section 2.3): antigravity-transcript counts cache reads ON TOP of input for every model it runs, and otlp.genai google stays inclusive', async () => {
+    const { sumRow, eventRow } = await extractRenderedExpressions();
+    const agy = (model: string, provider: string) => storeNativeEnvelope({
+      schema_version: 'rh.ai.telemetry/1.2',
+      event_id: `agy:conv:step:${model}`,
+      source: { product: 'antigravity', adapter: 'antigravity-transcript', mechanism: 'push' },
+      correlation: { session_id: 'conv-agy-1' },
+      kind: 'model_call',
+      phase: 'completed',
+      model: { provider, resolved: model, operation: 'chat' },
+      usage: { input_tokens: 3688, cached_read_tokens: 15101, output_tokens: 650, requests: 1 },
+    });
+    // Gemini, Claude AND GPT under Antigravity: input + cache read + output, all of a known convention.
+    for (const [model, provider] of [['gemini-4-argon-high', 'google'], ['claude-opus-5', 'anthropic'], ['gpt-6', 'openai']]) {
+      const record = agy(model, provider);
+      expect({ model, sum: sumRow(record) }).toEqual({ model, sum: [3688 + 15101 + 650, 0] });
+      expect({ model, event: eventRow(record) }).toEqual({ model, event: [3688 + 15101 + 650, 0] });
+    }
+    // An OTel GenAI row whose provider is google keeps cache reads INSIDE input: the inclusive arm is first.
+    const genai = storeNativeEnvelope({
+      schema_version: 'rh.ai.telemetry/1.0',
+      event_id: 'genai-google-1',
+      source: { product: 'hermes', adapter: 'otlp.genai', mechanism: 'push' },
+      correlation: { session_id: 'sess-genai-google' },
+      kind: 'model_call',
+      phase: 'completed',
+      model: { provider: 'google', resolved: 'gemini-pro' },
+      usage: { input_tokens: 100, cached_read_tokens: 40, output_tokens: 10, requests: 1 },
+    });
+    expect(sumRow(genai)).toEqual([110, 0]);
+    // A native google row that is not Antigravity: input + output, of a KNOWN convention now.
+    const nativeGoogle = storeNativeEnvelope({
+      schema_version: 'rh.ai.telemetry/1.0',
+      event_id: 'native-google-1',
+      source: { product: 'hermes', adapter: 'custom-adapter', mechanism: 'push' },
+      correlation: { session_id: 'sess-native-google' },
+      kind: 'model_call',
+      phase: 'completed',
+      model: { provider: 'google', resolved: 'gemini-pro' },
+      usage: { input_tokens: 100, cached_read_tokens: 40, output_tokens: 10, requests: 1 },
+    });
+    expect(sumRow(nativeGoogle)).toEqual([110, 0]);
+  });
+});
+
+describe('telemetry design v3: the linked-session rollup and the usage breakdowns read through the one narrowed read', () => {
+  const KEY = { connectorId: CONNECTOR, sourceProduct: PRODUCT, sessionRef: `${TELEMETRY_PSEUDONYM_PREFIX}${'k'.repeat(27)}` };
+
+  test('linkedSessionSummaries: every read opens with the discriminator and the narrowing, keyed by the TRIPLE, never the Account', async () => {
+    const { statements, service } = recordingPool();
+    await service.linkedSessionSummaries(OWN, [KEY]);
+    expect(statements).toHaveLength(2);
+    for (const statement of statements) {
+      const reads = readsOf(statement.text);
+      expect(reads.length).toBeGreaterThan(0);
+      for (const read of reads) {
+        expect(/^\s*WHERE e\.schema_version IS NOT NULL\s+AND e\.account_id = \$4/.test(read)).toBe(true);
+      }
+      for (const clause of statement.text.match(/GROUP BY [^\n]*/g) ?? []) expect(clause).not.toContain('account_id');
+      expect(statement.params.slice(0, 4)).toEqual([[CONNECTOR], [PRODUCT], [KEY.sessionRef], ACCOUNT]);
+    }
+    // The correlated last-phase pick carries the whole key.
+    const lateral = readsOf(statements[0].text)[1];
+    for (const member of ['e.session_ref = g.session_ref', 'e.connector_id = g.connector_id', 'e.source_product = g.source_product']) {
+      expect(lateral).toContain(member);
+    }
+  });
+
+  test('linkedSessionSummaries: no key, no statement; an over-wide key set is refused, never truncated silently', async () => {
+    const { statements, service } = recordingPool();
+    expect((await service.linkedSessionSummaries(OWN, [])).size).toBe(0);
+    expect(statements).toHaveLength(0);
+    const many = Array.from({ length: 5_001 }, (_, i) => ({ ...KEY, sessionRef: `${TELEMETRY_PSEUDONYM_PREFIX}${String(i).padStart(27, 'a')}` }));
+    await expect(service.linkedSessionSummaries(OWN, many)).rejects.toThrow(/bounded key set/);
+  });
+
+  test('connectorUsageRollup: the hours and both breakdowns are narrowed first, bounded, and never grouped by the Account', async () => {
+    const { statements, service } = recordingPool();
+    const result = await service.connectorUsageRollup(OWN, { from: new Date('2026-11-01T00:00:00Z'), to: new Date('2026-11-08T00:00:00Z'), limit: 10 });
+    expect(statements).toHaveLength(4);
+    for (const statement of statements) {
+      for (const read of readsOf(statement.text)) {
+        expect(/^\s*WHERE e\.schema_version IS NOT NULL\s+AND e\.account_id = \$3/.test(read)).toBe(true);
+      }
+      for (const clause of statement.text.match(/GROUP BY [^\n]*/g) ?? []) expect(clause).not.toContain('account_id');
+      expect(statement.text).toMatch(/LIMIT \$\d+\s*$/);
+    }
+    expect(statements[0].text).toContain('AS all_tokens');
+    expect(statements[0].text).toContain('AS duration_ms');
+    expect(statements.find((s) => /e\.agent_id IS NOT NULL/.test(s.text))).toBeDefined();
+    expect(result).toMatchObject({ byConnectorProductModel: [], byAgent: [], breakdownTruncated: false });
+  });
+
+  test('presence (TQ4 A): a legacy frame is withheld from an ACTIVE source and from one whose envelopes superseded it', async () => {
+    const now = new Date('2026-11-21T12:00:00.000Z');
+    const row = (lastSeen: Date, frameAt: Date) => ({
+      connector_id: CONNECTOR, source_product: PRODUCT, account_id: ACCOUNT, last_seen_at: lastSeen,
+      first_seen_at: lastSeen, event_count: 1, session_count: 1, error_count: 0, last_phase: 'running',
+      frame_kind: 'heartbeat', frame_status: null, frame_received_at: frameAt,
+    });
+    const minutes = (n: number) => new Date(now.getTime() - n * 60_000);
+    const serve = async (r: Record<string, unknown>) =>
+      (await recordingPool(() => [r]).service.presence(OWN, { now }))[0].connectorFrame;
+    // Active source (seen 1 minute ago) with a stale frame from days ago: no frame.
+    expect(await serve(row(minutes(1), minutes(60 * 24 * 7)))).toBeNull();
+    // Active source whose frame is even NEWER than its envelopes: still no frame — active wins on its own.
+    expect(await serve(row(minutes(2), minutes(1)))).toBeNull();
+    // Stale source, but its envelopes are newer than the frame by more than the stale window: no frame.
+    expect(await serve(row(minutes(20), minutes(60)))).toBeNull();
+    // A frame-only picture (frame at least as new as the envelopes, source not active): the frame stays.
+    const kept = await serve(row(minutes(30), minutes(25)));
+    expect(kept).not.toBeNull();
+    expect(kept!.receivedAt).toBe(minutes(25).toISOString());
+  });
+});
+
+
+describe('E1089 telemetry perf fast slice: merged stats, bounded concurrency, modelMixByHarness, page-1-only totals', () => {
+  test('stats() issues merged SQL queries (<= 4 total) with bounded concurrency (<= 2 in-flight)', async () => {
+    const statements: Array<{ text: string; params: unknown[] }> = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const pool = {
+      query: jest.fn(async (text: string, params: unknown[] = []) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        statements.push({ text, params });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        inFlight -= 1;
+        if (/row_kind/.test(text)) {
+          return {
+            rows: [
+              {
+                row_kind: 'totals', events: 10, sessions: 2, sources: 2, errors: 0, requests: 5,
+                input_tokens: 100, output_tokens: 50, cached_read_tokens: 10, reasoning_tokens: 0,
+                tool_tokens: 0, all_tokens: 160, all_tokens_unknown_convention: 0,
+                short_sessions: 1, short_events: 2,
+              },
+              { row_kind: 'effort', effort: 'high', effort_sessions: 1 },
+            ],
+          };
+        }
+        if (/mix_kind/.test(text)) {
+          return {
+            rows: [
+              {
+                mix_kind: 'overall', source_product: null, provider: 'anthropic', model: 'claude-opus-5',
+                events: 8, input_tokens: 80, output_tokens: 40, all_tokens: 130, all_tokens_unknown_convention: 0,
+              },
+              {
+                mix_kind: 'harness', source_product: 'claude-code', provider: 'anthropic', model: 'claude-opus-5',
+                events: 5, input_tokens: 50, output_tokens: 25, all_tokens: 85, all_tokens_unknown_convention: 0,
+              },
+              {
+                mix_kind: 'harness', source_product: 'antigravity', provider: 'anthropic', model: 'claude-opus-5',
+                events: 3, input_tokens: 30, output_tokens: 15, all_tokens: 45, all_tokens_unknown_convention: 0,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      }),
+    };
+    const service = new TelemetryProjectionService(pool as never);
+    const stats = await service.stats(OWN);
+
+    // 4 statements total: merged summary, merged modelMix, cost, coverage (down from 6 sequential scans).
+    expect(statements).toHaveLength(4);
+    expect(maxInFlight).toBeLessThanOrEqual(2);
+    expect(maxInFlight).toBe(2);
+    expect(stats.totals).toMatchObject({
+      events: 10, sessions: 2, sources: 2, shortSessions: 1, shortSessionEvents: 2, allTokens: 160,
+    });
+    expect(stats.effortMix).toEqual([{ effort: 'high', sessions: 1 }, { effort: null, sessions: 0 }]);
+    expect(stats.modelMix).toEqual([
+      {
+        provider: 'anthropic', model: 'claude-opus-5', events: 8,
+        inputTokens: 80, outputTokens: 40, totalTokens: 120, allTokens: 130, allTokensUnknownConvention: 0,
+      },
+    ]);
+    expect(stats.modelMixByHarness).toEqual([
+      {
+        sourceProduct: 'claude-code', provider: 'anthropic', model: 'claude-opus-5', events: 5,
+        inputTokens: 50, outputTokens: 25, totalTokens: 75, allTokens: 85, allTokensUnknownConvention: 0,
+      },
+      {
+        sourceProduct: 'antigravity', provider: 'anthropic', model: 'claude-opus-5', events: 3,
+        inputTokens: 30, outputTokens: 15, totalTokens: 45, allTokens: 45, allTokensUnknownConvention: 0,
+      },
+    ]);
+  });
+
+  test('sessions() returns null totals and uses limit+1 lookahead on offset > 0', async () => {
+    const mkRow = (idx: number) => ({
+      session_ref: `${TELEMETRY_PSEUDONYM_PREFIX}${String(idx).padStart(27, 'a')}`,
+      connector_id: CONNECTOR,
+      source_product: 'claude-code',
+      started_at: new Date('2026-11-27T10:00:00.000Z'),
+      last_seen_at: new Date(`2026-11-27T10:0${idx}:00.000Z`),
+      last_phase: 'completed',
+      event_count: 4,
+      error_count: 0,
+      models: ['claude-opus-5'],
+      efforts: ['high'],
+      input_tokens: 10,
+      output_tokens: 5,
+      all_tokens: 15,
+      all_tokens_unknown_convention: 0,
+      requests: 1,
+    });
+    // 3 rows returned for limit=2 => hasMore=true, trims to 2, nextOffset=4, totals are null.
+    const { service } = recordingPool(() => [mkRow(3), mkRow(2), mkRow(1)]);
+    const page2 = await service.sessions(OWN, { limit: 2, offset: 2 });
+    expect(page2.sessions).toHaveLength(2);
+    expect(page2.total).toBeNull();
+    expect(page2.hiddenCount).toBeNull();
+    expect(page2.shortCount).toBeNull();
+    expect(page2.nextOffset).toBe(4);
+    expect(page2.offset).toBe(2);
   });
 });

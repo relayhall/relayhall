@@ -110,8 +110,10 @@ export class ParsedSource {
  }
 }
 
-const canonicalModules:Record<string,string>={projectService:'ProjectService',phaseService:'PhaseService',taskManagerDB:'TaskManagerDB',reportManager:'ReportManager',taskElementService:'TaskElementService',blueprintProvenanceService:'BlueprintProvenanceService',auditService:'AuditService',authorizationRepository:'AuthorizationRepository',BlueprintRegistryService:'BlueprintRegistryService'};
-const allowedOperations=new Set(['projectService.create','phaseService.create','taskManagerDB.createTask','taskManagerDB.addDependency','taskManagerDB.assignTaskRoles','reportManager.create','taskElementService.createReference','blueprintProvenanceService.stamp','auditService.record','authorizationRepository.listScope','authorizationRepository.authorizedIds','BlueprintRegistryService.resolve']);
+const canonicalModules:Record<string,string>={projectService:'ProjectService',phaseService:'PhaseService',taskManagerDB:'TaskManagerDB',reportManager:'ReportManager',taskElementService:'TaskElementService',blueprintProvenanceService:'BlueprintProvenanceService',auditService:'AuditService',authorizationRepository:'AuthorizationRepository',BlueprintRegistryService:'BlueprintRegistryService',taskReportLinkService:'TaskReportLinkService'};
+const allowedOperations=new Set(['projectService.create','phaseService.create','taskManagerDB.createTask','taskManagerDB.addDependency','taskManagerDB.assignTaskRoles','reportManager.create','taskElementService.createReference','blueprintProvenanceService.stamp','auditService.record','authorizationRepository.listScope','authorizationRepository.authorizedIds','BlueprintRegistryService.resolve',
+ // Card f3322b25 (E767, design section 2.1 W7): Blueprint Reports on Tasks of the same call write their live reference rows.
+ 'taskReportLinkService.writeLink']);
 const serviceFunctions:Record<string,string>={requireBlueprintScope:'BlueprintRegistryService',blueprintNotFound:'BlueprintRegistryService',buildBlueprintPlan:'BlueprintPlanService',enforceBlueprintPlan:'BlueprintPlanService',blueprintRequestHash:'BlueprintPlanService'};
 const helperFunctions:Record<string,string>={...serviceFunctions,validateBlueprintValues:'blueprintDocument',blueprintDigest:'blueprintDocument',validateConnectorProfile:'executionProfile',v4:'uuid',runCreationTransaction:'creationTransaction'};
 const workTables=new Set(['projects','phases','tasks','subtasks','reports','task_dependencies']);
@@ -192,13 +194,15 @@ const legitimateConsumers:Record<string,Set<string>>={
 function relative(unit:SourceUnit):string{return cleanName(unit.name).replace(/^.*backend\/src\//,'')}
 const isBodySql=(sql:string)=>/\bblueprint_versions\b/i.test(sql)&&/\bSELECT\s+[\s\S]*?(?:\bdocument\b|\*|\?)[\s\S]*?\bFROM\b/i.test(sql);
 const frontendContexts:Record<string,Set<string>>={
- 'frontend/src/pages/BlueprintsPage.tsx':new Set(['loadList','loadDetail','saveDocument','transition','history','download']),
+ 'frontend/src/pages/BlueprintsPage.tsx':new Set(['loadList','loadDetail','createDraft','createNewVersion','saveDocument','transition','history','download']),
  'frontend/src/components/blueprints/BlueprintWizard.tsx':new Set(['getPreview','instantiate']),
  'frontend/src/components/blueprints/BlueprintUse.tsx':new Set(['getPreview','instantiate']),
  'frontend/src/components/blueprints/BlueprintCapture.tsx':new Set(['save']),
  // Approved separate setup reads only private instance defaults, never a template after creation.
  'frontend/src/components/blueprints/BlueprintSetup.tsx':new Set(['preview','apply']),
- 'frontend/src/components/blueprints/api.ts':new Set(['blueprintRequest']),
+ 'frontend/src/components/blueprints/BlueprintOwnerPanel.tsx':new Set(['submitTransfer']),
+ 'frontend/src/components/blueprints/api.ts':new Set(['blueprintRequest','deleteBlueprint']),
+ 'frontend/src/pages/BlueprintBuilderPage.tsx':new Set(['loadDraft','saveDraft','validateDraft']),
 };
 function legitimate(parsed:ParsedSource,node:ts.Node,query=false):boolean{
  const file=relative(parsed.unit),context=parsed.context(node);

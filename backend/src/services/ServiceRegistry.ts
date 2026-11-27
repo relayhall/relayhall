@@ -25,11 +25,18 @@ import crypto from 'crypto';
 import { principalService } from './PrincipalService';
 import { auditService, type AuditActor } from './AuditService';
 import {
+  computeLifecycleStateDigest,
+  evaluateLifecycleWriteGuard,
+  lifecycleExporterPinStatus,
+} from './KnowledgeLifecycleExporter';
+import { StepUpError, stepUpChallengeFor, stepUpService } from './StepUpService';
+import {
   ServiceDescriptor,
   validateDescriptor,
 } from '../utils/serviceDescriptor';
 import {
   isKnowledgeCapable,
+  isKnowledgeSourceRecord,
   isKnowledgeWriteCapable,
   KnowledgePolicyError,
   RESERVED_SERVICE_SLUGS,
@@ -43,7 +50,7 @@ import {
   type KnowledgeSubjectMode,
 } from './KnowledgeSourcePolicy';
 
-export const SERVICE_KINDS = ['service', 'connector'] as const;
+export const SERVICE_KINDS = ['service', 'connector', 'gateway'] as const;
 export type ServiceKind = (typeof SERVICE_KINDS)[number];
 
 export const SERVICE_STATUSES = ['draft', 'published', 'retired'] as const;
@@ -126,14 +133,20 @@ export class ServiceRegistryError extends Error {
     public readonly code: string,
     message: string,
     public readonly field?: string,
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'ServiceRegistryError';
   }
 }
 
-const err = (status: number, code: string, message: string, field?: string) =>
-  new ServiceRegistryError(status, code, message, field);
+const err = (
+  status: number,
+  code: string,
+  message: string,
+  field?: string,
+  details?: Record<string, unknown>,
+) => new ServiceRegistryError(status, code, message, field, details);
 
 /** Card bc847bd0: service_descriptor_versions.version is a PostgreSQL integer;
  * a Version number past it reached the read and answered 500 (22003). */
@@ -385,6 +398,29 @@ export interface MutationOptions {
    * pair can now be one act.
    */
   transaction?: PoolClient;
+  /**
+   * KA-3 (the E597 amendment, owner ruling E612): a change request's decision
+   * applies the owner-plane act as its decider; the decision's ledger (the
+   * approval id, the consumed step-up's id and method) rides on the act's own
+   * audit row. Never a value.
+   */
+  auditMetadata?: Record<string, unknown>;
+  /**
+   * PIN S2 (Option E #3, Q2 A): human deliberate-stop override of
+   * `409 LIFECYCLE_STATE_NOT_ACCEPTED`, permitted only from a signed-in
+   * dashboard session accompanied by a fresh single-use step-up token.
+   */
+  allowDeliberateStop?: boolean;
+  stepUpConsume?: {
+    token: unknown;
+    principalId: string;
+    action: string;
+    targetId: string;
+  };
+  onLifecyclePreview?: (preview: {
+    lifecycleStateDigest: string | null;
+    lifecycleStateAccepted: boolean | null;
+  }) => void;
 }
 
 const finish = (client: Queryable, dryRun: boolean | undefined) =>
@@ -438,6 +474,45 @@ function refuseRetired(head: any): void {
   }
 }
 
+async function isGuardedKnowledgeSourceRow(
+  client: Queryable,
+  id: string,
+  head: any,
+  extraEndpoint: string | null = null,
+): Promise<boolean> {
+  if (isKnowledgeSourceRecord(head) || Boolean(extraEndpoint)) return true;
+  const exporter = lifecycleExporterPinStatus();
+  if (!exporter.configured) return false;
+  if (exporter.lastValidatedSourceId === String(id).toLowerCase()) return true;
+  if (exporter.configValid && exporter.lastValidatedSourceId) return false;
+  const reg = await client.query(
+    'SELECT 1 FROM knowledge_source_registrations WHERE service_id = $1 LIMIT 1',
+    [id],
+  );
+  return reg.rows.length > 0;
+}
+
+async function consumeDeliberateStopStepUp(
+  client: Queryable,
+  spec: NonNullable<MutationOptions['stepUpConsume']>,
+): Promise<{ tokenId: string; method: string }> {
+  if (typeof spec.token !== 'string' || spec.token.length === 0) {
+    const challenge = await stepUpChallengeFor(spec.principalId, spec.action, spec.targetId, client);
+    throw new StepUpError(
+      403,
+      'STEP_UP_REQUIRED',
+      'Overriding the lifecycle state pin requires a single-use step-up token bound to (knowledge.source.lifecycle_deliberate_stop, the service id)',
+      challenge,
+    );
+  }
+  return stepUpService.consume(client, {
+    token: spec.token,
+    principalId: spec.principalId,
+    action: spec.action,
+    targetId: spec.targetId,
+  });
+}
+
 export class ServiceRegistry {
   async list(filters: {
     kind?: string;
@@ -462,6 +537,25 @@ export class ServiceRegistry {
       params,
     );
     return result.rows.map(mapRow);
+  }
+
+  async isKnowledgeSource(
+    serviceOrId: string | ServiceRecord,
+    queryable: Queryable = pool,
+  ): Promise<boolean> {
+    const record = typeof serviceOrId === 'string'
+      ? await this.getByIdOrSlug(serviceOrId)
+      : serviceOrId;
+    if (isKnowledgeSourceRecord(record)) return true;
+    const reg = await queryable.query(
+      'SELECT 1 FROM knowledge_source_registrations WHERE service_id = $1 LIMIT 1',
+      [record.id],
+    );
+    return isKnowledgeSourceRecord({
+      slug: record.slug,
+      knowledgeQueryEndpoint: record.knowledgeQueryEndpoint,
+      hasKnowledgeRegistration: reg.rows.length > 0,
+    });
   }
 
   /** Resolve by UUID or slug (the personalities-registry precedent). */
@@ -497,7 +591,7 @@ export class ServiceRegistry {
     // on the registration still wins).
     let firstDescriptor: ServiceDescriptor | null = null;
     if (input.descriptor !== undefined) {
-      if (kind !== 'connector') {
+      if (kind !== 'connector' && kind !== 'gateway') {
         throw err(422, 'INVALID_SERVICE_VALUE',
           'A first descriptor at registration applies only to connector-kind registrations', 'descriptor');
       }
@@ -527,7 +621,7 @@ export class ServiceRegistry {
       // and on the audit trail; AZ-S5 refines the creation surface with
       // narrowing input), and its purpose names the registry row.
       let connectorPrincipalId: string | null = null;
-      if (kind === 'connector') {
+      if (kind === 'connector' || kind === 'gateway') {
         const ownerAccountId = typeof input.ownerAccountId === 'string' && input.ownerAccountId
           ? input.ownerAccountId
           : actorPrincipalId;
@@ -551,13 +645,13 @@ export class ServiceRegistry {
         // 'connector-<slug>' form whenever it fits and otherwise truncates
         // with an md5 suffix — deterministic, collision-safe, and shared
         // verbatim with the 097 backfill.
-        const connectorHandle = connectorHandleFor(slug);
+        const connectorHandle = kind === 'gateway' ? gatewayHandleFor(slug) : connectorHandleFor(slug);
         const principalInsert = await client.query(
           `INSERT INTO principals (kind, handle, display_name, status, parent_principal_id, purpose, own_expression)
            VALUES ('service', $1, $2, 'active', $3, $4, $5::jsonb)
            RETURNING id`,
           [connectorHandle, name, owner.id,
-           'Connector for service ' + slug,
+           (kind === 'gateway' ? 'Gateway for service ' : 'Connector for service ') + slug,
            JSON.stringify({ scopes: 'parent', objects: 'parent' })],
         );
         connectorPrincipalId = String(principalInsert.rows[0].id);
@@ -655,6 +749,22 @@ export class ServiceRegistry {
          WHERE id = $1 RETURNING *`,
         params,
       );
+      // Leftover L1 of the lifecycle pin race design: the route passes an
+      // audit actor when the Service is a knowledge source, and the act then
+      // leaves an audit row in the same transaction. Field names only.
+      if (!options.dryRun && options.auditActor) {
+        await auditService.record({
+          action: 'service.update',
+          actor: options.auditActor,
+          resourceType: 'service',
+          resourceId: id,
+          metadata: {
+            slug: head.slug,
+            changedFields: Object.keys(input).filter((field) => (input as Record<string, unknown>)[field] !== undefined),
+            ...(options.auditMetadata ?? {}),
+          },
+        }, client);
+      }
       if (owns) await finish(client, options.dryRun);
       return mapRow(result.rows[0]);
     } catch (e) {
@@ -778,6 +888,15 @@ export class ServiceRegistry {
       // Validating each field alone would admit a PATCH that clears the
       // credential reference and leaves the endpoint standing — precisely
       // the half-configured state §4.2 says cannot exist.
+      let effectiveAllowedNetworks = (head.knowledge_allowed_networks ?? []) as string[];
+      let effectiveQueryEndpoint = (head.knowledge_query_endpoint ?? null) as string | null;
+      let effectiveGetEndpoint = (head.knowledge_get_endpoint ?? null) as string | null;
+      let effectiveWriteEndpoint = (head.knowledge_write_endpoint ?? null) as string | null;
+      let effectiveCredentialRef = (head.knowledge_core_credential_ref ?? null) as string | null;
+      let effectiveClaimsMode = (head.knowledge_claims_mode ?? 'asserted') as KnowledgeClaimsMode;
+      let effectiveSubjectMode = (head.knowledge_subject_mode ?? 'pairwise') as KnowledgeSubjectMode;
+      let effectiveRelevantGroups = (head.knowledge_relevant_groups ?? []) as string[];
+
       const knowledgeTouched = KNOWLEDGE_OWNER_PLANE_FIELDS.some(
         (field) => (input as Record<string, unknown>)[field] !== undefined,
       );
@@ -904,6 +1023,15 @@ export class ServiceRegistry {
             }
           }
 
+          effectiveAllowedNetworks = allowedNetworks;
+          effectiveQueryEndpoint = queryEndpoint;
+          effectiveGetEndpoint = getEndpoint;
+          effectiveWriteEndpoint = writeEndpoint;
+          effectiveCredentialRef = credentialRef;
+          effectiveClaimsMode = claimsMode;
+          effectiveSubjectMode = subjectMode;
+          effectiveRelevantGroups = relevantGroups;
+
           push('knowledge_query_endpoint', queryEndpoint);
           push('knowledge_get_endpoint', getEndpoint);
           push('knowledge_write_endpoint', writeEndpoint);
@@ -928,6 +1056,66 @@ export class ServiceRegistry {
       if (sets.length === 0) {
         throw err(400, 'NO_FIELDS_TO_UPDATE', 'No owner-plane field was supplied');
       }
+
+      const needsOwnerPlaneDigest =
+        Boolean(options.dryRun) ||
+        lifecycleExporterPinStatus().configured ||
+        Boolean(options.allowDeliberateStop) ||
+        Boolean(options.onLifecyclePreview);
+
+      let resultingStateDigest: string | null = null;
+      if (needsOwnerPlaneDigest && head.current_descriptor_version !== null) {
+        const currentHashRows = await client.query(
+          'SELECT content_hash FROM service_descriptor_versions WHERE service_id = $1 AND version = $2',
+          [id, head.current_descriptor_version],
+        );
+        const currentContentHash = currentHashRows.rows[0]?.content_hash;
+        if (typeof currentContentHash === 'string' && currentContentHash.length > 0) {
+          resultingStateDigest = computeLifecycleStateDigest({
+            serviceId: id,
+            descriptorContentHash: currentContentHash,
+            ownerPlane: {
+              knowledgeQueryEndpoint: effectiveQueryEndpoint,
+              knowledgeGetEndpoint: effectiveGetEndpoint,
+              knowledgeWriteEndpoint: effectiveWriteEndpoint,
+              knowledgeCoreCredentialRef: effectiveCredentialRef,
+              knowledgeClaimsMode: effectiveClaimsMode,
+              knowledgeSubjectMode: effectiveSubjectMode,
+              knowledgeRelevantGroups: effectiveRelevantGroups,
+              knowledgeAllowedNetworks: effectiveAllowedNetworks,
+            },
+          });
+        }
+      }
+
+      const isKnowledgeSource = await isGuardedKnowledgeSourceRow(client, id, head, effectiveQueryEndpoint);
+      const guardDecision = evaluateLifecycleWriteGuard({
+        serviceId: id,
+        isKnowledgeSource,
+        resultingStateDigest,
+        dryRun: Boolean(options.dryRun),
+        allowDeliberateStop: Boolean(options.allowDeliberateStop),
+      });
+      if (!guardDecision.ok) {
+        throw err(
+          guardDecision.status,
+          guardDecision.code,
+          guardDecision.message,
+          undefined,
+          guardDecision.lifecycleStateDigest
+            ? { lifecycleStateDigest: guardDecision.lifecycleStateDigest }
+            : undefined,
+        );
+      }
+      options.onLifecyclePreview?.({
+        lifecycleStateDigest: guardDecision.lifecycleStateDigest,
+        lifecycleStateAccepted: guardDecision.lifecycleStateAccepted,
+      });
+
+      const consumedStepUp = options.stepUpConsume && !options.dryRun
+        ? await consumeDeliberateStopStepUp(client, options.stepUpConsume)
+        : null;
+
       push('updated_by_principal_id', actorPrincipalId);
 
       const result = await client.query(
@@ -951,6 +1139,16 @@ export class ServiceRegistry {
             // The VALUE never enters the audit record — only the fact of a
             // change, exactly as the subscription plane audits secrets.
             deliverySecretChanged: input.deliverySecret !== undefined,
+            ...(consumedStepUp
+              ? {
+                  allowUnacceptedLifecycleState: true,
+                  deliberateLifecycleStop: guardDecision.deliberateStopUsed,
+                  resultingLifecycleState: guardDecision.lifecycleStateDigest,
+                  stepUpTokenId: consumedStepUp.tokenId,
+                  stepUpMethod: consumedStepUp.method,
+                }
+              : {}),
+            ...(options.auditMetadata ?? {}),
           },
         }, client);
       }
@@ -976,7 +1174,12 @@ export class ServiceRegistry {
     revision: string | undefined,
     actorPrincipalId: string | null,
     options: MutationOptions = {},
-  ): Promise<{ service: ServiceRecord; descriptorVersion: DescriptorVersion }> {
+  ): Promise<{
+    service: ServiceRecord;
+    descriptorVersion: DescriptorVersion;
+    lifecycleStateDigest?: string | null;
+    lifecycleStateAccepted?: boolean | null;
+  }> {
     const { client, owns } = await openMutation(options);
     try {
       const head = await lockService(client, id);
@@ -1052,6 +1255,50 @@ export class ServiceRegistry {
         proposed: { serviceId: id, version: nextVersion },
       });
 
+      const resultingStateDigest = computeLifecycleStateDigest({
+        serviceId: id,
+        descriptorContentHash: hash,
+        ownerPlane: {
+          knowledgeQueryEndpoint: (head.knowledge_query_endpoint ?? null) as string | null,
+          knowledgeGetEndpoint: (head.knowledge_get_endpoint ?? null) as string | null,
+          knowledgeWriteEndpoint: (head.knowledge_write_endpoint ?? null) as string | null,
+          knowledgeCoreCredentialRef: (head.knowledge_core_credential_ref ?? null) as string | null,
+          knowledgeClaimsMode: (head.knowledge_claims_mode ?? 'asserted') as KnowledgeClaimsMode,
+          knowledgeSubjectMode: (head.knowledge_subject_mode ?? 'pairwise') as KnowledgeSubjectMode,
+          knowledgeRelevantGroups: (head.knowledge_relevant_groups ?? []) as string[],
+          knowledgeAllowedNetworks: (head.knowledge_allowed_networks ?? []) as string[],
+        },
+      });
+      const isKnowledgeSource =
+        Boolean(descriptor.knowledgeSource) ||
+        (await isGuardedKnowledgeSourceRow(client, id, head, null));
+      const guardDecision = evaluateLifecycleWriteGuard({
+        serviceId: id,
+        isKnowledgeSource,
+        resultingStateDigest,
+        dryRun: Boolean(options.dryRun),
+        allowDeliberateStop: Boolean(options.allowDeliberateStop),
+      });
+      if (!guardDecision.ok) {
+        throw err(
+          guardDecision.status,
+          guardDecision.code,
+          guardDecision.message,
+          undefined,
+          guardDecision.lifecycleStateDigest
+            ? { lifecycleStateDigest: guardDecision.lifecycleStateDigest }
+            : undefined,
+        );
+      }
+      options.onLifecyclePreview?.({
+        lifecycleStateDigest: guardDecision.lifecycleStateDigest,
+        lifecycleStateAccepted: guardDecision.lifecycleStateAccepted,
+      });
+
+      const consumedStepUp = options.stepUpConsume && !options.dryRun
+        ? await consumeDeliberateStopStepUp(client, options.stepUpConsume)
+        : null;
+
       const inserted = await client.query(
         `INSERT INTO service_descriptor_versions (service_id, version, descriptor, content_hash, created_by_principal_id)
          VALUES ($1, $2, $3, $4, $5)
@@ -1065,11 +1312,48 @@ export class ServiceRegistry {
          WHERE id = $1 RETURNING *`,
         [id, nextVersion, actorPrincipalId],
       );
+      // Leftover L1: a knowledge source's descriptor publish leaves an audit
+      // row (the route passes the actor only for a knowledge source, or when
+      // deliberate-stop override step-up was consumed).
+      if (!options.dryRun && (options.auditActor || consumedStepUp)) {
+        await auditService.record({
+          action: 'service.descriptor_publish',
+          actor: options.auditActor ?? {
+            principalId: actorPrincipalId,
+            handle: actorPrincipalId ?? 'system',
+            authMethod: actorPrincipalId ? 'session' : 'system',
+          },
+          resourceType: 'service',
+          resourceId: id,
+          metadata: {
+            slug: head.slug,
+            previousVersion: head.current_descriptor_version ?? null,
+            version: nextVersion,
+            contentHash: hash,
+            ...(consumedStepUp
+              ? {
+                  allowUnacceptedLifecycleState: true,
+                  deliberateLifecycleStop: guardDecision.deliberateStopUsed,
+                  resultingLifecycleState: guardDecision.lifecycleStateDigest,
+                  stepUpTokenId: consumedStepUp.tokenId,
+                  stepUpMethod: consumedStepUp.method,
+                }
+              : {}),
+            ...(options.auditMetadata ?? {}),
+          },
+        }, client);
+      }
       if (owns) await finish(client, options.dryRun);
       const row = inserted.rows[0];
       return {
         service: mapRow(updated.rows[0]),
         descriptorVersion: { ...mapVersionMeta(row), descriptor },
+        ...(options.dryRun
+          ? {
+              lifecycleStateDigest: guardDecision.lifecycleStateDigest,
+              lifecycleStateAccepted: guardDecision.lifecycleStateAccepted,
+            }
+          : {}),
       };
     } catch (e) {
       // The caller's transaction is the caller's to unwind (see register).
@@ -1126,10 +1410,10 @@ export class ServiceRegistry {
     revision: string | undefined,
     actorPrincipalId: string | null,
     options: MutationOptions = {},
+    auditActor?: AuditActor,
   ): Promise<ServiceRecord> {
-    const client = await pool.connect();
+    const { client, owns } = await openMutation(options);
     try {
-      await client.query('BEGIN');
       const head = await lockService(client, id);
       requireRevision(revision, head);
       refuseRetired(head);
@@ -1149,7 +1433,11 @@ export class ServiceRegistry {
       // AZ-S3 (A17.2): retiring a connector-kind row suspends its Connector
       // principal and revokes its credentials in the SAME transaction.
       // (Cache invalidation after commit — B5.)
-      if (result.rows[0]?.kind === 'connector' && result.rows[0]?.principal_id) {
+      if ((result.rows[0]?.kind === 'connector' || result.rows[0]?.kind === 'gateway') && result.rows[0]?.principal_id) {
+        if (result.rows[0]?.kind === 'gateway') {
+          const { gatewayOboService } = await import('./gateway/GatewayOboService');
+          await gatewayOboService.revokeActiveOboByGatewayServiceWithin(client, id, 'gateway service retired');
+        }
         await client.query(
           `UPDATE principals SET status = 'disabled' WHERE id = $1 AND status = 'active'`,
           [result.rows[0].principal_id]);
@@ -1161,13 +1449,35 @@ export class ServiceRegistry {
           [result.rows[0].principal_id]);
         principalService.invalidatePrincipals([String(result.rows[0].principal_id)]);
       }
-      await finish(client, options.dryRun);
+      if (!options.dryRun) {
+        await auditService.record(
+          {
+            action: 'service.retire',
+            actor: auditActor ?? {
+              principalId: actorPrincipalId,
+              handle: actorPrincipalId || 'unknown',
+              authMethod: 'unknown',
+              credentialId: null,
+            },
+            resourceType: 'service',
+            resourceId: id,
+            metadata: {
+              slug: head.slug,
+              previousStatus: head.status,
+              status: 'retired',
+              ...(options.auditMetadata ?? {}),
+            },
+          },
+          client,
+        );
+      }
+      if (owns) await finish(client, options.dryRun);
       return mapRow(result.rows[0]);
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (owns) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (owns) client.release();
     }
   }
 
@@ -1180,14 +1490,14 @@ export class ServiceRegistry {
     version: number,
     actorPrincipalId: string | null,
     options: MutationOptions = {},
+    auditActor?: AuditActor,
   ): Promise<DescriptorVersionMeta> {
     if (!Number.isInteger(version) || version < 1) {
       throw err(400, 'INVALID_QUERY_VALUE', 'version must be a positive integer', 'version');
     }
     refuseVersionPastInteger(version);
-    const client = await pool.connect();
+    const { client, owns } = await openMutation(options);
     try {
-      await client.query('BEGIN');
       await lockService(client, id);
       const existing = await client.query(
         'SELECT * FROM service_descriptor_versions WHERE service_id = $1 AND version = $2 FOR UPDATE',
@@ -1215,21 +1525,41 @@ export class ServiceRegistry {
          WHERE id = $1`,
         [id, actorPrincipalId],
       );
-      await finish(client, options.dryRun);
+      if (!options.dryRun) {
+        await auditService.record(
+          {
+            action: 'service.descriptor_retire',
+            actor: auditActor ?? {
+              principalId: actorPrincipalId,
+              handle: actorPrincipalId || 'unknown',
+              authMethod: 'unknown',
+              credentialId: null,
+            },
+            resourceType: 'service',
+            resourceId: id,
+            metadata: {
+              version,
+              contentHash: result.rows[0]?.content_hash ?? null,
+              ...(options.auditMetadata ?? {}),
+            },
+          },
+          client,
+        );
+      }
+      if (owns) await finish(client, options.dryRun);
       return mapVersionMeta(result.rows[0]);
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (owns) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (owns) client.release();
     }
   }
 
   /** Hard removal — the admin verb, never the routine path (§4.4). */
-  async delete(id: string, options: MutationOptions = {}): Promise<void> {
-    const client = await pool.connect();
+  async delete(id: string, options: MutationOptions = {}, auditActor?: AuditActor): Promise<void> {
+    const { client, owns } = await openMutation(options);
     try {
-      await client.query('BEGIN');
       const current = await lockService(client, id);
       await lifecyclePolicyService.evaluate(client, {
         action: 'service.delete',
@@ -1237,14 +1567,26 @@ export class ServiceRegistry {
         current: { status: current.status },
         proposed: null,
       });
-      const result = await client.query('DELETE FROM services WHERE id = $1 RETURNING id, kind, principal_id', [id]);
+      if (current.kind === 'gateway') {
+        const { gatewayOboService } = await import('./gateway/GatewayOboService');
+        await gatewayOboService.revokeActiveOboByGatewayServiceWithin(client, id, 'gateway service deleted');
+      }
+      let result;
+      try {
+        result = await client.query('DELETE FROM services WHERE id = $1 RETURNING id, kind, principal_id', [id]);
+      } catch (fkErr: any) {
+        if (current.kind === 'gateway' && fkErr?.code === '23503') {
+          throw err(409, 'GATEWAY_HAS_IMMUTABLE_HISTORY', 'A gateway service with immutable audit or task stream history cannot be deleted; retire it instead');
+        }
+        throw fkErr;
+      }
       if (result.rows.length === 0) {
         throw err(404, 'SERVICE_NOT_FOUND', 'Service not found');
       }
-      // AZ-S3 (A17.2): hard removal terminates the Connector principal (the
+      // AZ-S3 (A17.2): hard removal terminates the Connector/Gateway principal (the
       // durable A17.10 status — provenance kept) and revokes its
       // credentials in the SAME transaction.
-      if (result.rows[0].kind === 'connector' && result.rows[0].principal_id) {
+      if ((result.rows[0].kind === 'connector' || result.rows[0].kind === 'gateway') && result.rows[0].principal_id) {
         // A17.10 (review 2fcd548c B6): termination is a SUBTREE act — the
         // Connector's descendant Agents get the durable terminated status
         // and every descendant credential is permanently revoked, in this
@@ -1278,18 +1620,47 @@ export class ServiceRegistry {
           [result.rows[0].principal_id]);
         principalService.invalidatePrincipals(subtreeIds.rows.map((r: any) => String(r.id)));
       }
-      await finish(client, options.dryRun);
+      if (!options.dryRun) {
+        await auditService.record(
+          {
+            action: 'service.delete',
+            actor: auditActor ?? {
+              principalId: null,
+              handle: 'unknown',
+              authMethod: 'unknown',
+              credentialId: null,
+            },
+            resourceType: 'service',
+            resourceId: id,
+            metadata: {
+              slug: current.slug,
+              previousStatus: current.status,
+              kind: current.kind,
+              ...(options.auditMetadata ?? {}),
+            },
+          },
+          client,
+        );
+      }
+      if (owns) await finish(client, options.dryRun);
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (owns) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (owns) client.release();
     }
   }
 }
 
 /** B4 (review 2fcd548c): the ONE connector-handle derivation, shared with
  * migration 097 — plain when it fits VARCHAR(64), truncate+md5 otherwise. */
+export function gatewayHandleFor(slug: string): string {
+  const plain = 'gateway-' + slug;
+  if (plain.length <= 64) return plain;
+  const digest = crypto.createHash('md5').update(slug).digest('hex').slice(0, 8);
+  return 'gateway-' + slug.slice(0, 47) + '-' + digest;
+}
+
 export function connectorHandleFor(slug: string): string {
   const plain = 'connector-' + slug;
   if (plain.length <= 64) return plain;

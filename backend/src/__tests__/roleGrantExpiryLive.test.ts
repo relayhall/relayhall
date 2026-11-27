@@ -778,9 +778,11 @@ describe('clause 6: a shared row is the latest link date, NULL dominating, and a
   it('C7 an owner-plane row linked by an assignment is never re-dated', async () => {
     const parent = await plainTask(ROOT);
     const ownerDate = await dbInstant('50 days');
-    const owned = await grantService.create({
-      granteeId: ASSIGNEE.principalId, resourceType: 'task', resourceId: parent, verb: 'read', expiresAt: ownerDate,
-    }, SYSTEM);
+    const owned = (await pool.query(
+      `INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb, expires_at)
+       VALUES ('principal', $1, 'task', $2, 'read', $3::timestamptz) RETURNING id`,
+      [ASSIGNEE.principalId, parent, ownerDate],
+    )).rows[0];
     // The owner plane's own write keeps its own precision; what matters is
     // that the assignment never moves it, so the oracle is the stored value.
     const ownerStored = (await rowOn(ASSIGNEE.principalId, 'task', parent)).expires_iso;

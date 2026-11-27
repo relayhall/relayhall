@@ -30,6 +30,8 @@ import sys
 import urllib.parse
 from pathlib import Path
 
+from relayhall_inert import inert_error
+
 REGISTRY_SKILL = "relayhall-connector-bootstrap"
 LOCAL_SKILL = "relayhall-connection"
 DEFAULT_ALIAS = "relayhall"
@@ -269,6 +271,6 @@ def run(args, api, api_url):
         if args.connection_skill_command == "install":
             return install(args, api, api_url)
     except InstallError as error:
-        print(f"Not installed: {error}", file=sys.stderr)
+        print(f"Not installed: {inert_error(error)}", file=sys.stderr)  # may quote the board
         return 1
     return 2

@@ -204,12 +204,24 @@ the script verifies every exempted token still exists so stale exemptions surfac
     { "fg": "--text-tertiary", "bg": "--bg-elevated", "class": "text" },
     { "fg": "--text-accent", "bg": "--bg-surface", "class": "text" },
     { "fg": "--text-success", "bg": "--bg-surface", "class": "text" },
+    { "fg": "--text-success", "bg": "--bg-elevated", "class": "text" },
+    { "fg": "--text-success", "bg": "--bg-surface-hover", "class": "text" },
     { "fg": "--text-warning", "bg": "--bg-surface", "class": "text" },
     { "fg": "--text-error", "bg": "--bg-surface", "class": "text" },
     { "fg": "--text-info", "bg": "--bg-surface", "class": "text" },
     { "fg": "--text-warning", "bg": "--bg-elevated", "class": "text" },
     { "fg": "--text-error", "bg": "--bg-elevated", "class": "text" },
     { "fg": "--text-info", "bg": "--bg-elevated", "class": "text" },
+    { "fg": "--status-ideas", "bg": "--bg-surface", "class": "text" },
+    { "fg": "--status-ideas", "bg": "--bg-elevated", "class": "text" },
+    { "fg": "--status-todo", "bg": "--bg-surface", "class": "text" },
+    { "fg": "--status-todo", "bg": "--bg-elevated", "class": "text" },
+    { "fg": "--status-in-progress", "bg": "--bg-surface", "class": "text" },
+    { "fg": "--status-in-progress", "bg": "--bg-elevated", "class": "text" },
+    { "fg": "--status-review", "bg": "--bg-surface", "class": "text" },
+    { "fg": "--status-review", "bg": "--bg-elevated", "class": "text" },
+    { "fg": "--status-archived", "bg": "--bg-surface", "class": "text" },
+    { "fg": "--status-archived", "bg": "--bg-elevated", "class": "text" },
     { "fg": "--accent-color", "bg": "--bg-app", "class": "ui" },
     { "fg": "--accent-color", "bg": "--bg-surface", "class": "ui" },
     { "fg": "--accent-hover", "bg": "--bg-surface", "class": "ui" },
@@ -226,7 +238,12 @@ the script verifies every exempted token still exists so stale exemptions surfac
     { "fg": "--text-on-fill", "bg": "--status-success", "class": "text" },
     { "fg": "--text-on-fill", "bg": "--status-warning", "class": "text" },
     { "fg": "--text-on-fill", "bg": "--status-danger", "class": "text" },
-    { "fg": "--text-on-fill", "bg": "--status-info", "class": "text" }
+    { "fg": "--text-on-fill", "bg": "--status-info", "class": "text" },
+    { "fg": "--text-on-fill", "bg": "--status-ideas", "class": "text" },
+    { "fg": "--text-on-fill", "bg": "--status-todo", "class": "text" },
+    { "fg": "--text-on-fill", "bg": "--status-in-progress", "class": "text" },
+    { "fg": "--text-on-fill", "bg": "--status-review", "class": "text" },
+    { "fg": "--text-on-fill", "bg": "--status-archived", "class": "text" }
   ],
   "exemptions": [
     { "token": "--text-quaternary",
@@ -278,6 +295,11 @@ match the bytes served fails silently, as a theme flash nobody can reproduce. Th
 therefore written pre-minified on one line; keep it that way. RH-UI.4 copies this value into the
 nginx CSP.
 
+The nginx CSP also carries `frame-ancestors 'self'`, with `X-Frame-Options: SAMEORIGIN` beside it
+in every location that sends it. The CLI hand-off confirmation page sends a second policy,
+`$relayhall_csp_handoff`: the same string with `frame-ancestors 'none'`, so it carries the same
+hash, plus `X-Frame-Options: DENY` and `Cache-Control: no-store`. The same gate holds both.
+
 **`theme-color` and the favicon** follow the active Theme. The meta value is read back out of the
 cascade (`--bg-app`) rather than duplicated in TypeScript. The favicon variant is a declared map
 (`THEME_FAVICONS`) with an entry per Theme, pinned by test to files that exist in
@@ -301,6 +323,19 @@ that order, so ordinary board updates do not reshuffle the plane and a round tri
 archived" is exact. Nothing about the layout is written to the browser, and a stored record from an
 earlier release is removed unread when the Map loads. The toolbar's "Re-pack layout" control
 discards that order and lays the plane out afresh.
+
+**The Map legend is drawn with the Map's own ink**. The toolbar's "Legend" button opens a modal
+dialog listing each colour and line style with its meaning in words, so colour is never the only
+cue. `components/map/mapLegend.ts` is the one table: the Map reads a line's state and a region's
+tint from it, a sample renders the classes the Map renders, and `MapLegend.test.tsx` resolves the
+declared cascade of every stylesheet under `frontend/src` against each entry and fails on a painting
+rule in the Map's families with no entry and no stated reason. It reads declarations and draws
+nothing, so computed values and values set while running are not bound. Also not bound: styles in
+`frontend/index.html`, which is outside what it reads; a painting property added to a selector an
+entry already uses, when the entry states nothing about that property, such as box-shadow or opacity;
+the word "faded" on the completed row, so `opacity: 1 !important` there stays green; and the meaning
+sentences, so swapping the meaning of two rows or regions stays green. The test's header lists what is
+and is not bound. A new state or colour therefore starts with a row in that table.
 
 **The Map and list split remembers a screen preference, never layout**. "Map and
 list" opens the list below the map behind a separator (`role="separator"`, horizontal, with

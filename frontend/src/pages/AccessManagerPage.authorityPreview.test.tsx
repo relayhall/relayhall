@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 const fake = vi.hoisted(() => ({ fetch: vi.fn() }));
 vi.mock('../utils/auth', () => ({ authenticatedFetch: fake.fetch, auth: {getToken:()=> 'fixture'} }));
@@ -20,19 +20,26 @@ function mount(){
      resources:credential===omitted?[{id:object,actions:[{action:'read',sources:['initiator']}]}]:[]}})};
  });
  render(<InventoryPanel principals={[{id:identity,kind:'service',handle:'fixture',status:'active'} as any]} surface={surface}/>);
- fireEvent.change(screen.getByLabelText('Identity to inspect'),{target:{value:identity}});
+ fireEvent.click(screen.getByLabelText('Identity to inspect'));
+ fireEvent.change(screen.getByRole('searchbox',{name:'Search Identity to inspect'}),{target:{value:'fixture'}});
+ fireEvent.click(screen.getByRole('option',{name:/fixture/}));
  return surface;
 }
 test('omitted live key can be selected by exact UUID without enlarging the bounded history list',async()=>{
  mount();await screen.findByText(/Only the first 50 credentials/);
- expect(screen.getByLabelText('Preview credential').querySelectorAll('option')).toHaveLength(51);
+ const credTrigger=screen.getByLabelText('Preview credential');
+ fireEvent.click(credTrigger);
+ expect(within(screen.getByRole('listbox',{name:'Preview credential'})).getAllByRole('option')).toHaveLength(51);
+ fireEvent.click(credTrigger);
  fireEvent.change(screen.getByLabelText('Exact preview credential ID'),{target:{value:omitted}});
  fireEvent.click(screen.getByRole('button',{name:'Inspect credential'}));
  await screen.findByText(object);expect(screen.getByText('Created or initiated')).toBeTruthy();
  const query=new URL(fake.fetch.mock.calls.at(-1)![0],'http://fixture').searchParams;
  expect(query.get('principalId')).toBe(identity);expect(query.get('credentialId')).toBe(omitted);
- expect(query.get('limit')).toBe('20');expect(screen.getByLabelText('Preview credential')).toHaveProperty('value',omitted);
- fireEvent.change(screen.getByLabelText('Preview credential'),{target:{value:history[0].id}});
+ expect(query.get('limit')).toBe('20');expect(screen.getByLabelText('Preview credential').getAttribute('data-value')).toBe(omitted);
+ fireEvent.click(screen.getByLabelText('Preview credential'));
+ fireEvent.change(screen.getByRole('searchbox',{name:'Search Preview credential'}),{target:{value:'000000000000'}});
+ fireEvent.click(within(screen.getByRole('listbox',{name:'Preview credential'})).getByRole('option',{name:/^00000000/}));
  await screen.findByText(/Authority: inactive/);expect(screen.queryByRole('table')).toBeNull();
 });
 test('invalid ID never queries and foreign refusal clears permission rows',async()=>{

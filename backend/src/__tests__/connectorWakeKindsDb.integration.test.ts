@@ -49,7 +49,12 @@ const sockets: WebSocket[] = [];
 const inbox = new Map<WebSocket, any[]>();
 // Real dispatcher, short passes, a backoff a test can act inside (600 + 1200 + 1200 + 1200 ms).
 const FAST = { ...DEFAULT_WAKE_CONFIG, intervalMs: 50, backoffBaseMs: 600, backoffMaxMs: 1200 };
-/** Long enough for many 50 ms passes to have read an event and rung nobody. */
+/**
+ * After an event's positive marker (`evaluated`, below): long enough for a frame a
+ * scan raised to reach its socket. A negative never rests on this pause alone: on a
+ * loaded runner 1.5 s can pass before any scan has read the event, and the test
+ * would then pass without measuring anything (a control's MISS in a lane drill run).
+ */
 const QUIET_MS = 1500;
 
 interface Connector { id: string; parent: string; serviceId: string; authorization: string }
@@ -216,6 +221,7 @@ test('S4 verify rings the connector whose Agent is the Verifier, never another r
   await enabled(mine); await enabled(theirs);
   await toReview(t.id);
   expect((await firstWake(mine, t.id)).kind).toBe('verify');
+  await evaluated(other.id, t.id);
   await pause(QUIET_MS);
   expect(wakes(theirs, t.id)).toEqual([]);
   expect(raised(t.id, other.id)).toEqual([]);
@@ -230,6 +236,7 @@ test('S4 verify never rings a connector that may not see the Task, even with its
   await pool.query('UPDATE tasks SET verifier_principal_id=$2 WHERE id=$1', [hidden.id, await agentOf(c, hidden.id)]);
   const ws = await connect(c.authorization); await enabled(ws);
   await toReview(hidden.id);
+  await evaluated(c.id, hidden.id);
   await pause(QUIET_MS);
   expect(wakes(ws, hidden.id)).toEqual([]);
   expect(raised(hidden.id)).toEqual([]);
@@ -294,6 +301,15 @@ test('S4 a Verifier change through the roles writer withdraws the old wake and r
   await enabled(mine); await enabled(theirs);
   await toReview(t.id);
   await firstWake(mine, t.id);
+  // The new Verifier's Connector must have evaluated the move to Review (as a
+  // non-Verifier: nothing rung) BEFORE the roles write. Otherwise its scan can
+  // read that older event after the write, when the move to Review already opens
+  // its Verify item, and ring from it: the test would then pass without the roles
+  // writer's own event, and with the in-flight dedupe withdrawn the two events
+  // would ring it twice (full-tier run 6980). Its positive marker makes the
+  // order deterministic: the ring below can only come from the roles writer.
+  await evaluated(next.id, t.id);
+  expect(raised(t.id, next.id)).toEqual([]);
   // The roles writer, as an administrator assigns through it (it emits the Verifier-change feed event).
   const assigner = { principalId: t.creator, handle: 'fixture-admin', role: 'admin', scopes: ['root'], authenticated: true };
   expect(await taskManagerDB.assignTaskRoles(t.id, { verifierPrincipalId: next.id },
@@ -310,6 +326,7 @@ test('S4 dedupe in flight: a second opening event for the same occurrence rings 
   await toReview(t.id);
   await firstWake(ws, t.id);
   await emit(t.id, 'task.review_requested', { reviewId: crypto.randomUUID() });
+  await evaluated(c.id, t.id);
   await pause(QUIET_MS);
   expect(new Set(wakes(ws, t.id).map(f => f.wakeId)).size).toBe(1);
   expect(raised(t.id)).toHaveLength(1);
@@ -344,6 +361,7 @@ test('S4 a wake=1 connector is never rung for verify, and its implement wake is 
   const t = await task({ status: 'in-progress', owner: implementer, verifier: c.id });
   const ws = await connect(c.authorization, '?wake=1'); await enabled(ws);
   await toReview(t.id);
+  await evaluated(c.id, t.id);
   // Longer than a whole wake budget: a wake raised here would have settled `offline` by now.
   await pause(QUIET_MS + 4000);
   expect(wakes(ws, t.id)).toEqual([]);
@@ -396,6 +414,7 @@ test('S4 a connector is never rung to verify a Task it executes', async () => {
   await grantRead(c.parent, own.id);
   const ws = await connect(c.authorization); await enabled(ws);
   await toReview(own.id);
+  await evaluated(c.id, own.id);
   await pause(QUIET_MS);
   expect(wakes(ws, own.id)).toEqual([]);
   expect(raised(own.id)).toEqual([]);
@@ -411,6 +430,7 @@ test('S4 a connector is never rung to verify a Task its own subtree is the Assig
   await grantRead(c.parent, own.id);
   const ws = await connect(c.authorization); await enabled(ws);
   await toReview(own.id);
+  await evaluated(c.id, own.id);
   await pause(QUIET_MS);
   expect(wakes(ws, own.id)).toEqual([]);
   expect(raised(own.id)).toEqual([]);
@@ -422,6 +442,7 @@ test('S4 stuck rings its exact addressee: the Shepherd, never the Assignee under
   const underShepherd = await task({ status: 'in-progress', owner: c.id, shepherd });
   const ws = await connect(c.authorization); await enabled(ws);
   await emit(underShepherd.id, 'task.stuck', { reason: 'lease-expired' });
+  await evaluated(c.id, underShepherd.id);
   await pause(QUIET_MS);
   expect(wakes(ws, underShepherd.id)).toEqual([]);
   expect(raised(underShepherd.id)).toEqual([]);

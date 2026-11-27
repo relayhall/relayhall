@@ -1,0 +1,104 @@
+/* The Knowledge Access tab (card 1fd5de08, F14 line 3, slice F14-3b). Theme
+   tokens only, so each Theme draws it; it reuses the Sources tab's card
+   language (KnowledgeSources.css). */
+.knowledge-access {
+  margin-top: var(--space-4);
+}
+.knowledge-access h2 {
+  font-size: var(--text-xl);
+  margin: 0 0 var(--space-2);
+}
+.knowledge-access h3 {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  margin: var(--space-4) 0 var(--space-2);
+}
+.knowledge-access-source {
+  margin-top: var(--space-2);
+}
+.knowledge-access a {
+  color: var(--text-accent);
+  text-underline-offset: 3px;
+}
+.knowledge-access a:focus-visible {
+  outline: none;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--focus-ring);
+}
+.knowledge-access-picker {
+  max-width: 420px;
+  margin-bottom: var(--space-4);
+}
+.knowledge-access-export p {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+.knowledge-access-projects,
+.knowledge-access-grants {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.knowledge-access-project {
+  margin: var(--space-3) 0;
+  padding: var(--space-4) var(--space-5);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-left: 3px solid var(--border-accent);
+  border-radius: var(--radius-md);
+}
+.knowledge-access-project-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-2);
+}
+.knowledge-access-project h4 {
+  margin: 0;
+  font-size: var(--text-xl);
+  overflow-wrap: anywhere;
+}
+.knowledge-access-badge {
+  font-size: var(--text-xs);
+  color: var(--text-accent);
+}
+.knowledge-access-badge--off {
+  color: var(--text-tertiary);
+}
+.knowledge-access-grant {
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--border-default);
+}
+.knowledge-access-grant p,
+.knowledge-access-subject,
+.knowledge-access-meta {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.knowledge-access-meta {
+  color: var(--text-secondary);
+}
+.knowledge-access-delivered--no {
+  color: var(--text-secondary);
+}
+.knowledge-access-writers ul {
+  margin: 0;
+  padding-left: var(--space-5);
+  font-size: var(--text-sm);
+}
+@media (max-width: 768px) {
+  .knowledge-access-project {
+    padding: var(--space-4);
+  }
+}
+
+.knowledge-access-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  margin-bottom: var(--space-2);
+}

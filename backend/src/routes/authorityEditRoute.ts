@@ -1,3 +1,4 @@
+import { enrichBearerRefusalBody } from '../utils/humanActs';
 // authorityEditRoute.ts — what the three AZ-A13 edit routes share (AUTHZ
 // amendment AZ-A13, ratified 2026-10-11, E95; card 1a38270d): the session-only
 // refusal with its durable audit (clause 4c), the editor's standing (clause 4a:
@@ -45,11 +46,11 @@ export async function requireEditSession(req: AuthRequest, res: Response, type: 
         chain: req.principal?.id ? await auditChainFor(pool, req.principal.id) : [],
       },
     }).catch(() => undefined);
-    res.status(403).json({
+    res.status(403).json(enrichBearerRefusalBody(req, 403, {
       error: 'Refused', code: 'SESSION_ONLY',
       message: options.message ?? 'Editing an authority object is a board human-surface act (AZ-A13 clause 4c): bearer credentials are refused - an agent asks with relayhall_access_request',
       rule: 'every edit route refuses a bearer caller', subject: 'editor', clause: 'AZ-A13 clause 4c',
-    });
+    }));
     return false;
   }
   if (!req.principal?.id) {
@@ -147,11 +148,15 @@ export function sendAuthorityEditError(res: Response, e: unknown): boolean {
 export function editResponse(result: EditResult): Record<string, unknown> {
   return {
     success: true,
+    ...(result.holdsNow !== undefined ? { holdsNow: result.holdsNow } : {}),
+    ...(result.holdsWhenDerivationOn !== undefined ? { holdsWhenDerivationOn: result.holdsWhenDerivationOn } : {}),
     edit: {
       objectType: result.objectType, objectId: result.objectId, direction: result.direction, changed: result.changed,
       before: result.before, after: result.after, approvalId: result.approvalId, auditId: result.auditId,
       lifetime: result.lifetime, narrowedAgents: result.narrowedAgents, revokedAgents: result.revokedAgents,
       revokedPredecessorIds: result.revokedPredecessorIds, releasedTaskIds: result.releasedTaskIds,
+      ...(result.holdsNow !== undefined ? { holdsNow: result.holdsNow } : {}),
+      ...(result.holdsWhenDerivationOn !== undefined ? { holdsWhenDerivationOn: result.holdsWhenDerivationOn } : {}),
     },
   };
 }

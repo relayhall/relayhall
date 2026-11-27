@@ -16,6 +16,7 @@ import crypto from 'crypto';
 import { pool } from '../db/connection';
 import type { AuthRequest } from '../middleware/auth';
 import { dialKnowledgeSource } from './KnowledgeDialClient';
+import { dialTrustFor, type EndpointTrustRow } from './KnowledgeEndpointTrust';
 import {
   evaluateKnowledgeArms,
   isBoardSource,
@@ -119,7 +120,7 @@ const HANDLE_REFUSALS: ReadonlySet<KnowledgeGetRefusal> = new Set([
   'handle_key_unknown', 'handle_version_unsupported',
 ]);
 
-interface SourceRow extends KnowledgeSourceArmRow {
+interface SourceRow extends KnowledgeSourceArmRow, EndpointTrustRow {
   knowledge_get_endpoint: string | null;
   knowledge_allowed_networks: string[] | null;
   knowledge_core_credential_ref: string | null;
@@ -179,6 +180,8 @@ async function executeKnowledgeGetInner(
             s.knowledge_claims_mode, s.knowledge_subject_mode,
             s.knowledge_relevant_groups, s.knowledge_allowed_networks,
             s.knowledge_core_credential_ref,
+            s.knowledge_endpoint_trust, s.knowledge_endpoint_certificate_pem,
+            s.knowledge_endpoint_certificate_sha256,
             v.descriptor
        FROM services s
        LEFT JOIN service_descriptor_versions v
@@ -351,6 +354,8 @@ async function executeKnowledgeGetInner(
     maxResponseBytes: payload.v === 2 ? 384 * 1024 : KNOWLEDGE_GET_MAX_BYTES,
     ...(payload.v === 2 ? { timeoutMs: 8000 } : {}),
     ...(options.trustAnchors !== undefined ? { trustAnchors: options.trustAnchors } : {}),
+    // D1-d (E500): the row's trust, the default store or exactly its pinned certificate.
+    trust: dialTrustFor(row),
   });
   if (!dialed.ok) {
     await auditGet('transport');

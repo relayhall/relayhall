@@ -14,6 +14,12 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const calls: Array<{ url: string; method: string; body: unknown }> = [];
 let replies: Array<{ match: (url: string, method: string) => boolean; status: number; body: unknown }> = [];
 vi.mock('../../utils/auth', () => ({
@@ -146,6 +152,20 @@ describe('the generic decide form', () => {
       decision: 'approve',
       editedChange: { rules: [{ resourceType: 'task', selectorForm: 'exact', selectorIds: [P1, P2], verbs: ['read', 'write'] }] },
     }));
+  });
+
+  test('a decider whose own filing the server lifted (case a) is told approving records a self-approval; another lifted case, or no decision, shows no such line', () => {
+    const { unmount } = render(<MemoryRouter><ChangeRequestDetail approval={item({ targetType: 'grant.revoke', requested: {}, view: 'decider',
+      decidable: true, selfCases: ['a', 'c'] })} mayDecide busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.getByText('You, or your Connector/Agent, filed this: approving records a self-approval.')).toBeInTheDocument();
+    unmount();
+    const { unmount: second } = render(<MemoryRouter><ChangeRequestDetail approval={item({ targetType: 'grant.revoke', requested: {}, view: 'decider',
+      decidable: true, selfCases: ['c'] })} mayDecide busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.queryByText('You, or your Connector/Agent, filed this: approving records a self-approval.')).not.toBeInTheDocument();
+    second();
+    render(<MemoryRouter><ChangeRequestDetail approval={item({ targetType: 'grant.revoke', requested: {}, view: 'decider',
+      decidable: false, selfCases: ['a'] })} mayDecide={false} busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.queryByText('You, or your Connector/Agent, filed this: approving records a self-approval.')).not.toBeInTheDocument();
   });
 
   test('the requester reads the fields only, offers no decision, and is told why', () => {
@@ -339,5 +359,374 @@ describe('the identity targets (card 9ce0b0b0, slice S4)', () => {
     expect(calls.find((call) => call.method === 'POST')?.body).toEqual({
       targetType: 'identity.role', targetId: 'p-me', change: { role: 'editor' }, reason: 'I review the release notes every week now.',
     });
+  });
+});
+
+describe('the lifetime choice (card 9ce0b0b0, slice S6; design sections 5.4 and 7.4)', () => {
+  const IN_A_WEEK = new Date(Date.now() + 7 * 86400000).toISOString();
+  const later = (days: number) => new Date(Date.now() + days * 86400000).toISOString().slice(0, 16);
+
+  test('the decide form preselects the filed lifetime; approving it as filed sends no lifetime', async () => {
+    const onDecide = vi.fn();
+    const role = item({ targetType: 'identity.role', requested: { role: 'user' },
+      lifetime: { options: ['keep', 'until-date', 'until-task'], preselected: 'until-date', filed: { choice: 'until-date', revertAt: IN_A_WEEK } } });
+    role.change!.spec.before = { role: 'viewer' };
+    render(<MemoryRouter><ChangeRequestDetail approval={role} mayDecide busy={false} onDecide={onDecide} /></MemoryRouter>);
+    const select = screen.getByLabelText(/^Lifetime/) as HTMLSelectElement;
+    expect(select).toHaveValue('until-date');
+    expect([...select.options].map((option) => option.value)).toEqual(['keep', 'until-date', 'until-task']);
+    await userEvent.click(screen.getByRole('button', { name: 'Approve as requested' }));
+    expect(onDecide.mock.calls[0][0].lifetime).toBeUndefined();
+  });
+
+  test('a decider who chooses a shorter lifetime sends it; a dated choice without a future date cannot be approved', async () => {
+    const onDecide = vi.fn();
+    const role = item({ targetType: 'identity.role', requested: { role: 'user' },
+      lifetime: { options: ['keep', 'until-date', 'until-task'], preselected: 'keep', filed: { choice: 'keep' } } });
+    role.change!.spec.before = { role: 'viewer' };
+    render(<MemoryRouter><ChangeRequestDetail approval={role} mayDecide busy={false} onDecide={onDecide} /></MemoryRouter>);
+    expect(screen.getByLabelText(/^Lifetime/)).toHaveValue('keep');
+    await userEvent.selectOptions(screen.getByLabelText(/^Lifetime/), 'until-date');
+    expect(screen.getByRole('button', { name: /^Approve/ })).toBeDisabled();
+    await userEvent.type(screen.getByLabelText(/^Revert at/), later(3));
+    await userEvent.click(screen.getByRole('button', { name: 'Approve narrowed' }));
+    expect(onDecide.mock.calls[0][0].lifetime).toMatchObject({ choice: 'until-date' });
+    expect(typeof onDecide.mock.calls[0][0].lifetime.revertAt).toBe('string');
+  });
+
+  test('a row that expires offers until its date or until the task ends, with no date of its own', async () => {
+    const onDecide = vi.fn();
+    const rule = { resourceType: 'project', selectorForm: 'exact', selectorIds: [P1], verbs: ['read'] };
+    const rows = item({ targetType: 'grant.rows', requested: { rules: [rule], expiresAt: IN_14_DAYS },
+      lifetime: { options: ['until-date', 'until-task'], preselected: 'until-date', filed: { choice: 'until-date', revertAt: IN_14_DAYS } } });
+    render(<MemoryRouter><ChangeRequestDetail approval={rows} mayDecide busy={false} onDecide={onDecide} /></MemoryRouter>);
+    await userEvent.selectOptions(screen.getByLabelText(/^Lifetime/), 'until-task');
+    expect(screen.queryByLabelText(/^Revert at/)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Approve narrowed' }));
+    expect(onDecide.mock.calls[0][0].lifetime).toEqual({ choice: 'until-task' });
+  });
+
+  test('a target with one lifetime offers no choice', () => {
+    const verifier = item({ targetType: 'project.default_verifier', requested: { defaultVerifierPrincipalId: 'p-verifier' },
+      lifetime: { options: ['keep'], preselected: 'keep', filed: { choice: 'keep' } } });
+    render(<MemoryRouter><ChangeRequestDetail approval={verifier} mayDecide busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.queryByLabelText(/^Lifetime/)).not.toBeInTheDocument();
+  });
+
+  test('Ask for a different role files a dated role with its lifetime', async () => {
+    replies = [{ match: (url, method) => url.endsWith('/approvals/requests') && method === 'POST', status: 202, body: { success: true, approval: { id: 'x' } } }];
+    render(<MemoryRouter><RequestRoleChange principalId="p-me" onFiled={vi.fn()} /></MemoryRouter>);
+    await userEvent.click(screen.getByText('Ask for a different role'));
+    await userEvent.selectOptions(screen.getByLabelText('Role'), 'editor');
+    await userEvent.selectOptions(screen.getByLabelText('For how long'), 'until-date');
+    await userEvent.type(screen.getByLabelText(/^Reason/), 'I review the release notes every week now.');
+    expect(screen.getByRole('button', { name: 'Ask for this role' })).toBeDisabled();
+    await userEvent.type(screen.getByLabelText(/^Back to my current role/), later(5));
+    await userEvent.click(screen.getByRole('button', { name: 'Ask for this role' }));
+    await waitFor(() => expect(calls.find((call) => call.method === 'POST')).toBeDefined());
+    expect(calls.find((call) => call.method === 'POST')?.body).toMatchObject({
+      targetType: 'identity.role', change: { role: 'editor' }, lifetime: { choice: 'until-date' },
+    });
+  });
+
+  test('the dialog files grant rows until a related task ends when the preview admits it', async () => {
+    const TASK = '44444444-4444-4444-8444-444444444444';
+    replies = [
+      { match: (url) => url.includes('/approvals/requests/preview'), status: 200, body: { success: true,
+        requestable: [{ targetType: 'grant.rows', grantees: 'self', fields: ['rules', 'expiresAt'], bound: { verbs: ['read'] },
+          deciders: [{ standing: 'root', rule: 'Root, or the owner, with step-up.' }], lifetimes: { options: ['until-date', 'until-task'], preselected: 'until-date' } }], refused: [] } },
+      { match: (url) => url.includes('/knowledge-sources'), status: 200, body: { success: true, sources: [] } },
+      { match: (url, method) => url.endsWith('/approvals/requests') && method === 'POST', status: 202,
+        body: { success: true, approval: { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } } },
+    ];
+    render(<MemoryRouter><RequestChangeDialog target={{ kind: 'project', projectId: P1, projectName: 'Garden' }} onClose={vi.fn()} /></MemoryRouter>);
+    await userEvent.click(await screen.findByRole('checkbox', { name: 'read' }));
+    await userEvent.selectOptions(screen.getByLabelText('Lifetime'), 'until-task');
+    await userEvent.type(screen.getByLabelText(/^Reason/), 'The handover needs this project until the task ends.');
+    expect(screen.getByRole('button', { name: 'File the request' })).toBeDisabled();
+    await userEvent.type(screen.getByLabelText('Related task id'), TASK);
+    await userEvent.click(screen.getByRole('button', { name: 'File the request' }));
+    await screen.findByText(/Filed\./);
+    expect(calls.find((call) => call.method === 'POST')?.body).toMatchObject({ lifetime: { choice: 'until-task' }, relatedTaskId: TASK });
+  });
+});
+
+describe('the knowledge-source drawers (KA-2, owner ruling E612)', () => {
+  const SHA = 'ab'.repeat(32);
+  const SHOWN = (SHA.toUpperCase().match(/.{2}/g) ?? []).join(':');
+  const register = (extra: Partial<ApprovalItem> = {}) => {
+    const base = item({ targetType: 'knowledge.source_register',
+      requested: { bundle: { certificateSha256: SHA }, allowedNetworks: ['198.51.100.0/24', '203.0.113.0/24'], slug: 'notes' } });
+    return {
+      ...base,
+      change: { ...base.change!, granteeType: null, granteePrincipalId: null, granteeHandle: null, targetId: SHA,
+        spec: { ...base.change!.spec, before: { registered: false },
+          facts: { name: 'Team notes', slug: 'notes', endpoint: 'https://notes.example.test/knowledge/search', allowedNetworks: ['198.51.100.0/24', '203.0.113.0/24'],
+            certificateSha256: SHA, bundleSha256: 'cd'.repeat(32), endpointTrust: 'pinned', credentialReference: 'knowledge-source/notes',
+            certificate: { sha256: SHA, subject: 'CN=notes.example.test', subjectAltName: 'DNS:notes.example.test',
+              notBefore: '2026-10-01T00:00:00.000Z', notAfter: '2027-10-01T00:00:00.000Z' } } } },
+      fingerprintConfirmation: { required: true as const, typedRequired: false },
+      fieldDiff: [{ field: 'bundle', before: null, after: { certificateSha256: SHA } }, { field: 'slug', before: null, after: 'notes' }],
+      ...extra,
+    } as ApprovalItem;
+  };
+
+  test('the register drawer says what would be registered, never shows the raw bundle, and approves only once the fingerprint is confirmed', async () => {
+    const onDecide = vi.fn();
+    render(<MemoryRouter><ChangeRequestDetail approval={register()} mayDecide busy={false} onDecide={onDecide} /></MemoryRouter>);
+    const facts = screen.getByLabelText('What this registration would record');
+    expect(within(facts).getByText('https://notes.example.test/knowledge/search')).toBeInTheDocument();
+    expect(within(facts).getByText(SHOWN)).toBeInTheDocument();
+    expect(within(facts).getByText(/stays pinned for its whole life/)).toBeInTheDocument();
+    expect(screen.getByText(/not from an agent.s message or this request/)).toBeInTheDocument();
+    const region = screen.getByRole('region', { name: 'Before and after' });
+    expect(within(region).queryByText('bundle')).not.toBeInTheDocument();
+    const approve = screen.getByRole('button', { name: /^Approve/ });
+    expect(approve).toBeDisabled();
+    await userEvent.type(screen.getByLabelText(/^Fingerprint read from the host/), 'ff'.repeat(32));
+    expect(screen.getByText(/does not match this certificate/)).toBeInTheDocument();
+    expect(approve).toBeDisabled();
+    await userEvent.clear(screen.getByLabelText(/^Fingerprint read from the host/));
+    await userEvent.type(screen.getByLabelText(/^Fingerprint read from the host/), SHOWN);
+    expect(approve).toBeEnabled();
+    await userEvent.click(approve);
+    expect(onDecide).toHaveBeenCalledWith(expect.objectContaining({
+      decision: 'approve', editedChange: null, fingerprintConfirmation: { mode: 'typed', value: SHOWN } }));
+  });
+
+  test('a tick confirms when the item is not her own; dropping a network and renaming the slug are the only edits sent', async () => {
+    const onDecide = vi.fn();
+    render(<MemoryRouter><ChangeRequestDetail approval={register()} mayDecide busy={false} onDecide={onDecide} /></MemoryRouter>);
+    await userEvent.click(screen.getByRole('checkbox', { name: '203.0.113.0/24' }));
+    const slug = screen.getByLabelText(/^Slug/);
+    await userEvent.clear(slug);
+    await userEvent.type(slug, 'team-notes');
+    await userEvent.click(screen.getByRole('checkbox', { name: /matches the one on the host/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Approve narrowed' }));
+    expect(onDecide).toHaveBeenCalledWith(expect.objectContaining({
+      decision: 'approve', editedChange: { allowedNetworks: ['198.51.100.0/24'], slug: 'team-notes' },
+      fingerprintConfirmation: { mode: 'checked', value: SHA } }));
+  });
+
+  test('her own Account\'s request offers no tick: only a typed fingerprint approves it', async () => {
+    render(<MemoryRouter><ChangeRequestDetail approval={register({ fingerprintConfirmation: { required: true, typedRequired: true } })}
+      mayDecide busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.queryByRole('checkbox', { name: /matches the one on the host/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/filed under your own Account: type the fingerprint/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Approve/ })).toBeDisabled();
+  });
+
+  test('the certificate drawer shows the current and the new fingerprint and takes no edit; without facts it is not approvable', async () => {
+    const base = item({ targetType: 'knowledge.source_certificate', requested: { certificatePem: 'PEM', certificateSha256: SHA, expectedCurrentSha256: 'cd'.repeat(32) } });
+    const certificate = { ...base, change: { ...base.change!, granteeType: null, granteePrincipalId: null, granteeHandle: null, targetId: P1,
+      spec: { ...base.change!.spec, facts: { serviceId: P1, slug: 'notes', name: 'Team notes', currentCertificateSha256: 'cd'.repeat(32),
+        certificate: { sha256: SHA, subject: 'CN=notes.example.test', subjectAltName: 'DNS:notes.example.test', notBefore: '2026-10-01T00:00:00.000Z', notAfter: '2027-10-01T00:00:00.000Z' } } } },
+    fingerprintConfirmation: { required: true as const, typedRequired: false } } as ApprovalItem;
+    const { unmount } = render(<MemoryRouter><ChangeRequestDetail approval={certificate} mayDecide busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    const facts = screen.getByLabelText('What this replacement would record');
+    expect(within(facts).getByText(SHOWN)).toBeInTheDocument();
+    expect(within(facts).getByText((('cd'.repeat(32)).toUpperCase().match(/.{2}/g) ?? []).join(':'))).toBeInTheDocument();
+    expect(screen.queryByLabelText(/^Slug/)).not.toBeInTheDocument();
+    unmount();
+    const bare = { ...certificate, change: { ...certificate.change!, spec: { ...certificate.change!.spec, facts: undefined } } } as ApprovalItem;
+    render(<MemoryRouter><ChangeRequestDetail approval={bare} mayDecide busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    await userEvent.click(screen.getByRole('checkbox', { name: /matches the one on the host/ }));
+    expect(screen.getByRole('button', { name: /^Approve/ })).toBeDisabled();
+  });
+});
+
+describe('a knowledge-source configuration change (KA-3, owner ruling E612, K-C6)', () => {
+  const configurationItem = (extra: Partial<ApprovalItem> = {}, facts: Record<string, unknown> | null = {
+    serviceId: P1, slug: 'notes', name: 'Team notes', fields: ['knowledgeCoreCredentialRef', 'knowledgeSubjectMode'],
+    credentialReferences: ['notes/core', 'notes/next'],
+  }): ApprovalItem => {
+    const base = item({ targetType: 'knowledge.source_configuration',
+      requested: { knowledgeCoreCredentialRef: 'notes/next', knowledgeSubjectMode: 'pairwise' } });
+    return { ...base,
+      change: { ...base.change!, granteeType: null, granteePrincipalId: null, granteeHandle: null, targetId: P1,
+        spec: { ...base.change!.spec, before: { knowledgeCoreCredentialRef: 'notes/core', knowledgeSubjectMode: 'direct' }, facts: facts ?? undefined } },
+      fieldDiff: [
+        { field: 'knowledgeCoreCredentialRef', before: 'notes/core', after: 'notes/next' },
+        { field: 'knowledgeSubjectMode', before: 'direct', after: 'pairwise' },
+      ],
+      relationships: { summary: 'no principal gains or loses anything', edges: [] },
+      credentialReferences: [{ side: 'before', name: 'notes/core', resolves: true }, { side: 'after', name: 'notes/next', resolves: false }],
+      ...extra } as ApprovalItem;
+  };
+
+  test('the drawer names the source, shows every field before and after and the reference names with whether they resolve; approve sends nothing else', async () => {
+    const onDecide = vi.fn();
+    render(<MemoryRouter><ChangeRequestDetail approval={configurationItem()} mayDecide busy={false} onDecide={onDecide} /></MemoryRouter>);
+    expect(screen.getByRole('heading', { name: "Change a knowledge source's configuration" })).toBeInTheDocument();
+    const facts = screen.getByLabelText('What this configuration change would set');
+    expect(within(facts).getByText('Team notes')).toBeInTheDocument();
+    expect(within(facts).getByText('notes/core: resolves on the server')).toBeInTheDocument();
+    expect(within(facts).getByText('notes/next: does not resolve on the server')).toBeInTheDocument();
+    const table = screen.getByRole('table', { name: 'Fields' });
+    expect(within(table).getByText('knowledgeSubjectMode')).toBeInTheDocument();
+    expect(within(table).getByText('pairwise')).toBeInTheDocument();
+    expect(screen.getByText(/approved or denied as filed/)).toBeInTheDocument();
+    expect(screen.queryByText(/Confirm the certificate fingerprint/)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Approve as requested' }));
+    expect(onDecide).toHaveBeenCalledTimes(1);
+    const decision = onDecide.mock.calls[0][0];
+    expect([decision.decision, decision.editedChange, decision.fingerprintConfirmation]).toEqual(['approve', null, undefined]);
+  });
+
+  test('without its facts it is not approvable (fail closed); an operator reads why she does not decide it', () => {
+    const { unmount } = render(<MemoryRouter><ChangeRequestDetail approval={configurationItem({}, null)} mayDecide busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.getByRole('button', { name: 'Approve as requested' })).toBeDisabled();
+    unmount();
+    const operator = configurationItem({ decidable: false,
+      decisionRefusal: { code: 'APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR', message: 'a knowledge.source_configuration change is decided by a root session only' } });
+    render(<MemoryRouter><ChangeRequestDetail approval={operator} mayDecide={false} busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.getByText(/You do not decide this change: a knowledge.source_configuration change is decided by a root session only/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Approve/ })).not.toBeInTheDocument();
+  });
+});
+
+describe('a request for a new source (KA-4 part C, owner rulings E622 and E629-E635)', () => {
+  const NOTICE_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const notice = (extra: Partial<ApprovalItem> = {}): ApprovalItem => {
+    const base = item({ targetType: 'knowledge.source_register', requested: {} });
+    return {
+      ...base, id: NOTICE_ID, fieldDiff: [], relationships: null,
+      change: { ...base.change!, granteeType: null, granteePrincipalId: null, granteeHandle: null, targetId: 'ef'.repeat(32),
+        reason: 'Please register the team handbook source; it runs beside the wiki.',
+        spec: { ...base.change!.spec, before: { registered: false }, requested: {} } },
+      ...extra,
+    } as ApprovalItem;
+  };
+
+  test('the drawer asks no fingerprint and offers no Approve: deny it, or register the source citing it', async () => {
+    const onDecide = vi.fn();
+    render(<MemoryRouter><ChangeRequestDetail approval={notice()} mayDecide busy={false} onDecide={onDecide} /></MemoryRouter>);
+    expect(screen.getByRole('heading', { name: 'Request for a new source' })).toBeInTheDocument();
+    expect(screen.getByText('Approving writes nothing: register the source citing this request, or deny it.')).toBeInTheDocument();
+    expect(screen.getByRole('note', { name: /untrusted text/ })).toHaveTextContent('Please register the team handbook source');
+    expect(screen.queryByRole('button', { name: /^Approve/ })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/^Fingerprint read from the host/)).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Register this source' })).toHaveAttribute('href', `/admin/services?fulfils=${NOTICE_ID}`);
+    expect(screen.getByText(NOTICE_ID)).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText(/^Denial reason/), 'not on this core');
+    await userEvent.click(screen.getByRole('button', { name: 'Deny' }));
+    expect(onDecide).toHaveBeenCalledWith(expect.objectContaining({ decision: 'deny', editedChange: null, denialReason: 'not on this core' }));
+  });
+
+  test('a fulfilled request says so and when, naming the source only when the server named it', () => {
+    const decidedAt = '2026-11-01T18:00:00.000Z';
+    const fulfilled = notice({ status: 'fulfilled', decidedAt, view: 'requester', decidable: false } as Partial<ApprovalItem>);
+    const named = { ...fulfilled, change: { ...fulfilled.change!, appliedEffect: { fulfilledBy: { serviceId: P1, name: 'Team handbook' } } } } as ApprovalItem;
+    const { unmount } = render(<MemoryRouter><ChangeRequestDetail approval={named} mayDecide={false} busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.getByText('Fulfilled')).toBeInTheDocument();
+    expect(screen.getByText('Team handbook')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Register this source' })).not.toBeInTheDocument();
+    unmount();
+    const unnamed = { ...fulfilled, change: { ...fulfilled.change!, appliedEffect: { fulfilledBy: {} } } } as ApprovalItem;
+    render(<MemoryRouter><ChangeRequestDetail approval={unnamed} mayDecide={false} busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.getByText('Fulfilled')).toBeInTheDocument();
+    expect(screen.queryByText('Source')).not.toBeInTheDocument();
+  });
+
+  test('a register item WITH a bundle keeps the full drawer (the notice variant is for no bundle only)', () => {
+    const full = item({ targetType: 'knowledge.source_register', requested: { bundle: { certificateSha256: 'ab'.repeat(32) }, slug: 'notes' } });
+    render(<MemoryRouter><ChangeRequestDetail approval={full} mayDecide busy={false} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.queryByRole('heading', { name: 'Request for a new source' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Approve/ })).toBeDisabled();
+  });
+
+  test('the dialog files the reason alone as a register change with an empty change', async () => {
+    replies = [{ match: (url, method) => method === 'POST' && url.endsWith('/approvals/requests'), status: 202, body: { success: true, approval: { id: NOTICE_ID } } }];
+    render(<MemoryRouter><RequestChangeDialog target={{ kind: 'new-source' }} onClose={vi.fn()} /></MemoryRouter>);
+    const dialog = screen.getByRole('dialog', { name: 'Request a new source' });
+    expect(within(dialog).queryByLabelText(/^Until \(UTC\)/)).not.toBeInTheDocument();
+    const file = within(dialog).getByRole('button', { name: 'File the request' });
+    await userEvent.type(within(dialog).getByLabelText(/^Which source, and why/), 'too short');
+    expect(file).toBeDisabled();
+    await userEvent.type(within(dialog).getByLabelText(/^Which source, and why/), ': the team handbook source, beside the wiki');
+    await userEvent.click(file);
+    await screen.findByText(/waits for an administrator to register the source/);
+    const post = calls.find((entry) => entry.method === 'POST')!;
+    expect(post.body).toEqual({ targetType: 'knowledge.source_register', change: {}, reason: 'too short: the team handbook source, beside the wiki' });
+  });
+});
+
+describe('a knowledge.source_retire change (F2-MAIN S1, Check Note N4)', () => {
+  test('the board retire decision page states it permanently removes Reports, Tasks and Skills from knowledge search and that retire is irreversible', async () => {
+    const onDecide = vi.fn();
+    const base = item({ targetType: 'knowledge.source_retire', requested: { action: 'retire', serviceId: P1, expectedRevision: 'rev-1', retirementReason: 'retiring board' } });
+    const boardRetire: ApprovalItem = {
+      ...base,
+      fieldDiff: [{ field: 'status', before: 'active', after: 'retired' }],
+      change: {
+        ...base.change!,
+        targetId: P1,
+        spec: {
+          ...base.change!.spec,
+          before: { serviceId: P1, name: 'Board knowledge', slug: 'board', status: 'active' },
+          requested: { action: 'retire', serviceId: P1, expectedRevision: 'rev-1', retirementReason: 'retiring board' },
+          facts: {
+            serviceId: P1,
+            name: 'Board knowledge',
+            slug: 'board',
+            sourceKind: 'built-in',
+            action: 'retire',
+            ends: ['search queries against this knowledge source', 'the built-in board source indexing of Reports, Tasks and Skills'],
+            irreversible: true,
+            warning: 'Retiring or deleting the built-in board source permanently removes Reports, Tasks and Skills from knowledge search. Retire is irreversible.',
+            removesFromKnowledgeSearch: ['Reports', 'Tasks', 'Skills'],
+          },
+        } as any,
+      },
+    };
+    render(<MemoryRouter><ChangeRequestDetail approval={boardRetire} mayDecide busy={false} onDecide={onDecide} /></MemoryRouter>);
+    expect(screen.getByRole('heading', { name: 'A knowledge source retired, deleted or version-retired' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Retiring or deleting the built-in board source permanently removes Reports, Tasks and Skills from knowledge search. Retire is irreversible.',
+    );
+    const facts = screen.getByLabelText('What retiring this knowledge source ends');
+    expect(within(facts).getByText('Reports, Tasks, Skills')).toBeInTheDocument();
+    expect(screen.getByText(/approved or denied as filed/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Approve as requested' }));
+    expect(onDecide).toHaveBeenCalledTimes(1);
+    expect(onDecide.mock.calls[0][0].editedChange).toBeNull();
+  });
+});
+
+describe('an identity.terminate change (F2-MAIN T3d, Check Note N6)', () => {
+  test('the terminate decision page shows the subtree count and whether the subtree holds the decider', async () => {
+    const onDecide = vi.fn();
+    const base = item({ targetType: 'identity.terminate', requested: { principalId: P1, reason: 'terminate account and connectors' } });
+    const terminateApproval: ApprovalItem = {
+      ...base,
+      fieldDiff: [{ field: 'status', before: 'active', after: 'terminated' }],
+      change: {
+        ...base.change!,
+        targetId: P1,
+        spec: {
+          ...base.change!.spec,
+          before: { principalId: P1, handle: 'alice', status: 'active', subtreeCount: 3, subtreeHandles: ['alice', 'alice-conn', 'alice-agent'] },
+          requested: { principalId: P1, status: 'terminated', reason: 'terminate account and connectors' },
+          facts: {
+            principalId: P1,
+            handle: 'alice',
+            subtreeCount: 3,
+            holdsDecider: true,
+            subtreePrincipalIds: [P1, P2, '33333333-3333-4333-8333-333333333333'],
+            subtreeHandles: ['alice', 'alice-conn', 'alice-agent'],
+          },
+        } as any,
+      },
+    };
+    render(<MemoryRouter><ChangeRequestDetail approval={terminateApproval} mayDecide busy={false} onDecide={onDecide} /></MemoryRouter>);
+    expect(screen.getByRole('heading', { name: 'A principal terminated' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Warning: this termination cascades across 3 principal(s) and holds the deciding Account in its subtree.',
+    );
+    const facts = screen.getByLabelText('What terminating this principal cascades to');
+    expect(within(facts).getByText('3')).toBeInTheDocument();
+    expect(within(facts).getByText('yes')).toBeInTheDocument();
+    expect(within(facts).getByText('alice, alice-conn, alice-agent')).toBeInTheDocument();
+    expect(screen.getByText(/approved or denied as filed/)).toBeInTheDocument();
   });
 });

@@ -10,11 +10,12 @@ import { Router, Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import { principalService, isMissingRelationError, CredentialPolicyError } from '../services/PrincipalService';
 import { credentialLifecycleService, CredentialLifecycleError } from '../services/CredentialLifecycleService';
-import { StepUpError, stepUpChallengeBody } from '../services/StepUpService';
+import { StepUpError, stepUpChallengeBody, stepUpRequiredError, stepUpService } from '../services/StepUpService';
+import { loginThrottle, loginClientKey, accountThrottleKey } from '../middleware/loginRateLimit';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import { resolveIssuerAuthority } from '../utils/credentialAuthority';
 import { auditActorFromRequest } from '../utils/auditActor';
-import { isBearerCredentialKind, isLoginSessionKind } from '../utils/administratorSession';
+import { isBearerCredentialKind, isLoginSessionKind, isStoredLoginSessionKind } from '../utils/administratorSession';
 import { authorityEditExecutor } from '../services/AuthorityEditExecutor';
 import {
   canonicalObjectId, editorContext, editorStanding, editResponse, refuseStanding, requireEditSession,
@@ -278,6 +279,93 @@ router.post('/:id/rotate', async (req: AuthRequest, res: Response): Promise<void
     if (sendCredentialLifecycleError(res, err)) return;
     const errorId = logCaughtFailure('[Credentials API] rotate failed:', err);
     res.status(500).json({ error: 'Internal Server Error', code: 'CREDENTIAL_ROTATE_FAILED', message: 'Failed to rotate credential', errorId });
+  }
+});
+
+/** CLI step-up C15: the step-up action that sets or clears the requester flag. */
+export const CLI_HANDOFF_REQUESTER_STEP_UP_ACTION = 'credential.cli_handoff_requester';
+
+// POST /credentials/:id/cli-handoff-requester — CLI step-up C15 (E560 §7.2,
+// slice CS-2). Body { enabled: boolean, stepUpToken }. The owning Account,
+// on a STORED login session (no bearer, no break-glass JWT, no act session),
+// enables or clears one of its OWN Connector `api_key` credentials as a CLI
+// hand-off requester, under a single-use step-up bound to
+// ('credential.cli_handoff_requester', credential id). Anything that is not
+// the caller's own live Connector credential answers the one not-found.
+// Dashboard-only (§10): no MCP tool, no CLI verb. Audited
+// credential.cli_handoff_requester.set|clear, ids only.
+router.post('/:id/cli-handoff-requester', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    // A stored login session of the Account itself; an act session (which the
+    // classification admits, ruling R5) is excluded by name: it never reaches
+    // this route anyway, because none is bound to it (design section 5).
+    if (!isStoredLoginSessionKind(req.authMethod) || req.handoffId !== undefined || !req.sessionId || !req.principal?.id) {
+      res.status(403).json({
+        error: 'Refused', code: 'SESSION_ONLY',
+        message: 'Enabling a CLI hand-off requester is a signed-in dashboard act with a step-up: bearer credentials and the break-glass sign-in are refused',
+      });
+      return;
+    }
+    // A malformed id is refused by name after the session check, before any read (card bc847bd0).
+    if (refuseMalformedCredentialId(req, res)) return;
+    const caller = req.principal;
+    const throttle = [loginThrottle.check(loginClientKey(req)), loginThrottle.check(accountThrottleKey(caller.id))];
+    if (throttle.some((t) => !t.allowed)) {
+      const wait = Math.max(...throttle.map((t) => t.retryAfterSeconds), 1);
+      res.setHeader('Retry-After', String(wait));
+      res.status(429).json({ error: 'Too Many Requests', code: 'STEP_UP_THROTTLED', message: `Retry in ${wait}s.` });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body as Record<string, unknown> : {};
+    const unknown = Object.keys(body).filter((key) => key !== 'enabled' && key !== 'stepUpToken');
+    if (unknown.length || typeof body.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Bad Request', code: 'UNKNOWN_FIELD', message: 'Body { enabled: boolean, stepUpToken }' });
+      return;
+    }
+    const credentialId = String(req.params.id).toLowerCase();
+    const owned = await pool.query(
+      `SELECT c.id FROM principal_credentials c JOIN principals p ON p.id = c.principal_id
+        WHERE c.id = $1 AND c.credential_type = 'api_key' AND c.revoked_at IS NULL
+          AND (c.expires_at IS NULL OR c.expires_at > NOW())
+          AND p.kind = 'service' AND p.status = 'active' AND p.parent_principal_id = $2`,
+      [credentialId, caller.id]);
+    if (owned.rows.length !== 1) {
+      res.status(404).json({ error: 'Not Found', code: 'CREDENTIAL_NOT_FOUND', message: 'Credential not found' });
+      return;
+    }
+    const token = typeof body.stepUpToken === 'string' ? body.stepUpToken : '';
+    if (!token) {
+      throw await stepUpRequiredError(caller.id, CLI_HANDOFF_REQUESTER_STEP_UP_ACTION, credentialId,
+        'Changing a CLI hand-off requester needs a single-use step-up bound to (credential.cli_handoff_requester, this credential)');
+    }
+    const client = await pool.connect();
+    let at: string | null;
+    try {
+      await client.query('BEGIN');
+      const stepUp = await stepUpService.consume(client, {
+        token, principalId: caller.id, action: CLI_HANDOFF_REQUESTER_STEP_UP_ACTION, targetId: credentialId,
+      });
+      const updated = await client.query(
+        `UPDATE principal_credentials SET cli_handoff_requester_at = CASE WHEN $2::boolean THEN NOW() ELSE NULL END
+          WHERE id = $1 RETURNING cli_handoff_requester_at`, [credentialId, body.enabled]);
+      at = updated.rows[0].cli_handoff_requester_at ? new Date(updated.rows[0].cli_handoff_requester_at).toISOString() : null;
+      await auditService.record({
+        action: body.enabled ? 'credential.cli_handoff_requester.set' : 'credential.cli_handoff_requester.clear',
+        actor: auditActorFromRequest(req), resourceType: 'credential', resourceId: credentialId,
+        metadata: { step_up_token_id: stepUp.tokenId, step_up_method: stepUp.method, session_id: req.sessionId },
+      }, client);
+      await client.query('COMMIT');
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
+    }
+    res.json({ success: true, credentialId, cliHandoffRequesterAt: at });
+  } catch (err) {
+    if (sendCredentialLifecycleError(res, err)) return;
+    const errorId = logCaughtFailure('[Credentials API] CLI hand-off requester change failed:', err);
+    res.status(500).json({ error: 'Internal Server Error', code: 'CREDENTIAL_REQUESTER_FAILED', message: 'Failed to change the CLI hand-off requester', errorId });
   }
 });
 

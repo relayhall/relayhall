@@ -46,13 +46,13 @@
 }
 
 .subtask-progress-review {
-  background: linear-gradient(90deg, var(--status-warning-strong), var(--accent-color));
+  background: linear-gradient(90deg, var(--status-review), var(--status-review));
   color: var(--text-on-fill);
   z-index: 3;
 }
 
 .subtask-progress-in-progress {
-  background: linear-gradient(90deg, var(--status-info), var(--status-info));
+  background: linear-gradient(90deg, var(--status-in-progress), var(--status-in-progress));
   color: var(--text-on-fill);
   z-index: 2;
 }
@@ -82,11 +82,11 @@
 }
 
 .progress-review {
-  color: var(--text-warning);
+  color: var(--status-review);
 }
 
 .progress-in-progress {
-  color: var(--text-info);
+  color: var(--status-in-progress);
 }
 
 .progress-blocked {
@@ -131,8 +131,8 @@
 
 /* The state stripe: ui-class pairs on --bg-surface. */
 .subtask-item.subtask-status-completed { border-inline-start-color: var(--status-success); }
-.subtask-item.subtask-status-in-progress { border-inline-start-color: var(--status-info); }
-.subtask-item.subtask-status-review { border-inline-start-color: var(--status-warning); }
+.subtask-item.subtask-status-in-progress { border-inline-start-color: var(--status-in-progress); }
+.subtask-item.subtask-status-review { border-inline-start-color: var(--status-review); }
 .subtask-item.subtask-status-blocked { border-inline-start-color: var(--status-danger); }
 .subtask-item.subtask-status-skipped,
 .subtask-item.subtask-status-empty { border-inline-start-color: var(--border-strong); }
@@ -182,15 +182,15 @@
 }
 
 .subtask-checkbox.subtask-status-review {
-  background: linear-gradient(135deg, var(--status-warning-strong), var(--accent-color));
-  border-color: var(--status-warning-strong);
+  background: linear-gradient(135deg, var(--status-review), var(--status-review));
+  border-color: var(--status-review);
   color: var(--text-on-fill);
   animation: pulse-review 2s ease-in-out infinite;
 }
 
 .subtask-checkbox.subtask-status-in-progress {
-  background: linear-gradient(135deg, var(--status-info), var(--status-info));
-  border-color: var(--status-info);
+  background: linear-gradient(135deg, var(--status-in-progress), var(--status-in-progress));
+  border-color: var(--status-in-progress);
   color: var(--text-on-fill);
   animation: spin-in-progress 2s linear infinite;
 }
@@ -327,7 +327,7 @@
 .subtask-skipped-note {
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--border-subtle);
-  border-inline-start: var(--space-1) solid var(--status-warning);
+  border-inline-start: var(--space-1) solid var(--status-review);
   border-radius: var(--radius-sm);
   background: var(--bg-elevated);
   color: var(--text-secondary);
@@ -337,7 +337,7 @@
 }
 
 .subtask-review-note strong {
-  color: var(--text-warning);
+  color: var(--status-review);
 }
 
 .subtask-blocked-reason {

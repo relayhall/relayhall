@@ -358,6 +358,81 @@ describe('the C2 migration holds the next free forward slot', () => {
         '169_notification_action_seen.sql',
         // Owner ruling E462 S4b: the per-Task verification mode `none`.
         '170_task_verification_none.sql',
+        // Owner ruling E492 (Budgets, slice H1): the core hold switch per connector.
+        '171_connector_holds.sql',
+        // Owner ruling E492 (Budgets, slice H2): the hold Connector enrolment and the quota history.
+        '173_connector_hold_enrolments.sql',
+        // CLI step-up design (E560) slice CS-1 - reserved slot 174 (171-173 are held for
+        // parallel lanes; RESERVED is the authority on the gap): cli_handoffs, the step-up
+        // hand-off binding, the requester flag and the audit columns.
+        '174_cli_handoffs.sql',
+        // D1-d (E500): the per-Service pinned trust dial, the next slot after 174.
+        '175_knowledge_endpoint_trust.sql',
+        // KA-2 (E612): two knowledge-source change targets widen 158's vocabulary, the next slot after 175.
+        '176_knowledge_source_change_targets.sql',
+        // KA-4 part C (E629, E635): the fulfilled state of a request for a new source, the next slot after 176.
+        '177_knowledge_source_request_notice.sql',
+        // RM-1 (E538): the knowledge repository records, forge declarations and three change targets, the next slot after 177.
+        '178_knowledge_repositories.sql',
+        // KA-3 (E612): the configuration target widens 178's vocabulary, the next slot after 178.
+        '179_knowledge_source_configuration_target.sql',
+        // F2-MAIN S1 (card f631af29): six tranche-1 targets widen 179's vocabulary, the next slot after 179.
+        '180_main_s1_tranche1_targets.sql',
+        // Card 338ba77d (F2 · MAIN S2, E721) - reserved slot 181 (180 is held for S1; RESERVED is the authority on the gap): narrowed_scopes on principal_credentials.
+        '181_principal_credentials_narrowed_scopes.sql',
+        // F2-MAIN T2a (card 07f81357): five task/phase/report targets widen 180's vocabulary (181 reserved for S2).
+        '182_main_t2a_task_targets.sql',
+        // F2-MAIN T2b (card 2994beef): two registry targets widen 182's vocabulary.
+        '183_main_t2b_registry_targets.sql',
+        // F2-MAIN T3a (card 1fd0327e): five identity/connector targets widen 183's vocabulary.
+        '184_main_t3a_identity_targets.sql',
+        // F2-MAIN T3b (card 38f33673): six config targets widen 184's vocabulary.
+        '185_main_t3b_config_targets.sql',
+        // F2-MAIN T3c (card 58966fa8): four rest targets widen 185's vocabulary.
+        '186_main_t3c_rest_targets.sql',
+        // F2-MAIN T3d (card 4c2defde): four E716 targets widen 186's vocabulary.
+        '187_main_t3d_e716_targets.sql',
+        // Card 1f091ec8 (F2 · MAIN S5, E721) - reserved slot 188 (182-187 are held for T2a-T3d; RESERVED is the authority on the gap): oauth_main_transitions.
+        '188_oauth_main_transitions.sql',
+        // Card c1694c88 (note erase design v1.4, E794): the knowledge.note_erase target widens 187's vocabulary.
+        '189_knowledge_note_erase_target.sql',
+        // Card 7caff884 (document door section 10, DD-7): the knowledge.document_erase target widens 189's vocabulary.
+        '190_knowledge_document_erase_target.sql',
+        // Card f3322b25 (E767, ratified design E830 section 4): reserved slot 191 (190 is held for DD-7): task_report_link_unlink.
+        '191_task_report_link_unlink.sql',
+        // Card f3322b25 (E767, design 2.7): the link door's retry contract restates the two retry CHECKs.
+        '192_task_report_link_idempotency.sql',
+        // Card c3853d59 (Phase reorder, E832) - reserved slot 193 (190, 191 and 192 are held for parallel lanes;
+        // RESERVED is the authority on the gap): the retry contract's closed operation set gains phase.reorder.
+        '193_phase_reorder_retry.sql',
+        // Card 62fc7bef (task-activity contract v2, E864) - reserved slot 194: mcp_action_log.board_write
+        // and its partial Task-write index.
+        '194_mcp_action_log_board_write.sql',
+        // Card 83d4b807 (Group & Public knowledge saves, PAK v3 amendment v6) - reserved slot 196 (195 held in RESERVED):
+        // group_knowledge_writers, knowledge_public_group_writers, knowledge_write_proposal_targets.
+        '196_knowledge_group_and_public_writes.sql',
+        // Card fce79f19 (Wave 10 E950): unified object-scoped delegated roles & blueprint owner_principal_id.
+        '197_unified_object_role_grants.sql',
+        // Card 33329326 (D1 Option A2, E945): connector.object_cap target widens 190's vocabulary.
+        '198_connector_object_cap_target.sql',
+        // Card cccec258 (F8 messaging gateway border, E743/E944) - reserved slots 199 & 200:
+        '199_gateway_core_contract.sql',
+        '200_gateway_change_targets.sql',
+        // Cards dac2ca71 / 5854f0d6 (telemetry design v3, E961) - reserved slot 201 (199 and 200 are held in RESERVED for F8):
+        // session_task_links.
+        '201_task_session_telemetry.sql',
+        // Card 2bc7b303 (keyed bulk archive retry, E960 item 3) - reserved slot 203 (199-202 are held for parallel
+        // lanes; RESERVED is the authority on the gap): the retry contract's closed operation set gains task.bulk.archive.
+        // CodeMap v2 RM-1b (card 9c73ea38, E961(b)) - reserved slot 202, integrated after 203: the CQ2/CQ3 core contract.
+        '202_codemap_cq2_cq3_contract.sql',
+        '203_task_bulk_archive_retry.sql',
+        '204_step_up_token_provenance.sql',
+        // Card 94e78d19 (One Administration area, slice ADM-S3, design Q-B A) - reserved slot 205 (202 and 204 are
+        // held for parallel lanes; RESERVED is the authority on the gap): access_surfaces menu_path and label data only.
+        '205_admin_area_menu_paths.sql',
+        // Card a4ee4a62 (amendment E1006, Part 2) - reserved slot 206: the reports.visibility default and the
+        // trigger production carries; no row is rewritten.
+        '206_private_report_defaults.sql',
       ]);
     // A forward migration is executed, never stamped: an entry in either
     // manifest would silently skip the whole C2 schema on a fresh install.

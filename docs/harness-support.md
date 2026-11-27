@@ -28,7 +28,7 @@ Quoted verbatim from the governing strategy, so this page cannot soften them:
 | Return a Report | yes | yes | yes |
 | Woken by the board | yes — work delivery to a registered Connector | no — a human drives it | yes — work delivery to a registered Connector |
 | Shell of its own | yes | no | the automation's own runtime |
-| **Available today** | **yes** | **yes — the OAuth 2.1 authorization server is released: authorization_code grant, S256 PKCE required, client identity by Client ID Metadata Document** | **yes** |
+| **Available today** | **yes** | **yes — the OAuth 2.1 authorization server is released: authorization_code + urn:ietf:params:oauth:grant-type:token-exchange grant, S256 PKCE required, client identity by Client ID Metadata Document** | **yes** |
 
 ## What makes each row true
 
@@ -119,7 +119,9 @@ on every reconnect and every five minutes, and decides locally what to do with
 each wake: an `implement` wake (and a `verify` wake when the connector is the
 Task's service Verifier) becomes an unattended run under a freshly minted,
 task-bounded Agent that is revoked when the run ends; a `stuck` wake only
-notifies. Details in
+notifies. Each run's model, token counts, estimated cost (Claude Code only) and
+run time reach the board as telemetry posted by that Agent, read from the
+harness's own JSON output (numbers and ids only). Details in
 [connector-onboarding.md](connector-onboarding.md#the-ring-wake-catch-up-and-runs).
 
 | Harness | Unattended run | Isolation of the run's MCP configuration | Notify a person | Live-session injection |
@@ -131,6 +133,15 @@ notifies. Details in
 The Codex desktop app itself is never driven. No harness documents a way for an
 outside process to add a turn to an open interactive session, so a person who
 works interactively is notified instead.
+
+## Telemetry reporting: ChatGPT desktop and web
+
+ChatGPT desktop and web cannot report telemetry (model, tokens, effort, cost,
+or session lifecycle) to RelayHall. What would be needed:
+
+1. An OpenTelemetry (or equivalent structured usage) export surface from the ChatGPT client pointing at a local RelayHall Connector relay or board ingress.
+2. A client-exposed local transcript, hook, or API carrying per-turn model, token, and session identifiers without scraping private UI state.
+3. Explicit per-session attribution (a RelayHall Connector credential or OAuth session correlation) linking exported telemetry to the signed-in Principal.
 
 ## The rule under all three rows
 

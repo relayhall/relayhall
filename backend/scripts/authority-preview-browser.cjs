@@ -42,7 +42,7 @@ const { apiErrorHandler } = require('../dist/utils/apiErrors');
   app.use('/auth',require('../dist/routes/auth').default);
   app.use('/config',require('../dist/routes/config').default);
   app.get('/fixture-login', (_req,res) => { res.cookie(SESSION_COOKIE_NAME,session.token,{httpOnly:true,sameSite:'lax',secure:false,path:'/'});
-    res.send('<a href="http://127.0.0.1:55441/dashboard-dev/settings/access-manager">Open disposable Access manager</a>'); });
+    res.send('<a href="http://127.0.0.1:55441/dashboard-dev/admin/access-review">Open disposable Access review</a>'); });
   registerProtectedRoutes((mount,...handlers) => app.use(mount,authMiddleware,sharedAuthorizationMiddleware,...handlers)); app.use(apiErrorHandler);
   const receipt = {root,connector:conn,credentialId:issued.credentialId,historyIds,foreignCredentialId:foreign.credentialId,task,port:55440};
   fs.writeFileSync('p2d-browser-fixture.json',JSON.stringify(receipt,null,2));

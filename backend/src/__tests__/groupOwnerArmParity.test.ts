@@ -98,7 +98,7 @@ describe('T - the tier is chosen from the action', () => {
 
   it('renders the arm only for the Group-ownable types', () => {
     // Card d67e6990 (AZ-A12 build 4, M-c): the Skill owner column joined the four.
-    expect([...GROUP_OWNABLE_TYPES].sort()).toEqual(['phase', 'project', 'report', 'skill', 'task']);
+    expect([...GROUP_OWNABLE_TYPES].sort()).toEqual(['blueprint', 'phase', 'project', 'report', 'skill', 'task']);
     for (const type of SHAPED_TYPES) {
       const rendered = authorizationService.sqlCondition(account, 'read', shape(type), 1).sql.includes(FRAGMENT_MARK);
       expect([type, rendered]).toEqual([type, GROUP_OWNABLE_TYPES.includes(type)]);

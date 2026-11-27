@@ -3,10 +3,17 @@
  * the bounded asset store (RH-DESIGN.6 §5.1/§7).
  */
 import { createHash } from 'crypto';
-import { PoolClient } from 'pg';
+import { Pool, PoolClient } from 'pg';
 import { pool } from '../db/connection';
 import { canonicalAccent, BuiltInTheme, BUILT_IN_THEMES } from './pluginTheme';
 import { AssetRejected, inspectAsset } from '../utils/imageSafety';
+import { AuditActor, auditService } from './AuditService';
+
+export interface AppearanceTransactionContext {
+  client: PoolClient;
+  actor: AuditActor;
+  ledger: Record<string, unknown>;
+}
 
 export type AssetKind = 'logo' | 'favicon' | 'mark';
 export const ASSET_KINDS: AssetKind[] = ['logo', 'favicon', 'mark'];
@@ -351,10 +358,10 @@ function rowToVersion(row: any): AppearanceVersion {
 export class AppearanceService {
   private pool = pool;
 
-  async get(): Promise<AppearanceView> {
+  async get(queryable: Pick<Pool, 'query'> | PoolClient = this.pool): Promise<AppearanceView> {
     const [appearanceResult, assetResult] = await Promise.all([
-      this.pool.query('SELECT * FROM appearances WHERE singleton = TRUE LIMIT 1'),
-      this.pool.query('SELECT * FROM appearance_assets WHERE active ORDER BY kind'),
+      queryable.query('SELECT * FROM appearances WHERE singleton = TRUE LIMIT 1'),
+      queryable.query('SELECT * FROM appearance_assets WHERE active ORDER BY kind'),
     ]);
     const row = appearanceResult.rows[0];
     const overrides = rowToOverrides(row);
@@ -391,16 +398,55 @@ export class AppearanceService {
     }
   }
 
-  async save(input: unknown, updatedBy: string | null): Promise<{ appearance: AppearanceView; version: AppearanceVersion }> {
+  async save(
+    input: unknown,
+    updatedBy: string | null,
+    within?: AppearanceTransactionContext,
+  ): Promise<{ appearance: AppearanceView; version: AppearanceVersion }> {
     const overrides = parseAppearanceOverrides(input);
-    return this.writeVersion('save', overrides, updatedBy);
+    const res = await this.writeVersion('save', overrides, updatedBy, undefined, within);
+    if (within) {
+      await auditService.record(
+        {
+          action: 'appearance.save',
+          actor: within.actor,
+          resourceType: 'appearance',
+          resourceId: 'singleton',
+          outcome: 'success',
+          metadata: { versionNo: res.version.versionNo, ...within.ledger },
+        },
+        within.client,
+      );
+    }
+    return res;
   }
 
-  async reset(updatedBy: string | null): Promise<{ appearance: AppearanceView; version: AppearanceVersion }> {
-    return this.writeVersion('reset', { ...EMPTY_OVERRIDES, links: [] }, updatedBy, {});
+  async reset(
+    updatedBy: string | null,
+    within?: AppearanceTransactionContext,
+  ): Promise<{ appearance: AppearanceView; version: AppearanceVersion }> {
+    const res = await this.writeVersion('reset', { ...EMPTY_OVERRIDES, links: [] }, updatedBy, {}, within);
+    if (within) {
+      await auditService.record(
+        {
+          action: 'appearance.reset',
+          actor: within.actor,
+          resourceType: 'appearance',
+          resourceId: 'singleton',
+          outcome: 'success',
+          metadata: { versionNo: res.version.versionNo, ...within.ledger },
+        },
+        within.client,
+      );
+    }
+    return res;
   }
 
-  async revert(versionNo: number, updatedBy: string | null): Promise<{ appearance: AppearanceView; version: AppearanceVersion }> {
+  async revert(
+    versionNo: number,
+    updatedBy: string | null,
+    within?: AppearanceTransactionContext,
+  ): Promise<{ appearance: AppearanceView; version: AppearanceVersion }> {
     if (!Number.isSafeInteger(versionNo) || versionNo < 1) {
       throw new AppearanceValidationError('INVALID_VERSION', 'version number must be a positive integer');
     }
@@ -409,9 +455,9 @@ export class AppearanceService {
     if (versionNo > 2147483647) {
       throw new AppearanceValidationError('INVALID_VERSION', 'version number must be a positive integer up to 2147483647');
     }
-    const client = await this.pool.connect();
+    const client = within ? within.client : await this.pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       await this.lock(client);
       const found = await client.query(
         'SELECT * FROM appearance_versions WHERE version_no = $1 LIMIT 1',
@@ -425,13 +471,28 @@ export class AppearanceService {
       await this.storeOverrides(client, overrides, updatedBy);
       await this.restoreAssetRefs(client, source.assetRefs);
       const appended = await this.appendVersion(client, 'revert', overrides, source.assetRefs, updatedBy);
-      await client.query('COMMIT');
-      return { appearance: await this.get(), version: appended };
+      const appearance = await this.get(client);
+      if (within) {
+        await auditService.record(
+          {
+            action: 'appearance.revert',
+            actor: within.actor,
+            resourceType: 'appearance',
+            resourceId: 'singleton',
+            outcome: 'success',
+            metadata: { revertedToVersionNo: versionNo, versionNo: appended.versionNo, ...within.ledger },
+          },
+          within.client,
+        );
+      } else {
+        await client.query('COMMIT');
+      }
+      return { appearance, version: appended };
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw error;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -448,23 +509,25 @@ export class AppearanceService {
     reason: 'save' | 'reset',
     overrides: AppearanceOverrides,
     updatedBy: string | null,
-    forcedAssetRefs?: Partial<Record<AssetKind, string>>
+    forcedAssetRefs?: Partial<Record<AssetKind, string>>,
+    within?: AppearanceTransactionContext,
   ): Promise<{ appearance: AppearanceView; version: AppearanceVersion }> {
-    const client = await this.pool.connect();
+    const client = within ? within.client : await this.pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       await this.lock(client);
       await this.storeOverrides(client, overrides, updatedBy);
       if (forcedAssetRefs) await this.restoreAssetRefs(client, forcedAssetRefs);
       const refs = forcedAssetRefs ?? await this.captureAssetRefs(client);
       const version = await this.appendVersion(client, reason, overrides, refs, updatedBy);
-      await client.query('COMMIT');
-      return { appearance: await this.get(), version };
+      const appearance = await this.get(client);
+      if (!within) await client.query('COMMIT');
+      return { appearance, version };
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw error;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -547,12 +610,17 @@ export class AppearanceService {
     return rowToVersion(inserted.rows[0]);
   }
 
-  async putAsset(kind: AssetKind, uploaded: Buffer, uploadedBy: string | null): Promise<StoredAsset> {
+  async putAsset(
+    kind: AssetKind,
+    uploaded: Buffer,
+    updatedBy: string | null,
+    within?: AppearanceTransactionContext,
+  ): Promise<StoredAsset> {
     const inspected = inspectAsset(uploaded, { kind });
     const sha256 = createHash('sha256').update(inspected.bytes).digest('hex');
-    const client: PoolClient = await this.pool.connect();
+    const client: PoolClient = within ? within.client : await this.pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       await client.query("SELECT pg_advisory_xact_lock(hashtext('relayhall:appearance'))");
       await client.query('UPDATE appearance_assets SET active = FALSE WHERE kind = $1 AND active', [kind]);
       const inserted = await client.query(
@@ -561,19 +629,40 @@ export class AppearanceService {
          VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8)
          RETURNING *`,
         [kind, inspected.bytes, inspected.mime, inspected.width, inspected.height,
-          inspected.bytes.length, sha256, uploadedBy]
+          inspected.bytes.length, sha256, updatedBy]
       );
       const overridesResult = await client.query('SELECT * FROM appearances WHERE singleton = TRUE LIMIT 1');
       const snapshot = rowToOverrides(overridesResult.rows[0]);
       const refs = await this.captureAssetRefs(client);
-      await this.appendVersion(client, 'save', snapshot, refs, uploadedBy);
-      await client.query('COMMIT');
-      return rowToAsset(inserted.rows[0]);
+      const version = await this.appendVersion(client, 'save', snapshot, refs, updatedBy);
+      const asset = rowToAsset(inserted.rows[0]);
+      if (within) {
+        await auditService.record(
+          {
+            action: 'appearance.asset.put',
+            actor: within.actor,
+            resourceType: 'appearance',
+            resourceId: 'singleton',
+            outcome: 'success',
+            metadata: {
+              kind,
+              assetId: asset.id,
+              sha256: asset.sha256,
+              versionNo: version.versionNo,
+              ...within.ledger,
+            },
+          },
+          within.client,
+        );
+      } else {
+        await client.query('COMMIT');
+      }
+      return asset;
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw error;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 

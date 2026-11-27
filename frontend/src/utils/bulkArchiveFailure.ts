@@ -34,6 +34,35 @@ export function bulkArchiveOutcome(id: string, result: { archived?: unknown; cod
 export function copyBulkArchiveOutcomes(outcomes: BulkArchiveOutcome[]): string {
   return outcomes.map(row => `${row.id}\t${bulkArchiveOutcomeLabel(row)}\t${row.code}\t${row.references.join(', ')}`).join('\n');
 }
+/** Card 2bc7b303 (E960 item 3): one retry token per batch; the board keeps the
+ * per-Task answer under it, so a same-key retry archives only what is left. */
+export function bulkArchiveRetryKey(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? `dashboard-bulk-archive-${crypto.randomUUID()}`
+    : `dashboard-bulk-archive-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+const RETRYABLE = new Set(['ERROR', 'ASSIGNMENT_REFERENCE_BUSY', 'TASK_REVIEW_EVIDENCE_BUSY']);
+/** A batch answer worth one same-key retry: a Task failed for a passing reason. */
+export function bulkArchiveShouldRetry(data: unknown): boolean {
+  const results = data && typeof data === 'object' ? (data as { results?: unknown }).results : undefined;
+  return Array.isArray(results) && results.some(row => row !== null && typeof row === 'object'
+    && (row as { archived?: unknown }).archived !== true && RETRYABLE.has(String((row as { code?: unknown }).code)));
+}
+/** The expected-vs-actual read-back of one batch answer, as display lines (E537). */
+export function bulkArchiveDriftLines(data: unknown): string[] {
+  const readBack = data && typeof data === 'object' ? (data as { readBack?: unknown }).readBack : undefined;
+  if (!readBack || typeof readBack !== 'object') return [];
+  if ((readBack as { unavailable?: unknown }).unavailable === true) return ['Read-back unavailable: re-read these tasks'];
+  const drift = (readBack as { drift?: unknown }).drift;
+  if (!Array.isArray(drift)) return [];
+  const text = (value: unknown) => (typeof value === 'string' ? value : value === null ? 'none' : '?');
+  return drift.filter(row => row !== null && typeof row === 'object').map(row => {
+    const r = row as { id?: unknown; field?: unknown; expected?: unknown; actual?: unknown };
+    const id = bulkArchiveReference(r.id) ?? 'unknown task';
+    const field = ['status', 'phaseId', 'updatedAt', 'history'].includes(String(r.field)) ? String(r.field) : 'field';
+    return `${id} ${field}: expected ${text(r.expected)}, found ${text(r.actual)}`;
+  });
+}
 export function bulkArchiveOutcomeLabel(row: BulkArchiveOutcome): string {
   return !row.confirmed ? 'Outcome not confirmed' : row.archived ? (row.code === 'ALREADY_ARCHIVED' ? 'Already archived' : 'Archived') : 'Not archived';
 }

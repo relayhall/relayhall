@@ -102,6 +102,9 @@ export interface WebhookSubscriptionRow {
 export const WEBHOOK_EVENTS = [
   'task.created', 'task.updated', 'task.deleted', 'task.archived',
   'task.ready', 'task.stuck', 'task.review_requested', 'task.acl_changed',
+  // Card f3322b25 (E767): a Report linked to or unlinked from a Task. The
+  // payload names the Task only, never the Report.
+  'task.report_linked', 'task.report_unlinked',
   'phase.created', 'phase.updated', 'phase.deleted', 'phase.acl_changed',
   'project.updated', 'project.acl_changed',
   'report.created', 'report.updated', 'report.deleted', 'report.acl_changed',

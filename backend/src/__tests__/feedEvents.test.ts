@@ -428,9 +428,54 @@ describe('emission coverage — every write path announces itself (round 1, F2/F
     expect(svc('SkillManager.ts')).toContain('globallyVisible: current.rows[0].is_global === true');
   });
 
-  test('PhaseService: setRestrictedAccess emits the content-free ACL change (round 1, F5)', () => {
+  test('PhaseService: setRestrictedAccess emits the content-free ACL change with non-null actorHandle (round 1, F5)', async () => {
     const src = svc('PhaseService.ts');
     expect(body(src, 'async setRestrictedAccess(', 'async archive(')).toContain("name: 'phase.acl_changed'");
+
+    const { pool } = require('../db/connection');
+    const { phaseService } = require('../services/PhaseService');
+    const PHASE_ID = '22222222-2222-4222-8222-222222222222';
+    const REV = '33333333-3333-4333-8333-333333333333';
+    const PROJ = '44444444-4444-4444-8444-444444444444';
+    const ACTOR = '55555555-5555-4555-8555-555555555555';
+    const phaseRow = {
+      id: PHASE_ID, project_id: PROJ, name: 'P', goal: null, description: null, status: 'in-progress',
+      position: 0, restricted_access: false, default_verifier_principal_id: null, revision: REV,
+      created_at: '2026-08-21T12:00:00.000Z', updated_at: '2026-08-21T12:00:00.000Z',
+    };
+    const fakeClient = {
+      query: jest.fn(async (text: string, _params?: unknown[]) => {
+        void _params;
+        if (text.includes('SELECT * FROM phases WHERE id = $1 FOR UPDATE')) return { rows: [phaseRow] };
+        if (text.includes('SELECT id, status FROM projects WHERE id = $1 FOR UPDATE')) return { rows: [{ id: PROJ, status: 'active' }] };
+        if (text.includes('UPDATE phases SET restricted_access')) return { rows: [{ ...phaseRow, restricted_access: true }] };
+        return { rows: [] };
+      }),
+      release: jest.fn(),
+    };
+    const prevConnect = pool.connect;
+    pool.connect = jest.fn(async () => fakeClient);
+    try {
+      await phaseService.setRestrictedAccess(PHASE_ID, {
+        revision: REV,
+        restricted: true,
+        reason: 'unit check actorHandle',
+        actorPrincipalId: ACTOR,
+        actorHandle: 'phase-actor',
+      });
+      const emits = fakeClient.query.mock.calls
+        .filter((c) => String(c[0]).includes('INSERT INTO feed_events'))
+        .map((c) => c[1] ?? []);
+      const aclEmit = emits.find((params) => params[0] === 'phase.acl_changed');
+      const updEmit = emits.find((params) => params[0] === 'phase.updated');
+      expect(aclEmit?.[3]).toBe(ACTOR);
+      expect(aclEmit?.[4]).toBe('phase-actor');
+      expect(updEmit?.[3]).toBe(ACTOR);
+      expect(updEmit?.[4]).toBe('phase-actor');
+    } finally {
+      if (prevConnect === undefined) delete pool.connect;
+      else pool.connect = prevConnect;
+    }
   });
 
   test('GrantService: both ACL transitions record the affected grantee (round 2, F3)', () => {
@@ -564,6 +609,8 @@ describe('emission rides the mutating transaction (round 2, F2 — behavioral)',
         statements.push(text);
         if (/INSERT INTO reports/.test(text)) return { rows: [{ id: R1 }], rowCount: 1 };
         if (/FROM principals/.test(text)) return { rows: [{ id: PRINCIPAL }] };
+        // Card f3322b25 (E767, W6): the linkable-read check reads the Report's author; this caller wrote it.
+        if (/AS author FROM reports/.test(text)) return { rows: [{ author: PRINCIPAL }], rowCount: 1 };
         if (/UPDATE reports/.test(text)) return { rows: [{ id: R1, project_id: null, author_actor_id: null }], rowCount: 1 };
         return { rows: [], rowCount: 1 };
       }),

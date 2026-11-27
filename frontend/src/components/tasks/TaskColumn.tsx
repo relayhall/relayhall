@@ -1,4 +1,5 @@
-import type { TaskActivity } from '../../hooks/useTaskActivity';
+import type { TaskAgentWrite } from '../../hooks/useTaskAgentWrites';
+import type { TaskSessionActivity } from '../../hooks/useTaskSessionActivity';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, ArchiveRestore, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Handshake, Inbox, Lightbulb, LoaderCircle, PartyPopper, Plus, Search, Zap } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
@@ -46,7 +47,10 @@ interface TaskColumnProps {
   rovingTaskId?: string | null;
   onOpenerFocus?: (taskId: string) => void;
   onTagClick?: (tag: string) => void;
-  taskActivity?: Map<string, TaskActivity>;
+  /** Agent writes (contract v2) by lower-case Task id, read once for the board. */
+  agentWrites?: Map<string, TaskAgentWrite>;
+  /** Linked agent sessions (telemetry design v3 section 4.3) by lower-case Task id, read once for the board. */
+  sessionActivity?: Map<string, TaskSessionActivity>;
   deepLinkTaskId?: string | null;
   onDeepLinkHandled?: () => void;
   onRestoreArchived?: (taskId: string) => void;
@@ -81,7 +85,8 @@ export const TaskColumn: React.FC<TaskColumnProps> = ({
   rovingTaskId,
   onOpenerFocus,
   onTagClick,
-  taskActivity,
+  agentWrites,
+  sessionActivity,
   deepLinkTaskId,
   onDeepLinkHandled,
   onRestoreArchived,
@@ -249,7 +254,8 @@ export const TaskColumn: React.FC<TaskColumnProps> = ({
                     openerTabbable={rovingTaskId == null || rovingTaskId === task.id}
                     onOpenerFocus={onOpenerFocus}
                     onTagClick={onTagClick}
-                    taskActivity={taskActivity?.get(task.id.toLowerCase())}
+                    agentWrite={agentWrites?.get(task.id.toLowerCase())}
+                    sessionActivity={sessionActivity?.get(task.id.toLowerCase())}
                     deepLinkTaskId={deepLinkTaskId}
                     onDeepLinkHandled={onDeepLinkHandled}
                     principalsById={principalsById}

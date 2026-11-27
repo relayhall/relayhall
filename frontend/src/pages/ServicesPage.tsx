@@ -1,9 +1,10 @@
 import { Server } from 'lucide-react';
 import { KnowledgeSourceRegistrationPanel } from '../components/services/KnowledgeSourceRegistrationPanel';
+import { GatewayBorderPanel } from '../components/services/GatewayBorderPanel';
 import './AdministrationPages.css';
 
 /**
- * SETTINGS > SERVICES (card 08792425, member N6; the default-store design's
+ * ADMINISTRATION > SERVICES (card 08792425, member N6; the default-store design's
  * choice C7). Where an administrator registers a knowledge source from the
  * bundle its installer printed, hands the return bundle back, and sees what
  * the operator still has to do on the core host. The board decides who may
@@ -22,6 +23,7 @@ export function ServicesPage() {
     </p>
     <div className="admin-page-panel">
       <KnowledgeSourceRegistrationPanel />
+      <GatewayBorderPanel />
     </div>
   </div>;
 }

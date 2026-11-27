@@ -13,6 +13,7 @@
  * when one rejects — is decidable without starting a listener.
  */
 import type { TelemetryQuarantineAlarmSignal } from '../services/TelemetryQuarantineService';
+import { telemetryExportConfig } from './telemetryExportConfig';
 
 /** Just enough of `setInterval` to register with, and to fake in a test. */
 export type IntervalRegistrar = (handler: () => void, ms: number) => { unref: () => void };
@@ -33,6 +34,12 @@ export interface TelemetryScheduleDependencies {
   emitAlarm: (line: string) => void;
   /** Secret-safe failure sink; never receives the caught value's own text. */
   onFailure: (context: string, err: unknown) => void;
+  /** RH-TW1d: drain bounded outbound OTLP queue when export is enabled at boot. */
+  flushOtlpExport?: () => Promise<void>;
+  /** RH-TW1d: export drain cadence (ms). */
+  otlpExportIntervalMs?: number;
+  /** RH-TW1d: true only when RELAYHALL_TELEMETRY_EXPORT_ENABLED=true + valid URL. */
+  otlpExportActive?: boolean;
 }
 
 /** TS-9 bounds are measured in days; a failed pass simply retries. */
@@ -62,7 +69,7 @@ export function telemetryAlarmLine(signal: TelemetryQuarantineAlarmSignal): stri
 }
 
 export function telemetrySchedules(deps: TelemetryScheduleDependencies): TelemetrySchedule[] {
-  return [
+  const schedules: TelemetrySchedule[] = [
     {
       label: 'telemetry retention sweep',
       intervalMs: TELEMETRY_RETENTION_SWEEP_MS,
@@ -78,6 +85,17 @@ export function telemetrySchedules(deps: TelemetryScheduleDependencies): Telemet
       },
     },
   ];
+  const exportCfg = telemetryExportConfig();
+  const exportActive = deps.otlpExportActive ?? exportCfg.active;
+  if (exportActive && deps.flushOtlpExport) {
+    const flushOtlpExport = deps.flushOtlpExport;
+    schedules.push({
+      label: 'telemetry otlp export',
+      intervalMs: deps.otlpExportIntervalMs ?? exportCfg.intervalMs,
+      run: async () => { await flushOtlpExport(); },
+    });
+  }
+  return schedules;
 }
 
 /**

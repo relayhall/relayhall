@@ -395,16 +395,16 @@ export class HomeGroupService {
    * `GET /principals/{me|id}/home-group`: the resolved value, the raw pointer,
    * and WHY it does not resolve if it does not (design s7.2's writer table).
    */
-  async view(accountPrincipalId: string): Promise<HomeGroupView> {
+  async view(accountPrincipalId: string, queryable: Queryable = pool): Promise<HomeGroupView> {
     requirePrincipalId(accountPrincipalId);
-    const state = await readHomeGroupState(pool, accountPrincipalId, { lockForWrite: false });
+    const state = await readHomeGroupState(queryable, accountPrincipalId, { lockForWrite: false });
     const resolution = classifyHomeGroup(state);
     const pointer = state.pointerGroupId
       ? { groupId: state.pointerGroupId, source: state.source ?? 'self' } : null;
     if (!resolution.resolved) {
       return { groupId: null, groupName: null, pointer, unresolvedReason: resolution.reason };
     }
-    const named = await pool.query('SELECT name FROM groups WHERE id = $1', [resolution.groupId]);
+    const named = await queryable.query('SELECT name FROM groups WHERE id = $1', [resolution.groupId]);
     return {
       groupId: resolution.groupId,
       groupName: named.rows.length ? String(named.rows[0].name) : null,
@@ -508,6 +508,74 @@ export class HomeGroupService {
     return this.view(accountPrincipalId);
   }
 
+  /**
+   * Set the home group pointer within an existing caller transaction (used by
+   * `ChangeRequestService.decide` for `identity.home_group`).
+   */
+  async setOnClient(
+    client: Queryable,
+    accountPrincipalId: string,
+    groupId: unknown,
+    source: 'self' | 'admin',
+    actor: AuditActor,
+    options?: {
+      stepUp?: { tokenId: string; method: string };
+      decisionLedger?: Record<string, unknown>;
+    },
+  ): Promise<HomeGroupView> {
+    requirePrincipalId(accountPrincipalId);
+    if (typeof groupId !== 'string' || !UUID_PATTERN.test(groupId)) {
+      throw err(422, 'INVALID_HOME_GROUP_VALUE', 'groupId must be a full UUID', 'groupId');
+    }
+    const group = await client.query(
+      'SELECT id, featured FROM groups WHERE id = $1 FOR SHARE', [groupId]);
+    if (group.rows.length === 0) {
+      throw err(404, 'GROUP_NOT_FOUND', 'No such group', 'groupId');
+    }
+    if (group.rows[0].featured !== true) {
+      throw err(422, 'GROUP_NOT_FEATURED',
+        'a home group is chosen from the FEATURED groups; this one is not featured', 'groupId');
+    }
+    const account = await client.query(
+      'SELECT id, status FROM principals WHERE id = $1 FOR SHARE', [accountPrincipalId]);
+    if (account.rows.length === 0 || account.rows[0].status !== 'active') {
+      throw err(422, 'HOME_GROUP_ACCOUNT_INACTIVE',
+        'A home group can be set only for an active Account');
+    }
+    const member = await client.query(
+      'SELECT 1 FROM group_members WHERE group_id = $1 AND account_principal_id = $2',
+      [groupId, accountPrincipalId],
+    );
+    if (member.rows.length === 0) {
+      throw err(422, 'NOT_A_GROUP_MEMBER',
+        'a home group is one the Account belongs to; this Account is not a member of it', 'groupId');
+    }
+    await client.query(
+      `INSERT INTO account_home_groups (account_principal_id, group_id, source, set_by_principal_id)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (account_principal_id) DO UPDATE
+         SET group_id = EXCLUDED.group_id,
+             source = EXCLUDED.source,
+             set_by_principal_id = EXCLUDED.set_by_principal_id,
+             set_at = now()`,
+      [accountPrincipalId, groupId, source, actor.principalId ?? null],
+    );
+    await auditService.record({
+      action: 'home_group.set',
+      actor,
+      resourceType: 'principal',
+      resourceId: accountPrincipalId,
+      metadata: {
+        accountPrincipalId,
+        groupId,
+        source,
+        ...(options?.stepUp ? { stepUp: options.stepUp } : {}),
+        ...(options?.decisionLedger ? { decisionLedger: options.decisionLedger } : {}),
+      },
+    }, client);
+    return this.view(accountPrincipalId, client);
+  }
+
   /** Clear the caller's own pointer. Clearing an absent pointer is a no-op. */
   async clear(accountPrincipalId: string, actor: AuditActor): Promise<HomeGroupView> {
     requirePrincipalId(accountPrincipalId);
@@ -561,6 +629,41 @@ export class HomeGroupService {
    * (design s7.2). This is the `identity_provider_login_groups` pattern — the
    * operator removes the dependency first, and that removal is itself audited.
    */
+  async clearPointersToGroupWithClient(
+    client: Queryable,
+    groupId: string,
+    actor: AuditActor,
+    options?: { decisionLedger?: Record<string, unknown> },
+  ): Promise<{ cleared: number }> {
+    if (!UUID_PATTERN.test(groupId)) {
+      throw err(400, 'INVALID_GROUP_ID', 'group id must be a full UUID');
+    }
+    const exists = await client.query(
+      'SELECT 1 FROM groups WHERE id = $1 FOR UPDATE', [groupId]);
+    if (exists.rows.length === 0) throw err(404, 'GROUP_NOT_FOUND', 'No such group');
+    const cleared = await clearPointersOnClient(
+      client, actor,
+      'DELETE FROM account_home_groups WHERE group_id = $1'
+      + ' RETURNING account_principal_id, group_id, source',
+      [groupId], 'group.home_pointer_clear',
+      options?.decisionLedger,
+    );
+    if (options?.decisionLedger) {
+      await auditService.record({
+        action: 'group.home_pointer_clear',
+        actor,
+        resourceType: 'group',
+        resourceId: groupId,
+        metadata: {
+          groupId,
+          cleared,
+          decisionLedger: options.decisionLedger,
+        },
+      }, client);
+    }
+    return { cleared };
+  }
+
   async clearPointersToGroup(groupId: string, actor: AuditActor): Promise<{ cleared: number }> {
     if (!UUID_PATTERN.test(groupId)) {
       throw err(400, 'INVALID_GROUP_ID', 'group id must be a full UUID');
@@ -572,17 +675,9 @@ export class HomeGroupService {
       // SHARE, so no pointer can be written at this Group between the delete
       // below and this transaction's commit. Without it the act could report
       // success with a pointer still standing (round-1 review finding B2).
-      const exists = await client.query(
-        'SELECT 1 FROM groups WHERE id = $1 FOR UPDATE', [groupId]);
-      if (exists.rows.length === 0) throw err(404, 'GROUP_NOT_FOUND', 'No such group');
-      const cleared = await clearPointersOnClient(
-        client, actor,
-        'DELETE FROM account_home_groups WHERE group_id = $1'
-        + ' RETURNING account_principal_id, group_id, source',
-        [groupId], 'group.home_pointer_clear',
-      );
+      const result = await this.clearPointersToGroupWithClient(client, groupId, actor);
       await client.query('COMMIT');
-      return { cleared };
+      return result;
     } catch (e) {
       await client.query('ROLLBACK').catch(() => undefined);
       throw e;
@@ -628,7 +723,12 @@ export async function clearHomePointersForPrincipals(
  * statements is exactly the row the act promised to have cleared.
  */
 async function clearPointersOnClient(
-  client: Queryable, actor: AuditActor, deleteSql: string, params: unknown[], via: string,
+  client: Queryable,
+  actor: AuditActor,
+  deleteSql: string,
+  params: unknown[],
+  via: string,
+  decisionLedger?: Record<string, unknown>,
 ): Promise<number> {
   const rows = await client.query(deleteSql, params);
   if (rows.rows.length === 0) return 0;
@@ -643,6 +743,7 @@ async function clearPointersOnClient(
         groupId: String(row.group_id),
         source: String(row.source),
         via,
+        ...(decisionLedger ? { decisionLedger } : {}),
       },
     }, client);
   }

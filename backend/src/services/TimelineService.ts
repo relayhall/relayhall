@@ -9,6 +9,10 @@
  * listed only when asked for (choice C4). Two windowed arms join it: approval
  * ledger rows (`approval_events`, login sessions only; choice C5) and skill
  * version decisions (`skill_version_events`: published, returned, retired).
+ * A third windowed arm (the Budgets design, owner ruling E492, section 3.2)
+ * lists connector hold transitions (`connector_hold_events`: set, cleared,
+ * released, expired) to the held Connector's owning Account (the chain root)
+ * and to administrators only, on its own `(occurred_at, id)` keyset.
  *
  * AUTHORIZATION IS IN THE QUERY (design section 4.5), never a post-filter, so a
  * page is never short and a row the caller may not read never yields a title.
@@ -48,19 +52,19 @@ import { pool as defaultPool } from '../db/connection';
 import type { Pool } from 'pg';
 import type { AuthorizationListScope } from './AuthorizationRepository';
 import { approvalSelfScopeCondition } from './ApprovalService';
-import { APPROVAL_ACTOR_HANDLE, myWorkTaskCondition } from './NotificationHistoryService';
+import { APPROVAL_ACTOR_HANDLE, myWorkTaskCondition, mySubtreeCte } from './NotificationHistoryService';
 import { reportVisibilitySql } from './ReportVisibility';
 import { draftVisibilitySql, type SkillViewer } from './SkillManager';
 
 /** The type filter's values, one per Timeline label. */
 export const TIMELINE_TYPES = [
   'task', 'status', 'update', 'stuck', 'review', 'report', 'phase', 'project', 'skill',
-  'skill-version', 'approval', 'access',
+  'skill-version', 'approval', 'hold', 'access',
 ] as const;
 export type TimelineType = (typeof TIMELINE_TYPES)[number];
 
 /** The feed names each feed-backed type shows: the whitelist, and nothing else. */
-export const TIMELINE_FEED_NAMES: Readonly<Record<Exclude<TimelineType, 'skill-version' | 'approval'>, readonly string[]>> = {
+export const TIMELINE_FEED_NAMES: Readonly<Record<Exclude<TimelineType, 'skill-version' | 'approval' | 'hold'>, readonly string[]>> = {
   task: ['task.created', 'task.archived'],
   status: ['task.updated'],
   update: ['task.updated'],
@@ -86,6 +90,7 @@ export const TIMELINE_LABELS: Readonly<Record<TimelineType, string>> = {
   skill: 'Skill',
   'skill-version': 'Skill version decided',
   approval: 'Approval',
+  hold: 'Connector hold',
   access: 'Access changed',
 };
 
@@ -193,6 +198,9 @@ export interface TimelineCursor {
   /** Capped mode (R2-N1): each windowed arm's own keyset, `[time, id]`. */
   approvalsKey: [string, string] | null;
   skillKey: [string, string] | null;
+  /** The connector-hold arm (E492): its window bound and its capped-mode keyset. */
+  usageBefore: string | null;
+  usageKey: [string, string] | null;
   capped: boolean;
 }
 
@@ -227,7 +235,7 @@ export interface TimelinePage {
   items: TimelineItem[];
   nextCursor: string | null;
   hasMore: boolean;
-  headCursor: { feed: string | null; approvals: string | null; skills: string | null };
+  headCursor: { feed: string | null; approvals: string | null; skills: string | null; usage: string | null };
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -239,6 +247,7 @@ export function encodeTimelineCursor(cursor: TimelineCursor): string {
   return Buffer.from(JSON.stringify({
     v: 1, f: cursor.feedBefore, a: cursor.approvalsBefore, s: cursor.skillBefore,
     ak: cursor.approvalsKey, sk: cursor.skillKey, c: cursor.capped,
+    u: cursor.usageBefore, uk: cursor.usageKey,
   }), 'utf8').toString('base64url');
 }
 
@@ -258,9 +267,15 @@ export function decodeTimelineCursor(value: unknown): TimelineCursor | null | 'i
   if (raw.f !== null && !(typeof raw.f === 'string' && /^[0-9]{1,19}$/.test(raw.f))) return 'invalid';
   if (raw.a !== null && !time(raw.a)) return 'invalid';
   if (raw.s !== null && !time(raw.s)) return 'invalid';
-  const ak = key(raw.ak); const sk = key(raw.sk);
-  if (ak === 'invalid' || sk === 'invalid') return 'invalid';
-  return { feedBefore: raw.f, approvalsBefore: raw.a, skillBefore: raw.s, approvalsKey: ak, skillKey: sk, capped: raw.c };
+  // A token issued before the connector-hold arm carries no `u`: that arm starts from the top.
+  const usageBefore = raw.u === undefined ? null : raw.u;
+  if (usageBefore !== null && !time(usageBefore)) return 'invalid';
+  const ak = key(raw.ak); const sk = key(raw.sk); const uk = key(raw.uk);
+  if (ak === 'invalid' || sk === 'invalid' || uk === 'invalid') return 'invalid';
+  return {
+    feedBefore: raw.f, approvalsBefore: raw.a, skillBefore: raw.s, approvalsKey: ak, skillKey: sk, capped: raw.c,
+    usageBefore, usageKey: uk,
+  };
 }
 
 class Params {
@@ -278,11 +293,7 @@ class Params {
 }
 
 /** The `my_subtree` CTE the My-work rule and the approval actor rule read. */
-const SUBTREE_CTE = (me: string) => `WITH RECURSIVE my_subtree(id) AS (
-        SELECT id FROM principals WHERE id = ${me}::uuid
-        UNION
-        SELECT c.id FROM principals c JOIN my_subtree s ON c.parent_principal_id = s.id
-      )`;
+const SUBTREE_CTE = mySubtreeCte;
 
 function wantedTypes(query: Pick<TimelineQuery, 'types' | 'acl'>): Set<TimelineType> {
   const base: TimelineType[] = query.types.length > 0
@@ -539,6 +550,53 @@ export class TimelineService {
   }
 
   /**
+   * The connector-hold arm's statement (E492 section 3.2), windowed or
+   * keyset-capped. Only the held Connector's owning Account (a parentless
+   * viewer, `account_id` = the viewer) and administrators read it. Connector
+   * holds carry no project, so a project or phase filter leaves it out.
+   */
+  buildUsageHoldQuery(viewer: TimelineViewer, query: TimelineQuery,
+    window: { before: string | null; floor: string | null; key: [string, string] | null; limit: number | null }):
+    { sql: string; params: unknown[] } | null {
+    if (!wantedTypes(query).has('hold') || query.project || query.phase) return null;
+    const p = new Params();
+    // The viewer's id is bound only where a clause reads it (an unused parameter has no type).
+    let bound: string | null = null;
+    const me = (): string => (bound ??= p.add(viewer.principalId));
+    const reader = viewer.isAdministrator
+      ? 'TRUE'
+      : `(ue.account_id = ${me()}::uuid
+             AND EXISTS (SELECT 1 FROM principals me_p WHERE me_p.id = ${me()}::uuid AND me_p.parent_principal_id IS NULL))`;
+    const clauses: string[] = [reader];
+    if (window.before && !window.key) clauses.push(`ue.occurred_at < ${p.add(window.before)}::timestamptz`);
+    if (window.floor) clauses.push(`ue.occurred_at >= ${p.add(window.floor)}::timestamptz`);
+    if (window.key) {
+      clauses.push(`(ue.occurred_at, ue.id) < (${p.add(window.key[0])}::timestamptz, ${p.add(window.key[1])}::uuid)`);
+    }
+    if (query.person) clauses.push(`ue.actor_principal_id = ${p.add(query.person)}::uuid`);
+    if (query.since) clauses.push(`ue.occurred_at >= ${p.add(query.since)}::timestamptz`);
+    if (query.until) clauses.push(`ue.occurred_at < ${p.add(query.until)}::timestamptz`);
+    if (query.scope === 'mine') {
+      clauses.push(`(ue.account_id = ${me()}::uuid OR ue.actor_principal_id = ${me()}::uuid)`);
+    }
+    if (query.q && !timelineLabelMatches(query.q).has('hold')) {
+      const pattern = p.add(timelineSearchPattern(query.q));
+      clauses.push(`(${ilike('connector_principal.handle', pattern)} OR ${ilike('ue.reason_code', pattern)})`);
+    }
+    const limit = window.limit === null ? '' : `LIMIT ${p.add(window.limit)}`;
+    const sql = `SELECT ue.id::text AS id, ${utcText('ue.occurred_at')} AS at, ue.event, ue.reason_code,
+             ue.hold_id::text AS hold_id, ue.connector_id::text AS connector_id,
+             connector_principal.handle AS connector_handle, hold_actor.handle AS actor_handle
+        FROM connector_hold_events ue
+        LEFT JOIN principals connector_principal ON connector_principal.id = ue.connector_id
+        LEFT JOIN principals hold_actor ON hold_actor.id = ue.actor_principal_id
+       WHERE ${clauses.join('\n         AND ')}
+       ORDER BY ue.occurred_at DESC, ue.id DESC
+       ${limit}`;
+    return { sql, params: p.values };
+  }
+
+  /**
    * Run `work` inside the Timeline's transaction on one pooled client:
    * read-only for a page, read-write for the last-seen mark. The settings are
    * `SET LOCAL`, so they end with the transaction.
@@ -580,6 +638,7 @@ export class TimelineService {
 
     let approvalRows: any[];
     let skillRows: any[];
+    let usageRows: any[];
     let next: TimelineCursor | null;
     if (feedPage.length > 0) {
       // Windowed mode: floorN = LEAST(before, the oldest feed row here), or
@@ -591,6 +650,7 @@ export class TimelineService {
       };
       const approvalsFloor = floorOf(token?.approvalsBefore ?? null);
       const skillFloor = floorOf(token?.skillBefore ?? null);
+      const usageFloor = floorOf(token?.usageBefore ?? null);
       // Each window reads at most a page (plus one to know it was cut): a
       // window spanning months of sparse feed rows never returns an unbounded
       // number of rows. A cut window continues below its last row on the next
@@ -599,6 +659,8 @@ export class TimelineService {
         { before: token?.approvalsBefore ?? null, floor: approvalsFloor, key: token?.approvalsKey ?? null, limit: limit + 1 }));
       const skills = await run(this.buildSkillVersionQuery(viewer, query,
         { before: token?.skillBefore ?? null, floor: skillFloor, key: token?.skillKey ?? null, limit: limit + 1 }));
+      const usage = await run(this.buildUsageHoldQuery(viewer, query,
+        { before: token?.usageBefore ?? null, floor: usageFloor, key: token?.usageKey ?? null, limit: limit + 1 }));
       approvalRows = approvals.slice(0, limit);
       skillRows = skills.slice(0, limit);
       const carry = (rows: any[], cut: boolean, floor: string | null): { before: string | null; key: [string, string] | null } => {
@@ -609,14 +671,18 @@ export class TimelineService {
         // A floor of -infinity (the feed is done) leaves nothing below: the arm is spent.
         return floor === null ? { before: null, key: SPENT_KEY } : { before: floor, key: null };
       };
+      usageRows = usage.slice(0, limit);
       const approvalsCut = approvals.length > limit;
       const skillCut = skills.length > limit;
       const nextApprovals = carry(approvalRows, approvalsCut, approvalsFloor);
       const nextSkills = carry(skillRows, skillCut, skillFloor);
-      next = feedHasMore || approvalsCut || skillCut ? {
+      const usageCut = usage.length > limit;
+      const nextUsage = carry(usageRows, usageCut, usageFloor);
+      next = feedHasMore || approvalsCut || skillCut || usageCut ? {
         feedBefore: String(feedPage[feedPage.length - 1].cursor),
         approvalsBefore: nextApprovals.before, skillBefore: nextSkills.before,
         approvalsKey: nextApprovals.key, skillKey: nextSkills.key,
+        usageBefore: nextUsage.before, usageKey: nextUsage.key,
         // The feed is done but a window was cut: page on in capped mode.
         capped: !feedHasMore,
       } : null;
@@ -628,15 +694,22 @@ export class TimelineService {
       const skills = await run(this.buildSkillVersionQuery(viewer, query, {
         before: token?.skillBefore ?? null, floor: null, key: token?.skillKey ?? null, limit: limit + 1,
       }));
+      const usage = await run(this.buildUsageHoldQuery(viewer, query, {
+        before: token?.usageBefore ?? null, floor: null, key: token?.usageKey ?? null, limit: limit + 1,
+      }));
       approvalRows = approvals.slice(0, limit);
       skillRows = skills.slice(0, limit);
+      usageRows = usage.slice(0, limit);
       const approvalsMore = approvals.length > limit;
       const skillMore = skills.length > limit;
+      const usageMore = usage.length > limit;
       const last = (rows: any[], fallback: [string, string] | null): [string, string] | null =>
         rows.length > 0 ? [String(rows[rows.length - 1].at), String(rows[rows.length - 1].id)] : fallback;
-      next = approvalsMore || skillMore ? {
+      next = approvalsMore || skillMore || usageMore ? {
         feedBefore: token?.feedBefore ?? null,
         approvalsBefore: token?.approvalsBefore ?? null, skillBefore: token?.skillBefore ?? null,
+        usageBefore: token?.usageBefore ?? null,
+        usageKey: usageMore ? last(usageRows, null) : SPENT_KEY,
         // An arm with no more rows keeps a keyset below everything it has.
         approvalsKey: approvalsMore ? last(approvalRows, null) : SPENT_KEY,
         skillKey: skillMore ? last(skillRows, null) : SPENT_KEY,
@@ -645,6 +718,7 @@ export class TimelineService {
     }
 
     const items = await this.describe(db, viewer, feedPage, approvalRows, skillRows);
+    if (usageRows.length > 0) mergeUsageHoldItems(items, usageRows);
     return {
       items,
       hasMore: next !== null,
@@ -665,6 +739,7 @@ export class TimelineService {
       feed: await first(this.buildFeedQuery(viewer, query, { before: null, limit: 1 }), 'cursor'),
       approvals: await first(this.buildApprovalQuery(viewer, query, top), 'at'),
       skills: await first(this.buildSkillVersionQuery(viewer, query, top), 'at'),
+      usage: await first(this.buildUsageHoldQuery(viewer, query, top), 'at'),
     };
   }
 
@@ -791,6 +866,24 @@ export class TimelineService {
       'SELECT feed_cursor::text AS feed_cursor FROM notification_read_marks WHERE principal_id = $1::uuid', [principalId]);
     return result.rows[0] ? String(result.rows[0].feed_cursor) : null;
   }
+}
+
+/**
+ * The connector-hold arm's rows as items (E492), merged into a described page
+ * in time order. The sort is stable, so rows of the other sources keep the
+ * order `describe` gave them, and a hold row at the same instant follows them.
+ */
+function mergeUsageHoldItems(items: TimelineItem[], rows: any[]): void {
+  for (const row of rows) {
+    items.push({
+      key: `hold-event:${row.id}`, at: String(row.at), kind: 'hold', label: TIMELINE_LABELS.hold,
+      object: { type: 'connector', id: String(row.connector_id), title: row.connector_handle ?? null },
+      project: null,
+      actor: { handle: row.actor_handle ?? null },
+      detail: { event: row.event, reasonCode: row.reason_code, holdId: row.hold_id },
+    });
+  }
+  items.sort((x, y) => (x.at === y.at ? 0 : (x.at < y.at ? 1 : -1)));
 }
 
 function feedKind(row: any): TimelineType {

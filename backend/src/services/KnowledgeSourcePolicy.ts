@@ -533,7 +533,7 @@ export interface KnowledgeDescriptorBlock {
   compartment_mode?: string;
   categories?: string[];
   /** RB-11 Governor v0: the declared write surface (`serviceDescriptor.ts`). */
-  write?: { protocol_version: number; kinds: string[] };
+  write?: { protocol_version: number; kinds: string[]; door_revision?: number; document?: { maxBytes: number; mediaTypes: string[]; digestion: { ocr: boolean; captions: boolean; layout: 'docling' | 'text' } } };
 }
 
 /**
@@ -606,6 +606,11 @@ export function isKnowledgeWriteCapable(
 ): boolean {
   if (service.slug === KNOWLEDGE_BOARD_SOURCE_SLUG) return false;
   if (!isKnowledgeCapable(service, descriptorBlock)) return false;
+  const kinds = descriptorBlock?.write?.kinds;
+  const validKinds =
+    Array.isArray(kinds)
+    && kinds[0] === 'note'
+    && (kinds.length === 1 || (kinds.length === 2 && kinds[1] === 'document' && descriptorBlock?.write?.document !== undefined));
   return (
     typeof service.knowledgeWriteEndpoint === 'string'
     && service.knowledgeWriteEndpoint.length > 0
@@ -613,8 +618,64 @@ export function isKnowledgeWriteCapable(
     && descriptorBlock?.protocol_version === 2
     && descriptorBlock.compartment_mode === 'dynamic-opaque'
     && descriptorBlock.write?.protocol_version === 1
-    && Array.isArray(descriptorBlock.write.kinds)
-    && descriptorBlock.write.kinds.length === 1
-    && descriptorBlock.write.kinds[0] === 'note'
+    && validKinds
   );
+}
+
+/**
+ * DD-5 (§12.1): whether a knowledge source is configured to accept document
+ * writes (kinds: ['note', 'document'] with a validated document block).
+ */
+export function isKnowledgeDocumentWriteCapable(
+  service: KnowledgeWriteOwnerPlane,
+  descriptorBlock: KnowledgeDescriptorBlock | null | undefined,
+): boolean {
+  if (!isKnowledgeWriteCapable(service, descriptorBlock)) return false;
+  const write = descriptorBlock?.write;
+  return (
+    write !== undefined
+    && Array.isArray(write.kinds)
+    && write.kinds.length === 2
+    && write.kinds[0] === 'note'
+    && write.kinds[1] === 'document'
+    && write.document !== undefined
+  );
+}
+
+/**
+ * NM D-2 (E499 (2), notes design v1.2 §4.1): whether a write source's CURRENT
+ * descriptor declares the D-2 write door (`write.door_revision: 2`). Stated
+ * once: the write arm evaluator stamps it on the evaluation, and the signer
+ * (the `via` claim) and the executor (caps and D-2 fields) read it from there.
+ * A source that does not declare it is spoken to as before D-2, so whichever
+ * of core and source is deployed first, no request exceeds what the other side
+ * (and the source's gateway) accepts and no answer carries a code the core
+ * cannot read.
+ */
+export function speaksKnowledgeWriteDoorD2(descriptorBlock: KnowledgeDescriptorBlock | null | undefined): boolean {
+  return descriptorBlock?.write?.door_revision === 2;
+}
+
+/**
+ * S1 (§6, §3.7, m28): whether a Service row is a knowledge source for
+ * `knowledge.source_retire` vs `service.lifecycle`:
+ * - the reserved `board` pseudo-source (`slug === 'board'`);
+ * - any row with a configured `knowledgeQueryEndpoint` (`knowledge_query_endpoint`); or
+ * - any row backed by a `knowledge-source registration` row (`hasKnowledgeRegistration` / `registrationId`).
+ * Does NOT depend on `status !== 'retired'` (m28), so a retired knowledge
+ * source still routes to `knowledge.source_retire` for delete or descriptor-retire.
+ */
+export function isKnowledgeSourceRecord(row: {
+  slug?: string | null;
+  knowledgeQueryEndpoint?: string | null;
+  knowledge_query_endpoint?: string | null;
+  hasKnowledgeRegistration?: boolean | null;
+  registrationId?: string | null;
+}): boolean {
+  if (row.slug === KNOWLEDGE_BOARD_SOURCE_SLUG) return true;
+  const endpoint = row.knowledgeQueryEndpoint ?? row.knowledge_query_endpoint;
+  if (typeof endpoint === 'string' && endpoint.length > 0) return true;
+  if (row.hasKnowledgeRegistration === true) return true;
+  if (typeof row.registrationId === 'string' && row.registrationId.length > 0) return true;
+  return false;
 }

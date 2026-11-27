@@ -49,7 +49,7 @@ import type { PoolClient } from 'pg';
 import { RequestFaultError } from '../utils/httpErrors';
 import { auditService, type AuditActor } from './AuditService';
 import { authorizationRepository } from './AuthorizationRepository';
-import { taskAccountControl } from './AccountControlService';
+import { controllerAccount, taskAccountControl } from './AccountControlService';
 import { delegationService } from './DelegationService';
 import type { TaskActor } from './TaskHistoryService';
 import { exactVerifierGuardedSql, guardedPrincipalsSql, verifierAgentEligibleSql } from '../utils/verificationGuardSql';
@@ -106,6 +106,54 @@ export async function verifierStanding(q: Queryable, task: { id: string; verifie
   const answer = result.rows[0];
   if (answer?.exact === true) return 'exact';
   return answer?.agent === true ? 'agent' : null;
+}
+
+/**
+ * Owner ruling E762 (review fix RF-2): is `principalId` in one of this Task's
+ * implementation seats? The guard set G(Task) (executing Service, claimant,
+ * claimed Assignees, finishers, implementer Agents and their non-human
+ * chains) plus the person seats themselves: the claimant / Assignee and any
+ * principal that claimed or finished the Task, humans included.
+ */
+export async function isImplementationSeat(q: Queryable, taskId: string, principalId: string): Promise<boolean> {
+  const result = await q.query(
+    `SELECT ($2::uuid IN (SELECT g.id FROM ${guardedPrincipalsSql('$1::uuid')} g)
+            OR EXISTS (SELECT 1 FROM tasks t WHERE t.id = $1::uuid AND t.owner_principal_id = $2::uuid)
+            OR EXISTS (SELECT 1 FROM tasks t JOIN services s ON s.id = t.execution_service_id
+                        WHERE t.id = $1::uuid AND s.principal_id = $2::uuid)
+            OR EXISTS (SELECT 1 FROM task_stream_entries e WHERE e.task_id = $1::uuid
+                        AND ((e.event_type = 'task.claimed' AND lower(e.metadata->>'assigneePrincipalId') = lower($2::text))
+                          OR (e.event_type = 'handover.finish' AND e.author_principal_id = $2::uuid)))) AS seat`,
+    [taskId, principalId]);
+  return result.rows[0]?.seat === true;
+}
+
+/**
+ * Owner ruling E762: the standing a principal holds NOW to have recorded a
+ * review-evidence supersession link on this Task, decided from stored rows
+ * only (the Verifier re-checks every recorded link's writer with it, so a row
+ * written by anyone else, or before the rule, is ignored):
+ *   - `implementation-seat`: refused, whatever else it holds;
+ *   - `verifier`: the Task's exact Verifier (chain guard passing) or a
+ *     `verifier-agent` of it;
+ *   - `account-owner`: an Account, or its appointed Main, whose Account owns
+ *     the Task (the Task's own account owner, else its Project's owner);
+ *   - null: no standing.
+ */
+export async function supersessionLinkWriteBasis(q: Queryable, taskId: string, principalId: string | null | undefined):
+  Promise<'implementation-seat' | 'verifier' | 'account-owner' | null> {
+  if (!principalId) return null;
+  if (await isImplementationSeat(q, taskId, principalId)) return 'implementation-seat';
+  if (await verifierStanding(q, { id: taskId }, principalId)) return 'verifier';
+  const chain = await delegationService.resolveChain(principalId, q);
+  if (!chain.alive) return null;
+  const account = controllerAccount(chain.links);
+  if (!account) return null;
+  const owned = await q.query(
+    `SELECT 1 FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
+      WHERE t.id = $1::uuid AND COALESCE(t.account_owner_principal_id, p.owner_principal_id) = $2::uuid`,
+    [taskId, account]);
+  return owned.rows.length === 1 ? 'account-owner' : null;
 }
 
 export class VerificationModeError extends RequestFaultError {
@@ -189,7 +237,8 @@ async function assertNeverStarted(client: PoolClient, taskId: string, atCreation
  * column, one audit row and one `system` stream entry (the Timeline).
  */
 export async function recordVerificationNone(client: PoolClient, taskId: string, actor: TaskActor,
-  basis: VerificationNoneBasis, displaced: DisplacedVerifier | null, atCreation: boolean): Promise<void> {
+  basis: VerificationNoneBasis, displaced: DisplacedVerifier | null, atCreation: boolean,
+  decisionLedger?: Record<string, unknown>): Promise<void> {
   const state = await assertNeverStarted(client, taskId, atCreation);
   if (state.verificationNone) return;
   if (state.verifierPrincipalId) {
@@ -202,6 +251,7 @@ export async function recordVerificationNone(client: PoolClient, taskId: string,
   const metadata = {
     mode: 'none', change: 'set', setByPrincipalId: actor.principalId, basis, atCreation,
     displacedVerifierPrincipalId: displaced?.principalId ?? null, displacedVerifierSource: displaced?.source ?? null,
+    ...(decisionLedger ?? {}),
   };
   await auditService.record({ action: 'task.verification_none.set', actor: auditActorOf(actor),
     resourceType: 'task', resourceId: taskId, metadata }, client);
@@ -219,9 +269,9 @@ export async function recordVerificationNone(client: PoolClient, taskId: string,
  * `none` can never be set again (migration 170's CHECK).
  */
 export async function recordVerificationNoneCleared(client: PoolClient, taskId: string, actor: AuditActor,
-  verifierPrincipalId: string | null): Promise<void> {
+  verifierPrincipalId: string | null, decisionLedger?: Record<string, unknown>): Promise<void> {
   const metadata = { mode: verifierPrincipalId ? 'verifier' : 'unassigned', change: 'cleared',
-    clearedByPrincipalId: actor.principalId ?? null, verifierPrincipalId };
+    clearedByPrincipalId: actor.principalId ?? null, verifierPrincipalId, ...(decisionLedger ?? {}) };
   await auditService.record({ action: 'task.verification_none.clear', actor, resourceType: 'task', resourceId: taskId, metadata }, client);
   await client.query(
     `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, metadata, author_principal_id)

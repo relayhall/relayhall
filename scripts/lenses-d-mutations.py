@@ -16,9 +16,12 @@ disposable PostgreSQL through the production router:
   backend/src/__tests__/lensesContractLive.test.ts       (R-8-v1, A-L30, A-L53, B-L9d over real requests)
 
 --suite frontend needs no database and runs the dashboard's lens controls:
-the navigation is drawn from the SERVER's lens answer and never derived, a
-lens is necessary and never sufficient, and the two admin pages offer their
-acts to the admin lens only.
+the navigation is drawn from the SERVER's lens answer and never derived, the
+manager lens is necessary for My team, and the two admin pages offer their
+acts to the admin lens only. Since card 94e78d19 (slice ADM-S4) the sidebar
+has no admin-lens group: its ONE Administration link follows the board's
+answers and the administrator floor, and the admin lens is neither necessary
+nor sufficient for it.
 
 A mutation is RED only when the suites fail at EXACTLY its declared set of
 tests, each for an assertion (never a compile error, a timeout or a crashed
@@ -173,43 +176,50 @@ DIRECTORY_PAGE = 'frontend/src/pages/DirectoryPage.tsx'
 GROUPS_PAGE = 'frontend/src/pages/GroupsPage.tsx'
 
 # navigation.lenses.test.ts
-N_MEMBER_ABSENT = 'a member is offered no Administration group at all - absent, not empty'
-N_UNION = 'the union is shown: the admin lens ADDS sections and removes none'
-N_CONCEAL = 'a Settings page the Access-surface arm conceals is not offered, even to the admin lens'
-N_SETTINGS_ALONE = 'Settings visibility alone never offers an admin section to a member'
 N_BOTH_FIELDS = 'admin holds only when the body says so in both fields'
-# Card b5c83682 (the manager lens): F4 also offers the admin sections to a manager.
-N_MANAGER_NO_ADMIN = 'the manager lens adds My team and nothing else, and never an Administration section'
+N_MANAGER = 'a holder of a live Group role is offered My team in the main group; a member and an admin without one are not'
+N_MANAGER_ONLY = 'the manager lens adds My team and nothing else, and never an Administration section'
 # Sidebar.lenses.test.tsx
-SB_ROOT_MEMBER = 'root scopes with a member answer draw a member: the server decides, not the scope set'
-SB_FALLBACKS = [f'{label} draws the member sections and no Administration group' for label in (
-    'a refused read', 'a board without the route', 'a network failure', 'an unreadable body')]
-SB_ONE_FIELD = 'a body that claims admin in one field only draws the member sections and no Administration group'
-SB_CONCEAL = 'a Settings page the Access-surface arm conceals is not offered, even with the admin lens'
+# Card 94e78d19 (slice ADM-S4; design "One Administration area" v3, sections
+# 3.1, 5.1 rules 3, 4 and 6, and 9): the admin lens's Administration GROUP gave
+# way to ONE Administration link, offered by the Administration area's own rule
+# from the board's answers and no longer by the admin lens. The controls that
+# pinned "the admin lens offers the group, necessary and never sufficient" are
+# re-pointed at what replaced it: the link follows the board's answers and the
+# floor (Q-A C), never the lens; and the manager lens, the one lens the menu
+# still reads, is necessary for My team and read from the server.
+SB_ROOT_MEMBER_LENS = "root with a member lens answer is offered the Administration link: the board's answers decide, not the lens"
+SB_OPERATOR = "an operator, whose lens answer is a member's, is offered the Administration link"
+SB_LENS_ALONE = 'the admin lens alone offers no Administration link to a session below the floor'
+SB_FLOOR = 'a principals:read member below the floor is offered no Administration link (Q-A C)'
+SB_NO_MANAGER = 'an answer without the manager lens draws no My team'
+SB_FALLBACKS = [f'{label} draws the member sections and no My team' for label in (
+    'a refused read', 'a board without the route', 'a network failure', 'an unreadable body',
+    'a body that claims manager without the lens')]
 # DirectoryPage.test.tsx / GroupsPage.test.tsx
 D_NOT_OFFERED = 'without the admin lens the act is not offered; the rows the server answered are still shown as they are'
 G_NOT_OFFERED = 'without the admin lens the switch is not offered; the state is read-only text'
 
+ADMIN_NAVIGATION = 'frontend/src/config/adminNavigation.ts'
+LINK_RULE = 'const administrationOffered = !adminAudienceLoading && adminAreaVisible(adminAudience);\n'
+
 FRONTEND_CONTROLS = [
-    ('F1', 'derived-nothing', 'the sidebar derives the admin lens from the session\'s scopes instead of the server\'s answer',
-     [(SIDEBAR, '  const { lenses } = useMyLenses();\n',
-       '  const { lenses: served } = useMyLenses();\n'
-       "  const lenses = Array.isArray(scopes) && scopes.includes('root')\n"
-       "    ? { lenses: ['member', 'admin'] as Array<'member' | 'admin'>, admin: true } : served;\n")],
-     {SB_ROOT_MEMBER, *SB_FALLBACKS, SB_ONE_FIELD}),
-    ('F2', 'never-sufficient', 'the lens alone offers a Settings page the Access-surface arm conceals',
-     [(NAVIGATION,
-       '  if (item.settingsEntry) {\n'
-       '    const entry = settingsNavEntries.find((candidate) => candidate.id === item.settingsEntry);\n'
-       '    if (!entry || !settingsEntryVisible(entry, audience.settings)) return false;\n'
-       '  }\n', '')],
-     {N_CONCEAL, SB_CONCEAL}),
+    ('F1', 'derived-nothing', "the sidebar offers the Administration link on the admin lens instead of the board's answers",
+     [(SIDEBAR, LINK_RULE, 'const administrationOffered = !adminAudienceLoading && lenses.admin;\n')],
+     {SB_ROOT_MEMBER_LENS, SB_OPERATOR, SB_LENS_ALONE}),
+    ('F2', 'never-sufficient', 'the admin lens alone offers the Administration link to a session below the floor',
+     [(SIDEBAR, LINK_RULE, 'const administrationOffered = !adminAudienceLoading && (lenses.admin || adminAreaVisible(adminAudience));\n')],
+     {SB_LENS_ALONE}),
+    ('F2b', 'floor', 'the Administration link drops the administrator floor: a principals:read member is offered it (Q-A C)',
+     [(ADMIN_NAVIGATION, '  return adminFloor(audience) && visibleAdminGroups(audience).length > 0;\n',
+       '  return visibleAdminGroups(audience).length > 0;\n')],
+     {SB_FLOOR}),
     ('F3', 'server-answer', "the body's admin field alone is believed, without the admin lens in the list",
      [(LENS_TYPES, "  const admin = record.admin === true && lenses.includes('admin');\n", '  const admin = record.admin === true;\n')],
-     {N_BOTH_FIELDS, SB_ONE_FIELD}),
-    ('F4', 'necessary', 'the lens test is dropped: a member is offered the admin sections',
-     [(NAVIGATION, "  if ((item.lens ?? 'member') === 'admin' && !audience.lenses.admin) return false;\n", '')],
-     {N_MEMBER_ABSENT, N_UNION, N_SETTINGS_ALONE, N_MANAGER_NO_ADMIN, SB_ROOT_MEMBER, *SB_FALLBACKS, SB_ONE_FIELD}),
+     {N_BOTH_FIELDS}),
+    ('F4', 'necessary', 'the manager lens test is dropped: a member is offered My team',
+     [(NAVIGATION, "  if (item.lens === 'manager' && !audience.lenses.lenses.includes('manager')) return false;\n", '')],
+     {N_MANAGER, N_MANAGER_ONLY, SB_NO_MANAGER, *SB_FALLBACKS}),
     ('F5', 'catalog-act', 'Use this group is offered to every session, not only to the admin lens',
      [(DIRECTORY_PAGE, '                      : lenses.admin\n', '                      : true\n')],
      {D_NOT_OFFERED}),
@@ -220,7 +230,7 @@ FRONTEND_CONTROLS = [
 
 REQUIRED_CONTROLS = {
     'backend': ('B-L9d', 'A-L30', 'A-L53', 'R-14', 'R-8-v1'),
-    'frontend': ('derived-nothing', 'never-sufficient', 'server-answer', 'necessary', 'catalog-act', 'featured-act'),
+    'frontend': ('derived-nothing', 'never-sufficient', 'floor', 'server-answer', 'necessary', 'catalog-act', 'featured-act'),
 }
 IGNORED = ('.git', 'graphify-out', 'node_modules', 'dist', 'coverage', '__pycache__', '.pytest_cache')
 

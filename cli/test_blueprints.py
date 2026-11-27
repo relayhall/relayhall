@@ -206,3 +206,79 @@ def test_capture_uses_canonical_authoring_route_and_no_instantiation():
     code,out,_=invoke(['blueprint','capture','--phase','phase-one','--name','Reusable work'],api)
     assert code==0 and 'draft' in out
     assert calls==[('POST','/blueprints/capture',{'phaseId':'phase-one','name':'Reusable work'})]
+
+
+def test_validate_posts_document_and_reports_valid_and_invalid(tmp_path):
+    doc = {'schemaVersion': 'rh.blueprint/1.0', 'blueprint': {'key': 'sample'}}
+    file = tmp_path / 'bp.json'
+    file.write_text(json.dumps(doc), encoding='utf-8')
+    calls = []
+    def ok_api(method, path, body=None, **kwargs):
+        calls.append((method, path, body))
+        return {'success': True, 'valid': True}
+    code, out, err = invoke(['blueprint', 'validate', '--file', str(file)], ok_api)
+    assert code == 0 and err == '' and json.loads(out) == {'success': True, 'valid': True}
+    assert calls == [('POST', '/blueprints/validate', {'document': doc})]
+
+    def bad_api(method, path, body=None, **kwargs):
+        return {'success': True, 'valid': False, 'error': {'code': 'BLUEPRINT_DOCUMENT_REFUSED', 'field': 'tasks.3.title', 'message': 'Expected text'}}
+    code, out, err = invoke(['blueprint', 'validate', '--file', str(file)], bad_api)
+    assert code == 1 and json.loads(out)['error']['field'] == 'tasks.3.title'
+
+
+@pytest.mark.parametrize('text', ['{"a":1,"a":2}', '{"a":NaN}'])
+def test_validate_refuses_hostile_json_before_http(tmp_path, text):
+    file = tmp_path / 'bad.json'
+    file.write_text(text, encoding='utf-8')
+    api = mock.Mock()
+    code, _, _ = invoke(['blueprint', 'validate', '--file', str(file)], api)
+    assert code == 1
+    api.assert_not_called()
+
+
+def test_validate_refuses_board_error_envelope(tmp_path):
+    file = tmp_path / 'bp.json'
+    file.write_text('{"schemaVersion":"rh.blueprint/1.0"}', encoding='utf-8')
+    code, out, err = invoke(
+        ['blueprint', 'validate', '--file', str(file)],
+        lambda *a, **kw: {'success': False, 'status': 403, 'code': 'FORBIDDEN', 'error': 'Missing blueprints:write'},
+    )
+    assert code == 1 and 'FORBIDDEN' in err and out == ''
+
+
+def test_edit_patches_draft_version_and_validates_inputs(tmp_path):
+    doc = {'schemaVersion': 'rh.blueprint/1.0', 'blueprint': {'key': 'sample', 'version': 2}}
+    file = tmp_path / 'edit.json'
+    file.write_text(json.dumps(doc), encoding='utf-8')
+    calls = []
+    def api(method, path, body=None, **kwargs):
+        calls.append((method, path, body))
+        return {'success': True, 'blueprint': {'id': 'bp-1', 'version': 2, 'status': 'draft'}}
+    code, out, _ = invoke(['blueprint', 'edit', 'key/unsafe', '2', '--file', str(file)], api)
+    assert code == 0 and json.loads(out)['blueprint']['version'] == 2
+    assert calls == [('PATCH', '/blueprints/key%2Funsafe/versions/2', doc)]
+
+    bad_api = mock.Mock()
+    assert invoke(['blueprint', 'edit', 'sample', '0', '--file', str(file)], bad_api)[0] == 1
+    bad_api.assert_not_called()
+
+
+def test_ledger_lists_instantiations_and_reads_single_instantiation():
+    calls = []
+    def api(method, path, body=None, **kwargs):
+        calls.append((method, path, body))
+        return {'success': True, 'instantiations': []} if path.endswith('/instantiations') else {'success': True, 'instantiation': {'id': 'inst'}}
+    code, out, _ = invoke(['blueprint', 'ledger', 'key/unsafe'], api)
+    assert code == 0 and json.loads(out) == {'success': True, 'instantiations': []}
+
+    inst_id = '11111111-1111-4111-8111-111111111111'
+    code2, out2, _ = invoke(['blueprint', 'ledger', 'key/unsafe', '--instantiation', inst_id], api)
+    assert code2 == 0 and json.loads(out2)['instantiation']['id'] == 'inst'
+    assert calls == [
+        ('GET', '/blueprints/key%2Funsafe/instantiations', None),
+        ('GET', f'/instantiations/{inst_id}', None),
+    ]
+
+    bad_api = mock.Mock()
+    assert invoke(['blueprint', 'ledger', 'sample', '--instantiation', 'not-a-uuid'], bad_api)[0] == 1
+    bad_api.assert_not_called()

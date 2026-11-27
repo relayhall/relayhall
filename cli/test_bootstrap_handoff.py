@@ -103,9 +103,9 @@ def test_the_agent_mint_pack_prints_the_prompt(monkeypatch):
         "onboarding": {"bootstrapLine": "You have a RelayHall board at https://board/api.",
                        "cliEnv": [f"export RELAYHALL_TOKEN={SECRET}"], "mcpConfig": {"generic": {}},
                        "bootstrapPrompt": PROMPT, "configurationGuidance": GUIDANCE}}}
-    code, out, _, _ = run(monkeypatch, {("POST", "/auth/step-up"): {"stepUpToken": "rhsu_x"},
-                                        ("POST", "/delegation/agent-mints"): pack},
-                          "agent", "mint", "--task", task, "--scope", "tasks:read", "--password", "pw")
+    monkeypatch.setattr(cli, "get_token", lambda: "rh_dev_connector.secret")
+    code, out, _, _ = run(monkeypatch, {("POST", "/delegation/agent-mints"): pack},
+                          "agent", "mint", "--task", task, "--scope", "tasks:read")
     assert code == 0
     tail = out[out.index("BOOTSTRAP PROMPT"):]
     assert "   Call relayhall_brief_compile" in tail

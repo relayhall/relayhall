@@ -34,10 +34,24 @@ export interface SharedWriterRow {
   origin: 'direct' | 'approval';
 }
 
+export interface SharedWriterGroupRow {
+  groupId: string;
+  label: string;
+  active: boolean;
+  memberCount?: number;
+  addedBy: { id: string; label: string } | null;
+  addedAt: string;
+  reason: string;
+  expiresAt: string | null;
+  approvalId: string | null;
+  origin: 'direct' | 'approval';
+}
+
 interface ListAnswer {
   source: { id: string; slug: string; name: string };
   scope: string;
   writers: SharedWriterRow[];
+  groupWriters: SharedWriterGroupRow[];
 }
 
 type PanelState =
@@ -78,6 +92,9 @@ async function readAnswer(response: Response): Promise<any> {
  * and after list and delivered to the source in its next signed snapshot
  * (about 15 seconds, plus the source's 5-second refresh).
  *
+ * WHERE IT LIVES. Since slice F14-3b (design section 3.2) the Knowledge page's
+ * Access tab mounts it, per source; the Access manager links there.
+ *
  * WHO SEES IT. The page mounts this panel for administrator sessions only, and
  * the panel asks the board for the administration view of the list; a session
  * the board refuses that view to (403) renders NOTHING, not an error. The
@@ -97,15 +114,26 @@ export const SharedWritersPanel: React.FC<{
   surface: (kind: 'notice' | 'error', message: string) => void;
   /** Whether this deployment serves the audit log page the trail link opens. */
   auditTrailAvailable: boolean;
-}> = ({ principals, requestStepUp, surface, auditTrailAvailable }) => {
+  /**
+   * F14-3b: the knowledge source whose list this panel shows, when the page
+   * that mounts it has already chosen one (the Knowledge page's Access tab).
+   * Absent, the board names the one write-configured source, or asks for one.
+   */
+  sourceId?: string;
+}> = ({ principals, requestStepUp, surface, auditTrailAvailable, sourceId: chosenSourceId }) => {
   const [state, setState] = useState<PanelState>({ kind: 'loading' });
-  const [sourceId, setSourceId] = useState('');
+  const [sourceId, setSourceId] = useState(chosenSourceId ?? '');
   const [sourceDraft, setSourceDraft] = useState('');
   const [accountId, setAccountId] = useState('');
   const [reason, setReason] = useState('');
   const [expiresAt, setExpiresAt] = useState('');
   const [removing, setRemoving] = useState<SharedWriterRow | null>(null);
   const [removeReason, setRemoveReason] = useState('');
+  const [groupIdInput, setGroupIdInput] = useState('');
+  const [groupReason, setGroupReason] = useState('');
+  const [groupExpiresAt, setGroupExpiresAt] = useState('');
+  const [removingGroup, setRemovingGroup] = useState<SharedWriterGroupRow | null>(null);
+  const [removeGroupReason, setRemoveGroupReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<{ kind: 'notice' | 'error'; message: string } | null>(null);
 
@@ -122,7 +150,15 @@ export const SharedWritersPanel: React.FC<{
         setState({ kind: 'hidden' });
         return;
       }
-      setState({ kind: 'ready', list: { source: data.source, scope: data.scope, writers: data.writers } });
+      setState({
+        kind: 'ready',
+        list: {
+          source: data.source,
+          scope: data.scope,
+          writers: data.writers,
+          groupWriters: Array.isArray(data.groupWriters) ? data.groupWriters : [],
+        },
+      });
     } catch (err) {
       const failure = err as Error & { status?: number; code?: string };
       if (failure.status === 401 || failure.status === 403) { setState({ kind: 'hidden' }); return; }
@@ -237,8 +273,73 @@ export const SharedWritersPanel: React.FC<{
     });
   };
 
+  const addGroup = (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmedGroupId = groupIdInput.trim().toLowerCase();
+    if (!source || !trimmedGroupId || !reasonOk(groupReason)) return;
+    let expiry: string | null = null;
+    if (groupExpiresAt) {
+      const at = new Date(groupExpiresAt);
+      if (Number.isNaN(at.getTime())) { report('error', 'The expiry is not a date and time this page can read.'); return; }
+      expiry = at.toISOString();
+    }
+    requestStepUp({
+      action: SHARED_WRITER_STEP_UP_ACTIONS.add,
+      targetId: trimmedGroupId,
+      description: `Add Group ${trimmedGroupId} to the public/shared-area writer list of ${source.name}. Active human members of that Group will be able to write notes everyone who can use this knowledge source reads.`,
+      onToken: async (stepUpToken) => {
+        setBusy(true);
+        setOutcome(null);
+        try {
+          await send('/knowledge-shared-writers', {
+            source: source.id, groupId: trimmedGroupId, reason: groupReason.trim(), stepUpToken, ...(expiry ? { expiresAt: expiry } : {}),
+          });
+          report('notice', `Group ${trimmedGroupId} can now write the public and shared area of ${source.name}.`);
+          setGroupIdInput('');
+          setGroupReason('');
+          setGroupExpiresAt('');
+          await load();
+        } catch (err) {
+          report('error', err instanceof Error ? err.message : 'The Group could not be added');
+        } finally {
+          setBusy(false);
+        }
+      },
+    });
+  };
+
+  const removeGroup = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!source || !removingGroup || !reasonOk(removeGroupReason)) return;
+    const row = removingGroup;
+    requestStepUp({
+      action: SHARED_WRITER_STEP_UP_ACTIONS.remove,
+      targetId: row.groupId,
+      description: `Remove Group ${row.label} from the public/shared-area writer list of ${source.name}.`,
+      onToken: async (stepUpToken) => {
+        setBusy(true);
+        setOutcome(null);
+        try {
+          await send('/knowledge-shared-writers/remove', {
+            source: source.id, groupId: row.groupId, reason: removeGroupReason.trim(), stepUpToken,
+          });
+          report('notice', `Group ${row.label} can no longer write the public and shared area of ${source.name}.`);
+          setRemovingGroup(null);
+          setRemoveGroupReason('');
+          await load();
+        } catch (err) {
+          report('error', err instanceof Error ? err.message : 'The Group could not be removed');
+        } finally {
+          setBusy(false);
+        }
+      },
+    });
+  };
+
   const addReasonProblem = reasonProblem(reason);
   const removeReasonProblem = reasonProblem(removeReason);
+  const addGroupReasonProblem = reasonProblem(groupReason);
+  const removeGroupReasonProblem = reasonProblem(removeGroupReason);
 
   return (
     <section className="axm-section" aria-labelledby="axm-shared-writers-heading">
@@ -250,10 +351,10 @@ export const SharedWritersPanel: React.FC<{
       </div>
       <p className="axm-section-intro">
         Everyone who can use a knowledge source can read its organisation-wide shared area; only the
-        Accounts listed here can write it. Adding or removing an Account is an administrator act: it
+        Accounts and active Groups listed here can write it. Adding or removing a writer is an administrator act: it
         needs a reason and a step-up every time, it is audited with the list before and after, and the
-        source applies it within about 20 seconds. Only people&rsquo;s Accounts can be listed &mdash;
-        never a connection, an agent or a Group.
+        source applies it within about 20 seconds. Only people&rsquo;s Accounts or active Groups can be listed &mdash;
+        never a connection or an agent.
       </p>
 
       {state.kind === 'loading' && (
@@ -394,6 +495,117 @@ export const SharedWritersPanel: React.FC<{
               </Button>
             </div>
           </form>
+
+          <div>
+            <h3 id="axm-shared-group-writers-heading">Group public-area writers</h3>
+            <p className="axm-muted">
+              Active human members of a listed Group may save to the organisation-wide public and shared area.
+            </p>
+            {state.list.groupWriters.length === 0 ? (
+              <p className="axm-muted" role="status">No Group is listed as a public-area writer.</p>
+            ) : (
+              <ul className="axm-list" aria-label="Groups that can write the public and shared area">
+                {state.list.groupWriters.map((gw) => (
+                  <li key={gw.groupId} className="axm-item">
+                    <div className="axm-item-row">
+                      <div className="axm-item-title">
+                        <strong>{gw.label}</strong>{' '}
+                        <span className="axm-muted">({gw.groupId})</span>
+                        {typeof gw.memberCount === 'number' && (
+                          <small> &middot; {gw.memberCount} active {gw.memberCount === 1 ? 'member' : 'members'}</small>
+                        )}
+                        {!gw.active && <small> &middot; not active, so the source does not receive it</small>}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        onClick={() => { setRemovingGroup(gw); setRemoveGroupReason(''); setOutcome(null); }}
+                        ariaLabel={`Remove Group ${gw.label}`}
+                      >
+                        Remove Group
+                      </Button>
+                    </div>
+                    <p className="axm-item-meta">
+                      Added by {gw.addedBy?.label ?? 'an identity that no longer exists'} on {formatDateTime(gw.addedAt)}
+                      {' '}&middot; {gw.expiresAt ? `expires ${formatDateTime(gw.expiresAt)}` : 'does not expire'}
+                    </p>
+                    <p className="axm-item-meta">Reason: {gw.reason}</p>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {removingGroup && (
+              <form className="axm-editor" onSubmit={removeGroup} aria-label={`Remove Group ${removingGroup.label} from the writer list`}>
+                <div className="form-group">
+                  <label htmlFor="axm-shared-writers-remove-group-reason">Why remove Group {removingGroup.label}?</label>
+                  <textarea
+                    id="axm-shared-writers-remove-group-reason"
+                    className="form-input axm-deny-reason"
+                    value={removeGroupReason}
+                    onChange={(event) => setRemoveGroupReason(event.target.value)}
+                    aria-describedby="axm-shared-writers-remove-group-reason-help"
+                    required
+                  />
+                  <span id="axm-shared-writers-remove-group-reason-help" className="axm-muted">
+                    {removeGroupReasonProblem ?? `${SHARED_WRITER_REASON_MIN}-${SHARED_WRITER_REASON_MAX} characters, kept in the audit record.`}
+                  </span>
+                </div>
+                <div className="axm-decide-actions">
+                  <Button type="button" variant="secondary" onClick={() => setRemovingGroup(null)}>Cancel</Button>
+                  <Button type="submit" variant="primary" disabled={busy || !reasonOk(removeGroupReason)}>
+                    {busy ? 'Removing…' : 'Remove Group with step-up'}
+                  </Button>
+                </div>
+              </form>
+            )}
+
+            <form className="axm-editor" onSubmit={addGroup} aria-label="Add a Group public-area writer">
+              <div className="axm-editor-grid">
+                <div className="form-group">
+                  <label htmlFor="axm-shared-writers-group-id">Group ID</label>
+                  <input
+                    id="axm-shared-writers-group-id"
+                    className="form-input"
+                    type="text"
+                    placeholder="Group UUID"
+                    value={groupIdInput}
+                    onChange={(event) => { setGroupIdInput(event.target.value); setOutcome(null); }}
+                  />
+                </div>
+                <div className="form-group">
+                  <label htmlFor="axm-shared-writers-group-expiry">
+                    Group grant expires{' '}<span className="axm-muted">optional; empty means never</span>
+                  </label>
+                  <input
+                    id="axm-shared-writers-group-expiry"
+                    className="form-input"
+                    type="datetime-local"
+                    value={groupExpiresAt}
+                    onChange={(event) => setGroupExpiresAt(event.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="form-group">
+                <label htmlFor="axm-shared-writers-group-reason">Why can this Group write the public and shared area?</label>
+                <textarea
+                  id="axm-shared-writers-group-reason"
+                  className="form-input"
+                  value={groupReason}
+                  onChange={(event) => setGroupReason(event.target.value)}
+                  aria-describedby="axm-shared-writers-group-reason-help"
+                />
+                <span id="axm-shared-writers-group-reason-help" className="axm-muted">
+                  {addGroupReasonProblem ?? `${SHARED_WRITER_REASON_MIN}-${SHARED_WRITER_REASON_MAX} characters, kept in the audit record.`}
+                </span>
+              </div>
+              <div className="axm-decide-actions">
+                <Button type="submit" variant="secondary" disabled={busy || !groupIdInput.trim() || !reasonOk(groupReason)}>
+                  {busy ? 'Adding…' : 'Add Group with step-up'}
+                </Button>
+              </div>
+            </form>
+          </div>
         </>
       )}
 

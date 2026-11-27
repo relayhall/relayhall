@@ -73,10 +73,12 @@ export class MapRoutesWorkerClient {
     if (value.ok === false && typeof value.error === 'string') { this.fail(new Error(value.error)); return; }
     const rows = value.result;
     // Exact count/order/key coverage: missing and duplicate results cannot settle.
+    const route = (item: unknown) => object(item) && typeof item.d === 'string' && item.d.length > 0
+      && typeof item.clipped === 'boolean';
     if (value.ok !== true || !Array.isArray(rows) || rows.length !== job.request.input.requests.length
       || !rows.every((row, i) => object(row) && row.key === job.request.input.requests[i].key
-        && object(row.route) && typeof row.route.d === 'string' && row.route.d.length > 0
-        && typeof row.route.clipped === 'boolean')) {
+        // `before` (card cf7d9c83) is optional and checked like the route itself.
+        && route(row.route) && (row.before === undefined || route(row.before)))) {
       this.fail(new Error('Invalid Map routes reply')); return;
     }
     if (this.timer !== null) clearTimeout(this.timer);

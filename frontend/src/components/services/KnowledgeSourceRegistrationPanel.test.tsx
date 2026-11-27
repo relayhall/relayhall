@@ -122,9 +122,10 @@ test('registering: the fingerprint is shown, must be ticked, and the step-up is 
   expect(within(card).getByText('unavailable:transport')).toBeInTheDocument();
   expect(within(card).getByText(/add an entry named "knowledge-source\/team-knowledge"/)).toBeInTheDocument();
   expect(within(card).getByText(/does not pin it/)).toBeInTheDocument();
-  // The read grant is made on Access grants. No change-request button: the
-  // board refuses that filing ALREADY_HELD today (the live backend suite pins it).
-  expect(within(card).getByRole('link', { name: 'Access grants' })).toHaveAttribute('href', '/settings/access');
+  // The read grant is made on Access grants (root-only). No change-request
+  // button on this page: the board tells root ALREADY_HELD for that filing and
+  // lets an operator file it (the live backend suite pins both).
+  expect(within(card).getByRole('link', { name: 'Access grants' })).toHaveAttribute('href', '/admin/access');
   expect(within(card).getByText(/An operator cannot make it there/)).toBeInTheDocument();
   expect(within(card).queryByRole('button', { name: 'Request a change' })).toBeNull();
 });
@@ -167,4 +168,206 @@ test('the return bundle is read from the board and copied; a resolved reference 
   fireEvent.click(within(card).getByRole('button', { name: 'Copy the return bundle' }));
   await screen.findByText(/Return bundle copied/);
   expect(JSON.parse(writeText.mock.calls[0][0])).toEqual(RETURN_BUNDLE);
+});
+
+// ── D1-d (owner ruling E500): format /2, the pinned trust and "Replace endpoint certificate" ──
+
+const NEW_FINGERPRINT = 'fedcba9876543210'.repeat(4);
+const PEM = '-----BEGIN CERTIFICATE-----\nMIIBinvented\n-----END CERTIFICATE-----\n';
+function pinnedState(sha = FINGERPRINT) {
+  return {
+    ...state(true),
+    trust: {
+      mode: 'pinned',
+      certificate: {
+        sha256: sha, display: displayFingerprint(sha), notBefore: '2026-10-30T10:00:00.000Z', notAfter: '2028-10-30T10:00:00.000Z',
+        current: true, subject: 'CN=relaybrain-gateway', subjectAltName: 'DNS:relaybrain-gateway', pem: PEM,
+      },
+      replace: { method: 'POST', path: `/knowledge-source-registrations/${SERVICE_ID}/endpoint-certificate`, stepUpAction: 'knowledge.source.certificate_replace', stepUpTarget: 'the new certificate fingerprint' },
+    },
+  };
+}
+
+test('a version 2 bundle is read as pinned; one without its certificate is refused before anything is sent', () => {
+  const v2 = { ...BUNDLE, schema: 'rh.knowledge-source.registration/2', certificatePem: PEM };
+  expect(previewBundle(JSON.stringify(v2))).toMatchObject({ ok: true, preview: { pinned: true, fingerprint: FINGERPRINT } });
+  expect(previewBundle(JSON.stringify(BUNDLE))).toMatchObject({ ok: true, preview: { pinned: false } });
+  const { certificatePem: _dropped, ...withoutPem } = v2;
+  expect(previewBundle(JSON.stringify(withoutPem))).toEqual({ ok: false, message: expect.stringContaining('no endpoint certificate') });
+});
+
+test('a pinned source shows its one certificate and no default-store warning; a default one offers no replacement', async () => {
+  calls.routes[LIST] = json({ success: true, registrations: [pinnedState(), { ...state(true), id: 'x', trust: { mode: 'default', certificate: null, replace: null } }] });
+  renderPanel();
+  const cards = await screen.findAllByRole('article', { name: 'Team knowledge' });
+  const [pinned, unpinned] = cards;
+  expect(within(pinned).getByText('Pinned to one certificate')).toBeInTheDocument();
+  expect(within(pinned).getAllByText(displayFingerprint(FINGERPRINT)).length).toBeGreaterThan(0);
+  expect(within(pinned).getByText(/2028-10-30 10:00 UTC/)).toBeInTheDocument();
+  expect(within(pinned).queryByText(/must chain to a public certificate authority/)).toBeNull();
+  expect(within(pinned).getByRole('button', { name: 'Replace endpoint certificate' })).toBeInTheDocument();
+  expect(within(unpinned).getByText('Default trust store')).toBeInTheDocument();
+  expect(within(unpinned).queryByRole('button', { name: 'Replace endpoint certificate' })).toBeNull();
+});
+
+test('replacing the certificate: the typed fingerprint is the step-up target and the board decides', async () => {
+  let replaced = false;
+  calls.routes[LIST] = () => json({ success: true, registrations: [pinnedState(replaced ? NEW_FINGERPRINT : FINGERPRINT)] })();
+  const REPLACE_URL = `POST /api/knowledge-source-registrations/${SERVICE_ID}/endpoint-certificate`;
+  calls.routes[REPLACE_URL] = () => { replaced = true; return json({ success: true, registration: pinnedState(NEW_FINGERPRINT) })(); };
+  renderPanel();
+  const card = await screen.findByRole('article', { name: 'Team knowledge' });
+  fireEvent.click(within(card).getByRole('button', { name: 'Replace endpoint certificate' }));
+  const submit = within(card).getByRole('button', { name: 'Replace certificate' });
+  expect(submit).toBeDisabled();
+  fireEvent.change(within(card).getByLabelText(/New certificate/), { target: { value: PEM } });
+  fireEvent.change(within(card).getByLabelText(/Its fingerprint/), { target: { value: 'not-a-fingerprint' } });
+  expect(within(card).getByRole('alert')).toHaveTextContent('not a sha256 fingerprint');
+  expect(submit).toBeDisabled();
+  fireEvent.change(within(card).getByLabelText(/Its fingerprint/), { target: { value: displayFingerprint(NEW_FINGERPRINT) } });
+  expect(submit).toBeEnabled();
+  fireEvent.click(submit);
+  fireEvent.click(await screen.findByRole('button', { name: `Confirm knowledge.source.certificate_replace ${NEW_FINGERPRINT}` }));
+  await screen.findByText(/now trusts the new certificate of Team knowledge/);
+  const post = calls.list.find((entry) => entry.init?.method === 'POST')!;
+  expect(post.url).toBe(`/api/knowledge-source-registrations/${SERVICE_ID}/endpoint-certificate`);
+  expect(JSON.parse(String(post.init!.body))).toEqual({
+    certificatePem: PEM, confirmedFingerprint: NEW_FINGERPRINT, confirmation: 'typed', expectedCurrentSha256: FINGERPRINT, stepUpToken: 'rhsu_test_token',
+  });
+  await waitFor(() => expect(screen.getAllByText(displayFingerprint(NEW_FINGERPRINT)).length).toBeGreaterThan(0));
+});
+
+test('a refused replacement is shown by its code, and the pin shown is unchanged', async () => {
+  calls.routes[LIST] = json({ success: true, registrations: [pinnedState()] });
+  calls.routes[`POST /api/knowledge-source-registrations/${SERVICE_ID}/endpoint-certificate`] = json({ code: 'REGISTRATION_CERTIFICATE_FINGERPRINT_MISMATCH', message: 'this is not the certificate the installer printed' }, 422);
+  renderPanel();
+  const card = await screen.findByRole('article', { name: 'Team knowledge' });
+  fireEvent.click(within(card).getByRole('button', { name: 'Replace endpoint certificate' }));
+  fireEvent.change(within(card).getByLabelText(/New certificate/), { target: { value: PEM } });
+  fireEvent.change(within(card).getByLabelText(/Its fingerprint/), { target: { value: NEW_FINGERPRINT } });
+  fireEvent.click(within(card).getByRole('button', { name: 'Replace certificate' }));
+  fireEvent.click(await screen.findByRole('button', { name: `Confirm knowledge.source.certificate_replace ${NEW_FINGERPRINT}` }));
+  expect(await screen.findByText(/Refused \(REGISTRATION_CERTIFICATE_FINGERPRINT_MISMATCH\)/)).toBeInTheDocument();
+  expect(within(card).getAllByText(displayFingerprint(FINGERPRINT)).length).toBeGreaterThan(0);
+});
+
+test('KA-4 part C: the request a registration answers is prefilled from the drawer link, sent as fulfils, and its closing is said', async () => {
+  const NOTICE = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  window.history.pushState({}, '', `/settings/services?fulfils=${NOTICE}`);
+  try {
+    calls.routes[LIST] = json({ success: true, registrations: [] });
+    calls.routes['POST /api/knowledge-source-registrations'] = json({ success: true, registration: state(false), returnBundle: RETURN_BUNDLE,
+      fulfils: { approvalId: NOTICE, closed: true } }, 201);
+    renderPanel();
+    await screen.findByText('No knowledge source has been registered from a bundle yet.');
+    fireEvent.change(screen.getByLabelText(/Registration bundle/), { target: { value: JSON.stringify(BUNDLE) } });
+    expect(screen.getByLabelText(/^Answers request/)).toHaveValue(NOTICE);
+    fireEvent.change(screen.getByLabelText(/^Answers request/), { target: { value: 'not-an-id' } });
+    fireEvent.click(screen.getByLabelText(/I compared this fingerprint/));
+    expect(screen.getByRole('button', { name: 'Register' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/^Answers request/), { target: { value: NOTICE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Register' }));
+    fireEvent.click(await screen.findByRole('button', { name: `Confirm knowledge.source.register ${FINGERPRINT}` }));
+    await screen.findByText(/The request for a new source it answers is now fulfilled/);
+    const post = calls.list.find((entry) => entry.init?.method === 'POST')!;
+    expect(JSON.parse(String(post.init!.body))).toEqual(expect.objectContaining({ fulfils: NOTICE }));
+  } finally {
+    window.history.pushState({}, '', '/');
+  }
+});
+
+// ── Owner ruling E543: the built-in default knowledge connector banner ──
+const step = (id: string, extra: Record<string, unknown> = {}) => ({
+  id, title: `Step ${id}`, plane: 'host', command: `cmd-${id}`, done: false, hostOnly: false, ...extra,
+});
+const connector = (status: string, steps = [
+  step('install-init-and-clock-soak'), step('register-bundle'), step('core-exporter-and-bearer'),
+  step('apply-return-bundle-and-lifecycle-soak', { hostOnly: true }), step('verify-readiness', { hostOnly: true }), step('grant-read-access'),
+], extra: Record<string, unknown> = {}) => ({
+  slug: 'relaybrain', name: 'RelayBrain', builtInDefault: true, defaultProfile: 'solo-compose', pluginName: 'relaybrain',
+  credentialReference: 'knowledge-source/relaybrain', status, serviceId: null, origin: 'unregistered', credentialEntryConflict: false,
+  setupSteps: steps, ...extra,
+});
+const banner = () => screen.findByTestId('ksr-default-connector-banner');
+
+test('a fresh install: the banner shows the status, six steps with no tick on the host-only two, and Use RelayBrain defaults fills in the slug only', async () => {
+  calls.routes[LIST] = json({ success: true, defaultConnector: connector('available'), registrations: [] });
+  calls.routes['POST /api/knowledge-source-registrations'] = json({ success: true, registration: state(false), returnBundle: RETURN_BUNDLE }, 201);
+  renderPanel();
+  const box = await banner();
+  expect(within(box).getByRole('heading', { name: 'Default knowledge connector — RelayBrain (relaybrain)' })).toBeInTheDocument();
+  expect(within(box).getByText('Available to set up')).toBeInTheDocument();
+  const steps = within(box).getAllByRole('listitem');
+  expect(steps).toHaveLength(6);
+  expect(steps.map((li) => li.getAttribute('data-step'))).toEqual(['to-do', 'to-do', 'to-do', 'host-only', 'host-only', 'to-do']);
+  expect(steps.filter((li) => (li.textContent ?? '').includes('(confirm on the RelayBrain host)'))).toHaveLength(2);
+  fireEvent.click(within(box).getByRole('button', { name: 'Use RelayBrain defaults (slug: relaybrain)' }));
+  fireEvent.change(screen.getByLabelText(/Registration bundle/), { target: { value: JSON.stringify(BUNDLE) } });
+  expect(screen.getByLabelText(/^Slug/)).toHaveValue('relaybrain');
+  // Nothing else is filled in: the allowed network, the tick and the step-up stay the administrator's.
+  expect(screen.getByLabelText(/Allowed networks/)).toHaveValue('');
+  expect(screen.getByLabelText(/I compared this fingerprint/)).not.toBeChecked();
+  expect(screen.getByRole('button', { name: 'Register' })).toBeDisabled();
+  fireEvent.click(screen.getByLabelText(/I compared this fingerprint/));
+  fireEvent.click(screen.getByRole('button', { name: 'Register' }));
+  fireEvent.click(await screen.findByRole('button', { name: `Confirm knowledge.source.register ${FINGERPRINT}` }));
+  await screen.findByText(/Team knowledge is registered/);
+  const post = calls.list.find((entry) => entry.init?.method === 'POST')!;
+  expect(JSON.parse(String(post.init!.body))).toEqual({
+    bundle: BUNDLE, confirmedFingerprint: FINGERPRINT, confirmation: 'checked', stepUpToken: 'rhsu_test_token', slug: 'relaybrain',
+  });
+});
+
+test('without the defaults button or the query parameter no slug is sent: the board uses the bundle\'s', async () => {
+  calls.routes[LIST] = json({ success: true, defaultConnector: connector('available'), registrations: [] });
+  renderPanel();
+  await banner();
+  fireEvent.change(screen.getByLabelText(/Registration bundle/), { target: { value: JSON.stringify(BUNDLE) } });
+  expect(screen.getByLabelText(/^Slug/)).toHaveValue('');
+});
+
+test('?connector=relaybrain pre-fills the slug', async () => {
+  window.history.pushState({}, '', '/settings/services?connector=relaybrain');
+  try {
+    calls.routes[LIST] = json({ success: true, defaultConnector: connector('available'), registrations: [] });
+    renderPanel();
+    await banner();
+    fireEvent.change(screen.getByLabelText(/Registration bundle/), { target: { value: JSON.stringify(BUNDLE) } });
+    expect(screen.getByLabelText(/^Slug/)).toHaveValue('relaybrain');
+  } finally {
+    window.history.pushState({}, '', '/');
+  }
+});
+
+test.each([
+  ['registered-pending-operator', 'Registered — operator steps pending'],
+  ['core-side-ready', 'Core side ready'],
+  ['by-hand', 'Registered by hand'],
+])('once registered (%s): the status pill, ticks only where the core saw the step, and no defaults button', async (status, pill) => {
+  const steps = [step('install-init-and-clock-soak', { done: true }), step('register-bundle', { done: true }), step('core-exporter-and-bearer'),
+    step('apply-return-bundle-and-lifecycle-soak', { hostOnly: true, done: true }), step('verify-readiness', { hostOnly: true }), step('grant-read-access')];
+  calls.routes[LIST] = json({ success: true, defaultConnector: connector(status, steps), registrations: [] });
+  renderPanel();
+  const box = await banner();
+  expect(within(box).getByText(pill)).toBeInTheDocument();
+  const items = within(box).getAllByRole('listitem');
+  expect(items.map((li) => li.getAttribute('data-step'))).toEqual(['done', 'done', 'to-do', 'host-only', 'host-only', 'to-do']);
+  // A host-only step is never ticked, whatever the answer says.
+  expect(items[3].textContent).toContain('(confirm on the RelayBrain host)');
+  expect(items[3].textContent).not.toContain('(done)');
+  expect(within(box).queryByRole('button', { name: /Use RelayBrain defaults/ })).toBeNull();
+});
+
+test('an entry placed before registration is a warning, not progress', async () => {
+  calls.routes[LIST] = json({ success: true, defaultConnector: connector('available', undefined, { credentialEntryConflict: true }), registrations: [] });
+  renderPanel();
+  const box = await banner();
+  expect(within(box).getByRole('alert')).toHaveTextContent('An entry named knowledge-source/relaybrain is already in RELAYHALL_KNOWLEDGE_SOURCE_CREDENTIALS');
+});
+
+test('no description in the answer: no banner, the panel as before', async () => {
+  calls.routes[LIST] = json({ success: true, registrations: [] });
+  renderPanel();
+  await screen.findByText('No knowledge source has been registered from a bundle yet.');
+  expect(screen.queryByTestId('ksr-default-connector-banner')).toBeNull();
 });

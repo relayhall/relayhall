@@ -33,6 +33,11 @@ git clone https://github.com/relayhall/relayhall.git
 cd relayhall
 ```
 
+On Windows, clone and run inside WSL2 (or use Git with LF line endings). The
+repository pins LF in `.gitattributes`, so a clone made with
+`core.autocrlf=true` still gets shell scripts and entrypoints that Linux can run;
+an older clone that has them as CRLF is fixed by cloning again.
+
 ## 2. Configure
 
 ### Interactive setup (recommended)

@@ -1,6 +1,9 @@
 /**
  * RH-KW1 candidate A — KNOWLEDGE-DESIGN `94747de9` ACCEPTANCE ITEM 5,
- * "Outbound/SSRF (each clause a mutation drill)", and owner decision D7(a).
+ * "Outbound/SSRF (each clause a mutation drill)", and owner decision D7(a) as
+ * amended by the D1 container-profile design (slice D1-d, choice C5, owner
+ * ruling E500): the test seam stays a test seam, and a PINNED Service's dial
+ * trusts exactly one certificate.
  *
  * Item 5, verbatim from §11:
  *
@@ -44,8 +47,11 @@
  * range before using it — if it were public the A/B pair would be vacuous,
  * and a vacuous pair must fail rather than pass quietly.
  */
+import crypto from 'crypto';
 import dns from 'dns';
+import fs from 'fs';
 import os from 'os';
+import path from 'path';
 import {
   classifyAddress,
   normalizeAddress,
@@ -58,7 +64,10 @@ import {
   dialKnowledgeSource,
   resolveAndValidate,
   type KnowledgeDialResult,
+  type KnowledgeDialTrust,
 } from '../services/KnowledgeDialClient';
+import { ENDPOINT_TRUST_COLUMNS, dialTrustFor } from '../services/KnowledgeEndpointTrust';
+import { generateSelfSignedCertificate } from './support/selfSignedCertificate';
 import { outboundAddressVerdict } from '../utils/outboundAddressPolicy';
 import { KnowledgeFixtureSource } from './support/knowledgeFixtureSource';
 import { loadMutatedModule, readShippedSource } from './support/moduleMutation';
@@ -457,9 +466,112 @@ describe('item 5 clause 6 — the same host is admitted for A and refused for B'
   });
 });
 
-// ═══════════════════ D7(a) — the test-only CA seam ════════════════════════
+// ═══════ D7(a), rewritten for D1-d — the test seam, and the pinned path ═══════
+//
+// Owner decision D7(a) made the core dial knowledge sources through Node's
+// default trust store only, with one TEST-ONLY seam (`trustAnchors`) for the
+// hostile fixture. The D1 container-profile design (choice C5, owner ruling
+// E500) amends it for private sources: a Service row registered with its
+// endpoint certificate (bundle format /2) is PINNED, and its dials trust
+// exactly that one certificate. This drill proves both halves:
+//
+//   1. the seam is still unreachable from production: no production file but
+//      the dial client and the two executors that pass their own option
+//      through names it, and it throws outside NODE_ENV=test;
+//   2. the pinned path accepts exactly one certificate: its own; not a
+//      different certificate with the same name (an independent one, nor one
+//      the pinned certificate itself issued); not a name the certificate does
+//      not carry; not an expired pin (refused before anything is dialed); not
+//      a pinned row whose certificate is missing (no fallback); and it reuses
+//      no socket. Each control is withdrawn in turn from the SHIPPED dial
+//      client, and the pair it protects goes the other way.
 
-describe('owner decision D7(a) — the trust anchor is a TEST seam and nothing else', () => {
+/** Every non-test file under backend/src, as paths relative to it. */
+function shippedFiles(): string[] {
+  const root = path.join(__dirname, '..');
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== '__tests__' && entry.name !== 'node_modules') walk(full);
+      } else if (/\.(ts|js)$/.test(entry.name)) {
+        out.push(path.relative(root, full).split(path.sep).join('/'));
+      }
+    }
+  };
+  walk(root);
+  return out.sort();
+}
+
+const sha256Of = (pem: string): string => crypto.createHash('sha256').update(new crypto.X509Certificate(pem).raw).digest('hex');
+const pinTo = (pem: string): KnowledgeDialTrust => ({ mode: 'pinned', certificatePem: pem, certificateSha256: sha256Of(pem) });
+
+/** The shipped dial client with ONE pinned-path control withdrawn. */
+function dialWithout(find: string, replace = ''): typeof dialKnowledgeSource {
+  return loadMutatedModule<{ dialKnowledgeSource: typeof dialKnowledgeSource }>(DIAL, [{ find, replace }]).dialKnowledgeSource;
+}
+
+const PIN_CA = '    ca: [anchor.pem],' + NEWLINE;
+const PIN_FINGERPRINT = '      if (presented !== anchor.sha256) return new Error(PINNED_CERTIFICATE_MISMATCH);' + NEWLINE;
+const PIN_HOSTNAME = '      if (nameMismatch) return nameMismatch;' + NEWLINE;
+const PIN_VALIDITY = [
+  "  if (!certificateCurrent({ notBefore: new Date(x509.validFrom), notAfter: new Date(x509.validTo) })) {",
+  "    return { ok: false, reason: 'pinned-certificate-outside-validity' };",
+  '  }',
+  '',
+].join(NEWLINE);
+const PIN_NO_AGENT = '    agent: false,' + NEWLINE;
+const PIN_NO_FALLBACK = "  if (options.trust?.mode === 'pinned') {";
+
+describe('owner decision D7(a), as amended by D1-d: the seam stays a TEST seam; a pinned dial trusts exactly one certificate', () => {
+  // Every fixture binds to the same private address as `fixture`, on its own port.
+  const sameName = new KnowledgeFixtureSource();
+  let issuedByPin: KnowledgeFixtureSource;
+  let wrongName: KnowledgeFixtureSource;
+  let expired: KnowledgeFixtureSource;
+  const undotted = new KnowledgeFixtureSource('kw1-compose-name', { dnsNames: ['relaybrain-gateway'] });
+  const all = (): KnowledgeFixtureSource[] => [sameName, issuedByPin, wrongName, expired, undotted];
+
+  beforeAll(async () => {
+    issuedByPin = new KnowledgeFixtureSource('kw1-issued-leaf', {
+      certificate: generateSelfSignedCertificate({
+        commonName: 'kw1-issued-leaf',
+        dnsNames: ['localhost', 'kw1-fixture.invalid'],
+        ipAddresses: ['127.0.0.1', privateHost],
+        issuer: { commonName: 'kw1-knowledge-fixture', key: fixture.certificate.key },
+      }),
+    });
+    // Names another host only: no address SAN, so a dial by address must fail the name check.
+    wrongName = new KnowledgeFixtureSource('kw1-wrong-name', {
+      certificate: generateSelfSignedCertificate({ commonName: 'kw1-wrong-name', dnsNames: ['other-name.invalid'] }),
+    });
+    expired = new KnowledgeFixtureSource('kw1-expired', {
+      certificate: generateSelfSignedCertificate({
+        commonName: 'kw1-expired', ipAddresses: ['127.0.0.1', privateHost],
+        validFrom: new Date(Date.now() - 3 * 86_400_000), validTo: new Date(Date.now() - 86_400_000),
+      }),
+    });
+    for (const one of [sameName, issuedByPin, wrongName, expired, undotted]) await one.start(privateHost);
+    // The variants are what the drill says they are, or the pairs below are vacuous.
+    const anchor = new crypto.X509Certificate(fixture.certificate.cert);
+    const leaf = new crypto.X509Certificate(issuedByPin.certificate.cert);
+    expect(leaf.verify(anchor.publicKey)).toBe(true);
+    expect(leaf.checkIP(privateHost)).toBe(privateHost);
+    expect(sha256Of(leaf.toString())).not.toBe(sha256Of(anchor.toString()));
+    const twin = new crypto.X509Certificate(sameName.certificate.cert);
+    expect([twin.subject, twin.subjectAltName]).toEqual([anchor.subject, anchor.subjectAltName]);
+    expect(sha256Of(twin.toString())).not.toBe(sha256Of(anchor.toString()));
+  });
+
+  afterAll(async () => {
+    for (const one of all()) await one.stop();
+  });
+
+  beforeEach(() => { for (const one of all()) one.reset(); });
+
+  // ── 1. the seam ──
+
   it('removing the test CA makes the fixture dial fail', async () => {
     const withAnchor = await dialKnowledgeSource({
       url: fixture.boundUrl('/query'),
@@ -478,20 +590,43 @@ describe('owner decision D7(a) — the trust anchor is a TEST seam and nothing e
     expect((withoutAnchor as { failure: string }).failure).toBe('transport');
   });
 
-  it('the PRODUCTION dial path uses the default trust store: no caller supplies an anchor', () => {
-    // The census is over shipped source, not over intent. Anything under
-    // __tests__ is the harness; anything else passing this option would make
-    // the seam reachable from production and is a failure here.
-    const offenders = readShippedSource('routes/knowledge.ts').includes('trustAnchors')
-      ? ['routes/knowledge.ts'] : [];
-    expect(offenders).toEqual([]);
-    expect(readShippedSource('services/KnowledgeSourceService.ts')).not.toContain('trustAnchors');
-    expect(readShippedSource('services/ServiceRegistry.ts')).not.toContain('trustAnchors');
-    // And the client itself never reads one from configuration.
+  it('the seam is unreachable from production: only the dial client and the pass-through executors name it', () => {
+    // The census is over EVERY shipped file, not over a list of suspects.
+    // The executors forward their own `options.trustAnchors` and nothing else;
+    // no route, service or configuration reader names the option, so no
+    // production caller can hand them one.
+    const naming = shippedFiles().filter((file) => readShippedSource(file).includes('trustAnchors'));
+    expect(naming).toEqual([
+      'services/KnowledgeBacklinksExecutor.ts',
+      'services/KnowledgeContentStatistics.ts',
+      'services/KnowledgeDialClient.ts',
+      'services/KnowledgeDocumentStatusExecutor.ts',
+      'services/KnowledgeEdgesExecutor.ts',
+      'services/KnowledgeFanoutExecutor.ts',
+      'services/KnowledgeGetExecutor.ts',
+      'services/KnowledgeLinksExecutor.ts',
+      'services/KnowledgeNeighbourhoodExecutor.ts',
+      'services/KnowledgeNotesListExecutor.ts',
+      'services/KnowledgeNotesRelay.ts',
+    ]);
+    // Knowledge views slices S2 and S4: the note reads (neighbourhood, outgoing links, the list) share one relay,
+    // KnowledgeNotesRelay, which the three executors hand their own option to. Slice G3 adds the backlinks and edges
+    // executors, which hand theirs to the same relay. KV-S8 adds KnowledgeContentStatistics.
+    for (const executor of ['services/KnowledgeBacklinksExecutor.ts', 'services/KnowledgeContentStatistics.ts', 'services/KnowledgeEdgesExecutor.ts',
+      'services/KnowledgeDocumentStatusExecutor.ts', 'services/KnowledgeFanoutExecutor.ts', 'services/KnowledgeGetExecutor.ts',
+      'services/KnowledgeLinksExecutor.ts', 'services/KnowledgeNeighbourhoodExecutor.ts', 'services/KnowledgeNotesListExecutor.ts', 'services/KnowledgeNotesRelay.ts']) {
+      const lines = readShippedSource(executor).split(NEWLINE).filter((line) => line.includes('trustAnchors'));
+      expect(lines.length).toBeGreaterThan(0);
+      for (const line of lines) {
+        expect({ executor, line, forwardsOwnOption: line.includes('trustAnchors?: string | string[]') || line.includes('options.trustAnchors') })
+          .toEqual({ executor, line, forwardsOwnOption: true });
+      }
+    }
+    // The client never reads trust from configuration, and sets the seam's
+    // `ca` only from the option, and never for a pinned row.
     const dialSource = readShippedSource(DIAL);
-    expect(dialSource).not.toMatch(/process\.env\.[A-Z_]*(CA|TRUST|ANCHOR)/);
-    // `ca` is set on the request ONLY from the option, never unconditionally.
-    expect(dialSource).toContain("...(options.trustAnchors !== undefined ? { ca: options.trustAnchors } : {}),");
+    expect(dialSource).not.toMatch(/process\.env\.[A-Z_]*(CA|TRUST|ANCHOR|CERT)/);
+    expect(dialSource).toContain('...(pinned === null && options.trustAnchors !== undefined ? { ca: options.trustAnchors } : {}),');
   });
 
   it('the seam refuses outside NODE_ENV=test, so it is unreachable in production', async () => {
@@ -506,6 +641,150 @@ describe('owner decision D7(a) — the trust anchor is a TEST seam and nothing e
     } finally {
       process.env.NODE_ENV = previous;
     }
+  });
+
+  // ── 2. the pinned path accepts exactly one certificate ──
+
+  const pinnedDial = (dial: typeof dialKnowledgeSource, url: string, trust: KnowledgeDialTrust): Promise<KnowledgeDialResult> =>
+    dial({ url, allowedNetworks: allowFixtureOnly, trust, timeoutMs: 2000 });
+
+  it('a pinned dial reaches its own certificate with no test anchor, in production mode; MUTATION: without the pin as `ca`, the default store refuses it', async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const pinned = await pinnedDial(dialKnowledgeSource, fixture.boundUrl('/query'), pinTo(fixture.certificate.cert));
+      expect(pinned.ok).toBe(true);
+    } finally {
+      process.env.NODE_ENV = previous;
+    }
+    expect(fixture.requests).toHaveLength(1);
+    const mutant = await pinnedDial(dialWithout(PIN_CA), fixture.boundUrl('/query'), pinTo(fixture.certificate.cert));
+    expect(mutant).toMatchObject({ ok: false, failure: 'transport' });
+    expect(fixture.requests).toHaveLength(1);
+  });
+
+  it('a different, independent certificate with the same name is refused, its log empty', async () => {
+    const answer = await pinnedDial(dialKnowledgeSource, sameName.boundUrl('/query'), pinTo(fixture.certificate.cert));
+    expect(answer).toMatchObject({ ok: false, failure: 'transport' });
+    expect(sameName.requests).toEqual([]);
+    expect(sameName.connections).toBe(1);
+  });
+
+  it('MUTATION: a certificate the pinned one ISSUED, with the same name, is refused only by the fingerprint check', async () => {
+    const shipped = await pinnedDial(dialKnowledgeSource, issuedByPin.boundUrl('/query'), pinTo(fixture.certificate.cert));
+    expect(shipped).toMatchObject({ ok: false, failure: 'transport', reason: 'pinned-certificate-mismatch' });
+    expect(issuedByPin.requests).toEqual([]);
+    const mutant = await pinnedDial(dialWithout(PIN_FINGERPRINT), issuedByPin.boundUrl('/query'), pinTo(fixture.certificate.cert));
+    expect(mutant.ok).toBe(true);
+    expect(issuedByPin.requests).toHaveLength(1);
+  });
+
+  it('MUTATION: the hostname check stays on: a pinned certificate that does not name the host is refused', async () => {
+    const shipped = await pinnedDial(dialKnowledgeSource, wrongName.boundUrl('/query'), pinTo(wrongName.certificate.cert));
+    expect(shipped).toMatchObject({ ok: false, failure: 'transport' });
+    expect(wrongName.requests).toEqual([]);
+    const mutant = await pinnedDial(dialWithout(PIN_HOSTNAME), wrongName.boundUrl('/query'), pinTo(wrongName.certificate.cert));
+    expect(mutant.ok).toBe(true);
+  });
+
+  it('MUTATION: an expired pin is refused BEFORE anything is dialed; without the date check the core connects', async () => {
+    const shipped = await pinnedDial(dialKnowledgeSource, expired.boundUrl('/query'), pinTo(expired.certificate.cert));
+    expect(shipped).toMatchObject({ ok: false, failure: 'refusedByPolicy', reason: 'pinned-certificate-outside-validity' });
+    expect(expired.connections).toBe(0);
+    const mutant = await pinnedDial(dialWithout(PIN_VALIDITY), expired.boundUrl('/query'), pinTo(expired.certificate.cert));
+    expect(mutant.ok).toBe(false);
+    expect(expired.connections).toBe(1);
+  });
+
+  it('MUTATION: a pinned row whose certificate is missing never falls back to another anchor', async () => {
+    const missing: KnowledgeDialTrust = { mode: 'pinned', certificatePem: null, certificateSha256: null };
+    const options = { url: fixture.boundUrl('/query'), allowedNetworks: allowFixtureOnly, trust: missing, trustAnchors: fixture.certificate.cert, timeoutMs: 2000 };
+    const shipped = await dialKnowledgeSource(options);
+    expect(shipped).toMatchObject({ ok: false, failure: 'refusedByPolicy', reason: 'pinned-certificate-missing' });
+    expect(fixture.connections).toBe(0);
+    const mutant = await dialWithout(PIN_NO_FALLBACK, "  if (options.trust?.mode === 'pinned' && options.trust.certificatePem) {")(options);
+    expect(mutant.ok).toBe(true);
+  });
+
+  it('a pinned row whose fingerprint does not match its own PEM is refused before anything is dialed', async () => {
+    const torn: KnowledgeDialTrust = { mode: 'pinned', certificatePem: fixture.certificate.cert, certificateSha256: sha256Of(sameName.certificate.cert) };
+    const answer = await pinnedDial(dialKnowledgeSource, fixture.boundUrl('/query'), torn);
+    expect(answer).toMatchObject({ ok: false, failure: 'refusedByPolicy', reason: 'pinned-certificate-invalid' });
+    expect(fixture.connections).toBe(0);
+  });
+
+  it('MUTATION: a pinned dial reuses no socket (agent: false); with the shared agent the second dial rides the first connection', async () => {
+    for (let i = 0; i < 2; i += 1) {
+      expect((await pinnedDial(dialKnowledgeSource, fixture.boundUrl('/query'), pinTo(fixture.certificate.cert))).ok).toBe(true);
+    }
+    expect(fixture.connections).toBe(2);
+    fixture.reset();
+    const mutant = dialWithout(PIN_NO_AGENT);
+    for (let i = 0; i < 2; i += 1) {
+      expect((await pinnedDial(mutant, fixture.boundUrl('/query'), pinTo(fixture.certificate.cert))).ok).toBe(true);
+    }
+    // A shared agent keeps the socket alive and rides it (or one an earlier
+    // dial left in its pool): fewer new connections than dials.
+    expect(fixture.connections).toBeLessThan(2);
+  });
+
+  it('a standard self-signed server leaf (CA:FALSE, digitalSignature + keyEncipherment, serverAuth) dials under its pin (owner ruling E617)', async () => {
+    const leafFixture = new KnowledgeFixtureSource('kw1-server-leaf', {
+      certificate: generateSelfSignedCertificate({ commonName: 'kw1-server-leaf', ipAddresses: ['127.0.0.1', privateHost], serverLeaf: true }),
+    });
+    await leafFixture.start(privateHost);
+    try {
+      expect(new crypto.X509Certificate(leafFixture.certificate.cert).ca).toBe(false);
+      const answer = await pinnedDial(dialKnowledgeSource, leafFixture.boundUrl('/query'), pinTo(leafFixture.certificate.cert));
+      expect(answer.ok).toBe(true);
+      expect(leafFixture.requests).toHaveLength(1);
+    } finally {
+      await leafFixture.stop();
+    }
+  });
+
+  it('an undotted compose service name passes the endpoint policy and the pinned dial', async () => {
+    // D1-d checks that validateKnowledgeEndpoint admits an undotted compose
+    // name, so the installer may register `https://relaybrain-gateway:<port>`
+    // with the gateway's self-signed leaf naming exactly that host.
+    const url = `https://relaybrain-gateway:${undotted.port}/query`;
+    expect(validateKnowledgeEndpoint(url, 'endpoint', allowFixtureOnly)).toBe(url);
+    const lookup = jest.spyOn(dns.promises, 'lookup').mockImplementation((async (host: string) => {
+      expect(host).toBe('relaybrain-gateway');
+      return [{ address: privateHost, family: 4 }];
+    }) as unknown as typeof dns.promises.lookup);
+    try {
+      const answer = await pinnedDial(dialKnowledgeSource, url, pinTo(undotted.certificate.cert));
+      expect(answer.ok).toBe(true);
+      expect(undotted.requests).toHaveLength(1);
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it('the trust of a row: pinned only when the row says pinned, carried even without its certificate', () => {
+    expect(dialTrustFor({})).toEqual({ mode: 'default' });
+    expect(dialTrustFor({ knowledge_endpoint_trust: 'default' })).toEqual({ mode: 'default' });
+    expect(dialTrustFor({ knowledge_endpoint_trust: 'pinned' })).toEqual({ mode: 'pinned', certificatePem: null, certificateSha256: null });
+    const pem = fixture.certificate.cert;
+    expect(dialTrustFor({ knowledge_endpoint_trust: 'pinned', knowledge_endpoint_certificate_pem: pem, knowledge_endpoint_certificate_sha256: sha256Of(pem) }))
+      .toEqual({ mode: 'pinned', certificatePem: pem, certificateSha256: sha256Of(pem) });
+  });
+
+  it('every knowledge dial passes its row\'s trust, from a SELECT that carries the trust columns', () => {
+    for (const executor of ['services/KnowledgeContentStatistics.ts', 'services/KnowledgeDocumentStatusExecutor.ts', 'services/KnowledgeFanoutExecutor.ts', 'services/KnowledgeGetExecutor.ts', 'services/KnowledgeNotesRelay.ts', 'services/KnowledgeWriteExecutor.ts']) {
+      const source = readShippedSource(executor);
+      const dials = source.split('dialKnowledgeSource({').length - 1;
+      expect({ executor, dials }).toEqual({ executor, dials: 1 });
+      expect({ executor, trust: /trust: dialTrustFor\((source\.)?row\),/.test(source) }).toEqual({ executor, trust: true });
+      for (const column of ENDPOINT_TRUST_COLUMNS) expect({ executor, column, selected: source.includes(`s.${column}`) }).toEqual({ executor, column, selected: true });
+    }
+    // And nothing else in the shipped tree dials a knowledge source.
+    const dialing = shippedFiles().filter((file) => /dialKnowledgeSource\(/.test(readShippedSource(file)));
+    expect(dialing).toEqual([
+      'services/KnowledgeContentStatistics.ts', 'services/KnowledgeDialClient.ts', 'services/KnowledgeDocumentStatusExecutor.ts', 'services/KnowledgeFanoutExecutor.ts',
+      'services/KnowledgeGetExecutor.ts', 'services/KnowledgeNotesRelay.ts', 'services/KnowledgeWriteExecutor.ts',
+    ]);
   });
 });
 

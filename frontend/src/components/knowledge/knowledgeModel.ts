@@ -20,15 +20,23 @@ export interface KnowledgeSource {
   slug?: string;
   description?: string;
   categories?: string[];
+  /** The archive categories the source declares (owner ruling E869: Browse never offers them). */
+  archiveCategories?: string[];
   compartments?: string[];
   compartment_mode?: string;
   protocol_version?: number;
   claimsMode: string;
+  /** The board's own source (F14-3b: it takes no compartment grants, so the Access tab never addresses it). */
+  inProcess?: boolean;
+  /** Notes design v1.2 ?6 (N9) and F14 ?3.6 (N10): present when this source supports bounded note neighbourhoods. */
+  notes?: { protocol_version: 1; neighbourhood?: true; links?: true; list?: true; backlinks?: true; edges?: true };
 }
 
 /** One result as it leaves the core: the reference is a sealed handle. */
 export interface KnowledgeHit {
   handle: string;
+  /** Stable note id (slice N1): the same for one reader and one note; never sent back to the core. */
+  noteId?: string;
   title: string;
   snippet: string;
   contentKind: string;
@@ -37,11 +45,57 @@ export interface KnowledgeHit {
   score?: number;
   updatedAt?: string;
   parentHandle?: string;
+  parentNoteId?: string;
+  original?: string;
+  originalNoteId?: string;
+  /** Search ratings (selector amendment v1.4): additive; `score` is unchanged. */
+  explain?: KnowledgeExplain;
+  authorityClass?: string;
+  /** A newer version exists; `by` is its sealed handle, present only when the caller may read it. */
+  superseded?: { by?: string; byNoteId?: string };
+  /** Honest match numbers and rule notes (selector amendment v1.5): additive; `score` is unchanged. */
+  match?: KnowledgeMatch;
+}
+
+/**
+ * The key a reader uses to tell that two answers named the same note (stable
+ * note id design v2 section 6, slice N1): the core's `noteId` when the answer
+ * carries one, else the handle (an older core, or a request without a
+ * principal). Every handle is sealed with a fresh nonce, so a handle alone
+ * never matches a repeat.
+ */
+export function noteKey(entry: { handle: string; noteId?: unknown }): string {
+  return typeof entry.noteId === 'string' && entry.noteId.length > 0 ? entry.noteId : entry.handle;
+}
+
+/** What the source said about one hit (core-validated). */
+export interface KnowledgeExplain {
+  retrievers?: string[];
+  legs?: { lexical?: number; semantic?: number };
+  sourceScore?: number;
+  sourceScoreMax?: number;
+  scoreKind?: string;
+}
+
+export interface KnowledgeMatch {
+  meaning?: number;
+  words: number;
+  strength?: 'strong' | 'weak';
+  wordScoreRaw?: number;
+  rules?: string[];
+}
+
+export interface KnowledgeReading {
+  kinds: string[];
+  rules: string[];
+  hint?: string;
+  reranker?: string;
 }
 
 export interface KnowledgeGroup {
   sourceId: string;
   sourceSlug: string;
+  reading?: KnowledgeReading;
   results: KnowledgeHit[];
 }
 
@@ -91,6 +145,30 @@ export function compartmentText(compartment: KnowledgeCompartment | undefined): 
   return compartment.label ? `${compartment.label} (${compartment.id})` : compartment.id;
 }
 
+const TITLE_UNICODE_ESCAPE_RE = /\\u([0-9a-fA-F]{4})/g;
+
+/**
+ * Decode literal `\uXXXX` escapes in displayed knowledge titles into Unicode
+ * characters when the code point is printable (>= 0x20, excluding control
+ * range 0x7F..0x9F and UTF-16 surrogates 0xD800..0xDFFF). Malformed escapes
+ * and disallowed code points remain untouched.
+ */
+export function unescapeKnowledgeTitle(raw: string): string {
+  if (!raw || !raw.includes('\\u')) return raw;
+  return raw.replace(TITLE_UNICODE_ESCAPE_RE, (match, hex: string) => {
+    const code = Number.parseInt(hex, 16);
+    if (
+      !Number.isFinite(code)
+      || code < 0x20
+      || (code >= 0x7f && code <= 0x9f)
+      || (code >= 0xd800 && code <= 0xdfff)
+    ) {
+      return match;
+    }
+    return String.fromCharCode(code);
+  });
+}
+
 /** The compartments a source declares, as the scope selector describes them. */
 export function sourceCompartmentsText(source: KnowledgeSource): string {
   if (source.compartment_mode === 'dynamic-opaque') return 'Compartments: set per item by the source';
@@ -104,6 +182,50 @@ export function scoreText(score: number | undefined): string {
 }
 
 /**
+ * SEARCH RATINGS (knowledge views S9, owner answer Q4 A; selector amendment
+ * v1.4): one hit's rating as every plane draws it, from the fields the core
+ * returned and nothing else. The parity fixture
+ * docs/contracts/knowledge-v2/fixtures-ratings-v1.4.json pins the same view
+ * for REST, MCP, the CLI and this page.
+ *
+ *   - the bar is the source's OWN score against the best possible in the mode
+ *     that ran (`explain.sourceScore / explain.sourceScoreMax`), never `score`;
+ *     a source with one ranking sends no score, so it has no bar, only a rank;
+ *   - "Words" / "Meaning" are the retrievers that matched;
+ *   - the authority class is the source's;
+ *   - "Superseded" links the newer version only when the core sealed one, which
+ *     it does only for a version the viewer may read.
+ */
+export interface RatingView {
+  barPercent: number | null;
+  barLabel: 'score' | 'rank agreement' | null;
+  chips: string[];
+  authority: string | null;
+  superseded: 'link' | 'word' | null;
+}
+const RATING_BAR_LABEL: Record<string, 'score' | 'rank agreement'> = { 'kf-weighted-rrf': 'score', 'rank-agreement': 'rank agreement' };
+const RATING_CHIPS: Array<[string, string]> = [['lexical', 'Words'], ['semantic', 'Meaning']];
+const RATING_AUTHORITY: Record<string, string> = {
+  canonical: 'Canonical', 'wrap-up': 'Wrap-up', 'human-authored': 'Human-authored', 'agent-derived': 'Agent-derived',
+};
+export function ratingView(hit: Pick<KnowledgeHit, 'explain' | 'authorityClass' | 'superseded'>): RatingView {
+  const explain = hit.explain ?? {};
+  const { sourceScore, sourceScoreMax, scoreKind } = explain;
+  const scored = typeof sourceScore === 'number' && Number.isFinite(sourceScore)
+    && typeof sourceScoreMax === 'number' && Number.isFinite(sourceScoreMax) && sourceScoreMax > 0
+    && typeof scoreKind === 'string' && scoreKind in RATING_BAR_LABEL;
+  const barPercent = scored ? Math.floor(Math.min(1, Math.max(0, sourceScore / sourceScoreMax)) * 100 + 0.5) : null;
+  const retrievers = Array.isArray(explain.retrievers) ? explain.retrievers : [];
+  return {
+    barPercent,
+    barLabel: scored ? RATING_BAR_LABEL[scoreKind] : null,
+    chips: RATING_CHIPS.filter(([name]) => retrievers.includes(name)).map(([, label]) => label),
+    authority: (hit.authorityClass && RATING_AUTHORITY[hit.authorityClass]) || null,
+    superseded: hit.superseded === undefined ? null : (hit.superseded.by ? 'link' : 'word'),
+  };
+}
+
+/**
  * The distinct words of a query, lower-cased, two characters or longer. Used
  * only to point at the words of the caller's OWN query that appear in the
  * title or snippet the core returned.
@@ -111,6 +233,131 @@ export function scoreText(score: number | undefined): string {
 export function queryTerms(query: string): string[] {
   const words = query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((word) => word.length >= 2);
   return [...new Set(words)];
+}
+
+/**
+ * Exact `kf-bm25-v1` query-term counter (selector amendment v1.5, owner Q1 A;
+ * parity fixture docs/contracts/knowledge-v2/fixtures-ratings-v1.5.json).
+ */
+export const KF_BM25_TOKENIZER_VERSION = 'kf-bm25-v1';
+const KF_BM25_STOPWORDS = new Set([
+  'the', 'an', 'and', 'or', 'but', 'of', 'to', 'for', 'in', 'on', 'at', 'by', 'with', 'from', 'as',
+  'is', 'are', 'was', 'were', 'be', 'been', 'being', 'it', 'its', 'this', 'that', 'these', 'those',
+  'not', 'no', 'do', 'does', 'did', 'has', 'have', 'had', 'will', 'would', 'can', 'could', 'should',
+  'may', 'might', 'than', 'then', 'so', 'if', 'into', 'about', 'over', 'under', 'out', 'up',
+  'we', 'you', 'they', 'he', 'she', 'them', 'his', 'her', 'our', 'your', 'their',
+  'oraz', 'lub', 'ani', 'ale', 'czy', 'jak', 'jest', 'sa', 'są', 'byc', 'być', 'bylo', 'było',
+  'byla', 'była', 'nie', 'tak', 'to', 'ten', 'ta', 'te', 'tego', 'tej', 'tym', 'tych',
+  'sie', 'się', 'ze', 'że', 'za', 'na', 'do', 'od', 'po', 'przez', 'przy', 'dla', 'jako',
+  'juz', 'już', 'tez', 'też', 'wiec', 'więc', 'ktory', 'który', 'ktora', 'która', 'ktore', 'które',
+  'jego', 'jej', 'ich', 'mi', 'mnie', 'nam', 'was', 'go', 'co', 'gdy', 'aby', 'bo', 'lecz', 'tylko', 'jeszcze',
+]);
+const KF_BM25_FOLD_EXTRA: Record<string, string> = {
+  'ł': 'l', 'đ': 'd', 'ø': 'o', 'ħ': 'h', 'ı': 'i', 'ŧ': 't', 'æ': 'ae', 'œ': 'oe', 'þ': 'th', 'ð': 'd',
+};
+
+function kfBm25Normalise(text: string): string {
+  return text.normalize('NFKC').replace(/[ßẞ]/g, 'ss').toLowerCase();
+}
+
+function kfBm25Fold(token: string): string {
+  const stripped = Array.from(token.normalize('NFKD')).filter((ch) => !/\p{M}/u.test(ch)).join('');
+  return Array.from(stripped).map((ch) => KF_BM25_FOLD_EXTRA[ch] ?? ch).join('');
+}
+
+function kfBm25Forms(token: string): string[] {
+  const folded = kfBm25Fold(token);
+  return folded === token ? [token] : [token, folded];
+}
+
+export function kfBm25QueryTerms(query: string): string[] {
+  const clean = kfBm25Normalise(query);
+  const out: string[] = [];
+  for (const m of clean.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+    const word = m[0];
+    if (Array.from(word).length < 2 || KF_BM25_STOPWORDS.has(word)) continue;
+    for (const form of kfBm25Forms(word)) {
+      if (!KF_BM25_STOPWORDS.has(form)) out.push(form);
+    }
+  }
+  for (const m of clean.matchAll(/[\p{L}\p{M}\p{N}]+(?:[._-]+[\p{L}\p{M}\p{N}]+)+/gu)) {
+    const run = m[0];
+    if (/[\p{Nd}._]/u.test(run)) out.push(...kfBm25Forms(run));
+  }
+  return [...new Set(out)];
+}
+
+export function kfBm25QueryTermCount(query: string): number {
+  return kfBm25QueryTerms(query).length;
+}
+
+export interface MatchView {
+  summary: string;
+  meaningText: string | null;
+  wordsText: string | null;
+  strength: 'strong' | 'weak' | null;
+  rawWordScore: string | null;
+  rules: string[];
+}
+
+export function matchView(hit: Pick<KnowledgeHit, 'match'>, query: string): MatchView {
+  const match = hit.match;
+  if (!match || typeof match.words !== 'number' || !Number.isFinite(match.words)) {
+    return { summary: 'not measured', meaningText: null, wordsText: null, strength: null, rawWordScore: null, rules: [] };
+  }
+  const hasMeaning = typeof match.meaning === 'number' && Number.isFinite(match.meaning);
+  const meaningText = hasMeaning
+    ? `Meaning ${Math.min(1, Math.max(0, match.meaning!)).toFixed(2)}`
+    : 'Meaning not measured';
+  const termCount = kfBm25QueryTermCount(query);
+  const clampedWords = Math.min(1, Math.max(0, match.words));
+  const wordsText = termCount > 0
+    ? `Words ${Math.min(termCount, Math.max(0, Math.round(clampedWords * termCount)))} of ${termCount}`
+    : `Words ${clampedWords.toFixed(2)}`;
+  const strength = match.strength === 'strong' || match.strength === 'weak' ? match.strength : null;
+  const rawWordScore = typeof match.wordScoreRaw === 'number' && Number.isFinite(match.wordScoreRaw)
+    ? `raw BM25 ${match.wordScoreRaw.toFixed(2)}`
+    : null;
+  const rules = Array.isArray(match.rules) ? match.rules.filter((r): r is string => typeof r === 'string' && r.length > 0) : [];
+  return {
+    summary: `${meaningText} · ${wordsText}`,
+    meaningText,
+    wordsText,
+    strength,
+    rawWordScore,
+    rules,
+  };
+}
+
+export interface GroupMatchView {
+  noStrongMatch: boolean;
+  emptyGroup: boolean;
+  readAs: string | null;
+  rules: string[];
+  hint: string | null;
+  rerankerNote: string | null;
+}
+
+export function groupNoStrongMatch(results: ReadonlyArray<Pick<KnowledgeHit, 'match'>>): boolean {
+  return results.length > 0
+    && results.some((r) => r.match?.strength === 'strong' || r.match?.strength === 'weak')
+    && !results.some((r) => r.match?.strength === 'strong');
+}
+
+export function groupMatchView(group: Pick<KnowledgeGroup, 'results' | 'reading'>): GroupMatchView {
+  const reading = group.reading;
+  const kinds = Array.isArray(reading?.kinds) ? reading!.kinds.filter((k): k is string => typeof k === 'string' && k.length > 0) : [];
+  const rules = Array.isArray(reading?.rules) ? reading!.rules.filter((r): r is string => typeof r === 'string' && r.length > 0) : [];
+  const hint = typeof reading?.hint === 'string' && reading.hint.length > 0 ? reading.hint : null;
+  const rerankerNote = reading?.reranker === 'skipped' ? 're-ranker not applied' : null;
+  return {
+    noStrongMatch: groupNoStrongMatch(group.results),
+    emptyGroup: group.results.length === 0,
+    readAs: kinds.length > 0 ? `Read as: ${kinds.join(', ')}` : null,
+    rules,
+    hint,
+    rerankerNote,
+  };
 }
 
 export interface ExplainRow {
@@ -150,6 +397,33 @@ export function explainHit(input: ExplainInput): ExplainRow[] {
       : 'The source reported no score.',
   });
   rows.push({ term: 'Position', detail: `${input.rank} of ${input.groupSize} from this source, in the source's own order.` });
+  if (hit.match) {
+    const mv = matchView(hit, input.query);
+    const parts = [mv.summary];
+    if (mv.rawWordScore) parts.push(mv.rawWordScore);
+    rows.push({ term: 'Match', detail: parts.join(' · ') });
+    if (mv.rules.length) rows.push({ term: 'Rules', detail: mv.rules.join('; ') });
+  }
+  const rating = ratingView(hit);
+  if (rating.barPercent !== null) {
+    rows.push({
+      term: 'Rating',
+      detail: rating.barLabel === 'rank agreement'
+        ? `${rating.barPercent}% rank agreement: how closely the source's rankings agreed on this result, against first in every ranking. It is not a measure of quality.`
+        : `${rating.barPercent}% of the best score possible in this search: first for every retriever that ran, in a canonical note.`,
+    });
+  } else if (hit.explain) {
+    rows.push({ term: 'Rating', detail: 'Not scored: the source ranked this result without a score to compare.' });
+  }
+  if (rating.chips.length) rows.push({ term: 'Matched on', detail: rating.chips.map((chip) => chip === 'Words' ? 'Words (the text)' : 'Meaning (similar ideas)').join(', ') });
+  const legs = hit.explain?.legs;
+  if (legs && (legs.lexical !== undefined || legs.semantic !== undefined)) {
+    rows.push({ term: 'Ranks', detail: [legs.lexical !== undefined ? `words ${legs.lexical}` : '', legs.semantic !== undefined ? `meaning ${legs.semantic}` : ''].filter(Boolean).join(', ') });
+  }
+  if (rating.authority) rows.push({ term: 'Authority', detail: rating.authority });
+  if (rating.superseded) {
+    rows.push({ term: 'Superseded', detail: rating.superseded === 'link' ? 'A newer version exists; open it from the result.' : 'A newer version exists.' });
+  }
   const haystack = `${hit.title}\n${hit.snippet}`.toLowerCase();
   const found = queryTerms(input.query).filter((term) => haystack.includes(term));
   rows.push({
@@ -294,11 +568,13 @@ const TRANSIENT_CODES: ReadonlySet<string> = new Set([
 const INVALID_ANSWER_CODES: ReadonlySet<string> = new Set(['source_protocol_error', 'source_response_invalid']);
 const STALE_LINK_CODES: ReadonlySet<string> = new Set([
   'handle_malformed', 'handle_tampered', 'handle_key_retired', 'handle_key_unknown', 'handle_version_unsupported',
-  'invalid_continuation', 'continuation_without_content_hash',
+  'invalid_continuation', 'continuation_without_content_hash', 'invalid_cursor',
 ]);
 const REQUEST_CODES: ReadonlySet<string> = new Set([
   'KNOWLEDGE_QUERY_INVALID', 'KNOWLEDGE_KINDS_INVALID', 'KNOWLEDGE_SOURCES_INVALID', 'KNOWLEDGE_LIMIT_INVALID',
   'KNOWLEDGE_TIMEOUT_INVALID', 'INVALID_SELECTOR', 'SOURCE_SELECTION_TOO_BROAD',
+  // Slice N1: the core's page cap for one walk; asking again with the same cursor cannot succeed.
+  'cursor_limit',
 ]);
 
 const ACCESS_TEXT: Record<KnowledgeSurface, string> = {
@@ -314,6 +590,11 @@ const INVALID_ANSWER_TEXT = 'The source answered with something that could not b
 const STALE_LINK_TEXT = 'This link to the item is no longer valid. Search again.';
 const CHANGED_TEXT = 'This item changed since its first window was read. Open it again from the results.';
 const FAILED_TEXT = 'Something went wrong and nothing was shown. Try again.';
+/**
+ * Knowledge views design v5 §2.2 and v6 item b: a vault source serves backlinks
+ * and neighbourhoods only once its link index carries the update they need.
+ */
+export const LINK_INDEX_PENDING_TEXT = 'Available after the link index update.';
 
 /**
  * The audit reference of a refusal, in either form the core mints: `ka_` and
@@ -351,6 +632,9 @@ export function classifyKnowledgeFailure(status: number, body: unknown, surface:
     if (INVALID_ANSWER_CODES.has(code)) return make('invalidAnswer', INVALID_ANSWER_TEXT, true);
     if (STALE_LINK_CODES.has(code)) return make('staleLink', STALE_LINK_TEXT, false);
     if (code === 'content_changed') return make('changed', CHANGED_TEXT, false);
+    if (code === 'not_supported') return make('request', 'This source does not support note link navigation.', false);
+    if (code === 'not_available_yet') return make('request', LINK_INDEX_PENDING_TEXT, false);
+    if (code === 'invalid_depth') return make('request', 'Neighbourhood depth must be 1 or 2.', false);
     if (REQUEST_CODES.has(code)) return make('request', requestText(record), false);
   } else if (status === 429 || status === 502 || status === 503 || status === 504) {
     return make('unavailable', UNAVAILABLE_TEXT[surface], true);

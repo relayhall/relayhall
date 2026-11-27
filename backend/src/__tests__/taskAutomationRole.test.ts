@@ -1,4 +1,4 @@
-import { resolveTaskAutomationRole, resolveTaskLifecycleRole } from '../utils/taskAutomationRole';
+import { resolveActorRole, resolveTaskAutomationRole, resolveTaskLifecycleRole } from '../utils/taskAutomationRole';
 
 describe('task automation role authority', () => {
   // journal_publisher stays in this list as the dormant seed row of the
@@ -38,5 +38,26 @@ describe('Task lifecycle role authority', () => {
     expect(resolveTaskLifecycleRole({ handle: 'x', principalRole: 'qa' })).toBe('qa');
     expect(resolveTaskLifecycleRole({ handle: 'x', principalRole: 'reviewer' })).toBe('reviewer');
     expect(resolveTaskLifecycleRole({ handle: 'x', principalRole: 'viewer' })).toBe('agent');
+  });
+
+  describe('mainAccountRole mapping (§3.4, E203, E696, m12, m13)', () => {
+    test.each(['admin', 'orchestrator'])(
+      'maps deriving Main with tasks:admin of %s Account to orchestrator',
+      (mainAccountRole) => {
+        expect(resolveTaskLifecycleRole({ handle: 'main-conn', principalRole: null, mainAccountRole })).toBe('orchestrator');
+      },
+    );
+
+    test.each(['operator', 'editor', 'user', 'viewer', 'unknown', 'reviewer', 'qa', ''])(
+      'maps deriving Main of %s Account to agent (m12: reviewer/qa never map to reviewer/qa)',
+      (mainAccountRole) => {
+        expect(resolveTaskLifecycleRole({ handle: 'main-conn', principalRole: null, mainAccountRole })).toBe('agent');
+      },
+    );
+
+    test('null or undefined mainAccountRole falls back to resolveActorRole (m13: resolveActorRole ignores mainAccountRole)', () => {
+      expect(resolveTaskLifecycleRole({ handle: 'main-conn', principalRole: null, mainAccountRole: null })).toBe('agent');
+      expect(resolveActorRole({ handle: 'main-conn', principalRole: null, mainAccountRole: 'admin' })).toBe('agent');
+    });
   });
 });

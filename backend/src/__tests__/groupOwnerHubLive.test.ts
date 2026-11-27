@@ -221,7 +221,7 @@ async function moveProject(who: Caller, projectId: string, ownerId: string | nul
 
 const hub = (who: Caller, query = '') => call(who, 'GET', `/approvals?view=hub${query ? `&${query}` : ''}`);
 const byId = (answer: Answer, id: string) => answer.json.approvals.find((item: any) => item.id === id);
-const history = (who: Caller, query: string) => call(who, 'GET', `/tasks/notifications?${query}`);
+const history = (who: Caller, query: string) => call(who, 'GET', `/notifications/timeline?${query}`);
 /** Every feed event this caller may read after `cursor`, page by page. */
 const feedSince = async (who: Caller, cursor: string): Promise<any[]> => {
   const events: any[] = [];
@@ -505,31 +505,22 @@ describe('(5) the bell counts Group ownership at the edit tier only (clause 13)'
   beforeAll(async () => {
     KEY = await moveStatus(T_OWNED_ONLY, P_OWNED_ONLY, OWNER);
   });
-  const keys = (answer: Answer): string[] => answer.json.notifications.map((n: any) => n.id);
+  const keys = (answer: Answer): string[] => answer.json.items.map((n: any) => n.key);
 
   it('My work lists a status move on a Group-owned Task to its manager', async () => {
-    const mine = await history(MANAGER, 'type=status');
+    const mine = await history(MANAGER, 'type=status&scope=mine');
     expect(mine.status).toBe(200);
     expect(keys(mine)).toContain(KEY);
   });
 
   it('a plain member\'s My work leaves it out', async () => {
-    expect(keys(await history(MEMBER, 'type=status'))).not.toContain(KEY);
+    expect(keys(await history(MEMBER, 'type=status&scope=mine'))).not.toContain(KEY);
   });
 
   it('the member still sees it under Everything I can see, and a non-member nowhere', async () => {
-    expect(keys(await history(MEMBER, 'type=status&who=all'))).toContain(KEY);
-    expect(keys(await history(OUTSIDER, 'type=status&who=all'))).not.toContain(KEY);
-    expect(keys(await history(OUTSIDER, 'type=status'))).not.toContain(KEY);
-  });
-
-  it('the unread count follows My work: the manager counts it, the member does not', async () => {
-    const manager = await history(MANAGER, 'type=status&unread=true');
-    expect(keys(manager)).toContain(KEY);
-    expect(manager.json.unreadCount).toBe(keys(manager).length);
-    const member = await history(MEMBER, 'type=status&unread=true');
-    expect(keys(member)).not.toContain(KEY);
-    expect(member.json.unreadCount).toBe(0);
+    expect(keys(await history(MEMBER, 'type=status&scope=all'))).toContain(KEY);
+    expect(keys(await history(OUTSIDER, 'type=status&scope=all'))).not.toContain(KEY);
+    expect(keys(await history(OUTSIDER, 'type=status&scope=mine'))).not.toContain(KEY);
   });
 });
 

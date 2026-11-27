@@ -101,7 +101,8 @@ test.each([{}, { description: 'Description', notes: 'Notes', dueAt: null, status
   const expectedBody = { ...body, ...(personality ? { personalityId: ID } : {}) };
   expect(board.mock.calls.filter(([, options]) => options.method === 'POST')).toHaveLength(1);
   expect(board).toHaveBeenLastCalledWith(
-    { authorization: `Bearer ${TOKEN}`, toolName: 'relayhall_task_create' },
+    // Card 62fc7bef: tools/call starts every call's own board-write count at zero; the mocked board moves none.
+    { authorization: `Bearer ${TOKEN}`, toolName: 'relayhall_task_create', boardWrites: 0 },
     { method: 'POST', path: '/tasks', body: expectedBody, headers: { 'Idempotency-Key': idempotencyKey }, requiredScope: 'tasks:write' },
   );
 });

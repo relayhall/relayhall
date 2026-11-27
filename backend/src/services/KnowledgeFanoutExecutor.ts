@@ -52,8 +52,10 @@
  * `kinds` is a CORE routing arm and is NOT sent (§5.5, §7.2). The caller's
  * credential never leaves core (§5.4). A v1 source receives `{ q, limit,
  * assertion? }`; a v2 source `{ q, limit, protocol_version: 2, filter,
- * budget_ms, assertion? }`, where `filter` is the normalized category filter
- * and `budget_ms` the time core waits for it (card 3e0ae06e). Nothing else —
+ * budget_ms, include_superseded?, assertion? }`, where `filter` is the
+ * normalized category filter, `budget_ms` the time core waits for it (card
+ * 3e0ae06e) and `include_superseded` the caller's opt-in to older versions
+ * (selector amendment v1.4, search ratings; sent only when true). Nothing else —
  * not `includeArchive`, no other source's anything, no foreign refs, no group
  * ids beyond the §5.3 minimization the signer applies.
  */
@@ -76,8 +78,10 @@ import {
 } from './KnowledgeArmEvaluator';
 import { signKnowledgeAssertion } from './KnowledgeAssertionSigner';
 import { dialKnowledgeSource } from './KnowledgeDialClient';
+import { dialTrustFor, type EndpointTrustRow } from './KnowledgeEndpointTrust';
 import { resolveChannelCredential, channelAuthDialOptions } from './KnowledgeChannelAuth';
 import { sealKnowledgeHandle } from './KnowledgeHandleSealer';
+import { knowledgeNoteIdField, knowledgeNoteIdReader } from './KnowledgeNoteId';
 import {
   KnowledgeCoverageBuilder,
   type KnowledgeCoverage,
@@ -86,6 +90,10 @@ import {
   validateSourceResults,
   KNOWLEDGE_RESPONSE_MAX_BYTES,
   type ValidatedKnowledgeResult,
+  type KnowledgeExplain,
+  type KnowledgeAuthorityClass,
+  type KnowledgeMatch,
+  type KnowledgeReading,
 } from './KnowledgeResultValidator';
 import { searchBoard, BOARD_COMPARTMENTS } from './KnowledgeBoardAdapter';
 import {
@@ -151,6 +159,31 @@ export function kindPriority(env: NodeJS.ProcessEnv = process.env): readonly Kno
 
 import { normalizeKnowledgeFilter, validateRetrieval, KnowledgeSelectorError, KnowledgeCompartment, scopedSourceCategories, type KnowledgeFilter, DEADLINE_FIRED, type DeadlineFired } from './KnowledgeV2';
 
+/**
+ * CodeMap v2 (CQ4, Q3 option A; selector amendment v1.7): the token a caller
+ * puts in `sources[]` to opt in to code symbols. Unified search excludes the
+ * CodeMap unless it is present.
+ */
+export const KNOWLEDGE_CODEMAP_SOURCE_TOKEN = 'codemap' as const;
+/** The category a CodeMap-capable source declares (descriptor categories) and its CodeMap hits carry. */
+export const KNOWLEDGE_CODEMAP_CATEGORY = 'relaybrain:codemap' as const;
+
+/** What the `"codemap"` token asked for: `only` when it stood alone (no Service id). */
+export interface KnowledgeCodemapSelection { include: true; only: boolean }
+
+/**
+ * Split a deduplicated `sources[]` into the Service ids the executor narrows
+ * by and the CodeMap opt-in. `["codemap"]` alone narrows by nothing and asks
+ * every readable CodeMap-capable Service for code only; `["codemap", <id>...]`
+ * narrows to those Services and asks them for prose and code; no token leaves
+ * `sources` exactly as given.
+ */
+export function splitCodemapSources(named: readonly string[]): { sources: string[] | undefined; codemap: KnowledgeCodemapSelection | undefined } {
+  const ids = named.filter((id) => id !== KNOWLEDGE_CODEMAP_SOURCE_TOKEN);
+  if (ids.length === named.length) return { sources: [...named], codemap: undefined };
+  return { sources: ids.length === 0 ? undefined : ids, codemap: { include: true, only: ids.length === 0 } };
+}
+
 export interface KnowledgeQueryRequest {
   protocol_version?: 2;
   categories?: readonly string[];
@@ -158,6 +191,8 @@ export interface KnowledgeQueryRequest {
   kinds: readonly KnowledgeContentKind[];
   /** §7.1's narrowing-only `sources[]`, already deduplicated and capped. */
   sources?: readonly string[];
+  /** CodeMap v2: the `"codemap"` opt-in, already stripped out of `sources`. Absent = prose only. */
+  codemap?: KnowledgeCodemapSelection;
   limitPerSource: number;
   timeoutMs: number;
   /**
@@ -167,11 +202,19 @@ export interface KnowledgeQueryRequest {
    * `scopedSourceCategories` and is never sent to a source.
    */
   includeArchive?: boolean;
+  /**
+   * Selector amendment v1.4 (search ratings): the caller asks for the older
+   * versions a source hides by default. Sent to a v2 source as
+   * `include_superseded: true`; it narrows nothing and grants nothing.
+   */
+  includeSuperseded?: boolean;
 }
 
 export interface KnowledgeGroup {
   sourceId: string;
   sourceSlug: string;
+  /** Query reading (selector amendment v1.5): how the source's rules read the question. */
+  reading?: KnowledgeReading;
   results: KnowledgeEmittedResult[];
 }
 
@@ -189,6 +232,22 @@ export interface KnowledgeEmittedResult {
   score: number;
   updatedAt?: string;
   parentHandle?: string;
+  original?: string;
+  /**
+   * Stable note id design v2 (slice N1): one id beside each content handle,
+   * named after it, the same for one reader and one note; absent when the
+   * request has no principal. Never an input.
+   */
+  noteId?: string;
+  parentNoteId?: string;
+  originalNoteId?: string;
+  /** Search ratings (selector amendment v1.4): additive, `score` unchanged. */
+  explain?: KnowledgeExplain;
+  authorityClass?: KnowledgeAuthorityClass;
+  /** A newer version exists; `by` is its sealed handle, present only when the caller may read it. */
+  superseded?: { by?: string; byNoteId?: string };
+  /** Honest match numbers and rule notes (selector amendment v1.5): additive, `score` unchanged. */
+  match?: KnowledgeMatch;
 }
 
 export interface KnowledgeQueryResponse {
@@ -206,7 +265,7 @@ export interface KnowledgeQueryOptions {
   trustAnchors?: string | string[];
 }
 
-interface SourceRow extends KnowledgeSourceArmRow {
+interface SourceRow extends KnowledgeSourceArmRow, EndpointTrustRow {
   name: string;
   knowledge_get_endpoint: string | null;
   knowledge_allowed_networks: string[] | null;
@@ -249,7 +308,7 @@ interface AdmittedSource {
 /** The per-source result of one leg, before it becomes coverage. */
 type LegOutcome =
   | { kind: 'absent' }
-  | { kind: 'answered'; partialReasons?: string[]; deadlineFired?: DeadlineFired; results: ValidatedKnowledgeResult[]; invalid: boolean; truncated: boolean; assertionJti?: string }
+  | { kind: 'answered'; partialReasons?: string[]; deadlineFired?: DeadlineFired; reading?: KnowledgeReading; results: ValidatedKnowledgeResult[]; invalid: boolean; truncated: boolean; assertionJti?: string }
   | { kind: 'timedOut' }
   | { kind: 'unavailable'; reason: 'transport' | 'rate-limited'; retryAfterSeconds?: number }
   | { kind: 'refusedBySource' }
@@ -296,6 +355,8 @@ export async function executeKnowledgeQuery(
   const clock = new KnowledgeRequestClock();
   const actor = req.authorizationActor ?? actorFromRequest(req);
   const coverage = new KnowledgeCoverageBuilder({ archiveIncluded: request.includeArchive === true });
+  // Stable note id design v2 (slice N1): ids are minted for the acting principal only.
+  const noteIdReader = knowledgeNoteIdReader(req);
 
   // ── LIMB (a) — knowledge-configured, decided by the ONE predicate ──
   //
@@ -393,7 +454,7 @@ export async function executeKnowledgeQuery(
     // once, so the wire filter, the sealed handles and the result check all
     // carry the same narrowed set. A source left with nothing current to
     // search is skipped with the existing reason `categories`.
-    const searchCategories = source.protocolVersion === 2
+    const scoped = source.protocolVersion === 2
       ? scopedSourceCategories({
         requested: request.categories,
         declared: source.categories,
@@ -401,6 +462,29 @@ export async function executeKnowledgeQuery(
         includeArchive: request.includeArchive === true,
       })
       : undefined;
+    // ── THE CODEMAP OPT-IN (CodeMap v2 CQ4, Q3 A; build note R2-N1) ──
+    // Without the token the CodeMap category is removed from what any source
+    // is asked to search, so the sealed-handle category check and the source's
+    // own include_codemap gate agree. With it, the category stays (the code
+    // hits carry it); alone, ONLY that category is asked of the Services that
+    // declare it, and a Service that does not is not CodeMap-capable.
+    const declaresCodemap = Boolean(source.categories?.includes(KNOWLEDGE_CODEMAP_CATEGORY));
+    if (request.codemap?.only && !declaresCodemap) { coverage.markSkipped(source.row.id, 'categories'); continue; }
+    let searchCategories = scoped;
+    if (source.protocolVersion === 2) {
+      if (request.codemap?.only) {
+        searchCategories = [KNOWLEDGE_CODEMAP_CATEGORY];
+      } else if (request.codemap) {
+        // With the opt-in and a narrowed set, the CodeMap category joins it (unless the caller named categories without it).
+        if (scoped !== undefined && declaresCodemap && !scoped.includes(KNOWLEDGE_CODEMAP_CATEGORY)
+          && (request.categories === undefined || request.categories.includes(KNOWLEDGE_CODEMAP_CATEGORY))) {
+          searchCategories = [...scoped, KNOWLEDGE_CODEMAP_CATEGORY];
+        }
+      } else if (declaresCodemap) {
+        // No opt-in: every category the source declares except the CodeMap one (an absent filter would admit it).
+        searchCategories = (scoped ?? source.categories ?? []).filter((category) => category !== KNOWLEDGE_CODEMAP_CATEGORY);
+      }
+    }
     if (searchCategories !== undefined && !source.categories?.some(c => searchCategories.includes(c))) { coverage.markSkipped(source.row.id, 'categories'); continue; }
     selected.push(searchCategories === undefined ? source : { ...source, searchCategories });
   }
@@ -549,7 +633,20 @@ export async function executeKnowledgeQuery(
       if (outcome.truncated) coverage.markTruncated(id);
       if (outcome.invalid) coverage.markInvalid(id);
       if (outcome.partialReasons?.length) coverage.markPartial(id, outcome.partialReasons, outcome.deadlineFired);
-      const emitted = outcome.results.map((result) => emit(result, id, source.descriptorVersion, source.protocolVersion === 2 ? normalizeKnowledgeFilter(request.kinds, source.searchCategories) : undefined));
+      const hasDocsClass = source.classes.some((k) => k === 'docs' || k === 'mixed');
+      const canSealDocOriginal = source.protocolVersion === 2
+        && (source.categories ?? []).includes('relaybrain:document')
+        && hasDocsClass;
+      const canSealAttachmentOriginal = source.protocolVersion === 2
+        && (source.categories ?? []).includes('kf:attachment')
+        && hasDocsClass;
+      let groupReading = outcome.reading;
+      if (request.protocol_version === 2 && groupReading) {
+        const readingBytes = Buffer.byteLength(JSON.stringify(groupReading));
+        if (emittedBytes + readingBytes > 900 * 1024) { coverage.markTruncated(id); groupReading = undefined; }
+        else { emittedBytes += readingBytes; }
+      }
+      const emitted = outcome.results.map((result) => emit(result, id, source.descriptorVersion, source.protocolVersion === 2 ? normalizeKnowledgeFilter(request.kinds, source.searchCategories) : undefined, canSealDocOriginal, noteIdReader, canSealAttachmentOriginal));
       const bounded = emitted.filter(result => {
         if (request.protocol_version !== 2) return true;
         const bytes = Buffer.byteLength(JSON.stringify(result));
@@ -559,6 +656,7 @@ export async function executeKnowledgeQuery(
       groups.push({
         sourceId: id,
         sourceSlug: source.row.slug,
+        ...(groupReading ? { reading: groupReading } : {}),
         results: bounded,
       });
       audit.push({
@@ -631,6 +729,10 @@ export async function executeKnowledgeQuery(
     const group = groups[index];
     while (group.results.length > 0 && overBudget()) {
       group.results.pop();
+      coverage.markTruncated(group.sourceId);
+    }
+    if (group.reading && overBudget()) {
+      delete group.reading;
       coverage.markTruncated(group.sourceId);
     }
   }
@@ -719,6 +821,8 @@ async function loadCandidateRows(): Promise<SourceRow[]> {
             c.knowledge_claims_mode, c.knowledge_subject_mode,
             c.knowledge_relevant_groups, c.knowledge_allowed_networks,
             c.knowledge_core_credential_ref, c.current_descriptor_version,
+            c.knowledge_endpoint_trust, c.knowledge_endpoint_certificate_pem,
+            c.knowledge_endpoint_certificate_sha256,
             c.descriptor
        FROM (
          SELECT s.id, s.slug, s.name, s.status, s.retired_at,
@@ -726,6 +830,8 @@ async function loadCandidateRows(): Promise<SourceRow[]> {
                 s.knowledge_claims_mode, s.knowledge_subject_mode,
                 s.knowledge_relevant_groups, s.knowledge_allowed_networks,
                 s.knowledge_core_credential_ref, s.current_descriptor_version,
+                s.knowledge_endpoint_trust, s.knowledge_endpoint_certificate_pem,
+                s.knowledge_endpoint_certificate_sha256,
                 v.descriptor
            FROM services s
            LEFT JOIN service_descriptor_versions v
@@ -899,6 +1005,9 @@ async function runLeg(
     limit: request.limitPerSource,
     ...(source.protocolVersion === 2 ? { protocol_version: 2, filter: normalizeKnowledgeFilter(request.kinds, source.searchCategories) } : {}),
     ...(source.protocolVersion === 2 ? { budget_ms: knowledgeSourceBudgetMs(legBudgetMs) } : {}),
+    ...(source.protocolVersion === 2 && request.includeSuperseded === true ? { include_superseded: true } : {}),
+    // CodeMap v2 (selector amendment v1.7): sent only on the opt-in, so a request without it is byte-identical.
+    ...(source.protocolVersion === 2 && request.codemap ? { include_codemap: true, codemap_only: request.codemap.only } : {}),
     ...(assertion ? { assertion } : {}),
   });
   const raced = await clock.race(dialKnowledgeSource({
@@ -912,6 +1021,8 @@ async function runLeg(
     // Preserve the legacy dial ceiling; only v2 declares a 256 KiB wire envelope.
     ...(source.protocolVersion === 2 ? { maxResponseBytes: KNOWLEDGE_RESPONSE_MAX_BYTES } : {}),
     ...(options.trustAnchors !== undefined ? { trustAnchors: options.trustAnchors } : {}),
+    // D1-d (E500): the row's trust, the default store or exactly its pinned certificate.
+    trust: dialTrustFor(source.row),
   }), legBudgetMs);
   if (raced.kind === 'unsettled') return { kind: 'timedOut' };
   if (raced.kind === 'failed') throw raced.error;
@@ -974,6 +1085,7 @@ async function runLeg(
   return {
     kind: 'answered',
     results: validated.results,
+    ...(validated.reading ? { reading: validated.reading } : {}),
     ...(retrieval?.status === 'partial' ? { partialReasons: retrieval.reasons } : {}),
     ...(deadlineFired !== undefined ? { deadlineFired: deadlineFired as DeadlineFired } : {}),
     invalid: validated.invalid,
@@ -987,9 +1099,10 @@ function emit(
   result: ValidatedKnowledgeResult,
   sourceId: string,
   descriptorVersion: number,
-  // v2 only: the filter this source was SENT (card 40e0e542: the narrowed
-  // one), sealed into every handle so a cited GET re-applies it.
   filter?: KnowledgeFilter,
+  canSealDocOriginal?: boolean,
+  reader: string | null = null,
+  canSealAttachmentOriginal?: boolean,
 ): KnowledgeEmittedResult {
   return {
     handle: sealKnowledgeHandle({
@@ -999,6 +1112,7 @@ function emit(
       r: result.ref,
       ...(filter ? { f: filter } : {}),
     }),
+    ...knowledgeNoteIdField('noteId', reader, sourceId, result.ref),
     title: result.title,
     snippet: result.snippet,
     contentKind: result.contentKind,
@@ -1015,8 +1129,48 @@ function emit(
           r: result.parentRef,
           ...(filter ? { f: filter } : {}),
         }),
+        ...knowledgeNoteIdField('parentNoteId', reader, sourceId, result.parentRef),
       }
       : {}),
+    ...(result.originalRef && (
+      (result.category === 'relaybrain:document-text' && canSealDocOriginal)
+      || (result.category === 'kf:attachment' && canSealAttachmentOriginal)
+    )
+      ? {
+        original: sealKnowledgeHandle({
+          s: sourceId,
+          dv: descriptorVersion,
+          c: result.compartment,
+          r: result.originalRef,
+          f: normalizeKnowledgeFilter(['docs']),
+        }),
+        // Named after its handle field although it addresses a document or attachment original.
+        ...knowledgeNoteIdField('originalNoteId', reader, sourceId, result.originalRef),
+      }
+      : {}),
+    ...(result.explain ? { explain: result.explain } : {}),
+    ...(result.authorityClass ? { authorityClass: result.authorityClass } : {}),
+    // The newer version leaves core sealed like any ref, in ITS Compartment and
+    // under the same filter, so a GET of it re-applies every arm. The source
+    // sent `by` only for a version the caller may read; without it, the word.
+    ...(result.superseded
+      ? {
+        superseded: result.superseded.by
+          ? {
+            by: sealKnowledgeHandle({
+              s: sourceId,
+              dv: descriptorVersion,
+              c: result.superseded.by.compartment,
+              r: result.superseded.by.ref,
+              ...(filter ? { f: filter } : {}),
+            }),
+            // Inside `superseded`, beside `by` (check note R4).
+            ...knowledgeNoteIdField('byNoteId', reader, sourceId, result.superseded.by.ref),
+          }
+          : {},
+      }
+      : {}),
+    ...(result.match ? { match: result.match } : {}),
   };
 }
 

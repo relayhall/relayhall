@@ -3,7 +3,9 @@ import type { AuthRequest } from '../middleware/auth';
 import type { LoadedPlugin, PluginLoader } from '../services/PluginLoader';
 import { activePluginAccount } from '../services/PluginAccountScope';
 import { isPluginV1, pluginAccountCan } from '../services/PluginHostContract';
+import { pluginAccessEntriesFor } from '../services/PluginAccessEntries';
 import { telemetryProjectionService } from '../services/TelemetryProjectionService';
+import { telemetryAdapterHealthService } from '../services/TelemetryAdapterHealthService';
 import { usageQuotaService } from '../services/UsageQuotaService';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { pluginMetricsService } from '../services/PluginMetricsService';
@@ -86,6 +88,38 @@ async function visiblePlugin(req: Request): Promise<{ plugin: LoadedPlugin; acco
   return availability.enabled ? { plugin, account: account! } : null;
 }
 
+/** The bridge's `telemetryStats` member: bounded, versioned on its own, one Account. */
+const PLUGIN_TELEMETRY_STATS_WINDOW_DAYS = 7;
+async function telemetryStatsForPlugin(accountId: string): Promise<Record<string, unknown>> {
+  const scope = { kind: 'account' as const, accountId };
+  const now = new Date();
+  const stats = await telemetryProjectionService.stats(scope, { windowDays: PLUGIN_TELEMETRY_STATS_WINDOW_DAYS, now });
+  const rollup = await telemetryProjectionService.connectorUsageRollup(scope, {
+    from: new Date(now.getTime() - PLUGIN_TELEMETRY_STATS_WINDOW_DAYS * 86_400_000), to: now, limit: 1_000,
+  });
+  const health = await telemetryAdapterHealthService.healthForConnectors(scope, { now });
+  return {
+    schemaVersion: 'rh.plugin.telemetry-stats/1',
+    observedAt: now.toISOString(),
+    windowDays: PLUGIN_TELEMETRY_STATS_WINDOW_DAYS,
+    totals: stats.totals,
+    modelMix: stats.modelMix,
+    effortMix: stats.effortMix,
+    cost: stats.cost,
+    byConnectorProductModel: rollup.byConnectorProductModel,
+    byAgent: rollup.byAgent,
+    breakdownTruncated: rollup.breakdownTruncated,
+    adapterHealth: health.map((h) => ({
+      connectorId: h.connectorId,
+      status: h.status,
+      reasonCodes: [...new Set([
+        ...h.adapters.map((a) => a.reasonCode),
+        ...h.quotas.map((q) => q.errorCode),
+      ].filter((code): code is string => typeof code === 'string'))].sort(),
+    })),
+  };
+}
+
 router.get('/:name/bridge', async (req: Request, res: Response) => {
   res.set('Cache-Control','private, no-store');
   try {
@@ -128,6 +162,12 @@ router.get('/:name/bridge', async (req: Request, res: Response) => {
       payload.boardMetrics = await boardMetricsService.read(account!,
         scopesSatisfy(authReq.scopes, 'tasks:read')
         && accountWideReach(account!, authReq.principal?.id, authReq.delegationLinks));
+      // Telemetry design v3 section 3.4 item 3 (E961): an ADDITIVE, bounded
+      // member under the SAME capability — no third capability string (C7).
+      // The Account's Stats rollups, the 7-day usage breakdown by Connector,
+      // product, model and Agent (All tokens and duration), and an adapter
+      // health summary, all under the Account's own telemetry narrowing.
+      payload.telemetryStats = await telemetryStatsForPlugin(account!);
     }
     if (capabilities.includes('usage.quotas')) payload.quotas = await usageQuotaService.read(account!);
     res.json(payload);
@@ -314,7 +354,7 @@ export async function pluginEffectiveSettingsHandler(req: Request, res: Response
     if (!principal || principal.status !== 'active' || bearerLayerFor(principal.kind, principal.parent_principal_id) !== ACCOUNT_BEARER_LAYER) {
       sendPluginNotFound(res); return;
     }
-    if (!pluginAccountCan(plugin.config, sub, capability)) { sendPluginNotFound(res); return; }
+    if (!pluginAccountCan(plugin.config, sub, capability, await pluginAccessEntriesFor(plugin.config, sub, capability))) { sendPluginNotFound(res); return; }
     if (!(await pluginSettingsService.availability(plugin.name, sub)).enabled) { sendPluginNotFound(res); return; }
     const effective = resolveEffectiveSettings(pluginSettingsSchemaOf(plugin),
       await pluginSettingsService.layers(plugin.name, sub), { includeBackend: true });

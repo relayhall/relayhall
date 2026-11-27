@@ -48,6 +48,8 @@ import groupsRoutes from './routes/groups';
 import directoryGroupReferencesRoutes from './routes/directoryGroupReferences';
 import accessProfilesRoutes from './routes/accessProfiles';
 import accessExplorerRoutes from './routes/accessExplorer';
+import accessMapRoutes from './routes/accessMap';
+import objectAccessRoutes from './routes/objectAccess';
 import warrantsRoutes from './routes/warrants';
 import approvalsRoutes from './routes/approvals';
 import delegationRoutes from './routes/delegation';
@@ -59,16 +61,26 @@ import pluginsRoutes from './routes/plugins';
 import pluginHostRoutes from './routes/pluginHost';
 import pluginAdminRoutes from './routes/pluginAdmin';
 import knowledgeRoutes, {
-  knowledgeContentsRouter, knowledgeQueriesRouter, knowledgeWritesRouter,
+  knowledgeContentsRouter, knowledgeQueriesRouter, knowledgeWritesRouter, knowledgeNotesRouter,
 } from './routes/knowledge';
 import { knowledgeSharedWritersRouter } from './routes/knowledgeSharedWriters';
 import { knowledgeSourceRegistrationsRouter } from './routes/knowledgeSourceRegistrations';
+import {
+  knowledgeSourceAccessRouter, knowledgeSourceAdministrationRouter, knowledgeSourceStatusRouter,
+} from './routes/knowledgeSourcePages';
+import { knowledgeStatisticsRouter } from './routes/knowledgeStatistics';
+import { knowledgeContentStatisticsRouter } from './routes/knowledgeContentStatistics';
+import { knowledgeRepositoriesRouter } from './routes/knowledgeRepositories';
+import { codeMapRouter } from './routes/codeMap';
 
 import reportsRoutes from './routes/reports';
 import litellmAdminRoutes from './routes/litellmAdmin';
 import webhooksRoutes from './routes/webhooks';
 import toolCatalogueRoutes from './routes/toolCatalogue';
 import connectorsRoutes from './routes/connectors';
+import connectorHoldsRoutes from './routes/connectorHolds';
+import gatewayRoutes from './routes/gateway';
+import identityLinksRoutes from './routes/identityLinks';
 
 export interface ProtectedRouteRegistration {
   /** Mount path, exactly as the server has always mounted it. */
@@ -131,6 +143,16 @@ export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
     note: 'AZ-A12 build 6 (card 1e56dbef): the Access Explorer read model; read-only, principals:read, narrowed in the handlers',
   },
   {
+    path: '/access-map',
+    router: accessMapRoutes,
+    note: 'Permission Map v1.4 (E1084): read-only, principals:read, active-only map, why <= map, and root-login-session-only simulate',
+  },
+  {
+    path: '/object-access',
+    router: objectAccessRoutes,
+    note: 'Card fce79f19: unified object-scoped role delegation and access attribution (project, phase, task, report, skill, blueprint)',
+  },
+  {
     path: '/warrants',
     router: warrantsRoutes,
     note: 'RH-P3.AZ-S4: login-session-only human surfaces with the §9.1 self-scope arm in the handlers',
@@ -142,7 +164,7 @@ export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
   {
     path: '/notifications',
     router: notificationsRoutes,
-    note: 'Card 5854f0d6 (E394, choice C3): Needs your action and the Timeline, tasks:read; every arm narrowed IN the query by its own ceiling and list scope. One MCP tool, read only (E467: relayhall_action_items_list over GET /notifications/actions/owner). Shares no prefix with /notification-endpoints or /tasks/notifications',
+    note: 'Card 5854f0d6 (E394, choice C3): Needs your action and the Timeline, tasks:read; every arm narrowed IN the query by its own ceiling and list scope. One MCP tool, read only (E467: relayhall_action_items_list over GET /notifications/actions/owner). Shares no prefix with /notification-endpoints',
   },
   { path: '/phases', router: phasesRoutes },
   { path: '/dashboard', router: dashboardRoutes },
@@ -150,6 +172,11 @@ export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
   { path: '/litellm', router: litellmAdminRoutes },
   { path: '/sessions', router: reporterHealthRoutes, note: 'reporter-ingest health seed (A18) — the only surviving /sessions route' },
   { path: '/telemetry', router: telemetryRoutes },
+  {
+    path: '/connector-holds',
+    router: connectorHoldsRoutes,
+    note: 'The core hold switch per connector (owner ruling E492, Budgets design 3.1/3.2, slice H1): GET /connector-holds/self reads the caller own chain under tasks:read (the one MCP read); the list and point reads are services:read, narrowed in the handler; set and release are login-session acts (release with step-up), decided in the handler, absent from MCP. Slice H2: enrolment (session + step-up), the hold Connector (holds:write) sets and clears its own Account holds and reads /connector-holds/holder/*, the Account reads /connector-holds/account/* under services:read; none on MCP.',
+  },
   {
     path: '/connectors',
     router: connectorsRoutes,
@@ -165,6 +192,11 @@ export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
     path: '/knowledge-contents',
     router: knowledgeContentsRouter,
     note: 'RH-KW1 candidate B: §8.2 drill-down. The handle is the only source selector.',
+  },
+  {
+    path: '/knowledge-notes',
+    router: knowledgeNotesRouter,
+    note: 'Knowledge views slice S4 (design v5 sections 2.3 and 12, amendment v6 items a, d, e, g): a source\'s note list, one page of at most 24 notes the source releases to the caller, by title or path. knowledge-contents:read like the links read; the core never lists a note itself, and the cursor is sealed and bound to the source, the list and the caller. On the same knowledge module (decision D8).',
   },
   {
     path: '/knowledge-queries',
@@ -186,6 +218,41 @@ export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
     router: knowledgeSourceRegistrationsRouter,
     note: 'Card 08792425 (member N6, the default-store design C7): two-way registration of a knowledge source from an installer bundle, its state and its return bundle. Root or an administrator login session in the handler, a step-up on the act; bearers are refused.',
   },
+  {
+    path: '/knowledge-source-administration',
+    router: knowledgeSourceAdministrationRouter,
+    note: 'F14-3a (E497): the administrator list of knowledge sources with their owner-plane settings (reference names and booleans, never a secret) and registration state, for the Knowledge page Sources tab. Root or an administrator login session in the handler; every bearer is refused. Not on MCP.',
+  },
+  {
+    path: '/knowledge-source-status',
+    router: knowledgeSourceStatusRouter,
+    note: 'F14-3a (E497): the reachability of a source from the core audit of its own searches and gets, aggregates only. Login sessions only (bearers refused): root or an administrator reads the estate, any other session reads the rows of its own Account for a source in its own queryable set; a source outside it answers the same 404 as an unknown id. Not on MCP.',
+  },
+  {
+    path: '/knowledge-source-access',
+    router: knowledgeSourceAccessRouter,
+    note: 'F14-3b (E497, choice C4, a new read authority; E548 carries it to MCP and the CLI): who may use a knowledge source, for the Knowledge page Access tab and relayhall_knowledge_access_get: the export selection, compartment grants, shared writers and the consent count. services:read; a login session or an rh_ bearer (at most the owner view, through its own authority): root or an administrator session reads every row; a Project owner on the change-request owner tier reads its own Projects with limited fields; anyone else reads empty rows; a source outside the viewer set answers the same 404 as an unknown id.',
+  },
+  {
+    path: '/knowledge-source-statistics',
+    router: knowledgeStatisticsRouter,
+    note: 'F14-3c (E497 sections 3.1 and 3.4; E537): the status panel recorded figures, queries per UTC day and the share each source answered, aggregates of the core audit of searches and gets over seven days. services:read; root or an administrator login session reads the estate, every other login session and every rh_ bearer only the rows of its own principal for the sources of its own queryable set.',
+  },
+  {
+    path: '/knowledge-source-content-statistics',
+    router: knowledgeContentStatisticsRouter,
+    note: 'KV-S8: Second Brain content and document digestion statistics per source (GET /knowledge-source-content-statistics/:id). services:read; root, administrator login session or administrator bearer reads the estate view, every other caller reads strictly its own readable figures.',
+  },
+  {
+    path: '/knowledge-repositories',
+    router: knowledgeRepositoriesRouter,
+    note: 'Repository map, slice RM-1 (design REPO-MAP v1.3, E538, sections 3.2-3.5): the knowledge repository records, their attachments to Groups and Projects and the forge host and credential declarations. knowledge-repositories:read|write|admin in the scope map; reads list only records whose map the caller reads, its own, or all for :admin, and conceal the rest as not found; a direct attach needs both authorities on a login session with a step-up, unregister a login session with a step-up, declarations an administrator login session with a step-up. Attach, unregister and erase are also change requests on the universal doors. MCP tools come in RM-5.',
+  },
+  {
+    path: '/code-map',
+    router: codeMapRouter,
+    note: 'CodeMap v2, slice RM-1b (E961(b), sections 4.3 and 5.6): the CodeMap reads (status, search, neighborhood, path, file) of one repository record. knowledge-repositories:read in the scope map; a record the caller cannot read answers 404 exactly as an unknown id; a readable one is carried to its knowledge Service Guardian, a channel slice RM-5 builds: until then every read answers 503 CODEMAP_EXTENSION_NOT_ENABLED. MCP tools, the dashboard and the CLI come in RM-6.',
+  },
   { path: '/identity-providers', router: identityProvidersRoutes },
   {
     path: '/scim',
@@ -193,6 +260,8 @@ export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
     note: 'RH-P5.SSO.W4: inbound SCIM 2.0 — directory-provisioning:write (A24), Identity provider resolved from the credential',
   },
   { path: '/notification-endpoints', router: notificationEndpointsRoutes },
+  { path: '/gateway', router: gatewayRoutes, note: 'F8 (E743, E944): messaging gateway control, verification, root-only installation/clearance governance' },
+  { path: '/identity-links', router: identityLinksRoutes, note: 'F8 (E743, E944): external chat platform identity link inspection and revocation' },
   { path: '/reports', router: reportsRoutes },
 ];
 

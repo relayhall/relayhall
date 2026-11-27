@@ -1,7 +1,7 @@
 import { authenticatedFetch } from '../../utils/auth';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
-import type { MapEdge, MapPhase, MapReport, MapTaskNode } from './mapGraphModel';
+import type { MapEdge, MapPhase, MapReport, MapTaskNode, MapTaskProgress } from './mapGraphModel';
 
 /** The filter scope the Map shares with the board (design 986be411 §3). */
 export interface MapGraphQuery {
@@ -37,7 +37,7 @@ export interface MapGraphResponse {
 
 export interface MapTaxonomyRow {
   id: string;
-  progress: { done: number; total: number } | null;
+  progress: MapTaskProgress | null;
 }
 
 const graphParams = (query: MapGraphQuery): URLSearchParams => {

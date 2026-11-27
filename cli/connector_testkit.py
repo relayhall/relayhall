@@ -542,6 +542,15 @@ class RingRoutes:
         self.minted = 0
         self.clock = None  # when set, every recorded call carries `at` (a pacing test's fake clock)
         self.list_fail_offsets = set()  # waiting-work list offsets that answer 503 (a failed page)
+        # A run's usage envelopes, posted under its Agent (telemetry design S-A): every POST as sent (raw bytes, the
+        # bearer), and statuses served (and consumed) before the route answers 200. A 429 carries Retry-After.
+        self.telemetry = []
+        self.telemetry_statuses = []
+        self.telemetry_retry_after = "0"
+        # (method, route) -> answers served (and consumed) before the route's own: (status, payload, headers).
+        self.overrides = {}
+        # GET /telemetry/discovery's answer (slice S-D1), or None: the stub board's own 404, a board that says nothing.
+        self.discovery = None
 
     def add_task(self, task):
         self.tasks[task["id"]] = task
@@ -579,6 +588,32 @@ class RingRoutes:
     def __call__(self, method, path, headers, body):
         parsed = _urlparse.urlsplit(path)
         route = parsed.path
+        if self.overrides.get((method, route)):
+            status, payload, extra = self.overrides[(method, route)].pop(0)
+            self.calls.append({"method": method, "path": route, "query": parsed.query, "who": self._who(headers),
+                               "body": json.loads(body) if body else None, "at": self.clock() if self.clock else None,
+                               "override": status})
+            return status, payload, "application/json", extra
+        if method == "GET" and route == "/api/telemetry/discovery" and self.discovery is not None:
+            self.calls.append({"method": method, "path": route, "query": parsed.query, "who": self._who(headers),
+                               "body": None, "at": self.clock() if self.clock else None})
+            return 200, self.discovery
+        if method == "POST" and route == "/api/telemetry/events":
+            who = self._who(headers)
+            if who != "agent":
+                return None  # the connector's own posts: the stub board's own telemetry route, unchanged
+            self.telemetry.append({"who": who, "authorization": headers.get("Authorization"), "raw": body,
+                                   "body": json.loads(body) if body else None})
+            self.calls.append({"method": method, "path": route, "query": parsed.query, "who": who,
+                               "body": self.telemetry[-1]["body"], "at": self.clock() if self.clock else None})
+            if self.telemetry_statuses:
+                status = self.telemetry_statuses.pop(0)
+                code = {429: "RATE_LIMITED", 403: "TELEMETRY_PRODUCT_NOT_DECLARED"}.get(status, "INJECTED_FAILURE")
+                return (status, {"success": False, "code": code}, "application/json",
+                        {"Retry-After": self.telemetry_retry_after} if status == 429 else None)
+            event_ids = [t["body"].get("event_id") for t in self.telemetry[:-1] if t["body"]]
+            return 200, {"success": True, "accepted": True,
+                         "duplicate": self.telemetry[-1]["body"].get("event_id") in event_ids}
         if route != "/api/tasks" and not route.startswith((
                 "/api/tasks/", "/api/events", "/api/notifications/actions", "/api/delegation/", "/api/credentials/",
                 "/api/phases/")):
@@ -905,6 +940,8 @@ def make_ring(rt, name=HANDLE, sock=None, spawn=None, trust_gate=None, notifier=
     # The ring's rate gate is measured by its own pacing test (a fake clock); elsewhere it must never slow a test.
     kwargs.setdefault("rate_per_minute", 600000)
     kwargs.setdefault("rate_burst", 100000)
+    # A run's telemetry waits (Retry-After, back-off) are asserted by the tests that record them; elsewhere none.
+    kwargs.setdefault("telemetry_sleep", lambda seconds: None)
 
     def ws_connect(url, headers, timeout):
         sockets.append({"url": url, "headers": dict(headers)})

@@ -52,7 +52,7 @@ concurrency:
 jobs:
 
   # DEFINITION ORDER IS LOAD ORDER. The runner has four job slots and this
-  # workflow has six jobs, so the two dispatched last decide the wall clock.
+  # workflow has thirteen jobs, so the two dispatched last decide the wall clock.
   # The carriage drill is the longest single step in the repository (17-29
   # minutes on runs 1019-1021) and cannot be split, so it goes first; the two
   # shortest jobs go last.
@@ -252,22 +252,83 @@ jobs:
         run: |
           proof_dir="$(mktemp -d)"
           python3 ../scripts/knowledge-default-scope-mutations.py --output-dir "$proof_dir/receipts"
-      # Card 1fd5de08, line 1 (owner ruling E428). Nine controls, each of which must
-      # redden exactly its declared tests of the console's live suite or its two
-      # vitest suites: the source list, the search fan-out and the get route
-      # each without the selector arm; the page filtering results on the
-      # client; the explain view dropping the score; the coverage lines
-      # dropping an unavailable source; the reader showing a refusal as a
-      # failure, naming the refusal's cause, and rendering source bytes as
-      # markup. The frontend installed above serves the vitest half.
-      - name: Knowledge search console mutation controls (F14 1fd5de08)
+      # F14 Knowledge pages, slice F14-3a (E497). Twenty controls, each of which must
+      # redden exactly its declared tests of the live suite, the fast suite or the
+      # two vitest suites: the login-session guard, the administrator question and
+      # the principal requirement dropped; every session reading the estate; a
+      # hidden source answering a different 404; the own-Account filter dropped from
+      # the search figures and from the get figures; the window dropped from each;
+      # an answer with dropped invalid results unclassed; a source refusal counted
+      # as an outage; a get nobody dialled counted as a failure; a row field beside
+      # the aggregates; a registered source listed as registered by hand; the
+      # channel bearer in the body; and, in the page, a person who is not an
+      # administrator shown an error, the owner-plane read moved to the Services
+      # list, an unhealthy plugin linked, a refusal called an outage and the
+      # tabpanel labelled by the wrong tab. The frontend installed above serves the
+      # vitest half.
+      - name: Knowledge Sources tab mutation controls (F14-3a)
         env:
           CI: 'true'
           RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
         run: |
           proof_dir="$(mktemp -d)"
-          python3 ../scripts/knowledge-console-mutations.py --output-dir "$proof_dir/receipts"
-      # Card b595b3b0. Eleven controls, each of which must redden exactly its
+          python3 ../scripts/knowledge-source-pages-mutations.py --output-dir "$proof_dir/receipts"
+      # F14 Knowledge pages, slice F14-3b (E497, choice C4: a new read authority).
+      # One control per guard of the Access tab read, each of which must redden
+      # exactly its declared tests of the live suite, the fast suite or the two
+      # vitest suites: the machine-credential refusal, a bearer never reading the
+      # administrator view and its Account's status (E548), the services:read
+      # ceiling, the caller's own point read of the source, the owner tier's
+      # owner-source basis and its enumeration, the resolved principal, the
+      # administrator question, the change-request owner tier, the owner's own
+      # source set and the filing door's service read, the identical 404 and the
+      # empty answer for no standing; what an owner never receives; each condition
+      # of the exporter's delivery filter; the stale and exported marks; and, in
+      # the page, who is shown the tab and asked, the request button outside the
+      # export, the board source and the dialog's starting compartment. The
+      # frontend installed above serves the vitest half.
+      - name: Knowledge Access tab mutation controls (F14-3b)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-source-access-mutations.py --output-dir "$proof_dir/receipts"
+      # F14 Knowledge pages, slice F14-3c (E497 sections 3.1 and 3.4). One control
+      # per guard of the status panel's recorded figures, each of which must
+      # redden exactly its declared tests of the live suite, the fast suite or
+      # the vitest suites: the session-or-bearer refusal, the estate for an
+      # administrator session only (never a bearer), the bearer's own principal
+      # and its resolved chain, the services:read ceiling, the own
+      # filter of each statement, the UTC window, the refusal outside the share,
+      # the null share, the caller's own source set, the aggregate-only select
+      # list and, in the panel, the read only on opening, the audience as the
+      # core answered and the refusal apart.
+      - name: Knowledge recorded figures mutation controls (F14-3c)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-statistics-mutations.py --output-dir "$proof_dir/receipts"
+      # NM D-2 (card 0a42b17d). One control per guard the D-2 write door adds to the
+      # core, each of which must redden exactly its declared tests of the door's
+      # fast or live suite: a Report or Task link read without the caller's scope
+      # ceiling or without its object authority, the cited revisions, the
+      # same-source note link, the two link lists, the source-minted token and the
+      # bare handle, the relay of links, nonce and retire, the body and JSON
+      # bounds, the via claim (login session, CLI session, Agent), and the pre-D-2
+      # door a source gets until its descriptor declares door_revision 2 (its body
+      # and request bounds, its field refusals, no via, the descriptor value and
+      # the one predicate).
+      - name: Knowledge write door D-2 mutation controls (0a42b17d)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-write-door-mutations.py --output-dir "$proof_dir/receipts"
+      # Card b595b3b0. Twenty-one controls, each of which must redden exactly its
       # declared tests of the live activity suite or the board and hook vitest
       # suites: activity read for ids the caller may not read; an absent
       # observation presented as activity; an earlier assignment epoch revived;
@@ -275,8 +336,15 @@ jobs:
       # still reading; an obsolete read publishing over a newer one; and the
       # 30d198df follow-ups: a board update emptying every badge; the board
       # reading cards outside In Progress; such a card showing a badge; clock
-      # skew refusing the batch; a kept row losing its deadline. The
-      # frontend installed above serves the vitest half.
+      # skew refusing the batch; a kept row losing its deadline. Card 3f14b57a
+      # (contract v2 on the card, the Map, the working list and Task details)
+      # re-anchors the card and board controls on the agent-write line and
+      # adds ten: the label rendered as markup; an active write that never
+      # expires; an omitted Task shown as none; colour as the only signal; a
+      # hidden page still reading; no skew tolerance; a failed read keeping
+      # the earlier answer; the working list ignoring the write time; no
+      # divider; the Map slot showing only a name. The frontend installed
+      # above serves the vitest half.
       - name: Task activity mutation controls (b595b3b0)
         env:
           CI: 'true'
@@ -322,6 +390,16 @@ jobs:
         run: |
           proof_dir="$(mktemp -d)"
           python3 ../scripts/plugin-health-probe-mutations.py --output-dir "$proof_dir/receipts"
+      # Card a4ee4a62, W140 (d): trusting the edge proxy by address. Four
+      # controls each must redden exactly their declared tests of
+      # trustProxyAddress.test.ts: the address check dropped (a direct caller's
+      # forged X-Forwarded-For becomes its key again), hop 0 trusted without the
+      # trusted-peer check, IPv6 entries compared as typed, the hop ceiling
+      # dropped. No database.
+      - name: Trust proxy by address real-red controls (a4ee4a62)
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/trust-proxy-address-mutations.py --output-dir "$proof_dir/receipts"
       - name: Blueprint document policy and census real-red controls (7e202fca)
         run: |
           python3 ../scripts/blueprints-document-mutations.py --output-dir /tmp/blueprint-document-proof
@@ -391,6 +469,103 @@ jobs:
         run: |
           proof_dir="$(mktemp -d)"
           python3 ../scripts/lenses-gates-mutations.py --output-dir "$proof_dir/receipts"
+      # F2 subtask 2085756 (LENSES-c c2; AUTHZ amendment AZ-A8, ruling E483):
+      # every guard of the steward grant arm ships a mutation that reddens it
+      # alone - the two scope rules and /grants' root rule, the fixed grantee,
+      # the standing's session test, both roles, the live fragment, the person
+      # test and its row locks, the three types, the wildcard, admin, the
+      # manager ceiling, the read check, the content cap and its source verbs,
+      # the covering horizon, the duplicate, both step-up bindings, the steward
+      # origin, the revoke's projection and origin test and the refusal audit -
+      # each of which must redden exactly its declared tests of the live and
+      # register suites, in a disposable copy, with a closing baseline and a
+      # fingerprinted source.
+      - name: Steward grant arm mutation controls (2085756)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/steward-grant-mutations.py --output-dir "$proof_dir/receipts"
+
+  knowledge_console_controls:
+    name: Knowledge search console mutation drill
+    # Machinery queue 9b761f09: the console drill (about 105 controls, growing
+    # to about 116, roughly 56 minutes of work on its own) left
+    # mutation_controls at 135 of its 150 minutes, so it has this job to
+    # itself. It already migrates a fresh template database and restores this
+    # job's database at the end (docs/ci.md), so moving it changes nothing it
+    # reads. 120 minutes is about twice its measured work, for a busy runner.
+    timeout-minutes: 120
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The drill copies the committed tree; the history is fetched so a
+          # copy is the same tree a developer's checkout holds.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        run: node scripts/wait-for-postgres.js
+      - name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      - name: Install the frontend for the Knowledge search console drill (F14 1fd5de08)
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      # Card 1fd5de08, line 1 (owner ruling E428). 90 controls, each of
+      # which must redden exactly its declared tests of the console's live suite
+      # or its six vitest suites: the source list, the search fan-out and the
+      # get route each without the selector arm; the page filtering results on
+      # the client; the explain view dropping the score; the coverage lines
+      # dropping an unavailable source; one per class of the shared failure map;
+      # and (KV-1, d1063d31) every place note bytes meet the DOM: the side
+      # panel's and the full page's Raw views and loading fallbacks as markup,
+      # no sanitiser, handlers kept, the URL rule dropped, code and diagram
+      # source unescaped, a diagram inlined, no output pass, either side of the
+      # frame protocol accepting any sender, the full-page link unencoded and a
+      # reference link for any id; and (round 3c) 59 more, one per place
+      # the page, the panel, the console results and the Notes explorer show
+      # note or source text, rendered as markup. Every mutant must type-check.
+      # The frontend installed above serves the vitest half.
+      - name: Knowledge search console mutation controls (F14 1fd5de08)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-console-mutations.py --output-dir "$proof_dir/receipts"
 
   drill_controls:
     name: Mutation and compiled-process drills given a tier
@@ -401,7 +576,10 @@ jobs:
     # database; the two expensive ones stay on demand (docs/ci.md, "Drills
     # outside both tiers"). The compiled-process drill that needs a FRESH
     # database runs first. The two drills that bring their own databases run
-    # in board_drill_controls, so neither job comes near its budget.
+    # in board_drill_controls, so neither job comes near its budget. The
+    # Connector ring drill (about 46 minutes, pytest only, no database) runs
+    # in blueprint_controls: with it this job measured 126 to 139 minutes and
+    # full-tier run 7601 reached the 150-minute timeout in its last step.
     timeout-minutes: 150
     runs-on: relayhall-full
     defaults:
@@ -594,18 +772,6 @@ jobs:
         run: |
           proof_dir="$(mktemp -d)"
           python3 ../scripts/group-principal-mutations.py --output-dir "$proof_dir/receipts"
-      - name: Notification hub mutation controls (b1e3b16d)
-        env:
-          CI: 'true'
-          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
-          DB_HOST: postgres
-          DB_PORT: '5432'
-          DB_NAME: relayhall_ci
-          DB_USER: relayhall_ci
-          DB_PASSWORD: relayhall_ci
-        run: |
-          proof_dir="$(mktemp -d)"
-          python3 ../scripts/notification-hub-mutations.py --output-dir "$proof_dir/receipts"
       - name: Group owner hub mutation controls (a9b1e69c)
         env:
           CI: 'true'
@@ -699,16 +865,6 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
         run: python3 ../scripts/connector-wake-kinds-mutations.py --output-dir "$(mktemp -d)/proof"
-      # Owner ruling E462 S5: the connector's ring (cli/relayhall_connector_ring.py).
-      # Each control withdraws one guard (the acknowledgement, the receive-only
-      # rule, the local policy, the Agent per run, the run's MCP isolation,
-      # publisher trust, the own-work guard, supervision, the secret strip) in
-      # a copy of cli/ and must redden exactly its declared tests of the ring,
-      # census and task suites, by an assertion. pytest only; no database.
-      - name: Connector ring mutation controls (E462 S5)
-        run: |
-          python3 -c 'import pytest' 2>/dev/null || pip install --quiet --break-system-packages pytest
-          python3 ../scripts/connector-ring-mutations.py --output-dir "$(mktemp -d)/proof" --jobs 2
       # Owner ruling E462 S4b: each control withdraws one verification-mode
       # guard (setter, timing, finish, claim, the verifier-agent arm, G(Task),
       # the legacy arm, the wake) in a copy of the tree and must redden exactly
@@ -724,6 +880,58 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
         run: python3 ../scripts/verification-modes-mutations.py --output-dir "$(mktemp -d)/proof"
+      # Owner ruling E492 (Budgets, slice H1): each control withdraws one guard
+      # (the gate, the classifier and its census, the Agent-mint refusal, the
+      # connector predicate, agents-only, expiry, the memo, fail open, the
+      # one-Account batch, the holder-only clear, the release session, standing
+      # and step-up, the release window, the hub and owner-queue exclusions, the
+      # Timeline reader) in a copy of the tree and must redden exactly its
+      # declared tests of the live suite and the classifier census, which also
+      # run once in live_gates (npm run test:connector-holds).
+      - name: Connector holds mutation controls (E492 H1)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: python3 ../scripts/connector-holds-mutations.py --output-dir "$(mktemp -d)/proof"
+      # Card 9b761f09 (the beta.109 review): the planner-cost gate's own
+      # controls. Each control puts one cost regression back (the arm per Task
+      # row, the text candidate filter, an arm that admits any Task, a filter
+      # that takes any letter case) in a copy of the tree and must redden
+      # exactly its declared tests of the live suite, which also runs once in
+      # live_gates (npm run test:authorization-planner-cost).
+      - name: Task authorization planner cost mutation controls (9b761f09)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: python3 ../scripts/authorization-planner-cost-mutations.py --output-dir "$(mktemp -d)/proof"
+      # Owner ruling E492 (Budgets, slice H2): each control withdraws one guard
+      # (holds:write carried alone and never on an Agent, the hold Connector's
+      # fixed scopes, the holder check, its exemption, the enrolment step-up,
+      # viewer refusal and one live enrolment, leaving, the one-Account reads,
+      # the holder's own release windows, the observation writer, the retention
+      # prune, the scope census) in a copy of the tree and must redden exactly
+      # its declared tests of the live suite and the holds:write census, which
+      # also run once in live_gates (npm run test:connector-holds).
+      - name: Connector hold enrolment mutation controls (E492 H2)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: python3 ../scripts/connector-hold-enrolment-mutations.py --output-dir "$(mktemp -d)/proof"
 
   board_drill_controls:
     name: Board-wide mutation drills on their own databases
@@ -1021,6 +1229,20 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
         run: node scripts/load-base-schema.js && npm run migrate
+      # Owner ruling E462 S5: the connector's ring (cli/relayhall_connector_ring.py).
+      # It moved here from drill_controls, which it pushed past its 150-minute
+      # timeout (full-tier run 7601). It reads no database, so its place in
+      # a job changes no other step's database state; it runs first, on the
+      # clean checkout.
+      # Each control withdraws one guard (the acknowledgement, the receive-only
+      # rule, the local policy, the Agent per run, the run's MCP isolation,
+      # publisher trust, the own-work guard, supervision, the secret strip) in
+      # a copy of cli/ and must redden exactly its declared tests of the ring,
+      # census and task suites, by an assertion. pytest only; no database.
+      - name: Connector ring mutation controls (E462 S5)
+        run: |
+          python3 -c 'import pytest' 2>/dev/null || pip install --quiet --break-system-packages pytest
+          python3 ../scripts/connector-ring-mutations.py --output-dir "$(mktemp -d)/proof" --jobs 2
       - name: Blueprint canonical runtime and gate real-red controls (7e202fca)
         env:
           RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
@@ -1050,6 +1272,8 @@ jobs:
     # on its own fresh database; neither existing order-sensitive job changes.
     # 150m is the runner ceiling, not a measured budget. Exact runner timing
     # and all 17 declared red controls remain acceptance requirements.
+    # Card 5752ccb0 adds the A1 report-delete drill (15 controls, about 15
+    # minutes on the lane host) after the role-grant-expiry drill.
     timeout-minutes: 150
     runs-on: relayhall-full
     defaults:
@@ -1102,6 +1326,19 @@ jobs:
           proof_dir="$(mktemp -d)"
           npm run drill:role-grant-expiry -- --output-dir "$proof_dir/receipts"
           cat "$proof_dir/receipts/closure.json"
+      # Card 5752ccb0 (E767 amendment A1). Fifteen controls, each red at exactly its
+      # declared tests: on the A1 tests of the Task Report link suite, the apply
+      # check, NOWAIT on the approval path and on the Report row alone, the lock
+      # order, rules (i) and (ii) (the second on the higher-id linked Task), the
+      # filing's readable-Task filter, fail closed, and the feed lock taken last in
+      # each of the five Task terminal writers; on the reaper's lock-order unit
+      # suite, the reaper's order. Each control is type-checked first. It edits a
+      # private copy of the tree. Measured on the lane host: about 15 minutes.
+      - name: Report delete through a change request mutation controls (5752ccb0)
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/report-delete-change-request-mutations.py --output-dir "$proof_dir/receipts"
+          cat "$proof_dir/receipts/closure.json"
       # Card 14d33463: the MCP/REST Task archive parity drill (94b3b6ea) reads
       # `backend/dist`, so it builds first. It starts the compiled MCP ingress
       # and REST routers in process and owns only randomly named rows in this
@@ -1115,14 +1352,422 @@ jobs:
           npm run build
           npm run test:archive-mcp-live
 
+  live_gates_targets:
+    name: Live change-request and Main target gates against a real PostgreSQL
+    # Split out of `live_gates` (machinery queue 9b761f09): the change-request
+    # target drills, the F2-MAIN live suites and the RF-4 Main key seeding gates,
+    # in their original relative order. `live_gates` alone passed 150 minutes
+    # once the review fix batch wired more live suites into it. Measured on the
+    # full tier: about 92 minutes for the change-request and F2-MAIN steps (the
+    # target mutation drill is 62 to 64 of them), plus the RF-4 steps and set-up,
+    # so about 100 minutes in all. The timeout is the runner's own 150-minute
+    # ceiling. Own database service: no step here reads rows from the other job.
+    timeout-minutes: 150
+    runs-on: relayhall-full
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relayhall_ci
+          POSTGRES_PASSWORD: relayhall_ci
+          POSTGRES_DB: relayhall_ci
+          PGCTLTIMEOUT: '300'
+          POSTGRES_INITDB_ARGS: --no-sync
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci"
+          --health-start-period 120s --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The migration-ledger gate resolves a BASELINE commit and fails
+          # closed when it cannot (review 696bff8c, R2-F5): a shallow clone has
+          # no `origin/main` and no first parent, so the deletion and
+          # append-only controls would have nothing to compare against. A
+          # warning-and-skip is not a safety control, so the history it needs
+          # is fetched instead of the control being softened.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      # Runner service health is supplemental: this job must independently pass
+      # the TCP/query readiness gate before loading schema or running any tests.
+      - name: Wait for PostgreSQL to accept connections
+        env:
+          PGHOST: postgres
+          PGPORT: '5432'
+          PGUSER: relayhall_ci
+          PGPASSWORD: relayhall_ci
+          PGDATABASE: relayhall_ci
+        # A shared, bounded gate keeps two successful queries two seconds apart.
+        # Slow first boot is allowed up to 180s; failures retain safe diagnostics.
+        run: node scripts/wait-for-postgres.js
+      - name: Bring up the contract database (base schema + migrations)
+        env:
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: node scripts/load-base-schema.js && npm run migrate
+      # Card 502fb19e (the universal change request, owner ruling E325,
+      # migration 158; train T1). Kind change is filed on the bearer door by
+      # every tier, refused by name with a durable audit, decided on /approvals
+      # with ONE step-up by root or an administrator session (a root session
+      # alone for grant edits and revocations), and applied by the existing
+      # executors: grant rows for an Account and a Group, a grant edit and
+      # revocation, a credential's scopes, a credential collected by its target
+      # Connector, a compartment row and a writer-list row. The stale check,
+      # self-decision, the export selection at decide, the deparse of the five
+      # restated arms and the lifecycle exporter's byte-equal read-back are
+      # read back from stored rows. No `if:` guard, as for every gate here.
+      - name: 'Universal change requests: model, standing and decide, live (e97e65ea T1)'
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:change-requests
+      # The six controls of the change-request drill, each red at exactly its
+      # declared tests: the change arm removed, a self-decision admitted, a
+      # second step-up consumed, the ELSE arm changed, the E299 F3 filter
+      # dropped, and the KNOWLEDGE_NOT_EXPORTED re-check at decide dropped.
+      - name: 'Universal change requests: mutation controls (e97e65ea T1)'
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/change-request-mutations.py --output-dir "$proof_dir/receipts"
+      # Card 9ce0b0b0 (the universal change request, owner ruling E325; train
+      # T2 slice S4). The identity targets are filed on both doors, refused by
+      # name, decided with ONE step-up and applied by the executors of the
+      # direct acts with the decider as the standing principal: a role through
+      # the lifted role-change seam, a new Account by a root session only, an
+      # Account's status on both doors through the one status seam (sessions
+      # revoked, requests naming it lapsed), another principal's credential
+      # revoked, and the four warrant acts (a warrant filed over MCP writes
+      # nothing until a person decides). Slice S5 adds its object section beside
+      # it in the same script: a Project's owner, a Task's and a Report's account
+      # owner, the default Verifiers, a Charter revision, a Phase goal, a Task's
+      # roles, restricted access and a Report's opening visibility, each applied
+      # by its direct act with the decider as the acting principal, within the
+      # decider's own reach on the object. No `if:` guard, as for every gate here.
+      - name: 'Universal change requests: identity and object targets, live (e97e65ea T2)'
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:change-request-targets
+      # The seventeen controls of the T2 drill, each red at exactly its declared
+      # tests: the target principal, a revoked credential's holder and a
+      # warrant's holder deciding; an operator giving an elevated role; the
+      # status seam's session revoke, its lapse and its direct door dropped;
+      # the root-only identity targets decided by an administrator; the role
+      # and warrant stale checks dropped; a role narrowed sideways; a warrant
+      # cap widened; a pin loosened by request; a user asking a role on its own
+      # Connector; the role not published after COMMIT; the warrant losing the
+      # decision's step-up; and principal.create losing the decision ledger.
+      # Slice S5's thirty-one controls, each measured on the object section's
+      # own suite: the decider's reach on the object unchecked per target, the
+      # decider's session facts replaced, the principal a change names deciding
+      # it, forged or foreign decision evidence on both seams that accept it,
+      # the Group arms of a Project's owner, the new Report executor's three
+      # refusals, the filing standing and grantee, the access audit row, the
+      # opening-only visibility, both stale checks, and E311 on both routes.
+      - name: 'Universal change requests: mutation controls (e97e65ea T2)'
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/change-request-target-mutations.py --output-dir "$proof_dir/receipts"
+      # RF-3: the live suites of the Main derivation train, each a named step that FAILS
+      # when its database is missing or unusable (RELAYHALL_LIVE_REQUIRED), never skips.
+      - name: 'F2-MAIN S0: standard refusal and audit rows, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:s0-refusal-audit
+      - name: 'F2-MAIN S1: tranche one targets and guards, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:s1-tranche1
+      - name: 'F2-MAIN S2: Main resolver and readers, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:s2-main-resolver
+      - name: 'F2-MAIN S3: Main narrowing, revert and rotation, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:s3-main-narrowing
+      - name: 'F2-MAIN S4: Main role, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:s4-main-role
+      - name: 'F2-MAIN S5: OAuth Main transition, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:s5-oauth-transition
+      - name: 'F2-MAIN S6: Main disclosure, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:s6-main-disclosure
+      # RF-4 slice B: every appointment door seeds the Main keys (E717); the live suite FAILS without its database.
+      - name: 'RF-4 Main key seeding, live (93b9683b)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:main-key-seeding
+      - name: 'RF-4 Main key seeding mutation controls (93b9683b)'
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/main-key-seeding-mutations.py --output-dir "$proof_dir/seeding-receipts"
+          python3 ../scripts/main-key-seeding-mutations.py --suite resolver --output-dir "$proof_dir/resolver-receipts"
+          python3 ../scripts/main-key-seeding-mutations.py --suite narrowing --output-dir "$proof_dir/narrowing-receipts"
+      - name: 'F2-MAIN T2a: Task targets, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:t2a-task-targets
+      - name: 'F2-MAIN T2b: registry targets, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:t2b-registry-targets
+      - name: 'F2-MAIN T3a: identity targets, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:t3a-identity-targets
+      - name: 'F2-MAIN T3b: configuration targets, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:t3b-config-targets
+      - name: 'F2-MAIN T3c: REST targets, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:t3c-rest-targets
+      - name: 'F2-MAIN T3d: E716 targets, live (RF-3)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:t3d-e716-targets
+      # Note erase design v1.4 (owner ruling E794; card c1694c88): the knowledge.note_erase
+      # target's live suite (filing arms, the owner-only decider, the signed order, the
+      # receipt back, the owner told) and its mutation drill, one named control per guard.
+      - name: 'Knowledge note erasure target, live (c1694c88)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:note-erase-target
+      - name: 'Knowledge note erasure target: mutation controls (c1694c88)'
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-note-erase-mutations.py --output-dir "$proof_dir/receipts"
+      # Document door section 10 (DD-7, card 7caff884): the knowledge.document_erase target's
+      # live suite (filing on document commits only, the owner-only decider with
+      # knowledge-documents:write, the order, the receipt, the bytes line for root and
+      # administrators only).
+      - name: 'Knowledge document erasure target, live (7caff884)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:document-erase-target
+      # Card 33329326 Slice A1 (owner ruling E744): Connector object authority via Account chain,
+      # attachWarrant R3 chain coverage, sponsor-only creator grants, and manual grant refusal.
+      - name: 'D1 Option A1: Connector object authority via Account chain, live (33329326, E744)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npx jest --runInBand --forceExit --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/d1ConnectorAuthorityA1Live.test.ts
+      # Card eeb383da (Track B1, Q3 Option A, S7, R2-N4): two-pod PG16 LISTEN/NOTIFY
+      # /ws fan-out, sibling isolation, null-principal refusal, and migration advisory lock.
+      - name: 'K8s multi-replica PG LISTEN/NOTIFY /ws fan-out & migration lock, live (eeb383da)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npx jest --runInBand --forceExit --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/k8sRealtimeListenNotifyLive.test.ts
+      # Card 33329326 Option A2 + OAuth-A (owner ruling E945): Connector per-object own_expression.objects cap,
+      # connector.object_cap change request, atomic Main restoration, OAuth fail-closed default & re-consent preservation,
+      # and rider ab85d103 SQL coordinate check in AccessVehicleService.resolveChainForTask.
+      - name: 'D1 Option A2: Connector per-object cap and OAuth default, live (33329326, E945)'
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npx jest --runInBand --forceExit --testPathIgnorePatterns=/node_modules/ --runTestsByPath src/__tests__/connectorObjectCapLive.test.ts
+
   live_gates:
     name: Live authorization gates against a real PostgreSQL
     # The order-sensitive live chain, unbroken and in its main order. The
     # list/point parity gate stays FIRST on a freshly migrated database because
     # its assertions are equalities over counts, and the boot check keeps its
     # position ahead of the two steps that read `backend/dist`.
-    # The runner's own job timeout is 150m (raised from 75m on 11 Oct 2026: the document-controls job needs 63 minutes idle and more beside a lane); this matches it.
-    timeout-minutes: 150
+    # Measured on the full tier: the chain below, without the steps moved to
+    # `live_gates_targets`, takes about 65 minutes (57 for the steps that ran in
+    # an earlier full-tier run plus about 8 for the tail that never ran there). 120 minutes keeps
+    # the ceiling well above that on a busy runner.
+    timeout-minutes: 120
     runs-on: relayhall-full
     defaults:
       run:
@@ -1368,24 +2013,6 @@ jobs:
         run: |
           npm run test:task-server-written-columns
           npm run drill:success-criteria
-      # Card b1e3b16d (hub lane L2). The notification history is read from the
-      # ledgers with read state per principal (migration 144): one Account
-      # marking a row read leaves another's unread, mark-all stays inside the
-      # caller's filter and visibility, the stuck notice stays addressed, an
-      # approval row reaches only sessions inside the approvals self-scope, and
-      # read state survives a restart. Every number is read back from stored
-      # rows through the production router. No `if:` guard, for the same reason
-      # the gates above carry none.
-      - name: Notification history and read state, live (b1e3b16d L2)
-        env:
-          CI: 'true'
-          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
-          DB_HOST: postgres
-          DB_PORT: '5432'
-          DB_NAME: relayhall_ci
-          DB_USER: relayhall_ci
-          DB_PASSWORD: relayhall_ci
-        run: npm run test:notification-read-state
       # Card b1e3b16d (the approvals hub view). GET /approvals?view=hub groups
       # every pending kind by whose it is, conceals titles the session cannot
       # read, lists skill versions only where the publish route would admit the
@@ -1588,6 +2215,70 @@ jobs:
           DB_PASSWORD: relayhall_ci
           CI: 'true'
         run: npm run test:step-up-sso
+      # CLI step-up (E560) slice CS-1. Migration 174: replay-safe, the audit
+      # CHECK widened by one value only, and every hand-off lifecycle shape
+      # measured as a constraint on stored rows. No `if:`.
+      - name: CLI hand-off schema, live (E560 CS-1)
+        env:
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+          CI: 'true'
+        run: npm run test:cli-handoffs-schema
+      # CLI step-up (E560) slice CS-2. The hand-off routes, the act session,
+      # the requester flag and the sweeper over real rows through the
+      # production /auth router, REST ingress and MCP endpoint. No `if:`.
+      - name: CLI hand-off routes and act session, live (E560 CS-2)
+        env:
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+          CI: 'true'
+        run: npm run test:cli-handoffs
+      # Each control withdraws ONE rule of the hand-off (the requester check,
+      # the Agent refusal, the stored session, the deployment-hash refusal, the
+      # body hash, the route binding, single use, PKCE, the live session, the
+      # read under the approver, the step-up binding, the via mapping, the
+      # sweeper order) and must redden exactly its declared tests, for an
+      # assertion.
+      - name: CLI hand-off mutation controls (E560 CS-2)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/cli-handoff-mutations.py --output-dir "$proof_dir/receipts"
+      # W95 (card 0ea090b2, owner ruling E988). The step-up grace window and
+      # batch approval over real rows through the production /auth router and
+      # the production approval routes: the 120 s window from the sign-in
+      # itself, the session and device binding, the listed targets, approve
+      # only, the shown digest, no chaining, the hand-off predicate, the batch
+      # cap and manifest, and both switches. No `if:`.
+      - name: Step-up grace window and batch approval, live (W95 0ea090b2)
+        env:
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+          CI: 'true'
+        run: npm run test:step-up-grace
+      # Each control withdraws ONE rule of the design's section 6 list and
+      # must redden exactly its declared tests, for an assertion.
+      - name: Step-up grace window and batch approval mutation controls (W95 0ea090b2)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+        run: |
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/step-up-grace-mutations.py --output-dir "$proof_dir/receipts"
       # Card 0b4b779b (RH-KW1 candidate C). The knowledge fan-out set is a
       # SELECTOR property and the board adapter is an in-query predicate;
       # both need real rows, and the suite fails rather than skips without a
@@ -1867,6 +2558,38 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
         run: npm run test:verification-modes
+      # Card 9b761f09: the Task authorization predicate's planner cost on a
+      # board seeded at production size and then doubled, with JIT on at the
+      # server's default thresholds. Every point decision plans under
+      # jit_above_cost and runs without JIT, the estimate does not grow with
+      # the Tasks, and the verifier-agent arm still admits its own Task only.
+      - name: Task authorization planner cost at board size, live (9b761f09)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:authorization-planner-cost
+      # Owner ruling E492 (Budgets, slice H1): migration 171, the 423 USAGE_HOLD
+      # gate over REST and MCP for a held Connector and its Agent (Agent mints
+      # refused, the allow-list, agents-only, expiry on the database clock,
+      # login sessions and Account bearers never held, one hold read per
+      # request, fail open, a concealed not-found unchanged), batch set and
+      # clear, the release with step-up and its window, the reads and their
+      # audience, the MCP read equal to REST, the Action Center and the Timeline.
+      - name: Connector holds, live (E492 H1)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:connector-holds
       # Card 311229fd (AZ-A12 build 3). Moving a Project or a Task into, out
       # of or between Groups: a bearer credential, an appointed Main and the
       # MCP tool are refused GROUP_OWNER_SESSION_ONLY, a non-administrator
@@ -1923,6 +2646,20 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
         run: npm run test:access-explorer
+      # Card E1084 (Permission Map v1.4). Live PG16 integration proof:
+      # non-mocked Express + authMiddleware + AccessExplorerService +
+      # AuthorizationService across E1084 Conditions 1-6, E1056 compartments/SSO,
+      # hidden counts, and READ ONLY 24-object / advisory-lock simulation.
+      - name: Permission Map v1.4, live (E1084)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:access-map
       # Card 4e159741 (RH-LENSES-d). The lens contract over real requests: the
       # same Account is refused the admin lens on a bearer holding root and
       # receives it on a login session and on the dashboard token; no caller
@@ -1958,6 +2695,26 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
         run: npm run test:lenses-gates
+      # F2 subtask 2085756 (LENSES-c c2; AUTHZ amendment AZ-A8, ruling E483).
+      # The steward grant arm over real requests: a live owner or manager shares
+      # a project, skill or service it holds with its own Group, with one
+      # step-up, as origin steward; each condition flipped alone (the session,
+      # the live row, the grantee, admin, the wildcard, the type, the read
+      # check, the content cap, the covering horizon, the duplicate, the token)
+      # refuses by name before the token is spent; a lost source gives no new
+      # share; /grants stays root; any steward revokes a steward-written row and
+      # never a manual or creation-default one; the cap agrees with the shipped
+      # selector predicate; the standing holds its member row lock.
+      - name: Steward grant arm, live (2085756)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:steward-grants
       # Card 5854f0d6 (Notifications and Timeline, E394, design section 7).
       # Two Accounts: A never sees B's Task, Report (promoted, outpost,
       # deleted), Phase, Project, Skill draft or approval rows; a tasks:read
@@ -2066,18 +2823,16 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
         run: npm run test:knowledge-console
-      # Card 502fb19e (the universal change request, owner ruling E325,
-      # migration 158; train T1). Kind change is filed on the bearer door by
-      # every tier, refused by name with a durable audit, decided on /approvals
-      # with ONE step-up by root or an administrator session (a root session
-      # alone for grant edits and revocations), and applied by the existing
-      # executors: grant rows for an Account and a Group, a grant edit and
-      # revocation, a credential's scopes, a credential collected by its target
-      # Connector, a compartment row and a writer-list row. The stale check,
-      # self-decision, the export selection at decide, the deparse of the five
-      # restated arms and the lifecycle exporter's byte-equal read-back are
-      # read back from stored rows. No `if:` guard, as for every gate here.
-      - name: 'Universal change requests: model, standing and decide, live (e97e65ea T1)'
+      # F14 Knowledge pages, slice F14-3a (E497). The Sources tab's two core reads
+      # through the production routers over stored source, grant and audit rows
+      # with an administrator and two ordinary Accounts: every bearer refused; an
+      # administrator with no selector reaches a hand-registered source, with no
+      # secret in the body; the reachability aggregates by the design's outcome
+      # classes inside the seven-day window; a second Account's searches never
+      # change another Account's figures; aggregates only; one 404 for a hidden,
+      # an unknown and a malformed id; the own-figures plan uses the existing
+      # index. Its fast-tier half (no database) runs in the same step.
+      - name: Knowledge Sources tab reads, live (F14-3a)
         env:
           CI: 'true'
           RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
@@ -2086,12 +2841,23 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:change-requests
-      # The six controls of the change-request drill, each red at exactly its
-      # declared tests: the change arm removed, a self-decision admitted, a
-      # second step-up consumed, the ELSE arm changed, the E299 F3 filter
-      # dropped, and the KNOWLEDGE_NOT_EXPORTED re-check at decide dropped.
-      - name: 'Universal change requests: mutation controls (e97e65ea T1)'
+        run: npm run test:knowledge-source-pages
+      # F14 Knowledge pages, slice F14-3b (E497, choice C4). The Access tab read
+      # through the production routers over stored ownership, Group steward,
+      # grant, consent and writer rows: the API key refused; an rh_ bearer reads at
+      # most the owner view through its own authority (a tasks:read Connector is
+      # refused at the services:read ceiling, own objects [] meet the same 404,
+      # an administrator's Connector and Agent never read the administrator view);
+      # the dashboard, REST, the CLI bearer and the MCP tool
+      # relayhall_knowledge_access_get agree, allowed and concealed (E537, E548); a
+      # late-sorting owner behind 10,001 Projects still sees its Project;
+      # a Project owner sees only the Projects the change-request owner
+      # tier gives it, a Group manager the Group's Project, a write grant holder
+      # and a person with no standing empty rows; an owner never receives the
+      # consent count, the account selection, a subject id, a delivery reason or
+      # an adder's name; one 404; an administrator's delivered marks by the
+      # exporter's filter. Its fast-tier half (no database) runs in the same step.
+      - name: Knowledge Access tab read, live (F14-3b)
         env:
           CI: 'true'
           RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
@@ -2100,24 +2866,17 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: |
-          proof_dir="$(mktemp -d)"
-          python3 ../scripts/change-request-mutations.py --output-dir "$proof_dir/receipts"
-      # Card 9ce0b0b0 (the universal change request, owner ruling E325; train
-      # T2 slice S4). The identity targets are filed on both doors, refused by
-      # name, decided with ONE step-up and applied by the executors of the
-      # direct acts with the decider as the standing principal: a role through
-      # the lifted role-change seam, a new Account by a root session only, an
-      # Account's status on both doors through the one status seam (sessions
-      # revoked, requests naming it lapsed), another principal's credential
-      # revoked, and the four warrant acts (a warrant filed over MCP writes
-      # nothing until a person decides). Slice S5 adds its object section beside
-      # it in the same script: a Project's owner, a Task's and a Report's account
-      # owner, the default Verifiers, a Charter revision, a Phase goal, a Task's
-      # roles, restricted access and a Report's opening visibility, each applied
-      # by its direct act with the decider as the acting principal, within the
-      # decider's own reach on the object. No `if:` guard, as for every gate here.
-      - name: 'Universal change requests: identity and object targets, live (e97e65ea T2)'
+        run: npm run test:knowledge-source-access
+      # F14 Knowledge pages, slice F14-3c (E497 sections 3.1 and 3.4). The status
+      # panel's recorded figures through the production routers over stored audit
+      # rows of several Accounts and Connectors: the services:read ceiling,
+      # the API key refused; root and administrator sessions read the
+      # estate; an administrator's Connector and a root bearer read only their own
+      # principal's rows; the outcome classes and the share with refusals outside
+      # it; a second Account never moves another's figures; the UTC day edges; a
+      # source outside the caller's set absent; aggregates only. Its fast-tier
+      # half (no database) runs in the same step.
+      - name: Knowledge recorded figures read, live (F14-3c)
         env:
           CI: 'true'
           RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
@@ -2126,35 +2885,7 @@ jobs:
           DB_NAME: relayhall_ci
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
-        run: npm run test:change-request-targets
-      # The seventeen controls of the T2 drill, each red at exactly its declared
-      # tests: the target principal, a revoked credential's holder and a
-      # warrant's holder deciding; an operator giving an elevated role; the
-      # status seam's session revoke, its lapse and its direct door dropped;
-      # the root-only identity targets decided by an administrator; the role
-      # and warrant stale checks dropped; a role narrowed sideways; a warrant
-      # cap widened; a pin loosened by request; a user asking a role on its own
-      # Connector; the role not published after COMMIT; the warrant losing the
-      # decision's step-up; and principal.create losing the decision ledger.
-      # Slice S5's thirty-one controls, each measured on the object section's
-      # own suite: the decider's reach on the object unchecked per target, the
-      # decider's session facts replaced, the principal a change names deciding
-      # it, forged or foreign decision evidence on both seams that accept it,
-      # the Group arms of a Project's owner, the new Report executor's three
-      # refusals, the filing standing and grantee, the access audit row, the
-      # opening-only visibility, both stale checks, and E311 on both routes.
-      - name: 'Universal change requests: mutation controls (e97e65ea T2)'
-        env:
-          CI: 'true'
-          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
-          DB_HOST: postgres
-          DB_PORT: '5432'
-          DB_NAME: relayhall_ci
-          DB_USER: relayhall_ci
-          DB_PASSWORD: relayhall_ci
-        run: |
-          proof_dir="$(mktemp -d)"
-          python3 ../scripts/change-request-target-mutations.py --output-dir "$proof_dir/receipts"
+        run: npm run test:knowledge-statistics
       # Card ab8f78e9 (owner rulings E91 and E89 (c), migration 161). The
       # per-session MCP action log through the production MCP server and
       # router: one row per admitted tools/call under the caller's session,
@@ -2257,6 +2988,40 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
         run: npm run test:subtask-structure
+      # Card c3853d59 (owner ruling E832). The atomic Phase reorder of one
+      # Project: POST /projects/:id/phases/reorder, relayhall_phase_reorder and
+      # relayhall phase reorder, driven through the production router, the MCP
+      # route and the CLI as a process. Every refusal answers the same on all
+      # three planes and moves nothing; concurrent reorders and a racing
+      # revision-bound PATCH or create leave consistent positions. No `if:`
+      # guard, as for every gate here.
+      - name: Phase reorder over REST, MCP and the CLI, live (c3853d59)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:phase-reorder
+      # Card 2bc7b303 subtask 2085113 (E960 item 3). The keyed bulk archive:
+      # an injected mid-batch failure, then a same-key retry that archives only
+      # the missing Task over REST, MCP and the CLI as a process; a retry never
+      # acts on a Task the caller can no longer write; the read-back reports
+      # zero drift on a clean run and the injected drift on a dirty one;
+      # migration 203 pinned by name and replayed in a rolled-back transaction.
+      # No `if:` guard, as for every gate here.
+      - name: Keyed bulk archive retry and read-back, live (2bc7b303)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:bulk-archive-retry
       # Card 742fae98. The Map's Reports display mode: the per-task Report
       # count the dashboard draws is computed from GET /tasks/graph, which
       # narrows Reports Report by Report; two Accounts reading the same Task
@@ -2279,11 +3044,14 @@ jobs:
       # proxy and the backend effective read over stored rows: every state x
       # switch x file grant at every site, concealment, resolution with locks,
       # value bounds, If-Match and replay, the assertion jti, the administrator
-      # and session gates, audit without values. Then the eight controls of its
+      # and session gates, audit without values. Then the 17 controls of its
       # drill, each red at exactly its declared tests: the availability gate
       # at the proxy, the bridge and the registry; the Account derivation; the
       # lock check; the Account's own session gate; the administrator gate; the
-      # jti check. No `if:` guard, as for every gate here.
+      # jti check; the issuer pin, capability re-check, ADMINISTRATOR_ROLES
+      # narrowing, no-delegation-link gate, and backend-only values; and the
+      # four W139 capability-question exemption controls. No `if:` guard, as
+      # for every gate here.
       - name: Plugin availability and settings, live and mutation controls (bedf50cc)
         env:
           CI: 'true'
@@ -2297,6 +3065,33 @@ jobs:
           npm run test:plugin-availability
           proof_dir="$(mktemp -d)"
           python3 ../scripts/plugin-availability-mutations.py --output-dir "$proof_dir/receipts"
+      # Card bedf50cc slice 4. The reference example plugin (docs/example-plugin)
+      # proves the plugin host contract as written: the shipped plugin.json and
+      # server.js through the production routers, the host proxy and the
+      # backend effective read over stored rows, with a recorder between the
+      # core and the plugin. No board credential reaches the plugin; another
+      # Account's and another plugin's requests are refused; the view default
+      # never writes; a revoked credential, a withdrawn write scope and a
+      # withdrawn Account grant are refused; a disabled plugin is refused;
+      # removal keeps its data. Then the eighteen controls of its drill, each
+      # red at exactly its declared tests, in the core (header allowlist, the
+      # assertion's Account, the write grant, the scope, revocation, the shared
+      # key, availability, the enabled flag, the effective read's jti and
+      # capability) and in the example (its assertion, audience, signature,
+      # capability, per-Account scoping and saved store). No `if:` guard.
+      - name: Example plugin contract proof, live and mutation controls (bedf50cc)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          npm run test:plugin-example
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/plugin-example-mutations.py --output-dir "$proof_dir/receipts"
       # Card 08792425 (member N6, the core half of two-way registration; the
       # default-store design's choice C7). Knowledge source registration
       # through the production routers and the MCP ingress over stored rows:
@@ -2324,6 +3119,28 @@ jobs:
           npm run test:knowledge-registration
           proof_dir="$(mktemp -d)"
           python3 ../scripts/knowledge-registration-mutations.py --output-dir "$proof_dir/receipts"
+      # Repository map, slice RM-1 (owner ruling E538). The core half over stored
+      # rows through the production routers: the forge declarations (an
+      # administrator login session with a step-up), the record and its refusals,
+      # read concealment, the two-authority attach and the credential ceiling,
+      # the change-request kinds (attach, unregister, erase), immutability in the
+      # service and the store, the exporter's repository section (per-record
+      # isolation, own budgets, filtered grantees, the shared schema fixture) and
+      # migration 178. Then the drill's controls, each red at exactly its
+      # declared tests. No `if:` guard.
+      - name: Knowledge repositories, live and mutation controls (9c73ea38)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          npm run test:knowledge-repositories
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/knowledge-repository-mutations.py --output-dir "$proof_dir/receipts"
       # Card b595b3b0. Truthful task activity: a task-attributed frame needs the
       # current claimant and assigned connector; GET /tasks/activity reads only
       # the Tasks the caller may read, in one bounded batch, and an absent,
@@ -2338,6 +3155,83 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
         run: npm run test:task-activity
+      # Card 62fc7bef (owner ruling E864). Task-activity contract v2: an agent's
+      # real MCP board write paints its Task, named only to a reader of that
+      # telemetry; reads, dry runs, refused or failed calls, housekeeping,
+      # tier-none Connectors, REST writes, pre-194 rows, same-key replays and
+      # answers that say nothing changed paint nothing; the nine-minute
+      # boundary, the 400 and 503 frame, and concealment. Then the drill's
+      # fourteen controls, each red at exactly its declared tests.
+      - name: Task agent writes, live and mutation controls (62fc7bef)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          npm run test:task-agent-writes
+          proof_dir="$(mktemp -d)"
+          python3 ../scripts/task-agent-writes-mutations.py --output-dir "$proof_dir/receipts"
+      # Cards dac2ca71 / 5854f0d6 (telemetry design v3, owner ruling E961; migration 201).
+      # Session-to-Task links through the production MCP server and routers: the
+      # MCP door (mcp_read, mcp_write), the 1.2 envelope door's attribution gate
+      # (a Connector's selector, a bound Agent's own Task, before the policy), the
+      # two read gates (Task read, then the viewer's own Account), re-parenting,
+      # retention and honest adapter / collector health.
+      - name: Task session linkage, live (dac2ca71)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:task-session-linkage
+      # Card 3ed090df (owner ruling E762). The automated Verifier's Report read and
+      # its supersession links on a real database through the production REST door:
+      # the UUID join, and recording a link is a verify act.
+      - name: Reviewer supersession link, verify act and Report read, live (3ed090df)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:reviewer-supersession
+      # Card f3322b25 (owner ruling E767). The Task Report link door on a real
+      # database through REST, MCP and the CLI: every actor in every state for
+      # link, unlink and relink, evidence of record, the implementer's own
+      # failing Report, the readers, concealment, I1/I2 after every writer and
+      # the two review-time locks.
+      - name: Task Report link door, soft unlink and evidence protection, live (f3322b25)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:task-report-links
+      # Card f3322b25. Migration 191 rewound and re-applied inside one rolled-back
+      # transaction (both backfills, verdict exclusion, the CHECKs, in-flight
+      # rows) and the read-only release drain preflight with its wrapper.
+      - name: Task Report link migration 191 and release drain preflight, live (f3322b25)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:task-report-link-migration
       # Card bc847bd0 (owner ruling E159, "refuse names"). A path id that is not a
       # full UUID is refused by name with 400 before anything reads it, on every
       # family the census of the class found answering 5xx, through the
@@ -2475,6 +3369,33 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
         run: npm run test:mcp-task-history
+      # Card fce79f19 (E950 SQ1-SQ6 Option A): unified sharing and delegated
+      # object roles over stored rows through the production router and MCP
+      # ingress, plus Knowledge compartment auto-export parity.
+      - name: Unified sharing and delegated object roles, live (fce79f19)
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:object-role-sharing
+      - name: Messaging gateway core/plugin border and attribution, live (F8)
+        env:
+          CI: 'true'
+          RELAYHALL_LIVE_REQUIRED: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: |
+          npm run test:gateway-border
+          npm run test:gateway-attribution
       # Last: this destructive acceptance owns synthetic rows in the disposable service DB.
       - name: Standalone Report atomic creation and sponsor authority (a79978ee)
         env:
@@ -2646,6 +3567,34 @@ jobs:
           DB_USER: relayhall_ci
           DB_PASSWORD: relayhall_ci
         run: npm run test:scale-load
+      # Row 2086755. A Report search matches its text once, in the candidate
+      # read, rather than again in the COUNT and the page: ids, order and
+      # totals against an SQL oracle, and the wall time under 1.8 single text
+      # passes. It deletes the Reports it seeds.
+      - name: Report search reads each matching body once (2086755)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:report-search-cost
+      # Row 2086773. The Report narrowing of a list, a search and the
+      # dashboard count runs in a read-only transaction with JIT off: the plan
+      # of each captured statement has no JIT block through that executor, on a
+      # connection that compiles everything and at this database's own posture.
+      - name: Report list, search and count compile no JIT code (2086773)
+        env:
+          CI: 'true'
+          RELAYHALL_TEST_DB_URL: postgres://relayhall_ci:relayhall_ci@postgres:5432/relayhall_ci
+          DB_HOST: postgres
+          DB_PORT: '5432'
+          DB_NAME: relayhall_ci
+          DB_USER: relayhall_ci
+          DB_PASSWORD: relayhall_ci
+        run: npm run test:report-read-jit
 
   completion_reference_lifecycle:
     name: Completion reference lifecycle owned PostgreSQL

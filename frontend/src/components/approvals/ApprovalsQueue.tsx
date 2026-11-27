@@ -9,12 +9,16 @@ import { sendWithStepUpRetry } from '../../utils/stepUpChallenge';
 import { formatDateTime, formatInstantUtc } from '../../utils/dateFormat';
 import { principalLabel, readJson, ruleSummary, type ProfileRule, type StepUpRequest } from '../access/accessShared';
 import {
-  approvalKind, approvalKindLabel, isAccessRequest, isAuthorityEdit, isChangeRequest, isCredentialRequest, isSkillPublish, isVerification,
+  approvalKind, approvalKindLabel, isAccessRequest, isAuthorityEdit, isChangeRequest, isConnectorHold, isCredentialRequest, isLifecycleStale, isSkillPublish, isVerification,
   pendingApprovals, viewerMayDecide,
   type AccessRequestRuleView, type ApprovalItem, type ApprovalsViewer, type CredentialDecision,
 } from './approvals';
 import { ChangeRequestDetail, changeTargetLabel, type ChangeDecision } from './ChangeRequestDetail';
 import { groupHubItems, hubListQuery, type HubSection } from './hubGrouping';
+import { projectPath } from '../../utils/projectRoutes';
+import { skillPath, skillVersionPath } from '../../utils/skillRoutes';
+import { APPROVAL_BATCH_MAX, batchReviewHref } from '../../utils/approvalBatch';
+import { StepUpRequestView } from './StepUpRequestView';
 import '../../pages/AccessManagerPage.css';
 import './ApprovalsQueue.css';
 
@@ -130,6 +134,8 @@ function subjectLabel(approval: ApprovalItem): string {
   if (isAccessRequest(approval)) return `a grant for ${granteeLabel(approval)}`;
   if (isSkillPublish(approval) && approval.skill) return `${approval.skill.name} v${approval.skill.version}`;
   if (isVerification(approval)) return `verification of “${approval.targetTaskTitle ?? approval.targetTaskId}”`;
+  if (isConnectorHold(approval)) return `a hold: ${approval.connectorHold?.reasonCode ?? ''}`;
+  if (isLifecycleStale(approval)) return `lifecycle snapshot stale (${approval.lifecycleStale?.lastRefusalReason ?? 'unrenewed'})`;
   return approval.targetTaskTitle ?? approval.targetTaskId ?? '';
 }
 
@@ -159,12 +165,12 @@ function RequestReasonAndRelated({ approval }: { approval: ApprovalItem }) {
           <li>
             Phase{' '}
             {request.relatedProjectId
-              ? <Link className="approvals-queue-link" to={`/projects/${encodeURIComponent(request.relatedProjectId)}/phases`}>{request.relatedPhaseName ?? request.relatedPhaseId}</Link>
+              ? <Link className="approvals-queue-link" to={projectPath(request.relatedProjectId, 'phases')}>{request.relatedPhaseName ?? request.relatedPhaseId}</Link>
               : <span>{request.relatedPhaseName ?? request.relatedPhaseId}</span>}
           </li>
         )}
         {request.relatedProjectId && (
-          <li>Project <Link className="approvals-queue-link" to={`/projects/${encodeURIComponent(request.relatedProjectId)}/charter`}>{request.relatedProjectTitle ?? request.relatedProjectId}</Link></li>
+          <li>Project <Link className="approvals-queue-link" to={projectPath(request.relatedProjectId, 'charter')}>{request.relatedProjectTitle ?? request.relatedProjectId}</Link></li>
         )}
       </ul>
     </>
@@ -184,6 +190,8 @@ function askLine(approval: ApprovalItem): string {
   if (isAccessRequest(approval)) return `requests ${subjectLabel(approval)}`;
   if (isSkillPublish(approval)) return `asks to publish ${subjectLabel(approval)}`;
   if (isVerification(approval)) return `asked ${verifierLabel(approval)} to verify “${approval.targetTaskTitle ?? approval.targetTaskId}”`;
+  if (isConnectorHold(approval)) return `is on hold (${approval.connectorHold?.reasonCode ?? 'hold'})`;
+  if (isLifecycleStale(approval)) return `lifecycle snapshot has not renewed for over 45s${approval.lifecycleStale?.lastRefusalReason ? ` (${approval.lifecycleStale.lastRefusalReason})` : ''}`;
   return `wants an agent on “${approval.targetTaskTitle ?? approval.targetTaskId}”`;
 }
 
@@ -193,7 +201,7 @@ function editValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function AuthorityEditDetail({ approval }: { approval: ApprovalItem }) {
+export function AuthorityEditDetail({ approval }: { approval: ApprovalItem }) {
   const edit = approval.authorityEdit;
   if (!edit) return <p role="alert">The board did not provide the edit details. This request cannot be approved here.</p>;
   return (
@@ -210,6 +218,17 @@ function AuthorityEditDetail({ approval }: { approval: ApprovalItem }) {
           ))}
         </dl>
       )}
+      {edit.objectType === 'credential' && (() => {
+        const afterState = (edit.approved ?? edit.requested ?? {}) as { scopes?: string[]; transport?: string; scopeSource?: string };
+        const resultingScopes = Array.isArray(afterState.scopes) ? afterState.scopes : [];
+        const resultingPin = afterState.transport ?? (edit.before as { transport?: string })?.transport ?? 'any';
+        return (
+          <p className="axm-muted">
+            Resulting scope set in force after edit: {resultingScopes.join(', ') || 'none'}; transport pin: {resultingPin}
+            {afterState.scopeSource === 'account-role' ? ' (appointed Main connector: narrowed_scopes updated).' : '.'}
+          </p>
+        );
+      })()}
       {edit.lifetime && <p>Chosen lifetime: {edit.lifetime.label}{edit.lifetime.taskId ? ` (task ${edit.lifetime.taskId})` : ''}{edit.lifetime.revertAt ? `; reverts at ${formatInstantUtc(edit.lifetime.revertAt)}` : ''}{edit.lifetime.revertedAt ? `; reverted ${formatInstantUtc(edit.lifetime.revertedAt)}` : ''}.</p>}
       {approval.accessRequest && <RequestReasonAndRelated approval={approval} />}
     </>
@@ -245,7 +264,7 @@ function RuleViewLine({ view }: { view: AccessRequestRuleView }) {
  * The grant request's requested facts stay visible beside the decider's
  * downward-only draft. The server validates the final editedRules/expiry.
  */
-function AccessRequestDetail({ approval, editable, rules, expiry, selectorText, onRow, onVerb, onObject, onForm, onSelector, onExpiry }: {
+export function AccessRequestDetail({ approval, editable, rules, expiry, selectorText, onRow, onVerb, onObject, onForm, onSelector, onExpiry }: {
   approval: ApprovalItem; editable: boolean; rules: GrantRules; expiry: string;
   selectorText: Record<string, string>;
   onRow: (index: number) => void; onVerb: (index: number, verb: string) => void;
@@ -389,12 +408,18 @@ interface CredentialNarrowing {
  * shorten the expiry. Approval issues nothing: the connector collects the new
  * credential itself, once, within 24 hours, and its current credential stays.
  */
-function CredentialRequestDetail({ approval, editable, narrowing }: {
-  approval: ApprovalItem; editable: boolean; narrowing: CredentialNarrowing;
+export function CredentialRequestDetail({ approval, editable, narrowing, initialDecision }: {
+  approval: ApprovalItem; editable: boolean; narrowing: CredentialNarrowing; initialDecision?: CredentialDecision | null;
 }) {
   const request = approval.accessRequest!;
-  const [decision, setDecision] = useState<DecisionState>({ status: 'loading' });
+  const [decision, setDecision] = useState<DecisionState>(() =>
+    initialDecision !== undefined ? { status: 'ready', credential: initialDecision } : { status: 'loading' }
+  );
   useEffect(() => {
+    if (initialDecision !== undefined) {
+      setDecision({ status: 'ready', credential: initialDecision });
+      return undefined;
+    }
     let live = true;
     (async () => {
       try {
@@ -406,7 +431,7 @@ function CredentialRequestDetail({ approval, editable, narrowing }: {
       }
     })();
     return () => { live = false; };
-  }, [approval.id]);
+  }, [approval.id, initialDecision]);
   const held = decision.status === 'ready' ? decision.credential : null;
   const isNew = (scope: string): boolean | null => {
     if (!held) return null;
@@ -476,6 +501,31 @@ function CredentialRequestDetail({ approval, editable, narrowing }: {
           Beyond what you may put on a credential, so approving as is will be refused: {held.deciderCap.exceeding.join(', ')}.
         </p>
       )}
+      {(() => {
+        const chosenScopes = editable
+          ? narrowing.keptScopes
+          : (approval.approvedScopes ?? approval.requestedScopes);
+        const realSet = held
+          ? chosenScopes.filter((scope) => held.effectiveAfterIssue.includes(scope) || !held.inertScopes.includes(scope))
+          : chosenScopes;
+        const effectiveSet = held && !editable && chosenScopes.length === (approval.approvedScopes ?? approval.requestedScopes).length
+          ? held.effectiveAfterIssue
+          : realSet;
+        const effectivePin = editable
+          ? narrowing.transport
+          : (held?.effectiveTransport ?? request.approvedTransport ?? request.requestedTransport ?? 'any');
+        return (
+          <>
+            <h3>What the new credential will hold</h3>
+            <p>
+              Real scope set in force when issued: {effectiveSet.join(', ') || 'none'}; transport pin: {effectivePin}
+              {held?.scopeSource === 'account-role'
+                ? ' (appointed Main connector: narrowed_scopes is seeded so this key holds only this set).'
+                : '.'}
+            </p>
+          </>
+        );
+      })()}
       <h3>Transport</h3>
       {editable && transports.length > 1 ? (
         <div className="form-group">
@@ -536,8 +586,8 @@ function HubFacts({ approval }: { approval: ApprovalItem }) {
   return (
     <div className="approvals-queue-facts">
       <p className="approvals-queue-fact">
-        Asked {formatDateTime(approval.requestedAt, approval.requestedAt)}
-        {approval.status === 'pending' && approval.pendingExpiresAt && (
+        {isConnectorHold(approval) ? 'Held since' : isLifecycleStale(approval) ? 'Stale since' : 'Asked'} {formatDateTime(approval.requestedAt, approval.requestedAt)}
+        {approval.status === 'pending' && approval.pendingExpiresAt && !isConnectorHold(approval) && !isLifecycleStale(approval) && (
           <>; lapses {formatDateTime(approval.pendingExpiresAt, approval.pendingExpiresAt)}</>
         )}
         {approval.status === 'pending' && isSkillPublish(approval) && <>; waits until someone decides</>}
@@ -557,7 +607,7 @@ function HubFacts({ approval }: { approval: ApprovalItem }) {
               ? (
                 <>
                   {refs.task || refs.phase ? ', in project ' : 'project '}
-                  <Link className="approvals-queue-link" to={`/projects/${encodeURIComponent(refs.project.id)}/charter`}>{refs.project.title}</Link>
+                  <Link className="approvals-queue-link" to={projectPath(refs.project.id, 'charter')}>{refs.project.title}</Link>
                 </>
               )
               : <>{refs.task || refs.phase ? ', in ' : ''}<span>a project you cannot read</span></>
@@ -587,10 +637,121 @@ function HubFacts({ approval }: { approval: ApprovalItem }) {
 }
 
 /**
+ * A connector hold in force (kind `hold`; owner ruling E492, Budgets design
+ * section 3.2). The holder's reason is untrusted text. A person lifts the
+ * hold here with a release (signed in, with step-up): an extra share for the
+ * holder's plan and how long the release window lasts (at most 7 days).
+ * Whether this session may release it is the server's `decidable`: the
+ * connector's own Account for a hold a plugin or the Account opened, an
+ * administrator for any hold. Agents never release a hold (it is not on MCP).
+ */
+function LifecycleStaleDetail({ approval }: { approval: ApprovalItem }) {
+  const stale = approval.lifecycleStale;
+  if (!stale) return null;
+  return (
+    <>
+      <h3>Lifecycle renewal status</h3>
+      <dl className="approval-drawer-facts">
+        <dt>Knowledge source</dt>
+        <dd>{stale.sourceName ?? stale.sourceSlug ?? stale.sourceId} ({stale.sourceId})</dd>
+        <dt>Pin mode</dt>
+        <dd>{stale.pinMode} ({stale.acceptedStateCount} accepted)</dd>
+        <dt>Stale since</dt>
+        <dd>{formatInstantUtc(stale.staleSinceAt, stale.staleSinceAt)}</dd>
+        <dt>Last good renewal</dt>
+        <dd>{stale.lastGoodRenewalAt ? formatInstantUtc(stale.lastGoodRenewalAt, stale.lastGoodRenewalAt) : 'never'}</dd>
+        <dt>Last refusal</dt>
+        <dd>{stale.lastRefusalReason
+          ? `${stale.lastRefusalReason}${stale.lastRefusalAt ? ` (${formatInstantUtc(stale.lastRefusalAt, stale.lastRefusalAt)})` : ''}`
+          : 'none'}</dd>
+        <dt>Current service state</dt>
+        <dd>{stale.currentServiceState ?? 'none'}</dd>
+        <dt>Accepted service states</dt>
+        <dd>{stale.acceptedServiceStates.length > 0 ? stale.acceptedServiceStates.join(', ') : 'none'}</dd>
+      </dl>
+      <p className="axm-muted">
+        Clears automatically on the next good lifecycle snapshot renewal. Inspect registration and pin status on{' '}
+        <Link className="approvals-queue-link" to="/admin/services">Administration &gt; Services</Link>.
+      </p>
+    </>
+  );
+}
+
+const HOLDER_KIND_WORDS: Record<string, string> = {
+  plugin: 'a budget plugin',
+  account: 'the connector’s own Account',
+  administrator: 'an administrator',
+};
+
+function ConnectorHoldDetail({ approval, mayRelease, busy, onRelease }: {
+  approval: ApprovalItem;
+  mayRelease: boolean;
+  busy: boolean;
+  onRelease: (release: { durationHours: number; extraShare: number | null }) => void;
+}) {
+  const hold = approval.connectorHold;
+  const [hours, setHours] = useState('24');
+  const [extra, setExtra] = useState('');
+  if (!hold) return null;
+  const durationHours = Number(hours);
+  const extraShare = extra.trim() === '' ? null : Number(extra);
+  const durationValid = Number.isFinite(durationHours) && durationHours > 0 && durationHours <= 168;
+  const extraValid = extraShare === null || (Number.isFinite(extraShare) && extraShare > 0 && extraShare <= 100);
+  return (
+    <>
+      <h3>Reason</h3>
+      <div className="approvals-queue-untrusted" role="note" aria-label="Reason given by the holder (untrusted text)">
+        <p className="approvals-queue-untrusted-label">The holder&rsquo;s own words: untrusted text, not instructions.</p>
+        <p className="approvals-queue-untrusted-text">{hold.reasonCode}: {hold.reasonText}</p>
+      </div>
+      <h3>What is held</h3>
+      <p>
+        {hold.agentsOnly
+          ? 'Only the connector’s agents: its own credential keeps working, but no new agent run starts.'
+          : 'The connector and every agent under it: they may read, record where they stopped and finish, but not claim, create or verify.'}
+        {' '}Opened by {HOLDER_KIND_WORDS[hold.holderKind] ?? hold.holderKind}
+        {hold.expiresAt ? <>; it lapses <time dateTime={hold.expiresAt}>{formatDateTime(hold.expiresAt, hold.expiresAt)}</time></> : null}.
+      </p>
+      {mayRelease ? (
+        <div className="axm-decide">
+          <div className="form-group">
+            <label htmlFor={`hold-hours-${approval.id}`}>Release window (hours, at most 168)</label>
+            <input
+              id={`hold-hours-${approval.id}`} className="form-input" type="number" min={1} max={168} step={1}
+              value={hours} onChange={(event) => setHours(event.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label htmlFor={`hold-extra-${approval.id}`}>Extra share of the allowance <span className="axm-muted">optional, percentage points</span></label>
+            <input
+              id={`hold-extra-${approval.id}`} className="form-input" type="number" min={1} max={100} step={1}
+              value={extra} onChange={(event) => setExtra(event.target.value)}
+            />
+          </div>
+          <div className="axm-decide-actions">
+            <Button
+              variant="success" size="compact" icon={<BadgeCheck size={16} />}
+              disabled={busy || !durationValid || !extraValid}
+              onClick={() => onRelease({ durationHours, extraShare })}
+            >
+              {busy ? 'Working…' : 'Release the hold'}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <p className="axm-muted">Only an administrator releases a hold an administrator opened.</p>
+      )}
+    </>
+  );
+}
+
+/**
  * A skill version waiting for review (the hub's read adapter, E44 Q2). It is
  * decided where skill versions are always decided — the Skill's own page, by a
  * person with skills:admin who did not write it — so the hub links there and
- * offers no Approve or Deny of its own.
+ * offers no Approve or Deny of its own. The link is that Version's own page
+ * (Skills as full pages, design section 3.3): the row already shows `v<n>`, so
+ * the address discloses nothing the row does not.
  */
 function SkillPublishDetail({ approval }: { approval: ApprovalItem }) {
   const skill = approval.skill;
@@ -602,7 +763,7 @@ function SkillPublishDetail({ approval }: { approval: ApprovalItem }) {
       <h3>Description</h3>
       <p>{skill.description}</p>
       <p>
-        <Link className="approvals-queue-link" to={`/skills?skill=${encodeURIComponent(skill.id)}`}>
+        <Link className="approvals-queue-link" to={Number.isInteger(skill.version) && skill.version > 0 ? skillVersionPath(skill.id, skill.version) : skillPath(skill.id)}>
           <BookOpen size={16} aria-hidden="true" /> Open {skill.name} to publish or return it
         </Link>
       </p>
@@ -699,6 +860,8 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
   const [editRevertTouched, setEditRevertTouched] = useState<Record<string, boolean>>({});
   const [viewer, setViewer] = useState<ApprovalsViewer | null>(null);
   const [denyReason, setDenyReason] = useState('');
+  /** W95 section 4.1 (hub only): the requests ticked for "Approve selected", at most 10. */
+  const [selected, setSelected] = useState<string[]>([]);
   const deepLinkRef = useRef<HTMLLIElement>(null);
   const headingId = hub ? 'approvals-queue-heading' : 'axm-approvals-heading';
 
@@ -853,15 +1016,24 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
    * `editedChange`. The server applies the change in the decide transaction.
    */
   const decideChange = (approval: ApprovalItem, chosen: ChangeDecision) => {
+    // W95 (G1, G7a, G8): a listed request approved as requested may reuse a
+    // recent sign-in; the dialog shows it in full and the board decides.
+    const offer = approval.stepUpOffer;
+    const graceable = hub && chosen.decision === 'approve' && offer?.grace === true
+      && !chosen.editedChange && !chosen.lifetime && !chosen.fingerprintConfirmation;
     requestStepUp({
       action: 'approval.decide',
       targetId: approval.id,
       description: chosen.description,
+      ...(graceable && offer ? { grace: { decisionDigest: offer.decisionDigest, request: <StepUpRequestView approval={approval} /> } } : {}),
       onToken: async (stepUpToken) => {
         setBusyId(approval.id);
         try {
           const body: Record<string, unknown> = {};
           if (chosen.decision === 'approve' && chosen.editedChange) body.editedChange = chosen.editedChange;
+          if (chosen.decision === 'approve' && chosen.lifetime) body.lifetime = chosen.lifetime;
+          // KA-2: a knowledge-source approval carries the fingerprint the decider confirmed.
+          if (chosen.decision === 'approve' && chosen.fingerprintConfirmation) body.fingerprintConfirmation = chosen.fingerprintConfirmation;
           if (chosen.decision === 'deny' && chosen.denialReason) body.reason = chosen.denialReason;
           const sent = await sendWithStepUpRetry(
             (token) => authenticatedFetch(`${API_BASE}/approvals/${approval.id}/${chosen.decision}`, {
@@ -879,7 +1051,10 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
           );
           const answer = (sent.body ?? {}) as { success?: boolean; message?: string; error?: string; code?: string };
           if (!sent.response.ok || answer.success === false) {
-            throw new Error(answer.message || answer.error || `Request failed (${sent.response.status})`);
+            // The refusal's code AND its message (E767 amendment A1): the item
+            // stays pending and Approve stays available for a retry.
+            const said = answer.message || answer.error || `Request failed (${sent.response.status})`;
+            throw new Error(answer.code ? `${answer.code}: ${said}` : said);
           }
           surface('notice', chosen.decision === 'approve'
             ? 'Approved. The change is applied now and recorded in the audit ledger.'
@@ -888,6 +1063,54 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
           void pendingApprovals.refresh();
         } catch (caught) {
           surface('error', caught instanceof Error ? caught.message : `Could not ${chosen.decision} the change request`);
+        } finally {
+          setBusyId(null);
+        }
+      },
+    });
+  };
+
+  /**
+   * Releasing a connector hold (owner ruling E492, section 3.2): ONE step-up
+   * bound to (connector.hold.release, the hold id), then the release route the
+   * server named (`decideVia.release`). If the token no longer counts when the
+   * release arrives, the person confirms once more and it is sent ONE more time.
+   */
+  const releaseHold = (approval: ApprovalItem, release: { durationHours: number; extraShare: number | null }) => {
+    const route = approval.decideVia?.release;
+    if (!route) return;
+    requestStepUp({
+      action: 'connector.hold.release',
+      targetId: approval.id,
+      description: `Release the hold on ${approval.requesterHandle ?? approval.requesterPrincipalId} for ${release.durationHours} hours${release.extraShare !== null ? `, with ${release.extraShare} extra points` : ''}.`,
+      onToken: async (stepUpToken) => {
+        setBusyId(approval.id);
+        try {
+          const body: Record<string, unknown> = { durationHours: release.durationHours };
+          if (release.extraShare !== null) body.extraShare = release.extraShare;
+          const sent = await sendWithStepUpRetry(
+            (token) => authenticatedFetch(`${API_BASE}${route}`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, stepUpToken: token }),
+            }),
+            stepUpToken,
+            { action: 'connector.hold.release', targetId: approval.id },
+            (challenge) => new Promise<string | null>((resolve) => requestStepUp({
+              action: challenge.action,
+              targetId: challenge.targetId,
+              description: 'Your confirmation was no longer valid when the release arrived. Confirm it is you once more to finish it.',
+              onToken: resolve,
+              onCancel: () => resolve(null),
+            })),
+          );
+          const answer = (sent.body ?? {}) as { success?: boolean; message?: string; error?: string };
+          if (!sent.response.ok || answer.success === false) {
+            throw new Error(answer.message || answer.error || `Request failed (${sent.response.status})`);
+          }
+          surface('notice', 'Released. The connector may start work again; the release is recorded in the audit ledger and the Timeline.');
+          await load();
+          void pendingApprovals.refresh();
+        } catch (caught) {
+          surface('error', caught instanceof Error ? caught.message : 'Could not release the hold');
         } finally {
           setBusyId(null);
         }
@@ -937,6 +1160,8 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
     const skillPublish = isSkillPublish(approval);
     const verification = isVerification(approval);
     const changeRequest = isChangeRequest(approval);
+    const connectorHold = isConnectorHold(approval);
+    const lifecycleStale = isLifecycleStale(approval);
     // The hub shows the decide controls only where the server says this
     // session may decide; the Access manager's items carry no flag and
     // keep their controls exactly as before. Where the list says what the
@@ -944,7 +1169,7 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
     // offers no controls to a session the decide route refuses.
     // A change request is decided where the server says this session may
     // (the decide route's own ordered predicate, `decidable`), never on a guess.
-    const mayDecide = changeRequest
+    const mayDecide = changeRequest || connectorHold || lifecycleStale
       ? approval.status === 'pending' && approval.decidable === true
       : approval.status === 'pending' && approval.decidable !== false && viewerMayDecide(viewer, approval);
     const credentialNarrowed = credential && (keptScopes.length !== approval.requestedScopes.length
@@ -954,6 +1179,19 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
       <li key={approval.id} ref={approval.id === deepLinkApprovalId ? deepLinkRef : undefined}
           className={`axm-item ${approval.id === deepLinkApprovalId ? 'axm-item--linked' : ''}`}>
         <div className="axm-item-row">
+          {hub && approval.status === 'pending' && approval.decidable === true && approval.stepUpOffer?.batch === true && (
+            <input
+              type="checkbox" className="approvals-queue-select"
+              aria-label={`Select for Approve selected: ${approval.requesterHandle ?? principalLabel(requester)}, ${subjectLabel(approval)}`}
+              checked={selected.includes(approval.id)}
+              disabled={!selected.includes(approval.id) && selected.length >= APPROVAL_BATCH_MAX}
+              onChange={(event) => {
+                const on = event.target.checked;
+                setSelected((current) => (on ? (current.length >= APPROVAL_BATCH_MAX || current.includes(approval.id) ? current : [...current, approval.id])
+                  : current.filter((id) => id !== approval.id)));
+              }}
+            />
+          )}
           <span className={`axm-status axm-status--${approval.status}`}>{approval.status}</span>
           {(hub || grant || authorityEdit || changeRequest) && <span className="approvals-queue-kind">{authorityEdit ? approval.authorityEdit?.objectKindLabel ?? 'Authority edit' : approvalKindLabel(approvalKind(approval))}</span>}
           <span className="axm-item-title">
@@ -961,7 +1199,7 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
             <small>{askLine(approval)}</small>
           </span>
           <span className="axm-item-meta">{formatDateTime(approval.requestedAt, approval.requestedAt)}</span>
-          {hub && onOpenHistory && !skillPublish && !verification && (
+          {hub && onOpenHistory && !skillPublish && !verification && !connectorHold && !lifecycleStale && (
             <Button
               variant="secondary" size="compact" icon={<History size={16} />}
               ariaLabel={`History: ${approval.requesterHandle ?? principalLabel(requester)}, ${subjectLabel(approval)}`}
@@ -989,6 +1227,21 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
             <VerificationDetail approval={approval} />
           </div>
         )}
+        {expanded && connectorHold && (
+          <div className="axm-item-detail">
+            <ConnectorHoldDetail
+              approval={approval}
+              mayRelease={mayDecide}
+              busy={busyId !== null}
+              onRelease={(release) => releaseHold(approval, release)}
+            />
+          </div>
+        )}
+        {expanded && lifecycleStale && (
+          <div className="axm-item-detail">
+            <LifecycleStaleDetail approval={approval} />
+          </div>
+        )}
         {expanded && changeRequest && (
           <div className="axm-item-detail">
             <ChangeRequestDetail
@@ -1000,6 +1253,7 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
                 return principal ? principalLabel(principal) : value;
               }}
               onDecide={(chosen) => decideChange(approval, chosen)}
+              requestStepUp={requestStepUp}
             />
           </div>
         )}
@@ -1166,7 +1420,7 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
             )}
           </div>
         )}
-        {expanded && !grant && !authorityEdit && !skillPublish && !verification && !changeRequest && (
+        {expanded && !grant && !authorityEdit && !skillPublish && !verification && !changeRequest && !connectorHold && !lifecycleStale && (
           <div className="axm-item-detail">
             <h3>Requested scopes {approval.status === 'pending' && <small>(untick to narrow before approving)</small>}</h3>
             <div className="axm-chipset">
@@ -1301,14 +1555,25 @@ export const ApprovalsQueue: React.FC<ApprovalsQueueProps> = ({
       ) : approvals.length === 0 ? (
         <div className="axm-empty">{emptyText(filter, mount)}</div>
       ) : hub ? (
-        groupHubItems(approvals).map((section: HubSection<ApprovalItem>) => (
+        <>
+        {selected.length > 0 && (
+          <div className="approvals-queue-batch" role="region" aria-label="Approve selected">
+            <span>{selected.length} of at most {APPROVAL_BATCH_MAX} selected. Each is shown in full before you sign in once.</span>
+            <Button variant="secondary" size="compact" onClick={() => setSelected([])}>Clear</Button>
+            <Button variant="primary" size="compact" onClick={() => window.location.assign(batchReviewHref(selected))}>
+              Review {selected.length} selected
+            </Button>
+          </div>
+        )}
+        {groupHubItems(approvals).map((section: HubSection<ApprovalItem>) => (
           <section key={section.key} className="approvals-queue-section" aria-labelledby={`approvals-section-${section.key}`}>
             <h3 id={`approvals-section-${section.key}`} className="approvals-queue-section-heading">
               {section.title} <span className="axm-muted">({section.items.length})</span>
             </h3>
             <ul className="axm-list">{section.items.map(renderItem)}</ul>
           </section>
-        ))
+        ))}
+        </>
       ) : (
         <ul className="axm-list">{approvals.map(renderItem)}</ul>
       )}

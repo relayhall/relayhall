@@ -95,10 +95,16 @@ PROVIDER_OUTPUT_LIMIT OWNED_CHILD_CLEANUP_UNRESOLVED QUOTA_BUCKETS QUOTA_BUCKET_
 QUOTA_PERCENT QUOTA_DURATION QUOTA_RESET QUOTA_WINDOWS_UNAVAILABLE QUOTA_BODY_SIZE SNAPSHOT_SHAPE
 HTTP_ROUTE HTTP_BODY_SIZE HTTP_RESPONSE HTTP_CONTENT_TYPE HTTP_RESPONSE_SIZE HTTP_JSON HTTP_STATUS HTTP_TRANSPORT
 HTTP_MALFORMED REPORT_RESPONSE READBACK_TRUNCATED READBACK_MISSING READBACK_MISMATCH
+RUNTIME_COPY_STALE ACCOUNT_SWITCHED_INACTIVE
 """.split()) | trust.CODES
 
 # The plugin contract's errorCode for each cause (docs/contracts/plugin-host-v1.md).
 TRUST_ERROR = "untrusted-binary"
+
+
+def source_product(harness):
+    """The product a health event names, for every harness (a KeyError here once lost the event)."""
+    return (SOURCES.get(harness) or {}).get("sourceProduct") or UNSUPPORTED_SOURCES.get(harness) or harness
 
 
 def error_code_for(code):
@@ -171,8 +177,11 @@ def load_config(folder, harness):
     except (OSError, ValueError):
         raise Refusal("COLLECTOR_CONFIG_SHAPE") from None
     need(isinstance(value, dict) and value.get("schemaVersion") == COLLECTOR_SCHEMA
-         and set(value) <= {"schemaVersion", "harness", "registrations", "claudeBinary"}
+         and set(value) <= {"schemaVersion", "harness", "registrations", "claudeBinary", "matchActiveAccount"}
          and value.get("harness") == harness, "COLLECTOR_CONFIG_SHAPE")
+    # Several Claude accounts on ONE configuration folder (an account switcher): read only the signed-in one.
+    need("matchActiveAccount" not in value or (harness == "claude-code" and type(value["matchActiveAccount"]) is bool),
+         "COLLECTOR_CONFIG_SHAPE")
     need(value.get("claudeBinary") is None or (harness == "claude-code" and _absolute(value["claudeBinary"])),
          "COLLECTOR_CONFIG_SHAPE")
     regs = value.get("registrations")
@@ -423,6 +432,10 @@ def codex_windows(data):
             label = bucket[:45] + " " + ("weekly" if duration == 10080 else str(duration) + " minutes")
             row = {"id": "quota-" + hashlib.sha256(bucket.encode()).hexdigest()[:20] + "-" + slot, "label": label,
                    "unit": "percent", "used": used, "limit": 100}
+            # The window's own length, as the source reports it (the Budgets design 3.3, core H2): a reader
+            # selects a weekly window by duration, never by label or slot. Whole minutes only, at most a leap year.
+            if float(duration).is_integer() and duration <= 527040:
+                row["durationMinutes"] = int(duration)
             reset = window.get("resetsAt")
             if reset is not None:
                 need(_finite(reset) and 0 < reset <= 253402300799, "QUOTA_RESET")
@@ -454,10 +467,12 @@ def waiting_snapshot(reg, at, status="not-reported", error_code="auth-required")
 
 def failed_snapshot(reg, last, at, code):
     """The plugin contract's failed refresh: the last reading kept, a later checkedAt and the errorCode.
-    With no earlier reading, an honest not-reported row observed now."""
+    With no earlier reading, an honest not-reported row observed now. A kept reading must itself satisfy the
+    board's rule (UsageQuota.ts: status `reported` exactly when it has windows), else it is not kept."""
     error = error_code_for(code)
     if isinstance(last, dict) and all(last.get(k) == reg[k] for k in ("provider", "providerAccountId",
-                                                                       "sourceProduct")):
+                                                                       "sourceProduct")) \
+            and last.get("status") == "reported" and isinstance(last.get("windows"), list) and last["windows"]:
         return dict(last, checkedAt=at, errorCode=error)
     return waiting_snapshot(reg, at, error_code=error)
 
@@ -825,6 +840,13 @@ class Collector:
                 checker.recheck(product, binary, path)  # the very build verified for this run, before the spawn
                 try:
                     value = reader(binary["runBinary"], reg, self.environ, timeout, cwd=cwd)
+                except ChildError as error:
+                    # TQ3 A: Windows refused to start the verified package binary inside its package folder. The
+                    # remedy is a fresh per-user copy (open the app once), so it is named that, and not retried.
+                    if error.code == "PROVIDER_START_FAILED" and getattr(error, "denied", False) \
+                            and (binary.get("measured") or {}).get("runtimeFallback") == "package-binary":
+                        raise Refusal("RUNTIME_COPY_STALE") from None
+                    raise
                 finally:
                     checker.recheck(product, binary, path)  # ... and after the child is gone
                 return value, attempts
@@ -851,6 +873,13 @@ class Collector:
                 if before is None:
                     entry["phase"] = "not-signed-in"
                     snapshot = waiting_snapshot(reg, self.now())
+                elif before != reg["accountPin"] and config.get("matchActiveAccount") is True and any(
+                        other is not reg and other["configDir"] == reg["configDir"] and other["accountPin"] == before
+                        for other in config["registrations"]):
+                    # Another REGISTERED account is signed in on this folder: this one is swapped out, not wrong.
+                    # Its row keeps its last reading marked unavailable (or says not-reported); nothing is read.
+                    entry.update(phase="inactive", reason="ACCOUNT_SWITCHED_INACTIVE")
+                    snapshot = failed_snapshot(reg, _read_json(last_path), self.now(), "ACCOUNT_SWITCHED_INACTIVE")
                 else:
                     need(before == reg["accountPin"], "ACCOUNT_CHANGED_BEFORE_READ")
             if snapshot is None:
@@ -861,13 +890,15 @@ class Collector:
                 if self.harness == "claude-code":
                     need(self.account_digest(reg, self.environ) == reg["accountPin"], "ACCOUNT_CHANGED_AFTER_READ")
                     snapshot = claude_snapshot(reg, value, self.now())
+                    # `get_usage` answered, yet no window could be read: named, never a silent not-reported row.
+                    need(snapshot["windows"], "QUOTA_WINDOWS_UNAVAILABLE")
                 else:
                     snapshot = codex_snapshot(reg, value["data"], value["observedAt"])
                 entry["phase"] = "read"
             entry.update(status=snapshot["status"], windows=len(snapshot["windows"]))
             if mode == "once":
                 entry["outcome"] = self._post(api, snapshot, budget, entry)
-                if snapshot["status"] == "reported":
+                if snapshot["status"] == "reported" and entry["phase"] == "read":  # a fresh reading, never a kept one
                     _write_json(last_path, snapshot)
             entry["result"] = "ok"
         except ChildError as error:
@@ -935,7 +966,7 @@ class Collector:
             "schema_version": "rh.ai.telemetry/1.0",
             "event_id": (name + ":" + key)[:128],
             "occurred_at": self.now(),
-            "source": {"product": SOURCES[self.harness]["sourceProduct"], "adapter": "relayhall-connector",
+            "source": {"product": source_product(self.harness), "adapter": "relayhall-connector",
                        "adapter_version": COLLECTOR_VERSION, "mechanism": "push"},
             "kind": "health",
             "phase": "completed" if status == "ok" else "failed",

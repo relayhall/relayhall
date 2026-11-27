@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 /**
- * THE ROLE CONTROL on the Access manager (owner ruling `60307311` §1.2).
+ * THE ROLE CONTROL on the Access manager (owner ruling `60307311` §1.2), on
+ * the Identities page since card 94e78d19 (slice ADM-S3; design 3.2), where it
+ * keeps its `mayChangeRoles` gate.
  *
  * What is load-bearing here is what the control OFFERS, because everything it
  * offers the route must then accept:
@@ -26,6 +28,12 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import catalogueFixture from '../components/access/roleCatalogue.generated.json';
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 
 const useMyPrincipal = vi.fn();
 const usePrincipals = vi.fn();
@@ -60,7 +68,7 @@ vi.mock('../utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from './AccessManagerPage';
+import { PrincipalsPage } from './PrincipalsPage';
 
 const ME_ADMIN = { id: 'p-ada', handle: 'ada', role: 'admin' };
 const ME_OPERATOR = { id: 'p-olive', handle: 'olive', role: 'operator' };
@@ -76,7 +84,7 @@ const DIRECTORY = [
 function renderAs(me: unknown, scopes: string[] | null) {
   useMyPrincipal.mockReturnValue({ me, scopes, loading: false });
   usePrincipals.mockReturnValue({ principals: DIRECTORY, reload: vi.fn() });
-  render(<MemoryRouter initialEntries={['/settings/access-manager']}><AccessManagerPage /></MemoryRouter>);
+  render(<MemoryRouter initialEntries={['/admin/identities']}><PrincipalsPage /></MemoryRouter>);
 }
 
 const rolesSection = () => screen.getByRole('heading', { name: /^Roles$/ }).closest('section')!;
@@ -86,10 +94,16 @@ afterEach(() => { cleanup(); vi.clearAllMocks(); fetchCalls.length = 0; response
 const CATALOGUE = catalogueFixture.roles;
 const entryOf = (role: string) => CATALOGUE.find((entry) => entry.role === role)!;
 
+async function pickTessa(section: HTMLElement) {
+  await userEvent.click(within(section).getByLabelText('Account'));
+  await userEvent.type(screen.getByRole('searchbox', { name: 'Search Account' }), 'tessa');
+  await userEvent.click(within(screen.getByRole('listbox', { name: 'Account' })).getByRole('option', { name: /Tessa/ }));
+}
+
 /** Choose an Account and a role, press Change role, and return the dialog. */
 async function openConfirmation(role: string) {
   const section = rolesSection();
-  await userEvent.selectOptions(within(section).getByLabelText('Account'), 'p-tessa');
+  await pickTessa(section);
   await userEvent.selectOptions(within(section).getByLabelText(/New role/), role);
   await userEvent.click(within(section).getByRole('button', { name: 'Change role' }));
   return screen.findByRole('dialog', { name: 'Change role?' });
@@ -111,7 +125,8 @@ describe('who is offered the control', () => {
 
   test('never an ordinary Account', async () => {
     renderAs(ME_USER, ['tasks:read']);
-    await screen.findByRole('heading', { name: /Pending approvals/ });
+    // The control: the page itself rendered; only the role acts are absent.
+    await screen.findByRole('heading', { level: 1, name: 'Identities' });
     expect(screen.queryByRole('heading', { name: /^Roles$/ })).not.toBeInTheDocument();
   });
 });
@@ -142,9 +157,10 @@ describe('what the control offers', () => {
   test('the target list leaves out the caller, `system` and the break-glass identity', async () => {
     renderAs(ME_ADMIN, ['root']);
     await screen.findByRole('heading', { name: /^Roles$/ });
-    const options = within(rolesSection()).getByLabelText('Account').querySelectorAll('option');
-    const values = Array.from(options).map((option) => option.getAttribute('value')).filter(Boolean);
-    expect(values).toEqual(['p-tessa']);
+    await userEvent.click(within(rolesSection()).getByLabelText('Account'));
+    const labels = within(screen.getByRole('listbox', { name: 'Account' })).getAllByRole('option').map((option) => option.textContent);
+    expect(labels).toEqual(['Choose an identity…', 'Tessa (tessa) · human · viewer']);
+    await userEvent.keyboard('{Escape}');
   });
 });
 
@@ -206,7 +222,7 @@ describe('what the control does', () => {
     await screen.findByRole('heading', { name: /^Roles$/ });
     const section = rolesSection();
     expect(within(section).getByRole('button', { name: 'Change role' })).toBeDisabled();
-    await userEvent.selectOptions(within(section).getByLabelText('Account'), 'p-tessa');
+    await pickTessa(section);
     expect(within(section).getByRole('button', { name: 'Change role' })).toBeDisabled();
     expect(fetchCalls.some((call) => call.url.endsWith('/role'))).toBe(false);
   });
@@ -248,7 +264,7 @@ describe('every role is explained from the catalogue (card a2d1e317)', () => {
     await screen.findByRole('heading', { name: /^Roles$/ });
     await within(rolesSection()).findByRole('list', { name: 'Role catalogue' });
     const section = rolesSection();
-    await userEvent.selectOptions(within(section).getByLabelText('Account'), 'p-tessa');
+    await pickTessa(section);
     const select = within(section).getByLabelText(/New role/) as HTMLSelectElement;
     const offered = Array.from(select.querySelectorAll('option')).map((option) => option.value).filter(Boolean);
     expect(offered.length).toBe(CATALOGUE.length);

@@ -1,5 +1,6 @@
 import { Response } from 'express';
 import { logCaughtFailure } from './secretSafeLog';
+import { enrichBearerRefusalBody } from './humanActs';
 
 /**
  * Standard API error envelope (task 3c7da35b).
@@ -38,6 +39,7 @@ export function sendApiError(
   const body: ApiErrorBody = { success: false, error: message, code, message };
   if (suggestion) body.suggestion = suggestion;
   if (details !== undefined) body.details = details;
+  enrichBearerRefusalBody((res as any).req, status, body);
   return res.status(status).json(body);
 }
 

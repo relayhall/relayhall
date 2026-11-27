@@ -46,9 +46,11 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 
 import { buildMcpServer } from './server';
 import { sendWebResponse, toWebRequest } from './webBridge';
-import { acceptPrincipalKey, type AuthRequest } from '../middleware/auth';
+import { acceptPrincipalKey, acceptGatewayOboBearer, type AuthRequest } from '../middleware/auth';
 import { MCP_TRANSPORT_STAMP, mcpChallengeFor, MCP_ROUTE_PATH } from './provenance';
+import { GatewayError, gatewayClearanceRefusedBody } from '../services/gateway/GatewaySecurity';
 import { logCaughtFailure } from '../utils/secretSafeLog';
+import { ingressTransportMiddleware } from '../utils/auditTransportContext';
 
 /** The mounted path, and the transport class it declares in `transportMap`.
  * Defined in `mcp/provenance` (see the note there) and re-exported here, which
@@ -72,6 +74,10 @@ function allowedHosts(): string[] {
 }
 
 const router = Router();
+// CLI step-up §8: everything the /mcp endpoint itself writes to the audit
+// ledger reads transport `mcp` (MCP provenance), overriding the REST
+// ingress's outer `api`.
+router.use(ingressTransportMiddleware(MCP_TRANSPORT_STAMP as 'mcp'));
 
 async function handle(req: Request, res: Response): Promise<void> {
   const authorization = req.headers.authorization;
@@ -81,7 +87,7 @@ async function handle(req: Request, res: Response): Promise<void> {
   // Every dispatched board route re-authenticates and re-evaluates the pin
   // against the route it actually composes (mcp/provenance) — this check is
   // the door, not the authority.
-  if (!authorization || !authorization.startsWith('Bearer rh_')) {
+  if (!authorization || (!authorization.startsWith('Bearer rh_') && !authorization.startsWith('Bearer rhob_'))) {
     res.setHeader('WWW-Authenticate', mcpChallengeFor(req));
     res.status(401).json({
       error: 'Unauthorized',
@@ -90,15 +96,43 @@ async function handle(req: Request, res: Response): Promise<void> {
     return;
   }
   const probe = {} as AuthRequest;
-  const outcome = await acceptPrincipalKey(probe, authorization, MCP_ROUTE_PATH, MCP_TRANSPORT_STAMP);
-  if (outcome.kind !== 'ok') {
-    const status = outcome.kind === 'denied' ? outcome.status : 401;
-    const body = outcome.kind === 'denied'
-      ? outcome.body
-      : { error: 'Unauthorized', message: 'Invalid token' };
-    if (status === 401) res.setHeader('WWW-Authenticate', mcpChallengeFor(req));
-    res.status(status).json(body);
-    return;
+  if (authorization.startsWith('Bearer rhob_')) {
+    try {
+      await acceptGatewayOboBearer(probe, authorization.substring(7), MCP_TRANSPORT_STAMP as 'mcp');
+    } catch (err: unknown) {
+      if (err instanceof GatewayError) {
+        if (err.code === 'GATEWAY_CLEARANCE_REFUSED') {
+          res.status(403).json(gatewayClearanceRefusedBody());
+          return;
+        }
+        if (err.status === 401) res.setHeader('WWW-Authenticate', mcpChallengeFor(req));
+        res.status(err.status).json({
+          error: err.status === 401 ? 'Unauthorized' : err.status === 503 ? 'Service Unavailable' : 'Forbidden',
+          code: err.code,
+          message: err.message,
+        });
+        return;
+      }
+      const errorId = logCaughtFailure('[MCP] gateway OBO preflight failed:', err);
+      res.status(503).json({
+        error: 'Service Unavailable',
+        code: 'GATEWAY_OBO_AUTH_UNAVAILABLE',
+        message: 'Gateway OBO authentication failed closed',
+        errorId,
+      });
+      return;
+    }
+  } else {
+    const outcome = await acceptPrincipalKey(probe, authorization, MCP_ROUTE_PATH, MCP_TRANSPORT_STAMP);
+    if (outcome.kind !== 'ok') {
+      const status = outcome.kind === 'denied' ? outcome.status : 401;
+      const body = outcome.kind === 'denied'
+        ? outcome.body
+        : { error: 'Unauthorized', message: 'Invalid token' };
+      if (status === 401) res.setHeader('WWW-Authenticate', mcpChallengeFor(req));
+      res.status(status).json(body);
+      return;
+    }
   }
 
   const server = buildMcpServer((toolName) => ({ authorization, toolName }));

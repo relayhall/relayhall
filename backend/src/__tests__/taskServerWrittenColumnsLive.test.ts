@@ -793,24 +793,49 @@ describe('(D) every in-repo client payload is answered as before and stores what
     expect([ignored.status, await projection(taskId)]).toEqual([200, before]);
   });
 
+  // Card f3322b25 (E767, design section 2.6, W5): the CLI create no longer
+  // carries --report as a report entry in links; it creates the Task, then
+  // links each Report through POST /tasks/{id}/report-links. So the CLI-shaped
+  // create body carries no links, as the CLI now sends it, and a report entry
+  // in POST /tasks {links} is pinned as a refusal by the test after this one.
+  const cliCreateBody = (title: string): Record<string, unknown> => ({
+    title, status: 'todo', priority: 'normal', project: PROJECT.name, phaseId: PHASE,
+    description: 'from the CLI', notes: 'cli notes', dueAt: '2031-07-01T00:00:00Z',
+    subtasks: [{ text: 'cli one', status: 'empty' }, { text: 'cli two', status: 'empty' }],
+    definitionOfDone: ['cli done'], constraints: ['cli constraint'],
+    tags: ['cli'], blockedBy: ['not-a-task'], dependsOn: [], autoStart: false, thinking: 'low', model: 'cli-model',
+    personalityId: GENERALIST,
+  });
+
   test('the CLI create (POST /tasks), with blockedBy still ignored rather than refused', async () => {
-    const answer = await call(WRITER, 'POST', '/tasks', {
-      title: `swcols cli create ${tag()}`, status: 'todo', priority: 'normal', project: PROJECT.name, phaseId: PHASE,
-      description: 'from the CLI', notes: 'cli notes', dueAt: '2031-07-01T00:00:00Z',
-      subtasks: [{ text: 'cli one', status: 'empty' }, { text: 'cli two', status: 'empty' }],
-      definitionOfDone: ['cli done'], constraints: ['cli constraint'],
-      links: [{ title: 'Linked report', url: 'https://example.com/reports/1', type: 'report' }],
-      tags: ['cli'], blockedBy: ['not-a-task'], dependsOn: [], autoStart: false, thinking: 'low', model: 'cli-model',
-      personalityId: GENERALIST,
-    });
+    const answer = await call(WRITER, 'POST', '/tasks', cliCreateBody(`swcols cli create ${tag()}`));
     expect(answer.status).toBe(201);
     expect(await projection(answer.json.task.id)).toEqual(expect.objectContaining({
       status: 'todo', priority: 'normal', project: PROJECT.name, phaseId: PHASE, description: 'from the CLI',
       notes: 'cli notes', dueAt: '2031-07-01T00:00:00.000000Z', subtasks: [['cli one', 'empty'], ['cli two', 'empty']],
-      definitionOfDone: ['cli done'], constraints: ['cli constraint'], links: [['Linked report', 'https://example.com/reports/1']],
+      definitionOfDone: ['cli done'], constraints: ['cli constraint'], links: [],
       tags: ['cli'], dependsOn: [], autoStart: false, thinking: 'low', model: 'cli-model', personalityId: GENERALIST,
       serverWritten: UNTOUCHED,
     }));
+  });
+
+  test('a report entry in POST /tasks {links} is refused 409 TASK_REPORT_LINK_ROUTE_REQUIRED and writes no Task (E767 W5)', async () => {
+    const reportUrl = 'https://example.com/reports/1';
+    const linksWithUrl = async (): Promise<number> =>
+      (await pool.query('SELECT count(*)::int AS n FROM task_links WHERE url = $1', [reportUrl])).rows[0].n;
+    const linksBefore = await linksWithUrl();
+    const title = `swcols cli create report entry ${tag()}`;
+    const refused = await call(WRITER, 'POST', '/tasks', {
+      ...cliCreateBody(title),
+      links: [
+        { title: 'Reference', url: 'https://example.com/reference', type: 'reference' },
+        { title: 'Linked report', url: reportUrl, type: 'report' },
+      ],
+    });
+    expect({ status: refused.status, code: refused.json?.code, field: refused.json?.details?.field })
+      .toEqual({ status: 409, code: 'TASK_REPORT_LINK_ROUTE_REQUIRED', field: 'links' });
+    expect(await rowsTitled(title)).toEqual([]);
+    expect(await linksWithUrl()).toBe(linksBefore);
   });
 
   test('the CLI update (PATCH /tasks/:id), sent by the Assignee', async () => {

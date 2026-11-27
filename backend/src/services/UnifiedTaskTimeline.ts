@@ -53,6 +53,7 @@ export interface UnifiedTimelineEvent {
   harness: string | null;
   metadata: Record<string, any>;
   redaction?: { mode: string; redactedAt: string } | null;
+  viaGateway?: { serviceId: string; slug: string | null; provider: string | null; venueKind: string | null } | null;
 }
 
 export interface UnifiedTimelineResult {
@@ -215,6 +216,14 @@ export function mapStreamRow(row: any): UnifiedTimelineEvent {
     harness: null,
     metadata: row.metadata && typeof row.metadata === 'object' ? row.metadata : {},
     redaction: redacted ? { mode: String(row.redaction_mode), redactedAt: iso(row.redacted_at) } : null,
+    viaGateway: row.via_gateway_service_id
+      ? {
+          serviceId: String(row.via_gateway_service_id),
+          slug: row.via_gateway_slug ? String(row.via_gateway_slug) : (row.metadata?.viaGateway?.gatewaySlug ?? null),
+          provider: row.metadata?.viaGateway?.provider ?? null,
+          venueKind: row.metadata?.viaGateway?.venueKind ?? null,
+        }
+      : null,
   };
 }
 
@@ -338,6 +347,12 @@ export class UnifiedTaskTimeline {
           statusBefore: entry?.statusBefore,
           statusAfter: entry?.statusAfter,
           attemptCount: entry?.attemptCount,
+          ...(Array.isArray(entry?.evidence?.testSignals) && entry.evidence.testSignals.length > 0
+            ? { testSignals: entry.evidence.testSignals }
+            : {}),
+          ...(Array.isArray(entry?.evidence?.resolvedTestSignals) && entry.evidence.resolvedTestSignals.length > 0
+            ? { resolvedTestSignals: entry.evidence.resolvedTestSignals }
+            : {}),
         },
         redaction: null,
       };

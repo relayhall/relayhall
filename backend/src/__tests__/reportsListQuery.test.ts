@@ -92,9 +92,11 @@ describe('ReportManager.list query building (updated_since + sort)', () => {
     const pool = fakePool();
     await new ReportManager(pool as never).list({ q: 'needle', updated_since: '2026-07-01T00:00:00Z', sort: 'updated_at', order: 'asc' });
     const countQuery = pool.queries[0];
-    expect(countQuery.text).toContain('$1');
-    expect(countQuery.text).toContain('r.updated_at >= $2::timestamptz');
-    expect(countQuery.params).toEqual(['%needle%', '2026-07-01T00:00:00Z']);
+    // The text search binds the LAST filter parameter (row 2086755), so the
+    // narrowed read can drop it whole; every placeholder still has its value.
+    expect(countQuery.text).toContain('r.updated_at >= $1::timestamptz');
+    expect(countQuery.text).toContain('(r.title ILIKE $2 OR r.content ILIKE $2)');
+    expect(countQuery.params).toEqual(['2026-07-01T00:00:00Z', '%needle%']);
   });
 });
 

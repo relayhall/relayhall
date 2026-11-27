@@ -61,7 +61,7 @@ vi.mock('../utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from './AccessManagerPage';
+import { AgentsAndWarrantsPage } from './AccessManagerPage';
 
 // These tests drive a whole page through a step-up dialog. On a build host at
 // load average ~35, two of them failed once and passed on every rerun; the
@@ -101,7 +101,7 @@ beforeEach(seed);
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 async function openForm() {
-  render(<MemoryRouter><AccessManagerPage /></MemoryRouter>);
+  render(<MemoryRouter><AgentsAndWarrantsPage /></MemoryRouter>);
   await userEvent.click(await screen.findByRole('button', { name: 'New warrant' }));
   return within(screen.getByRole('form', { name: 'Create a warrant' }));
 }
@@ -129,7 +129,9 @@ async function pasteRules(form: ReturnType<typeof within>, text: string) {
 /** The sitting's other fields: a phase anchor, which requires an expiry. */
 async function fillTheRest(form: ReturnType<typeof within>) {
   await enter(form.getByLabelText('Name'), 'Main phase 10');
-  await userEvent.selectOptions(form.getByLabelText('Holder (connector or service account)'), HOLDER);
+  await userEvent.click(form.getByLabelText('Holder (connector or service account)'));
+  await userEvent.type(screen.getByRole('searchbox', { name: 'Search Holder (connector or service account)' }), 'Main');
+  await userEvent.click(screen.getByRole('option', { name: /Main connector/ }));
   await userEvent.selectOptions(form.getByLabelText('Anchor'), 'phase');
   await enter(form.getByLabelText('Anchor id'), PHASE);
   fireEvent.change(form.getByLabelText(/^Expiry/), { target: { value: '2026-11-09T12:00' } });
@@ -314,30 +316,36 @@ describe('the warrant form ceiling-rules field', () => {
     const form = await openForm();
     const profile = form.getByLabelText('Ceiling profile (pins the published version)');
     const rules = form.getByRole('group', { name: /^Ceiling rules/ });
-    // Neither: the selector is required (the existing behaviour), both enabled.
-    expect(profile).toBeRequired();
+    // Neither: the selector is required (the existing behaviour), both enabled, and submit refuses without either.
+    expect(profile).toHaveAttribute('data-required', 'true');
     expect(profile).toBeEnabled();
     expect(rules).toBeEnabled();
 
     // A profile disables the whole rules field.
-    await userEvent.selectOptions(profile, PROFILE);
+    await userEvent.click(profile);
+    await userEvent.type(screen.getByRole('searchbox', { name: 'Search Ceiling profile (pins the published version)' }), 'Rep');
+    await userEvent.click(screen.getByRole('option', { name: 'Reporter (v3)' }));
     expect(rules).toBeDisabled();
     expect(form.getByRole('button', { name: 'Add rule' })).toBeDisabled();
     expect(form.getByRole('button', { name: 'Paste rules JSON' })).toBeDisabled();
     expect(within(rules).getByText(/A published profile is chosen above\./)).toBeInTheDocument();
 
     // Cleared, the rules come back; a rule then disables the selector.
-    await userEvent.selectOptions(profile, '');
+    await userEvent.click(profile);
+    await userEvent.click(screen.getByRole('option', { name: 'Choose a published profile…' }));
     expect(rules).toBeEnabled();
     await userEvent.click(form.getByRole('button', { name: 'Add rule' }));
     expect(profile).toBeDisabled();
-    expect(profile).not.toBeRequired();
+    expect(profile).not.toHaveAttribute('data-required');
     expect(profile).toHaveAccessibleDescription(/Remove every rule to choose a profile instead\./);
 
-    // Every rule removed: back to the existing behaviour.
+    // Every rule removed: back to the existing behaviour, and submitting with neither opens no step-up.
     await userEvent.click(form.getByRole('button', { name: 'Remove rule 1' }));
     expect(profile).toBeEnabled();
-    expect(profile).toBeRequired();
+    expect(profile).toHaveAttribute('data-required', 'true');
+    await fillTheRest(form);
+    await userEvent.click(form.getByRole('button', { name: 'Create warrant' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   test('the request carries ceilingRules exactly as pasted, and no profile beside them', async () => {
@@ -457,7 +465,9 @@ describe('the warrant form ceiling-rules field', () => {
   test('with no rule the profile path is unchanged: the profile is sent and ceilingRules is not', async () => {
     const form = await openForm();
     await fillTheRest(form);
-    await userEvent.selectOptions(form.getByLabelText('Ceiling profile (pins the published version)'), PROFILE);
+    await userEvent.click(form.getByLabelText('Ceiling profile (pins the published version)'));
+    await userEvent.type(screen.getByRole('searchbox', { name: 'Search Ceiling profile (pins the published version)' }), 'Reporter');
+    await userEvent.click(screen.getByRole('option', { name: 'Reporter (v3)' }));
     await userEvent.click(form.getByRole('button', { name: 'Create warrant' }));
     expect(await screen.findByRole('dialog')).not.toHaveTextContent(/Its ceiling is/);
     await stepUp();
@@ -498,7 +508,7 @@ describe('a warrant lists the rules its pinned version carries', () => {
   test('warrant cap narrowing saves in place and can narrow live Agents without step-up', async () => {
     routes.set('/warrants', { success: true, warrants: [WARRANT] });
     routes.set(`/warrants/${WARRANT.id}`, { success: true, mintedIdentities: [], edit: { direction: 'narrowing', narrowedAgents: [], revokedAgents: [] } });
-    render(<MemoryRouter><AccessManagerPage /></MemoryRouter>);
+    render(<MemoryRouter><AgentsAndWarrantsPage /></MemoryRouter>);
     await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
     const form = within(screen.getByRole('form', { name: 'Edit a warrant' }));
     expect(form.getByLabelText('Holder (connector or service account)')).toBeDisabled();
@@ -516,7 +526,7 @@ describe('a warrant lists the rules its pinned version carries', () => {
     const rider = { id: 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa', title: 'Riding task', status: 'todo' };
     routes.set('/warrants', { success: true, warrants: [WARRANT] });
     routes.set(`/warrants/${WARRANT.id}/dependent-tasks`, { success: true, tasks: [rider], total: 1, concealed: 0 });
-    render(<MemoryRouter><AccessManagerPage /></MemoryRouter>);
+    render(<MemoryRouter><AgentsAndWarrantsPage /></MemoryRouter>);
     await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
     const form = within(screen.getByRole('form', { name: 'Edit a warrant' }));
     await userEvent.click(form.getByRole('button', { name: 'Paste rules JSON' }));
@@ -536,7 +546,7 @@ describe('a warrant lists the rules its pinned version carries', () => {
 
   test('the loaded warrant edit form is accessible', async () => {
     routes.set('/warrants', { success: true, warrants: [WARRANT] });
-    render(<MemoryRouter><AccessManagerPage /></MemoryRouter>);
+    render(<MemoryRouter><AgentsAndWarrantsPage /></MemoryRouter>);
     await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
     const results = await axe.run(screen.getByRole('form', { name: 'Edit a warrant' }), {
       rules: { 'color-contrast': { enabled: false } },
@@ -547,7 +557,7 @@ describe('a warrant lists the rules its pinned version carries', () => {
 
   test('warrant widening preselects until-task and waits for an explicit lifetime endpoint', async () => {
     routes.set('/warrants', { success: true, warrants: [WARRANT] });
-    render(<MemoryRouter><AccessManagerPage /></MemoryRouter>);
+    render(<MemoryRouter><AgentsAndWarrantsPage /></MemoryRouter>);
     await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
     const form = within(screen.getByRole('form', { name: 'Edit a warrant' }));
     fireEvent.change(form.getByLabelText(/^Max concurrent/), { target: { value: '4' } });
@@ -562,7 +572,7 @@ describe('a warrant lists the rules its pinned version carries', () => {
   });
 
   async function openDetails() {
-    render(<MemoryRouter><AccessManagerPage /></MemoryRouter>);
+    render(<MemoryRouter><AgentsAndWarrantsPage /></MemoryRouter>);
     await userEvent.click(await screen.findByRole('button', { name: 'Details' }));
     return within((await screen.findByText(WARRANT.name)).closest('li') as HTMLElement);
   }

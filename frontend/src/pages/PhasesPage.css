@@ -17,7 +17,7 @@
   margin-bottom: var(--space-4);
 }
 
-.phases-header h1 {
+.phases-header h2 {
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -26,19 +26,6 @@
   color: var(--text-primary);
   margin: 0;
   flex: 1 1 auto;
-}
-
-.phases-back {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  font-size: var(--text-sm);
-  color: var(--text-secondary);
-  text-decoration: none;
-}
-
-.phases-back:hover {
-  color: var(--text-primary);
 }
 
 .phases-actions {
@@ -206,4 +193,110 @@
 .phases-danger {
   border-color: var(--danger-color);
   color: var(--danger-color);
+}
+
+/* The Phases list names each Phase as the link to its own page (E797). */
+.phases-name-link {
+  color: var(--text-primary);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.phases-name-link:hover,
+.phases-name-link:focus-visible {
+  text-decoration: underline;
+}
+
+/* One Phase's own page inside its Project's page (E797). */
+.phase-page .phases-header h2 {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.phase-page-back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-bottom: var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  text-decoration: none;
+}
+
+.phase-page-back:hover,
+.phase-page-back:focus-visible {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.phase-page-section {
+  margin-bottom: var(--space-6);
+  min-width: 0;
+}
+
+.phase-page-section h3 {
+  margin: 0 0 var(--space-2) 0;
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+  color: var(--text-primary);
+}
+
+.phase-page-empty {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.phase-page-state {
+  padding: var(--space-6);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.phase-page-state h2 {
+  font-size: var(--text-xl);
+  font-weight: var(--font-semibold);
+  color: var(--text-primary);
+  margin: 0;
+}
+
+.phase-page-state p {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  .phase-page.phases-page {
+    padding: var(--space-4);
+  }
+}
+
+/* Card c3853d59 (owner ruling E832): reordering. The handle and the Move up /
+   Move down buttons are always laid out while reordering is offered, and the
+   drop target changes only its border colour, so a drag never shifts a row. */
+.phases-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  color: var(--text-tertiary);
+  cursor: grab;
+}
+
+.phases-drag-handle:active {
+  cursor: grabbing;
+}
+
+.phases-row-dragging {
+  opacity: 0.6;
+}
+
+.phases-row-drop-target {
+  border-color: var(--border-accent);
+}
+
+.phases-move-btn {
+  align-self: center;
 }

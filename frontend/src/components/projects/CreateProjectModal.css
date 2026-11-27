@@ -81,7 +81,7 @@ form {
 
 .create-project-modal-form-group input,
 .create-project-modal-form-group textarea,
-.create-project-modal-form-group select {
+.create-project-modal-form-group select:not(.form-select) {
   width: 100%;
   padding: var(--space-3);
   min-height: var(--control-compact);
@@ -96,10 +96,16 @@ form {
 
 .create-project-modal-form-group input:focus,
 .create-project-modal-form-group textarea:focus,
-.create-project-modal-form-group select:focus {
+.create-project-modal-form-group select:not(.form-select):focus {
   outline: none;
   border-color: var(--accent-color);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* A control-kit select (components/ui/Select.tsx) wears the kit's own skin
+   (styles/forms.css); the form only stretches it to the field's width. */
+.create-project-modal-form-group .form-select {
+  width: 100%;
 }
 
 .create-project-modal-form-group textarea {

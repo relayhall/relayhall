@@ -11,9 +11,15 @@
  * engine (`layoutHorizontal`), which must FAIL it. A stability test that
  * both engines pass is a test that proves nothing about the anchoring.
  */
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import { readFileSync } from "node:fs";
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 const mapCss = readFileSync(new URL("./MapView.css", import.meta.url), "utf8");
 const taskCss = readFileSync(new URL("../tasks/TaskCard.css", import.meta.url), "utf8");
 const tokensCss = readFileSync(new URL("../../styles/variables.css", import.meta.url), "utf8");

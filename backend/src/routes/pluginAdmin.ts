@@ -14,7 +14,9 @@
  * bearer included, and every API key is refused PLUGIN_ADMIN_REQUIRES_SESSION,
  * C11); a resolved principal; administratorSessionOf with PLUGIN_ADMIN_ACT; and
  * the resolved role must be one of ADMINISTRATOR_ROLES (`admin`, `operator`).
- * Each refusal is audited as denied. Reads need the session check only (C5);
+ * Each refusal is audited as denied, with ONE exception: the capability
+ * question (`isCapabilityQuestionRefusal`, owner ruling W139 option B). Reads
+ * need the session check only (C5);
  * each write also burns a single-use step-up bound to (`plugin.admin`, the
  * plugin name) in its own transaction, requires If-Match (PUT) and honours
  * Idempotency-Key. Legacy (non-v1) plugins are outside policy (C10) and, like
@@ -62,14 +64,40 @@ export function pluginAdministratorStanding(req: AuthRequest): { ok: true } | Re
   return { ok: true };
 }
 
-async function admitted(req: AuthRequest, res: Response, action: string): Promise<boolean> {
+/**
+ * THE CAPABILITY QUESTION (owner ruling W139, option B). `GET /plugin-admin`
+ * is also what the dashboard asks on every load: "does this session
+ * administer plugins?" (the one Administration link and the Administration
+ * shell). Before this ruling, every dashboard load by a member or an
+ * orchestrator wrote one denied audit row, although no plugin was touched.
+ *
+ * The answer is unchanged for every caller. Only this refusal is not audited:
+ * a LOGIN SESSION refused on the list read because its role is not an
+ * administrator role (`PLUGIN_ADMIN_REQUIRES_ADMINISTRATOR`). It discloses
+ * nothing and acts on nothing. Every other refusal of the list read (a bearer
+ * credential, an API key, a session with no principal) and every refusal on
+ * every other route here (the per-plugin reads and the three writes) is
+ * audited exactly as before.
+ *
+ * The refusal code is the condition that keeps it narrow: a login session
+ * refused PRINCIPAL_REQUIRED here is still audited. The session-kind test is
+ * defence in depth only (REQUIRES_ADMINISTRATOR arises after the session
+ * check), so removing it is an equivalent change no test can redden.
+ */
+export function isCapabilityQuestionRefusal(req: AuthRequest, code: string): boolean {
+  return isLoginSessionKind(req.authMethod) && code === PLUGIN_ADMIN_ACT.requiresAdministrator;
+}
+
+async function admitted(req: AuthRequest, res: Response, action: string, capabilityQuestion = false): Promise<boolean> {
   const standing = pluginAdministratorStanding(req);
   if (standing.ok) return true;
-  await auditService.record({
-    action, actor: auditActorFromRequest(req), outcome: 'denied', resourceType: PLUGIN_AUDIT_RESOURCE_TYPE,
-    resourceId: typeof req.params?.name === 'string' && /^[a-z][a-z0-9-]{1,63}$/.test(req.params.name) ? req.params.name : null,
-    metadata: { refusal: standing.code, authMethod: req.authMethod ?? 'unknown' },
-  }).catch(() => undefined);
+  if (!(capabilityQuestion && isCapabilityQuestionRefusal(req, standing.code))) {
+    await auditService.record({
+      action, actor: auditActorFromRequest(req), outcome: 'denied', resourceType: PLUGIN_AUDIT_RESOURCE_TYPE,
+      resourceId: typeof req.params?.name === 'string' && /^[a-z][a-z0-9-]{1,63}$/.test(req.params.name) ? req.params.name : null,
+      metadata: { refusal: standing.code, authMethod: req.authMethod ?? 'unknown' },
+    }).catch(() => undefined);
+  }
   res.status(standing.status).json({ success: false, error: 'Refused', code: standing.code, message: standing.message });
   return false;
 }
@@ -83,7 +111,8 @@ function administeredPlugin(name: unknown): LoadedPlugin | null {
 router.get('/', async (req: AuthRequest, res: Response) => {
   res.set('Cache-Control', 'private, no-store');
   try {
-    if (!(await admitted(req, res, 'plugin.admin.read'))) return;
+    // The list read is the capability question (W139): see isCapabilityQuestionRefusal.
+    if (!(await admitted(req, res, 'plugin.admin.read', true))) return;
     const plugins = (pluginHostLoader()?.getAllPlugins() ?? []).filter(plugin => plugin.manifest && isPluginV1(plugin.manifest));
     const reads = await pluginSettingsService.availabilityFor(plugins.map(plugin => plugin.name), null);
     res.json({ schemaVersion: 'rh.plugin.admin/1', plugins: plugins.map(plugin => ({

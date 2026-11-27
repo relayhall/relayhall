@@ -6,6 +6,7 @@ import { authenticatedFetch } from '../utils/auth';
 import { formatSessionCost } from '../utils/sessionCost';
 import { Button } from '../components/Button';
 import { ConfirmationModal } from '../components/ConfirmationModal';
+import { RequestChangeDrawerButton } from '../components/approvals/RequestChangeDrawer';
 import './PersonalityDetailPage.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -146,6 +147,7 @@ export const PersonalityDetailPage: React.FC = () => {
             <Lock size={16} /> {readOnlyLabel}
           </span>
         )}
+        <RequestChangeDrawerButton target={{ kind: 'personality', personalityId: detail.id, personalityName: detail.name }} />
       </div>
 
       {mutationError && <div className="personality-detail-error" role="alert">{mutationError}</div>}

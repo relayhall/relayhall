@@ -4,7 +4,7 @@ import { cleanup,render,screen,fireEvent,waitFor } from '@testing-library/react'
 import { QueryClient,QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach,expect,test,vi } from 'vitest';
-import { NativeReviewPanel,nativeSessionPath,latestTaskReviewDecision } from './NativeReviewPanel';
+import { NativeReviewPanel,ReviewEvidenceBreakdown,nativeSessionPath,latestTaskReviewDecision,supersessionControlTaskId } from './NativeReviewPanel';
 import { authenticatedFetch } from '../../utils/auth';
 vi.mock('../../utils/auth',()=>({authenticatedFetch:vi.fn()}));
 afterEach(()=>{cleanup();vi.mocked(authenticatedFetch).mockReset();});
@@ -53,4 +53,128 @@ test('redacted completed request shows state without leaking or inventing verdic
   expect(await screen.findByText('Evidence details restricted.')).toBeInTheDocument();
   expect(screen.getByText(/Verification passed/)).toBeInTheDocument();
   expect(screen.queryByRole('link',{name:'Review evidence'})).not.toBeInTheDocument();
+});
+
+test('ReviewEvidenceBreakdown separates current unresolved failures from current verification and resolved historical evidence', () => {
+  const history = [
+    {
+      id: 'rev-2',
+      decision: 'reject' as const,
+      summary: 'Verifier rejected',
+      triggeredBy: 'user' as const,
+      createdAt: '2026-11-06T00:00:00.000Z',
+      completedAt: '2026-11-06T00:01:00.000Z',
+      findings: [
+        { severity: 'error' as const, message: 'Linked review reports contain unresolved failing or error signals.' },
+        { severity: 'info' as const, message: '1 historical report(s) with earlier failure signals remain preserved.' },
+      ],
+      evidence: {
+        successCriteria: ['Tests pass'],
+        reports: [
+          {
+            id: 'rep-current-fail',
+            title: 'Current failing report',
+            disposition: 'current_failure' as const,
+            dispositionReason: 'Unresolved negative test or runtime signal in report',
+          },
+          {
+            id: 'rep-current-pass',
+            title: 'Current passing sub-report',
+            disposition: 'current_pass' as const,
+            dispositionReason: 'Current verification evidence with positive signal',
+          },
+          {
+            id: 'rep-historical',
+            title: 'Round 1 baseline failure report',
+            disposition: 'resolved_historical' as const,
+            dispositionReason: 'Superseded by newer verification report rep-current',
+          },
+        ],
+        sessionRefs: [],
+        testSignals: ['[Current passing sub-report] 12 passed'],
+        resolvedTestSignals: ['[Round 1 baseline failure report] 1 failed in round 1'],
+      },
+    },
+  ];
+
+  render(
+    <MemoryRouter>
+      <ReviewEvidenceBreakdown reviewHistory={history} />
+    </MemoryRouter>,
+  );
+
+  const unresolvedRegion = screen.getByRole('region', { name: 'Current unresolved failures' });
+  const currentPassRegion = screen.getByRole('region', { name: 'Current verification evidence' });
+  const resolvedRegion = screen.getByRole('region', { name: 'Resolved historical evidence' });
+
+  expect(unresolvedRegion).toHaveTextContent('Linked review reports contain unresolved failing or error signals.');
+  expect(unresolvedRegion).toHaveTextContent('Current failing report');
+  expect(unresolvedRegion).not.toHaveTextContent('Round 1 baseline failure report');
+
+  expect(currentPassRegion).toHaveTextContent('Current passing sub-report');
+  expect(currentPassRegion).toHaveTextContent('[Current passing sub-report] 12 passed');
+
+  expect(resolvedRegion).toHaveTextContent('Round 1 baseline failure report');
+  expect(resolvedRegion).toHaveTextContent('[Round 1 baseline failure report] 1 failed in round 1');
+});
+
+// Review brief 3.3: the dashboard plane of the supersession link. It sends the
+// same route and body as REST, MCP and the CLI, so one server check applies.
+function failingAndPassingHistory() {
+  return [{
+    id: 'rev-3', decision: 'reject' as const, summary: 'Verifier rejected', triggeredBy: 'user' as const,
+    createdAt: '2026-11-06T00:00:00.000Z', completedAt: '2026-11-06T00:01:00.000Z',
+    findings: [{ severity: 'error' as const, message: 'Linked evidence contains an unresolved failing test/build signal.' }],
+    evidence: {
+      successCriteria: ['Tests pass'], sessionRefs: [], testSignals: ['lint passed'],
+      reports: [
+        { id: '11111111-1111-4111-8111-111111111111', title: 'Older run', disposition: 'current_failure' as const },
+        { id: '22222222-2222-4222-8222-222222222222', title: 'Rework run', disposition: 'current_pass' as const },
+      ],
+    },
+  }];
+}
+
+test('Mark superseded records the link on the Task Reference route with the older Report named in metadata', async () => {
+  vi.mocked(authenticatedFetch).mockResolvedValue(new Response(JSON.stringify({ success: true, reference: { id: 'ref' } }), { status: 201 }));
+  render(<MemoryRouter><ReviewEvidenceBreakdown reviewHistory={failingAndPassingHistory()} taskId="33333333-3333-4333-8333-333333333333" /></MemoryRouter>);
+  expect(screen.getByLabelText('Superseded by')).toHaveValue('22222222-2222-4222-8222-222222222222');
+  fireEvent.click(screen.getByRole('button', { name: 'Mark superseded' }));
+  expect(await screen.findByRole('status')).toHaveTextContent('Supersession recorded');
+  const [url, options] = vi.mocked(authenticatedFetch).mock.calls[0];
+  expect(String(url)).toMatch(/\/tasks\/33333333-3333-4333-8333-333333333333\/references$/);
+  expect(options?.method).toBe('POST');
+  expect((options?.headers as Record<string, string>)['Idempotency-Key']).toBeTruthy();
+  expect(JSON.parse(String(options?.body))).toEqual({
+    kind: 'report', targetId: '22222222-2222-4222-8222-222222222222', label: expect.any(String),
+    metadata: { supersedesReportId: '11111111-1111-4111-8111-111111111111' },
+  });
+});
+
+test('a refused supersession link shows the server refusal and claims nothing', async () => {
+  vi.mocked(authenticatedFetch).mockResolvedValue(new Response(JSON.stringify({ success: false, code: 'INVALID_SUPERSESSION_LINK', error: 'the superseding Report must have been created after the Report it supersedes' }), { status: 400 }));
+  render(<MemoryRouter><ReviewEvidenceBreakdown reviewHistory={failingAndPassingHistory()} taskId="33333333-3333-4333-8333-333333333333" /></MemoryRouter>);
+  fireEvent.click(screen.getByRole('button', { name: 'Mark superseded' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('created after');
+  expect(screen.queryByRole('status')).not.toBeInTheDocument();
+});
+
+test('no Mark superseded control without a Task id or without a current passing Report', () => {
+  const { unmount } = render(<MemoryRouter><ReviewEvidenceBreakdown reviewHistory={failingAndPassingHistory()} /></MemoryRouter>);
+  expect(screen.queryByRole('button', { name: 'Mark superseded' })).not.toBeInTheDocument();
+  unmount();
+  const onlyFailing = failingAndPassingHistory();
+  onlyFailing[0].evidence.reports = onlyFailing[0].evidence.reports.filter(report => report.disposition === 'current_failure');
+  render(<MemoryRouter><ReviewEvidenceBreakdown reviewHistory={onlyFailing} taskId="33333333-3333-4333-8333-333333333333" /></MemoryRouter>);
+  expect(screen.queryByRole('button', { name: 'Mark superseded' })).not.toBeInTheDocument();
+});
+
+// Owner ruling E762: the control is offered only to a viewer the server says holds the verify act.
+test.each([
+  [{ allowed: true }, 'task-1'],
+  [{ allowed: false }, undefined],
+  [undefined, undefined],
+  [null, undefined],
+])('supersessionLinkAccess %j offers the Mark superseded control for Task %s', (access, expected) => {
+  expect(supersessionControlTaskId({ id: 'task-1', supersessionLinkAccess: access as any })).toBe(expected);
 });

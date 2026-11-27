@@ -248,7 +248,7 @@ function scriptHealthyConnectorRequest(): void {
     }
     if (/SELECT status FROM tasks/.test(text)) return { rows: [{ status: 'todo' }] };
     // T2 at filing (card 785e1eed P1-C) reads the requesting credential's scopes.
-    if (/SELECT scopes FROM principal_credentials/.test(text)) return { rows: [{ scopes: '["tasks:read","tasks:write"]' }] };
+    if (/SELECT scopes(?:, narrowed_scopes, metadata)? FROM principal_credentials/.test(text)) return { rows: [{ scopes: '["tasks:read","tasks:write"]' }] };
     return null;
   });
 }
@@ -603,7 +603,7 @@ describe('B2: decision-time revalidation uses the CURRENT effective scopes (§6.
         return { rows: [{ revoked_at: null, expires_at: null, grace_until: null }] };
       }
       if (/SELECT status FROM tasks/.test(text)) return { rows: [{ status: 'todo' }] };
-      if (/SELECT scopes FROM principal_credentials/.test(text)) return { rows: [{ scopes: '["tasks:read","tasks:write"]' }] };
+      if (/SELECT scopes(?:, narrowed_scopes, metadata)? FROM principal_credentials/.test(text)) return { rows: [{ scopes: '["tasks:read","tasks:write"]' }] };
       return null;
     });
     const { status, json } = await call('POST', `/approvals/${APPROVAL}/approve`, { stepUpToken: 'rhsu_ok' });

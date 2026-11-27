@@ -47,7 +47,7 @@ PROJECTION = 'backend/src/services/TelemetryProjectionService.ts'
 RETENTION = 'backend/src/services/TelemetryRetentionService.ts'
 
 # The tests each control must turn red, by title (assertionResults[].title).
-U_ELEVEN = 'a call carrying secret-looking arguments yields exactly the eleven columns, none holding them'
+U_ELEVEN = 'a call carrying secret-looking arguments yields exactly the twelve columns, none holding them'
 U_UNLISTED = 'a tool that is NOT allowlisted records no target, even with a UUID in every declared argument'
 U_OTHER_ARG = 'an allowlisted tool never reads a target from any OTHER argument, even a UUID-valued one'
 U_BRIEF = 'the Brief records the altitude it compiled, and the session altitude names nothing'
@@ -62,11 +62,16 @@ L6 = 'L6: rows just past the bound go with a receipt over their ids; rows just i
 CONTROLS = [
     ('1. arguments are stored: the row carries the call arguments', [
         (OBSERVER,
-         "      durationMs: outcome.durationMs,\n      observedAt: this.deps.clock(),\n    }));\n",
-         "      durationMs: outcome.durationMs,\n      observedAt: this.deps.clock(),\n      args,\n    } as never));\n"),
+         "      observedAt: this.deps.clock(),\n"
+         "      // Card 62fc7bef: a change tool that made a real board write.\n"
+         "      boardWrite: mcpActionIsBoardWrite(toolName, outcome.boardWrites ?? 0),\n    }));\n",
+         "      observedAt: this.deps.clock(),\n"
+         "      // Card 62fc7bef: a change tool that made a real board write.\n"
+         "      boardWrite: mcpActionIsBoardWrite(toolName, outcome.boardWrites ?? 0),\n      args,\n    } as never));\n"),
         (LOG,
-         "    observed_at: input.observedAt,\n  };\n}\n",
-         "    observed_at: input.observedAt,\n    ...((input as unknown as { args?: Record<string, unknown> }).args ?? {}),\n  };\n}\n"),
+         "    board_write: input.boardWrite === true,\n  };\n}\n",
+         "    board_write: input.boardWrite === true,\n"
+         "    ...((input as unknown as { args?: Record<string, unknown> }).args ?? {}),\n  };\n}\n"),
     ], {U_ELEVEN}),
     ('2. a non-allowlisted target is accepted: an unlisted tool records a UUID argument', [
         (LOG,
