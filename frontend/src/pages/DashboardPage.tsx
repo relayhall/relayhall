@@ -8,6 +8,7 @@ import { SystemStatus } from '../components/dashboard/SystemStatus';
 import { ReportsCard } from '../components/dashboard/ReportsCard';
 import { NotificationsCard } from '../components/dashboard/NotificationsCard';
 import { ConnectAgentCard } from '../components/dashboard/ConnectAgentCard';
+import { MasonryGrid, type MasonryColumnMap, type MasonryItem } from '../components/dashboard/MasonryGrid';
 import { DecisionNotice } from '../components/approvals/DecisionNotice';
 import { Task } from '../types/task';
 import { authenticatedFetch } from '../utils/auth';
@@ -16,6 +17,40 @@ import { AlertTriangle, Archive, CheckCircle2, Eye, Lightbulb, PenLine, RefreshC
 import { isIntentionalAbort } from '../utils/fetchAbort';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
+
+/*
+ * The home section cards, in reading order (E802): the order is the DOM
+ * order, so the keyboard and screen-reader order.
+ */
+const HOME_SECTIONS: readonly MasonryItem[] = [
+  // Notifications - the §2.12 human notification surface
+  { id: 'notifications', content: <NotificationsCard /> },
+  // Reports - Recent reports preview
+  { id: 'reports', content: <ReportsCard /> },
+  // Currently Working On - All in-progress tasks
+  { id: 'active-work', content: <ActiveWorkPreview /> },
+  // Activity Feed
+  { id: 'activity', content: <ActivityFeed /> },
+  // Projects overview
+  { id: 'projects', content: <ProjectOverview /> },
+  // System Status (live)
+  { id: 'system-status', content: <SystemStatus /> },
+];
+
+/*
+ * The fixed column of each card (0-based), by column count (E825 review
+ * round 1). Placement is by card id only, never by measured height, so a card
+ * that loads late never makes another card change column. The cards that grow
+ * with a busy board (actions, active work, projects; activity is capped at
+ * eight rows) are split across columns; the first cards still form the top
+ * row. Measured at 1440px (two columns), a busy board's section went from
+ * 1962px (plain grid, or column = index mod 2) to 1390px; at 1920px (three
+ * columns) from 1389px to 1005px. One column: every card in order.
+ */
+export const HOME_SECTION_COLUMNS: MasonryColumnMap = {
+  2: { notifications: 0, reports: 1, 'active-work': 1, activity: 0, projects: 0, 'system-status': 1 },
+  3: { notifications: 0, reports: 1, 'active-work': 2, activity: 0, projects: 1, 'system-status': 1 },
+};
 
 interface DashboardSummary {
   ideas: number;
@@ -152,7 +187,7 @@ export const DashboardPage: React.FC = () => {
           label="Ideas"
           value={summary.ideas}
           description="things to explore"
-          color="purple"
+          color="cyan"
           to="/tasks?focus=ideas"
         />
 
@@ -170,7 +205,7 @@ export const DashboardPage: React.FC = () => {
           label="Progress"
           value={summary.inProgress}
           description="actively working"
-          color="orange"
+          color="yellow"
           pulse={summary.inProgress > 0}
           to="/tasks?focus=in-progress"
         />
@@ -180,7 +215,7 @@ export const DashboardPage: React.FC = () => {
           label="Review"
           value={summary.review}
           description="awaiting verification"
-          color="yellow"
+          color="orange"
           pulse={summary.review > 0}
           to="/tasks?focus=review"
         />
@@ -190,7 +225,7 @@ export const DashboardPage: React.FC = () => {
           label="Stuck"
           value={summary.stuck}
           description="needs attention"
-          color={summary.stuck > 0 ? 'red' : 'gray'}
+          color="red"
           pulse={summary.stuck > 0}
           to="/tasks?focus=stuck"
         />
@@ -209,30 +244,23 @@ export const DashboardPage: React.FC = () => {
           label="Archived"
           value={summary.archived}
           description="filed away"
-          color="gray"
+          color="emerald"
           to="/tasks?focus=archived"
         />
       </div>
 
-      {/* Notifications - the §2.12 human notification surface */}
-      <NotificationsCard />
-
-      {/* Reports - Recent reports preview */}
-      <ReportsCard />
-
-      {/* Currently Working On - All in-progress tasks */}
-      <ActiveWorkPreview />
-
-      {/* Activity Feed - full width */}
-      <ActivityFeed />
-
-      {/* Projects overview */}
-      <div className="dashboard-widget-grid">
-        <ProjectOverview />
+      {/* The section cards share one responsive grid (one, two or three
+          columns by the width the page has), packed as masonry (E825): each
+          card has a fixed column and sits right under the card above it, in
+          this order, so reading and keyboard order follow the DOM order. */}
+      <div className="dashboard-page-sections">
+        <MasonryGrid
+          className="dashboard-page-section-grid"
+          itemClassName="dashboard-page-section-item"
+          items={HOME_SECTIONS}
+          columnMap={HOME_SECTION_COLUMNS}
+        />
       </div>
-
-      {/* System Status (live) */}
-      <SystemStatus />
     </div>
   );
 };

@@ -1,4 +1,4 @@
-"""`relayhall connector install | check | status | uninstall | mcp | run`
+"""`relayhall connector install | check | status | uninstall | mcp | run | collect | telemetry`
 (universal harness connector design v1.5 sections 2, 3 and 8; owner ruling
 E462, slice S2).
 
@@ -35,7 +35,12 @@ to the board over HTTPS: no inbound port, no SSH. This module is its skeleton:
              the long-running daemon instead: the wake receiver, catch-up,
              local policy, harness runs and notifications
              (relayhall_connector_ring), with a collector cycle every five
-             minutes in its own process.
+             minutes in its own process. With the relay enabled
+             (`telemetry on`, relayhall_connector_relay) it is long-running
+             too: the loopback OTLP relay, beside the ring or alone.
+  telemetry  `on | off | status`: Claude Code's own usage export, pointed
+             at the connector's loopback relay (telemetry design S-B2;
+             Codex is refused as not yet supported until S-C2).
 
 Everything machine-specific lives in the connector's local state folder,
 `%LOCALAPPDATA%\\RelayHall\\connector\\<name>\\connector.json`, which install
@@ -59,10 +64,13 @@ import urllib.request
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
+import relayhall_connector_antigravity as antigravity_module
 import relayhall_connector_collector as collector_module
 import relayhall_connector_custody as custody_module
+import relayhall_connector_relay as relay_module
 import relayhall_connector_ring as ring_module
 from relayhall_connector_custody import CustodyError, UnsupportedPlatform, validate_name, validate_token
+from relayhall_inert import inert_error, strip_terminal_controls
 from relayhall_connector_mcp import (
     LOOPBACK_HOSTS, TRANSPORT_ERRORS, McpProxy, board_opener, mcp_url_for, scrub,
 )
@@ -132,6 +140,8 @@ class Runtime:
         self.python = sys.executable
         self._custody = None
         self.state_root = None
+        # How often a running daemon re-reads the settings that decide its shape (review B1). Tests shorten it.
+        self.settings_poll_seconds = SETTINGS_POLL_SECONDS
 
     def opener_for(self, url):
         return self.opener if self.opener is not None else board_opener(url)
@@ -232,11 +242,33 @@ class Runtime:
             python=self.console_python(), script=self.script, opener=self.opener_for(manifest["board"]),
             trust_gate=ring_module.default_trust_gate(self, name, manifest, policy), collector_cycle=cycle)
 
+    def relay(self, name, manifest, settings):
+        """The loopback OTLP relay for one installed connector (telemetry design S-B). Tests replace it."""
+        def current_digest():
+            try:
+                return (relay_module.relay_settings(load_manifest(self, name)) or {}).get("digest")
+            except (relay_module.RelayError, ConnectorError, OSError):
+                return None
+        return relay_module.Relay(settings["port"], current_digest, manifest["board"],
+                                  lambda: self.custody().load(name),
+                                  state_path=state_dir(self, name) / relay_module.STATE_FILE,
+                                  opener=self.opener_for(manifest["board"]))
+
+    def relay_daemon(self, name, manifest, relay):
+        """`connector run` with the relay on and the ring off. Tests replace it."""
+        folder = state_dir(self, name)
+        cycle = (ring_module.collector_subprocess(self, name)
+                 if (folder / collector_module.COLLECTOR_FILE).is_file() else None)
+        return relay_module.RelayDaemon(relay, cycle)
+
     def collector(self, name, manifest):
         """The usage-quota collector for one installed connector (slice S3). Tests replace it."""
         # The collector's lock, child processes and trust reads follow the REAL operating system, never the
-        # platform a test runtime claims.
-        return collector_module.Collector(
+        # platform a test runtime claims. An Antigravity connector also reports its sessions (telemetry design v3
+        # section 2): relayhall_connector_antigravity, the same lock, record and quota contract.
+        build = antigravity_module.AntigravityCollector if manifest.get("harness") == "antigravity" \
+            else collector_module.Collector
+        return build(
             name, manifest, state_dir(self, name), lambda: self.custody().load(name), self.child_env(),
             opener=self.opener_for(manifest["board"]))
 
@@ -288,7 +320,7 @@ def board_json(rt, board, method, path, token=None, timeout=30):
         raise ConnectorError(f"the board at {board} sent an answer that was cut off or malformed "
                              f"({type(error).__name__}).") from None
     except TRANSPORT_ERRORS as error:
-        reason = scrub(getattr(error, "reason", error), token)
+        reason = inert_error(getattr(error, "reason", error), redact=lambda text: scrub(text, token))
         raise ConnectorError(f"could not reach the board at {board} ({reason}).") from None
     try:
         parsed = json.loads(body.decode("utf-8")) if body else None
@@ -297,9 +329,10 @@ def board_json(rt, board, method, path, token=None, timeout=30):
     return status, parsed
 
 
-def _refusal(parsed):
+def _refusal(parsed, redact=None):
+    """The board's refusal text, made inert where it enters a message (strip, `redact`, one line), cut to 200."""
     if isinstance(parsed, dict):
-        return str(parsed.get("message") or parsed.get("error") or "")[:200]
+        return inert_error(parsed.get("message") or parsed.get("error") or "", redact=redact)[:200]
     return ""
 
 
@@ -307,7 +340,7 @@ def whoami(rt, board, token):
     status, parsed = board_json(rt, board, "GET", "/principals/me", token)
     if status in (401, 403):
         raise ConnectorError(
-            f"the board refused this token on its REST routes (HTTP {status}: {scrub(_refusal(parsed), token)}). "
+            f"the board refused this token on its REST routes (HTTP {status}: {_refusal(parsed, redact=lambda text: scrub(text, token))}). "
             "A harness connector's token is pinned to the `any` transport; one pinned to `mcp` must be widened "
             "on the Credentials page first.")
     if status != 200 or not isinstance(parsed, dict) or not isinstance(parsed.get("principal"), dict):
@@ -339,7 +372,8 @@ def mcp_probe(rt, board, token):
         raise ConnectorError(f"the board's MCP endpoint sent an answer that was cut off or malformed "
                              f"({type(error).__name__}).") from None
     except TRANSPORT_ERRORS as error:
-        raise ConnectorError(f"could not reach the board's MCP endpoint ({scrub(getattr(error, 'reason', error), token)}).") from None
+        raise ConnectorError(f"could not reach the board's MCP endpoint "
+                             f"({inert_error(getattr(error, 'reason', error), redact=lambda text: scrub(text, token))}).") from None
     if status != 200:
         raise ConnectorError(
             f"the board refused this token on the MCP endpoint (HTTP {status}). A harness connector's token is "
@@ -1169,6 +1203,7 @@ def task_arguments(rt, name):
 TASK_REPEAT_INTERVAL = "PT5M"
 TASK_EXECUTION_LIMIT = "PT0S"
 ONESHOT_LIMIT_SECONDS = 15 * 60
+SETTINGS_POLL_SECONDS = 15.0
 EXIT_ONESHOT_WATCHDOG = 70
 TASK_START_BOUNDARY = "2026-01-01T00:00:00"
 
@@ -1299,9 +1334,22 @@ def remove_task(rt, record, name, notes):
 
 # ── removal of everything a manifest records ──────────────────────────────
 
+def remove_telemetry(rt, manifest, notes):
+    """Uninstall's part of `telemetry off`: the managed settings keys go, exactly as `off` removes them."""
+    try:
+        lines, _kept = relay_module.remove_settings(manifest["telemetry"])
+    except (relay_module.TelemetryRefusal, OSError) as error:
+        notes.append(f"telemetry: {error if isinstance(error, relay_module.TelemetryRefusal) else type(error).__name__}")
+        return False
+    notes.extend("telemetry: " + line.strip() for line in lines)
+    return True
+
+
 def remove_recorded(rt, manifest, notes):
     ok = True
     name = manifest["name"]
+    if manifest.get("telemetry"):
+        ok = remove_telemetry(rt, manifest, notes) and ok
     if manifest.get("task"):
         ok = remove_task(rt, manifest["task"], name, notes) and ok
     if manifest.get("config"):
@@ -1328,7 +1376,7 @@ def remove_recorded(rt, manifest, notes):
         # The collector's own runtime state (its last attempt, last readings, override cache, lock). The
         # person's collector.json and the append-only trust ledger stay: install did not write them.
         shutil.rmtree(folder / collector_module.RUNTIME_DIR, ignore_errors=True)
-        for leftover in (folder / MANIFEST, folder / "run-state.json"):
+        for leftover in (folder / MANIFEST, folder / "run-state.json", folder / relay_module.STATE_FILE):
             try:
                 leftover.unlink()
             except FileNotFoundError:
@@ -1517,7 +1565,7 @@ def mcp_round_trip(rt, name, expected_id):
         initialized = wait_for(1, 30)
         if initialized is None or "error" in initialized:
             detail = (initialized or {}).get("error", {}).get("message") if initialized else "no reply to initialize"
-            return False, str(detail)[:200]
+            return False, inert_error(detail)[:200]
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
               "params": {"name": "relayhall_principal_whoami", "arguments": {}}})
@@ -1529,7 +1577,7 @@ def mcp_round_trip(rt, name, expected_id):
     if not reply:
         return False, "no reply from the proxy"
     if "error" in reply:
-        return False, str((reply.get("error") or {}).get("message"))[:200]
+        return False, inert_error((reply.get("error") or {}).get("message"))[:200]
     text = json.dumps(reply.get("result"))
     if expected_id and expected_id not in text:
         return False, "the proxy answered as a different principal"
@@ -1545,7 +1593,7 @@ def cmd_check(args, rt):
 
     def record(label, ok, detail):
         results.append(ok)
-        say(rt, f"  {'ok  ' if ok else 'FAIL'}  {label}: {detail}")
+        say(rt, f"  {'ok  ' if ok else 'FAIL'}  {label}: {inert_error(detail)}")  # detail may quote the board
 
     say(rt, f"Checking RelayHall connector {name!r} ({manifest['harness']}, {manifest['board']})")
     token = None
@@ -1580,6 +1628,8 @@ def cmd_check(args, rt):
     if token:
         check_collector(rt, name, manifest, record)
         check_ring(rt, name, manifest, record, token)
+    if manifest.get("telemetry") or (manifest.get("relay") or {}).get("enabled"):
+        say(rt, f"  info  telemetry: {telemetry_line(manifest, state_dir(rt, name))}")
     say(rt, "  info  not checked in this version: service descriptor")
     passed = all(results)
     say(rt, "All checks passed." if passed else "Some checks failed.")
@@ -1715,7 +1765,17 @@ def cmd_status(args, rt):
         else:
             say(rt, "  collector  not configured")
         say(rt, f"  ring       {ring_status(folder)}")
+        say(rt, f"  telemetry  {telemetry_line(manifest, folder)}")
     return 0
+
+
+def telemetry_line(manifest, folder):
+    """One line from local state: the export switch and the relay. No network."""
+    relay = manifest.get("relay") if isinstance(manifest.get("relay"), dict) else {}
+    if not manifest.get("telemetry") and not relay.get("enabled"):
+        return "off"
+    state = relay_module.state_line(folder) if relay.get("enabled") else "relay disabled"
+    return f"{'on' if manifest.get('telemetry') else 'relay only'}; {state}"
 
 
 def ring_status(folder):
@@ -1781,7 +1841,7 @@ def cmd_mcp(args, rt):
 def _run_state(rt, name, moment, result):
     _write_text(state_dir(rt, name) / "run-state.json",
                 json.dumps({"lastRunAt": _iso(moment), "result": result}, indent=2) + "\n")
-    print(f"relayhall connector run {name}: {result}", file=rt.stderr)
+    print(f"relayhall connector run {name}: {inert_error(result)}", file=rt.stderr)
 
 
 def cmd_run(args, rt):
@@ -1795,8 +1855,14 @@ def cmd_run(args, rt):
         policy = ring_module.load_policy(state_dir(rt, name))
     except ring_module.RingError as error:
         policy, note = None, f"; ring policy invalid ({error.board_code}), ring not started"
-    if policy is not None and policy["enabled"]:
-        return run_ring(rt, name, manifest, policy, moment)
+    try:
+        relay = relay_module.relay_settings(manifest)
+    except relay_module.RelayError as error:
+        relay, note = None, note + f"; relay settings invalid ({error.code}), relay not started"
+    ring_on = policy is not None and policy["enabled"]
+    if ring_on or relay is not None:
+        # The long-running daemon: the ring, the relay (telemetry design S-B), or both in one process.
+        return run_ring(rt, name, manifest, policy if ring_on else None, moment, relay)
     # One bounded cycle. The fifteen-minute outer net the task's execution limit used to give (E463) is kept
     # in-process: past it, the process ends, and the OS releases its locks and ends its owned children.
     watchdog = threading.Timer(ONESHOT_LIMIT_SECONDS, rt.hard_exit, args=(EXIT_ONESHOT_WATCHDOG,))
@@ -1823,8 +1889,9 @@ def cmd_run(args, rt):
         watchdog.cancel()
 
 
-def run_ring(rt, name, manifest, policy, moment):
-    """The daemon (slice S5): one instance per connector, until it is stopped or fails."""
+def run_ring(rt, name, manifest, policy, moment, relay=None):
+    """The daemon (slice S5): one instance per connector, until it is stopped or fails. It serves the ring when
+    `policy` is given and the loopback relay when `relay` is (telemetry design S-B: the same lock, the same task)."""
     try:
         rt.custody().load(name)
     except CustodyError as error:
@@ -1832,16 +1899,26 @@ def run_ring(rt, name, manifest, policy, moment):
         return EXIT_FAILED
     try:
         with collector_module.exclusive(state_dir(rt, name) / ring_module.STATE_DIR / "ring.lock"):
-            _run_state(rt, name, moment, "ring started")
-            ring = rt.ring(name, manifest, policy)
+            server, relay_note = start_relay(rt, name, manifest, relay)
+            watch = SettingsWatch(rt, name, (policy is not None, relay["port"] if relay else None))
             try:
-                code = ring.serve()
-                _run_state(rt, name, rt.now(), "ring stopped")
-                return code
-            except ring_module.RingError as error:
-                ring.stop()
-                _run_state(rt, name, rt.now(), f"ring stopped: {error.code}")
-                return EXIT_FAILED
+                if policy is None:
+                    return serve_relay_only(rt, name, manifest, moment, server, relay_note, watch)
+                _run_state(rt, name, moment, "ring started" + relay_note)
+                ring = rt.ring(name, manifest, policy)
+                watch.follow(ring.stop, getattr(ring, "idle", lambda: True))
+                try:
+                    code = ring.serve()
+                    _run_state(rt, name, rt.now(), "ring stopped" + watch.note())
+                    return code
+                except ring_module.RingError as error:
+                    ring.stop()
+                    _run_state(rt, name, rt.now(), f"ring stopped: {error.code}")
+                    return EXIT_FAILED
+            finally:
+                watch.close()
+                if server is not None:
+                    server.stop()
     except collector_module.Refusal as refusal:
         if refusal.code == "ALREADY_RUNNING":
             _run_state(rt, name, moment, "ring already running")
@@ -1849,8 +1926,103 @@ def run_ring(rt, name, manifest, policy, moment):
         raise
 
 
+def start_relay(rt, name, manifest, relay):
+    """(the started relay or None, a note for the run state). A port in use never moves the relay: the harness
+    setting names the port, so it records RELAY_PORT_IN_USE and the ring (if any) still runs."""
+    if relay is None:
+        return None, ""
+    try:
+        server = rt.relay(name, manifest, relay).start()
+    except relay_module.RelayError as error:
+        return None, f"; relay not started ({error.code})"
+    except CustodyError as error:
+        return None, f"; relay not started (custody failed: {error})"
+    return server, f"; relay on 127.0.0.1:{relay['port']}"
+
+
+def serve_relay_only(rt, name, manifest, moment, server, relay_note, watch):
+    if server is None:
+        _run_state(rt, name, moment, "relay stopped" + relay_note)
+        return EXIT_FAILED
+    _run_state(rt, name, moment, "relay started" + relay_note)
+    daemon = rt.relay_daemon(name, manifest, server)
+    watch.follow(daemon.stop)
+    code = daemon.serve()
+    _run_state(rt, name, rt.now(), "relay stopped" + watch.note())
+    return code
+
+
+def daemon_shape(rt, name):
+    """(ring on, relay port or None): what `connector run` would start now. A damaged ring.json or relay record
+    counts as off, exactly as cmd_run treats it. A new path secret alone is not a change: the relay re-reads it."""
+    try:
+        policy = ring_module.load_policy(state_dir(rt, name))
+    except ring_module.RingError:
+        policy = None
+    try:
+        relay = relay_module.relay_settings(load_manifest(rt, name))
+    except (relay_module.RelayError, ConnectorError):
+        relay = None
+    return (policy is not None and bool(policy["enabled"]), relay["port"] if relay else None)
+
+
+class SettingsWatch:
+    """Review B1: the per-user task ignores a start while a daemon holds the lock, so a running daemon must follow a
+    later `telemetry on|off`, a port change or a ring enable itself. Every `settings_poll_seconds` it compares what
+    `connector run` would start now with what it started; on a difference it stops cleanly (a ring only once no run
+    is in progress), and the task's next start, within five minutes, starts it again in the new shape."""
+
+    def __init__(self, rt, name, started):
+        self.rt, self.name, self.started = rt, name, started
+        self.done, self.changed = threading.Event(), threading.Event()
+        self.thread = None
+
+    def follow(self, stop, idle=lambda: True):
+        def loop():
+            while not self.done.wait(self.rt.settings_poll_seconds):
+                try:
+                    shape = daemon_shape(self.rt, self.name)
+                except Exception:  # noqa: BLE001 - an unreadable record is read again next tick
+                    continue
+                if shape != self.started and idle():
+                    self.changed.set()
+                    stop()
+                    return
+        self.thread = threading.Thread(target=loop, daemon=True)
+        self.thread.start()
+
+    def note(self):
+        return "; settings changed, the task starts it again in the new shape" if self.changed.is_set() else ""
+
+    def close(self):
+        self.done.set()
+        if self.thread is not None and self.thread is not threading.current_thread():
+            self.thread.join(timeout=5)
+
+
+def cmd_telemetry(args, rt):
+    """`telemetry on | off | status` (telemetry design S-B2): Claude Code's own export, pointed at the relay."""
+    name = resolve_name(rt, args.name)
+    manifest = load_manifest(rt, name)
+    if not manifest:
+        raise ConnectorError(f"connector {name!r} is not installed.")
+    folder = state_dir(rt, name)
+    if args.telemetry_command == "status":
+        lines = relay_module.telemetry_status(manifest, rt.environ, _home(rt), folder)
+    elif args.telemetry_command == "on":
+        lines = relay_module.telemetry_on(manifest, rt.environ, _home(rt), lambda m: save_manifest(rt, m),
+                                          port=args.port)
+    else:
+        lines = relay_module.telemetry_off(manifest, rt.environ, _home(rt), lambda m: save_manifest(rt, m))
+    say(rt, f"connector  {name}")
+    for text in lines:
+        say(rt, text)
+    return 0
+
+
 VERBS = {"install": cmd_install, "check": cmd_check, "status": cmd_status,
-         "uninstall": cmd_uninstall, "mcp": cmd_mcp, "run": cmd_run, "collect": cmd_collect}
+         "uninstall": cmd_uninstall, "mcp": cmd_mcp, "run": cmd_run, "collect": cmd_collect,
+         "telemetry": cmd_telemetry}
 
 
 def register(sub):
@@ -1883,6 +2055,18 @@ def register(sub):
     mode = collect.add_mutually_exclusive_group(required=True)
     mode.add_argument("--once", action="store_true", help="One cycle: read every configured account and post")
     mode.add_argument("--check", action="store_true", help="Trust check and a dry read: post nothing")
+    telemetry = verbs.add_parser("telemetry", help="Point Claude Code's own usage export at the connector's "
+                                                   "loopback relay (on), remove it (off), or show it (status)")
+    switch = telemetry.add_subparsers(dest="telemetry_command", required=True)
+    for verb, text in (("on", "Write the managed export keys into Claude Code's user settings and enable the relay "
+                              "(again: a new path secret)"),
+                       ("off", "Remove exactly the keys `on` wrote and disable the relay"),
+                       ("status", "Show the switch and the relay's counts (local only)")):
+        child = switch.add_parser(verb, help=text)
+        child.add_argument("--name", help="Connector name (default: the only one installed)")
+        if verb == "on":
+            child.add_argument("--port", type=int, help="The relay's loopback port (default: the one chosen before, "
+                                                         "else a free one)")
 
 
 def run(args, global_token=None, rt=None):
@@ -1899,11 +2083,21 @@ def run(args, global_token=None, rt=None):
         if verb != "install" and not (verb == "mcp" and getattr(args, "run", None)):
             rt.custody()  # macOS and Linux: the Windows-only sentence, before any local state is read
         return VERBS[verb](args, rt)
+    except relay_module.TelemetryUnsupported as error:
+        print(f"relayhall connector {verb}: {strip_terminal_controls(error)}", file=rt.stderr)
+        return EXIT_UNSUPPORTED
+    except relay_module.TelemetryRefusal as error:
+        print(f"relayhall connector {verb}: {strip_terminal_controls(error)}", file=rt.stderr)
+        return EXIT_FAILED
     except UnsupportedPlatform as error:
-        print(f"relayhall connector {verb}: {error}", file=rt.stderr)
+        # The CLI composed this message (it may be multi-line, e.g. an "add this entry by hand" block); board text in
+        # it was made inert where it was interpolated. Last guard: controls stripped, the CLI's line breaks kept.
+        print(f"relayhall connector {verb}: {strip_terminal_controls(error)}", file=rt.stderr)
         return EXIT_UNSUPPORTED
     except (ConnectorError, CustodyError) as error:
-        print(f"relayhall connector {verb}: {error}", file=rt.stderr)
+        # The CLI composed this message (it may be multi-line, e.g. an "add this entry by hand" block); board text in
+        # it was made inert where it was interpolated. Last guard: controls stripped, the CLI's line breaks kept.
+        print(f"relayhall connector {verb}: {strip_terminal_controls(error)}", file=rt.stderr)
         return EXIT_FAILED
     except KeyboardInterrupt:
         print(f"relayhall connector {verb}: interrupted.", file=rt.stderr)

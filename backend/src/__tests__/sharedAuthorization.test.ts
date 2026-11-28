@@ -235,7 +235,15 @@ describe('the route ceiling names the scope it checked, and only when the scope 
     expect(requiredScopeFor('DELETE', '/tasks/abc12345')).toBe('tasks:admin');
     const { res } = await ask('DELETE', '/tasks/abc12345', { role: 'agent', scopes: ['tasks:read'] });
     expect(res.statusCode).toBe(403);
-    expect(res.body).toEqual({ success: false, error: BARE, code: 'FORBIDDEN', message: BARE });
+    expect(res.body).toMatchObject({
+        success: false,
+        error: BARE,
+        code: 'FORBIDDEN',
+        message: BARE,
+        standard: 'BEARER_ACT_REQUIRES_SESSION',
+        actId: 'X2',
+      });
+      expect(res.body.details).toBeUndefined();
   });
 
   it('stays bare for an unmapped (root) route', async () => {

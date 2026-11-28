@@ -155,7 +155,7 @@ describe('the SQL chain intersection (§5.1, AZ-26, T36)', () => {
     // Acting role arm (claimant) is a top-level OR arm…
     expect(decision.sql).toContain(`t.owner_principal_id = $1`);
     // …and the intersection arm ANDs the two sides.
-    expect(decision.sql).toMatch(/\(\(TRUE.*\) AND \(.*\)\)/s);
+    expect(decision.sql).toMatch(/\(TRUE AND \(.*\)\)/s);
     // The Account side carries owner + visibility; the acting side does NOT
     // contribute a top-level visibility arm.
     const beforeIntersection = decision.sql.split(' AND ')[0];
@@ -404,8 +404,9 @@ describe('round-3 repair pins (review 2fcd548c)', () => {
       { type: 'task', id: 't.id', owner: 't.owner_principal_id', visibility: 't.visibility' });
     // The intersection arm ends with the Account side TRUE…
     expect(decision.sql).toMatch(/ AND TRUE\)/);
-    // …and the acting side still exists (no blanket TRUE for the child).
-    expect(decision.sql).toContain('FROM grants g');
+    // …and E744 (Option A1) emits the Connector cap directly without dead Connector grant subqueries.
+    expect(decision.sql).toContain('(TRUE AND TRUE)');
+    expect(decision.sql).not.toContain('FROM grants g');
     // A NON-admin Account keeps its enumerated arms.
     const plainLinks = [links[0], link({ principalId: ACCOUNT, role: 'user', ownExpression: null })];
     const plain = authorizationService.sqlCondition({ ...actor, delegation: { links: plainLinks } }, 'read',

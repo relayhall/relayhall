@@ -3,6 +3,7 @@ import type { KnowledgeSource } from './knowledgeModel';
 import {
   lastTurnText, searchedText, summarizeKnowledgeStatus, type KnowledgeSearchRecord, type SourceStatus,
 } from './knowledgeStatus';
+import { KnowledgeRecorded } from './KnowledgeRecorded';
 import './KnowledgeStatus.css';
 
 /**
@@ -61,6 +62,12 @@ function SourceFacts({ status }: { status: SourceStatus }) {
  * figure is the caller's own; there is no request of its own and nothing is
  * stored. The statistics counted inside the knowledge service are named as
  * not shown here rather than estimated.
+ *
+ * Slice F14-3c (design sections 3.1 and 3.4) adds the core's own RECORD of the
+ * last seven days below the source cards (KnowledgeRecorded.tsx): queries per
+ * day and the share each source answered, read from the core only when the
+ * viewer opens it, estate-wide for an administrator and the viewer's own
+ * searches otherwise.
  */
 export function KnowledgeStatus({ sources, log, label }: Props) {
   const summary = summarizeKnowledgeStatus(sources, log, label);
@@ -69,7 +76,8 @@ export function KnowledgeStatus({ sources, log, label }: Props) {
     <h2 id="knowledge-status-heading">Source status</h2>
     <p className="knowledge-status-intro">How the sources you may search answered your searches on this page since you opened it.
       It is made only from what the core already returned to you: nothing is requested for it, nothing is stored, and nothing
-      is counted from sources you cannot read. Reloading the page starts it again.</p>
+      is counted from sources you cannot read. Reloading the page starts it again. The core&apos;s own record of the last seven days is
+      below, when you open it.</p>
     <dl className="knowledge-status-totals">
       <div className="knowledge-status-total"><dt>Sources you can search</dt><dd>{summary.sourcesListed}</dd></div>
       <div className="knowledge-status-total"><dt>Searches on this page</dt><dd>{summary.searches}</dd></div>
@@ -87,6 +95,7 @@ export function KnowledgeStatus({ sources, log, label }: Props) {
         <SourceFacts status={status} />
       </li>)}
     </ul>
+    <KnowledgeRecorded />
     <div className="knowledge-status-elsewhere">
       <h3>Not shown here</h3>
       <p>These figures are counted inside the knowledge service and never reach the core, so this page neither shows nor

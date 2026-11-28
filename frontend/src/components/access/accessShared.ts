@@ -1,4 +1,6 @@
+import type { ReactNode } from 'react';
 import type { Principal } from '../../types/task';
+import type { BatchManifestItem } from '../../utils/approvalBatch';
 
 /**
  * What the Access manager and the approvals hub share (card b1e3b16d, lane
@@ -22,6 +24,14 @@ export interface StepUpRequest {
   onToken: (token: string) => void;
   /** Card 7a99d63e (SU-33): told when the person closes the dialog without a token. */
   onCancel?: () => void;
+  /**
+   * W95 (E988): the grace confirmation for ONE listed approval, offered only
+   * when the board says a recent sign-in of this session can be reused for it:
+   * the server's digest of the request and the request itself, in full.
+   */
+  grace?: { decisionDigest: string; request: ReactNode };
+  /** W95 section 4.4: a batch sign-in, bound to this manifest; the dialog hands back one token per item. */
+  batch?: { manifest: BatchManifestItem[]; onTokens: (batch: Array<{ approvalId: string; stepUpToken: string }>) => void };
 }
 
 export function principalLabel(principal?: Principal): string {

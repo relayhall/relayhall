@@ -3,6 +3,7 @@ import { authenticatedFetch } from '../../utils/auth';
 import type { Project } from '../../types/project';
 import { useStepUpRetry } from '../access/useStepUpRetry';
 import { sendWithStepUpRetry } from '../../utils/stepUpChallenge';
+import { SearchableSelect, type SearchableSelectGroup, type SearchableSelectOption } from '../ui/SearchableSelect';
 import './ProjectOwnerPanel.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -206,21 +207,46 @@ export function ProjectOwnerPanel({ project, onChanged, onReload, onUnavailable 
         <p>Current owner: <strong>{ownerLabel}</strong></p>
         <p className="project-owner-note">An owner may act on this Project and its Phases within their Account’s role and scope limits. Existing delegated children may inherit bounded access. Task roles and independent Grants are separate.</p>
         {project.status === 'archived' ? <p>Restore this Project before changing its owner.</p> : null}
-        {!access.allowed && project.status === 'active' ? <p role="note">{REASON_TEXT[access.reason || ''] || 'Project owner management is unavailable.'} Ask an authorized human Project administrator to transfer or clear ownership.</p> : null}
+        {!access.allowed && project.status === 'active' ? <p role="note">{REASON_TEXT[access.reason || ''] || 'Project owner management is unavailable.'} Ask an authorized human Project administrator to transfer or clear ownership, or use Request a change below.</p> : null}
         {access.allowed && project.status === 'active' ? <>
           {candidateError ? <p role="alert">Eligible Account choices are unavailable. No owner change can be submitted.</p> : <>
             <label htmlFor="project-owner-selection">Assign, transfer or clear owner</label>
-            <select id="project-owner-selection" value={selection} onChange={event => { setSelection(event.target.value); setConfirming(false); }}>
-              <option value="">Unassigned — clear owner</option>
-              {access.owner && !ownerOffered(access.owner.id)
-                ? <option value={access.owner.id} disabled>{ownerLabel} — current owner is no longer eligible</option> : null}
-              {groups.length > 0 ? <optgroup label="Accounts">
-                {candidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.displayName || candidate.handle} ({candidate.handle})</option>)}
-              </optgroup> : candidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.displayName || candidate.handle} ({candidate.handle})</option>)}
-              {groups.length > 0 ? <optgroup label="Groups">
-                {groups.map(group => <option key={group.id} value={group.id}>{group.name}{group.featured ? ' (featured)' : ''}</option>)}
-              </optgroup> : null}
-            </select>
+            {(() => {
+              const accountOptions: SearchableSelectOption[] = candidates.map(candidate => ({
+                value: candidate.id,
+                label: `${candidate.displayName || candidate.handle} (${candidate.handle})`,
+                keywords: [candidate.handle, candidate.displayName ?? ''],
+              }));
+              const topOptions: SearchableSelectOption[] = [
+                { value: '', label: 'Unassigned — clear owner' },
+                ...(access.owner && !ownerOffered(access.owner.id)
+                  ? [{ value: access.owner.id, label: `${ownerLabel} — current owner is no longer eligible`, disabled: true }]
+                  : []),
+                ...(groups.length === 0 ? accountOptions : []),
+              ];
+              const optionGroups: SearchableSelectGroup[] | undefined = groups.length > 0 ? [
+                { label: 'Accounts', options: accountOptions },
+                {
+                  label: 'Groups',
+                  options: groups.map(group => ({
+                    value: group.id,
+                    label: `${group.name}${group.featured ? ' (featured)' : ''}`,
+                    keywords: [group.name, group.featured ? 'featured' : ''],
+                  })),
+                },
+              ] : undefined;
+              return (
+                <SearchableSelect
+                  size="standard"
+                  id="project-owner-selection"
+                  value={selection}
+                  options={topOptions}
+                  groups={optionGroups}
+                  searchPlaceholder="Search accounts or groups…"
+                  onChange={nextValue => { setSelection(nextValue); setConfirming(false); }}
+                />
+              );
+            })()}
             {access.owner && !ownerOffered(access.owner.id)
               ? <p role="note">The current owner is not an eligible new selection; choose another Account or clear ownership.</p> : null}
             {groups.length > 0 ? <p className="project-owner-note">Moving ownership to, from or between Groups asks you to confirm it is you. A Group&apos;s members read and use what it owns; its managers and owners edit it.</p> : null}

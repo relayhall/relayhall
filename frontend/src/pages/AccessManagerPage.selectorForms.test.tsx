@@ -38,7 +38,7 @@ vi.mock('../utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from './AccessManagerPage';
+import { AccessManagerQueueMount } from '../components/approvals/__fixtures__/accessManagerQueueMount';
 
 const APPROVAL_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 const PROJECT_A = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
@@ -78,7 +78,7 @@ function renderExpanded(): void {
   usePrincipals.mockReturnValue({ principals: [] });
   render(
     <MemoryRouter initialEntries={[`/settings/access-manager?approval=${APPROVAL_ID}`]}>
-      <AccessManagerPage />
+      <AccessManagerQueueMount />
     </MemoryRouter>,
   );
 }

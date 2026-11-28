@@ -48,12 +48,17 @@ const bulkSpy: jest.Mock = jest.fn(async (ids: string[]) => ({
   failedCount: 0,
 }));
 const queryIdsSpy: jest.Mock = jest.fn(async () => [IN_GRANT_A, IN_GRANT_B, OUT_OF_GRANT]);
+// Card 2bc7b303 (E537): the read-back's before picture and its comparison.
+const snapshotSpy: jest.Mock = jest.fn(async () => new Map());
+const readBackSpy: jest.Mock = jest.fn(async () => ({ checked: 0, clean: true, drift: [] }));
 const unarchiveSpy: jest.Mock = jest.fn(async () => ({ success: true, task: { id: IN_GRANT_A }, restoredTo: 'review', derivedFrom: 'history' }));
 jest.mock('../services/TaskManagerDB', () => ({
   ...(jest.requireActual('../services/TaskManagerDB') as Record<string, unknown>),
   taskManagerDB: {
     queryTaskIds: (...args: unknown[]) => queryIdsSpy(...args),
     bulkArchiveCompleted: (...args: unknown[]) => bulkSpy(...(args as [string[]])),
+    bulkArchiveSnapshot: (...args: unknown[]) => snapshotSpy(...args),
+    bulkArchiveReadBack: (...args: unknown[]) => readBackSpy(...args),
     unarchiveTask: (...args: unknown[]) => unarchiveSpy(...args),
   },
   SubtaskStatus: {},
@@ -129,6 +134,8 @@ test('B1+B2: POST /tasks/bulk-archive is reachable; out-of-grant ids report conc
   // The mutation layer only ever saw the authorized ids.
   expect(bulkSpy).toHaveBeenCalledTimes(1);
   expect(bulkSpy.mock.calls[0][0]).toEqual([IN_GRANT_A, IN_GRANT_B]);
+  // …and the read-back's before picture never reads an out-of-grant Task.
+  expect(snapshotSpy.mock.calls[snapshotSpy.mock.calls.length - 1][0]).toEqual([IN_GRANT_A, IN_GRANT_B]);
 });
 
 describe('hostile-exception envelopes (review f98d127b B1): no caught message reaches a body', () => {

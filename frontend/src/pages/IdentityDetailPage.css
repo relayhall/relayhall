@@ -139,14 +139,22 @@
   list-style: none;
 }
 
+/* E802 item 3: the chip itself is the product's scope chip (.axm-scope:
+   accent border, soft accent fill, mono type). This rule only lets a long
+   scope break inside it. */
 .idd-scope {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  padding: var(--space-0) var(--space-2);
-  border-radius: var(--radius-full);
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
   overflow-wrap: anywhere;
+}
+
+/* E802 item 3: links in the sections (Connectors, parent, audit) carry the
+   accent link token, like every other link in the product. */
+.idd-section a {
+  color: var(--text-accent);
+  text-underline-offset: 2px;
+}
+
+.idd-section a:hover {
+  color: var(--accent-hover);
 }
 
 .idd-state {

@@ -10,8 +10,36 @@ The human owner uses My connections to explicitly appoint a direct Service
 connector as Main. The server stores the owning account ID, not a display-name
 match. Disabled accounts, revoked credentials, reparented connectors, task-bound
 agents and connectors without this appointment cannot use owner-control
-lifecycle actions. Credential scopes, selectors and delegation intersections
-continue to constrain Main.
+lifecycle actions. When Main derivation is active, an appointed Main derives its
+owning Account's delegable role scopes (except `root` and `holds:write`) and
+task lifecycle role (when `tasks:admin` is in force), minus per-credential
+`narrowed_scopes` and intersected with the Connector's `own()` expression.
+Non-Main Connectors (both registry Connectors and `oauth:%` OAuth clients) may hold
+per-Project or per-object `own_expression.objects` caps edited in **My connections**
+or via `connector.object_cap` change requests; OAuth clients start fail-closed at
+`objects: []` on first consent and preserve any configured `objects` cap across
+re-consent, while appointing a capped Connector as Main atomically restores
+`own_expression.objects = 'parent'`. At
+appointment, by any door (the owner-control route, an approved
+`identity.main_appointment` change or the OAuth Main transition), `mcp`
+credentials derive in full while `any` and `api` credentials, including one in
+rotation grace, are seeded to their scopes recorded at issue; a credential whose
+narrowing was decided carries a seeded stamp, and the pre-switch seed script
+never changes it again. New credentials hold what they requested (an issue whose
+narrowing cannot be worked out is refused), and the stored scope list is kept as the record at issue and fallback
+if Main appointment is removed. While Main derivation is not active, an edit of
+an appointed Main's credential is measured against what it holds (its stored
+scopes minus `narrowed_scopes`): scopes it adds are written to the stored list,
+scopes it drops are narrowed, and a request that does both is one widening. A
+role promotion never widens any live credential of an appointed Main, seeded or
+not (live keys, keys in rotation grace, OAuth tokens, mcp-pinned keys): the
+scopes the new role adds are narrowed on it, and on a live OAuth Main transition
+receipt that new tokens copy, and widening it needs an explicit authority edit.
+A demotion and a later re-promotion give none of those scopes back. A key whose
+only narrowing came from a promotion still counts as never seeded for the
+pre-switch seed script. A key holding `holds:write` never derives; an edit that
+takes an appointed Main's key off `holds:write` narrows the rest of the role on
+it, so it holds the scopes the edit requested whether derivation is on or off.
 
 Owners and appointed Main connectors may explicitly dispose of their owned
 subtasks and complete their Tasks. Every subtask must still be completed or
@@ -59,7 +87,7 @@ below.
 
 ### Changing a role
 
-In **Access manager → Roles**, select an Account and a new role. The selector
+In **Administration → Identities → Roles**, select an Account and a new role. The selector
 offers only roles your login session may assign. Admin can assign all nine;
 operator and orchestrator can assign all except admin and orchestrator.
 The server requires an administrator login session and audits the change.
@@ -86,14 +114,15 @@ Group ownership rule below.
 ## Group roles (LENSES-c c1-A)
 
 An Account can hold one Group role per Group, `owner` or `manager`
-(`group_stewards`, migration 152). Roles are appointed and removed by a **root
-login session** only (`POST` and `DELETE /groups/{id}/stewards`), with one
-exception: a live **owner** may remove a **manager** row in that Group, on a
-login session with a step-up bound to `(group.manager_remove, group id)`
-(`DELETE /groups/{id}/managers/{principalId}`). That removal is a
-declared, act-scoped exception to §5.2 rule 4, which otherwise keeps Group-role
-appointment and removal root-only; it removes a tier the owner also holds, only
-in the owner's own Group, and never touches an owner row. No administrator,
+(`group_stewards`, migration 152). Role rows are written and removed by a **root
+login session** (`POST` and `DELETE /groups/{id}/stewards`) or, for **manager**
+rows only, by a live **owner** of that Group through gate (iii) below: the owner
+appoints a manager from the Group's members (`POST /groups/{id}/managers`) and
+removes a manager row (`DELETE /groups/{id}/managers/{principalId}`), each on a login session with a step-up bound to the act and the Group
+(AZ-A8 clause 8 as ratified, edits 2 and 3). Those are
+declared, act-scoped exceptions to §5.2 rule 4, which otherwise keeps
+Group-role appointment and removal root-only; they act only in the owner's own
+Group and never touch an owner row, which root alone appoints and removes. No administrator,
 operator or bearer reaches either act: the root routes test the login session
 in the handler, and an elevated Account cannot hold a role.
 
@@ -108,7 +137,47 @@ would be a Group-role removal reachable by a bearer).
 **The edit tier.** A live owner or manager row is what the Group ownership rule
 below reads for the edit tier, through the same shared fragment. Beside that, a
 role row gives the catalog's steward rows, the team-grants read
-(`GET /groups/{id}/grants`) and the manager lens.
+(`GET /groups/{id}/grants`), the manager lens and the steward grant act below.
+
+**Steward grants (LENSES-c c2; AUTHZ amendment AZ-A8).** A live
+**owner or manager** may share an object it holds with **its own Group**, and
+revoke what any steward of the Group shared there:
+
+| act | route | step-up |
+| --- | --- | --- |
+| share one project, skill or service it holds, `read`/`write`/`use`/`invoke`, with this Group | `POST /groups/{id}/grants` | `group.steward_grant`, Group id |
+| revoke a grant of origin `steward` on this Group | `DELETE /groups/{id}/grants/{grantId}` | `group.steward_revoke`, Group id |
+
+The grantee is always the Group in the path, never a principal or another
+Group. A share is refused unless the steward holds that verb on that object
+through a live grant or a published Access-profile rule, read at the write by
+the same conditions the request path uses and the request path's own point
+decision admits the steward to that verb on that object now, its role ceiling
+included (the content cap: a source the steward cannot exercise confers
+nothing), and it may not
+outlive the latest of those sources (the covering horizon). A **project** shared
+as `read` or `write` reaches the project's Tasks through the exact-project grant
+arm, which reads exact grant rows only, so such a share must stand on a live
+grant naming that project (the steward's own, or a Group's it belongs to) whose
+verb covers the share, and its horizon is taken from those exact grants alone;
+an Access-profile rule or a type-wide grant backs no such share (refused
+`STEWARD_GRANT_CONTENT_CAP`; the `steward.refuse` audit row names the condition
+`content_cap_exact`). The exact grant and the membership carrying it are held
+`FOR SHARE` from that check until the share commits, and the held rows are then
+looked up again through the same grant condition the cap uses (task-bounded role
+grants excluded), so a revoke, an in-place edit or a handover to a task-bounded
+role at the same moment waits for the share or refuses it. The object must
+exist and be readable by the steward; an absent object and a hidden one answer
+the same `404`. `admin`, the typed wildcard and every other resource type are
+refused, and a manager stays inside the write set. A manual or creation-default
+grant on the Group is never a steward's to revoke. Both acts are a **login
+session** of a human Account acting as itself, plus a live role row (read with
+row locks inside the act), plus one step-up consumed after every other check.
+No bearer, Connector, Agent or MCP call reaches them, and no administrator or
+operator either, since an elevated Account holds no live row; `/grants` keeps
+`root` on every method. A shared row is not withdrawn when its writer later
+loses the source it shared (only its expiry ends it); the writer's next share is
+refused.
 
 **The owner-only gates (LENSES-c c1-B).** A live
 **owner** row confers exactly four named acts beyond the shared tier, and a
@@ -264,9 +333,13 @@ terminate, grant, profile, warrant and Group mutation, credential issuance and
 reveal) that only a root login session performs. Since AZ-A12 the list also
 names **transfer of ownership to, from or between Groups**, **Group-role
 appointment and removal** and **Group-principal enable and disable**. The last
-two stay root login-session acts. The transfer is the one act-scoped exception:
-an **administrator** login session with step-up performs it beside root, as
-described above. No other act on the list gains an administrator path.
+two stay root login-session acts, beside the owner's gate (iii) for manager
+rows. The transfer is the one act-scoped administrator exception: an
+**administrator** login session with step-up performs it beside root, as
+described above. No other act on the list gains an administrator path. The
+grant act gains one act-scoped steward exception (AZ-A8): a live owner or
+manager shares with its own Group, and revokes steward-written rows there, as
+described under Group roles; no other grant path changes.
 
 ## The Access Explorer (AZ-A12 build 6)
 
@@ -343,9 +416,10 @@ A deny on a point read is concealed as not found. A denied mutation returns a st
 
 ### Explicit Project ownership
 
-Project creation records the creator as the Project's owner, beside the
-creator's separately recorded, revocable Grants; the create form can make a
-Group the owner instead (see the section above). A human
+Project creation records the creator (or, for a parented, nonlegacy Connector
+or Agent, its owning human Account) as the Project's owner, beside that owning
+Account's separately recorded, revocable Grants (owner ruling E744); the create
+form can make a Group the owner instead (see the section above). A human
 Project administrator can assign, transfer or clear ownership in the Project's
 **Access** tab. The server requires a current human login session (cookie or
 dashboard JWT), current `projects:admin` scope and Project administration,
@@ -392,22 +466,24 @@ Task-role identifiers are server-written:
 - `verifierPrincipalId` is the **Verifier**. The Verifier can judge completion but cannot do the Assignee's work.
 
 Ordinary authenticated Task creation records revocable, exact read/write Grants
-for the actual creator in the creating transaction. When that creator is a
-nonlegacy Connector or Agent whose authenticated delegation chain terminates
-at an active parentless human Account, the same transaction also grants that
-authenticated **human sponsor** exact
-read/write access to the new Task. The server revalidates the authenticated
-chain under principal locks and the current credential's scope and expiry after
-waiting. Caller-supplied sponsor identities are never accepted.
+for the actual creator in the creating transaction when that creator is an
+Account. When the creator is a parented, nonlegacy Connector or Agent whose
+authenticated delegation chain terminates at an active parentless human
+Account, the creating transaction grants only that authenticated **human
+sponsor** exact read/write access to the new Task — never writing creator
+grants onto the Connector or Agent itself (owner ruling E744; Report and
+Project creation follow the same rule). The server revalidates the
+authenticated chain under principal locks and the current credential's scope
+and expiry after waiting. Caller-supplied sponsor identities are never
+accepted.
 
 This deliberately replaces the former creator-only creation policy. The
 acting Connector or Agent remains the actual creator and Shepherd: sponsorship
 appoints no
 Assignee or Verifier and grants no admin authority. Scope, role, explicit object
 caps and ordinary lifecycle rules still apply. Exact Task grants do not grant
-Project access or reveal unrelated restricted Tasks. Only the human Account
-receives the additional grants, not intermediate
-Connectors. Task-bound Agents still cannot work outside their bound Task.
+Project access or reveal unrelated restricted Tasks. Only the owning human
+Account receives the grants, never the creating or intermediate Connectors. Task-bound Agents still cannot work outside their bound Task.
 Service Account parents, system creation and Blueprint creation infer no
 human sponsor.
 
@@ -510,6 +586,16 @@ Warrant held by that parent, with neither the Agent nor the Verifier in G,
 holds `read` and `verify` on that Task. It is a Task-role arm on the acting
 identity in both evaluators, not a grant, and not capped by own() rules. An
 Approval-minted Agent has no Warrant and never takes it.
+
+A verifier Agent's `tasks:write` buys only its own `verify` act on its bound
+Task (AZ-A10 clause 11c; anything else is refused `403 VERIFIER_ACT_CAP`
+before any handler), with one exception on that same Task: the Report link
+door's `POST /tasks/{id}/report-links` and
+`POST /tasks/{id}/report-links/{reportId}/unlink`. Their handler then decides
+link and unlink standing as for any caller, so a `verifier-agent` links, and
+unlinks on the Verifier basis, including evidence of record (a completed Task
+stays the account owner's, as for every caller). On any other
+Task, and for every other act, the cap is unchanged.
 
 ### Default Verifier
 
@@ -653,6 +739,26 @@ Tasks, Projects, Phases, Reports, Skills, Personalities, and Services use point 
 
 ## Knowledge writes (RB-11 Governor v0)
 
+**Knowledge repositories (repository map, RM-1).** The scope object
+`knowledge-repositories` (`read | write | admin`) is required by the
+`/knowledge-repositories` family alone. Reading lists only records whose map
+the caller's Account reads (a member of an attached Group, or a read grantee of
+an attached Project's compartment on the record's Service), the records it
+registered, or every record for `:admin`; an unreadable record is concealed as
+not found. An attach needs two authorities, checked at decision time: (R) over
+the record, its registrant or `knowledge-repositories:admin`; and (T) over the
+target, a Project's owner (a person, or the live owners of the Group that owns
+it), `projects:admin` or a Project administrator, and for a Group a live owner
+row or an administrator login session. A private record's target must lie in
+its credential's audience ceiling, never waived. A login session holding both
+attaches directly with a step-up; otherwise the attach is a
+`knowledge.repository_attach` change request decided by a holder of the
+authority the requester lacks; nobody decides a request they filed unless they
+hold both. Declarations of forge hosts and credential references are
+`knowledge-repositories:admin` on an administrator login session with a
+step-up; bearers never declare. `admin` never reaches an Agent (§5.2 rule 3);
+read and write reach an Agent only when minted to it.
+
 `knowledge-contents:write` is the knowledge plane's write verb, a separate
 grant beside `knowledge-contents:read`: neither satisfies the other, and only
 the three `POST /knowledge-writes/{propose,preview,commit}` routes require it.
@@ -689,6 +795,92 @@ note; the core enforces who is asking, never where the note may go.
 **Fail closed.** The write audit is the opposite of the read audit: a row that
 cannot be written fails the act, and the source is not dialed. Preview and
 commit are bound to the principal that proposed, by the core's own audit row.
+
+## Knowledge source access read
+
+`GET /knowledge-source-access/{id}` (the Knowledge page's Access tab) is a read
+authority of its own. Before it only root listed grant rows (`GET /grants`); it
+opens a bounded view of compartment grants to two more readers, and to nobody
+else:
+
+- **Root and administrator login sessions** read every row of every capable,
+  unretired knowledge source except the board's own: the exported Projects, their
+  compartment grants with who added them and whether each is delivered, the
+  account selection (mode and count), the personal-consent count and the writer
+  list in its administration view.
+- **A Project owner** is a session on the change-request **owner tier, exactly**
+  (`projects:write` on the session plus an owner source: the Project's owner, or an
+  owner or manager of the Group that owns it; a write grant, a Task role or plain
+  visibility confers nothing). It reads only its own Projects, each marked exported
+  or not, their grant rows with the subject's label, the operation, the expiry, the
+  approval id and "added by" as `system` or `person`, and the writer list as id and
+  label. It never receives a personal-consent count, the account selection, a
+  subject id, a delivery reason, an approval's export state or the name of the
+  person who added a row. It addresses only a source of its own
+  `GET /knowledge-sources` set that a `knowledge.compartment` request accepts.
+- **Any other session** gets `200` with empty rows, never a 403, so the route is not
+  an oracle over the source registry.
+
+**On every plane** (owner ruling E548 carries the read to MCP and the CLI) the
+route ceiling is `services:read`, and every caller first reads the source through
+its OWN authority, the decision `GET /services/{id}` makes; a source it cannot GET
+is the same 404. **The administrator view follows the person** (owner ruling
+E612): root, an administrator login session, and an **administrator bearer** get
+it. An administrator bearer is an `rh_` credential, evaluated live per request,
+that is either an administrator Account's own credential (the Account parentless,
+human, active, its role `admin`, `operator` or `orchestrator`, holding
+`services:read`) or a Connector of such an Account (bound to no Task) that is its
+appointed Main or whose effective scopes carry `services:admin`. An Agent is
+never one (`*:admin` never reaches an Agent, and an Agent link refuses the
+test), and a non-administrator cannot hand `services:admin` to a Connector.
+Every other bearer gets at most the **owner view**, computed through
+its own effective authority (own ∩ parent: its scopes, including
+`projects:write`, and its own objects), and its chain-root Account must resolve
+and be active. The CLI signed in with `relayhall login` is a login session and
+reads as one. The legacy API key is refused
+`KNOWLEDGE_SOURCE_ACCESS_REQUIRES_SESSION` before anything is read, and a bearer whose
+Account chain does not resolve, or whose Account is not active, is refused
+`PRINCIPAL_REQUIRED`. The owner tier is enumerated from the caller's own predicate,
+never from a list of candidate ids. The board source, a source outside the viewer's set, an
+unknown id and a malformed id answer one identical `404 KNOWLEDGE_SOURCE_NOT_FOUND`.
+The viewer is decided by the server from the authentication, never by a request
+parameter. The read changes nothing and is not audited.
+
+## Knowledge statistics read
+
+`GET /knowledge-source-statistics` (the status panel's recorded figures) has the
+audience rule of design section 3.4: **estate-wide for root and administrator login
+sessions, the caller's own searches for everyone else**. The route ceiling is
+`services:read` on every plane (the figures disclose no content, so they do not
+take `knowledge-contents:read`, whose object is the contents disclosed). The estate is root's, an
+administrator login session's and an **administrator bearer's** (owner ruling E612,
+as for the Access read above): every other `rh_` bearer, a root bearer of a
+non-administrator and an administrator's other Connectors or Agents included,
+reads only the rows its own principal wrote (an Agent never its parent
+Connector's), over the sources of its own `GET /knowledge-sources` set, and its
+chain must resolve to an active Account
+(`PRINCIPAL_REQUIRED` otherwise). A login session that is not an administrator's
+reads its own Account's rows and those of the Account's own Connectors and Agents
+(owner ruling E563): the principals of kind Connector or Agent whose parent chain
+ends at that Account (owner ruling E577: a principal of any other kind under it, and
+anything under that, is not counted), read from the stored chain by the server,
+never another Account's and never a principal the Account does not parent; a
+disabled or terminated Connector's or Agent's past searches stay counted (owner
+ruling E575: history, not access); a session that resolved to a parented principal
+reads only that principal's rows. The Sources tab's per-source line
+(`GET /knowledge-source-status/{id}`) follows the same rule through the same
+server-side walk (owner ruling E574), and its bearer arm the same own-principal
+rule (owner ruling E548), plus the bearer's own point read of the source. A Connector or an Agent never reads its parent
+Account's or a sibling's rows. The source list of the own arm is shown only to a
+caller that passes the route ceiling of `GET /knowledge-sources`
+(`knowledge-contents:read`, asked with the scope map's own predicate); a caller
+holding `services:read` without it gets its own queries per day and no source, so
+this read never names a source the caller's own source list would refuse to
+name. The legacy API key and the reports key are refused
+`KNOWLEDGE_STATISTICS_REQUIRES_SESSION`. A source outside the caller's set is absent
+from the answer, so the read is not an oracle over the source registry. The audience
+is decided by the server from the authentication, never by a request parameter. The
+read changes nothing and is not audited.
 
 ## Shared-area writer list
 
@@ -759,6 +951,61 @@ an Approval of kind `change`, for any Account or Group the filer may name
 `knowledge.compartment` and `knowledge.shared_writer`). Filing changes no
 authority.
 
+**A plugin capability** (`plugin.capability`) is one non-view capability on one
+plugin for one Account. It is the deployment plugin file's per-Account list or a
+live `plugin_access_entries` row, read at each host proxy request, so a decided
+row bites with no restart and stops at its expiry. `view` stays the file's or the
+default's; a row never gives it. An Account asks for itself, root and an
+administrator name any Account, and root or an administrator login session
+decides with step-up, the loaded manifest the only ceiling. Availability is still
+ANDed after the capability, so a row does not open a plugin that is off.
+
+**A note erasure** (`knowledge.note_erase`; note erase design v1.4, owner
+rulings E784-E786 and E794; migration 189) asks that one note of one native
+knowledge source be physically erased. It is filed by the note's owner Account,
+or its own Connector or Agent, or by an administrator: a principal holding
+`services:admin` with admin reach on that source (`authorizedIds(..., 'admin')`),
+never an Agent. The owner is read from the core's own write audit (a committed
+or `commit_unverified` write of that ref sha on that source, every row naming
+one Account), so absent, not-yours and not-administered answer one `404`. It is
+decided by tier `account`: only that owner Account, on its own stored login
+session, with step-up and `knowledge-contents:write`; root, administrators and
+the owner's Connectors and Agents never decide it, and the owner's own filing is
+lifted from the self-decision rule for this target only. There is no direct
+door: no route removes a note's bytes. Approving it signs an erasure order (a
+token of type `rh-knowledge-erasure-order+jwt` on the knowledge assertion
+keyset, valid 7 days) that a person runs on the source's host; the core erases
+nothing. The signed order is returned only by the session reads under
+`/approvals`, never to a requester's status read, an event or an audit row.
+
+**A document erasure** (`knowledge.document_erase`; document door design v1.2
+section 10, owner ruling E536, card DD-7; migration 190) is the same request for
+one original document (`doc/<32 hex>`) of a source whose descriptor declares
+`erasure.kinds` `['note', 'document']`. The owner is read from the write audit's
+DOCUMENT commits only (a commit whose intent row carries a document proposal
+marker), and a note erasure reads note commits only, so neither target reaches
+the other kind's records. It is decided by the document's owner Account alone,
+on its own stored login session, with step-up and `knowledge-documents:write`.
+Approving it signs the same erasure order. The requester and the owner are told
+what the run erased and that no copy remains reachable through this record;
+only root or an administrator session reads whether the bytes were retained
+because another record references them.
+
+**A request for a new source** (KA-4 part C, owner rulings E622 and
+E629-E635; migration 177) is a `knowledge.source_register` change with an
+empty change: anyone the door admits files it, an Agent included, and it adds
+no authority. Its key is the sha256 of its own normalised reason, so filing
+reads nothing about the registry and the same words from another Account never
+collide. Approving it writes nothing (`APPROVAL_WRITES_NOTHING`). It closes as
+`fulfilled` only inside a registration that cites it (`fulfils`), when the
+person registering holds the register target's own decider arm: root or an
+administrator on a stored login session (the break-glass session registers but
+does not close it). Closing is not a decision of the request, so no
+self-decision case applies to it; it never reaches MCP or a bearer. Its filer
+reads `fulfilled` and its time, never the decider, the real request or the
+step-up, and the Service only when it is in her own `GET /knowledge-sources`
+set.
+
 **Standing to ask** is computed live from the filer's chain-root Account: root
 and an administrator (`operator`) may name any grantee and any target; an
 ordinary user names its own Account, within its role's ceiling, for the
@@ -788,7 +1035,12 @@ active, non-legacy Account acting as itself, and is refused
 `SELF_DECISION_REFUSED` when its Account or a principal under it is the
 requester's Account, the grantee or a member (by any source) or steward of a
 Group grantee, the target principal, or a principal the approved change
-names; root is not exempt. The decision applies the change through the
+names. A root or administrator session (roles admin and operator) on a stored
+login session is the one exemption: those cases are lifted, it decides with the
+same one step-up, and the decision's ledger is stamped `selfApproved: true`
+with `selfCases`. Bearers stay `SESSION_ONLY`, Agents never decide, the
+break-glass session is not exempt, and the executor's own refusals still hold
+(an administrator never changes her own role). The decision applies the change through the
 executor of the direct act with the decider as the standing principal; that
 executor accepts the decision's own consumed step-up as its evidence and never
 consumes a second token.
@@ -828,3 +1080,214 @@ Missing, tied or undated latest status evidence causes a typed refusal, includin
 when archive disposition was inferred from completed children. This compares
 history within its database clock; it does not equate application and database
 timestamps or invent a new completion verdict for legacy work.
+
+## Connector holds (the Budgets design, owner ruling E492)
+
+The core keeps a hold switch per connector; it never computes a budget. A
+budget plugin (or a person) decides "hold this connector, reason R" and the
+core enforces it. The core never reaches into a runtime: a hold is enforced
+only when the harness calls the board.
+
+- **A hold** is a `connector_holds` row: the connector, its owning Account,
+  the holder (an Account's hold Connector, the connector's own Account in a
+  login session, or an administrator in a login session), a short reason code
+  and text, an optional expiry and whether it holds the connector's Agents
+  only. At most one open hold per connector and holder; the connector is held
+  while any open hold is in force (no expiry, or an expiry still in the future
+  on the database clock).
+- **Who is held.** A request whose delegation chain carries a Connector link
+  (a service link with a parent) with a hold in force: the Connector and every
+  Agent under it. An agents-only hold applies to the Agents, and to the
+  Connector's own Agent mints and collects (the act that starts an unattended
+  run). Login sessions, an Account's own bearer, API keys and legacy
+  identities are never held.
+- **The gate** sits in the shared authorization middleware, before any handler
+  and before the route ceiling, so it applies to every protected REST route and
+  every MCP tool. A refused request answers `423 USAGE_HOLD` with the
+  connector, each hold's reason and its release route. The answer names no
+  other object, so a concealed not-found stays concealed and a hold never
+  widens anything. The hold read is made once per request; a failed read lets
+  the request pass and is logged (fail open).
+- **Refused while held:** every request except GET and HEAD (but `GET
+  /tasks/next` is refused), a route whose scope is a `:read` scope or the
+  `authenticated` sentinel (the session bootstrap and knowledge queries among
+  them; but `POST /delegation/agent-mints` and its collect are refused), and
+  this allow-list: lease heartbeat and release; native execution heartbeat,
+  close and cancel and native review cancel; Task release, stream, notes,
+  Reports, references and finish; a Task PATCH (or batch) that only parks it
+  (status ideas, todo or stuck, autoStart false, blockedReason, notes); Report
+  writes; telemetry ingest. The verify act waits like other progress. The one
+  classifier is `utils/connectorHoldClassifier.ts`, and a census over the route
+  registry fails on any mutating route it allows that is not on its reviewed
+  table.
+- **Set** (`POST /connector-holds/batch-set`) is all or nothing over the
+  connectors of one Account, by an administrator or the connectors' own
+  Account in a login session (bearers are refused `SESSION_ONLY`). **Clear**
+  (`POST /connector-holds/batch-clear`) is the holder's own act on its own
+  holds, with reason `reset` or `budget-removed` only; a person never clears
+  (`HOLD_RELEASE_REQUIRED`). The Account's own hold Connector (below) sets
+  and clears for a budget plugin, on that Account's connectors only.
+- **Release** (`POST /connector-holds/{id}/release`) is how a person lifts a
+  hold: a login session with no delegation link and a step-up bound to
+  (`connector.hold.release`, the hold id). The connector's own Account releases
+  holds a plugin or the Account opened; only an administrator releases a hold
+  an administrator opened. A release closes the hold and writes a release
+  window; while it is open, the same holder setting the same connector again is
+  refused `HOLD_RELEASED_UNTIL` unless it states a new crossing.
+- **Reads:** `GET /connector-holds/self` (the caller's own chain, `tasks:read`;
+  the MCP tool `relayhall_usage_hold_get`), `GET /connector-holds` and
+  `GET /connector-holds/{id}` (`services:read`; the list is the MCP tool
+  `relayhall_usage_hold_list`, owner ruling E603): an administrator login session
+  reads every hold, an Account (session or its own bearer) the holds on its own
+  connectors, a Connector or its Agent the holds on that Connector; anything
+  else is the same 404 as an unknown id. A hold in force is an Action Center
+  item (kind `hold`) for its Account and administrators, and every set, clear,
+  release and expiry is a Timeline row for the same readers.
+
+### The hold Connector and `holds:write` (slice H2)
+
+- **The scope.** `holds:write` is the vocabulary amendment A-n of the Budgets
+  design, ratified with it. A credential that carries it carries no other
+  scope (`HOLDS_WRITE_EXCLUSIVE`, at issuance and at any edit), it never
+  reaches an Agent (`AGENT_EXCLUDED_SCOPE`, at the Agent mint and at
+  issuance), and it is required by exactly one route family,
+  `GET /connector-holds/holder/*` (a census over the route registry fails if
+  any other route acquires it). A viewer's ceiling is `:read` only, so a
+  viewer never holds it.
+- **Enrolment.** `POST /connector-holds/enrolment` is the Account's own login
+  session (no delegation link) with a step-up bound to
+  (`connector.hold.enrol`, the Account); a viewer is refused
+  `HOLD_ENROLMENT_READ_ONLY_ROLE`. It creates a Connector of that Account,
+  records it as the Account's hold Connector (one live enrolment per Account)
+  and issues its one credential: exactly `holds:write`, pinned to REST
+  (`api`), the secret shown once for the plugin's own secret store.
+  `POST /connector-holds/enrolment/leave` (step-up bound to
+  (`connector.hold.leave`, the enrolment)) revokes every credential of the
+  hold Connector and closes the holds it opened (`budget-removed`).
+- **The holder.** A request acts as an Account's hold Connector only when it
+  is a bearer on a two-link chain (the Connector directly under a person's
+  Account), the credential it presented carries exactly `holds:write`, its
+  chain still reaches that scope, and a live enrolment names exactly that
+  Connector and Account. Anything else is refused `HOLD_CONNECTOR_REQUIRED`
+  on the holder reads and `SESSION_ONLY` on set and clear, as before. The
+  holder sets (holder kind `plugin`) and clears (`reset` or `budget-removed`,
+  its own holds only) on its own Account's connectors; a foreign connector is
+  the same 404 as an unknown one. It never releases: a person does.
+- **The hold Connector itself is exempt.** Setting a hold on it is refused
+  `CONNECTOR_HOLD_EXEMPT`, and the gate never finds a hold on it in force.
+  Because it is exempt it may never carry work: its credentials carry exactly
+  `holds:write` by any issuance path, and no Agent is issued under it
+  (`HOLD_CONNECTOR_SCOPES_FIXED`). It is kept out of My connections. An
+  administrator's rotation (`POST /credentials/{id}/rotate`) is an exact copy,
+  so it keeps exactly `holds:write` and the `api` pin. An Account demoted
+  below a write role (to a viewer) loses `holds:write` from its chain, and its
+  hold Connector then sets, clears and reads nothing.
+- **The reads** (design 3.3), each narrowed to one Account, are served to the
+  holder under `holds:write` at `GET /connector-holds/holder/{connectors |
+  observations | rollups | release-windows | readings}` and to the Account's
+  own login session under `services:read` at
+  `GET /connector-holds/account/{observations | rollups | release-windows}`:
+  the quota observations (each accepted reported window, with its
+  `durationMinutes` when the source reports it), per-connector hourly usage
+  rollups from stored telemetry envelopes (tokens by kind, requests, cost per
+  currency; no Agent split), and release windows (the holder reads the windows
+  of its own holds without the releaser's id). `readings` is the one batched
+  read per evaluator pass. A foreign or unknown connector id selects nothing.
+- **Planes.** None of this is on MCP, a stated omission. Enrolment and
+  leaving are credential mutation, absent from MCP by design. The design's
+  audiences for the reads (section 3.3) are the Account's hold Connector and
+  the Account's own login session, and Accounts hold no bearer credentials
+  (A17.1), so no principal that can call MCP is an audience. No MCP tool
+  reaches the hold Connector family, whatever transport an administrator may
+  loosen its credential to (it is issued pinned to REST). The CLI carries
+  `relayhall holds enrol | leave | enrolment | observations | rollups |
+  windows | readings`; the dashboard carries enrolment on My connections, and
+  the dashboard plane for the reads is the Budgets plugin's own pages (design
+  section 7, slices P1/P2).
+
+
+### Reports follow Projects (`PAK-R1`, card `f2437acd`)
+
+- **Runtime switch (`RELAYHALL_REPORTS_PROJECT_ACCESS`).** Project-scoped Report
+  authorization and filing are controlled at runtime by
+  `RELAYHALL_REPORTS_PROJECT_ACCESS` (`on` / `true` / `1` vs `off` / `false` /
+  `0`; alias `RELAYHALL_REPORTS_FOLLOW_PROJECTS`), defaulting to `off` when
+  unset until production Connector and Group Project grants (`N4` / `N5`) are
+  seeded. Per-method environment overrides are also supported for staged
+  verification and emergency isolation:
+  - `RELAYHALL_REPORTS_PROJECT_ACCESS_AUTHORIZE_RESOURCE` (in-memory point evaluator `AuthorizationService.authorizeResource`)
+  - `RELAYHALL_REPORTS_PROJECT_ACCESS_SQL_CONDITION` (SQL list and point predicate `AuthorizationService.sqlCondition`)
+  - `RELAYHALL_REPORTS_PROJECT_ACCESS_SQL_RESOURCE` (`AuthorizationRepository.sqlResource('report')` Project coordinate exposure)
+  - `RELAYHALL_REPORTS_PROJECT_ACCESS_REPORT_FILING` (`Q14 ★A` Project `write` enforcement on `POST /reports` and `PATCH /reports/{id}`)
+- **Read rules (§3.2 Rules 1–7, `Q10 ★A`, `Q21 ★A`).** When enabled, a caller
+  with `reports:read` may read a Report `r` if and only if at least one of the
+  following holds (with a denied point read concealed as `404 REPORT_NOT_FOUND`):
+  1. Non-delegated Administrator (`root` or `admin` / `operator` / `orchestrator`).
+  2. Report author (`r.author_principal_id`).
+  3. Holder of a Task role (creator, Assignee, Shepherd, Verifier, or active
+     human Account ancestor in `evidence_audience`) on a Task linked to `r`.
+  4. Holder of an unexpired direct or wildcard `report` grant or Access Profile
+     rule (`N5`), except `reports_reader`.
+  5. Visibility and Project read decision:
+     - If `r.project_id IS NULL`: `r.visibility IN ('public', 'shared', 'default')`.
+     - If `r.project_id IS NOT NULL`: the caller passes the Project read
+       decision on `r.project_id` (Project owner, Group Project owner member,
+       Project grant or Access Profile, or a `shared` / `public` Project, active
+       or archived per §3.2), **whatever `r.visibility` says** (amendment to
+       §3.2, ratified E1006). A Report's label does not narrow a Project read:
+       a Project reader reads every Report of the Project, Task Reports and
+       handover Reports included. The label still decides Reports with no
+       Project, and a `private` Report is closed again the moment it has no
+       Project.
+     - Either way the Report stays hidden while it links (source Task, Task id
+       array or a live Task Reference) a restricted Task, or a Task in a
+       confidential Phase, that the caller cannot read (B4). In memory this
+       guard is decided only when every linked Task is supplied; otherwise the
+       SQL predicate decides.
+  6. Delegated Connector or task-bound Agent: a Connector's effective authority
+     intersects its `own()` ceiling (including any `own(project)` selector, which
+     both caps `report: all-of-type` on Project-attached Reports and admits
+     Rule-6 Project-attached Reports for the selected Projects) with its Account
+     owner's Project and Report reach; a task-bound Agent may also read Reports
+     in its bound Task's Project
+     (`bound-task-context`) provided its Account owner and every Connector
+     between them pass the Project read decision on that Project and the
+     restricted-link guard. Every delegated link whose `own()` is not `parent`
+     (the acting Connector or Agent included) also applies its OWN
+     restricted-link guard, built for its own authority, to everything its
+     Account side admits: a Connector that cannot read a restricted Task does
+     not read the Reports linked to it through its Account (row 2086790).
+     Agents ⊆ Connector ⊆ Account.
+  7. Report Account owner (`r.account_owner_principal_id`, person or active
+     Group member).
+  - **`Q21 ★A` (`reports_reader`).** When `RELAYHALL_REPORTS_PROJECT_ACCESS` is
+    enabled, the legacy `reports_reader` key (`x-reports-read-key`) is capped to
+    unprojected Reports (`r.project_id IS NULL`) only; Project-attached Reports
+    return a concealed `404`.
+- **Report filing and Project moves (`Q14 ★A`, `Q13 ★A`).** When enabled,
+  filing a standalone Report into a Project (`POST /reports` with `project_id`)
+  or attaching, moving, or clearing `project_id` on `PATCH /reports/{id}`
+  requires Project `write` or `admin` on the target Project (and on the
+  existing Project when moving or clearing), refusing with a concealed
+  `404 PROJECT_NOT_FOUND` otherwise. Task Reports filed through
+  `POST /tasks/{id}/report` automatically inherit the Task's Project, and Task
+  creation (`POST /tasks`) remains at the Project `read` tier (`Q13 ★A`).
+- **Four-plane administrator dry-run (`E537`, `N5`).** Root or an administrator
+  can preview the exact before/after impact of enabling
+  `RELAYHALL_REPORTS_PROJECT_ACCESS` without mutating state across all four
+  planes:
+  - REST: `GET /reports/access-dry-run` (alias `GET /reports/access-preview`)
+  - MCP: `relayhall_reports_access_dry_run`
+  - CLI: `relayhall reports access-dry-run [--json]` (aliases `relayhall report access-dry-run`, `relayhall reports-access-dry-run`)
+  - Dashboard: **Access -> Preview Reports follow Projects** (`ReportsAccessDryRun`)
+
+
+## Messaging Gateway `gateway_obo` Perimeter (`F8`, `E944`)
+
+Under `authMethod === 'gateway_obo'` (`Bearer rhob_...`), every request carries a
+synthetic 2-link delegation chain (`[syntheticOboLink, subjectAccountLink]`)
+with `suppressAdministratorArm = true`, `role = 'agent'`, and optional venue
+`venueProjectFilterIds`. All administrator arms in `AuthorizationService` are
+skipped, multi-party rooms require an explicit `root`-bound venue clearance,
+and out-of-perimeter or forbidden probes normalize to `403 GATEWAY_CLEARANCE_REFUSED`.
+See [gateway-border.md](gateway-border.md).

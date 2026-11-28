@@ -1,12 +1,13 @@
 import React from 'react';
-import { Route, useOutletContext } from 'react-router-dom';
+import { useOutletContext } from 'react-router-dom';
 import {
+  SETTINGS_SHELL_PATH,
   SettingsNavAudience,
   SettingsNavEntry,
-  settingsChildRoutePath,
   settingsEntryVisible,
   settingsNavEntries,
 } from './settingsNavigation';
+import { guardedChildRoutes } from './guardedChildRoutes';
 
 /**
  * THE SETTINGS CHILD ROUTES, AND THE GUARD THAT IS PART OF EACH ONE.
@@ -78,15 +79,16 @@ export const SettingsEntryGuard: React.FC<{
 /**
  * Every settings child route, generated. `page` supplies the element behind
  * each entry; the mount path and the guard are not the caller's to choose.
+ * The generator itself is the shared one (`config/guardedChildRoutes`, card
+ * 5f1e5cdb), which the Administration shell uses over its own prefix.
  */
 export function settingsChildRoutes(
   page: (entry: SettingsNavEntry) => React.ReactNode,
 ): React.ReactElement[] {
-  return settingsNavEntries.map((entry) => (
-    <Route
-      key={entry.id}
-      path={settingsChildRoutePath(entry)}
-      element={<SettingsEntryGuard entry={entry}>{page(entry)}</SettingsEntryGuard>}
-    />
-  ));
+  return guardedChildRoutes(
+    SETTINGS_SHELL_PATH,
+    settingsNavEntries,
+    (entry, element) => <SettingsEntryGuard entry={entry}>{element}</SettingsEntryGuard>,
+    page,
+  );
 }

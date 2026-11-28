@@ -10,7 +10,9 @@ import { Router, Request, Response } from 'express';
 import { filterAuthorizedResources } from '../middleware/sharedAuthorization';
 import { AuthRequest } from '../middleware/auth';
 import { sendApiError } from '../utils/apiErrors';
-import { isLoginSessionKind } from '../utils/administratorSession';
+import { isBearerCredentialKind, isLoginSessionKind } from '../utils/administratorSession';
+import { enrichBearerRefusalBody, refuseHumanAct } from '../utils/humanActs';
+import { StepUpError } from '../services/StepUpService';
 import { DescriptorError } from '../utils/serviceDescriptor';
 import {
   KNOWLEDGE_OWNER_PLANE_FIELDS,
@@ -23,6 +25,8 @@ import { principalService, CredentialPolicyError } from '../services/PrincipalSe
 import { credentialKeysRefusal } from '../utils/credentialKeysRefusal';
 import { pool } from '../db/connection';
 import { lifecyclePolicyDenialEnvelope } from '../services/LifecyclePolicyService';
+
+export const LIFECYCLE_DELIBERATE_STOP_STEP_UP_ACTION = 'knowledge.source.lifecycle_deliberate_stop' as const;
 
 const router = Router();
 
@@ -45,6 +49,114 @@ function revisionOrUndefined(req: Request): string | undefined {
 }
 
 /**
+ * Lifecycle pin race design, slice S0 (option E0-A, owner question Q6 A):
+ * publishing a knowledge source's descriptor (X14) and updating its metadata
+ * (X15) are a person's acts. Either act rotates the Service revision the
+ * lifecycle exporter pins, so a bearer holding `services:write` could stall
+ * knowledge reads and writes. Every caller that is not a signed-in session
+ * is refused here, as retire and delete of a knowledge source already are;
+ * the registration act calls the registry directly and is unaffected, and
+ * other Services are unchanged. A change-request path is deferred, so the
+ * refusal names the signed-in dashboard. Returns true when it refused.
+ */
+function refuseKnowledgeSourceRecordEdit(
+  req: AuthRequest,
+  res: Response,
+  service: { id: string },
+  actId: 'X14' | 'X15',
+): boolean {
+  if (isLoginSessionKind(req.authMethod)) return false;
+  refuseHumanAct(req, res, actId, {
+    status: 403,
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    error: actId === 'X14'
+      ? 'Publishing a knowledge source descriptor requires a signed-in dashboard session'
+      : 'Updating a knowledge source record requires a signed-in dashboard session',
+    targetId: service.id,
+  });
+  return true;
+}
+
+/**
+ * PIN S2 (Q2 A): Deliberate-stop override of `409 LIFECYCLE_STATE_NOT_ACCEPTED`
+ * is strictly a signed-in human dashboard session act accompanied by fresh
+ * single-use step-up verification. Any bearer credential, Connector, Agent,
+ * API key, or CLI handoff session is refused 403.
+ */
+function checkDeliberateStopGate(
+  req: AuthRequest,
+  res: Response,
+  body: Record<string, unknown>,
+  service: { id: string },
+  actId?: 'X14',
+): { ok: false } | { ok: true; allowDeliberateStop: boolean; stepUpToken: unknown } {
+  if (
+    body.allowUnacceptedLifecycleState !== undefined &&
+    typeof body.allowUnacceptedLifecycleState !== 'boolean'
+  ) {
+    sendApiError(
+      res,
+      400,
+      'INVALID_SERVICE_VALUE',
+      'allowUnacceptedLifecycleState must be a boolean',
+      undefined,
+      { field: 'allowUnacceptedLifecycleState' },
+    );
+    return { ok: false };
+  }
+  if (body.stepUpToken !== undefined && typeof body.stepUpToken !== 'string') {
+    sendApiError(
+      res,
+      400,
+      'INVALID_SERVICE_VALUE',
+      'stepUpToken must be a string',
+      undefined,
+      { field: 'stepUpToken' },
+    );
+    return { ok: false };
+  }
+  const requested = body.allowUnacceptedLifecycleState === true || body.stepUpToken !== undefined;
+  if (!requested) {
+    return { ok: true, allowDeliberateStop: false, stepUpToken: undefined };
+  }
+  if (!isLoginSessionKind(req.authMethod) || req.authMethod === 'cli_session') {
+    const message = 'Overriding the lifecycle state pin requires a signed-in dashboard session with step-up verification';
+    if (actId) {
+      refuseHumanAct(req, res, actId, {
+        status: 403,
+        code: 'BEARER_ACT_REQUIRES_SESSION',
+        error: message,
+        targetId: service.id,
+      });
+    } else {
+      sendApiError(res, 403, 'BEARER_ACT_REQUIRES_SESSION', message);
+    }
+    return { ok: false };
+  }
+  if (body.allowUnacceptedLifecycleState !== true) {
+    sendApiError(
+      res,
+      400,
+      'INVALID_SERVICE_VALUE',
+      'stepUpToken requires allowUnacceptedLifecycleState: true',
+      undefined,
+      { field: 'allowUnacceptedLifecycleState' },
+    );
+    return { ok: false };
+  }
+  if (!req.principal?.id) {
+    sendApiError(
+      res,
+      403,
+      'PRINCIPAL_REQUIRED',
+      'Overriding the lifecycle state pin requires a resolved session principal',
+    );
+    return { ok: false };
+  }
+  return { ok: true, allowDeliberateStop: true, stepUpToken: body.stepUpToken };
+}
+
+/**
  * Secret-safe failure telemetry (reviews f52e44db B1 + b82cb8bd B1): an
  * unexpected error logs a FIXED context string plus a bounded two-value
  * category. NOTHING exception-derived is serialized — not message, cause,
@@ -62,8 +174,34 @@ function sendServiceError(res: Response, e: unknown): boolean {
     sendApiError(res, policy.status, policy.code, policy.message, undefined, policy.details);
     return true;
   }
+  if (e instanceof StepUpError) {
+    res.status(e.status).json({
+      success: false,
+      error: e.message,
+      code: e.code,
+      message: e.message,
+      ...(e.challenge ? { stepUp: e.challenge } : {}),
+    });
+    return true;
+  }
   if (e instanceof ServiceRegistryError) {
-    sendApiError(res, e.status, e.code, e.message, undefined, e.field ? { field: e.field } : undefined);
+    const details = (e.field || e.details)
+      ? { ...(e.field ? { field: e.field } : {}), ...(e.details ?? {}) }
+      : undefined;
+    if (e.details?.lifecycleStateDigest !== undefined) {
+      const body: Record<string, unknown> = {
+        success: false,
+        error: e.message,
+        code: e.code,
+        message: e.message,
+        details,
+        lifecycleStateDigest: e.details.lifecycleStateDigest,
+      };
+      enrichBearerRefusalBody((res as any).req, e.status, body as any);
+      res.status(e.status).json(body);
+      return true;
+    }
+    sendApiError(res, e.status, e.code, e.message, undefined, details);
     return true;
   }
   if (e instanceof DescriptorError) {
@@ -193,7 +331,7 @@ router.post('/', async (req: AuthRequest, res: Response): Promise<void> => {
         sendApiError(res, 403, 'SESSION_ONLY', 'issueCredential at registration is a login-session act (§7.4/§9.2); bearer callers issue through POST /principals/{id}/credentials');
         return;
       }
-      if (body.kind !== 'connector') {
+      if (body.kind !== 'connector' && body.kind !== 'gateway') {
         sendApiError(res, 422, 'INVALID_ISSUE_REQUEST', 'issueCredential applies only to connector-kind registrations');
         return;
       }
@@ -373,12 +511,15 @@ router.patch('/:id', async (req: AuthRequest, res: Response): Promise<void> => {
     const body = checkBodyKeys(req, res, ['name', 'description', 'status', 'telemetryTier']);
     if (!body) return;
     const service = await serviceRegistry.getByIdOrSlug(req.params.id);
+    const knowledgeSource = await serviceRegistry.isKnowledgeSource(service);
+    if (knowledgeSource && refuseKnowledgeSourceRecordEdit(req, res, service, 'X15')) return;
     const updated = await serviceRegistry.update(
       service.id,
       body,
       revisionOrUndefined(req),
       callerIdentity(req),
-      { dryRun: dry.dryRun },
+      // Leftover L1: on a knowledge source the act leaves an audit row.
+      { dryRun: dry.dryRun, ...(knowledgeSource ? { auditActor: auditActorFromRequest(req) } : {}) },
     );
     res.json({ success: true, service: updated, ...(dry.dryRun ? { dryRun: true } : {}) });
   } catch (e) {
@@ -417,17 +558,49 @@ router.patch('/:id/owner-plane', async (req: AuthRequest, res: Response): Promis
       // item 6's first clause drills. Spread from the registry's own
       // declaration so the allowlist and the act cannot drift apart.
       ...KNOWLEDGE_OWNER_PLANE_FIELDS,
+      'allowUnacceptedLifecycleState',
+      'stepUpToken',
     ]);
     if (!body) return;
     const service = await serviceRegistry.getByIdOrSlug(req.params.id);
+    const stopGate = checkDeliberateStopGate(req, res, body, service);
+    if (!stopGate.ok) return;
+    const { allowUnacceptedLifecycleState: _allowStop, stepUpToken: _stepToken, ...ownerPlaneBody } = body;
+    let preview: { lifecycleStateDigest: string | null; lifecycleStateAccepted: boolean | null } | null = null;
     const updated = await serviceRegistry.updateOwnerPlane(
       service.id,
-      body,
+      ownerPlaneBody,
       revisionOrUndefined(req),
       callerIdentity(req),
-      { dryRun: dry.dryRun, auditActor: auditActorFromRequest(req) },
+      {
+        dryRun: dry.dryRun,
+        auditActor: auditActorFromRequest(req),
+        ...(stopGate.allowDeliberateStop
+          ? {
+              allowDeliberateStop: true,
+              stepUpConsume: {
+                token: stopGate.stepUpToken,
+                principalId: req.principal!.id,
+                action: LIFECYCLE_DELIBERATE_STOP_STEP_UP_ACTION,
+                targetId: service.id.toLowerCase(),
+              },
+            }
+          : {}),
+        ...(dry.dryRun ? { onLifecyclePreview: (p) => { preview = p; } } : {}),
+      },
     );
-    res.json({ success: true, service: updated, ...(dry.dryRun ? { dryRun: true } : {}) });
+    const resolvedPreview = preview as { lifecycleStateDigest: string | null; lifecycleStateAccepted: boolean | null } | null;
+    res.json({
+      success: true,
+      service: updated,
+      ...(dry.dryRun
+        ? {
+            dryRun: true,
+            lifecycleStateDigest: resolvedPreview?.lifecycleStateDigest ?? null,
+            lifecycleStateAccepted: resolvedPreview?.lifecycleStateAccepted ?? null,
+          }
+        : {}),
+    });
   } catch (e) {
     if (sendServiceError(res, e)) return;
     const errorId = logServiceRouteFailure('update owner-plane fields', e);
@@ -460,21 +633,49 @@ router.put('/:id/descriptor', async (req: AuthRequest, res: Response): Promise<v
     if (!checkQueryKeys(req, res, ['dryRun'])) return;
     const dry = parseDryRun(req, res);
     if (!dry.ok) return;
-    const body = checkBodyKeys(req, res, ['descriptor']);
+    const body = checkBodyKeys(req, res, ['descriptor', 'allowUnacceptedLifecycleState', 'stepUpToken']);
     if (!body) return;
     const service = await serviceRegistry.getByIdOrSlug(req.params.id);
+    const knowledgeSource = await serviceRegistry.isKnowledgeSource(service);
+    if (knowledgeSource && refuseKnowledgeSourceRecordEdit(req, res, service, 'X14')) return;
+    const stopGate = checkDeliberateStopGate(req, res, body, service, 'X14');
+    if (!stopGate.ok) return;
+    let preview: { lifecycleStateDigest: string | null; lifecycleStateAccepted: boolean | null } | null = null;
     const result = await serviceRegistry.publishDescriptor(
       service.id,
       body.descriptor,
       revisionOrUndefined(req),
       callerIdentity(req),
-      { dryRun: dry.dryRun },
+      // Leftover L1: on a knowledge source (or deliberate-stop override) the act leaves an audit row.
+      {
+        dryRun: dry.dryRun,
+        ...((knowledgeSource || stopGate.allowDeliberateStop) ? { auditActor: auditActorFromRequest(req) } : {}),
+        ...(stopGate.allowDeliberateStop
+          ? {
+              allowDeliberateStop: true,
+              stepUpConsume: {
+                token: stopGate.stepUpToken,
+                principalId: req.principal!.id,
+                action: LIFECYCLE_DELIBERATE_STOP_STEP_UP_ACTION,
+                targetId: service.id.toLowerCase(),
+              },
+            }
+          : {}),
+        ...(dry.dryRun ? { onLifecyclePreview: (p) => { preview = p; } } : {}),
+      },
     );
+    const resolvedPreview = preview as { lifecycleStateDigest: string | null; lifecycleStateAccepted: boolean | null } | null;
     res.status(201).json({
       success: true,
       service: result.service,
       descriptorVersion: result.descriptorVersion,
-      ...(dry.dryRun ? { dryRun: true } : {}),
+      ...(dry.dryRun
+        ? {
+            dryRun: true,
+            lifecycleStateDigest: resolvedPreview?.lifecycleStateDigest ?? result.lifecycleStateDigest ?? null,
+            lifecycleStateAccepted: resolvedPreview?.lifecycleStateAccepted ?? result.lifecycleStateAccepted ?? null,
+          }
+        : {}),
     });
   } catch (e) {
     if (sendServiceError(res, e)) return;
@@ -526,11 +727,37 @@ router.post('/:id/retire', async (req: AuthRequest, res: Response): Promise<void
     const body = checkBodyKeys(req, res, []);
     if (!body) return;
     const service = await serviceRegistry.getByIdOrSlug(req.params.id);
+    if (isBearerCredentialKind(req.authMethod)) {
+      const expectedRevision = revisionOrUndefined(req) ?? service.revision;
+      if (await serviceRegistry.isKnowledgeSource(service)) {
+        refuseHumanAct(req, res, 'X8', {
+          status: 403,
+          code: 'BEARER_ACT_REQUIRES_SESSION',
+          error: 'Retiring a knowledge source requires a browser session or a knowledge.source_retire change request',
+          targetId: service.id,
+          targetType: 'knowledge.source_retire',
+          change: { operation: 'retire', expectedRevision },
+        });
+        return;
+      }
+      if (service.kind === 'connector') {
+        refuseHumanAct(req, res, 'A-20', {
+          status: 403,
+          code: 'BEARER_ACT_REQUIRES_SESSION',
+          error: 'Retiring a connector service requires a browser session or a service.lifecycle change request',
+          targetId: service.id,
+          targetType: 'service.lifecycle',
+          change: { operation: 'retire', expectedRevision },
+        });
+        return;
+      }
+    }
     const retired = await serviceRegistry.retireService(
       service.id,
       revisionOrUndefined(req),
       callerIdentity(req),
       { dryRun: dry.dryRun },
+      (req.principal?.id || req.authMethod) ? auditActorFromRequest(req) : undefined,
     );
     res.json({ success: true, service: retired, ...(dry.dryRun ? { dryRun: true } : {}) });
   } catch (e) {
@@ -553,11 +780,27 @@ router.post('/:id/descriptor/versions/:version/retire', async (req: AuthRequest,
     const body = checkBodyKeys(req, res, []);
     if (!body) return;
     const service = await serviceRegistry.getByIdOrSlug(req.params.id);
+    if (isBearerCredentialKind(req.authMethod) && await serviceRegistry.isKnowledgeSource(service)) {
+      refuseHumanAct(req, res, 'X9', {
+        status: 403,
+        code: 'BEARER_ACT_REQUIRES_SESSION',
+        error: 'Retiring a knowledge source descriptor version requires a browser session or a knowledge.source_retire change request',
+        targetId: service.id,
+        targetType: 'knowledge.source_retire',
+        change: {
+          operation: 'descriptor_retire',
+          version: Number(req.params.version),
+          expectedRevision: service.revision,
+        },
+      });
+      return;
+    }
     const version = await serviceRegistry.retireDescriptorVersion(
       service.id,
       Number(req.params.version),
       callerIdentity(req),
       { dryRun: dry.dryRun },
+      (req.principal?.id || req.authMethod) ? auditActorFromRequest(req) : undefined,
     );
     res.json({ success: true, version, ...(dry.dryRun ? { dryRun: true } : {}) });
   } catch (e) {
@@ -571,13 +814,43 @@ router.post('/:id/descriptor/versions/:version/retire', async (req: AuthRequest,
  * DELETE /api/services/:id — hard removal (services:admin). Restricted and
  * never the routine path (§4.4); retire is the ordinary end of life.
  */
-router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
+router.delete('/:id', async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     if (!checkQueryKeys(req, res, ['dryRun'])) return;
     const dry = parseDryRun(req, res);
     if (!dry.ok) return;
     const service = await serviceRegistry.getByIdOrSlug(req.params.id);
-    await serviceRegistry.delete(service.id, { dryRun: dry.dryRun });
+    if (isBearerCredentialKind(req.authMethod)) {
+      if (await serviceRegistry.isKnowledgeSource(service)) {
+        refuseHumanAct(req, res, 'X10', {
+          status: 403,
+          code: 'BEARER_ACT_REQUIRES_SESSION',
+          error: 'Deleting a knowledge source requires a browser session or a knowledge.source_retire change request',
+          targetId: service.id,
+          targetType: 'knowledge.source_retire',
+          change: { operation: 'delete', expectedRevision: service.revision },
+        });
+        return;
+      }
+      if (service.kind === 'connector') {
+        refuseHumanAct(req, res, 'A-19', {
+          status: 403,
+          code: 'BEARER_ACT_REQUIRES_SESSION',
+          error: 'Deleting a connector service requires a browser session or a service.lifecycle change request',
+          targetId: service.id,
+          targetType: 'service.lifecycle',
+          change: { operation: 'delete', expectedRevision: service.revision },
+        });
+        return;
+      }
+    }
+    await serviceRegistry.delete(
+      service.id,
+      { dryRun: dry.dryRun },
+      (req.principal?.id || req.authMethod)
+        ? auditActorFromRequest(req)
+        : undefined,
+    );
     res.json({ success: true, message: dry.dryRun ? 'Dry run — nothing deleted' : 'Service deleted', ...(dry.dryRun ? { dryRun: true } : {}) });
   } catch (e) {
     if (sendServiceError(res, e)) return;

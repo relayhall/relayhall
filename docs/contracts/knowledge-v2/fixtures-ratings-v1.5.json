@@ -1,0 +1,369 @@
+{
+  "contract": "selector amendment v1.5, honest match numbers and query reading",
+  "tokenizerVersion": "kf-bm25-v1",
+  "rules": {
+    "rankLabel": "Rank n (1-based position in the source group); score stays in the JSON contract and is never printed as 'Score: 0.xx' on result cards",
+    "summary": "match absent -> 'not measured'; otherwise '<meaningPart> · <wordsPart>' where meaningPart is 'Meaning 0.xx' when meaning is present else 'Meaning not measured', and wordsPart is 'Words x of y' with y = len(set(kf_bm25_v1_tokenize(query))) and x = clamp(round(words * y), 0, y) when y > 0, else 'Words 0.xx'",
+    "rawWordScore": "'raw BM25 %.2f' in detail/explain view when wordScoreRaw is a finite number, null otherwise",
+    "noStrongMatch": "true when results is non-empty, at least one result carries match.strength, and no result has match.strength == 'strong'; false on empty groups and when strength is absent on every result",
+    "emptyGroup": "'no matching authorized results' when results is empty (never 'No strong match')",
+    "readAs": "'Read as: ' + ', '.join(reading.kinds) when reading.kinds is non-empty, null otherwise",
+    "rerankerNote": "'re-ranker not applied' when reading.reranker == 'skipped', null otherwise"
+  },
+  "cases": [
+    {
+      "name": "hybrid hit with meaning, word share and an ordering rule note",
+      "query": "E127 BM25 keyword index",
+      "queryTermCount": 4,
+      "source": {
+        "score": 0.01639344262295082,
+        "match": {
+          "meaning": 0.71,
+          "words": 0.75,
+          "strength": "strong",
+          "rules": [
+            "M3: newest of 3 handovers"
+          ]
+        }
+      },
+      "emitted": {
+        "match": {
+          "meaning": 0.71,
+          "words": 0.75,
+          "strength": "strong",
+          "rules": [
+            "M3: newest of 3 handovers"
+          ]
+        }
+      },
+      "view": {
+        "summary": "Meaning 0.71 · Words 3 of 4",
+        "meaningText": "Meaning 0.71",
+        "wordsText": "Words 3 of 4",
+        "strength": "strong",
+        "rawWordScore": null,
+        "rules": [
+          "M3: newest of 3 handovers"
+        ]
+      }
+    },
+    {
+      "name": "full reader receives raw BM25 on a compound code identifier query",
+      "query": "rrf_fuse score",
+      "queryTermCount": 4,
+      "source": {
+        "score": 0.01639344262295082,
+        "match": {
+          "meaning": 0.84,
+          "words": 0.5,
+          "strength": "strong",
+          "wordScoreRaw": 6.42
+        }
+      },
+      "emitted": {
+        "match": {
+          "meaning": 0.84,
+          "words": 0.5,
+          "strength": "strong",
+          "wordScoreRaw": 6.42
+        }
+      },
+      "view": {
+        "summary": "Meaning 0.84 · Words 2 of 4",
+        "meaningText": "Meaning 0.84",
+        "wordsText": "Words 2 of 4",
+        "strength": "strong",
+        "rawWordScore": "raw BM25 6.42",
+        "rules": []
+      }
+    },
+    {
+      "name": "Polish diacritics expand to original and folded forms in kf-bm25-v1",
+      "query": "żółć wydanie",
+      "queryTermCount": 3,
+      "source": {
+        "score": 0.016129032258064516,
+        "match": {
+          "meaning": 0.63,
+          "words": 0.67,
+          "strength": "weak"
+        }
+      },
+      "emitted": {
+        "match": {
+          "meaning": 0.63,
+          "words": 0.67,
+          "strength": "weak"
+        }
+      },
+      "view": {
+        "summary": "Meaning 0.63 · Words 2 of 3",
+        "meaningText": "Meaning 0.63",
+        "wordsText": "Words 2 of 3",
+        "strength": "weak",
+        "rawWordScore": null,
+        "rules": []
+      }
+    },
+    {
+      "name": "lexical-only hit omits meaning and reports Meaning not measured",
+      "query": "release gate checklist",
+      "queryTermCount": 3,
+      "source": {
+        "score": 0.01639344262295082,
+        "match": {
+          "words": 0.67
+        }
+      },
+      "emitted": {
+        "match": {
+          "words": 0.67
+        }
+      },
+      "view": {
+        "summary": "Meaning not measured · Words 2 of 3",
+        "meaningText": "Meaning not measured",
+        "wordsText": "Words 2 of 3",
+        "strength": null,
+        "rawWordScore": null,
+        "rules": []
+      }
+    },
+    {
+      "name": "an older source without match renders not measured",
+      "query": "release gate checklist",
+      "queryTermCount": 3,
+      "source": {
+        "score": 0.01639344262295082
+      },
+      "emitted": {},
+      "view": {
+        "summary": "not measured",
+        "meaningText": null,
+        "wordsText": null,
+        "strength": null,
+        "rawWordScore": null,
+        "rules": []
+      }
+    },
+    {
+      "name": "stopwords-only query falls back to fixed two-place word share",
+      "query": "the and or",
+      "queryTermCount": 0,
+      "source": {
+        "score": 0.01639344262295082,
+        "match": {
+          "meaning": 0.42,
+          "words": 0
+        }
+      },
+      "emitted": {
+        "match": {
+          "meaning": 0.42,
+          "words": 0
+        }
+      },
+      "view": {
+        "summary": "Meaning 0.42 · Words 0.00",
+        "meaningText": "Meaning 0.42",
+        "wordsText": "Words 0.00",
+        "strength": null,
+        "rawWordScore": null,
+        "rules": []
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "weak hits only with code reading triggers No strong match and hint",
+      "reading": {
+        "kinds": [
+          "code identifier"
+        ],
+        "rules": [
+          "R3"
+        ],
+        "hint": "This looks like code. Search a code source."
+      },
+      "hits": [
+        {
+          "score": 0.01639344262295082,
+          "match": {
+            "meaning": 0.31,
+            "words": 0,
+            "strength": "weak"
+          }
+        },
+        {
+          "score": 0.016129032258064516,
+          "match": {
+            "meaning": 0.28,
+            "words": 0,
+            "strength": "weak"
+          }
+        }
+      ],
+      "emittedReading": {
+        "kinds": [
+          "code identifier"
+        ],
+        "rules": [
+          "R3"
+        ],
+        "hint": "This looks like code. Search a code source."
+      },
+      "view": {
+        "noStrongMatch": true,
+        "emptyGroup": false,
+        "readAs": "Read as: code identifier",
+        "rules": [
+          "R3"
+        ],
+        "hint": "This looks like code. Search a code source.",
+        "rerankerNote": null
+      }
+    },
+    {
+      "name": "at least one strong hit clears No strong match",
+      "reading": {
+        "kinds": [
+          "E-number",
+          "concept"
+        ],
+        "rules": [
+          "R1"
+        ]
+      },
+      "hits": [
+        {
+          "score": 0.01639344262295082,
+          "match": {
+            "meaning": 0.78,
+            "words": 1,
+            "strength": "strong"
+          }
+        },
+        {
+          "score": 0.016129032258064516,
+          "match": {
+            "meaning": 0.32,
+            "words": 0.25,
+            "strength": "weak"
+          }
+        }
+      ],
+      "emittedReading": {
+        "kinds": [
+          "E-number",
+          "concept"
+        ],
+        "rules": [
+          "R1"
+        ]
+      },
+      "view": {
+        "noStrongMatch": false,
+        "emptyGroup": false,
+        "readAs": "Read as: E-number, concept",
+        "rules": [
+          "R1"
+        ],
+        "hint": null,
+        "rerankerNote": null
+      }
+    },
+    {
+      "name": "before thresholds exist strength is omitted and No strong match stays off; skipped reranker is noted",
+      "reading": {
+        "kinds": [
+          "latest",
+          "handover"
+        ],
+        "rules": [
+          "R5",
+          "R6"
+        ],
+        "reranker": "skipped"
+      },
+      "hits": [
+        {
+          "score": 0.01639344262295082,
+          "match": {
+            "meaning": 0.52,
+            "words": 0.67
+          }
+        }
+      ],
+      "emittedReading": {
+        "kinds": [
+          "latest",
+          "handover"
+        ],
+        "rules": [
+          "R5",
+          "R6"
+        ],
+        "reranker": "skipped"
+      },
+      "view": {
+        "noStrongMatch": false,
+        "emptyGroup": false,
+        "readAs": "Read as: latest, handover",
+        "rules": [
+          "R5",
+          "R6"
+        ],
+        "hint": null,
+        "rerankerNote": "re-ranker not applied"
+      }
+    },
+    {
+      "name": "an empty group keeps no matching authorized results and never claims No strong match",
+      "reading": {
+        "kinds": [
+          "date"
+        ],
+        "rules": [
+          "R4"
+        ],
+        "hint": "Older material may be in the archive: include archive"
+      },
+      "hits": [],
+      "emittedReading": {
+        "kinds": [
+          "date"
+        ],
+        "rules": [
+          "R4"
+        ],
+        "hint": "Older material may be in the archive: include archive"
+      },
+      "view": {
+        "noStrongMatch": false,
+        "emptyGroup": true,
+        "readAs": "Read as: date",
+        "rules": [
+          "R4"
+        ],
+        "hint": "Older material may be in the archive: include archive",
+        "rerankerNote": null
+      }
+    },
+    {
+      "name": "an older source without reading or match renders neither banner",
+      "hits": [
+        {
+          "score": 0.01639344262295082
+        }
+      ],
+      "view": {
+        "noStrongMatch": false,
+        "emptyGroup": false,
+        "readAs": null,
+        "rules": [],
+        "hint": null,
+        "rerankerNote": null
+      }
+    }
+  ]
+}

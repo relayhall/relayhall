@@ -13,8 +13,8 @@
   color: var(--text-on-fill);
   border: 2px solid var(--border-default);
   border-radius: var(--radius-xl);
-  padding: var(--space-12);
-  margin-bottom: var(--space-6);
+  padding: var(--space-6) var(--space-8);
+  margin-bottom: 0;
   overflow: hidden;
   box-shadow: var(--shadow-3);
   transition: all var(--transition-base) var(--ease-out);
@@ -63,7 +63,7 @@
   font-size: var(--text-2xl);
   font-weight: var(--font-bold);
   color: var(--text-primary);
-  margin: 0 0 var(--space-3) 0;
+  margin: 0 0 var(--space-1) 0;
   line-height: var(--leading-tight);
   background: linear-gradient(
     135deg,
@@ -86,7 +86,7 @@
 .hero-card-hero-tagline {
   font-size: var(--text-sm);
   color: var(--text-secondary);
-  margin: 0 0 var(--space-8) 0;
+  margin: 0;
   line-height: var(--leading-normal);
 }
 
@@ -134,7 +134,7 @@
 /* Responsive */
 @media (max-width: 640px) {
   .hero-card {
-    padding: var(--space-8);
+    padding: var(--space-5);
   }
 
   .hero-card-hero-greeting {

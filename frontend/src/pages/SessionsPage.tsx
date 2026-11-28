@@ -48,7 +48,7 @@
  * reader changing the filter or the toggle starts again from the first page.
  */
 import React, { useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { AlertTriangle, ChevronDown, ChevronRight, Radio } from 'lucide-react';
 import { Button } from '../components/Button';
@@ -61,14 +61,20 @@ import {
   SESSION_STATE_HINTS,
   SESSION_STATE_LABELS,
   TELEMETRY_POLL_MS,
+  adapterHealthTone,
   describeActionOutcome,
+  describeAdapterHealth,
   describeShortSession,
   fetchPresence,
   fetchSession,
   fetchSessions,
   formatCount,
+  formatDuration,
   reporterName,
   shortSessionRef,
+  statedEffort,
+  statedEfforts,
+  useDocumentVisible,
   type TelemetryPresenceRow,
   type TelemetrySessionAction,
   type TelemetrySessionRow,
@@ -100,7 +106,10 @@ const PresenceChip: React.FC<{ source: TelemetryPresenceRow }> = ({ source }) =>
       <div><dt>Sessions</dt><dd>{formatCount(source.sessionCount)}</dd></div>
       <div><dt>Events</dt><dd>{formatCount(source.eventCount)}</dd></div>
     </dl>
-    {source.connectorFrame && (
+    {/* Telemetry design v3 TQ4 A: a legacy reporter frame is shown only for a
+        source that is not active on its own envelopes. An active source is
+        alive whatever an older frame said, so its stale frame is retired. */}
+    {source.connectorFrame && source.state !== 'active' && (
       <p className="telemetry-source-frame">
         {/* Deliberately beside the state and never folded into it: a C7 frame
             proves the REPORTER process is alive and names no product, so it
@@ -108,6 +117,17 @@ const PresenceChip: React.FC<{ source: TelemetryPresenceRow }> = ({ source }) =>
         Reporter process {PRESENCE_LABELS[source.connectorFrame.state].toLowerCase()} at{' '}
         <Instant value={source.connectorFrame.receivedAt} />
       </p>
+    )}
+    {source.adapterHealth && source.adapterHealth.length > 0 && (
+      <ul className="telemetry-health-list" aria-label={`Adapter health for ${source.sourceProduct}`}>
+        {source.adapterHealth.map((health) => (
+          <li key={health.source}>
+            <span className={`telemetry-chip telemetry-chip--${adapterHealthTone(health.status)}`}>
+              {describeAdapterHealth(health)}
+            </span>
+          </li>
+        ))}
+      </ul>
     )}
   </li>
 );
@@ -223,6 +243,7 @@ const SessionTimeline: React.FC<{ session: TelemetrySessionRow }> = ({ session }
             <th scope="col">Kind</th>
             <th scope="col">Phase</th>
             <th scope="col">Model</th>
+            <th scope="col">Effort</th>
             <th scope="col">Outcome</th>
             <th scope="col" className="telemetry-numeric">In</th>
             <th scope="col" className="telemetry-numeric">Out</th>
@@ -236,6 +257,7 @@ const SessionTimeline: React.FC<{ session: TelemetrySessionRow }> = ({ session }
               <td>{event.kind}</td>
               <td>{event.phase ?? '—'}</td>
               <td>{event.modelResolved ?? '—'}</td>
+              <td>{statedEffort(event.reasoningEffort) ?? '—'}</td>
               <td>{event.errorType ?? event.outcomeStatus ?? '—'}</td>
               <td className="telemetry-numeric">
                 {event.inputTokens === null ? '—' : formatCount(event.inputTokens)}
@@ -294,12 +316,31 @@ const SessionRow: React.FC<{ session: TelemetrySessionRow }> = ({ session }) => 
         <td><Instant value={session.startedAt} /></td>
         <td><Instant value={session.lastSeenAt} /></td>
         <td>{session.models.length > 0 ? session.models.join(', ') : '—'}</td>
+        <td>{statedEfforts(session.efforts).join(', ') || '—'}</td>
+        <td className="telemetry-numeric">
+          {formatDuration(Date.parse(session.lastSeenAt) - Date.parse(session.startedAt))}
+        </td>
         <td className="telemetry-numeric">{formatCount(session.eventCount)}</td>
         <td className="telemetry-numeric">{formatCount(session.totalTokens)}</td>
+        <td className="telemetry-numeric">
+          {typeof session.allTokens === 'number' ? formatCount(session.allTokens) : '—'}
+        </td>
+        <td>
+          {session.linkedTasks && session.linkedTasks.length > 0 ? (
+            session.linkedTasks.map((taskId, index) => (
+              <React.Fragment key={taskId}>
+                {index > 0 ? ', ' : null}
+                <Link className="telemetry-mono" to={`/tasks/${encodeURIComponent(taskId)}`} aria-label={`Open Task ${taskId}`}>
+                  {taskId.slice(0, 8)}
+                </Link>
+              </React.Fragment>
+            ))
+          ) : '—'}
+        </td>
       </tr>
       {open && (
         <tr id={panelId} className="telemetry-timeline-row">
-          <td colSpan={9}><SessionTimeline session={session} /></td>
+          <td colSpan={13}><SessionTimeline session={session} /></td>
         </tr>
       )}
     </>
@@ -377,7 +418,8 @@ const EMPTY_STATE = (
 );
 
 const LinkedSession: React.FC<{sessionRef:string;connectorId:string;sourceProduct:string}> = key => {
-  const query=useQuery({queryKey:['telemetry-session',key.connectorId,key.sourceProduct,key.sessionRef],queryFn:()=>fetchSession(key),refetchInterval:TELEMETRY_POLL_MS});
+  const documentVisible = useDocumentVisible();
+  const query=useQuery({queryKey:['telemetry-session',key.connectorId,key.sourceProduct,key.sessionRef],queryFn:()=>fetchSession(key),refetchInterval:documentVisible?TELEMETRY_POLL_MS:false,refetchIntervalInBackground:false});
   if(query.isPending) return <p role="status">Loading linked native session…</p>;
   if(query.error || !query.data) return <p role="alert">Linked native session is restricted, expired or unavailable.</p>;
   return <section aria-label="Linked native session"><h2>Linked native session</h2><p>{key.sourceProduct} · {key.connectorId} · {key.sessionRef}</p><SessionTimeline session={query.data.session}/></section>;
@@ -424,6 +466,10 @@ export const SESSION_LINK_PARAMS = ['sessionRef', 'connectorId', 'sourceProduct'
  * Center's Agent sessions tab (`embedded`): the page's own heading gives way to
  * the tab's panel heading, and `/sessions` is an alias of that tab.
  */
+function sessionsCountFallback(rows: TelemetrySessionRow[] | undefined): number {
+  return Array.isArray(rows) ? rows.length : 0;
+}
+
 export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const [params]=useSearchParams();
   const linked={sessionRef:params.get('sessionRef')||'',connectorId:params.get('connectorId')||'',sourceProduct:params.get('sourceProduct')||''};
@@ -431,47 +477,69 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
   const validLinked=/^rhp_[A-Za-z0-9_-]+$/.test(linked.sessionRef) && /^[0-9a-f-]{36}$/i.test(linked.connectorId) && /^[a-z][a-z0-9._-]{0,63}$/.test(linked.sourceProduct);
   // The reader's own choices. Never written by a poll, and NOT kept in the URL:
   // `connectorId` and `sourceProduct` there are the deep link to ONE session.
+  const documentVisible = useDocumentVisible();
+  const pollInterval = documentVisible ? TELEMETRY_POLL_MS : false;
   const [connectorId, setConnectorId] = useState('');
   const [sourceProduct, setSourceProduct] = useState('');
   const [includeShort, setIncludeShort] = useState(false);
+  const [extraStartOffset, setExtraStartOffset] = useState<number | null>(null);
   // The last name each reporter was shown under, so a choice a poll no longer
   // names keeps its name in the select.
   const knownNames = useRef(new Map<string, string>());
   const presenceQuery = useQuery({
     queryKey: ['telemetry-presence'],
     queryFn: fetchPresence,
-    refetchInterval: TELEMETRY_POLL_MS,
+    refetchInterval: pollInterval,
+    refetchIntervalInBackground: false,
   });
-  const sessionsQuery = useInfiniteQuery({
-    // The filter and the toggle are part of the key, so changing either starts
-    // a new list at its first page; a poll refetches the pages of THIS key.
-    queryKey: ['telemetry-sessions', connectorId, sourceProduct, includeShort],
+  // Refresh ONLY page 1 (offset === 0) on the poll interval, pausing when tab is hidden.
+  const page1Query = useQuery({
+    queryKey: ['telemetry-sessions', connectorId, sourceProduct, includeShort, 'page1'],
+    queryFn: () => fetchSessions({
+      offset: 0,
+      includeShort,
+      connectorId: connectorId || undefined,
+      sourceProduct: sourceProduct || undefined,
+    }),
+    refetchInterval: pollInterval,
+    refetchIntervalInBackground: false,
+    // While a new filter's first page loads, the previous rows stay on screen
+    // (marked busy) rather than the controls unmounting under the reader.
+    placeholderData: keepPreviousData,
+  });
+  // Pages 2+ (offset > 0) load on demand via "Load more" and are never re-polled in the background.
+  const extraPagesQuery = useInfiniteQuery({
+    queryKey: ['telemetry-sessions', connectorId, sourceProduct, includeShort, 'extra', extraStartOffset],
     queryFn: ({ pageParam }) => fetchSessions({
       offset: pageParam,
       includeShort,
       connectorId: connectorId || undefined,
       sourceProduct: sourceProduct || undefined,
     }),
-    initialPageParam: 0,
+    enabled: extraStartOffset !== null,
+    initialPageParam: extraStartOffset ?? 0,
     getNextPageParam: (lastPage) => lastPage.nextOffset ?? undefined,
-    refetchInterval: TELEMETRY_POLL_MS,
-    // While a new filter's first page loads, the previous rows stay on screen
-    // (marked busy) rather than the controls unmounting under the reader.
-    placeholderData: keepPreviousData,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
   });
 
-  const loading = presenceQuery.isPending || sessionsQuery.isPending;
-  const error = (presenceQuery.error ?? sessionsQuery.error) as Error | undefined;
+  const loading = presenceQuery.isPending || page1Query.isPending;
+  const error = (presenceQuery.error ?? page1Query.error ?? extraPagesQuery.error) as Error | undefined;
   const sources = presenceQuery.data?.sources ?? [];
   for (const source of sources) knownNames.current.set(source.connectorId, reporterName(source));
-  const pages = sessionsQuery.data?.pages ?? [];
-  // Every count describes the WHOLE filtered list, and the first page of a
-  // refresh is the freshest statement of it.
+  const extraPages = extraStartOffset !== null ? (extraPagesQuery.data?.pages ?? []) : [];
+  const pages = page1Query.data ? [page1Query.data, ...extraPages] : [];
+  // Every count describes the WHOLE filtered list, from page 1.
   const firstPage = pages[0];
   const hiddenCount = firstPage?.hiddenCount ?? 0;
   const shortCount = firstPage?.shortCount ?? 0;
-  const total = firstPage?.total ?? 0;
+  const total = firstPage?.total ?? sessionsCountFallback(firstPage?.sessions);
   const shortRule = firstPage?.shortSession ?? null;
+  const hasNextPage = extraPages.length > 0
+    ? Boolean(extraPagesQuery.hasNextPage)
+    : page1Query.data?.nextOffset != null;
+  const isFetchingNextPage = (extraStartOffset !== null && extraPagesQuery.isPending)
+    || extraPagesQuery.isFetchingNextPage;
   // One row per triple: a row that moved between two pages while they were
   // re-read is shown once, at its first place.
   const seen = new Set<string>();
@@ -545,7 +613,7 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
             <section
               className="telemetry-section"
               aria-labelledby="telemetry-sessions-heading"
-              aria-busy={sessionsQuery.isPlaceholderData}
+              aria-busy={page1Query.isPlaceholderData}
             >
               <h2 id="telemetry-sessions-heading">Sessions</h2>
               <div className="telemetry-session-controls">
@@ -555,7 +623,10 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
                     id="telemetry-filter-reporter"
                     className="form-select"
                     value={connectorId}
-                    onChange={(event) => setConnectorId(event.target.value)}
+                    onChange={(event) => {
+                      setConnectorId(event.target.value);
+                      setExtraStartOffset(null);
+                    }}
                   >
                     <option value="">All reporters</option>
                     {choices.reporters.map((reporter) => (
@@ -569,7 +640,10 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
                     id="telemetry-filter-product"
                     className="form-select"
                     value={sourceProduct}
-                    onChange={(event) => setSourceProduct(event.target.value)}
+                    onChange={(event) => {
+                      setSourceProduct(event.target.value);
+                      setExtraStartOffset(null);
+                    }}
                   >
                     <option value="">All products</option>
                     {choices.products.map((product) => (
@@ -583,7 +657,10 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
                     size="compact"
                     ariaPressed={includeShort}
                     ariaDescribedBy={shortRule ? 'telemetry-short-definition' : undefined}
-                    onClick={() => setIncludeShort((was) => !was)}
+                    onClick={() => {
+                      setIncludeShort((was) => !was);
+                      setExtraStartOffset(null);
+                    }}
                   >
                     {shortLabel}
                   </Button>
@@ -612,8 +689,12 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
                         <th scope="col">Started</th>
                         <th scope="col">Last seen</th>
                         <th scope="col">Models</th>
+                        <th scope="col">Effort</th>
+                        <th scope="col" className="telemetry-numeric">Duration</th>
                         <th scope="col" className="telemetry-numeric">Events</th>
                         <th scope="col" className="telemetry-numeric">Tokens</th>
+                        <th scope="col" className="telemetry-numeric">All tokens</th>
+                        <th scope="col">Linked Tasks</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -634,15 +715,22 @@ export const SessionsPage: React.FC<{ embedded?: boolean }> = ({ embedded = fals
                 </p>
               )}
 
-              {sessionsQuery.hasNextPage && (
+              {hasNextPage && (
                 <div className="telemetry-load-more">
                   <Button
                     variant="secondary"
                     size="compact"
-                    disabled={sessionsQuery.isFetchingNextPage}
-                    onClick={() => { void sessionsQuery.fetchNextPage(); }}
+                    disabled={isFetchingNextPage}
+                    onClick={() => {
+                      if (extraStartOffset === null) {
+                        const next = page1Query.data?.nextOffset;
+                        if (typeof next === 'number' && next > 0) setExtraStartOffset(next);
+                      } else {
+                        void extraPagesQuery.fetchNextPage();
+                      }
+                    }}
                   >
-                    {sessionsQuery.isFetchingNextPage
+                    {isFetchingNextPage
                       ? 'Loading more…'
                       : `Load more sessions (${formatCount(Math.max(total - sessions.length, 0))} more)`}
                   </Button>

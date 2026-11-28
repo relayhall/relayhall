@@ -78,6 +78,7 @@ const telemetryRouter = require('../routes/telemetry').default;
 import { loadOtlpFixtures, jsonLogsExport, encodeOtlpJsonAsProtobuf, s, i } from './support/otlpFixtures';
 import { resetTelemetryPepperCache } from '../utils/telemetryPepper';
 import { decodeOtlpJson, decodeOtlpProtobuf } from '../utils/otlp/otlpDecode';
+import { jsonBodyOptions } from '../utils/jsonBodyTypes';
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000acc7';
 const CONNECTOR = '00000000-0000-4000-8000-0000000c0nn3';
@@ -103,7 +104,7 @@ let base: string;
 
 beforeAll((done) => {
   const app = express();
-  app.use(express.json());
+  app.use(express.json(jsonBodyOptions));
   app.use((req, _res, next) => {
     (req as any).principal = { id: identity.principalId, handle: 'outpost-1' };
     (req as any).delegationLinks = identity.links;
@@ -242,12 +243,24 @@ describe('bodies the receiver cannot read', () => {
     const body = jsonLogsExport([{ key: 'event.name', value: s('user_prompt') }]);
     const record = body.resourceLogs[0].scopeLogs[0].logRecords[0];
     body.resourceLogs[0].scopeLogs[0].logRecords = Array.from({ length: 1001 }, () => record);
-    // Protobuf: 1001 records in OTLP/JSON would exceed the deployment's 100 KiB
-    // JSON body ceiling before the receiver ever saw them.
+    // Protobuf keeps this fixture compact; large OTLP/JSON exports can hit the
+    // deployment's 1 MiB JSON body ceiling before the receiver ever sees them.
     const res = await post('/telemetry/otlp/v1/logs', 'application/x-protobuf', encodeOtlpJsonAsProtobuf('logs', body));
     expect(res.status).toBe(413);
     expect(rpcStatus(res.bytes)).toEqual({ code: 3, message: expect.stringMatching(/at most 1000 records/) });
     expect(db.inserts).toHaveLength(0);
+  });
+
+  it('accepts an OTLP/JSON export above 100 KiB under the deployment 1 MiB JSON body ceiling', async () => {
+    const body = jsonLogsExport([
+      { key: 'event.name', value: s('user_prompt') },
+      { key: 'prompt.padding', value: s('p'.repeat(140 * 1024)) },
+    ]);
+    const serialized = JSON.stringify(body);
+    expect(Buffer.byteLength(serialized, 'utf8')).toBeGreaterThan(100 * 1024);
+    expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThan(1024 * 1024);
+    const res = await post('/telemetry/otlp/v1/logs', 'application/json', serialized);
+    expect(res.status).toBe(200);
   });
 });
 

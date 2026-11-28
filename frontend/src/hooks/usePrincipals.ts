@@ -5,9 +5,59 @@ import type { SettingsSurfaceVisibility } from '../config/settingsNavigation';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 
+interface PrincipalsPagination {
+  limit?: number;
+  offset?: number;
+  returned?: number;
+  total?: number;
+  hasMore?: boolean;
+  nextCursor?: string | null;
+}
+
 interface PrincipalsResponse {
   success?: boolean;
   principals?: Principal[];
+  pagination?: PrincipalsPagination;
+}
+
+/** The page size the Identities page reads `GET /principals` in (the route's
+ *  maximum, card 419b1909). */
+export const PRINCIPALS_PAGE_LIMIT = 200;
+/** A walk that has not ended after this many pages is a board that keeps
+ *  answering `hasMore`; it stops rather than looping. */
+const MAX_PRINCIPAL_PAGES = 500;
+
+type PageOutcome =
+  | { kind: 'ok'; principals: Principal[]; total: number | null }
+  | { kind: 'unavailable' }
+  | { kind: 'failed' };
+
+/**
+ * Card 419b1909 (subtask 2085330): read the directory through the server's
+ * pages, following `pagination.nextCursor`. A board that answers without
+ * `pagination` (an older one) has answered the whole list, so the walk ends.
+ */
+async function readPrincipalPages(): Promise<PageOutcome> {
+  const collected: Principal[] = [];
+  let cursor: string | null = null;
+  let total: number | null = null;
+  for (let pages = 0; pages < MAX_PRINCIPAL_PAGES; pages += 1) {
+    const query = new URLSearchParams({ limit: String(PRINCIPALS_PAGE_LIMIT) });
+    if (cursor) query.set('cursor', cursor);
+    const res = await authenticatedFetch(`${API_BASE}/principals?${query.toString()}`);
+    if (res.status === 503) return { kind: 'unavailable' };
+    if (!res.ok) return { kind: 'failed' };
+    const data: PrincipalsResponse = await res.json();
+    if (Array.isArray(data.principals)) collected.push(...data.principals);
+    const page = data.pagination;
+    if (!page) return { kind: 'ok', principals: collected, total: null };
+    if (typeof page.total === 'number') total = page.total;
+    if (!page.hasMore || !page.nextCursor || page.nextCursor === cursor) {
+      return { kind: 'ok', principals: collected, total };
+    }
+    cursor = page.nextCursor;
+  }
+  return { kind: 'failed' };
 }
 
 /**
@@ -19,8 +69,12 @@ interface PrincipalsResponse {
  * 062/063 apply, and the board has to render exactly as it did before
  * identity existed rather than showing an error.
  */
-export function usePrincipals() {
+export function usePrincipals(options: { paged?: boolean } = {}) {
+  const paged = options.paged === true;
   const [principals, setPrincipals] = useState<Principal[]>([]);
+  /** The server's count of principals this session may list; null when the
+   *  board answered the unpaged list (or the read has not finished). */
+  const [total, setTotal] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   /** True when the substrate is not available (pre-migration) — not an error. */
   const [unavailable, setUnavailable] = useState(false);
@@ -50,6 +104,17 @@ export function usePrincipals() {
     };
 
     try {
+      if (paged) {
+        const outcome = await readPrincipalPages();
+        if (outcome.kind === 'unavailable') {
+          settle({ principals: [], unavailable: true, failed: false });
+        } else if (outcome.kind === 'failed') {
+          settle({ unavailable: false, failed: true });
+        } else if (settle({ principals: outcome.principals, unavailable: false, failed: false })) {
+          setTotal(outcome.total);
+        }
+        return;
+      }
       const res = await authenticatedFetch(`${API_BASE}/principals`);
       if (res.status === 503) {
         settle({ principals: [], unavailable: true, failed: false });
@@ -72,7 +137,7 @@ export function usePrincipals() {
     } finally {
       if (mounted.current && seq === requestSeq.current) setLoading(false);
     }
-  }, []);
+  }, [paged]);
 
   useEffect(() => {
     load();
@@ -90,7 +155,22 @@ export function usePrincipals() {
     return map;
   }, [principals]);
 
-  return { principals, byId, byHandle, loading, unavailable, failed, reload: load };
+  return { principals, total, byId, byHandle, loading, unavailable, failed, reload: load };
+}
+
+/**
+ * A response's `Retry-After`, in milliseconds, or null when it has none that
+ * parses: delay-seconds, or an HTTP date (counted from now, never negative).
+ */
+export function retryAfterMsOf(res: { headers?: { get?: (name: string) => string | null } } | null | undefined): number | null {
+  const raw = res?.headers?.get?.('Retry-After');
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+  const value = raw.trim();
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  // An HTTP date names its weekday or month; a bare or signed number is not one.
+  if (!/[A-Za-z]/.test(value)) return null;
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : null;
 }
 
 /** The caller's own principal, or null while unresolved / pre-migration. */
@@ -118,6 +198,8 @@ export function useMyPrincipal() {
   const [loading, setLoading] = useState(true);
 
   const [failed, setFailed] = useState(false);
+  /** The failed read's `Retry-After` (milliseconds), when it carried one. */
+  const [retryAfterMs, setRetryAfterMs] = useState<number | null>(null);
   const [attempt, setAttempt] = useState(0);
   const pending = useRef(true);
   const reload = useCallback(() => {
@@ -125,6 +207,7 @@ export function useMyPrincipal() {
     pending.current = true;
     setLoading(true);
     setFailed(false);
+    setRetryAfterMs(null);
     setMe(null);
     setScopes(undefined);
     setDelegable(undefined);
@@ -140,6 +223,7 @@ export function useMyPrincipal() {
         // 404 is the documented answer for an identity with no principal row
         // (legacy JWT, or pre-migration) — a valid state, not a failure.
         if (res.status === 404) return;
+        if (!res.ok && !cancelled) setRetryAfterMs(retryAfterMsOf(res));
         if (!res.ok) throw new Error('Principal lookup failed');
         const data = await res.json();
         if (!cancelled && data?.principal) {
@@ -164,5 +248,5 @@ export function useMyPrincipal() {
     return () => { cancelled = true; };
   }, [attempt]);
 
-  return { me, scopes, delegableScopes: delegable, settingsSurfaces, loading, failed, reload };
+  return { me, scopes, delegableScopes: delegable, settingsSurfaces, loading, failed, retryAfterMs, reload };
 }

@@ -64,6 +64,10 @@ interface AuditEvent {
   credentialId: string | null;
   resourceType: string;
   resourceId: string | null;
+  viaGatewayServiceId?: string;
+  viaGatewaySlug?: string;
+  gatewayOboCredentialId?: string;
+  gatewayVenueRef?: string;
   metadata: Record<string, unknown>;
 }
 
@@ -772,7 +776,14 @@ export const AuditPage: React.FC = () => {
                   <span className={event.outcome === 'denied' ? 'audit-ledger-outcome audit-ledger-outcome-denied' : 'audit-ledger-outcome'}>
                     {event.outcome === 'denied' ? 'Refused' : 'Succeeded'}
                   </span>
-                  <span className="audit-ledger-actor">{actorLabel(event)}</span>
+                  <span className="audit-ledger-actor">
+                    {actorLabel(event)}
+                    {event.viaGatewayServiceId && (
+                      <span className="audit-via-gateway-badge">
+                        via gateway ({event.viaGatewaySlug ?? 'gateway'})
+                      </span>
+                    )}
+                  </span>
                   <span className="audit-ledger-target">
                     {event.resourceType}{event.resourceId ? ` · ${event.resourceId}` : ''}
                   </span>
@@ -831,7 +842,20 @@ export const AuditPage: React.FC = () => {
               <dt>Actor</dt>
               <dd>{actorLabel(selected)}</dd>
               <dt>Authenticated as</dt>
-              <dd>{selected.authMethod}</dd>
+              <dd>
+                {selected.authMethod}
+                {selected.viaGatewayServiceId && (
+                  <span className="audit-via-gateway-badge">
+                    via gateway ({selected.viaGatewaySlug ?? selected.viaGatewayServiceId})
+                  </span>
+                )}
+              </dd>
+              {selected.gatewayVenueRef && (
+                <>
+                  <dt>Gateway venue</dt>
+                  <dd>{selected.gatewayVenueRef}</dd>
+                </>
+              )}
               <dt>Credential</dt>
               <dd>{selected.credentialId ?? 'Not a credentialled act'}</dd>
               <dt>Target</dt>

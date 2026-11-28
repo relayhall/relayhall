@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 /**
  * AccessManagerPage — the Identity-provider surface (RH-P5.SSO.W2, owner D5).
+ * Since card 94e78d19 (slice ADM-S3) the editor is on the Directory page, with
+ * the root mount it had in the Access manager, so these render that page.
  *
  * What these pin:
  *  - the section is ROOT-ONLY, matching the backend: the whole
@@ -15,7 +17,9 @@
  *    conflate them.
  */
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { resolve as resolvePath } from 'node:path';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
@@ -33,14 +37,17 @@ vi.mock('../utils/auth', () => ({
   authenticatedFetch: vi.fn(async (url: string, options?: RequestInit) => {
     fetchCalls.push({ url, options });
     for (const [prefix, body] of routes) {
-      if (url.includes(prefix)) return { ok: true, status: 200, json: async () => body };
+      // A body carrying `__status` is a refusal, as the root-ceilinged route
+      // answers a session that is not root.
+      const refused = (body as { __status?: number } | null)?.__status;
+      if (url.includes(prefix)) return { ok: !refused, status: refused ?? 200, json: async () => body };
     }
     return { ok: true, status: 200, json: async () => ({ success: true }) };
   }),
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from './AccessManagerPage';
+import { DirectoryPage } from './DirectoryPage';
 
 const IMMUTABLE = {
   id: '11111111-0000-4000-8000-000000000001',
@@ -87,7 +94,7 @@ function asNonRoot() {
 }
 
 const renderPage = () => render(
-  <MemoryRouter><AccessManagerPage /></MemoryRouter>,
+  <MemoryRouter><DirectoryPage /></MemoryRouter>,
 );
 
 afterEach(() => {
@@ -107,13 +114,19 @@ describe('the Identity-provider surface is root-only, like the routes', () => {
   test('a non-root Account does not, and the page still renders', async () => {
     asNonRoot();
     seed([IMMUTABLE]);
+    // The route's own root ceiling refuses a non-root session (A23.6).
+    routes.set('/identity-providers', { __status: 403, error: 'Forbidden' });
     renderPage();
-    // The control: the Access manager itself admits every authenticated
-    // Account, so the absence below is this section's root gate and not a
-    // page that failed to mount.
-    expect(await screen.findByRole('heading', { name: 'Access manager' })).toBeInTheDocument();
+    // The control: the Directory page renders for this session, so the
+    // absence below is the editor's root gate and not a page that failed to
+    // mount.
+    expect(await screen.findByRole('heading', { level: 1, name: 'Directory' })).toBeInTheDocument();
+    await waitFor(() => expect(fetchCalls.some((call) => call.url.includes('/directory-group-references'))).toBe(true));
     expect(screen.queryByRole('heading', { name: /Identity providers/i })).not.toBeInTheDocument();
-    expect(fetchCalls.some((call) => call.url.includes('/identity-providers'))).toBe(false);
+    // Only the Directory page's own list read, which the route refused: the
+    // editor never mounted, so it asked nothing of its own.
+    expect(fetchCalls.filter((call) => call.url.includes('/identity-providers')).map((call) => call.url.replace(/^.*\/identity-providers/, '/identity-providers')))
+      .toEqual(['/identity-providers']);
   });
 });
 
@@ -190,5 +203,118 @@ describe('the W4 directory-provisioning facts are visible (A24 binding, SSO-R8 h
     await screen.findByText('Estate SSO');
     expect(screen.queryByText('SCIM client bound')).not.toBeInTheDocument();
     expect(screen.queryByText(/directory push expected/i)).not.toBeInTheDocument();
+  });
+});
+
+// E802 item 1: the Declarations badges overlapped the Discovery column and the
+// three actions crowded, because the table borrowed the shared five-column
+// template (a 90px Declarations track) and answered the viewport, not its own
+// width. These pin the layout contract on the RENDERED rows with the page's own
+// stylesheet applied.
+describe('the Identity providers table lays out without overlap (E802 item 1)', () => {
+  const css = readFileSync(resolvePath(__dirname, 'AccessManagerPage.css'), 'utf8');
+  const withStyles = async (run: () => Promise<void>) => {
+    const style = document.createElement('style');
+    style.textContent = css;
+    document.head.appendChild(style);
+    try { await run(); } finally { style.remove(); }
+  };
+  const ruleBody = (selector: string) => {
+    const match = new RegExp(`(^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\{([^}]*)\\}`).exec(css);
+    expect(match, selector).not.toBeNull();
+    return match![2];
+  };
+
+  test('every row, the header included, wears the table own template, and the table is a size container', async () => {
+    asRoot();
+    seed([IMMUTABLE, RISKY]);
+    renderPage();
+    const table = await screen.findByRole('table', { name: 'Identity providers' });
+    expect(table).toHaveClass('axm-table--idp');
+    const rows = within(table).getAllByRole('row');
+    expect(rows).toHaveLength(3);
+    for (const row of rows) expect(row).toHaveClass('axm-trow--idp');
+    expect(ruleBody('.axm-table--idp')).toContain('container-type: inline-size');
+    // Declarations takes the widest track; every flexible track keeps a pixel content floor.
+    const template = /grid-template-columns: ([^;]+);/.exec(ruleBody('.axm-trow--idp'))![1];
+    const tracks = template.match(/minmax\([^)]*\)/g)!;
+    expect(tracks).toHaveLength(5);
+    const fr = tracks.map((track) => Number((/([\d.]+)fr\)$/.exec(track) ?? ['', '0'])[1]));
+    expect(Math.max(...fr)).toBe(fr[2]);
+    expect(tracks.slice(0, 4).every((track) => /^minmax\(\d+px, [\d.]+fr\)$/.test(track))).toBe(true);
+    // The collapse answers the table's width, never only the viewport.
+    expect(css).toMatch(/@container \(max-width: \d+px\) \{\s*\.axm-trow--idp \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/);
+    expect(css).toMatch(/@container \(max-width: \d+px\) \{\s*\.axm-trow--idp \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+  });
+
+  // The five-column template applies above the first container breakpoint. A
+  // track whose content needs more than the track holds spills over its
+  // neighbour (the Status pill covered Declarations at 1536px and wider). The
+  // template's floors, the row's gaps and its side padding are derived from the
+  // stylesheet here, so moving the breakpoint down or raising a floor without
+  // moving the other turns this red.
+  test('the five-column template never applies below the sum of its own track floors', () => {
+    const tokens = readFileSync(resolvePath(__dirname, '../styles/variables.css'), 'utf8');
+    const token = (name: string) => {
+      const match = new RegExp(`${name}:\\s*([\\d.]+)rem`).exec(tokens);
+      expect(match, name).not.toBeNull();
+      return Number(match![1]) * 16;
+    };
+    const base = ruleBody('.axm-trow');
+    const gap = token(/gap: var\((--space-\d+)\)/.exec(base)![1]);
+    const sidePadding = token(/padding: var\(--space-\d+\) var\((--space-\d+)\)/.exec(base)![1]);
+    const template = /grid-template-columns: ([^;]+);/.exec(ruleBody('.axm-trow--idp'))![1];
+    const tracks = template.match(/minmax\([^)]*\)/g)!;
+    const floors = tracks.map((track) => {
+      const floor = /minmax\((\d+)px,/.exec(track);
+      expect(floor, `${track} needs a pixel content floor`).not.toBeNull();
+      return Number(floor![1]);
+    });
+    expect(floors).toHaveLength(5);
+    const needed = floors.reduce((sum, floor) => sum + floor, 0) + gap * (floors.length - 1) + sidePadding * 2;
+    const two = /@container \(max-width: (\d+)px\) \{\s*\.axm-trow--idp \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/.exec(css)!;
+    const one = /@container \(max-width: (\d+)px\) \{\s*\.axm-trow--idp \{ grid-template-columns: minmax\(0, 1fr\); \}/.exec(css)!;
+    // 5 columns apply only ABOVE the first breakpoint, so it must be at least `needed`.
+    expect(Number(two[1])).toBeGreaterThanOrEqual(needed);
+    expect(Number(one[1])).toBeLessThan(Number(two[1]));
+  });
+
+  test('the Status pill fits its track in every layout state instead of keeping its max-content width', async () => {
+    await withStyles(async () => {
+      asRoot();
+      seed([{ ...IMMUTABLE, provisioningMode: 'directory' }]);
+      renderPage();
+      const table = await screen.findByRole('table', { name: 'Identity providers' });
+      const pill = table.querySelector<HTMLElement>('.axm-trow--idp > .axm-status')!;
+      expect(pill.textContent).toContain('directory');
+      expect(getComputedStyle(pill).width).not.toBe('max-content');
+      expect(getComputedStyle(pill).maxWidth).toBe('100%');
+      expect(getComputedStyle(pill).overflowWrap).toBe('anywhere');
+    });
+  });
+
+  test('the declarations wrap inside their cell and the actions stack as one group', async () => {
+    await withStyles(async () => {
+      asRoot();
+      seed([{ ...RISKY, loginGroupWhitelistEnabled: true, allowClaimMatching: true, retainIdToken: true }]);
+      renderPage();
+      const badge = await screen.findByText(/subjects NOT declared immutable/i);
+      const cell = badge.closest('[role="cell"]') as HTMLElement;
+      expect(getComputedStyle(cell).display).toBe('flex');
+      expect(getComputedStyle(cell).flexWrap).toBe('wrap');
+      const badges = Array.from(cell.querySelectorAll<HTMLElement>('.axm-badge'));
+      expect(badges.length).toBeGreaterThan(3);
+      for (const each of badges) {
+        expect(getComputedStyle(each).width).not.toBe('max-content');
+        expect(getComputedStyle(each).maxWidth).toBe('100%');
+      }
+      const actions = screen.getByRole('button', { name: 'Check connection' }).closest('[role="cell"]') as HTMLElement;
+      expect(within(actions).getAllByRole('button').map((button) => button.textContent)).toEqual(['Check connection', 'Allowed groups', 'Step-up']);
+      expect(getComputedStyle(actions).display).toBe('flex');
+      expect(getComputedStyle(actions).flexDirection).toBe('column');
+      // Discovery's honest "not checked" text is its own cell, beside the badges.
+      const discovery = screen.getByText('not checked this session').closest('[role="cell"]');
+      expect(discovery).not.toBe(cell);
+    });
   });
 });

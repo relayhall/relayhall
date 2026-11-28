@@ -230,4 +230,51 @@ describe('the registry Skill source (card 94e8bb0b item 2)', () => {
     expect(body).toContain('`relayhall-connection/SKILL.md`');
     expect(installer).toContain('LOCAL_SKILL = "relayhall-connection"');
   });
+
+  it('defines the session continuity and MOC note conventions through registered knowledge tools (notes design v1.2 ?5, D-5)', () => {
+    const section = body.slice(body.indexOf('### Session continuity and MOC notes'), body.indexOf('## 6.'));
+    expect(section.length).toBeGreaterThan(200);
+    const names = namedTools(section);
+    for (const required of [
+      'relayhall_knowledge_source_search',
+      'relayhall_knowledge_source_get',
+      'relayhall_knowledge_note_links',
+      'relayhall_knowledge_note_propose',
+      'relayhall_knowledge_note_preview',
+      'relayhall_knowledge_note_commit',
+    ]) {
+      expect(names).toContain(required);
+      expect(toolByName(required)).toBeDefined();
+    }
+    // Note types and categories (?2.3, ?6).
+    for (const category of [
+      'relaybrain:note-moc', 'relaybrain:note-session', 'relaybrain:note-decision',
+      'relaybrain:note-architecture', 'relaybrain:note-howto', 'relaybrain:note-note',
+    ]) {
+      expect(section).toContain(category);
+    }
+    // Explicit link grammars (C4: [[wikilinks]] and bare titles stay plain text).
+    expect(section).toContain('rh-handle:<sealed-handle>');
+    expect(section).toContain('`[[wikilinks]]` and bare\n  titles stay plain text and are never resolved');
+    expect(section).not.toContain('[[note-id]]');
+    expect(section).toContain('rb:link/<32-hex>');
+    expect(section).toContain('relayhall:report/<id>@<content-hash>');
+    expect(section).toContain('relayhall:task/<id>@stream:<stream-entry-id>');
+    expect(section).toContain('sha256:<64-hex>');
+    // Session continuity key convention and parallel-lane collision avoidance (?5 C11, N1, N-R2-7).
+    expect(section).toContain('One `session` note per `(account, project, bound Task or connector)`');
+    expect(section).toContain('what I did, what is open, next steps, links');
+    expect(section).toContain('an agent convention, not a store key');
+    expect(section).toContain('revision_conflict');
+    // MOC intersection rule and end-of-session update (?5 C11, N2).
+    expect(section).toContain('INTERSECTION');
+    expect(section).toContain('audience_exceeds_basis');
+    expect(section).toContain("only at a session's end");
+    // Shared Account ceilings (?5 Budget N1).
+    expect(section).toContain('20 open proposals and 100 commits');
+    expect(section).toContain('40 open globally');
+    expect(section).toContain('400/day');
+    // CONTROL: removing the section turns the slice check empty.
+    expect(body.replace(section, '')).not.toContain('One `session` note per `(account, project, bound Task or connector)`');
+  });
 });

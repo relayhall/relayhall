@@ -88,6 +88,10 @@ describe('the designed empty state', () => {
     groups = [];
     renderPage();
     expect(await screen.findByText('No groups yet.')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Directory' })).toHaveAttribute('href', '/directory');
+    expect(screen.getByRole('link', { name: 'Directory' })).toHaveAttribute('href', '/admin/directory');
+    // Card 5f1e5cdb (design F29): no dashboard form creates a local group, so
+    // the empty state no longer says one does.
+    expect(screen.queryByText(/Local groups are created/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Advanced' })).not.toBeInTheDocument();
   });
 });

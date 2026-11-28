@@ -19,7 +19,12 @@ widens that to *specific objects*.
   but `grantee_type = 'group'` is its **one** representation as a grantee:
   `POST /grants` with `granteeType: 'principal'` and a Group's id is refused
   `422 GROUP_PRINCIPAL_NOT_A_GRANTEE`, and so is a principal profile
-  assignment naming one.
+  assignment naming one. A parented, non-legacy Connector or Agent inherits
+  object access from its owning Account intersected with its `own()` cap, so
+  `POST /grants` with `granteeType: 'principal'` naming one is refused
+  `422 CONNECTOR_OBJECT_GRANT_NOT_SUPPORTED` (owner ruling E744: grant the
+  Account or a Group instead; parentless service Accounts, legacy principals
+  under §10, and AZ-A10 assignment rows are unaffected).
 - **resource_type** — one of `task`, `phase`, `project`, `report`, `skill`,
   `personality`, `service`, `plugin`. (`phase` and `plugin` are accepted by
   the schema ahead of their objects landing.)
@@ -68,26 +73,28 @@ widens that to *specific objects*.
   same SQL seam, so a grant — principal- or group-addressed — applies
   identically to both.
 - **Creation writes a grant only when it adds access.** Creating a Task, a
-  Report or a Project used to write the creator (and, for a Connector or Agent
-  creator, its human sponsor) a read and a write grant on the new object. Each
-  of those rows is now written only when the authorization engine says it
-  changes somebody's access: in the creating transaction, the engine is asked
-  every question the row could influence (the grantee, and the widest identity
-  that could ever sit below it, on every action the verb confers) before and
-  after the row, and an unchanged answer rolls the row back. The questions
-  include what the row lets its holder **delegate**: a non-root warrant
-  creator's ceiling, an assigner's cap (R3) and the Agent mint ceiling are
-  checked against the holder's own grants and profile rules, not against the
-  engine's owner arm or a Connector's own() cap, so a row that is its holder's
-  only source for that object stays written. In this build no row is written for
-  an administrator whose role derives `root` (`admin`, `orchestrator`), or for a
-  holder whose type-wide grant or profile rule already contains it; the
-  owning Account, an author, an operator and a Connector keep their rows, as
-  the sources those three checks read. The policy's audit row
-  (`task.creator_access` and the others) is still written, with
-  `grantId: null` and `alreadyHeld: true` when no row was needed.
-  Assignment grants, approved requests and grants made on the Access page
-  are unchanged.
+  Report or a Project writes creator grants for the acting Account — or, when a
+  parented, non-legacy Connector or Agent creates the object, **only** for its
+  owning human Account (`sponsor`), never onto the Connector or Agent itself
+  (owner ruling E744). Each row is written only when the authorization engine
+  says it changes somebody's access: in the creating transaction, the engine is
+  asked every question the row could influence (the grantee, and the widest
+  identity that could ever sit below it, on every action the verb confers)
+  before and after the row, and an unchanged answer rolls the row back. The
+  questions include what the row lets an Account **delegate**: a non-root
+  warrant creator's ceiling and the Agent mint algebra arm read the Account's
+  grants and profile rules rather than the engine's owner arm, while Warrant
+  attachment (`R3`) and exact Agent minting evaluate a Connector's full
+  delegation chain (Account authority intersected with the Connector's `own()`
+  cap). No row is written for an administrator whose role derives `root`
+  (`admin`, `orchestrator`), for a holder whose type-wide grant or profile rule
+  already contains it, or onto a parented, non-legacy Connector or Agent; the
+  owning Account, an author and an operator keep their rows as the sources
+  those Account-level checks read. Historical non-assignment rows on parented,
+  non-legacy Connectors are reported `redundant` by `POST /grants/bulk-revoke`
+  and are never deleted without an approved list. The policy's audit row
+  (`task.creator_access`, `task.sponsor_access` and the others) is still
+  written, with `grantId: null` and `alreadyHeld: true` when no row was needed.
 
 ## Cleaning up grants that change nobody's access
 
@@ -140,7 +147,8 @@ showing what each batch removed, kept or rolled back.
 
 ## Listing grants: pages, filters and where a grant came from
 
-Settings → Access grants (`/settings/access`) reads the list **one page at a
+Administration → Access grants (`/admin/access`; the old `/settings/access`
+still opens it) reads the list **one page at a
 time**. It opens on **hand-made
 grants only**; system-made rows and rows of unknown origin are one filter away
 (**Origin**), and the page says how many the current view hides. Filters:
@@ -243,10 +251,72 @@ are outside the grants domain; grants address principals.
 login session sees the full rows. A **live owner or manager** of the Group
 (LENSES-c c1-A), on a login session, sees the same rows **without
 `grantedByPrincipalId`**. Everyone else — a bearer, a non-steward, an inert
-steward, a steward of another Group — receives `200` and an empty list. It is a
-read: stewards **write no grants** in this build. The `origin = 'steward'` value
-of a grant row stays **dormant**, with no writer; the steward grant act waits
-for its own ratification (LENSES-c c2).
+steward, a steward of another Group — receives `200` and an empty list.
+
+## A steward shares with its own Group (AZ-A8, LENSES-c c2)
+
+A **live owner or manager** of a Group may share an object it **already holds**
+with that Group, and with that Group only (AUTHZ amendment AZ-A8). It is a direct act on the Group-scoped route, not a request:
+
+- **`POST /groups/{id}/grants`** `{resourceType, resourceId, verb, expiresAt?,
+  stepUpToken}` writes one grant row whose grantee is the Group in the path,
+  with `origin: steward` and the steward as its grantor. The body cannot name a
+  grantee (`granteeType` and `granteeId` are refused `UNKNOWN_FIELD`).
+- **What may be shared:** one named **project, skill or service** (never the
+  typed wildcard), with verb `read`, `write`, `use` or `invoke` (never
+  `admin`); a manager stays inside the write set. The object must exist and be
+  readable by the steward now; an absent object and a hidden one answer the
+  same `404`.
+- **Only what it holds.** The steward must hold that verb on that object
+  through a live grant (its own or one of a Group it belongs to) or a published
+  Access-profile rule, read at the write by the same conditions the request
+  path uses. Owning an object as a person is not, by itself, a source here.
+  The steward must also be able to **do** it now: the request path's own
+  decision for that verb on that object must admit the steward, role ceiling
+  included, so a `viewer` that holds a write grant (which it cannot exercise)
+  shares no `write`, and none of `use` or `invoke` either.
+- **A project's `read` and `write` need an exact grant.** A project grant the
+  steward writes names that one project, and a grant naming a project also
+  reaches the project's Tasks. An Access-profile rule or a type-wide grant on
+  projects reaches no Task, so a steward holding a project only that way would
+  give its Group more than it has. A project shared as `read` or `write` must
+  therefore stand on a live grant naming that project, the steward's own or one
+  of a Group it belongs to, whose verb covers the share (`write` or `admin` for
+  a `write` share); otherwise `STEWARD_GRANT_CONTENT_CAP` (the response
+  carries the code; the `steward.refuse` audit row names the condition,
+  `content_cap_exact`). That grant, and for a Group grant the steward's
+  membership, is held `FOR SHARE` from that check until the share commits, and
+  the held rows are then looked up again through the same grant condition the
+  cap uses, which also leaves out a grant held only through a task-bounded
+  role: a revoke, an in-place edit (its verb, its object, its expiry), a
+  handover to a task-bounded role or a member removal running at the same
+  moment waits for the share, or, if it committed first, the share is refused.
+  A source that appears while the share waits is not held, so it backs
+  nothing.
+- **Not for longer than it holds it.** `expiresAt` must lie on or before the
+  latest expiry among those sources (for a project `read` or `write` share,
+  among the exact grants alone); it may be omitted only when one of them never
+  expires (an Access-profile rule never does).
+- **Step-up.** One step-up per act, minted for `group.steward_grant` and the
+  Group's lowercase id, answered after every other check, so a refusal never
+  spends it.
+- **Revoking:** `DELETE /groups/{id}/grants/{grantId}` `{stepUpToken}` lets any
+  live owner or manager of the Group revoke any grant of origin `steward` on
+  that Group, whoever of its stewards wrote it (step-up `group.steward_revoke`).
+  The step-up is bound to the Group, not to the grant id, so one single-use
+  token revokes any one steward row of that Group.
+  A manual or creation-default grant on the Group is refused
+  `STEWARD_REVOKE_ORIGIN_REFUSED`; a grant on any other grantee is `404`.
+- **Nobody else, and nowhere else.** Root, administrators and operators hold no
+  live role row, so they use `/grants`, which keeps `root` on every method;
+  bearers, Connectors, Agents and MCP never reach either route. An inert or
+  removed steward is refused.
+- **What stays.** A shared row reaches every current and future member of the
+  Group. It does not shrink when its writer later loses the authority it shared
+  (except by its expiry); a new share is refused from then on. Every success is
+  audited on `grant.create` / `grant.revoke` with `origin`, `deciderStanding`
+  and `stepUpTokenId`; every refusal is audited `steward.refuse` with its
+  condition.
 
 ## Grant and credential requests (AZ-A9)
 
@@ -257,7 +327,7 @@ root or an administrator decides it on the board after step-up and may only
 narrow it. Approval writes ordinary principal grant rows on the requester's
 chain-root Account, with three marks of where they came from:
 
-In Access manager → Pending approvals and the Approvals hub, the decider sees
+On the Approvals hub, the decider sees
 the requested rows and expiry before choosing which rows, verbs, and exact
 objects to keep. An all-of-type selector may be narrowed to a list of exact
 object IDs, and the expiry may be shortened with a UTC date and time. The review disables approval for
@@ -300,10 +370,13 @@ relayhall principal grants <principal>
 ```
 
 `grant add` with no `--resource` creates the type-wide wildcard and needs a
-`root` credential. **Revoking is a signed-in act:**
-`relayhall grant remove` is refused `SESSION_ONLY` for every bearer; revoke a
-grant, or clean up redundant ones, on the Access page, which asks you to
-confirm it is you.
+`root` credential. **Revoking is a signed-in act:** a bearer alone is refused
+`SESSION_ONLY`. Revoke on the Access page, which asks you to confirm it is you,
+or from the CLI with `relayhall grant remove <grant-uuid>` (one grant) or
+`relayhall grant bulk-revoke <grant-uuid>...` (a set, at most 500): the CLI
+asks with your requester credential and you approve that exact revoke, with
+the step-up, in your signed-in browser; a bulk revoke shows its dry run there
+first and the step-up binds exactly that set ([cli.md](cli.md)).
 
 REST:
 

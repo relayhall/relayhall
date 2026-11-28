@@ -9,7 +9,7 @@ import { useStepUpRetry } from '../components/access/useStepUpRetry';
 import { sendWithStepUpRetry } from '../utils/stepUpChallenge';
 import { ProjectCard } from '../components/projects/ProjectCard';
 import { CreateProjectModal } from '../components/projects/CreateProjectModal';
-import { ProjectDetailModal } from '../components/projects/ProjectDetailModal';
+import { projectPath } from '../utils/projectRoutes';
 import { Button } from '../components/Button';
 import { useWebSocket } from '../hooks/useWebSocket';
 import './ProjectsPage.css';
@@ -34,7 +34,6 @@ export const ProjectsPage: React.FC = () => {
   const { askForToken: askForOwnerToken, retryDialog: ownerStepUpDialog } = useStepUpRetry(
     'Confirm it is you to create this Project owned by the selected Group.');
   const { askForToken: askForRetryToken, retryDialog: retryStepUpDialog } = useStepUpRetry();
-  const [selectedProject, setSelectedProject] = useState<Project | null>(null);
   const fetchGeneration = useRef(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<SortOption>('activity');
@@ -75,18 +74,21 @@ export const ProjectsPage: React.FC = () => {
     fetchProjects();
   }, []);
   
-  // Auto-open project from URL query param
+  // The retired `?open=<id or name>` address (old bookmarks, and links that
+  // only know a Project's name) now REDIRECTS to the Project's own page,
+  // replacing this history entry so Back skips the list. A value that names
+  // no Project this reader can see leaves the list in place, as before.
   useEffect(() => {
     const openProject = searchParams.get('open');
-    if (openProject && projects.length > 0 && !selectedProject) {
-      const match = projects.find(p => p.name === openProject || p.id === openProject);
-      if (match) {
-        setSelectedProject(match);
-        searchParams.delete('open');
-        setSearchParams(searchParams, { replace: true });
-      }
+    if (!openProject || loading) return;
+    const match = projects.find(p => p.name === openProject || p.id === openProject);
+    if (match) {
+      navigate(projectPath(match.id), { replace: true });
+    } else {
+      searchParams.delete('open');
+      setSearchParams(searchParams, { replace: true });
     }
-  }, [projects, searchParams]);
+  }, [projects, searchParams, loading, navigate, setSearchParams]);
   
   const fetchProjects = useCallback(async () => {
     const generation = ++fetchGeneration.current;
@@ -98,20 +100,15 @@ export const ProjectsPage: React.FC = () => {
       if (generation !== fetchGeneration.current) return;
       if (data.success && Array.isArray(data.projects)) {
         setProjects(data.projects);
-        setSelectedProject(previous => previous
-          ? data.projects.find((item: Project) => item.id === previous.id) ?? null
-          : null);
         setError(null);
       } else {
         setProjects([]);
-        setSelectedProject(null);
         setError(data.error || 'Failed to load projects');
       }
     } catch (err) {
       if (generation !== fetchGeneration.current) return;
       if (!isIntentionalAbort(err)) console.error('Failed to fetch projects:', err);
       setProjects([]);
-      setSelectedProject(null);
       setError('Failed to connect to server');
     } finally {
       if (generation === fetchGeneration.current) setLoading(false);
@@ -233,11 +230,9 @@ export const ProjectsPage: React.FC = () => {
     }
   };
   
+  // A Project opens as its own page (E792), never a window over this list.
   const handleProjectClick = (projectId: string) => {
-    const project = projects.find(p => p.id === projectId);
-    if (project) {
-      setSelectedProject(project);
-    }
+    navigate(projectPath(projectId));
   };
   
   const handleViewTasks = (projectName: string) => {
@@ -384,6 +379,7 @@ export const ProjectsPage: React.FC = () => {
             <ProjectCard
               key={project.id}
               project={project}
+              to={projectPath(project.id)}
               onClick={() => handleProjectClick(project.id)}
               onViewTasks={handleViewTasks}
             />
@@ -402,17 +398,6 @@ export const ProjectsPage: React.FC = () => {
       )}
       {ownerStepUpDialog}
       {retryStepUpDialog}
-
-      {/* Detail Modal */}
-      {selectedProject && (
-        <ProjectDetailModal
-          project={selectedProject}
-          onClose={() => {
-            setSelectedProject(null);
-            fetchProjects(); // Refresh in case status/hidden changed
-          }}
-        />
-      )}
     </div>
   );
 };

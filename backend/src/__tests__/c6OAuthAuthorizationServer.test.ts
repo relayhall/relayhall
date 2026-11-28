@@ -27,6 +27,7 @@
  *   - that the published grant/PKCE claims are REFUSALS, by watching the real
  *     token endpoint refuse everything the metadata does not list.
  */
+import dns from 'dns';
 import express from 'express';
 import http from 'http';
 import crypto from 'crypto';
@@ -1041,9 +1042,29 @@ describe('a client_id is a URL the board is willing to fetch, or it is refused',
   });
 
   it('refuses a host that does not resolve at all', async () => {
-    await expect(oauthClientMetadataService
-      .resolve('https://c6-no-such-host.invalid/c.json'))
-      .rejects.toMatchObject({ refusal: 'CLIENT_HOST_UNRESOLVABLE' });
+    const lookupSpy = jest.spyOn(dns.promises, 'lookup').mockRejectedValueOnce(
+      Object.assign(new Error('getaddrinfo ENOTFOUND c6-no-such-host.invalid'), { code: 'ENOTFOUND' }),
+    );
+    try {
+      await expect(oauthClientMetadataService
+        .resolve('https://c6-no-such-host.invalid/c.json'))
+        .rejects.toMatchObject({ refusal: 'CLIENT_HOST_UNRESOLVABLE' });
+      expect(lookupSpy).toHaveBeenCalledWith('c6-no-such-host.invalid', { all: true });
+    } finally {
+      lookupSpy.mockRestore();
+    }
+  });
+
+  it('refuses a host whose DNS lookup returns no addresses', async () => {
+    const lookupSpy = jest.spyOn(dns.promises, 'lookup').mockResolvedValueOnce([] as any);
+    try {
+      await expect(oauthClientMetadataService
+        .resolve('https://c6-empty-answer.invalid/c.json'))
+        .rejects.toMatchObject({ refusal: 'CLIENT_HOST_UNRESOLVABLE' });
+      expect(lookupSpy).toHaveBeenCalledWith('c6-empty-answer.invalid', { all: true });
+    } finally {
+      lookupSpy.mockRestore();
+    }
   });
 });
 
@@ -1287,12 +1308,11 @@ describe('the discovery chain, walked the way a client walks it', () => {
 // ───────────── the published claims are refusals, not aspirations ───────────
 
 describe('what the metadata claims, the endpoints enforce', () => {
-  it('THIS RELEASE advertises the authorization_code grant and no other', () => {
-    // A RELEASE PIN, not the behavioural anchor: it makes growing the grant
-    // set a deliberate edit that a reviewer sees. The anchor that cannot be
-    // satisfied by editing a list lives in c9BootstrapPacks.test.ts and is
-    // derived from this constant in both directions (review 6fe97bc5 B1).
-    expect([...OAUTH_GRANT_TYPES_SUPPORTED]).toEqual(['authorization_code']);
+  it('THIS RELEASE advertises authorization_code and RFC 8693 token-exchange (E944)', () => {
+    expect([...OAUTH_GRANT_TYPES_SUPPORTED]).toEqual([
+      'authorization_code',
+      'urn:ietf:params:oauth:grant-type:token-exchange',
+    ]);
   });
 
   it('the token endpoint refuses, over the wire, every grant it does not advertise', async () => {
@@ -1307,14 +1327,11 @@ describe('what the metadata claims, the endpoints enforce', () => {
     }
   });
 
-  it('RFC 8693 token exchange is refused BY NAME — the deferred rung stays deferred', async () => {
-    // Ruling KS-1 (record d92e756c) DEFERRED the §12.9 token-exchange rung;
-    // vehicle 86508d90 stays Phase-4-parked. This is the pin: adding the grant
-    // silently would turn this red, and adding it deliberately is an owner
-    // ruling that comes with removing this test on purpose.
+  it('RFC 8693 token exchange requires an authenticated gateway credential (E944)', async () => {
     const result = await postForm('/oauth/token',
       { grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange' });
-    expect(result.body.error).toBe('unsupported_grant_type');
+    expect(result.status).toBe(401);
+    expect(result.body.error).toBe('invalid_client');
   });
 
   it('the authorization endpoint refuses every PKCE method the metadata does not list', async () => {

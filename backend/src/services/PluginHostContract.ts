@@ -21,6 +21,9 @@ export const PLUGIN_CONTRACT_REFUSALS = [
   // set or its limits (C3, C4), and an installation whose assertion key is
   // the same as another installation's, by variable name or by value.
   'PLUGIN_SETTINGS_SCHEMA_INVALID', 'PLUGIN_ASSERTION_KEY_SHARED',
+  // Card 5f1e5cdb (slice ADM-S1): a UI route at or under a dashboard shell
+  // (`/admin`, `/settings`, `/skills`), refused by `PluginLoader.validateManifest`.
+  'PLUGIN_UI_ROUTE_RESERVED',
 ] as const;
 export type PluginContractRefusal = (typeof PLUGIN_CONTRACT_REFUSALS)[number];
 /** The code logged for a load failure that is not a contract refusal. */
@@ -166,10 +169,20 @@ export function validatePluginContract(manifest: PluginManifest, config: PluginC
 export function pluginAssertionKeyShared(): PluginContractError {
   return refuse('PLUGIN_ASSERTION_KEY_SHARED', 'Plugin assertion key shared with another installation');
 }
-/** Whether the installation's own per-Account list names this capability for this Account. */
-export function pluginAccountHasExplicitGrant(config: PluginConfig, accountId: string | null, capability: string): boolean {
-  return !!accountId && Array.isArray(config.access?.accounts?.[accountId]) &&
-    config.access!.accounts![accountId].includes(capability);
+/** The capabilities no table row adds: what a site passes when it read nothing, so a forgotten read answers from the file alone. */
+const NO_ACCESS_ENTRIES: ReadonlySet<string> = new Set<string>();
+/**
+ * Whether this Account holds this capability explicitly: the installation's own
+ * per-Account list UNION `entries`, the live `plugin_access_entries` capabilities
+ * the caller read for this Account and plugin (PluginAccessEntries; change-request
+ * design section 3). `view` is never taken from the table: it is the file's or
+ * the default's (E313).
+ */
+export function pluginAccountHasExplicitGrant(config: PluginConfig, accountId: string | null, capability: string,
+  entries: ReadonlySet<string> = NO_ACCESS_ENTRIES): boolean {
+  if (!accountId) return false;
+  if (Array.isArray(config.access?.accounts?.[accountId]) && config.access!.accounts![accountId].includes(capability)) return true;
+  return capability !== PLUGIN_DEFAULT_CAPABILITY && entries.has(capability);
 }
 /** Whether the deployment default gives every Account view. Re-checked at use, so a
  * value that never passed load validation grants nothing. */
@@ -177,11 +190,12 @@ function pluginDefaultGrantsView(config: PluginConfig): boolean {
   const value = config.access?.default;
   return Array.isArray(value) && value.length === 1 && value[0] === PLUGIN_DEFAULT_CAPABILITY;
 }
-/** Read access: the explicit per-Account list, or the deployment default for `view`
- * only. A write path never consults this; it uses pluginAccountHasExplicitGrant. */
-export function pluginAccountCan(config: PluginConfig, accountId: string | null, capability = 'view'): boolean {
+/** Read access: the explicit grant (file or table), or the deployment default for
+ * `view` only. A write path never consults this; it uses pluginAccountHasExplicitGrant. */
+export function pluginAccountCan(config: PluginConfig, accountId: string | null, capability = 'view',
+  entries: ReadonlySet<string> = NO_ACCESS_ENTRIES): boolean {
   if (!accountId) return false;
-  if (pluginAccountHasExplicitGrant(config, accountId, capability)) return true;
+  if (pluginAccountHasExplicitGrant(config, accountId, capability, entries)) return true;
   return capability === PLUGIN_DEFAULT_CAPABILITY && pluginDefaultGrantsView(config);
 }
 export function matchingPluginRule(rules: PluginProxyRule[], method: string, path: string): PluginProxyRule | undefined {
@@ -198,13 +212,13 @@ const WRITE_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'] as const;
  * its current scopes, Account and selected rule again on every request.
  */
 export function pluginCanWriteThroughProxy(config: PluginConfig, accountId: string | null,
-  scopes: readonly string[], rules: PluginProxyRule[]): boolean {
+  scopes: readonly string[], rules: PluginProxyRule[], entries: ReadonlySet<string> = NO_ACCESS_ENTRIES): boolean {
   if (!accountId || (!scopes.includes('services:write') && !scopes.includes('root'))) return false;
   for (const rule of rules) {
-    // A write is described from the explicit per-Account list only: the
+    // A write is described from the explicit grant only (file or table): the
     // deployment default never makes an Account write-capable.
     if (!rule.capability || rule.capability === 'view' ||
-        !pluginAccountHasExplicitGrant(config, accountId, rule.capability)) continue;
+        !pluginAccountHasExplicitGrant(config, accountId, rule.capability, entries)) continue;
     for (const method of WRITE_METHODS) {
       if (!rule.methods.includes(method)) continue;
       // The rule's own path witnesses an exact rule. For a prefix rule, a
@@ -235,19 +249,19 @@ export function pluginCanWriteThroughProxy(config: PluginConfig, accountId: stri
  * Whether one settings entry is read-only for this caller: true unless a POST,
  * PUT, PATCH or DELETE request to the entry's own path selects (the proxy's
  * longest-path and exact-match precedence, matchingPluginRule) a rule with a
- * non-view capability that the Account holds in its explicit per-Account entry,
- * and the caller carries services:write or root. A write rule that reaches only
+ * non-view capability that the Account holds explicitly (the file's per-Account
+ * entry or a live table row), and the caller carries services:write or root. A write rule that reaches only
  * a descendant or a sibling of the path does not make the entry writable, and
  * the deployment view default never does. Registry description only: the proxy
  * checks the current scope, Account, selected rule and grant on every request.
  */
 export function pluginSettingReadOnly(config: PluginConfig, accountId: string | null,
-  scopes: readonly string[], rules: PluginProxyRule[], path: string): boolean {
+  scopes: readonly string[], rules: PluginProxyRule[], path: string, entries: ReadonlySet<string> = NO_ACCESS_ENTRIES): boolean {
   if (!accountId || (!scopes.includes('services:write') && !scopes.includes('root'))) return true;
   for (const method of WRITE_METHODS) {
     const rule = matchingPluginRule(rules, method, path);
     if (!rule || !rule.capability || rule.capability === PLUGIN_DEFAULT_CAPABILITY) continue;
-    if (pluginAccountHasExplicitGrant(config, accountId, rule.capability)) return false;
+    if (pluginAccountHasExplicitGrant(config, accountId, rule.capability, entries)) return false;
   }
   return true;
 }

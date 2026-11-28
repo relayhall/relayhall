@@ -1,6 +1,8 @@
 import { randomUUID } from 'crypto';
 import { NotFoundFault } from '../utils/httpErrors';
 import {
+  type ReviewEvidenceDisposition,
+  type ReviewEvidenceReportSummary,
   type ReviewFinding,
   type ReviewHistoryEntry,
   type Task,
@@ -8,11 +10,16 @@ import {
   allSubtaskStatusesDone,
   taskManagerDB,
 } from './TaskManagerDB';
-import { reportManager, type ReviewerReportSummary } from './ReportManager';
+import { reportManager, type ReviewerReportSummary, type ReportSupersessionLink } from './ReportManager';
 import type { FeedActorRef } from './FeedEventService';
 import { taskNotificationService } from './TaskNotificationService';
 import { discordThreadService } from './DiscordThreadService';
 import { taskSessionEvidenceService } from './TaskSessionEvidenceService';
+import { authorizationRepository } from './AuthorizationRepository';
+import type { AuthorizationActor } from './AuthorizationService';
+import { taskElementService } from './TaskElementService';
+import { supersessionLinkWriteBasis } from './VerificationModes';
+import { pool } from '../db/connection';
 import {
   hashReviewReports,
   taskReviewAttemptService,
@@ -23,14 +30,41 @@ import {
 const DEFAULT_MAX_RETRIES = 3;
 const REVIEW_HISTORY_LIMIT = 20;
 const POSITIVE_TEST_SIGNAL_PATTERN = /(?:\b\d+\s+(?:tests?\s+)?passed\b|\b(?:pytest|jest|vitest|npm test|pnpm test|bun test|cargo test|go test|tests?)\b.{0,80}\bpass(?:ed|ing)?\b|\b(?:build|compile|lint|type[ -]?check)\b.{0,80}\b(?:succeeded|passed|exit(?:ed)?\s+0)\b)/i;
-const NEGATIVE_TEST_SIGNAL_PATTERN = /\b(?:pytest|jest|vitest|npm test|pnpm test|bun test|cargo test|go test|tests?|build|compile|lint|type[ -]?check)\b.{0,80}\b(?:fail(?:ed|ing|ure)?|errored|timeout|timed out)\b/i;
+const NEGATIVE_TEST_SIGNAL_PATTERN = /\b(?:pytest|jest|vitest|npm test|pnpm test|bun test|cargo test|go test|tests?|build|compile|lint|type[ -]?check)\b.{0,80}(?<!\b0\s)(?<!\bno\s)(?<!\bzero\s)\b(?:fail(?:ed|ing|ure)?|errored|timeout|timed out)\b/i;
+// A failing line is resolved in place only when the SAME line says the check
+// then passed ("failed, fixed, now passing"). Nothing else in a Report — its
+// title, its summary, a section heading, or words calling a line historical —
+// turns a failing line into resolved evidence. An older failing Report is
+// superseded only through a supersession link the server recorded (a Task
+// Reference of kind `report` carrying `metadata.supersedesReportId`; see
+// `ReportManager.getSupersessionLinksForTask`).
 const RESOLVED_NEGATIVE_PATTERN = /\b(?:resolved|fixed|now|then|subsequently|after (?:the )?fix)\b.{0,60}\bpass(?:ed|ing)?\b/i;
 const TEST_REQUIRED_PATTERN = /\b(?:tests?|build|compile|lint|type[ -]?check)\b/i;
+const CANDIDATE_SHA_PATTERN = /\b(?:commit|candidate|sha|deployed|exact|on)\s*[:=#]?\s*([0-9a-f]{7,40})\b/gi;
+const RAW_SHA40_PATTERN = /\b([0-9a-f]{40})\b/gi;
+
+export type { ReviewEvidenceDisposition, ReviewEvidenceReportSummary };
+
+export interface ReviewEvidenceEvaluation {
+  reports: ReviewEvidenceReportSummary[];
+  testSignals: string[];
+  negativeTestSignals: string[];
+  resolvedTestSignals: string[];
+  inaccessibleReportIds: string[];
+  conflictingSignals: string[];
+}
 
 export interface ReviewerDependencies {
   getTask(taskId: string): Promise<Task | undefined>;
   updateTask(taskId: string, updates: Partial<Task>, feedActor?: FeedActorRef): Promise<Task>;
-  getReportsForTask(taskId: string): Promise<ReviewerReportSummary[]>;
+  getReportsForTask(taskId: string, actor?: AuthorizationActor | null): Promise<ReviewerReportSummary[]>;
+  /** The supersession links the server recorded on this Task. Absent = none:
+   * without a recorded link no failing Report is ever superseded. */
+  getSupersessionLinks?(taskId: string): Promise<ReportSupersessionLink[]>;
+  /** Owner ruling E762: does the recorded writer of a link hold the standing
+   * to record it NOW (the Task's Verifier or account owner/Main, never an
+   * implementation seat)? Absent = no link is honoured. */
+  supersessionLinkWriterHoldsStanding?(taskId: string, principalId: string | null): Promise<boolean>;
   getExecutionEvidence?(taskId: string): Promise<Pick<ReviewHistoryEntry['evidence'], 'sessionRefs' | 'completedBy'>>;
   notifyEscalation(task: Task, summary: string): Promise<void>;
   resolveReviewedSubtasks?(taskId: string, outcome: 'accepted' | 'rejected' | 'stuck', note?: string): Promise<boolean>;
@@ -57,6 +91,8 @@ interface RunReviewOptions {
   /** Card 5854f0d6, round 2: the person whose manual rejection this is; the
    * feed rows of its writes record them (attribution only, never authority). */
   feedActor?: FeedActorRef;
+  /** Caller authorization identity for verifying per-Report readability. */
+  actor?: AuthorizationActor | null;
 }
 
 function normalizeTextList(value: string | string[] | undefined | null): string[] {
@@ -78,6 +114,38 @@ function truncate(text: string, max = 200): string {
   return `${compact.slice(0, max - 3)}...`;
 }
 
+function extractCandidateShas(text: string | undefined | null): string[] {
+  if (!text) return [];
+  const shas = new Set<string>();
+  for (const match of text.matchAll(RAW_SHA40_PATTERN)) {
+    if (match[1]) shas.add(match[1].toLowerCase());
+  }
+  for (const match of text.matchAll(CANDIDATE_SHA_PATTERN)) {
+    const candidate = match[1]?.toLowerCase();
+    // Require at least one digit and one hex letter (or 40 chars) so ordinary words like "defaced" don't match.
+    if (candidate && (candidate.length === 40 || (/[0-9]/.test(candidate) && /[a-f]/.test(candidate)))) {
+      shas.add(candidate);
+    }
+  }
+  return Array.from(shas);
+}
+
+function shasMatch(a: string, b: string): boolean {
+  const left = a.toLowerCase();
+  const right = b.toLowerCase();
+  return left === right || left.startsWith(right) || right.startsWith(left);
+}
+
+function parseTimestamp(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function reportTimestamp(report: ReviewerReportSummary): number | null {
+  return parseTimestamp(report.updatedAt ?? report.createdAt ?? null);
+}
+
 export class TaskReviewerService {
   private readonly attemptService?: TaskReviewAttemptService;
 
@@ -93,15 +161,29 @@ export class TaskReviewerService {
     const triggeredBy = options.triggeredBy || 'user';
     const maxRetries = task.maxRetries ?? DEFAULT_MAX_RETRIES;
     const successCriteria = normalizeTextList(task.successCriteria ?? task.definitionOfDone);
-    const reports = await this.deps.getReportsForTask(task.id);
-    const testSignals = this.extractTestSignals(reports);
-    const negativeTestSignals = this.extractNegativeTestSignals(reports);
+    const reports = await this.deps.getReportsForTask(task.id, options.actor);
+    const recordedLinks = this.deps.getSupersessionLinks
+      ? await this.deps.getSupersessionLinks(task.id)
+      : [];
+    // A stored link counts only while its recorded writer holds the act: a
+    // row written by an implementer (directly, or before E762) is ignored.
+    const supersessionLinks: ReportSupersessionLink[] = [];
+    if (this.deps.supersessionLinkWriterHoldsStanding) {
+      for (const link of recordedLinks) {
+        if (link.createdByPrincipalId
+          && await this.deps.supersessionLinkWriterHoldsStanding(task.id, link.createdByPrincipalId)) supersessionLinks.push(link);
+      }
+    }
+    const evaluated = this.evaluateReportEvidence(task, reports, supersessionLinks);
+    const testSignals = evaluated.testSignals;
+    const negativeTestSignals = evaluated.negativeTestSignals;
     const executionEvidence = await this.executionEvidence(task.id);
     const evidence: ReviewHistoryEntry['evidence'] = {
       successCriteria,
-      reports: reports.map((report) => ({ id: report.id, title: report.title, summary: report.summary })),
+      reports: evaluated.reports,
       ...executionEvidence,
       testSignals,
+      ...(evaluated.resolvedTestSignals.length > 0 ? { resolvedTestSignals: evaluated.resolvedTestSignals } : {}),
     };
 
     let attempt: ReviewAttemptIdentity | undefined;
@@ -151,11 +233,35 @@ export class TaskReviewerService {
       });
     }
 
+    if (evaluated.inaccessibleReportIds.length > 0) {
+      findings.push({
+        severity: 'error',
+        message: 'Linked review evidence includes inaccessible or restricted report(s) that could not be inspected.',
+        evidence: evaluated.inaccessibleReportIds,
+      });
+    }
+
+    if (evaluated.conflictingSignals.length > 0) {
+      findings.push({
+        severity: 'error',
+        message: 'Linked evidence contains ambiguous or conflicting current test/build signals.',
+        evidence: evaluated.conflictingSignals,
+      });
+    }
+
     if (negativeTestSignals.length > 0) {
       findings.push({
         severity: 'error',
         message: 'Linked evidence contains an unresolved failing test/build signal.',
         evidence: negativeTestSignals,
+      });
+    }
+
+    if (evaluated.resolvedTestSignals.length > 0) {
+      findings.push({
+        severity: 'info',
+        message: 'Historical or superseded negative test/build signals were preserved and resolved by current evidence.',
+        evidence: evaluated.resolvedTestSignals,
       });
     }
 
@@ -203,7 +309,7 @@ export class TaskReviewerService {
       createdAt: new Date().toISOString(),
       completedAt: new Date().toISOString(),
       statusBefore: task.status,
-      statusAfter: nextStatus,
+      statusAfter: options.dryRun ? task.status : nextStatus,
       findings,
       evidence,
     };
@@ -211,8 +317,11 @@ export class TaskReviewerService {
     const reviewHistory = [...(task.reviewHistory || []), historyEntry].slice(-REVIEW_HISTORY_LIMIT);
 
     let mutated = false;
-    let persistedReviewHistoryLength = reviewHistory.length;
-    if (!options.dryRun) {
+    let persistedReviewHistoryLength = options.dryRun ? (task.reviewHistory?.length || 0) : reviewHistory.length;
+    if (options.dryRun) {
+      nextStatus = task.status;
+      nextAttemptCount = task.attemptCount ?? 0;
+    } else {
       let authoritativeVerdictApplied = true;
       if (attempt && this.attemptService) {
         const applied = await this.attemptService.recordVerdict(
@@ -327,7 +436,7 @@ export class TaskReviewerService {
   async rejectTask(taskId: string, reason: string, options: RunReviewOptions = {}): Promise<ReviewOutcome> {
     const task = await this.requireTask(taskId);
     const reports = (task.subtasks || []).length === 0
-      ? await this.deps.getReportsForTask(task.id)
+      ? await this.deps.getReportsForTask(task.id, options.actor)
       : [];
     const triggeredBy = options.triggeredBy || 'user';
     const maxRetries = task.maxRetries ?? DEFAULT_MAX_RETRIES;
@@ -436,40 +545,223 @@ export class TaskReviewerService {
     return task;
   }
 
-  private extractTestSignals(reports: ReviewerReportSummary[]): string[] {
-    const signals = new Set<string>();
-    const candidates = reports.map((report) => `${report.title}\n${report.summary || ''}\n${report.content || ''}`);
+  private extractReportSignals(report: ReviewerReportSummary): {
+    positive: string[];
+    unresolvedNegative: string[];
+    inlineResolvedNegative: string[];
+    hasUnresolvedHandoverQuestions: boolean;
+    candidateShas: string[];
+    timestamp: number | null;
+    inaccessible: boolean;
+  } {
+    const inaccessible = report.accessible === false
+      || report.visibility === 'inaccessible'
+      || (report.content === null || report.content === undefined);
+    if (inaccessible) {
+      return {
+        positive: [],
+        unresolvedNegative: [],
+        inlineResolvedNegative: [],
+        hasUnresolvedHandoverQuestions: false,
+        candidateShas: [],
+        timestamp: reportTimestamp(report),
+        inaccessible: true,
+      };
+    }
 
-    for (const candidate of candidates) {
-      for (const line of candidate.split(/\n+/)) {
-        const trimmed = line.trim();
-        if (trimmed && POSITIVE_TEST_SIGNAL_PATTERN.test(trimmed)) {
-          signals.add(truncate(trimmed));
+    const positive: string[] = [];
+    const unresolvedNegative: string[] = [];
+    const inlineResolvedNegative: string[] = [];
+    const text = `${report.title}\n${report.summary || ''}\n${report.content || ''}`;
+
+    // Each line is judged on its own words. A title, a summary or a heading
+    // never changes how the lines under it are read.
+    for (const line of text.split(/\n+/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const isNegative = NEGATIVE_TEST_SIGNAL_PATTERN.test(trimmed);
+      const isResolvedInline = RESOLVED_NEGATIVE_PATTERN.test(trimmed);
+      const isPositive = POSITIVE_TEST_SIGNAL_PATTERN.test(trimmed);
+
+      if (isNegative) {
+        if (isResolvedInline) {
+          inlineResolvedNegative.push(truncate(trimmed));
+          if (isPositive) positive.push(truncate(trimmed));
+        } else {
+          unresolvedNegative.push(truncate(trimmed));
         }
+      } else if (isPositive) {
+        positive.push(truncate(trimmed));
       }
     }
 
-    return Array.from(signals).slice(0, 10);
+    const hasUnresolvedHandoverQuestions = Boolean(
+      report.handover?.unresolved_questions && report.handover.unresolved_questions.length > 0,
+    );
+
+    return {
+      positive,
+      unresolvedNegative,
+      inlineResolvedNegative,
+      hasUnresolvedHandoverQuestions,
+      candidateShas: extractCandidateShas(text),
+      timestamp: reportTimestamp(report),
+      inaccessible: false,
+    };
   }
 
-  private extractNegativeTestSignals(reports: ReviewerReportSummary[]): string[] {
-    const signals = new Set<string>();
-    const candidates = reports.map((report) => `${report.title}\n${report.summary || ''}\n${report.content || ''}`);
+  private evaluateReportEvidence(
+    _task: Task,
+    reports: ReviewerReportSummary[],
+    supersessionLinks: ReportSupersessionLink[] = [],
+  ): ReviewEvidenceEvaluation {
+    const perReport = reports.map((report, index) => ({
+      report,
+      index,
+      createdTimestamp: parseTimestamp(report.createdAt ?? null),
+      ...this.extractReportSignals(report),
+    }));
 
-    for (const candidate of candidates) {
-      for (const line of candidate.split(/\n+/)) {
-        const trimmed = line.trim();
-        if (
-          trimmed
-          && NEGATIVE_TEST_SIGNAL_PATTERN.test(trimmed)
-          && !RESOLVED_NEGATIVE_PATTERN.test(trimmed)
-        ) {
-          signals.add(truncate(trimmed));
+    // Reports that may stand as the superseding side of a recorded link:
+    // accessible, active (not archived), at least one positive test/build
+    // signal, no unresolved negative, and no unresolved handover questions.
+    const cleanVerifyingReports = perReport.filter((item) =>
+      !item.inaccessible
+      && item.report.status !== 'archived'
+      && item.positive.length > 0
+      && item.unresolvedNegative.length === 0
+      && !item.hasUnresolvedHandoverQuestions
+    );
+    const cleanById = new Map(cleanVerifyingReports.map((item) => [item.report.id.toLowerCase(), item]));
+
+    const reportSummaries: ReviewEvidenceReportSummary[] = [];
+    const currentPositiveSignals = new Set<string>();
+    const currentNegativeSignals = new Set<string>();
+    const resolvedSignals = new Set<string>();
+    const inaccessibleReportIds: string[] = [];
+    const conflictingSignals = new Set<string>();
+
+    for (const item of perReport) {
+      if (item.inaccessible) {
+        inaccessibleReportIds.push(item.report.id);
+        reportSummaries.push({
+          id: item.report.id,
+          title: item.report.title,
+          summary: item.report.summary,
+          disposition: 'inaccessible',
+          dispositionReason: 'Report content is restricted or unavailable to the Verifier.',
+        });
+        continue;
+      }
+
+      for (const sig of item.inlineResolvedNegative) {
+        resolvedSignals.add(sig);
+      }
+
+      // A Report with failing lines is superseded ONLY through a supersession
+      // link the server recorded on this Task, naming this Report as the
+      // superseded one and a clean, strictly newer Report of the same evidence
+      // set as the superseding one. Words in either Report, a newer Report's
+      // existence, an archived status and commit shas never supersede.
+      let supersededBy: typeof perReport[number] | undefined;
+      let supersessionReason: string | undefined;
+
+      if (item.unresolvedNegative.length > 0) for (const link of supersessionLinks) {
+        if (link.supersededReportId.toLowerCase() !== item.report.id.toLowerCase()) continue;
+        const clean = cleanById.get(link.supersedingReportId.toLowerCase());
+        if (!clean || clean.report.id === item.report.id) continue;
+        if (item.createdTimestamp === null || clean.createdTimestamp === null
+          || !(clean.createdTimestamp > item.createdTimestamp)) continue;
+        supersededBy = clean;
+        supersessionReason = `Superseded by Report ${clean.report.id.slice(0, 8)} through Task Reference `
+          + `${link.referenceId.slice(0, 8)}${link.createdByPrincipalId ? ` recorded by ${link.createdByPrincipalId.slice(0, 8)}` : ''}.`;
+        break;
+      }
+
+      if (supersededBy) {
+        for (const sig of item.unresolvedNegative) {
+          resolvedSignals.add(`${sig} (superseded by ${supersededBy.report.id.slice(0, 8)})`);
+        }
+        reportSummaries.push({
+          id: item.report.id,
+          title: item.report.title,
+          summary: item.report.summary,
+          disposition: 'resolved_historical',
+          dispositionReason: supersessionReason,
+        });
+        continue;
+      }
+
+      // Not superseded: this is a current report.
+      // Check for ambiguous / conflicting signals on the current candidate:
+      // e.g. same current report has both positive pass and unresolved negative fail,
+      // or two current reports on the same candidate SHA conflict (one passes, one fails).
+      let itemConflicting = false;
+      if (item.unresolvedNegative.length > 0 && item.positive.length > 0) {
+        itemConflicting = true;
+        for (const sig of item.unresolvedNegative) {
+          conflictingSignals.add(`${sig} (conflicts with positive signal in Report ${item.report.id.slice(0, 8)})`);
         }
       }
+      if (item.unresolvedNegative.length > 0 && cleanVerifyingReports.length > 0) {
+        for (const clean of cleanVerifyingReports) {
+          const sameCandidate = (item.candidateShas.length > 0 && clean.candidateShas.length > 0
+            && item.candidateShas.some((shaA) => clean.candidateShas.some((shaB) => shasMatch(shaA, shaB))))
+            || (item.timestamp !== null && clean.timestamp !== null && item.timestamp === clean.timestamp)
+            || (item.timestamp === null && clean.timestamp === null);
+          if (sameCandidate) {
+            itemConflicting = true;
+            for (const sig of item.unresolvedNegative) {
+              conflictingSignals.add(`${sig} (Report ${item.report.id.slice(0, 8)} conflicts with Report ${clean.report.id.slice(0, 8)})`);
+            }
+          }
+        }
+      }
+
+      for (const sig of item.positive) {
+        currentPositiveSignals.add(sig);
+      }
+      for (const sig of item.unresolvedNegative) {
+        currentNegativeSignals.add(sig);
+      }
+
+      let disposition: ReviewEvidenceDisposition;
+      let dispositionReason: string | undefined;
+      if (itemConflicting) {
+        disposition = 'conflicting';
+        dispositionReason = 'Conflicting pass and failure signals for the same candidate.';
+      } else if (item.unresolvedNegative.length > 0) {
+        disposition = 'current_failure';
+        dispositionReason = 'Unresolved negative test or runtime signal in report.';
+      } else if (item.positive.length > 0) {
+        disposition = 'current_pass';
+        dispositionReason = item.inlineResolvedNegative.length > 0
+          ? 'Current verification evidence with resolved historical context.'
+          : 'Current verification evidence with positive signal.';
+      } else if (item.inlineResolvedNegative.length > 0) {
+        disposition = 'resolved_historical';
+        dispositionReason = 'Contains only resolved or historical negative signals.';
+      } else {
+        disposition = 'informational';
+      }
+
+      reportSummaries.push({
+        id: item.report.id,
+        title: item.report.title,
+        summary: item.report.summary,
+        disposition,
+        ...(dispositionReason ? { dispositionReason } : {}),
+      });
     }
 
-    return Array.from(signals).slice(0, 10);
+    return {
+      reports: reportSummaries,
+      testSignals: Array.from(currentPositiveSignals).slice(0, 10),
+      negativeTestSignals: Array.from(currentNegativeSignals).slice(0, 10),
+      resolvedTestSignals: Array.from(resolvedSignals).slice(0, 10),
+      inaccessibleReportIds,
+      conflictingSignals: Array.from(conflictingSignals).slice(0, 10),
+    };
   }
 
   private buildSummary(
@@ -495,11 +787,54 @@ const INTERNAL_REVIEWER_ACTOR = {
   authMethod: 'system',
 } as const;
 
+async function getReportsForTaskWithAccess(taskId: string, actor?: AuthorizationActor | null): Promise<ReviewerReportSummary[]> {
+  const reports = await reportManager.getByTaskId(taskId);
+  if (!actor || reports.length === 0) {
+    return reports;
+  }
+  const ids = reports.map((r) => r.id);
+  const readable = await authorizationRepository.authorizedIds(actor, 'report', ids, 'read');
+  const contextRows = await reportManager.getContextRows(ids.filter((id) => readable.has(id)));
+  const sourceTaskIds = [...new Set(contextRows
+    .filter((row) => row.auto_promoted && row.source_task_id)
+    .map((row) => row.source_task_id as string))];
+  const visibleTasks = sourceTaskIds.length > 0
+    ? await authorizationRepository.authorizedIds(actor, 'task', sourceTaskIds, 'read')
+    : new Set<string>();
+  const taskScoped = contextRows.filter((row) => !row.auto_promoted
+    || (row.source_task_id ? visibleTasks.has(row.source_task_id) : false));
+  const promotedRows = await taskElementService.filterPromotedReports(taskScoped, {
+    principalId: actor.principalId ?? '00000000-0000-4000-8000-000000000000',
+    handle: actor.handle,
+    root: Boolean(actor.scopes?.includes('root')),
+  });
+  const promotedVisible = new Set(promotedRows.map((row: { id: string }) => row.id));
+
+  return reports.map((report) => {
+    if (!readable.has(report.id) || !promotedVisible.has(report.id)) {
+      return {
+        id: report.id,
+        title: 'Restricted report',
+        summary: null,
+        content: '',
+        accessible: false,
+        visibility: 'inaccessible',
+      };
+    }
+    return { ...report, accessible: true };
+  });
+}
+
 const defaultDependencies: ReviewerDependencies = {
   getTask: (taskId: string) => taskManagerDB.getTask(taskId),
   updateTask: (taskId: string, updates: Partial<Task>, feedActor?: FeedActorRef) =>
     taskManagerDB.updateTask(taskId, updates, INTERNAL_REVIEWER_ACTOR, undefined, undefined, undefined, undefined, feedActor),
-  getReportsForTask: (taskId: string) => reportManager.getByTaskId(taskId),
+  getReportsForTask: (taskId: string, actor?: AuthorizationActor | null) => getReportsForTaskWithAccess(taskId, actor),
+  getSupersessionLinks: (taskId: string) => reportManager.getSupersessionLinksForTask(taskId),
+  supersessionLinkWriterHoldsStanding: async (taskId: string, principalId: string | null) => {
+    const basis = await supersessionLinkWriteBasis(pool, taskId, principalId);
+    return basis === 'verifier' || basis === 'account-owner';
+  },
   getExecutionEvidence: (taskId: string) => taskSessionEvidenceService.reviewEvidence(taskId),
   resolveReviewedSubtasks: (taskId, outcome, note) => taskManagerDB.resolveReviewedSubtasks(taskId, outcome, note),
   notifyEscalation: async (task: Task, summary: string) => {

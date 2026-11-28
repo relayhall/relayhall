@@ -211,6 +211,7 @@ export const ApprovalsHub: React.FC = () => {
           description={stepUp.description}
           onToken={(token) => { const request = stepUp; setStepUp(null); request.onToken(token); }}
           onCancel={() => { const request = stepUp; setStepUp(null); request.onCancel?.(); }}
+          grace={stepUp.grace}
         />
       )}
     </>

@@ -29,6 +29,7 @@ const { apiErrorHandler } = require('../dist/utils/apiErrors');
 const { jsonBodyOptions } = require('../dist/utils/jsonBodyTypes');
 const { loginSessionService, SESSION_COOKIE_NAME } = require('../dist/services/LoginSessionService');
 const { principalService } = require('../dist/services/PrincipalService');
+const { stepUpService } = require('../dist/services/StepUpService');
 const { MCP_ROUTE_PATH } = require('../dist/mcp/httpRoute');
 const mcpRoutes = require('../dist/mcp/httpRoute').default;
 const tag = () => crypto.randomBytes(7).toString('hex');
@@ -51,6 +52,13 @@ async function mcp(who, name, args = {}) {
   let value;
   try { value = JSON.parse(text); } catch { value = null; }
   return { status: response.status, error: Boolean(envelope.error || envelope.result?.isError), text, value };
+}
+// Appointing a Main spends one live step-up bound to principal.owner_control and that Connector (E705);
+// revoking one spends none. The fixture mints the token the way an owner's password step-up would.
+async function ownerControl(owner, main, enabled, reason) {
+  const body = { enabled, reason };
+  if (enabled) body.stepUpToken = (await stepUpService.mint(owner.id, 'principal.owner_control', main.id, 'password')).token;
+  return rest(owner, 'POST', `/principals/${main.id}/owner-control`, body);
 }
 async function human() {
   const id = (await pool.query("INSERT INTO principals(kind,handle,status,role) VALUES('human',$1,'active','user') RETURNING id", [`archive-human-${tag()}`])).rows[0].id;
@@ -101,7 +109,8 @@ async function run() {
   const main = await connector(owner), plain = await connector(owner), plainRest = await connector(owner, 'service', null, 'api'), foreign = await connector(stranger);
   const project = (await pool.query('INSERT INTO projects(name,owner_principal_id) VALUES($1,$2) RETURNING name', [`Archive project ${tag()}`, owner.id])).rows[0].name;
   const foreignProject = (await pool.query('INSERT INTO projects(name,owner_principal_id) VALUES($1,$2) RETURNING name', [`Foreign project ${tag()}`, stranger.id])).rows[0].name;
-  assert.equal((await rest(owner, 'POST', `/principals/${main.id}/owner-control`, { enabled: true, reason: 'archive parity fixture' })).status, 200);
+  const appointed = await ownerControl(owner, main, true, 'archive parity fixture');
+  assert.equal(appointed.status, 200, `appoint Main (owner-control enabled) HTTP ${appointed.status} ${JSON.stringify(appointed.body)}`);
   for (const caller of [main, plain, foreign]) ok(await mcp(caller, 'relayhall_brief_compile', { session: true }), 'bootstrap');
 
   const one = await task(owner, project);
@@ -121,7 +130,7 @@ async function run() {
   const deniedArchivedRest = await rest(plainRest, 'POST', `/tasks/${one}/archive`, {});
   assert.equal(deniedArchivedRest.status, 403, 'plain REST writer must be refused on an already archived Task');
   assert.equal(deniedArchivedRest.body.code, 'TASK_ARCHIVE_FORBIDDEN');
-  const deniedArchivedBulkMcp = ok(await mcp(plain, 'relayhall_task_archive_bulk', { taskIds: [one] }), 'plain MCP bulk refusal receipt');
+  const deniedArchivedBulkMcp = ok(await mcp(plain, 'relayhall_task_archive_bulk', { taskIds: [one], idempotencyKey: key() }), 'plain MCP bulk refusal receipt');
   assert.equal(deniedArchivedBulkMcp.results[0].code, 'FORBIDDEN');
   const deniedArchivedBulkRest = await rest(plainRest, 'POST', '/tasks/bulk-archive', { taskIds: [one] });
   assert.equal(deniedArchivedBulkRest.status, 200);
@@ -130,7 +139,7 @@ async function run() {
   const originalNotes = (await status(one)).notes;
   ok(await mcp(main, 'relayhall_task_archive', { task: one, reason: 'ignored repeat', idempotencyKey: archiveKey }), 'archive repeat');
   assert.equal((await status(one)).notes, originalNotes);
-  const mainBulkRepeat = ok(await mcp(main, 'relayhall_task_archive_bulk', { taskIds: [one] }), 'Main bulk archived retry');
+  const mainBulkRepeat = ok(await mcp(main, 'relayhall_task_archive_bulk', { taskIds: [one], idempotencyKey: key() }), 'Main bulk archived retry');
   assert.equal(mainBulkRepeat.results[0].code, 'ALREADY_ARCHIVED');
   assert.deepEqual(await archiveFootprint(one), archivedFootprint, 'authorized archived retries must be no-ops');
   const restored = ok(await mcp(main, 'relayhall_task_restore', { task: one }), 'Main restore');
@@ -141,8 +150,10 @@ async function run() {
   ok(await mcp(main, 'relayhall_task_move', { task: one, status: 'archived' }), 'existing move archive');
   assert.equal((await status(one)).status, 'archived');
   ok(await mcp(main, 'relayhall_task_restore', { task: one }), 'restore after move');
-  assert.equal((await rest(owner, 'POST', `/tasks/${one}/archive`, {})).status, 200);
-  assert.equal((await rest(owner, 'POST', `/tasks/${one}/unarchive`, {})).status, 200);
+  const ownerArchive = await rest(owner, 'POST', `/tasks/${one}/archive`, {});
+  assert.equal(ownerArchive.status, 200, `human owner REST archive HTTP ${ownerArchive.status} ${JSON.stringify(ownerArchive.body)}`);
+  const ownerUnarchive = await rest(owner, 'POST', `/tasks/${one}/unarchive`, {});
+  assert.equal(ownerUnarchive.status, 200, `human owner REST unarchive HTTP ${ownerUnarchive.status} ${JSON.stringify(ownerUnarchive.body)}`);
 
   const plainTarget = await task(owner, project), beforePlain = await status(plainTarget);
   const deniedPlain = await mcp(plain, 'relayhall_task_archive', { task: plainTarget, idempotencyKey: key() });
@@ -162,17 +173,17 @@ async function run() {
 
   const completedA = await task(owner, project), completedB = await task(owner, project), todo = await task(owner, project);
   for (const id of [completedA, completedB]) assert.equal((await rest(owner, 'PATCH', `/tasks/${id}`, { status: 'completed' })).status, 200);
-  const bulk = ok(await mcp(main, 'relayhall_task_archive_bulk', { taskIds: [completedA, foreignTarget, todo, completedB], reason: 'bulk filing' }), 'Main bulk');
+  const bulk = ok(await mcp(main, 'relayhall_task_archive_bulk', { taskIds: [completedA, foreignTarget, todo, completedB], reason: 'bulk filing', idempotencyKey: key() }), 'Main bulk');
   assert.deepEqual(bulk.results.map(row => row.code), ['ARCHIVED', 'NOT_FOUND', 'NOT_COMPLETED', 'ARCHIVED']);
   assert.equal(bulk.archivedCount, 2);
   assert.equal((await status(foreignTarget)).status, 'todo');
   assert.equal((await status(todo)).status, 'todo');
-  const bulkRepeat = ok(await mcp(main, 'relayhall_task_archive_bulk', { taskIds: [completedA, todo] }), 'bulk repeat');
+  const bulkRepeat = ok(await mcp(main, 'relayhall_task_archive_bulk', { taskIds: [completedA, todo], idempotencyKey: key() }), 'bulk repeat');
   assert.deepEqual(bulkRepeat.results.map(row => row.code), ['ALREADY_ARCHIVED', 'NOT_COMPLETED']);
   const missing = crypto.randomUUID();
   const missingSingle = await mcp(main, 'relayhall_task_archive', { task: missing, idempotencyKey: key() });
   assert.equal(missingSingle.error, true);
-  const missingBulk = ok(await mcp(main, 'relayhall_task_archive_bulk', { taskIds: [missing] }), 'bulk missing');
+  const missingBulk = ok(await mcp(main, 'relayhall_task_archive_bulk', { taskIds: [missing], idempotencyKey: key() }), 'bulk missing');
   assert.deepEqual(missingBulk.results.map(row => row.code), ['NOT_FOUND']);
   const invalidRestore = await mcp(main, 'relayhall_task_restore', { task: todo });
   assert.equal(invalidRestore.error, true);
@@ -184,12 +195,13 @@ async function run() {
 
   const next = await task(owner, project);
   const beforeRevokedArchived = await archiveFootprint(completedB);
-  assert.equal((await rest(owner, 'POST', `/principals/${main.id}/owner-control`, { enabled: false, reason: 'archive parity revoke' })).status, 200);
+  const revoked = await ownerControl(owner, main, false, 'archive parity revoke');
+  assert.equal(revoked.status, 200, `revoke Main (owner-control disabled) HTTP ${revoked.status} ${JSON.stringify(revoked.body)}`);
   const deniedRevoked = await mcp(main, 'relayhall_task_archive', { task: next, idempotencyKey: key() });
   assert.equal(deniedRevoked.error, true);
   const deniedRevokedArchived = await mcp(main, 'relayhall_task_archive', { task: completedB, idempotencyKey: key() });
   assert.equal(deniedRevokedArchived.error, true, 'revoked Main must be refused on an archived Task');
-  const deniedRevokedBulk = ok(await mcp(main, 'relayhall_task_archive_bulk', { taskIds: [completedB] }), 'revoked Main bulk refusal receipt');
+  const deniedRevokedBulk = ok(await mcp(main, 'relayhall_task_archive_bulk', { taskIds: [completedB], idempotencyKey: key() }), 'revoked Main bulk refusal receipt');
   assert.equal(deniedRevokedBulk.results[0].code, 'FORBIDDEN');
   assert.deepEqual(await archiveFootprint(completedB), beforeRevokedArchived);
   assert.equal((await status(next)).status, 'todo');

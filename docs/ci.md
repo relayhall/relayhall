@@ -282,12 +282,12 @@ green. Split cost: 37s + 43s against 225s.
 
 ## The full tier, job by job
 
-Nine jobs, each with its **own** `postgres:16` service and readiness/schema
+Thirteen jobs, each with its **own** `postgres:16` service and readiness/schema
 preparation. The original direct-helper jobs retain their relative order from
 the old serial `backend` job; the authority-edit, assignment-coupling and
 completion-reference jobs are separate specialized jobs described below.
 
-The full tier runs only on the CI runner that carries the `relayhall-full` label: all nine jobs declare `runs-on: relayhall-full`, so a runner without that label never picks one up. A fork that has no such runner either adds the label to one of its runners or reverts that line to `ubuntu-latest` in both workflow copies. The fast tier is unchanged and stays on `ubuntu-latest`, so every runner still serves it.
+The full tier runs only on the CI runner that carries the `relayhall-full` label: all thirteen jobs declare `runs-on: relayhall-full`, so a runner without that label never picks one up. A fork that has no such runner either adds the label to one of its runners or reverts that line to `ubuntu-latest` in both workflow copies. The fast tier is unchanged and stays on `ubuntu-latest`, so every runner still serves it.
 
 `backend/scripts/wait-for-postgres.js` is the shared readiness gate. It requires
 two successful `SELECT 1` queries two seconds apart, within a 180-second
@@ -316,16 +316,20 @@ readiness, and the databases are disposable, so skipping initdb's fsync is safe.
 | --- | --- | --- |
 | `carriage_controls` | the carriage red-proof drill | 29 / 19 min |
 | `mutation_controls` | Project→Task inheritance semantic controls; Blueprint document policy and census real-red controls; the UI refinement, Settings identity UI, Map plane, Personality version projection and Group roles drills (added 19 Oct 2026, not yet remeasured in CI) | 25 / 23 min |
+| `knowledge_console_controls` | the Knowledge search console mutation drill alone (moved out of `mutation_controls`, which it brought to 135 of its 150 minutes), on its own database, timeout 120 | about 56 min of drill work on the lane host |
+| `drill_controls` | the compiled-process drills and the mutation drills given a tier by the machinery queue | not remeasured here |
+| `board_drill_controls` | the Access Explorer, Notifications and Timeline and Action Center queue drills, each on its own template database | about 50 min for the first two |
 | `authority_edit_controls` | AZ-A13 authority edit in-place live suite and mutation controls | not remeasured here |
-| `blueprint_controls` | Blueprint canonical runtime and gate real-red controls; Blueprint MCP isolated source; three clean installations | 21 / 21 min |
-| `assignment_coupling_controls` | S7 assignment-access coupling (all 19 sections, re-anchored to AZ-A10), then the 17-control role-grant-expiry mutation drill (the live suite itself runs once, in `live_gates`); last, a build and the compiled MCP/REST Task archive parity drill | isolated Linux replay: 18m23s; hosted CI pending |
-| `live_gates` | the 25-step live authorization chain, the personality contract, the boot check on the compiled build and the two drills that read `backend/dist` | 17 / 16 min |
+| `blueprint_controls` | the Connector ring drill (E462 S5, pytest only, no database; moved out of `drill_controls`, which it pushed past its 150 minutes in full-tier run 7601); Blueprint canonical runtime and gate real-red controls; Blueprint MCP isolated source; three clean installations | 21 / 21 min before the ring drill; the ring drill alone measured 45 to 48 min |
+| `assignment_coupling_controls` | S7 assignment-access coupling (all 19 sections, re-anchored to AZ-A10), then the 17-control role-grant-expiry mutation drill (the live suite itself runs once, in `live_gates`), then the 15-control A1 report-delete drill (5752ccb0, about 15 min on the lane host); last, a build and the compiled MCP/REST Task archive parity drill | isolated Linux replay: 18m23s; hosted CI pending |
+| `live_gates_targets` | the change-request target drills (T1 and T2 live suites and their mutation controls), the F2-MAIN live suites and the RF-4 Main key seeding gates, on a database of their own | about 100 min, timeout 150 |
+| `live_gates` | the live authorization chain without those steps, the personality contract, the boot check on the compiled build and the two drills that read `backend/dist` | about 65 min, timeout 120 |
 | `feata_drills` | the FEAT-A backend and MCP red proofs | 10 / 9 min |
 | `scale_load` | the estate-scale read-load contract | 5 / 5 min |
 | `completion_reference_lifecycle` | owned completion-reference lifecycle storage regressions, Node 22.23.4 bookworm, 10-minute timeout | not remeasured here |
 
 **Definition order is load order.** The runner takes four jobs at once and this
-workflow has nine, so queued work can extend the wall clock as slots become
+workflow has thirteen, so queued work can extend the wall clock as slots become
 available. The carriage drill is the longest single step in the repository and
 cannot be split, so it is defined first; the shortest jobs are defined last. If
 you add a job, put it in the file in descending order of expected duration.
@@ -370,7 +374,7 @@ direct-helper jobs, it uses the owned `fixture` user and
 The subsequent `npm run test:completion-reference-lifecycle` entry asserts the
 explicit owned endpoint before spawning Jest; direct Jest config performs the
 same assertion before importing the base config. That entry guard is not the
-readiness wait. `ciPostgresReadiness.test.ts` enumerates all nine jobs and
+readiness wait. `ciPostgresReadiness.test.ts` enumerates all thirteen jobs and
 rejects missing/reordered/masked/conditional readiness, extra schema paths and
 endpoint drift. These mocked/static controls do not replace a full-tier run.
 
@@ -430,6 +434,7 @@ cd cli && python -m pytest -q
 ```bash
 scripts/test-deployment-safety.sh && scripts/test-github-config.sh
 python3 scripts/test-first-install.py && python3 scripts/test-first-install.py --self-proof
+python3 scripts/test-line-endings.py && python3 scripts/test-line-endings.py --self-proof
 python3 scripts/check-doc-terminology.py && python3 scripts/check-public-residue.py
 python3 scripts/check-public-allowlist.py
 python3 scripts/check-workflow-shape.py && python3 scripts/test-workflow-shape-gate.py
@@ -490,6 +495,13 @@ What `run` does:
   readiness wait, base schema and migrations) and then step N onwards.
   `--skip-setup` skips those too, for a database you prepared before (use it
   with `--db env`).
+
+**Live suites that can skip.** A live suite that a plain jest run may pick up
+(`S1`, `T2a`-`T3d`) skips only when nothing live was asked for. Every full-tier
+step that runs one sets `RELAYHALL_LIVE_REQUIRED`, and an unusable database then
+fails the step instead of skipping it; the message names the database, never the
+URL. `liveSuiteCiWiringCensus.test.ts` is red for a live suite no full-tier step
+runs.
 
 **Suite guards.** Most live suites admit either the exact CI service or a
 loopback database whose name looks disposable (`test`, `contract` or
@@ -585,7 +597,8 @@ How to read it:
   default search scope drill had registered. A new drill whose suite reads
   board-wide state follows the same shape. The Access Explorer and the
   Notifications and Timeline drills (about 50 minutes together) run in their
-  own job, `board_drill_controls`, after `drill_controls`.
+  own job, `board_drill_controls`, after `drill_controls`. The console drill
+  runs alone in `knowledge_console_controls`, after `mutation_controls`.
 - The shared setup steps (`npm ci`, the readiness wait, base schema and
   migrations) need the job database and nothing else, and are not listed.
 
@@ -627,7 +640,6 @@ loosened to pass on a busy host; run it again when the host is quiet.
 | `drill_controls` | Group owner tier mutation controls (ee81ee0f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `drill_controls` | Group ownership transfer mutation controls (311229fd) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `drill_controls` | Group principal mutation controls (20f40e40) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `drill_controls` | Notification hub mutation controls (b1e3b16d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `drill_controls` | Non-UUID path id mutation controls (bc847bd0) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `drill_controls` | Project-scoped authorization mutation controls (RH-AZ.PROJ-a) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits and restores backend files in place: no other writer in the checkout |
 | `drill_controls` | Dashboard authorization mutation controls (72258a60) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits and restores backend files in place: no other writer in the checkout |
@@ -636,13 +648,16 @@ loosened to pass on a busy host; run it again when the host is quiet.
 | `drill_controls` | Liveness bookkeeping bound mutation controls (8491557e) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits and restores backend files in place: no other writer in the checkout |
 | `drill_controls` | Wake protocol 2 kinds and outcome mutation controls (E462 S4) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after |
 | `drill_controls` | Verification modes mutation controls (E462 S4b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after |
+| `drill_controls` | Task authorization planner cost mutation controls (9b761f09) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after |
 | `authority_edit_controls` | Authority edits in place, live (1a38270d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `authority_edit_controls` | Authority edit in place mutation controls (1a38270d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `blueprint_controls` | Connector ring mutation controls (E462 S5) | none | - | pytest; edits a private copy of `cli/`; the source tree is fingerprinted before and after |
 | `blueprint_controls` | Blueprint canonical runtime and gate real-red controls (7e202fca) | CI service only (`--profile ci`); locally run the script with `--profile local` and its own fixture database | `CI=true` | fixed `/tmp/blueprint-*-proof` paths (one run at a time) |
 | `blueprint_controls` | Blueprint MCP real-red controls in isolated source (7e202fca) | none | - | frontend `npm ci`; a fixed `/tmp/blueprint-mcp-proof` path |
 | `blueprint_controls` | Three clean Blueprint installations and portability (7e202fca) | CI service only (`--profile ci`); locally run the script with `--profile local` and its own fixture database | `CI=true` | a fixed `/tmp/blueprint-examples-proof` path |
 | `assignment_coupling_controls` | S7 assignment-access coupling, live (500fedaa) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `assignment_coupling_controls` | Role-grant-expiry mutation controls (500fedaa, absorbs 699b1f0b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `assignment_coupling_controls` | Report delete through a change request mutation controls (5752ccb0) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after |
 | `assignment_coupling_controls` | MCP Task archive parity, live (94b3b6ea, 14d33463) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` in the step |
 | `live_gates` | List/point authorization parity (08f42f36) | loopback, name containing `test`, `contract` or `fixture` | - | a FRESH database: it is the first step and asserts equalities over counts |
 | `live_gates` | Project-bounded selector form, live (95572530) | loopback, name containing `test`, `contract` or `fixture` | - | - |
@@ -657,7 +672,6 @@ loosened to pass on a busy host; run it again when the host is quiet.
 | `live_gates` | Grant and credential requests file, decide, collect and revoke, live (785e1eed P1-B, P1-B-2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates` | Internal execution keys are never request fields, live (7c77fcf3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates` | Server-written Task columns are never request fields, live (c3880767) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Notification history and read state, live (b1e3b16d L2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates` | Approvals hub view, live (b1e3b16d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates` | Assignment grant expiry, live (785e1eed P2-B) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates` | Current authority preview against the live evaluator (P2-D) | `relayhall_p2d_test*` on 127.0.0.1 or localhost | `CI=true`, `P2D_COMPILED=1` | builds `backend/dist` in the step; `P2D_COMPILED=1` loads the compiled modules |
@@ -688,8 +702,8 @@ loosened to pass on a busy host; run it again when the host is quiet.
 | `live_gates` | Knowledge write door through the router and MCP, live (b796067e) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates` | Knowledge default search scope through the router and MCP, live (40e0e542) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates` | Shared-area writer list, live and mutation controls (549cc51f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Universal change requests: model, standing and decide, live (e97e65ea T1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Universal change requests: mutation controls (e97e65ea T1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_targets` | Universal change requests: model, standing and decide, live (e97e65ea T1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_targets` | Universal change requests: mutation controls (e97e65ea T1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates` | MCP action log through the router and MCP, live (ab8f78e9) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates` | MCP action log mutation controls (ab8f78e9) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates` | Plugin bridge board metrics: queue and throughput, live (e220be94) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
@@ -714,6 +728,7 @@ loosened to pass on a busy host; run it again when the host is quiet.
 | `live_gates` | Standalone Report atomic creation and sponsor authority (a79978ee) | exactly `relayhall_report_sponsor_test` on 127.0.0.1 | `CI=true` | - |
 | `feata_drills` | FEAT-A backend red proofs (7d38a6e0) | loopback, name containing `test`, `contract` or `fixture` | - | - |
 | `feata_drills` | FEAT-A MCP receipt and schema red proofs | none | - | - |
+| `scale_load` | Report list, search and count compile no JIT code (2086773) | loopback, or the CI service database | `CI=true` | a server built with JIT support (its vacuity control compiles on purpose) |
 | `scale_load` | Task read paths under load at estate scale (590e88cc) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | a FRESH database: the estate sizes are measured against an empty one |
 | `completion_reference_lifecycle` | Completion reference lifecycle storage regressions | 127.0.0.1, an explicit non-default high port, `mixed_cleanup_test_*`, user `fixture` (its entry guard) | `CI=true`, `NODE_OPTIONS=...`, `RELAYHALL_OWNED_FIXTURE=completion-reference` | its own `node:22.23.4-bookworm` container, pinned by digest, in CI (not reproduced locally) |
 
@@ -774,7 +789,6 @@ drills boot). Times are wall clock on a shared build host.
 | `scripts/group-owner-mutations.py` | green, 14 controls (about 5 minutes) | `drill_controls` |
 | `scripts/group-ownership-transfer-mutations.py` | green, 13 controls (about 2 minutes) | `drill_controls` |
 | `scripts/group-principal-mutations.py` | green, 57 controls (about 7 minutes) | `drill_controls` |
-| `scripts/notification-hub-mutations.py` | green (about 4 minutes) | `drill_controls` |
 | `scripts/non-uuid-path-id-mutations.py` | green, with `--live` (about 4 minutes) | `drill_controls` |
 | `backend/scripts/az-proj-mutation-drill.ts` | green, 18 mutations (about 1.5 minutes) | `drill_controls` |
 | `backend/scripts/mint-target-authorization-mutation-drill.ts` | green, 5 mutations and 1 compensated (about 1 minute) | `drill_controls` |
@@ -860,12 +874,19 @@ the full tier and one drill to `drill_controls`, each with its own step:
   routes; the owner queue equals the Account's own Action Center list and the
   caps are its caps; nothing is marked, decided or written over REST, MCP or
   the CLI; and the MCP tool and the CLI print what the service answered. It
-  asserts only on the principals and rows it creates.
-- `scripts/action-items-owner-mutations.py`: 14 controls, each turning its own
+  asserts only on the principals and rows it creates; where a check walks a
+  whole list, each Decision's point route is read from storage (a connector
+  hold's is `GET /connector-holds/{id}`, never the approval's), so a hold an
+  earlier step left in force reads the same as the suite's own hold, which is
+  listed to an administrator's and the owning person's login session only,
+  never to a bearer, and released at the end.
+- `scripts/action-items-owner-mutations.py`: 18 controls, each turning its own
   declared tests of that suite red by an assertion (the owning-Account
   resolution widened to a service Account, the read check taken from the
   person's reach, a title kept on an unreadable item, a Skill review shown
-  without the Skill read, a Decision's detail kept, a Project name without the
+  without the Skill read, a Decision's detail or approval kind kept, a
+  connector hold listed on a bearer's queue or to a session that does not open
+  it, a Project name without the
   Project read, a copied predicate drifting, the merged cap, the caller's seen
   mark replacing the person's, a seen mark written by the read, and the MCP
   and CLI kind filters and concealed lines). It starts every run on a fresh
@@ -904,6 +925,83 @@ one live suite and one drill, each born with its step:
   declared tests of that suite red by an assertion. `--describe` checks every
   anchor without a database. The S4 drill's own-work and protocol anchors now
   name G(Task) and the derived protocol (repaired by name).
+
+The Task authorization predicate's planner cost has one live suite (card
+9b761f09):
+
+- `src/__tests__/authorizationPlannerCostLive.test.ts`
+  (`npm run test:authorization-planner-cost`, step "Task authorization planner
+  cost at board size, live (9b761f09)" in `live_gates`): inside one
+  rolled-back transaction it seeds a board of at least 3304 Tasks and 563
+  principals, then as many Tasks again, then as many principals again, and
+  EXPLAINs the exact statement every point decision (`authorizedIds`,
+  `selectorCoveredIds`, `authorizedIdsByAction`) runs for a verifier Agent, an
+  implementer Agent, a connector and an Account, with JIT on at the server's
+  default thresholds. Every estimate stays under `jit_above_cost` and runs
+  without JIT; doubling the Tasks leaves it flat; doubling the principals grows
+  it at most linearly and keeps it under the threshold; a board list pays the
+  `verifier-agent` arm once; the arm still admits its own Task and no other.
+  It leaves no rows behind. Every bound is a planner estimate, never a timing,
+  so runner load does not move it; the list bound is taken against a control
+  from the same run (the same Agent's point read, one evaluation of the arm),
+  because one evaluation of the arm is costed against every principal already
+  on the database, and a database shared with earlier drills holds thousands.
+  Its backstop counts the overhead in full scans of the principals table on
+  the same step's statistics (at most 200), so it does not depend on the
+  database's size either.
+Owner ruling E492 (Budgets, slice H1: the core hold switch per connector)
+adds one live suite and one drill, each born with its step:
+
+- `src/__tests__/connectorHoldsLive.test.ts` (`npm run test:connector-holds`,
+  step "Connector holds, live (E492 H1)" in `live_gates`): migration 171, the
+  423 gate over REST and MCP for a held Connector and its Agent (Agent mints
+  refused, the allow-list, agents-only, expiry on the database clock, login
+  sessions and Account bearers never held, another Connector unaffected, a
+  concealed not-found unchanged, one hold read per request, fail open), batch
+  set (one Account, all or nothing), clear (the holder's own, reset or
+  budget-removed), the release with step-up and its window, the reads and their
+  audience, the MCP read equal to the REST read, the Action Center item and the
+  Timeline arm.
+- `scripts/connector-holds-mutations.py`: 29 controls, each withdrawing one
+  guard (the gate, the classifier and its census, the Agent-mint refusal, the
+  connector predicate, the human-session exemption, agents-only both ways,
+  expiry, the memo, fail open, the one-Account batch and the holder's reach,
+  the session-only set and release, the person-never-clears rule, the
+  holder-only clear and its reasons, the release step-up, standing and
+  audience, the release window both ways, the reads' audience, the Action
+  Center standing and owner-queue exclusion, the Timeline reader) in a private
+  copy of the tree; each must turn exactly its declared tests red by an
+  assertion, over the live suite and the classifier census
+  (`connectorHoldClassifier`). `--describe` checks every anchor without a
+  database.
+
+- `scripts/authorization-planner-cost-mutations.py` (step "Task authorization planner cost mutation controls (9b761f09)" in
+  `drill_controls`): five controls, each putting one cost regression back in a
+  private copy of the tree (the `verifier-agent` arm rendered per Task row, the
+  `id::text = ANY(text[])` candidate filter, an arm that admits any Task its
+  Agent is eligible on, a candidate filter that takes any letter case, an arm
+  carrying a one-time cost grown over the principals); each must turn exactly
+  its declared tests of that suite red by an assertion (the fifth also the JIT
+  tests, only when its own receipt shows a point estimate at the threshold), and a
+  run that measured nothing is INCONCLUSIVE (exit 3), never a MISS.
+  `--describe` checks every anchor without a database.
+
+Slice H2 (the per-Account hold Connector, `holds:write` and the reads a budget
+plugin needs) adds one live suite to the same step and one drill:
+
+- `src/__tests__/connectorHoldEnrolmentLive.test.ts` (in `npm run
+  test:connector-holds`, so in the step "Connector holds, live (E492 H1)"):
+  migration 173, holds:write carried alone and never on an Agent, the hold
+  Connector's fixed scopes and no Agent under it, enrolment and leaving (session
+  + step-up, viewers refused, one live enrolment, out of My connections), the
+  holder's set and clear on its own Account only, an Account demoted below a
+  write role refused all three, its exemption, REST only, the
+  reads (observations with durationMinutes, hourly rollups, release windows,
+  the batched read) narrowed to one Account, and the retention prune.
+- `scripts/connector-hold-enrolment-mutations.py` (step "Connector hold
+  enrolment mutation controls (E492 H2)" in `drill_controls`): 29 controls over
+  the live suite and the holds:write census (`holdsWriteScopeSurface`), each
+  red at exactly its declared tests by an assertion.
 
 Run a drill as its step does: from `backend/`, with `RELAYHALL_TEST_DB_URL` and
 the `DB_*` keys naming the same disposable database (`CI=true` only in CI);
@@ -1042,12 +1140,13 @@ the mocked suite now cost about two minutes.
 
 The private runner takes **four** jobs concurrently (the full-tier runner one at
 a time since 19 October 2026, for the race described below) and caps a job at 150
-minutes (raised from 75 on 11 Oct 2026, after the document-controls job, 63 minutes on an idle runner, was killed twice beside running lanes); the eight full-tier jobs other than completion-reference lifecycle declare `timeout-minutes: 150` to match;
-the completion-reference job declares a tighter 10-minute timeout. Measured at
+minutes (raised from 75 on 11 Oct 2026, after the document-controls job, 63 minutes on an idle runner, was killed twice beside running lanes); ten of the thirteen full-tier jobs declare `timeout-minutes: 150` to match;
+`live_gates` and `knowledge_console_controls` declare 120 and the
+completion-reference job declares a tighter 10-minute timeout. Measured at
 capacity 2 the host peaked at load 6.9 of 32 cores with 25 GB RAM and 22 GB disk
 free. Going higher needs a fresh measurement, and disk is the binding constraint
 rather than CPU: each concurrent job holds its own workspace volume — and the
-full tier now asks for nine workspaces and nine PostgreSQL containers rather than
+full tier now asks for thirteen workspaces and thirteen PostgreSQL containers rather than
 three.
 
 **The setup-node action-cache race.** The private full-tier

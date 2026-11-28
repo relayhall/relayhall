@@ -101,7 +101,7 @@ async function refuseSharedWriterGate(req: AuthRequest, res: Response, kind: Sha
   const body = (req.body ?? {}) as Record<string, unknown>;
   await auditService.record({
     action: SHARED_WRITER_AUDIT_ACTIONS[kind], actor: auditActorFromRequest(req), outcome: 'denied',
-    resourceType: SHARED_WRITER_AUDIT_RESOURCE_TYPE, resourceId: canonicalAccountId(body.accountId),
+    resourceType: SHARED_WRITER_AUDIT_RESOURCE_TYPE, resourceId: canonicalAccountId(body.groupId ?? body.accountId),
     metadata: { refusal: refusal.code, authMethod: req.authMethod ?? 'unknown', scope: SHARED_WRITER_SCOPE },
   }).catch(() => undefined);
   res.status(refusal.status).json({ success: false, error: 'Refused', code: refusal.code, message: refusal.message });
@@ -130,12 +130,13 @@ knowledgeSharedWritersRouter.get('/', async (req: AuthRequest, res: Response): P
       sendApiError(res, 404, 'SHARED_WRITER_SOURCE_NOT_FOUND', 'No such knowledge source');
       return;
     }
-    const { writers, youCanWrite } = await knowledgeSharedWriterService.list(source, knowledgeAccountPrincipalId(req));
+    const { writers, groupWriters, youCanWrite } = await knowledgeSharedWriterService.list(source, knowledgeAccountPrincipalId(req));
     res.json({
       success: true,
       source,
       scope: SHARED_WRITER_SCOPE,
       writers: administration ? writers : writers.map(({ accountId, label }) => ({ accountId, label })),
+      groupWriters: administration ? groupWriters : groupWriters.map(({ groupId, label }) => ({ groupId, label })),
       youCanWrite,
     });
   } catch (e) {
@@ -156,6 +157,7 @@ async function changeSharedWriters(req: AuthRequest, res: Response, kind: Shared
     const result = await knowledgeSharedWriterService.change(kind, {
       source: body.source,
       accountId: body.accountId,
+      ...(body.groupId !== undefined ? { groupId: body.groupId } : {}),
       reason: body.reason,
       ...(body.expiresAt !== undefined ? { expiresAt: body.expiresAt } : {}),
       stepUpToken: body.stepUpToken,

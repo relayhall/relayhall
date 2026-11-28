@@ -1,10 +1,17 @@
 import { authenticatedFetch } from '../../utils/auth';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useId, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { CheckCircle2, ChevronRight, Circle, Clock, RefreshCw, RotateCw } from 'lucide-react';
 import { Task, Subtask } from '../../types/task';
 import './ActiveWorkPreview.css';
 import { isIntentionalAbort } from '../../utils/fetchAbort';
+import { Button } from '../Button';
+import { useMyPrincipal } from '../../hooks/usePrincipals';
+import { agentWriteAge, useTaskAgentWrites, type TaskAgentWrite } from '../../hooks/useTaskAgentWrites';
+import { TaskAgentWriteLine } from '../tasks/TaskAgentWriteLine';
+
+/** Tasks listed before "Show N more" (E828): 31 in progress made the home page very long. */
+export const ACTIVE_WORK_VISIBLE = 8;
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -36,6 +43,28 @@ const getPriorityColor = (priority: string): string => {
   }
 };
 
+/** The divider between the Tasks an agent wrote to in the last nine minutes and the rest. */
+export const AGENT_WRITE_DIVIDER = 'No agent write in the last 9 minutes';
+
+/**
+ * Freshest agent write first (contract v2). A Task whose newest write is
+ * under nine minutes old leads, newest first; then the rest of what the read
+ * answered (older writes newest first, then none recorded); then any Task the
+ * read said nothing about, in the server's order. `dividerAt` is where the
+ * nine-minute divider goes: before the first Task the read answered that is
+ * not fresh, and nowhere when the read answered nothing.
+ */
+export function orderByAgentWrite(tasks: Task[], writes: Map<string, TaskAgentWrite>, now = performance.now()): { ordered: Task[]; dividerAt: number | null } {
+  const rank = (write: TaskAgentWrite | undefined) => (!write ? 3 : write.state === 'active' ? 0 : write.state === 'stale' ? 1 : 2);
+  const ordered = tasks.map((task, index) => ({ task, index, write: writes.get(task.id.toLowerCase()) }))
+    .sort((a, b) => rank(a.write) - rank(b.write)
+      || ((a.write ? agentWriteAge(a.write, now) : null) ?? 0) - ((b.write ? agentWriteAge(b.write, now) : null) ?? 0)
+      || a.index - b.index);
+  const answered = ordered.filter(row => row.write).length;
+  const firstQuiet = ordered.findIndex(row => row.write && row.write.state !== 'active');
+  return { ordered: ordered.map(row => row.task), dividerAt: answered > 0 && firstQuiet >= 0 ? firstQuiet : null };
+}
+
 const getSubtaskProgress = (subtasks: Subtask[]): { completed: number; total: number } => {
   if (!subtasks || subtasks.length === 0) return { completed: 0, total: 0 };
   const completed = subtasks.filter(s => s.status === 'completed' || s.completed).length;
@@ -45,6 +74,11 @@ const getSubtaskProgress = (subtasks: Subtask[]): { completed: number; total: nu
 export const ActiveWorkPreview: React.FC = () => {
   const [inProgressTasks, setInProgressTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
+  const [expanded, setExpanded] = useState(false);
+  const listId = useId();
+  const { me } = useMyPrincipal();
+  const writes = useTaskAgentWrites(inProgressTasks.map(task => task.id), me?.id ?? null);
+  const { ordered, dividerAt } = useMemo(() => orderByAgentWrite(inProgressTasks, writes), [inProgressTasks, writes]);
 
   useEffect(() => {
     fetchInProgressTasks();
@@ -118,6 +152,8 @@ export const ActiveWorkPreview: React.FC = () => {
     );
   }
 
+  const hiddenCount = Math.max(0, inProgressTasks.length - ACTIVE_WORK_VISIBLE);
+
   return (
     <div className="active-work-preview active-work-preview-active">
       <div className="active-work-preview-gradient" />
@@ -129,15 +165,21 @@ export const ActiveWorkPreview: React.FC = () => {
       </div>
 
       <div className="active-work-preview-content">
-        <div className="active-work-task-list">
-          {inProgressTasks.map(task => {
+        <div className="active-work-task-list" id={listId}>
+          {(expanded ? ordered : ordered.slice(0, ACTIVE_WORK_VISIBLE)).map((task, position) => {
             const progress = getSubtaskProgress(task.subtasks);
             const progressPct = progress.total > 0
               ? Math.round((progress.completed / progress.total) * 100)
               : 0;
 
             return (
-              <div key={task.id} className="active-work-task-item">
+              <React.Fragment key={task.id}>
+              {position === dividerAt ? (
+                <div className="active-work-agent-divider" role="separator" aria-label={AGENT_WRITE_DIVIDER}>
+                  <span aria-hidden="true">{AGENT_WRITE_DIVIDER}</span>
+                </div>
+              ) : null}
+              <div className="active-work-task-item">
                 <div className="active-work-task-item-header">
                   <h3 className="active-work-task-item-title">{task.title}</h3>
                   <span
@@ -147,6 +189,8 @@ export const ActiveWorkPreview: React.FC = () => {
                     {task.priority}
                   </span>
                 </div>
+
+                <TaskAgentWriteLine write={writes.get(task.id.toLowerCase())} focusableTime />
 
                 <div className="active-work-task-item-meta">
                   {task.project && (
@@ -197,9 +241,22 @@ export const ActiveWorkPreview: React.FC = () => {
                   </div>
                 )}
               </div>
+              </React.Fragment>
             );
           })}
         </div>
+        {hiddenCount > 0 && (
+          <Button
+            variant="secondary"
+            size="compact"
+            className="active-work-show-toggle"
+            onClick={() => setExpanded(open => !open)}
+            ariaExpanded={expanded}
+            ariaControls={listId}
+          >
+            {expanded ? 'Show fewer' : `Show ${hiddenCount} more`}
+          </Button>
+        )}
       </div>
 
       <Link to="/tasks" className="active-work-preview-cta">

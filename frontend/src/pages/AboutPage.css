@@ -120,6 +120,23 @@
   border-top: 1px solid var(--border-subtle);
 }
 
+/* E803: rendered Markdown keeps its list indent; the global reset zeroes
+   list padding, which put the markers on the section's left edge. */
+.about-page__markdown p,
+.about-page__markdown ul,
+.about-page__markdown ol {
+  margin: 0 0 var(--space-3);
+}
+
+.about-page__markdown ul,
+.about-page__markdown ol {
+  padding-left: var(--space-6);
+}
+
+.about-page__markdown li {
+  margin: var(--space-1) 0;
+}
+
 .about-page__error,
 .about-page__notice,
 .about-page__loading {

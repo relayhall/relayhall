@@ -60,7 +60,18 @@ export class KnowledgeFixtureSource {
    * end. The default preserves the single-fixture behaviour candidate A's
    * suite depends on.
    */
-  constructor(private readonly commonName = 'kw1-knowledge-fixture') {}
+  constructor(
+    private readonly commonName = 'kw1-knowledge-fixture',
+    /**
+     * D1-d: what the fixture serves. `certificate` replaces the minted one (a
+     * certificate another certificate issued, or an expired one); `dnsNames`
+     * replaces the minted names (an undotted compose service name).
+     */
+    private readonly serve: { certificate?: SelfSignedCertificate; dnsNames?: string[] } = {},
+  ) {}
+
+  /** TCP connections the fixture accepted, refused handshakes included: "nothing was dialed" is zero. */
+  connections = 0;
 
   private server: https.Server | null = null;
 
@@ -101,9 +112,9 @@ export class KnowledgeFixtureSource {
    */
   async start(host = '127.0.0.1', bindAddress = '0.0.0.0'): Promise<void> {
     this.host = host;
-    this.certificate = generateSelfSignedCertificate({
+    this.certificate = this.serve.certificate ?? generateSelfSignedCertificate({
       commonName: this.commonName,
-      dnsNames: ['localhost', 'kw1-fixture.invalid', 'rebind.example.invalid'],
+      dnsNames: this.serve.dnsNames ?? ['localhost', 'kw1-fixture.invalid', 'rebind.example.invalid'],
       ipAddresses: [...new Set(['127.0.0.1', host])],
     });
     this.server = https.createServer(
@@ -145,6 +156,7 @@ export class KnowledgeFixtureSource {
         });
       },
     );
+    this.server.on('connection', () => { this.connections += 1; });
     await new Promise<void>((resolve) => {
       this.server!.listen(0, bindAddress, () => {
         this.port = (this.server!.address() as AddressInfo).port;
@@ -160,6 +172,7 @@ export class KnowledgeFixtureSource {
   }
 
   reset(): void {
+    this.connections = 0;
     this.requests.length = 0;
     this.channelRefusals.length = 0;
     this.behaviour = { status: 200, body: '{"results":[]}' };

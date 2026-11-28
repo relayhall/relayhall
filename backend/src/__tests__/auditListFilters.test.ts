@@ -56,7 +56,7 @@ describe('GET /audit narrowing, as SQL', () => {
   it('matches an action PREFIX with left(), never with LIKE', async () => {
     await service.list({ limit: 10, actionPrefix: 'credential.' });
     const { sql, params } = lastStatement();
-    expect(sql).toContain('left(action, length($1)) = $1');
+    expect(sql).toContain('left(ae.action, length($1)) = $1');
     expect(params[0]).toBe('credential.');
     expect(sql).not.toMatch(/\bLIKE\b/i);
     expect(sql).not.toMatch(/\bSIMILAR TO\b/i);
@@ -124,7 +124,7 @@ describe('GET /audit narrowing, as SQL', () => {
       'zzresourceid',
       26,
     ]);
-    expect(sql).toContain('ORDER BY occurred_at DESC, id DESC');
+    expect(sql).toContain('ORDER BY ae.occurred_at DESC, ae.id DESC');
   });
 
   it('never interpolates a caller value into the statement text', async () => {

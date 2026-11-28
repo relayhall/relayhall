@@ -18,6 +18,7 @@ import http from 'http';
 import { authMiddleware, type AuthRequest } from './auth';
 import { activePluginAccount } from '../services/PluginAccountScope';
 import { isPluginV1, pluginAccountCan, pluginAccountHasExplicitGrant, matchingPluginRule } from '../services/PluginHostContract';
+import { pluginAccessEntriesFor } from '../services/PluginAccessEntries';
 import { actorFromRequest } from './sharedAuthorization';
 import { authorizationRepository } from '../services/AuthorizationRepository';
 import { isValidTaskId } from '../utils/taskIds';
@@ -260,9 +261,12 @@ export function createPluginProxy(pluginLoader: PluginLoader) {
         const capability = rule?.capability ?? 'view';
         // A write needs the explicit per-Account grant; the deployment view
         // default admits reads only, whatever the selected rule is labelled.
+        // File or table (change-request design section 3): a row bites here, at
+        // the next request, with no restart (section 7.2).
+        const entries = await pluginAccessEntriesFor(plugin!.config,account,capability);
         const granted = scope === 'services:write'
-          ? pluginAccountHasExplicitGrant(plugin!.config,account,capability)
-          : pluginAccountCan(plugin!.config,account,capability);
+          ? pluginAccountHasExplicitGrant(plugin!.config,account,capability,entries)
+          : pluginAccountCan(plugin!.config,account,capability,entries);
         if (!rule || !granted) {
           res.status(404).json({code:'PLUGIN_NOT_FOUND'}); return;
         }

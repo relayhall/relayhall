@@ -202,9 +202,90 @@ describe('TaskManagerDB.bulkArchiveCompleted (E3)', () => {
   });
 });
 
+describe('TaskManagerDB.bulkArchiveReadBack (card 2bc7b303, E537)', () => {
+  const { taskManagerDB } = jest.requireActual('../services/TaskManagerDB');
+  const STARTED = new Date('2026-11-21T10:00:00.000Z');
+  const AFTER = new Date('2026-11-21T10:00:01.000Z');
+  const BEFORE_ACT = new Date('2026-11-21T09:00:00.000Z');
+
+  afterEach(() => {
+    poolQuery.mockReset();
+    poolQuery.mockImplementation(async () => ({ rows: [] }));
+    priorStatusSpy.mockReset();
+    priorStatusSpy.mockImplementation(async () => null);
+  });
+
+  const before = new Map([
+    [ID_A, { status: 'completed', phaseId: 'phase-1' }],
+    [ID_B, { status: 'in-progress', phaseId: null }],
+    [ID_C, { status: 'archived', phaseId: 'phase-1' }],
+  ]);
+
+  test('a clean run reports zero drift, and NOT_FOUND rows are never read back', async () => {
+    poolQuery.mockImplementationOnce(async () => ({ rows: [
+      { id: ID_A, status: 'archived', phase_id: 'phase-1', updated_at: AFTER },
+      { id: ID_B, status: 'in-progress', phase_id: null, updated_at: BEFORE_ACT },
+      { id: ID_C, status: 'archived', phase_id: 'phase-1', updated_at: BEFORE_ACT },
+    ] }));
+    priorStatusSpy.mockResolvedValue('completed');
+    const readBack = await taskManagerDB.bulkArchiveReadBack([
+      { id: ID_A, archived: true, code: 'ARCHIVED' },
+      { id: ID_B, archived: false, code: 'NOT_COMPLETED' },
+      { id: ID_C, archived: true, code: 'ALREADY_ARCHIVED' },
+      { id: ID_D, archived: false, code: 'NOT_FOUND' },
+    ], before, STARTED);
+    expect(readBack).toEqual({ checked: 3, clean: true, drift: [] });
+    expect(poolQuery.mock.calls[0][1]).toEqual([[ID_A, ID_B, ID_C]]);
+    expect(priorStatusSpy).toHaveBeenCalledTimes(1);
+    expect(priorStatusSpy).toHaveBeenCalledWith(ID_A);
+  });
+
+  test('a dirty run reports each expected-versus-actual difference', async () => {
+    poolQuery.mockImplementationOnce(async () => ({ rows: [
+      { id: ID_A, status: 'completed', phase_id: 'phase-2', updated_at: BEFORE_ACT },
+      { id: ID_B, status: 'todo', phase_id: null, updated_at: BEFORE_ACT },
+    ] }));
+    priorStatusSpy.mockResolvedValue(null);
+    const readBack = await taskManagerDB.bulkArchiveReadBack([
+      { id: ID_A, archived: true, code: 'ARCHIVED' },
+      { id: ID_B, archived: false, code: 'NOT_COMPLETED' },
+      { id: ID_C, archived: true, code: 'ARCHIVED', carried: true },
+    ], before, STARTED);
+    expect(readBack.clean).toBe(false);
+    expect(readBack.checked).toBe(3);
+    expect(readBack.drift).toEqual([
+      { id: ID_A, field: 'status', expected: 'archived', actual: 'completed' },
+      { id: ID_A, field: 'phaseId', expected: 'phase-1', actual: 'phase-2' },
+      { id: ID_A, field: 'updatedAt', expected: `>= ${STARTED.toISOString()}`, actual: BEFORE_ACT.toISOString() },
+      { id: ID_A, field: 'history', expected: 'status archived', actual: 'no archive history row' },
+      { id: ID_B, field: 'status', expected: 'in-progress', actual: 'todo' },
+      { id: ID_C, field: 'status', expected: 'archived', actual: 'missing' },
+    ]);
+  });
+});
+
+describe('the bulk archive is a RESUMABLE retry operation (card 2bc7b303, E960 item 3)', () => {
+  const { RESUMABLE_OPERATIONS, IDEMPOTENT_OPERATIONS } = jest.requireActual('../middleware/idempotency');
+  const resumes = RESUMABLE_OPERATIONS['task.bulk.archive'] as (body: string) => boolean;
+
+  test('declared credential-scoped with return replay, and resumable', () => {
+    expect(IDEMPOTENT_OPERATIONS['task.bulk.archive']).toEqual({ scope: 'credential', replay: 'return' });
+    expect(Object.keys(RESUMABLE_OPERATIONS)).toEqual(['task.bulk.archive']);
+  });
+
+  test('an answer with a Task not archived resumes; a complete or unreadable one replays', () => {
+    expect(resumes(JSON.stringify({ results: [{ id: ID_A, archived: true }, { id: ID_B, archived: false, code: 'ERROR' }] }))).toBe(true);
+    expect(resumes(JSON.stringify({ results: [{ id: ID_A, archived: true }, null] }))).toBe(true);
+    expect(resumes(JSON.stringify({ results: [{ id: ID_A, archived: true, code: 'ARCHIVED' }] }))).toBe(false);
+    expect(resumes(JSON.stringify({ success: false }))).toBe(false);
+    expect(resumes('not json')).toBe(false);
+  });
+});
+
 describe('route contracts (production tasks router over HTTP)', () => {
   let server: http.Server;
   let base: string;
+  let storedAnswer: string | undefined;
   const manager = {
     queryTaskIds: jest.fn(async () => [ID_A, ID_B]),
     bulkArchiveCompleted: jest.fn(async () => ({
@@ -215,6 +296,8 @@ describe('route contracts (production tasks router over HTTP)', () => {
     unarchiveTask: jest.fn(async () => ({
       success: true, task: { id: ID_A, status: 'review' }, restoredTo: 'review', derivedFrom: 'history',
     })),
+    bulkArchiveSnapshot: jest.fn(async () => new Map()),
+    bulkArchiveReadBack: jest.fn(async () => ({ checked: 0, clean: true, drift: [] })),
   };
 
   beforeAll(async () => {
@@ -235,6 +318,12 @@ describe('route contracts (production tasks router over HTTP)', () => {
         authorizePoint: jest.fn(async () => ({ allowed: true, exists: true })),
       },
     }));
+    // The resumed stored answer the middleware would hand the route (card
+    // 2bc7b303); the middleware's own resume is measured live.
+    jest.doMock('../middleware/idempotency', () => ({
+      ...(jest.requireActual('../middleware/idempotency') as Record<string, unknown>),
+      resumedAnswer: () => storedAnswer,
+    }));
     jest.doMock('../services/TaskManagerDB', () => ({
       ...(jest.requireActual('../services/TaskManagerDB') as Record<string, unknown>),
       taskManagerDB: manager,
@@ -254,7 +343,7 @@ describe('route contracts (production tasks router over HTTP)', () => {
   });
 
   afterAll(() => new Promise<void>(resolve => server.close(() => resolve())));
-  afterEach(() => jest.clearAllMocks());
+  afterEach(() => { jest.clearAllMocks(); storedAnswer = undefined; });
 
   const request = async (method: string, path: string, body?: unknown) => {
     const response = await fetch(`${base}${path}`, {
@@ -307,6 +396,38 @@ describe('route contracts (production tasks router over HTTP)', () => {
     expect(json.results).toEqual([{ id: ID_A, archived: true, code: 'ARCHIVED' }]);
     expect(json.archivedCount).toBe(1);
     expect(manager.bulkArchiveCompleted).toHaveBeenCalledWith([ID_A], { reason: 'sweep' }, expect.anything());
+    expect(json.readBack).toEqual({ checked: 0, clean: true, drift: [] });
+    expect(json.retry).toBeUndefined();
+  });
+
+  test('a resumed retry carries the archived Tasks and sends only the rest to the archive', async () => {
+    storedAnswer = JSON.stringify({ success: true, results: [
+      { id: ID_A, archived: true, code: 'ARCHIVED' },
+      { id: ID_B, archived: false, code: 'ERROR', errorId: 'x' },
+      { id: ID_C, archived: true, code: 'ALREADY_ARCHIVED' },
+    ] });
+    manager.bulkArchiveCompleted.mockResolvedValueOnce({
+      results: [{ id: ID_B, archived: true, code: 'ARCHIVED' }], archivedCount: 1, failedCount: 0,
+    });
+    const { status, json } = await request('POST', '/tasks/bulk-archive', { taskIds: [ID_A, ID_B, ID_C] });
+    expect(status).toBe(200);
+    expect(manager.bulkArchiveCompleted).toHaveBeenCalledWith([ID_B], { reason: undefined }, expect.anything());
+    expect(manager.bulkArchiveSnapshot).toHaveBeenCalledWith([ID_A, ID_B, ID_C]);
+    expect(json.results).toEqual([
+      { id: ID_A, archived: true, code: 'ARCHIVED', carried: true },
+      { id: ID_B, archived: true, code: 'ARCHIVED' },
+      { id: ID_C, archived: true, code: 'ALREADY_ARCHIVED', carried: true },
+    ]);
+    expect(json.retry).toEqual({ resumed: true, carried: 2 });
+    expect(json.archivedCount).toBe(3);
+  });
+
+  test('a read-back that cannot run is reported, never a 500 that would lose the per-Task results', async () => {
+    manager.bulkArchiveReadBack.mockRejectedValueOnce(new Error('read-back down'));
+    const { status, json } = await request('POST', '/tasks/bulk-archive', { taskIds: [ID_A] });
+    expect(status).toBe(200);
+    expect(json.results).toEqual([{ id: ID_A, archived: true, code: 'ARCHIVED' }]);
+    expect(json.readBack).toEqual({ checked: 0, clean: false, drift: [], unavailable: true, errorId: expect.any(String) });
   });
 
   test('POST /tasks/:id/unarchive returns restoredTo/derivedFrom on success', async () => {

@@ -61,6 +61,7 @@ import { logCaughtFailure } from '../utils/secretSafeLog';
 import { RequestFaultError } from '../utils/httpErrors';
 import { scopesSatisfy } from '../utils/scopeMap';
 import { DEFAULT_VERIFIER_POINT_REFUSED } from '../middleware/sharedAuthorization';
+import { objectRoleService } from '../services/ObjectRoleService';
 
 export type DefaultVerifierTarget = 'project' | 'phase';
 
@@ -188,7 +189,23 @@ export async function setDefaultVerifierWithin(client: PoolClient, target: Defau
   // 4. The standing (before the revision, so a refusal never discloses state).
   // A request the point stage refused reaches here only to be refused by
   // name (card 5216d735, owner ruling E311): it never has standing.
-  const standing = standingOf(input.facts, { id: row.owner_principal_id ? String(row.owner_principal_id) : null, kind: row.owner_kind ?? null });
+  let standing = standingOf(input.facts, { id: row.owner_principal_id ? String(row.owner_principal_id) : null, kind: row.owner_kind ?? null });
+  if (!standing && input.refusedByPoint !== true) {
+    const delegated = await objectRoleService.hasDelegatedAdminInTx(
+      client,
+      {
+        principalId: input.facts.principalId,
+        authMethod: input.facts.authMethod as AuthRequest['authMethod'],
+        sessionId: input.facts.sessionId,
+        sessionRole: input.facts.sessionRole,
+        scopes: input.facts.scopes ? [...input.facts.scopes] : null,
+        handle: input.facts.handle ?? input.audit.handle,
+      },
+      target,
+      id,
+    );
+    if (delegated) standing = 'owner';
+  }
   if (!standing || input.refusedByPoint === true) {
     throw new DefaultVerifierRefusal(403, DEFAULT_VERIFIER_REQUIRES_OWNER,
       row.owner_kind === 'group'

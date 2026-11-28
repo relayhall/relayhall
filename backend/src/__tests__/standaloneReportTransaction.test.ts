@@ -1,7 +1,9 @@
 import express from 'express';
 jest.mock('../db/connection', () => ({ pool: { connect: jest.fn(), query: jest.fn() } }));
 jest.mock('../services/FeedEventService', () => ({ feedEventService: { emit: jest.fn(async()=>undefined) } }));
-jest.mock('../services/GrantService', () => { const actual=jest.requireActual('../services/GrantService'); return {...actual,grantService:{...actual.grantService,createForReportCreator:jest.fn()}}; });
+// GrantService is the real module with ONE method spied (beforeEach): a spread copy of the instance dropped its
+// class methods (activeGrantCondition), which the link door's read-standing check builds its SQL with
+// (E767 re-check c925f587 B2: that check now runs before any Task lock).
 import { pool } from '../db/connection';
 import { grantService } from '../services/GrantService';
 import reportsRoutes from '../routes/reports';
@@ -30,13 +32,17 @@ async function query(sql:string,params:any[]=[]):Promise<any>{
  if(sql.includes('INSERT INTO reports')){state.report={id:R,title:params[0],content:params[1],content_hash:params[2],summary:params[3],tags:params[4],project_id:params[5],task_ids:params[6],author:params[7],author_actor_id:params[8],author_principal_id:params[9],origin:params[10],visibility:params[11]};return {rows:[state.report]};}
  if(sql.includes('FROM reports r')&&sql.includes('WHERE r.id = $1'))return {rows:state.report?[state.report]:[]};
  if(sql.startsWith('SET LOCAL'))return {rows:[]};
+ // E767 re-check c925f587 B2: the door reads Task standing (an authorized-ids read over tasks) before any lock.
+ // A foreign Task is not readable here: no rows. The old door turned ANY error from its Task lock, this mock's
+ // "Unexpected mock query" included, into the refusal; it no longer masks errors, so the mock answers the read.
+ if(/\bFROM tasks\b/.test(sql))return {rows:[]};
  throw Error('Unexpected mock query');
 }
 beforeEach(()=>{
  jest.clearAllMocks();state={report:null,grants:[],receipt:null};snapshot=undefined;events=[];fail='';
  actor={principal:{id:P,handle:'creator'},userId:'creator',authMethod:'session',authorizationActor:{principalId:P,handle:'creator',role:'user',authenticated:true,scopes:['reports:write']}};
  (pool.query as jest.Mock).mockImplementation(query);(pool.connect as jest.Mock).mockResolvedValue({query,release:jest.fn()});
- (grantService.createForReportCreator as jest.Mock).mockImplementation(async(_c,id,who,audit)=>{expect(id).toBe(R);expect(who.principalId).toBe(P);expect(audit.principalId).toBe(P);state.grants.push('read','write');if(fail==='grant')throw Error('grant failed');});
+ (jest.spyOn(grantService,'createForReportCreator') as unknown as jest.Mock).mockImplementation(async(_c,id,who,audit)=>{expect(id).toBe(R);expect(who.principalId).toBe(P);expect(audit.principalId).toBe(P);state.grants.push('read','write');if(fail==='grant')throw Error('grant failed');});
  (feedEventService.emit as jest.Mock).mockImplementation(async()=>{if(fail==='feed')throw Error('feed failed');});
 });
 async function server(run:(base:string)=>Promise<void>,custom=false){
@@ -60,7 +66,10 @@ test('response loss followed by exact replay returns stored result without regen
 test('changed input under same key does not execute creation policy',async()=>{await server(async base=>{await(await post(base)).text();const res=await post(base,{title:'Other',content:'body'});expect(res.status).toBe(409);expect(grantService.createForReportCreator).toHaveBeenCalledTimes(1);});});
 test('unkeyed canonical human creation remains atomic without an invented retry record',async()=>{await server(async base=>{const res=await post(base,undefined,null);expect(res.status).toBe(201);await res.text();expect(state.report.author_principal_id).toBe(P);expect(state.receipt).toBeNull();expect(events).toContain('COMMIT');});});
 test.each(['task-report','task-stream','native-execution','native-review'])('%s origin cannot receive standalone grants',async origin=>{await server(async base=>{const res=await post(base,undefined,key,origin);expect(res.status).toBe(400);await res.text();expect(state.report).toBeNull();expect(grantService.createForReportCreator).not.toHaveBeenCalled();});});
-test('caller labels and foreign task association cannot choose the grant recipient',async()=>{await server(async base=>{const res=await post(base,{title:'T',content:'C',author:'foreign',task_ids:['cccccccc-2222-4333-8444-555555555555']});expect(res.status).toBe(201);await res.text();expect((grantService.createForReportCreator as jest.Mock).mock.calls[0][2].principalId).toBe(P);expect(state.report.author_principal_id).toBe(P);});});
+test('caller labels cannot choose the grant recipient',async()=>{await server(async base=>{const res=await post(base,{title:'T',content:'C',author:'foreign'});expect(res.status).toBe(201);await res.text();expect((grantService.createForReportCreator as jest.Mock).mock.calls[0][2].principalId).toBe(P);expect(state.report.author_principal_id).toBe(P);});});
+// Card f3322b25 (E767, design section 2.1 W4): a foreign Task association needs the link door's standing on that Task;
+// without it the whole create is refused with one code, before any Report, grant or receipt exists.
+test('E767 W4 a foreign task association without link standing is refused whole and chooses nothing',async()=>{await server(async base=>{const res=await post(base,{title:'T',content:'C',author:'foreign',task_ids:['cccccccc-2222-4333-8444-555555555555']});expect(res.status).toBe(409);expect(await res.text()).toContain('TASK_REPORT_LINK_ROUTE_REQUIRED');expect(state.report).toBeNull();expect(grantService.createForReportCreator).not.toHaveBeenCalled();});});
 test('forged canonical author is not passed into the creation policy',async()=>{await server(async base=>{const res=await post(base,{title:'T',content:'C',author_actor_id:'foreign'});expect(res.status).toBe(400);await res.text();expect(grantService.createForReportCreator).not.toHaveBeenCalled();});});
 
 test('other creation callers retain repeatable-read by default',async()=>{

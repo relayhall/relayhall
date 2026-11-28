@@ -1,15 +1,18 @@
 import React from 'react';
+import { Link } from 'react-router-dom';
 import { Project } from '../../types/project';
 import { Bot, Clock, Eye, ListTodo } from 'lucide-react';
 import './ProjectCard.css';
 
 interface ProjectCardProps {
   project: Project;
+  /** The Project's own page: the card's name is a real link to it. */
+  to: string;
   onClick: () => void;
   onViewTasks?: (projectName: string) => void;
 }
 
-export const ProjectCard: React.FC<ProjectCardProps> = ({ project, onClick, onViewTasks }) => {
+export const ProjectCard: React.FC<ProjectCardProps> = ({ project, to, onClick, onViewTasks }) => {
   const stats = project.stats;
 
   // Get time ago for last activity
@@ -48,7 +51,7 @@ export const ProjectCard: React.FC<ProjectCardProps> = ({ project, onClick, onVi
       <div className="project-card-header">
         <h2 className="project-card-name">
           {project.is_hidden && <span className="project-card-lock"title="Secret project"></span>}
-          {project.name}
+          <Link to={to} className="project-card-name-link" onClick={(e) => e.stopPropagation()}>{project.name}</Link>
         </h2>
         <span className={`project-card-status ${getStatusColor(project.status)}`}>
           {project.status}

@@ -39,6 +39,78 @@ import { KnowledgeFilter, knowledgeFilterHash, validKnowledgeFilter, OPAQUE_COMP
 
 export const KNOWLEDGE_HANDLE_VERSION = 1;
 
+/**
+ * The token domains besides a handle: a get continuation, a note neighbourhood
+ * page cursor (D-3), a note's outgoing links page cursor (knowledge views
+ * design v5 section 2.3, slice S2), a note list page cursor (slice S4) and a
+ * note's backlinks page cursor (backlinks and graph design v1 section 3.4,
+ * slice G3).
+ */
+export type KnowledgeTokenDomain = 'continuation' | 'neighbourhood' | 'links' | 'list' | 'backlinks';
+/** The native store's neighbourhood cursor: the last released node's depth and note ref (RelayBrain neighbourhood.py). */
+export const NEIGHBOURHOOD_CURSOR_PATTERN = /^[12]:note\/[0-9a-f]{32}$/;
+/**
+ * Any source page cursor the core seals (knowledge views design v5 section 2.2,
+ * amendment v6 item b): OPAQUE to the core, printable ASCII without a space,
+ * at most 1024 characters. It is sealed and bound to its start handle, so it
+ * never leaves the deployment raw and continues nothing but that note's read.
+ */
+export const SOURCE_CURSOR_PATTERN = /^[\x21-\x7e]{1,1024}$/;
+/**
+ * The note list's source cursor (knowledge views design v5 sections 2.2 and 12,
+ * slice S4): OPAQUE to the core like every source cursor, printable ASCII
+ * (the space included: RelayBrain's list cursor names the last considered
+ * candidate's order key, a title among them), at most 2048 characters, the
+ * longest cursor RelayBrain's list read accepts back. Sealed in domain 'list'
+ * and bound to its source, descriptor version, filter, narrowing and caller.
+ */
+export const LIST_CURSOR_PATTERN = /^[\x20-\x7e]{1,2048}$/;
+/** A list cursor's binding: sha-256 hex over the caller and the list's own narrowing (KnowledgeNotesListExecutor). */
+const LIST_BINDING_PATTERN = /^[0-9a-f]{64}$/;
+/**
+ * The backlinks read's source cursor (backlinks and graph design v1 section
+ * 3.3): the last CONSIDERED candidate source, OPAQUE to the core; printable
+ * ASCII (the space included, as the list's), at most 2048 characters. Sealed in
+ * domain 'backlinks' and bound to its start handle (source, descriptor version,
+ * compartment, ref, filter) and to the caller (KnowledgeBacklinksExecutor).
+ */
+export const BACKLINKS_CURSOR_PATTERN = LIST_CURSOR_PATTERN;
+
+/**
+ * The page counter of a sealed page cursor (stable note id design v2 Q4 D, with
+ * check notes R1 and R2, slice N1). Every cursor in the domains 'neighbourhood',
+ * 'links', 'list' and 'backlinks' carries `p`, the index of the page it reads
+ * (the first page, read without a cursor, is page 0). A cursor whose page is
+ * at or past this cap is refused with the named `cursor_limit`, alike for every
+ * note and every caller, so a source that keeps handing out cursors stops at a
+ * bound on every plane. A cursor without `p` (minted before this slice, or by
+ * an older core across a rollback) counts as page 0: only a cursor this core
+ * sealed can lack it, and the count is bounded from there on.
+ *
+ * The number is UNMEASURED: it must sit above the longest real list (a hub's
+ * backlinks, a large note list), which was not read for this slice. Starting
+ * value from the design: 1000 pages.
+ */
+export const KNOWLEDGE_CURSOR_PAGE_CAP = 1000;
+/** The page domains that carry a page counter. */
+export type KnowledgePageDomain = 'neighbourhood' | 'links' | 'list' | 'backlinks';
+const PAGE_DOMAINS: ReadonlySet<string> = new Set(['neighbourhood', 'links', 'list', 'backlinks']);
+
+/** The page a sealed cursor reads: its counter, or 0 when it carries none (R1). */
+export function knowledgeCursorPage(cursor: KnowledgeHandlePayload | undefined): number {
+  return cursor?.p ?? 0;
+}
+
+/** Whether a cursor's page is past the cap (Q4 D): the read is refused as `cursor_limit` before anything is dialled. */
+export function knowledgeCursorPastCap(cursor: KnowledgeHandlePayload | undefined): boolean {
+  return cursor !== undefined && knowledgeCursorPage(cursor) >= KNOWLEDGE_CURSOR_PAGE_CAP;
+}
+
+/** The counter of the next cursor: one past the page just read. */
+export function knowledgeNextCursorPage(cursor: KnowledgeHandlePayload | undefined): number {
+  return knowledgeCursorPage(cursor) + 1;
+}
+
 export class KnowledgeHandleError extends Error {
   constructor(public readonly code: string, message: string) {
     super(message);
@@ -61,9 +133,24 @@ export interface KnowledgeHandlePayload {
   iat: number;
   f?: KnowledgeFilter;
   fh?: string;
-  domain?: 'continuation';
+  domain?: KnowledgeTokenDomain;
   h?: string;
   next?: number;
+  /** Domains 'neighbourhood', 'links', 'list' and 'backlinks' only: the source's page cursor (notes design v1.2 §6), sealed so no raw ref leaves. */
+  a?: string;
+  /**
+   * Domain 'list': the binding of the list cursor, sha-256 hex over the
+   * caller and the list's narrowing (compartment, category, type, order). A
+   * list cursor addresses no note, so its `c` and `r` are empty.
+   * Domain 'backlinks': sha-256 hex over the caller the cursor was minted for.
+   */
+  b?: string;
+  /**
+   * Domains 'neighbourhood', 'links', 'list' and 'backlinks' (slice N1): the
+   * index of the page this cursor reads, a safe integer of at least 1. Absent
+   * on a cursor sealed before slice N1, which then counts as page 0.
+   */
+  p?: number;
 }
 
 interface HandleKeyset {
@@ -129,6 +216,18 @@ function keyset(): HandleKeyset {
   return cached;
 }
 
+/**
+ * The ACTIVE handle key, for one use only: the input keying material of the
+ * note id key (KnowledgeNoteId, stable note id design v2 section 3), which
+ * HKDF derives from it under its own label. It never keys anything else
+ * outside this module. The same Buffer is returned until the keyset cache is
+ * dropped, so the derivation runs once per keyset load.
+ */
+export function activeKnowledgeHandleKey(): Buffer {
+  const { keys, activeKeyId } = keyset();
+  return keys.get(activeKeyId) as Buffer;
+}
+
 /** `kid` is carried OUTSIDE the ciphertext, so it is authenticated as AAD. */
 export function sealKnowledgeHandle(payload: Omit<KnowledgeHandlePayload, 'v' | 'iat'>): string {
   const { keys, activeKeyId } = keyset();
@@ -136,7 +235,10 @@ export function sealKnowledgeHandle(payload: Omit<KnowledgeHandlePayload, 'v' | 
   const full: KnowledgeHandlePayload = {
     v: payload.f ? 2 : KNOWLEDGE_HANDLE_VERSION,
     ...(payload.f ? { f: payload.f, fh: knowledgeFilterHash(payload.f) } : {}),
-    ...(payload.domain ? { domain: payload.domain, h: payload.h, next: payload.next } : {}),
+    ...(payload.domain === 'continuation' ? { domain: payload.domain, h: payload.h, next: payload.next } : {}),
+    ...(payload.domain === 'neighbourhood' || payload.domain === 'links' ? { domain: payload.domain, a: payload.a } : {}),
+    ...(payload.domain === 'list' || payload.domain === 'backlinks' ? { domain: payload.domain, a: payload.a, b: payload.b } : {}),
+    ...(payload.domain !== undefined && PAGE_DOMAINS.has(payload.domain) && payload.p !== undefined ? { p: payload.p } : {}),
     s: payload.s,
     dv: payload.dv,
     c: payload.c,
@@ -155,7 +257,7 @@ export function sealKnowledgeHandle(payload: Omit<KnowledgeHandlePayload, 'v' | 
  * Unseal and verify. Every failure is a NAMED code, because the operator has
  * to be able to tell a rotated key from a forged handle from a wrong version.
  */
-export function unsealKnowledgeHandle(handle: unknown, domain?: 'continuation'): KnowledgeHandlePayload {
+export function unsealKnowledgeHandle(handle: unknown, domain?: KnowledgeTokenDomain): KnowledgeHandlePayload {
   if (typeof handle !== 'string' || handle.length === 0 || handle.length > 8192) {
     throw new KnowledgeHandleError('handle_malformed', 'handle must be a non-empty string');
   }
@@ -216,8 +318,23 @@ export function unsealKnowledgeHandle(handle: unknown, domain?: 'continuation'):
     throw new KnowledgeHandleError('handle_tampered', 'handle payload is not the §8.1 shape');
   }
   if (parsed.domain !== domain) throw new KnowledgeHandleError('handle_tampered', 'wrong token domain');
+  // The page counter (slice N1): absent (an older cursor, page 0) or a safe integer of at least 1, in a page domain only.
+  if (parsed.p !== undefined && (domain === undefined || !PAGE_DOMAINS.has(domain) || !Number.isSafeInteger(parsed.p) || parsed.p < 1)) {
+    throw new KnowledgeHandleError('handle_tampered', 'invalid page counter');
+  }
+  if (domain === 'list') {
+    // A list cursor addresses no note: a v2 filter, an empty compartment and ref, its own binding and source cursor.
+    if (parsed.v !== 2 || !validKnowledgeFilter(parsed.f) || parsed.fh !== knowledgeFilterHash(parsed.f) || parsed.c !== '' || parsed.r !== ''
+      || typeof parsed.b !== 'string' || !LIST_BINDING_PATTERN.test(parsed.b)
+      || typeof parsed.a !== 'string' || !LIST_CURSOR_PATTERN.test(parsed.a)) throw new KnowledgeHandleError('handle_tampered', 'invalid list cursor');
+    return parsed;
+  }
   if (parsed.v === 2 && (!validKnowledgeFilter(parsed.f) || parsed.fh !== knowledgeFilterHash(parsed.f) || !OPAQUE_COMPARTMENT_PATTERN.test(parsed.c))) throw new KnowledgeHandleError('handle_tampered', 'invalid v2 address');
-  if (domain && (typeof parsed.h !== 'string' || !/^[a-f0-9]{64}$/.test(parsed.h) || !Number.isSafeInteger(parsed.next) || (parsed.next ?? 0) <= 0)) throw new KnowledgeHandleError('handle_tampered', 'invalid continuation');
+  if ((domain === 'neighbourhood' || domain === 'links') && (typeof parsed.a !== 'string' || !SOURCE_CURSOR_PATTERN.test(parsed.a))) throw new KnowledgeHandleError('handle_tampered', `invalid ${domain} cursor`);
+  // A backlinks cursor (slice G3) addresses its start note like a links cursor, and carries its caller binding.
+  if (domain === 'backlinks' && (parsed.v !== 2 || typeof parsed.a !== 'string' || !BACKLINKS_CURSOR_PATTERN.test(parsed.a)
+    || typeof parsed.b !== 'string' || !LIST_BINDING_PATTERN.test(parsed.b))) throw new KnowledgeHandleError('handle_tampered', 'invalid backlinks cursor');
+  if (domain === 'continuation' && (typeof parsed.h !== 'string' || !/^[a-f0-9]{64}$/.test(parsed.h) || !Number.isSafeInteger(parsed.next) || (parsed.next ?? 0) <= 0)) throw new KnowledgeHandleError('handle_tampered', 'invalid continuation');
   return parsed;
 }
 

@@ -99,12 +99,19 @@ export const TELEMETRY_HOSTILE_SURFACE: SurfaceCase[] = [
   // identifier is never stored.
   { field: 'correlation.request_id', value: marker('correlationrequest'), disposition: 'pseudonym' },
   { field: 'correlation.tool_call_id', value: marker('correlationtoolcall'), disposition: 'pseudonym' },
+  // 1.2 (telemetry design v3 section 4.1): the Task-id list admits canonical
+  // UUIDs only, so a prose marker in it refuses the envelope; the parent
+  // session id is opaque and stored only as a session-domain pseudonym.
+  { field: 'correlation.task_ids', value: [marker('correlationtaskids')], disposition: 'refused', why: '1.2: canonical lower-case UUIDs only' },
+  { field: 'correlation.parent_session_id', value: marker('correlationparentsession'), disposition: 'pseudonym' },
 
   // ── model ──────────────────────────────────────────────────────────────
   { field: 'model.provider', value: `${marker('modelprovider')}@example.com`, disposition: 'refused', why: 'F1: a model name class admits no address at all — stronger than pseudonymizing it' },
   { field: 'model.requested', value: 'claude-opus-5', disposition: 'retained', why: 'a model name; §6.1 keeps the model' },
   { field: 'model.resolved', value: 'claude-opus-5-20260501', disposition: 'retained', why: 'a model name' },
   { field: 'model.operation', value: marker('modeloperation'), disposition: 'refused', why: 'closed vocabulary' },
+  // 1.1 (slice S-D1): the owner's fixed list (Q4 = A), never free text.
+  { field: 'model.reasoning_effort', value: marker('modelreasoningeffort'), disposition: 'refused', why: 'closed vocabulary (1.1)' },
 
   // ── outcome (F2 lives here) ────────────────────────────────────────────
   { field: 'outcome.status', value: marker('outcomestatus'), disposition: 'refused', why: 'closed vocabulary' },

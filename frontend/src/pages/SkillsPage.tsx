@@ -1,19 +1,42 @@
 import { authenticatedFetch } from '../utils/auth';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { Plus, Search, SlidersHorizontal, GraduationCap, Globe, Tag, X } from 'lucide-react';
 import { Skill } from '../types/skill';
-import { SkillDetailModal } from '../components/skills/SkillDetailModal';
 import { skillOwnerLabel } from '../components/skills/skillOwner';
-import { Button } from '../components/Button';
+import { mayWriteSkills } from '../components/skills/skillPermissions';
+import { SkillLinkButton } from '../components/skills/SkillLinkButton';
+import { useMyPrincipal } from '../hooks/usePrincipals';
 import { RequestStatus } from '../components/RequestStatus';
+import { isSkillId, skillPath, SKILL_NEW_PATH } from '../utils/skillRoutes';
+import { SkillNotFound } from './SkillDetailPage';
 import './SkillsPage.css';
 
 type ViewFilter = 'all' | 'global' | 'owners';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
+/**
+ * `/skills`: the registry list. The old pop-up link `?skill=<id>` (stored hub,
+ * bell, Action Center and timeline links, card b1e3b16d) is a permanent alias
+ * (design SK-S2, section 3.2): a full-UUID value replaces itself with the
+ * Skill's own page before the list is read; any other value (`../x`,
+ * `..%2Ftasks`, `a/b`, empty) draws "Skill not found" with no navigation and
+ * no request, so it can never leave `/skills` or reach another API path.
+ */
 export const SkillsPage: React.FC = () => {
+  const [searchParams] = useSearchParams();
+  if (searchParams.has('skill')) {
+    const linked = searchParams.get('skill');
+    if (isSkillId(linked)) return <Navigate to={skillPath(linked)} replace />;
+    return <SkillNotFound />;
+  }
+  return <SkillsRegistry />;
+};
+
+const SkillsRegistry: React.FC = () => {
+  const navigate = useNavigate();
+  const { scopes } = useMyPrincipal();
   const [skills, setSkills] = useState<Skill[]>([]);
   const [loading, setLoading] = useState(true);
   const requestSequence = useRef(0);
@@ -23,14 +46,6 @@ export const SkillsPage: React.FC = () => {
   const [tagFilter, setTagFilter] = useState<string>('');
   const [viewFilter, setViewFilter] = useState<ViewFilter>('all');
   const [showFilters, setShowFilters] = useState(false);
-  const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
-  const [showCreateModal, setShowCreateModal] = useState(false);
-  // `?skill=<id>` opens that Skill (card b1e3b16d): the approvals hub links a
-  // version waiting for review here, where versions are published or returned
-  // exactly as before — the link adds a way IN, not a way to decide.
-  const [searchParams, setSearchParams] = useSearchParams();
-  const linkedSkillId = searchParams.get('skill');
-  const [linkMissing, setLinkMissing] = useState(false);
   // Card d67e6990: the registry lists published Skills, this Account's own
   // drafts and, for an administrator, the review queue; an administrator may
   // also ask for every owner's drafts (owner=all). The list answer says
@@ -77,46 +92,8 @@ export const SkillsPage: React.FC = () => {
   // Client-side filter for view toggle (global vs all)
   const displayedSkills = viewFilter === 'global' ? skills.filter(t => t.is_global) : skills;
 
-  // Open the linked Skill once the list it lives in has loaded; say so when
-  // this session's registry does not hold it, rather than opening nothing.
-  useEffect(() => {
-    if (!linkedSkillId || loading) return;
-    const linked = skills.find((skill) => skill.id === linkedSkillId);
-    if (linked) {
-      setSelectedSkill(linked);
-      setLinkMissing(false);
-    } else {
-      setLinkMissing(true);
-    }
-  }, [linkedSkillId, loading, skills]);
-
-  const clearSkillLink = useCallback(() => {
-    setLinkMissing(false);
-    setSearchParams((current) => {
-      if (!current.has('skill')) return current;
-      const params = new URLSearchParams(current);
-      params.delete('skill');
-      return params;
-    }, { replace: true });
-  }, [setSearchParams]);
-
-  const closeSelected = useCallback(() => {
-    setSelectedSkill(null);
-    clearSkillLink();
-  }, [clearSkillLink]);
-
-  const handleSkillSaved = useCallback(() => {
-    fetchSkills();
-    setSelectedSkill(null);
-    setShowCreateModal(false);
-    clearSkillLink();
-  }, [fetchSkills, clearSkillLink]);
-
-  const handleSkillDeleted = useCallback(() => {
-    fetchSkills();
-    setSelectedSkill(null);
-    clearSkillLink();
-  }, [fetchSkills, clearSkillLink]);
+  // A card opens the Skill's own page (design SK-S2); Back returns to this list.
+  const openSkill = useCallback((skill: Skill) => navigate(skillPath(skill.id)), [navigate]);
 
   return (
     <div className="skills-page">
@@ -127,10 +104,8 @@ export const SkillsPage: React.FC = () => {
           <p>Manage skills available to agents and projects</p>
         </div>
         <div className="skills-page-header-actions">
-          <Button onClick={() => setShowCreateModal(true)}>
-            <Plus size={16} />
-            New Skill
-          </Button>
+          {/* Owner ruling E988 Q-A A: drafting needs Skill write access. */}
+          {mayWriteSkills(scopes) && <SkillLinkButton to={SKILL_NEW_PATH} variant="primary" compact={false} icon={<Plus size={16} />}>New Skill</SkillLinkButton>}
         </div>
       </div>
 
@@ -249,8 +224,8 @@ export const SkillsPage: React.FC = () => {
               className="skill-card"
               role="button"
               tabIndex={0}
-              onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelectedSkill(skill); } }}
-              onClick={() => setSelectedSkill(skill)}
+              onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openSkill(skill); } }}
+              onClick={() => openSkill(skill)}
             >
               <div className="skill-card-header">
                 <div className="skill-card-name">
@@ -297,31 +272,6 @@ export const SkillsPage: React.FC = () => {
         </div>
       )}
 
-      {linkMissing && (
-        <p className="skills-page-link-missing" role="status">
-          The linked skill is not in the registry this session can see.
-        </p>
-      )}
-
-      {/* Skill Detail/Edit Modal */}
-      {selectedSkill && (
-        <SkillDetailModal
-          skill={selectedSkill}
-          onClose={closeSelected}
-          onSaved={handleSkillSaved}
-          onDeleted={handleSkillDeleted}
-        />
-      )}
-
-      {/* Create Skill Modal */}
-      {showCreateModal && (
-        <SkillDetailModal
-          skill={null}
-          onClose={() => setShowCreateModal(false)}
-          onSaved={handleSkillSaved}
-          onDeleted={() => {}}
-        />
-      )}
     </div>
   );
 };

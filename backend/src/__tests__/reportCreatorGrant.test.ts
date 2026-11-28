@@ -61,7 +61,7 @@ function sponsoredFixture() {
  let credentialRows:any[]=[{scopes:['reports:read','reports:write']}];
  f.client.query.mockImplementation(async(sql:string,params:any[]=[])=>{
   if(sql.includes('SELECT id,status,legacy_identity')) {f.events.push(sql);return {rows:links.map(link=>({id:link.principalId,status:'active',legacy_identity:false}))};}
-  if(sql.includes('SELECT scopes FROM principal_credentials')) {f.events.push(sql);return {rows:credentialRows};}
+  if(sql.includes('SELECT scopes, narrowed_scopes, metadata FROM principal_credentials')) {f.events.push(sql);return {rows:credentialRows};}
   return baseQuery(sql,params);
  });
  const who:AuthorizationActor={...authorization,role:'agent',scopes:['reports:read','reports:write'],delegation:{links}};
@@ -73,7 +73,7 @@ afterEach(()=>jest.restoreAllMocks());
 test('human sponsorship is exact, transactional, and immutable audit provenance keeps actual creator',async()=>{
  const f=sponsoredFixture();
  await new GrantService().createForReportCreator(f.client as any,projectId,f.who,f.audit);
- expect(f.grants.map(g=>[g.grantee_id,g.verb])).toEqual([[principalId,'read'],[principalId,'write'],[sponsorId,'read'],[sponsorId,'write']]);
+ expect(f.grants.map(g=>[g.grantee_id,g.verb])).toEqual([[sponsorId,'read'],[sponsorId,'write']]);
  expect(f.grants.every(g=>g.resource_id===projectId&&g.resource_type==='report'&&g.granted_by_principal_id===principalId)).toBe(true);
  const writes=(auditService.record as jest.Mock).mock.calls.filter(([event])=>event.action==='report.sponsor_access');
  expect(writes).toHaveLength(2);
@@ -83,8 +83,8 @@ test('human sponsorship is exact, transactional, and immutable audit provenance 
   expect(event.metadata).toEqual({policy:'report-human-sponsor-read-write-v1',grantId:'grant-'+event.metadata.verb,granteePrincipalId:sponsorId,verb:event.metadata.verb,creatorPrincipalId:principalId,sponsorPrincipalId:sponsorId,credentialId,chain:f.links.map(({principalId,kind,parentPrincipalId})=>({principalId,kind,parentPrincipalId}))});
  }
  expect(f.resolver).toHaveBeenCalledWith(principalId,f.client);
- expect(f.events.findIndex(sql=>sql.includes('FOR SHARE'))).toBeLessThan(f.events.findIndex(sql=>sql.includes('SELECT scopes FROM principal_credentials')));
- const credentialRead=f.events.find(sql=>sql.includes('SELECT scopes FROM principal_credentials'))!;
+ expect(f.events.findIndex(sql=>sql.includes('FOR SHARE'))).toBeLessThan(f.events.findIndex(sql=>sql.includes('SELECT scopes, narrowed_scopes, metadata FROM principal_credentials')));
+ const credentialRead=f.events.find(sql=>sql.includes('SELECT scopes, narrowed_scopes, metadata FROM principal_credentials'))!;
  expect(credentialRead).toContain('expires_at > clock_timestamp()');
  expect(credentialRead).toContain('grace_until > clock_timestamp()');
  expect(credentialRead).not.toContain('NOW()');
@@ -126,7 +126,7 @@ test.each(['service-account'])('%s receives no inferred human sponsorship',async
  const f=sponsoredFixture();
  expect(mode).toBe('service-account');f.who.delegation!.links[1].kind='service';
  await new GrantService().createForReportCreator(f.client as any,projectId,f.who,f.audit);
- expect(f.grants.map(g=>g.grantee_id)).toEqual([principalId,principalId]);
+ expect(f.grants.map(g=>g.grantee_id)).toEqual([]);
  expect(f.resolver).not.toHaveBeenCalled();
 });
 test('sponsor audit failure propagates to the owning creation transaction',async()=>{
@@ -142,8 +142,8 @@ test('legitimate task-bound Agent creation sponsors only its human Account, not 
  f.links.splice(1,0,{...f.links[0],principalId:connectorId,kind:'service',boundTaskId:null,parentPrincipalId:sponsorId});
  f.current.links=JSON.parse(JSON.stringify(f.links));
  await new GrantService().createForReportCreator(f.client as any,projectId,f.who,f.audit);
- expect(f.grants.map(g=>g.grantee_id)).toEqual([principalId,principalId,sponsorId,sponsorId]);
- const query=f.client.query.mock.calls.find(([sql])=>sql.includes('SELECT scopes FROM principal_credentials'))!;
+ expect(f.grants.map(g=>g.grantee_id)).toEqual([sponsorId,sponsorId]);
+ const query=f.client.query.mock.calls.find(([sql])=>sql.includes('SELECT scopes, narrowed_scopes, metadata FROM principal_credentials'))!;
  expect(query[1]).toEqual([credentialId,principalId,[principalId,connectorId]]);
  expect(query[0]).toContain('live.expires_at > clock_timestamp()');
 });

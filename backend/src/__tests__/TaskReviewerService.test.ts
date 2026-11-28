@@ -5,6 +5,7 @@ import {
 } from '../services/TaskReviewerService';
 import { buildCanonicalReviewSlice, hashReviewReports } from '../services/TaskReviewAttemptService';
 import type { ReviewHistoryEntry } from '../services/TaskManagerDB';
+import type { ReportSupersessionLink } from '../services/ReportManager';
 
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
@@ -27,8 +28,36 @@ function makeTask(overrides: Partial<Task> = {}): Task {
   };
 }
 
-function createDeps(task: Task, reports: Array<{ id: string; title: string; summary: string | null; content: string }> = []): ReviewerDependencies {
+const A_ID = '4bf48b65-0000-4000-8000-000000000001';
+const B_ID = '4d512f82-f80e-49e1-8f7f-32c9295f0a73';
+const OTHER_ID = '98d1f793-0000-4000-8000-000000000002';
+const T1 = '2026-11-05T09:50:00.000Z';
+const T2 = '2026-11-05T12:30:00.000Z';
+
+/** The recorded writer that holds the verify act on the Task (its Verifier or account owner/Main, E762). */
+const STANDING_WRITER = 'aa000000-0000-4000-8000-000000000001';
+/** A recorded writer in an implementation seat of the Task (claimant, Assignee, executor). */
+const IMPLEMENTER = 'bb000000-0000-4000-8000-000000000002';
+
+/** A supersession link as the server records it: a Task Reference (kind report) whose target supersedes `superseded`. */
+function link(superseded: string, superseding: string, writer: string | null = STANDING_WRITER): ReportSupersessionLink {
   return {
+    referenceId: '7e1f0000-0000-4000-8000-00000000000a',
+    supersedingReportId: superseding,
+    supersededReportId: superseded,
+    createdByPrincipalId: writer,
+    createdAt: '2026-11-05T13:00:00.000Z',
+  };
+}
+
+function createDeps(
+  task: Task,
+  reports: Array<Record<string, any> & { id: string; title: string; summary: string | null; content: string }> = [],
+  supersessionLinks: ReportSupersessionLink[] = [],
+): ReviewerDependencies {
+  return {
+    getSupersessionLinks: jest.fn(async () => supersessionLinks),
+    supersessionLinkWriterHoldsStanding: jest.fn(async (_taskId: string, principalId: string | null) => principalId === STANDING_WRITER),
     getTask: jest.fn(async (taskId: string) => (taskId == task.id ? task : undefined)),
     updateTask: jest.fn(async (_taskId: string, updates: Partial<Task>) => ({
       ...task,
@@ -274,5 +303,368 @@ describe('TaskReviewerService', () => {
       subtasks: [expect.objectContaining({ status: 'stuck', completed: false })],
     }));
     expect(deps.notifyEscalation).toHaveBeenCalledTimes(1);
+  });
+
+  test('supersedes an older failing Report only through the recorded supersession link, preserving it as resolved history', async () => {
+    const task = makeTask({ successCriteria: ['All targeted acceptance tests pass'] });
+    const reports = [
+      {
+        id: B_ID,
+        title: 'Independent Verifier Verdict',
+        summary: 'Accepted the rework',
+        content: 'jest: 42 passed, 0 failed. All acceptance tests pass.',
+        createdAt: T2,
+        updatedAt: T2,
+      },
+      {
+        id: A_ID,
+        title: 'Round 1 verification',
+        summary: 'Initial attempt',
+        content: 'jest: 3 tests failed',
+        createdAt: T1,
+        updatedAt: T1,
+      },
+    ];
+
+    const unlinked = await new TaskReviewerService(createDeps(task, reports)).runReview(task.id, { dryRun: true });
+    expect(unlinked.decision).toBe('reject');
+    expect(unlinked.evidence.reports.find((r) => r.id === A_ID)?.disposition).toBe('current_failure');
+
+    const linked = await new TaskReviewerService(createDeps(task, reports, [link(A_ID, B_ID)])).runReview(task.id, { dryRun: true });
+    expect(linked.decision).toBe('pass');
+    expect(linked.evidence.reports).toHaveLength(2);
+    const historical = linked.evidence.reports.find((r) => r.id === A_ID);
+    expect(historical?.disposition).toBe('resolved_historical');
+    expect(historical?.dispositionReason).toContain('Task Reference');
+    expect(linked.evidence.reports.find((r) => r.id === B_ID)?.disposition).toBe('current_pass');
+    expect(linked.evidence.resolvedTestSignals).toEqual([expect.stringContaining('jest: 3 tests failed')]);
+    expect(linked.findings.some((f) => f.severity === 'info' && f.message.includes('Historical or superseded'))).toBe(true);
+  });
+
+  // Owner ruling E762: the link is a verify act. A stored row whose writer does
+  // not hold that act now (an implementer, a row from before the rule, a row
+  // with no recorded writer) is ignored, so it can never be used to pass.
+  test.each([
+    ['an implementer', IMPLEMENTER],
+    ['no recorded writer', null],
+  ])('a recorded link written by %s is ignored', async (_name, writer) => {
+    const task = makeTask({ successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [
+      { id: B_ID, title: 'Follow-up', summary: null, content: 'lint passed', createdAt: T2, updatedAt: T2 },
+      { id: A_ID, title: 'Verification', summary: null, content: 'jest: 3 tests failed', createdAt: T1, updatedAt: T1 },
+    ], [link(A_ID, B_ID, writer)]);
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports.find((r) => r.id === A_ID)?.disposition).toBe('current_failure');
+  });
+
+  test('a run without a writer-standing reader honours no link', async () => {
+    const task = makeTask({ successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [
+      { id: B_ID, title: 'Verdict', summary: null, content: 'npm test passed', createdAt: T2, updatedAt: T2 },
+      { id: A_ID, title: 'Verification', summary: null, content: 'jest: 3 tests failed', createdAt: T1, updatedAt: T1 },
+    ], [link(A_ID, B_ID)]);
+    delete deps.supersessionLinkWriterHoldsStanding;
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+  });
+
+  test('a run without a supersession reader supersedes nothing', async () => {
+    const task = makeTask({ successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [
+      { id: B_ID, title: 'Verdict', summary: null, content: 'npm test passed', createdAt: T2, updatedAt: T2 },
+      { id: A_ID, title: 'Verification', summary: null, content: 'jest: 3 tests failed', createdAt: T1, updatedAt: T1 },
+    ], [link(A_ID, B_ID)]);
+    delete deps.getSupersessionLinks;
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+  });
+
+  // Review brief 3.3: the beta.131 rules marked this evidence resolved; beta.128 rejected it, and so must every release after.
+  test('an older failing Report naming no sha is NOT superseded by a newer Report that only says lint passed', async () => {
+    const task = makeTask({ successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [
+      { id: B_ID, title: 'Follow-up', summary: null, content: 'lint passed', createdAt: T2, updatedAt: T2 },
+      { id: A_ID, title: 'Verification', summary: null, content: 'jest: 3 tests failed', createdAt: T1, updatedAt: T1 },
+    ]);
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports.find((r) => r.id === A_ID)?.disposition).toBe('current_failure');
+    expect(outcome.findings.some((f) => f.severity === 'error' && f.message.includes('unresolved failing'))).toBe(true);
+  });
+
+  test('a newer clean Report after a recorded rejection does not supersede the failing Report without a link', async () => {
+    const task = makeTask({
+      successCriteria: ['All Verifier tests pass'],
+      reviewHistory: [{
+        id: 'rev-1', decision: 'reject', summary: 'rejected', triggeredBy: 'system',
+        createdAt: '2026-11-05T10:00:00.000Z', completedAt: '2026-11-05T10:05:00.000Z',
+        findings: [], evidence: { successCriteria: [], reports: [], sessionRefs: [] },
+      }] as unknown as ReviewHistoryEntry[],
+    });
+    const deps = createDeps(task, [
+      { id: B_ID, title: 'Rework', summary: null, content: 'npm test passed', createdAt: T2, updatedAt: T2 },
+      { id: A_ID, title: 'Verification', summary: null, content: 'jest: 3 tests failed', createdAt: T1, updatedAt: T1 },
+    ]);
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports.find((r) => r.id === A_ID)?.disposition).toBe('current_failure');
+  });
+
+  test('a failing Report on an older commit is not superseded by a clean Report on the Task candidate without a link', async () => {
+    const candidate = 'e43025aa99bc10df5b43c1a27b0cb59b2c1a9f1d';
+    const task = makeTask({ notes: `Candidate commit ${candidate}`, successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [
+      { id: B_ID, title: 'Candidate run', summary: null, content: `commit ${candidate}: npm test passed`, createdAt: T2, updatedAt: T2 },
+      { id: A_ID, title: 'Old run', summary: null, content: 'commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: jest: 3 tests failed', createdAt: T1, updatedAt: T1 },
+    ]);
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports.find((r) => r.id === A_ID)?.disposition).toBe('current_failure');
+  });
+
+  test('prose in the newer Report naming the failing Report as superseded is not a recorded link', async () => {
+    const task = makeTask({ successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [
+      {
+        id: B_ID, title: 'Verdict', summary: `Supersedes ${A_ID}`,
+        content: `npm test passed. Supersedes and resolves Report ${A_ID}.`,
+        handover: { schema_version: 1, decisions: [`Report ${A_ID} superseded`], assumptions: [], alternatives_rejected: [], unresolved_questions: [] },
+        createdAt: T2, updatedAt: T2,
+      },
+      { id: A_ID, title: 'Verification', summary: null, content: 'jest: 3 tests failed', createdAt: T1, updatedAt: T1 },
+    ]);
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports.find((r) => r.id === A_ID)?.disposition).toBe('current_failure');
+  });
+
+  test('an archived failing Report is not superseded by a newer active clean Report without a link', async () => {
+    const task = makeTask({ successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [
+      { id: B_ID, title: 'Verdict', summary: null, content: 'npm test passed', createdAt: T2, updatedAt: T2 },
+      { id: A_ID, title: 'Verification', summary: null, content: 'jest: 3 tests failed', status: 'archived', createdAt: T1, updatedAt: T1 },
+    ]);
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports.find((r) => r.id === A_ID)?.disposition).toBe('current_failure');
+  });
+
+  test.each([
+    ['the link names a different superseded Report', [link(OTHER_ID, B_ID)], {}],
+    ['the link names a superseding Report outside the evidence set', [link(A_ID, OTHER_ID)], {}],
+    ['the superseding Report is older than the failing one', [link(A_ID, B_ID)], { bCreatedAt: '2026-11-05T08:00:00.000Z' }],
+    ['the superseding Report was created at the same instant', [link(A_ID, B_ID)], { bCreatedAt: T1 }],
+    ['the superseding Report has no creation time', [link(A_ID, B_ID)], { bCreatedAt: null }],
+    ['the superseding Report itself carries a failing line', [link(A_ID, B_ID)], { bContent: 'npm test passed\nvitest: 1 test failed' }],
+    ['the superseding Report has no positive test signal', [link(A_ID, B_ID)], { bContent: 'Reviewed the change.' }],
+    ['the superseding Report is archived', [link(A_ID, B_ID)], { bStatus: 'archived' }],
+    ['the superseding Report has unresolved handover questions', [link(A_ID, B_ID)], { bQuestions: ['Is the flake real?'] }],
+    ['the link points the wrong way round', [link(B_ID, A_ID)], {}],
+  ])('a recorded link does not supersede when %s', async (_name, links, opts: Record<string, any>) => {
+    const task = makeTask({ successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [
+      {
+        id: B_ID, title: 'Verdict', summary: null,
+        content: opts.bContent ?? 'npm test passed',
+        ...(opts.bStatus ? { status: opts.bStatus } : {}),
+        ...(opts.bQuestions ? { handover: { schema_version: 1, decisions: [], assumptions: [], alternatives_rejected: [], unresolved_questions: opts.bQuestions } } : {}),
+        ...(opts.bCreatedAt === null ? {} : { createdAt: opts.bCreatedAt ?? T2 }),
+        updatedAt: T2,
+      },
+      { id: A_ID, title: 'Verification', summary: null, content: 'jest: 3 tests failed', createdAt: T1, updatedAt: T1 },
+    ], links as ReportSupersessionLink[]);
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports.find((r) => r.id === A_ID)?.disposition).not.toBe('resolved_historical');
+  });
+
+  test.each([
+    ['its title', { title: 'Rework after round 1 failure' }],
+    ['its title (historical)', { title: 'Historical baseline' }],
+    ['its summary', { summary: 'Prior attempt failure, preserved in historical record' }],
+  ])('words in %s never mark the failing lines of a Report resolved', async (_name, fields: Record<string, string>) => {
+    const task = makeTask({ successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [{
+      id: A_ID, title: 'Verification', summary: null,
+      content: 'jest: 2 tests failed\nbuild passed',
+      createdAt: T1, updatedAt: T1,
+      ...fields,
+    }]);
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.resolvedTestSignals ?? []).toEqual([]);
+    expect(outcome.evidence.reports[0]?.disposition).toBe('conflicting');
+  });
+
+  test.each([
+    '## Root cause',
+    '## Background',
+    '### Context & Historical Reconciliation',
+    '## Baseline',
+    '## Prior round',
+  ])('a failing line under the heading "%s" is still a current failure', async (heading) => {
+    const task = makeTask({ successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [{
+      id: A_ID, title: 'Verification', summary: null,
+      content: [heading, 'jest: 3 tests failed', '## Current run', 'npm test passed'].join('\n'),
+      createdAt: T1, updatedAt: T1,
+    }]);
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports[0]?.disposition).toBe('conflicting');
+    expect(outcome.evidence.resolvedTestSignals ?? []).toEqual([]);
+  });
+
+  test.each([
+    'jest: 3 tests failed in the earlier run',
+    'Historically, jest: 3 tests failed',
+    'pytest failed in the four negative cases',
+    'the stale-input test failed',
+    'jest failed on the cancelled native test request',
+    'pytest failed with 1 failed in baseline before fix',
+    'superseded: jest failed twice',
+  ])('a line calling itself historical is still a current failure: "%s"', async (line) => {
+    const task = makeTask({ successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [
+      { id: B_ID, title: 'Current run', summary: null, content: 'npm test passed', createdAt: T2, updatedAt: T2 },
+      { id: A_ID, title: 'Verification', summary: null, content: line, createdAt: T1, updatedAt: T1 },
+    ]);
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports.find((r) => r.id === A_ID)?.disposition).toBe('current_failure');
+  });
+
+  test('a failing line that itself says the check then passed stays resolved in place (unchanged from before the disposition contract)', async () => {
+    const task = makeTask({ successCriteria: ['All Verifier tests pass'] });
+    const deps = createDeps(task, [{
+      id: A_ID, title: 'Verification', summary: null,
+      content: 'jest failed on the first run, fixed the fixture and it is now passing', createdAt: T1, updatedAt: T1,
+    }]);
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('pass');
+    expect(outcome.evidence.resolvedTestSignals?.length).toBe(1);
+  });
+
+  test('fails closed when linked evidence includes an inaccessible or restricted Report', async () => {
+    const task = makeTask({
+      successCriteria: ['All Verifier tests pass'],
+    });
+    const deps = createDeps(task, [
+      {
+        id: 'report-public',
+        title: 'Accessible report',
+        summary: 'npm test passed',
+        content: 'All Verifier tests pass.',
+        accessible: true,
+      },
+      {
+        id: 'report-private',
+        title: 'Restricted report',
+        summary: null,
+        content: '',
+        accessible: false,
+        visibility: 'inaccessible',
+      },
+    ]);
+
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports.find((r) => r.id === 'report-private')?.disposition).toBe('inaccessible');
+    expect(
+      outcome.findings.some(
+        (f) => f.severity === 'error' && f.message.includes('inaccessible or restricted report'),
+      ),
+    ).toBe(true);
+  });
+
+  test('fails closed on ambiguous or conflicting pass/fail signals for the same candidate', async () => {
+    const candidateSha = 'cccccccccccccccccccccccccccccccccccccccc';
+    const task = makeTask({
+      notes: `Candidate ${candidateSha}`,
+      successCriteria: ['All Verifier tests pass'],
+    });
+    const deps = createDeps(task, [
+      {
+        id: 'report-conflicting',
+        title: 'Ambiguous verification report',
+        summary: `Candidate ${candidateSha} test run`,
+        content: [
+          `Candidate ${candidateSha}: unit suite npm test passed.`,
+          `Integration suite: pytest failed with 3 failed tests in live run.`,
+        ].join('\n'),
+        createdAt: '2026-11-05T15:00:00.000Z',
+        updatedAt: '2026-11-05T15:00:00.000Z',
+      },
+    ]);
+
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports[0]?.disposition).toBe('conflicting');
+    expect(
+      outcome.findings.some(
+        (f) => f.severity === 'error' && f.message.includes('ambiguous or conflicting'),
+      ),
+    ).toBe(true);
+  });
+
+  test('does not allow prose claims without positive test signals or reports with unresolved handover questions to supersede failures', async () => {
+    const task = makeTask({
+      successCriteria: ['All Verifier tests pass'],
+    });
+    const deps = createDeps(task, [
+      {
+        id: 'report-prose-only',
+        title: 'Follow-up note',
+        summary: 'Everything is fixed now',
+        content: 'Addressed the feedback in the latest branch.',
+        createdAt: '2026-11-05T16:00:00.000Z',
+        updatedAt: '2026-11-05T16:00:00.000Z',
+      },
+      {
+        id: 'report-earlier-fail',
+        title: 'Earlier test failure',
+        summary: 'vitest failed',
+        content: 'vitest failed with 1 failed test.',
+        createdAt: '2026-11-05T15:00:00.000Z',
+        updatedAt: '2026-11-05T15:00:00.000Z',
+      },
+    ]);
+
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.evidence.reports.find((r) => r.id === 'report-earlier-fail')?.disposition).toBe('current_failure');
+  });
+
+  test('leaves attemptCount retry budget and task status unchanged on dryRun even when decision is reject or escalate', async () => {
+    const task = makeTask({
+      attemptCount: 1,
+      maxRetries: 3 as any,
+      successCriteria: ['All Verifier tests pass'],
+      reviewHistory: [{ id: 'existing-1' }] as unknown as ReviewHistoryEntry[],
+    });
+    const deps = createDeps(task, [
+      {
+        id: 'report-fail',
+        title: 'Current failing run',
+        summary: 'jest failed',
+        content: 'jest failed: 2 failed tests in current candidate.',
+      },
+    ]);
+
+    const outcome = await new TaskReviewerService(deps).runReview(task.id, { dryRun: true });
+
+    expect(outcome.decision).toBe('reject');
+    expect(outcome.applied).toEqual({
+      mutated: false,
+      status: 'review',
+      attemptCount: 1,
+      maxRetries: 3,
+      reviewHistoryLength: 1,
+    });
+    expect(outcome.historyEntry.statusBefore).toBe('review');
+    expect(outcome.historyEntry.statusAfter).toBe('review');
+    expect(deps.updateTask).not.toHaveBeenCalled();
+    expect(deps.notifyEscalation).not.toHaveBeenCalled();
   });
 });

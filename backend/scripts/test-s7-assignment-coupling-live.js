@@ -275,7 +275,9 @@ async function main() {
   const two = await mkConnector("two");
   const task2 = await mkTask("s7 connector-granted task");
   await pool.query("UPDATE tasks SET execution_service_id = $1, execution_descriptor_version = 1 WHERE id = $2", [two.serviceId, task2]);
-  await grantService.create({ granteeId: two.connectorId, resourceType: "task", resourceId: task2, verb: "read" }, ACTOR);
+  await pool.query(
+    "INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb) VALUES ('principal', $1, 'task', $2, 'read')",
+    [two.connectorId, task2]);
   out.control2_grantOnConnectorAloneIsInert = (await connectorCanRead(two.connectorId, task2)) === false;
   await grantService.create({ granteeId: two.accountId, resourceType: "task", resourceId: task2, verb: "read" }, ACTOR);
   out.s2_grantOnAccountWorks = await connectorCanRead(two.connectorId, task2);
@@ -313,8 +315,11 @@ async function main() {
   const task4 = await mkTask("s7 collision task");
   // The owner plane got there first, on the exact tuple the role row wants
   // (AZ-A10: the assignee, not its Account).
-  const ownerGrant = await grantService.create(
-    { granteeId: four.connectorId, resourceType: "task", resourceId: task4, verb: "read" }, ACTOR);
+  const ownerGrant = {
+    id: String((await pool.query(
+      "INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb) VALUES ('principal', $1, 'task', $2, 'read') RETURNING id",
+      [four.connectorId, task4])).rows[0].id),
+  };
   await inTxn((client) => accessVehicleService.attach(client, {
     taskId: task4, serviceId: four.serviceId, warrantId: null, actor: ACTOR, assigner: assignerRoot,
   }));

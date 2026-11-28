@@ -3,10 +3,11 @@ import { groupTransferStandingOf, sendGroupTransferRefusal } from '../services/G
 import { recordStewardTransferRefusal } from '../services/GroupOwnerStewardTransfer';
 import { ResourceContractError } from '../services/ProjectResourceService';
 import { taskAccountControl } from '../services/AccountControlService';
+import { objectRoleService } from '../services/ObjectRoleService';
 import { GrantError } from '../services/GrantService';
 import { taskLifecycleAccess } from '../services/TaskLifecycleAccess';
 import { auditChainFor } from '../utils/auditChain';
-import { idempotent } from '../middleware/idempotency';
+import { idempotent, resumedAnswer } from '../middleware/idempotency';
 import { auditService } from '../services/AuditService';
 import { logCaughtFailure, logCaughtWarning } from '../utils/secretSafeLog';
 import { RequestFaultError, NotFoundFault, ForbiddenFault, ConflictFault, InvalidRequestFault, ProjectTargetNotFoundFault } from '../utils/httpErrors';
@@ -22,18 +23,18 @@ import {
   parseBriefInlineOptions,
 } from '../utils/promptTemplate';
 import { CharterLookupError } from '../services/CharterService';
-import {
-  notificationHistoryService, parseBefore, ITEM_KEY_PATTERN, NOTIFICATION_TYPES, NOTIFICATION_PAGE_DEFAULT,
-  NOTIFICATION_PAGE_MAX, NOTIFICATION_UNREAD_CEILING,
-  type NotificationQuery, type NotificationType, type NotificationViewer, type NotificationWho,
-} from '../services/NotificationHistoryService';
-import { administratorSessionOf, APPROVAL_DECIDE_ACT, isLoginSessionKind } from '../utils/administratorSession';
 import { taskReviewerService } from '../services/TaskReviewerService';
 import { taskOrchestrationService, OrchestrationConflictError } from '../services/TaskOrchestrationService';
 import { discordThreadService } from '../services/DiscordThreadService';
 import { unifiedTaskTimeline, decodeCursor, type TimelineFilter } from '../services/UnifiedTaskTimeline';
 import { taskHistoryService } from '../services/TaskHistoryService';
 import { telemetryService, TELEMETRY_STALE_MS } from '../services/TelemetryService';
+import { taskAgentWritesService, TASK_AGENT_WRITES_MAX_IDS } from '../services/TaskAgentWritesService';
+import { taskSessionActivityService } from '../services/TaskSessionActivityService';
+import {
+  TASK_SESSION_ACTIVITY_MAX_IDS, TASK_SESSIONS_DEFAULT_LIMIT, TASK_SESSIONS_MAX_LIMIT,
+} from '../services/SessionTaskLinkService';
+import { telemetryReadScopeFor } from '../services/TelemetryReadScope';
 import { taskSessionEvidenceService } from '../services/TaskSessionEvidenceService';
 import { pool } from '../db/connection';
 import { verifierStanding, VerificationModeError } from '../services/VerificationModes';
@@ -41,8 +42,8 @@ import { feedEventService } from '../services/FeedEventService';
 import { isValidTaskId, rejectInvalidTaskIdParam, isValidSubtaskId, SUBTASK_ID_ERROR, taskIdParam } from '../utils/taskIds';
 import { pathUuidParam } from '../middleware/validate';
 import { createHash } from 'crypto';
+import { resolveTaskLifecycleRole, type TaskAutomationRole } from '../utils/taskAutomationRole';
 import { resolveCreateAutoStart, dodWarningForStatusChange } from '../utils/taskLifecycle';
-import { resolveActorRole, resolveTaskLifecycleRole, type TaskAutomationRole } from '../utils/taskAutomationRole';
 import { isStringTooLongError, sendStringTooLongError, sendApiError } from '../utils/apiErrors';
 import { isPhaseBindingViolation, PhaseLookupError } from '../services/PhaseService';
 import { normalizeTaskDueAtWrite, normalizeTaskNotesWrite, sendTaskFieldRefusal, type DueAtResolution } from '../utils/taskWriteFields';
@@ -56,7 +57,7 @@ import {
 import { buildBoardOwnershipFilters } from '../utils/boardFilters';
 import { verifierUsability, verifierUsabilityOf, verifierNotUsableWarning, type VerifierWarning, type VerifierUsability, type DefaultVerifierWarning } from '../services/VerifierUsability';
 import type { CreateTaskReceipt } from '../services/TaskManagerDB';
-import { scopesSatisfy } from '../utils/scopeMap';
+import { requiredScopeFor, scopesSatisfy } from '../utils/scopeMap';
 import {
   isLegacyExecutionProfile,
   validateConnectorProfile,
@@ -66,7 +67,8 @@ import type { AuthRequest } from '../middleware/auth';
 import type { TaskActor } from '../services/TaskHistoryService';
 import { taskNotificationService, type TaskNotificationKind } from '../services/TaskNotificationService';
 import { canonicalRuntimeSignalService } from '../services/CanonicalRuntimeSignalService';
-import { actorFromRequest, authorizedListScope, authorizedProjectTarget, filterAuthorizedResources } from '../middleware/sharedAuthorization';
+import { actorFromRequest, authorizedListScope, authorizedProjectTarget, displayActDecision, filterAuthorizedResources } from '../middleware/sharedAuthorization';
+import type { DisplayActDecision } from '../middleware/sharedAuthorization';
 import { filterReadablePhases } from './phases';
 import { authorizationService } from '../services/AuthorizationService';
 import { authorizationRepository } from '../services/AuthorizationRepository';
@@ -85,6 +87,9 @@ import { agentLifecycleService } from '../services/AgentLifecycleService';
 import { taskAccessService } from '../services/TaskAccessService';
 import { lifecyclePolicyDenialEnvelope } from '../services/LifecyclePolicyService';
 import { compileTaskReportContext, parseReportContextRequest, readTaskProgressReport, ReportContextRequestError } from '../services/TaskReportContext';
+import { taskReportLinkService, reviewBusyCode } from '../services/TaskReportLinkService';
+import { TaskReportLinkRouteRequiredError } from '../utils/taskReportLinks';
+import { gatewayClearanceRefusedBody } from '../services/gateway/GatewaySecurity';
 
 // Card 7d38a6e0. A Task deadline reaches this API either as an ISO-8601
 // instant or as `{ local, zone }` - a wall clock exactly as a person wrote
@@ -288,10 +293,12 @@ async function readVerifierUsability(taskId: string): Promise<VerifierUsability 
 
 function getRequestAutomationRole(req: Request): TaskAutomationRole {
   const authReq = req as AuthRequest;
+  if (authReq.authMethod === 'gateway_obo') return 'agent';
   return resolveTaskLifecycleRole({
     handle: authReq.userId || '',
     principalRole: authReq.principal?.role ?? null,
     sessionRole: authReq.sessionRole ?? null,
+    mainAccountRole: authReq.mainAccountRole ?? null,
   }) as TaskAutomationRole;
 }
 
@@ -312,6 +319,47 @@ export function requestActor(req: Request): TaskActor {
   };
 }
 
+/**
+ * Card a5ff4546 (owner ruling E766): the caller-scoped display decision for the
+ * two Dependency writes on this Task, read by the dashboard's Relations panel.
+ * `add` is POST /tasks/{id}/dependencies (the point stage asks Task `write`);
+ * `remove` is DELETE /tasks/{id}/dependencies/{dependsOnTaskId} (the point
+ * stage asks Task `admin`, which the account-control arm also admits). Both
+ * stages read the SOURCE Task only, so the removal is asked with the nil UUID
+ * standing in for the dependency id. Never a grant: each write repeats every
+ * check, plus the handler's own (a readable target, cycle, self, duplicate).
+ */
+export const DEPENDENCY_ACCESS_PROBE_ID = '00000000-0000-0000-0000-000000000000';
+export async function taskDependencyAccess(req: AuthRequest, taskId: string): Promise<{ add: DisplayActDecision; remove: DisplayActDecision }> {
+  const base = `/tasks/${encodeURIComponent(taskId)}/dependencies`;
+  const [add, remove] = await Promise.all([
+    displayActDecision(req, 'POST', base, { dependsOn: DEPENDENCY_ACCESS_PROBE_ID }),
+    displayActDecision(req, 'DELETE', `${base}/${DEPENDENCY_ACCESS_PROBE_ID}`),
+  ]);
+  return { add, remove };
+}
+
+/**
+ * Card f3322b25 (E767, design section 2.7): the `reportLinkAccess` display
+ * hint must equal what the door then does. The door's routes first pass the
+ * shared middleware stages (scope ceiling, the AZ-A10 11c verifier-Agent act
+ * cap, holds, the point stage), so the hint asks the same stages for both
+ * door routes before the handler's own standing; a request those stages
+ * refuse is shown no control.
+ */
+async function reportLinkAccessHint(req: AuthRequest, taskId: string): Promise<{ link: boolean; unlink: Record<string, boolean> }> {
+  const base = `/tasks/${encodeURIComponent(taskId)}/report-links`;
+  const [linkStage, unlinkStage, access] = await Promise.all([
+    displayActDecision(req, 'POST', base, { reportId: DEPENDENCY_ACCESS_PROBE_ID }),
+    displayActDecision(req, 'POST', `${base}/${DEPENDENCY_ACCESS_PROBE_ID}/unlink`, { reason: 'display hint' }),
+    taskReportLinkService.access(taskId, taskElementActor(req)),
+  ]);
+  return {
+    link: linkStage.allowed && access.link,
+    unlink: Object.fromEntries(Object.entries(access.unlink).map(([reportId, allowed]) => [reportId, unlinkStage.allowed && allowed])),
+  };
+}
+
 function taskElementActor(req: Request) {
   const authReq = req as AuthRequest;
   if (!authReq.principal) {
@@ -321,6 +369,7 @@ function taskElementActor(req: Request) {
     credentialId: (req as AuthRequest).credentialId ?? null,
     principalId: authReq.principal.id,
     sessionId: authReq.sessionId,
+    requestAuthMethod: authReq.authMethod,
     handle: authReq.principal.handle,
     root: scopesSatisfy(authReq.scopes ?? null, 'root'),
     // RH-P3.AZ-S7 (review bedc25f3 B2): a link edit on an assigned Task
@@ -353,6 +402,29 @@ function sendTaskElementError(res: Response, error: unknown): void {
   }
   const errorId = logCaughtFailure('[Tasks API] Task element operation failed:', error);
   sendApiError(res, 500, 'TASK_ELEMENT_FAILURE', 'Task element operation failed', undefined, { errorId });
+}
+
+/**
+ * Card f3322b25 (E767, design section 2.7): the Report link door's answers.
+ * Both review-time locks raise PZ001; their message says which one, so each
+ * busy code is named (135 on task_references, 134 on reports.task_ids).
+ */
+function sendReportLinkError(res: Response, error: unknown): void {
+  const busy = reviewBusyCode(error);
+  if (busy === 'FLAT_REVIEW_EVIDENCE_BUSY') {
+    sendApiError(res, 409, busy, 'A flat Task review is using this Report; retry the link write'); return;
+  }
+  if (busy === 'TASK_REVIEW_EVIDENCE_BUSY') {
+    sendApiError(res, 409, busy, 'Task review evidence is busy; retry the link write'); return;
+  }
+  sendTaskElementError(res, error);
+}
+
+/** A report entry added to or removed from the legacy `links` field (design section 2.6, W3/W5). */
+function sendTaskReportLinkRouteRequired(res: Response, error: unknown): boolean {
+  if (!(error instanceof TaskReportLinkRouteRequiredError)) return false;
+  sendApiError(res, error.status, error.code, error.message, undefined, { field: 'links' });
+  return true;
 }
 
 function sendLifecyclePolicyError(res: Response, error: unknown): boolean {
@@ -781,7 +853,7 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
         res.json({ success: true, tasks: [] });
         return;
       }
-      filters.ownerPrincipalId = callerPrincipal.id;
+      filters.minePrincipalId = callerPrincipal.id;
     }
 
     const queriedTasks = await taskManager.queryTasks(filters);
@@ -1063,6 +1135,78 @@ router.get('/activity', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
+// Task-activity contract v2 (card 62fc7bef, docs/contracts/task-activity-v2.md):
+// when an agent last WROTE to each Task over MCP, beside the unchanged v1
+// route. The same frame as v1: at most 100 ids, the shared batched read
+// predicate (an unreadable id is omitted), no-store, one query, a fixed 503.
+// Who wrote is named only to a viewer who could read that row on the Sessions
+// page: the telemetry read ceiling, then the row's Account (root reads all).
+// This collection must precede /:id.
+router.get('/agent-writes', async (req: Request, res: Response): Promise<void> => {
+  const raw = req.query.ids;
+  if (typeof raw !== 'string' || Object.keys(req.query).some(key => key !== 'ids')) {
+    res.status(400).json({ success: false, code: 'INVALID_ACTIVITY_IDS', error: 'ids must be a comma-separated list of up to 100 Task UUIDs' });
+    return;
+  }
+  const values = raw.split(',').map(value => value.trim());
+  if (values.length > TASK_AGENT_WRITES_MAX_IDS || values.some(value => !isValidTaskId(value))) {
+    res.status(400).json({ success: false, code: 'INVALID_ACTIVITY_IDS', error: 'ids must be a comma-separated list of up to 100 Task UUIDs' });
+    return;
+  }
+  try {
+    const authReq = req as AuthRequest;
+    const ids = [...new Set(values.map(value => value.toLowerCase()))];
+    const allowed = await filterAuthorizedResources(authReq, 'read', ids,
+      id => ({ type: 'task', id }));
+    const labelScope = scopesSatisfy(authReq.scopes, requiredScopeFor('GET', '/telemetry/sessions'))
+      ? telemetryReadScopeFor(authReq.authorizationActor ?? actorFromRequest(authReq))
+      : null;
+    const observedAt = new Date();
+    const writes = await taskAgentWritesService.writesForTasks(allowed, labelScope, observedAt);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, observedAt: observedAt.toISOString(), staleAfterMs: TELEMETRY_STALE_MS, writes });
+  } catch (err) {
+    if (sendReviewEvidenceBusy(res, err)) return;
+    const errorId = logCaughtFailure('[Tasks API] Task agent-writes read failed:', err);
+    res.status(503).json({ success: false, code: 'TASK_AGENT_WRITES_UNAVAILABLE', error: 'Task agent writes could not be read', errorId });
+  }
+});
+
+// Telemetry design v3 section 4.3 (E961, TQ5 A): which agent SESSIONS are on
+// each Task — active, idle, stale or finished — and, for a viewer holding
+// services:read, who, which models and how much spend. Two gates: the shared
+// batched Task read predicate (an unreadable id is omitted), then the viewer's
+// telemetry narrowing, applied to every link whether or not services:read is
+// held, so another Account's sessions on a shared Task are omitted entirely.
+// At most 100 ids, no-store, a fixed 503. This collection must precede /:id.
+router.get('/session-activity', async (req: Request, res: Response): Promise<void> => {
+  const raw = req.query.ids;
+  if (typeof raw !== 'string' || Object.keys(req.query).some(key => key !== 'ids')) {
+    res.status(400).json({ success: false, code: 'INVALID_ACTIVITY_IDS', error: 'ids must be a comma-separated list of up to 100 Task UUIDs' });
+    return;
+  }
+  const values = raw.split(',').map(value => value.trim());
+  if (values.length > TASK_SESSION_ACTIVITY_MAX_IDS || values.some(value => !isValidTaskId(value))) {
+    res.status(400).json({ success: false, code: 'INVALID_ACTIVITY_IDS', error: 'ids must be a comma-separated list of up to 100 Task UUIDs' });
+    return;
+  }
+  try {
+    const taskIds = [...new Set(values.map((value) => value.toLowerCase()))];
+    const authReq = req as AuthRequest;
+    const allowed = await filterAuthorizedResources(authReq, 'read', taskIds, id => ({ type: 'task', id }));
+    const viewerScope = telemetryReadScopeFor(authReq.authorizationActor ?? actorFromRequest(authReq));
+    const detail = scopesSatisfy(authReq.scopes, requiredScopeFor('GET', '/telemetry/sessions'));
+    const observedAt = new Date();
+    const activity = await taskSessionActivityService.activityForTasks(viewerScope, allowed, detail, observedAt);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, observedAt: observedAt.toISOString(), staleAfterMs: TELEMETRY_STALE_MS, activity });
+  } catch (err) {
+    if (sendReviewEvidenceBusy(res, err)) return;
+    const errorId = logCaughtFailure('[Tasks API] Task session activity read failed:', err);
+    res.status(503).json({ success: false, code: 'TASK_SESSION_ACTIVITY_UNAVAILABLE', error: 'Task session activity could not be read', errorId });
+  }
+});
+
 router.get('/ids', async (req: Request, res: Response): Promise<void> => {
   try {
     const parseList = (value: unknown, fallback: string[] = []): string[] => {
@@ -1210,6 +1354,24 @@ router.get('/aggregates', async (req: Request, res: Response): Promise<void> => 
 });
 
 /**
+ * A Task's Subtask progress as the graph read sends it: done of total and,
+ * when the read counted them, the Subtasks in each state (E795: the map card
+ * draws Task detail's segmented bar). Null when the Task has no Subtasks.
+ */
+function graphProgress(
+  bar: { done: number; total: number; byStatus?: Record<string, number> } | undefined,
+): { done: number; total: number; byStatus?: Record<string, number> } | null {
+  if (!bar || bar.total <= 0) return null;
+  return { done: bar.done, total: bar.total, ...(bar.byStatus ? { byStatus: bar.byStatus } : {}) };
+}
+
+/** The per-state counts in a stable order, for the graph ETag. */
+function progressStatusSignature(byStatus: Record<string, number> | undefined): string {
+  if (!byStatus) return '';
+  return Object.keys(byStatus).sort().map(status => `${status}=${byStatus[status]}`).join(';');
+}
+
+/**
  * GET /tasks/graph — the Map's bulk read (design 986be411 §5, candidate A3;
  * seed 0ddaaf74): compact nodes + edges for the filtered scope in a FIXED
  * number of queries (one scope read, one dependency-edge read, one
@@ -1297,7 +1459,7 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
     // §3 taxonomy data: progress for the tile bar, linked reports for the
     // report pills. Read with the edge families, BEFORE the 304 return, so
     // the validator covers them too.
-    let progress: Array<{ taskId: string; done: number; total: number }> = [];
+    let progress: Array<{ taskId: string; done: number; total: number; byStatus?: Record<string, number> }> = [];
     let reports: Array<{ id: string; taskId: string; title: string }> = [];
     if (lod === 'task') {
       const referencedPhaseIds = [...new Set(
@@ -1343,7 +1505,9 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
     // task's updated_at necessarily rotates — a subtask ticking over or an
     // agent picking a task up must not be served from a stale cache.
     const taxonomySignature = [
-      progress.map(row => `g:${row.taskId}:${row.done}/${row.total}`).sort().join(','),
+      // E795: the per-state counts are drawn too, so a Subtask moving from in
+      // progress to review (done unchanged) must rotate the validator as well.
+      progress.map(row => `g:${row.taskId}:${row.done}/${row.total}:${progressStatusSignature(row.byStatus)}`).sort().join(','),
       // The title is rendered (pill tooltip + accessible name), so a
       // title-only edit MUST rotate the validator. Length-prefixed because
       // free text may contain the ':' and ',' that delimit these fields.
@@ -1402,7 +1566,7 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
           // Coarse liveness only: the agent's NAME answers "who is working
           // on this now" without disclosing session internals.
           agent: row.agent ?? null,
-          progress: bar && bar.total > 0 ? { done: bar.done, total: bar.total } : null,
+          progress: graphProgress(bar),
         };
       }),
       edges: [
@@ -1428,7 +1592,7 @@ router.get('/graph', async (req: Request, res: Response): Promise<void> => {
           const bar = progress.find(entry => entry.taskId === id);
           return {
             id,
-            progress: bar && bar.total > 0 ? { done: bar.done, total: bar.total } : null,
+            progress: graphProgress(bar),
           };
         }),
       } : {}),
@@ -1570,6 +1734,7 @@ router.post('/reviewer/:id/run', async (req: Request, res: Response): Promise<vo
     const outcome = await taskReviewerService.runReview(req.params.id, {
       dryRun: req.body?.dryRun === true,
       triggeredBy: req.body?.triggeredBy || 'user',
+      actor: reportContextActor(req),
     });
     res.json({ success: true, dryRun: req.body?.dryRun === true, outcome });
   } catch (err) {
@@ -1661,7 +1826,7 @@ router.post('/:id/notifications/deliver', async (req: Request, res: Response): P
  * GET /tasks/next
  * Next auto-start task in the todo queue (todo + autoStart + not blocked).
  *
- * ROUTE ORDER MATTERS: 'next', 'current' and 'notifications' are reserved
+ * ROUTE ORDER MATTERS: 'next' and 'current' are reserved
  * static path segments. Express matches routes in registration order, so
  * every literal route MUST be registered BEFORE the '/:id' wildcard below —
  * otherwise '/:id' swallows the request and rejectInvalidTaskIdParam()
@@ -1695,130 +1860,6 @@ router.get('/next', async (req: Request, res: Response): Promise<void> => {
 });
 
 /**
- * The notification centre's viewer, built from the request the shared
- * middleware already authenticated (card b1e3b16d, hub lane L2). null for an
- * identity with no resolved principal: read state is per principal, so there
- * is nothing to read it for.
- */
-function notificationViewer(req: AuthRequest): NotificationViewer | null {
-  const principalId = req.principal?.id;
-  if (!principalId) return null;
-  const isSession = isLoginSessionKind(req.authMethod);
-  const administrator = isSession && administratorSessionOf({
-    authMethod: req.authMethod,
-    handle: req.userId,
-    principalRole: req.principal?.role ?? null,
-    sessionRole: req.sessionRole ?? null,
-  }, resolveActorRole, APPROVAL_DECIDE_ACT).ok;
-  const scopes = req.scopes ?? null;
-  return {
-    principalId,
-    isRoot: scopesSatisfy(scopes, 'root'),
-    isSession,
-    isAdministrator: administrator,
-    canReadSkills: scopesSatisfy(scopes, 'skills:read'),
-    // The same test GET /skills/:id/versions applies before it lists an
-    // unpublished version (routes/skills.ts canManage).
-    canManageSkills: Boolean(scopes?.includes('root') || scopes?.includes('skills:write') || scopes?.includes('skills:admin')),
-    taskScope: authorizedListScope(req, 'task', 'read'),
-  };
-}
-
-type NotificationFilters = Pick<NotificationQuery, 'types' | 'who'>;
-
-/** `?type=` (one type, or several comma-separated; `all` is every type) and
- * `?who=` (`mine`, the default, or `all`). A value outside the grammar is a
- * 400, never a silently wider list. */
-function parseNotificationFilters(source: Record<string, unknown>): NotificationFilters | { error: string } {
-  const rawType = source.type;
-  let types: NotificationType[] = [];
-  if (rawType !== undefined && rawType !== '' && rawType !== 'all') {
-    if (typeof rawType !== 'string') return { error: 'type must be one value or a comma-separated list' };
-    const parts = rawType.split(',').map((part) => part.trim()).filter(Boolean);
-    const unknown = parts.filter((part) => !(NOTIFICATION_TYPES as readonly string[]).includes(part));
-    if (unknown.length > 0) return { error: `Unknown notification type: ${unknown.join(', ')} (one of ${NOTIFICATION_TYPES.join(', ')})` };
-    types = [...new Set(parts)] as NotificationType[];
-  }
-  const rawWho = source.who;
-  if (rawWho !== undefined && rawWho !== '' && rawWho !== 'mine' && rawWho !== 'all') {
-    return { error: 'who must be mine or all' };
-  }
-  const who: NotificationWho = rawWho === 'all' ? 'all' : 'mine';
-  return { types, who };
-}
-
-function sendPrincipalRequired(res: Response): void {
-  sendApiError(res, 403, 'PRINCIPAL_REQUIRED', 'Notifications are read per principal, and this identity has no resolved principal');
-}
-
-/**
- * GET /tasks/notifications
- * The notification history (card b1e3b16d, hub lane L2): every status move,
- * stuck notice, review request, approval event and skill decision this
- * caller may see, newest first, keyset-paged, with per-principal read state.
- *
- *   ?who=mine|all       "My work" (default, E44 Q4) or everything I can see
- *   ?type=<t>[,<t>]     status | stuck | review | approval | skill
- *   ?unread=true        only rows this principal has not read
- *   ?before=<cursor>    the page after the row whose `cursor` this is
- *   ?limit=<n>          1-100, default 50
- *
- * The task.stuck notice stays ADDRESSED (RH-P3.C8): only the task's shepherd,
- * else creator, else owner — or root — sees it, under every filter. Every task
- * row is narrowed by the shared task predicate IN the query, so no page is
- * short and no unreadable task yields a row or a title.
- * NOTE: Registered here (before '/:id') — see route-order comment on /next.
- */
-router.get('/notifications', async (req: Request, res: Response): Promise<void> => {
-  try {
-    const authReq = req as AuthRequest;
-    const filters = parseNotificationFilters(req.query as Record<string, unknown>);
-    if ('error' in filters) { sendApiError(res, 400, 'INVALID_NOTIFICATION_FILTER', filters.error); return; }
-    const before = parseBefore(req.query.before);
-    if (before === 'invalid') {
-      sendApiError(res, 400, 'INVALID_NOTIFICATION_CURSOR', 'before must be a cursor this route returned');
-      return;
-    }
-    const rawLimit = req.query.limit;
-    const limit = rawLimit === undefined ? NOTIFICATION_PAGE_DEFAULT : Number(rawLimit);
-    if (!Number.isInteger(limit) || limit < 1 || limit > NOTIFICATION_PAGE_MAX) {
-      sendApiError(res, 400, 'INVALID_NOTIFICATION_LIMIT', `limit must be an integer from 1 to ${NOTIFICATION_PAGE_MAX}`);
-      return;
-    }
-    const viewer = notificationViewer(authReq);
-    if (!viewer) { sendPrincipalRequired(res); return; }
-    const unreadOnly = req.query.unread === 'true' || req.query.unread === '1';
-    const query: NotificationQuery = { ...filters, unreadOnly, before, limit };
-    const [page, unreadCount] = await Promise.all([
-      notificationHistoryService.list(viewer, query),
-      notificationHistoryService.unreadCount(viewer, filters),
-    ]);
-
-    res.json({
-      success: true,
-      notifications: page.notifications,
-      count: page.notifications.length,
-      // Bounded: past the ceiling the count is a floor and says so.
-      unreadCount: Math.min(unreadCount, NOTIFICATION_UNREAD_CEILING),
-      unreadCountCapped: unreadCount > NOTIFICATION_UNREAD_CEILING,
-      nextCursor: page.nextCursor,
-      hasMore: page.hasMore,
-      who: filters.who,
-      types: filters.types.length > 0 ? filters.types : [...NOTIFICATION_TYPES],
-    });
-  } catch (err) {
-    if (sendReviewEvidenceBusy(res, err)) return;
-    const errorId = logCaughtFailure('[Tasks API] Error getting notifications:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Notifications could not be read',
-      code: 'NOTIFICATIONS_READ_FAILED',
-      errorId
-    });
-  }
-});
-
-/**
  * GET /tasks/:id/timeline
  * Returns durable task/session timeline entries, including legacy fallbacks.
  */
@@ -1838,6 +1879,54 @@ router.get('/:id/stream', async (req: Request, res: Response): Promise<void> => 
   } catch (error) {
     if (sendReviewEvidenceBusy(res, error)) return;
     sendTaskElementError(res, error);
+  }
+});
+
+// Telemetry design v3 section 4.3 item 4: one Task's linked agent sessions, a
+// page at a time (limit 1-200, default 50; offset; includeFinished, default
+// true), with totals over every session considered. The Task is read-gated
+// (an unreadable Task is the same 404 as a missing one) and every link is
+// narrowed to the viewer's telemetry scope, exactly as session-activity.
+router.get('/:id/sessions', async (req: Request, res: Response): Promise<void> => {
+  if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+  const allowedKeys = new Set(['includeFinished', 'limit', 'offset']);
+  const query = req.query as Record<string, unknown>;
+  const single = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
+  const limitRaw = single(query.limit);
+  const offsetRaw = single(query.offset);
+  const finishedRaw = single(query.includeFinished);
+  const limit = limitRaw === undefined ? TASK_SESSIONS_DEFAULT_LIMIT : Number(limitRaw);
+  const offset = offsetRaw === undefined ? 0 : Number(offsetRaw);
+  if (Object.keys(query).some(key => !allowedKeys.has(key))
+    || !Number.isInteger(limit) || limit < 1 || limit > TASK_SESSIONS_MAX_LIMIT
+    || !Number.isInteger(offset) || offset < 0
+    || (finishedRaw !== undefined && finishedRaw !== 'true' && finishedRaw !== 'false')) {
+    res.status(400).json({
+      success: false, code: 'INVALID_TASK_SESSIONS_QUERY',
+      error: `limit must be 1-${TASK_SESSIONS_MAX_LIMIT}, offset a whole number, includeFinished true or false`,
+    });
+    return;
+  }
+  try {
+    const authReq = req as AuthRequest;
+    const taskId = req.params.id.toLowerCase();
+    const allowed = await filterAuthorizedResources(authReq, 'read', [taskId], id => ({ type: 'task', id }));
+    if (allowed.length === 0) {
+      res.status(404).json({ success: false, code: 'TASK_NOT_FOUND', error: 'Task not found' });
+      return;
+    }
+    const viewerScope = telemetryReadScopeFor(authReq.authorizationActor ?? actorFromRequest(authReq));
+    const detail = scopesSatisfy(authReq.scopes, requiredScopeFor('GET', '/telemetry/sessions'));
+    const observedAt = new Date();
+    const list = await taskSessionActivityService.sessionsForTask(viewerScope, taskId, {
+      detail, now: observedAt, includeFinished: finishedRaw !== 'false', limit, offset,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, observedAt: observedAt.toISOString(), staleAfterMs: TELEMETRY_STALE_MS, ...list });
+  } catch (err) {
+    if (sendReviewEvidenceBusy(res, err)) return;
+    const errorId = logCaughtFailure('[Tasks API] Task sessions read failed:', err);
+    res.status(503).json({ success: false, code: 'TASK_SESSION_ACTIVITY_UNAVAILABLE', error: 'Task sessions could not be read', errorId });
   }
 });
 
@@ -1976,6 +2065,21 @@ router.get('/:id', async (req: Request, res: Response): Promise<void> => {
       reportMaintenanceAccess: (req as AuthRequest).principal
         ? await taskElementService.taskReportMaintenanceAccess(task.id, taskElementActor(req))
         : {allowed:false,reason:'TASK_REPORT_AUTHORITY_REVOKED'},
+      // Review fix RF-2 (E762): may THIS caller record a review-evidence
+      // supersession link? Display hint only; the write repeats the check.
+      supersessionLinkAccess: (req as AuthRequest).principal
+        ? await taskElementService.supersessionLinkAccess(task.id, taskElementActor(req))
+        : { allowed: false },
+      // Card a5ff4546 (owner ruling E766): may THIS caller add or remove a
+      // Dependency of this Task? Display hint only, asked of the same shared
+      // stages the two routes pass; each write repeats every check.
+      dependencyAccess: await taskDependencyAccess(req as AuthRequest, task.id),
+      // Card f3322b25 (E767, design section 2.7): may THIS caller link a
+      // Report, and unlink each live one? Display hint only, following
+      // supersessionLinkAccess; each write repeats every check.
+      reportLinkAccess: (req as AuthRequest).principal
+        ? await reportLinkAccessHint(req as AuthRequest, task.id)
+        : { link: false, unlink: {} },
       // Card 50b5e9c4 slice 3: the Task carries its bounded Report context —
       // the five newest authorized Report summaries, separate pinned
       // evidence, the authorized total and the cursor for the rest. Never
@@ -2156,6 +2260,7 @@ router.post('/', idempotent('task.create'), async (req: Request, res: Response):
     });
   } catch (err) {
     if (sendReviewEvidenceBusy(res, err)) return;
+    if (sendTaskReportLinkRouteRequired(res, err)) return;
     if (sendLifecyclePolicyError(res, err)) return;
     if (err instanceof GrantError) {
       sendApiError(res, err.status, err.code, err.message);
@@ -2480,6 +2585,7 @@ router.patch('/:id', idempotent('task.patch'), async (req: Request, res: Respons
     });
   } catch (err) {
     if (sendReviewEvidenceBusy(res, err)) return;
+    if (sendTaskReportLinkRouteRequired(res, err)) return;
     if (sendLifecyclePolicyError(res, err)) return;
     if (err instanceof ProfileValidationError) {
       // Fixed-text diagnostics only — the profile pipeline's messages are
@@ -2545,8 +2651,19 @@ router.patch('/:id/access', async (req: Request, res: Response): Promise<void> =
       });
       return;
     }
+    const policyGate = await objectRoleService.requireAccessPolicyStanding(req as AuthRequest, 'task', req.params.id);
+    if (!policyGate.allowed) {
+      res.status(policyGate.status).json({ success: false, code: policyGate.code, error: policyGate.message });
+      return;
+    }
+    const authReq = req as AuthRequest;
+    const actorHandle = authReq.principal?.handle ?? authReq.userId ?? null;
     const policy = await taskAccessService.setRestrictedAccess(req.params.id, {
-      restricted: body.restricted, reason: body.reason, actorPrincipalId,
+      restricted: body.restricted,
+      reason: body.reason,
+      actorPrincipalId,
+      ...(actorHandle ? { actorHandle } : {}),
+      ...(authReq.authMethod ? { audit: auditActorFromRequest(authReq) } : {}),
     });
     res.json({ success: true, task: { id: policy.taskId, restrictedAccess: policy.restrictedAccess } });
   } catch (err) {
@@ -2569,10 +2686,11 @@ router.patch('/:id/access', async (req: Request, res: Response): Promise<void> =
  */
 router.delete('/:id', async (req: Request, res: Response) => {
   try {
-    await taskManager.deleteTask(req.params.id);
+    await taskManager.deleteTask(req.params.id, requestActor(req));
     res.json({ success: true });
   } catch (err) {
     if (sendReviewEvidenceBusy(res, err)) return;
+    if (sendTaskReportLinkRouteRequired(res, err)) return;
     if (sendLifecyclePolicyError(res, err)) return;
     if (err instanceof NotFoundFault) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -2697,9 +2815,35 @@ router.post('/:id/notes', idempotent('task.note.append'), async (req: Request, r
  * Server cap 200 ids per request (client batches above it). Per-Task
  * results are reported honestly — partial failure is data, never a silent
  * skip. Each archived Task carries the same audit trail as a single archive.
+ *
+ * Keyed retry (card 2bc7b303, subtask 2085113; E960 item 3): an optional
+ * Idempotency-Key mounts `task.bulk.archive`. A same-key retry of a stored
+ * answer that still holds a Task not archived RESUMES (middleware
+ * RESUMABLE_OPERATIONS): every Task is checked again under current authority,
+ * a Task the stored answer reports archived is carried (`carried: true`)
+ * without a second act, and only the rest reach the archive. A Task the caller
+ * can no longer write answers NOT_FOUND, carried or not. `readBack` compares
+ * expected against actual for every Task the caller may write.
  */
 const BULK_ARCHIVE_CAP = 200;
-router.post('/bulk-archive', async (req: Request, res: Response): Promise<void> => {
+
+/** The archived rows of a stored bulk answer, by id; anything else is ignored. */
+function carriedBulkArchive(stored: string | undefined): Map<string, 'ARCHIVED' | 'ALREADY_ARCHIVED'> {
+  const out = new Map<string, 'ARCHIVED' | 'ALREADY_ARCHIVED'>();
+  if (stored === undefined) return out;
+  try {
+    const answer = JSON.parse(stored) as { results?: unknown };
+    if (!Array.isArray(answer.results)) return out;
+    for (const row of answer.results as Array<{ id?: unknown; archived?: unknown; code?: unknown }>) {
+      if (row && typeof row.id === 'string' && row.archived === true) {
+        out.set(row.id, row.code === 'ALREADY_ARCHIVED' ? 'ALREADY_ARCHIVED' : 'ARCHIVED');
+      }
+    }
+  } catch { /* An unreadable stored answer carries nothing: every Task is checked afresh. */ }
+  return out;
+}
+
+router.post('/bulk-archive', idempotent('task.bulk.archive'), async (req: Request, res: Response): Promise<void> => {
   try {
     const body = req.body || {};
     const taskIds = body.taskIds;
@@ -2731,16 +2875,40 @@ router.post('/bulk-archive', async (req: Request, res: Response): Promise<void> 
       taskIds as string[],
       (id: string) => ({ type: 'task', id }),
     ));
+    const resumed = resumedAnswer(req);
+    const carried = carriedBulkArchive(resumed);
+    const writable = (taskIds as string[]).filter(id => writableIds.has(id));
+    const before = await taskManager.bulkArchiveSnapshot(writable);
+    const startedAt = new Date();
     const outcome = await taskManager.bulkArchiveCompleted(
-      (taskIds as string[]).filter(id => writableIds.has(id)),
+      writable.filter(id => !carried.has(id)),
       { reason },
       requestActor(req)
     );
     const byId = new Map(outcome.results.map(result => [result.id, result]));
-    const results = (taskIds as string[]).map(id => byId.get(id)
-      ?? { id, archived: false, code: 'NOT_FOUND' as const, error: 'Task not found' });
+    const results: Array<{ id: string; archived: boolean; code: string; error?: string; carried?: boolean }> =
+      (taskIds as string[]).map(id => {
+        const notFound = { id, archived: false, code: 'NOT_FOUND', error: 'Task not found' };
+        if (!writableIds.has(id)) return notFound;
+        const fresh = byId.get(id);
+        if (fresh) return fresh;
+        const prior = carried.get(id);
+        return prior ? { id, archived: true, code: prior, carried: true } : notFound;
+      });
     const archivedCount = results.filter(r => r.archived).length;
-    res.json({ success: true, results, archivedCount, failedCount: results.length - archivedCount });
+    // The act has happened: a read-back that cannot run is reported, never a
+    // 500 that would discard the per-Task results this call produced.
+    let readBack: Record<string, unknown>;
+    try {
+      readBack = { ...(await taskManager.bulkArchiveReadBack(results, before, startedAt)) };
+    } catch (readBackError) {
+      const errorId = logCaughtFailure('[Tasks API] bulk archive read-back failed:', readBackError);
+      readBack = { checked: 0, clean: false, drift: [], unavailable: true, errorId };
+    }
+    res.json({
+      success: true, results, archivedCount, failedCount: results.length - archivedCount, readBack,
+      ...(resumed !== undefined ? { retry: { resumed: true, carried: results.filter(r => r.carried).length } } : {}),
+    });
   } catch (err) {
     if (sendReviewEvidenceBusy(res, err)) return;
     // Safety floor (review f98d127b B1): fixed envelope, never the exception.
@@ -2762,6 +2930,7 @@ router.post('/:id/unarchive', async (req: Request, res: Response): Promise<void>
     res.json(result);
   } catch (err) {
     if (sendReviewEvidenceBusy(res, err)) return;
+    if (sendTaskReportLinkRouteRequired(res, err)) return;
     if (sendLifecyclePolicyError(res, err)) return;
     // Known domain outcomes are identified by CLASS, never message substring,
     // and their response text is constructed from fixed wording + the
@@ -2916,6 +3085,56 @@ router.post('/:id/references', idempotent('task.reference.create'), async (req: 
   }
 });
 
+/**
+ * Card f3322b25 (owner ruling E767, design E830 section 2.7): the Report link
+ * door. The point stage asks Task `read` (an unreadable Task is concealed);
+ * the handler decides Report read, link and unlink standing, the state rules
+ * and the evidence-of-record protection, in the design's check order.
+ */
+router.get('/:id/report-links', async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const include = req.query.include;
+    if (include !== undefined && include !== 'unlinked') {
+      sendApiError(res, 400, 'INVALID_INCLUDE', "include must be 'unlinked' when present"); return;
+    }
+    const listed = await taskReportLinkService.list(req.params.id, taskElementActor(req), include === 'unlinked');
+    res.json({ success: true, ...listed });
+  } catch (error) {
+    sendReportLinkError(res, error);
+  }
+});
+
+router.post('/:id/report-links', idempotent('task.report.link'), async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const body = req.body ?? {};
+    if (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((key) => key !== 'reportId')) {
+      sendApiError(res, 400, 'INVALID_REPORT_LINK', 'The body is { reportId }', undefined, { field: 'reportId' }); return;
+    }
+    const result = await taskReportLinkService.link(req.params.id, body.reportId, taskElementActor(req));
+    res.status(result.alreadyLinked ? 200 : 201).json({
+      success: true, taskId: req.params.id, reportId: String(body.reportId).toLowerCase(), ...result,
+    });
+  } catch (error) {
+    sendReportLinkError(res, error);
+  }
+});
+
+router.post('/:id/report-links/:reportId/unlink', idempotent('task.report.unlink'), async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (rejectInvalidTaskIdParam(req.params.id, res)) return;
+    const body = req.body ?? {};
+    if (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((key) => key !== 'reason')) {
+      sendApiError(res, 400, 'INVALID_REPORT_UNLINK', 'The body is { reason }', undefined, { field: 'reason' }); return;
+    }
+    const result = await taskReportLinkService.unlink(req.params.id, req.params.reportId, body.reason, taskElementActor(req));
+    res.json({ success: true, taskId: req.params.id, reportId: req.params.reportId.toLowerCase(), ...result });
+  } catch (error) {
+    sendReportLinkError(res, error);
+  }
+});
+
 router.post('/:id/stream/:entryId/redact', async (req: Request, res: Response): Promise<void> => {
   try {
     if (rejectInvalidTaskIdParam(req.params.id, res)) return;
@@ -2942,6 +3161,7 @@ router.post('/:id/archive', async (req: Request, res: Response): Promise<void> =
     res.json(result);
   } catch (err) {
     if (sendReviewEvidenceBusy(res, err)) return;
+    if (sendTaskReportLinkRouteRequired(res, err)) return;
     if (sendLifecyclePolicyError(res, err)) return;
     if (err instanceof RequestFaultError) {
       res.status(err.status).json({ success: false, code: err.code, error: err.message });
@@ -3745,6 +3965,11 @@ router.patch('/:id/subtasks/by-id/:subtaskId/status', async (req: Request, res: 
       return;
     }
     const actorRole = getRequestAutomationRole(req);
+    if ((req as AuthRequest).authMethod === 'gateway_obo'
+      && (completionMode === 'owner' || !['in-progress', 'review', 'stuck'].includes(String(status)))) {
+      res.status(403).json(gatewayClearanceRefusedBody());
+      return;
+    }
     const task = await taskManager.updateSubtaskStatusById(
       id, subtaskId, status, actorRole, reviewNote, blockedReason, requestActor(req), completionMode === 'owner',
     );
@@ -4179,74 +4404,6 @@ router.get('/:id/subtasks/summary', async (req: Request, res: Response): Promise
       success: false, 
       error: 'The subtask summary could not be read',
       code: 'SUBTASK_SUMMARY_READ_FAILED',
-      errorId
-    });
-  }
-});
-
-// ============================================================
-// Notification Endpoints
-// ============================================================
-
-// NOTE: GET /notifications moved above the '/:id' wildcard (route order) —
-// see the /next route comment. POST routes below are safe: no bare POST /:id
-// route exists, so these literal POST paths cannot be shadowed.
-
-/**
- * POST /notifications/:itemKey/read
- * Mark ONE notification read for THIS principal (card b1e3b16d, hub lane L2).
- * `:itemKey` is the item key the history returned (it is not a Task id, so it
- * is not named `:id`, which the Task id guard above covers). An item the
- * caller cannot see is answered exactly as an absent one, and nobody else's
- * read state moves.
- */
-router.post('/notifications/:itemKey/read', async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { itemKey: id } = req.params;
-    const viewer = notificationViewer(req as AuthRequest);
-    if (!viewer) { sendPrincipalRequired(res); return; }
-    const marked = ITEM_KEY_PATTERN.test(id) && await notificationHistoryService.markRead(viewer, id);
-    if (!marked) {
-      sendApiError(res, 404, 'NOTIFICATION_NOT_FOUND', 'Notification not found');
-      return;
-    }
-    res.json({ success: true });
-  } catch (err) {
-    if (sendReviewEvidenceBusy(res, err)) return;
-    const errorId = logCaughtFailure('[Tasks API] Error marking notification as read:', err);
-    res.status(500).json({
-      success: false,
-      error: 'The notification could not be marked read',
-      code: 'NOTIFICATION_MARK_READ_FAILED',
-      errorId
-    });
-  }
-});
-
-/**
- * POST /notifications/read-all
- * Mark everything read for THIS principal, within `?type=` and `?who=` (the
- * same grammar and the same default as the history read). Filtered, it writes
- * one read row per visible unread item under the filter; unfiltered (`who=all`,
- * every type) it moves this principal's read mark to now. It never touches a
- * row the caller cannot see under the filter, nor another principal's state.
- */
-router.post('/notifications/read-all', async (req: Request, res: Response): Promise<void> => {
-  try {
-    const source = { ...(req.body && typeof req.body === 'object' ? req.body : {}), ...(req.query as Record<string, unknown>) };
-    const filters = parseNotificationFilters(source);
-    if ('error' in filters) { sendApiError(res, 400, 'INVALID_NOTIFICATION_FILTER', filters.error); return; }
-    const viewer = notificationViewer(req as AuthRequest);
-    if (!viewer) { sendPrincipalRequired(res); return; }
-    const count = await notificationHistoryService.markAllRead(viewer, filters);
-    res.json({ success: true, markedCount: count });
-  } catch (err) {
-    if (sendReviewEvidenceBusy(res, err)) return;
-    const errorId = logCaughtFailure('[Tasks API] Error marking all notifications as read:', err);
-    res.status(500).json({
-      success: false,
-      error: 'Notifications could not be marked read',
-      code: 'NOTIFICATIONS_MARK_READ_FAILED',
       errorId
     });
   }

@@ -397,6 +397,10 @@ async function searchSkills(req: AuthRequest, input: BoardSearchInput): Promise<
 export interface BoardObject {
   content: string;
   compartment: BoardCompartment;
+  title?: string;
+  status?: string;
+  subtaskCount?: number;
+  completedSubtaskCount?: number;
 }
 
 /**
@@ -489,20 +493,41 @@ async function readReport(req: AuthRequest, id: string): Promise<BoardObject | n
   return { content: String(result.rows[0].content ?? ''), compartment: 'reports' };
 }
 
+function safeTaskCount(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'string' && /^\d+$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
 async function readTask(req: AuthRequest, id: string): Promise<BoardObject | null> {
   const params: unknown[] = [id];
   const scope = authorizedListScope(req, 'task', 'read');
   const condition = scope.render(params.length + 1);
   params.push(...condition.params);
   const result = await pool.query(
-    `SELECT t.title, COALESCE(t.description, '') AS description
+    `SELECT t.title, t.status, COALESCE(t.description, '') AS description,
+            (SELECT COUNT(*)::int FROM subtasks st WHERE st.task_id = t.id) AS subtask_count,
+            (SELECT COUNT(*)::int FROM subtasks st WHERE st.task_id = t.id AND st.status IN ('completed', 'skipped')) AS completed_subtask_count
        FROM ${scope.from}
       WHERE t.id = $1::uuid AND ${condition.sql}
       LIMIT 1`,
     params,
   );
   if (result.rows.length === 0) return null;
-  return { content: String(result.rows[0].description ?? ''), compartment: 'tasks' };
+  const row = result.rows[0];
+  const subtaskCount = safeTaskCount(row.subtask_count);
+  const completedSubtaskCount = safeTaskCount(row.completed_subtask_count);
+  return {
+    content: String(row.description ?? ''),
+    compartment: 'tasks',
+    ...(row.title !== undefined && row.title !== null ? { title: String(row.title) } : {}),
+    ...(row.status !== undefined && row.status !== null ? { status: String(row.status) } : {}),
+    ...(subtaskCount !== undefined ? { subtaskCount } : {}),
+    ...(completedSubtaskCount !== undefined ? { completedSubtaskCount } : {}),
+  };
 }
 
 async function readSkill(req: AuthRequest, id: string): Promise<BoardObject | null> {

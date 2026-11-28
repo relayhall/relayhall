@@ -3,7 +3,9 @@ import { Button } from '../Button';
 import { StepUpDialog } from '../access/StepUpDialog';
 import { useStepUpRetry } from '../access/useStepUpRetry';
 import { sendWithStepUpRetry } from '../../utils/stepUpChallenge';
+import { RequestChangeDrawerButton } from '../approvals/RequestChangeDrawer';
 import { ScopeNarrowing } from './ScopeNarrowing';
+import { Select } from '../ui/Select';
 import { authenticatedFetch } from '../../utils/auth';
 import type { ConnectionCredential } from '../../types/connections';
 
@@ -25,6 +27,7 @@ export const CredentialPermissionsEditor: React.FC<{
   const [pending, setPending] = useState(false);
   const [stepUp, setStepUp] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const { askForToken, retryDialog } = useStepUpRetry();
   useEffect(() => { onLockedChange?.(pending || stepUp); }, [pending, stepUp, onLockedChange]);
@@ -37,7 +40,7 @@ export const CredentialPermissionsEditor: React.FC<{
   const changed = transport !== credential.transport || selected.length !== credential.scopes.length
     || selected.some(s => !credential.scopes.includes(s));
   const save = async (stepUpToken?: string) => {
-    setStepUp(false); setPending(true); setError(null); setNotice(null);
+    setStepUp(false); setPending(true); setError(null); setErrorCode(null); setNotice(null);
     try {
       const send = (token: string | undefined) => authenticatedFetch(`${API_BASE}/credentials/${credential.id}`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
@@ -55,31 +58,50 @@ export const CredentialPermissionsEditor: React.FC<{
         ? await sendWithStepUpRetry(send, stepUpToken, { action: 'credential.edit', targetId: credential.id }, askForToken)
         : await (async () => { const response = await send(undefined); return { response, body: await response.json().catch(() => null) }; })();
       const response = sent.response;
-      const data = (sent.body ?? {}) as { success?: boolean; code?: string; message?: string };
+      const data = (sent.body ?? {}) as {
+        success?: boolean;
+        code?: string;
+        message?: string;
+        holdsNow?: string[];
+        holdsWhenDerivationOn?: string[];
+        edit?: { holdsNow?: string[]; holdsWhenDerivationOn?: string[] };
+      };
       if (!response.ok || data.success !== true) {
+        setErrorCode(data.code ?? null);
         setError(['EXCEEDS_ACCOUNT_AUTHORITY', 'EXCEEDS_CONNECTOR_OWN', 'ISSUE_EXCEEDS_SESSION'].includes(data.code ?? '')
           ? `${data.code}: ${data.message || 'The owner’s current authority caps this credential. Nothing was saved or filed.'}`
           : data.message || 'The board refused the permissions edit.');
         return;
       }
-      setNotice('Permissions saved on the existing credential.'); onChanged();
+      const holdsNow = data.holdsNow ?? data.edit?.holdsNow;
+      const holdsWhenDerivationOn = data.holdsWhenDerivationOn ?? data.edit?.holdsWhenDerivationOn;
+      const previewSuffix = Array.isArray(holdsNow) && Array.isArray(holdsWhenDerivationOn)
+        ? ` Holds now: ${holdsNow.join(', ') || 'none'}; holds when derivation is on: ${holdsWhenDerivationOn.join(', ') || 'none'}.`
+        : '';
+      setNotice(`Permissions saved on the existing credential.${previewSuffix}`); onChanged();
     } catch { setError('Could not save permissions. Try again.'); }
     finally { setPending(false); }
   };
   return <div className="conn-permissions-editor">
     <p className="conn-note">{EDIT_PERMISSIONS_COPY}</p>
     {error && <p role="alert" className="conn-error">{error}</p>}
+    {errorCode === 'EXCEEDS_ACCOUNT_AUTHORITY' && (
+      <RequestChangeDrawerButton
+        label="File a request instead"
+        target={{ kind: 'credential', credentialId: credential.id, initialScopes: selected }}
+      />
+    )}
     {notice && <p role="status" className="conn-notice">{notice}</p>}
     {Array.isArray(delegableScopes) ? <ScopeNarrowing available={available} selected={selected}
       onChange={setSelected} readOnly={pending || stepUp} idPrefix={`edit-${credential.id}`} />
       : <p role="status" className="conn-note">The board did not disclose delegable scopes. Permissions editing is unavailable.</p>}
     {credential.scopes.some(s => !available.includes(s)) && <p className="conn-note">Current scopes outside this session’s delegable set: {credential.scopes.filter(s => !available.includes(s)).join(', ')}. Clear the selection to remove them.</p>}
-    <label>Transport <select aria-label="Credential transport" value={transport} disabled={pending || stepUp}
+    <label>Transport <Select aria-label="Credential transport" value={transport} disabled={pending || stepUp}
       onChange={e => setTransport(e.target.value)}>
         {(mayLoosenTransport || credential.transport === 'any') && <option value="any">MCP and API</option>}
         {(mayLoosenTransport || credential.transport === 'any' || credential.transport === 'mcp') && <option value="mcp">MCP only</option>}
         {(mayLoosenTransport || credential.transport === 'any' || credential.transport === 'api') && <option value="api">API only</option>}
-      </select></label>
+      </Select></label>
     {widening ? <div>
       <label>Widening lifetime <select aria-label="Widening lifetime" value={lifetime} onChange={e => setLifetime(e.target.value)} disabled={pending || stepUp}>
         <option value="keep">Keep (until narrowed)</option><option value="until-task">Until this task ends or a date</option></select></label>

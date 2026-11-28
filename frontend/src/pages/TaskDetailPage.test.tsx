@@ -402,6 +402,11 @@ describe('TaskDetailPage routing', () => {
     expect(details).toHaveTextContent('trace-42');
     // the dependency list resolves from an async query — await it
     await waitFor(() => expect(details.querySelector('.task-detail-status-dot--stuck')).toBeInTheDocument());
+    // Card a5ff4546 (E766): the Dependency links to its own Task page, and the
+    // fixture Task carries no server dependencyAccess, so no control is offered.
+    expect(within(details).getByRole('link', { name: 'Dependency Task' })).toHaveAttribute('href', '/tasks/11111111-1111-4111-8111-111111111111');
+    expect(within(details).queryByRole('button', { name: 'Add Dependency' })).not.toBeInTheDocument();
+    expect(details).toHaveTextContent('No Dependents');
   });
 
   // Card d4315f28 (CI runs 5608 and 5647, red then green on re-run). Two
@@ -947,6 +952,48 @@ describe('A6 details consistency (design 986be411 §8)', () => {
     await waitFor(() => expect(writes.some(write => Array.isArray(write.body.links))).toBe(true));
     expect(writes.find(write => Array.isArray(write.body.links))!.body.links)
       .toEqual([{ type: 'reference', title: 'Runbook', url: 'https://example.test/runbook' }]);
+  });
+
+  // Card f3322b25 (E767): PATCH /tasks/{id} refuses any change to the report
+  // entries of `links`; they are shown and changed in "Reports & handovers".
+  test('the Links editor neither shows nor drops a Report link: saving sends it back unchanged (f3322b25)', async () => {
+    const spec = { type: 'reference', title: 'Spec', url: 'https://example.test/spec' };
+    const reportLink = { type: 'report', title: 'Evidence one', url: '/reports/33333333-3333-4333-8333-333333333333' };
+    taskResponse = { ...task, links: [spec, reportLink] as unknown as Task['links'] };
+    const writes = withPrincipals();
+    const user = userEvent.setup();
+    renderRoute('/tasks/' + taskId);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    const details = document.getElementById('task-detail-panel-details')!;
+    expect(within(details).getByRole('link', { name: 'Spec' })).toBeInTheDocument();
+    expect(within(details).queryByRole('link', { name: 'Evidence one' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Edit Links' }));
+    expect(screen.getByRole('button', { name: 'Remove link Spec' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Remove link Evidence one' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Remove link Spec' }));
+    await user.click(screen.getByRole('button', { name: 'Save Links' }));
+    await waitFor(() => expect(writes.some(write => Array.isArray(write.body.links))).toBe(true));
+    expect(writes.find(write => Array.isArray(write.body.links))!.body.links).toEqual([reportLink]);
+  });
+
+  test('Reports & handovers offers Link a Report only when the server hint says so (f3322b25)', async () => {
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => String(input).includes('/report-links')
+      ? new Response(JSON.stringify({ success: true, taskId, links: [], unlinkedCount: 0, unlinked: [] }), { status: 200 })
+      : base(input as any, init as any));
+    taskResponse = { ...task, reportLinkAccess: { link: true, unlink: {} } };
+    renderRoute('/tasks/' + taskId);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    expect(await screen.findByRole('button', { name: 'Link a Report' })).toBeInTheDocument();
+    expect(screen.getByText('No Reports are linked to this Task.')).toBeInTheDocument();
+  });
+
+  test('without the server hint the Report link controls are absent and the door is not read (f3322b25)', async () => {
+    renderRoute('/tasks/' + taskId);
+    await screen.findByRole('heading', { name: 'Reports & handovers' });
+    expect(screen.queryByRole('button', { name: 'Link a Report' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Linked Reports' })).not.toBeInTheDocument();
+    expect(vi.mocked(authenticatedFetch).mock.calls.some(call => String(call[0]).includes('/report-links'))).toBe(false);
   });
 
   test('empty sections render the compact single-line placeholder, not the icon card', async () => {
@@ -1730,18 +1777,33 @@ describe("Report draft lifetime and canonical selection",()=>{
   });
   test("pending query switch refuses; authority loss/recovery and refusal retain exact durable operation",async()=>{
     await selectFirst();fireEvent.change(screen.getByLabelText("Progress"),{target:{value:"Pending first evidence"}});
-    const prior=vi.mocked(authenticatedFetch).getMockImplementation()!;
+    const prior=vi.mocked(authenticatedFetch).getMockImplementation()!;let identityReads=0;let identityGate=Promise.resolve();
     vi.mocked(authenticatedFetch).mockImplementation(async(input,init)=>{
       if(init?.method==="POST")throw new TypeError("fixture lost response");
       if(String(input).includes("/report-operations/"))return new Response(JSON.stringify({code:"TASK_REPORT_AUTHORITY_REVOKED",error:"Reconcile refused"}),{status:403});
+      if(String(input).endsWith("/principals/me")){identityReads++;await identityGate;}
       return prior(input,init);
     });
     fireEvent.click(screen.getByRole("button",{name:"Save Task Report"}));await screen.findByRole("button",{name:"Reconcile Task Report save"});
     const key=`relayhall-task-report:${window.location.origin}:${task.ownerPrincipalId}:${taskId}`;const exact=sessionStorage.getItem(key);
     fireEvent.click(screen.getByTestId("switch-r2"));await screen.findByText(/Report switch refused:/);
     await waitFor(()=>expect(screen.getByTestId("location")).toHaveTextContent("?report=11111111-1111-4111-8111-111111111111"));
+    // Each authority change refetches the Task, and only a change the page has
+    // rendered makes it read the identity again. Without these waits the second
+    // refresh usually cancelled the first refetch, so the loss was never rendered;
+    // when it was, the recovery could land after act(), and the control found
+    // then was unmounted by the identity re-check before the click reached it,
+    // so the click was lost (machinery queue 9b761f09). Hold that read until the
+    // old control is gone, so the only control left to click is the settled one.
+    let reads=identityReads;
     await refresh({reportMaintenanceAccess:{allowed:false,reason:"TASK_REPORT_AUTHORITY_REVOKED"}});
+    await waitFor(()=>expect(identityReads).toBe(reads+1));
+    expect(screen.queryByRole("button",{name:"Reconcile Task Report save"})).not.toBeInTheDocument();
+    let openIdentity!:()=>void;identityGate=new Promise<void>(resolve=>{openIdentity=resolve;});reads=identityReads;
     await refresh({reportMaintenanceAccess:{allowed:true,reason:null}});
+    await waitFor(()=>expect(identityReads).toBe(reads+1));
+    await waitFor(()=>expect(screen.queryByRole("button",{name:"Reconcile Task Report save"})).not.toBeInTheDocument());
+    openIdentity();
     fireEvent.click(await enabledButton("Reconcile Task Report save"));await screen.findByText("Reconcile refused");
     expect(sessionStorage.getItem(key)).toBe(exact);expect(screen.getByLabelText("Progress")).toHaveValue("Pending first evidence");
     expect(screen.getByLabelText("Continue a progress Report")).toHaveValue("11111111-1111-4111-8111-111111111111");

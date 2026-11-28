@@ -125,10 +125,12 @@ function assertFullReadiness(workflow: any): void {
   // drill_controls (the drills that ran in no tier) after mutation_controls,
   // an ordinary job under the same rules, and board_drill_controls after it
   // (the two drills that bring their own databases, moved out so neither job
-  // comes near its budget), ordinary too.
+  // comes near its budget), ordinary too. knowledge_console_controls (the
+  // Knowledge search console drill, moved out of mutation_controls for the
+  // same reason) follows mutation_controls and is ordinary as well.
   expect(Object.keys(workflow.jobs)).toEqual([
-    'carriage_controls', 'mutation_controls', 'drill_controls', 'board_drill_controls', 'authority_edit_controls', 'blueprint_controls',
-    'assignment_coupling_controls', 'live_gates', 'feata_drills', 'scale_load', ownedName,
+    'carriage_controls', 'mutation_controls', 'knowledge_console_controls', 'drill_controls', 'board_drill_controls', 'authority_edit_controls', 'blueprint_controls',
+    'assignment_coupling_controls', 'live_gates_targets', 'live_gates', 'feata_drills', 'scale_load', ownedName,
   ]);
   function unconditional(value: any): void {
     if (!value || typeof value !== 'object') return;
@@ -178,7 +180,7 @@ function assertFullReadiness(workflow: any): void {
     }
   }
 }
-it('both full workflows wait before schema in all eleven unconditional jobs', () => {
+it('both full workflows wait before schema in all thirteen unconditional jobs', () => {
   expect(fullSources[0]).toBe(fullSources[1]);
   expect(fullSources[0]).not.toContain('for (let attempt = 1; attempt <= 45');
   assertFullReadiness(full());

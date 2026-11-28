@@ -28,6 +28,8 @@ describe('Task account ownership', () => {
     request.mockResolvedValueOnce(response({success: true, ownership: snapshot})).mockResolvedValueOnce(response({success: true, ownership: {...snapshot, accountOwnerPrincipalId: 'new-human', changed: true}}));
     render(<TaskAccountOwnershipPanel taskId="task-one" />);
     await fill();
+    expect(screen.getByText(/or use Request a change\./)).toBeTruthy();
+    expect(screen.getByRole('button', {name: 'Request a change'})).toBeTruthy();
     expect(screen.queryByRole('option', {name: 'agent (agent)'})).toBeNull();
     fireEvent.click(screen.getByRole('button', {name: 'Change account owner'}));
     await screen.findByText(/Account ownership changed to/);

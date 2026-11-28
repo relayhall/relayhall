@@ -2,7 +2,7 @@ jest.mock('../mcp/inProcess', () => ({ dispatchInProcess: jest.fn() }));
 import { MCP_TOOLS, toolByName } from '../mcp/registry';
 import { dispatchInProcess } from '../mcp/inProcess';
 const dispatch = jest.mocked(dispatchInProcess);
-const tools = ['list','get','preview','instantiate','setup_preview','setup'];
+const tools = ['list','get','preview','instantiate','setup_preview','setup','validate','create','version_create','draft_edit','capture','import','export','submit','withdraw','ledger'];
 const context = { authorization: 'Bearer fixture-use-only', toolName: 'relayhall_blueprint_instantiate' };
 const request = () => ({ blueprintId: 'example', target: { mode: 'new-project' }, parameterValues: { count: 2, enabled: false, text: 'false' } });
 const receipt = { success: true, status: 201, projectId: 'project-identifier-full', instantiationId: 'instantiation-identifier-full', phases: { phase: 'phase-full' }, tasks: { task: 'task-full' }, reports: { report: 'report-full' }, blueprint: { key: 'example', version: 2 }, warnings: [{ outcome: 'missing-optional', name: 'optional-skill' }] };
@@ -10,9 +10,12 @@ beforeEach(() => { dispatch.mockReset(); dispatch.mockResolvedValue({ status: 20
 const call = (verb: string, args: Record<string, unknown>) => toolByName(`relayhall_blueprint_${verb}`)!.handler(args, { ...context, toolName: `relayhall_blueprint_${verb}` });
 
 describe('registered Blueprint MCP boundary (mock dispatcher; live parity is separate)', () => {
-  test('exactly six approved work-plane tools exclude all authoring and lifecycle verbs', () => {
+  test('exactly sixteen approved work-plane tools exclude admin/owner-transfer verbs (E711)', () => {
     expect(MCP_TOOLS.filter(t => t.name.startsWith('relayhall_blueprint_')).map(t => t.name).sort()).toEqual(tools.map(v => `relayhall_blueprint_${v}`).sort());
     for (const verb of tools) expect(toolByName(`relayhall_blueprint_${verb}`)!.plane).toBe('work');
+    for (const excluded of ['publish','reject','retire','changeOwner','owner','owner_change']) {
+      expect(toolByName(`relayhall_blueprint_${excluded}`)).toBeUndefined();
+    }
   });
   test.each(['list','get'])('use-only %s goes to the canonical route without a read-only pre-gate', async verb => {
     dispatch.mockResolvedValue({ status: 200, headers: {}, body: { success: true, ...(verb === 'list' ? { blueprints: [] } : { blueprint: { key: 'example', projection: 'use' } }) } });
@@ -103,5 +106,87 @@ describe('approved separate setup MCP projection', () => {
   test.each(['BLUEPRINT_SETUP_CHANGED','BLUEPRINT_SETUP_NOT_FOUND','BLUEPRINT_AUTHORITY_REQUIRED','IDEMPOTENCY_KEY_REUSED'])('complete setup refusal %s remains visible',async code => {
     dispatch.mockResolvedValue({status:409,headers:{},body:{success:false,code,error:'Setup refused',field:'tasks'}});
     await expect(call('setup',setupInput())).rejects.toThrow(new RegExp(code+'[\\s\\S]*tasks'));expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+describe('BP-VALIDATE authoring, validation, export, transition and ledger MCP tools', () => {
+  const DOC = { schemaVersion: 'rh.blueprint/1.0', blueprint: { key: 'sample', name: 'Sample', version: 1, summary: '', description: '', tags: [], provenance: 'human-authored' }, parameters: [], references: [], target: { mode: 'new-project', project: { name: 'P' } }, phases: [], tasks: [{ key: 't-1', title: 'Task 1' }], humanGates: [], reports: [], dependencies: [] };
+  const UUID_A = '11111111-1111-4111-8111-111111111111';
+  const UUID_B = '22222222-2222-4222-8222-222222222222';
+
+  test('readOnly and scope contracts for all 10 new tools', () => {
+    expect(toolByName('relayhall_blueprint_validate')).toMatchObject({ plane: 'work', readOnly: true, scope: 'blueprints:write' });
+    for (const verb of ['create', 'version_create', 'draft_edit', 'capture', 'import', 'submit', 'withdraw']) {
+      const tool = toolByName(`relayhall_blueprint_${verb}`)!;
+      expect(tool.plane).toBe('work');
+      expect(tool.scope).toBe('blueprints:write');
+      expect(tool.readOnly).toBeUndefined();
+    }
+    for (const verb of ['export', 'ledger']) {
+      expect(toolByName(`relayhall_blueprint_${verb}`)).toMatchObject({ plane: 'work', readOnly: true, scope: 'blueprints:read' });
+    }
+  });
+
+  test('validate forwards document to POST /blueprints/validate and preserves indexed error on HTTP 200', async () => {
+    dispatch.mockResolvedValue({ status: 200, headers: {}, body: { success: true, valid: false, error: { code: 'BLUEPRINT_DOCUMENT_REFUSED', field: 'tasks.3.title', message: 'Expected text' } } });
+    const out = await call('validate', { document: DOC, response_format: 'detailed' });
+    expect(JSON.parse(out)).toEqual({ success: true, valid: false, error: { code: 'BLUEPRINT_DOCUMENT_REFUSED', field: 'tasks.3.title', message: 'Expected text' } });
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ method: 'POST', path: '/blueprints/validate', body: { document: DOC }, authorization: context.authorization }));
+  });
+
+  test('create, version_create, draft_edit, capture, import, export, submit and withdraw forward canonical paths and payloads', async () => {
+    dispatch.mockResolvedValue({ status: 201, headers: {}, body: { success: true, blueprint: { id: 'bp-1', version: 1, status: 'draft' } } });
+    await call('create', { document: DOC });
+    expect(dispatch.mock.calls.at(-1)![0]).toMatchObject({ method: 'POST', path: '/blueprints', body: DOC });
+
+    await call('version_create', { blueprintId: 'key/unsafe', document: DOC });
+    expect(dispatch.mock.calls.at(-1)![0]).toMatchObject({ method: 'POST', path: '/blueprints/key%2Funsafe/versions', body: DOC });
+
+    dispatch.mockResolvedValue({ status: 200, headers: {}, body: { success: true, blueprint: { id: 'bp-1', version: 2, status: 'draft' } } });
+    await call('draft_edit', { blueprintId: 'key/unsafe', version: 2, document: DOC });
+    expect(dispatch.mock.calls.at(-1)![0]).toMatchObject({ method: 'PATCH', path: '/blueprints/key%2Funsafe/versions/2', body: DOC });
+
+    await call('capture', { phaseId: UUID_A, projectId: UUID_B, name: 'Cap', key: 'cap-key' });
+    expect(dispatch.mock.calls.at(-1)![0]).toMatchObject({ method: 'POST', path: '/blueprints/capture', body: { phaseId: UUID_A, projectId: UUID_B, name: 'Cap', key: 'cap-key' } });
+
+    await call('import', { document: DOC, rename: 'renamed-key' });
+    expect(dispatch.mock.calls.at(-1)![0]).toMatchObject({ method: 'POST', path: '/blueprints/import', body: { document: DOC, rename: 'renamed-key' } });
+
+    dispatch.mockResolvedValue({ status: 200, headers: {}, body: DOC });
+    const exported = await call('export', { blueprintId: 'key/unsafe', version: 1, response_format: 'detailed' });
+    expect(JSON.parse(exported)).toEqual(DOC);
+    expect(dispatch.mock.calls.at(-1)![0]).toMatchObject({ method: 'GET', path: '/blueprints/key%2Funsafe/versions/1/export' });
+
+    dispatch.mockResolvedValue({ status: 200, headers: {}, body: { success: true, blueprint: { id: 'bp-1', version: 1, status: 'review' } } });
+    await call('submit', { blueprintId: 'key/unsafe', version: 1, note: 'Ready' });
+    expect(dispatch.mock.calls.at(-1)![0]).toMatchObject({ method: 'POST', path: '/blueprints/key%2Funsafe/versions/1/submit', body: { note: 'Ready' } });
+
+    await call('withdraw', { blueprintId: 'key/unsafe', version: 1 });
+    expect(dispatch.mock.calls.at(-1)![0]).toMatchObject({ method: 'POST', path: '/blueprints/key%2Funsafe/versions/1/withdraw', body: {} });
+  });
+
+  test('ledger supports blueprintId list paging and instantiationId point read, refusing ambiguous inputs before dispatch', async () => {
+    const rows = Array.from({ length: 3 }, (_, i) => ({ id: `inst-${i}` }));
+    dispatch.mockResolvedValue({ status: 200, headers: {}, body: { success: true, instantiations: rows } });
+    const listOut = JSON.parse(await call('ledger', { blueprintId: 'key/unsafe', limit: 2, offset: 1, response_format: 'detailed' }));
+    expect(listOut.instantiations).toEqual(rows.slice(1, 3));
+    expect(listOut.pagination).toEqual({ limit: 2, offset: 1, total: 3, returned: 2, hasMore: false });
+    expect(dispatch.mock.calls.at(-1)![0]).toMatchObject({ method: 'GET', path: '/blueprints/key%2Funsafe/instantiations' });
+
+    dispatch.mockResolvedValue({ status: 200, headers: {}, body: { success: true, instantiation: { id: UUID_A } } });
+    const singleOut = JSON.parse(await call('ledger', { instantiationId: UUID_A, response_format: 'detailed' }));
+    expect(singleOut).toEqual({ success: true, instantiation: { id: UUID_A } });
+    expect(dispatch.mock.calls.at(-1)![0]).toMatchObject({ method: 'GET', path: `/instantiations/${UUID_A}` });
+
+    dispatch.mockClear();
+    await expect(call('ledger', {})).rejects.toThrow();
+    await expect(call('ledger', { blueprintId: 'x', instantiationId: UUID_A })).rejects.toThrow();
+    await expect(call('ledger', { instantiationId: UUID_A, limit: 1 })).rejects.toThrow();
+    await expect(call('ledger', { instantiationId: 'not-a-uuid' })).rejects.toThrow();
+    await expect(call('draft_edit', { blueprintId: 'x', version: 0, document: DOC })).rejects.toThrow();
+    await expect(call('capture', { phaseId: 'bad-uuid' })).rejects.toThrow();
+    await expect(call('validate', { document: [] })).rejects.toThrow();
+    expect(dispatch).not.toHaveBeenCalled();
   });
 });

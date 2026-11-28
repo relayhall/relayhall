@@ -77,7 +77,6 @@ S_PERSONS = 'a transfer between persons tells exactly the two owners'
 B_MANAGER = 'My work lists a status move on a Group-owned Task to its manager'
 B_MEMBER = "a plain member's My work leaves it out"
 B_ALL = 'the member still sees it under Everything I can see, and a non-member nowhere'
-B_UNREAD = 'the unread count follows My work: the manager counts it, the member does not'
 
 K_MEMBER = 'drill 1 (skill rows): a member reads the Group-owned Skill and uses its draft content, but writes no Version'
 K_MANAGER = 'drill 1 (skill rows): a manager writes a Version and submits it for review, but never publishes'
@@ -149,10 +148,10 @@ CONTROLS = [
      {S_FANOUT, S_PERSONS}),
     ('My work does not count Group ownership', [
         (HISTORY, MY_WORK_ARM, MY_WORK_ARM.replace('OR ${', 'OR (FALSE AND ${') + ')')],
-     {B_MANAGER, B_UNREAD}),
+     {B_MANAGER}),
     ('My work counts Group ownership at the use tier', [
         (HISTORY, MY_WORK_ARM, MY_WORK_ARM.replace("tier: 'edit'", "tier: 'use'"))],
-     {B_MEMBER, B_UNREAD}),
+     {B_MEMBER}),
     # Build 4 (card 1942926f, M-c): drill 1's skill rows.
     ('the skill shape declares no owner (M-c)', [
         (REPOSITORY, "owner: 's.owner_principal_id', visibility: \"'shared'\" } };",

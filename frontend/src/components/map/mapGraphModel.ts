@@ -32,7 +32,20 @@ export interface MapTaskNode {
   /** Coarse liveness (§3): the working agent's NAME, or null. */
   agent?: string | null;
   /** Subtask progress for the tile bar (§3), or null when there are none. */
-  progress?: { done: number; total: number } | null;
+  progress?: MapTaskProgress | null;
+  /** Optional node role for Blueprint maps (`'task'` by default). */
+  nodeKind?: 'task' | 'gate';
+}
+
+/**
+ * A Task's Subtask progress as the graph read sends it: done (completed or
+ * skipped) of total, and how many Subtasks are in each state, which the card
+ * draws as Task detail's segmented bar (E795).
+ */
+export interface MapTaskProgress {
+  done: number;
+  total: number;
+  byStatus?: Partial<Record<string, number>> | null;
 }
 
 /** A Report linked to a Task (§3 report pills). */
@@ -45,7 +58,7 @@ export interface MapReport {
 export interface MapEdge {
   from: string;
   to: string;
-  kind: 'dependency' | 'knowledge';
+  kind: 'dependency' | 'knowledge' | 'implicit-gate';
 }
 
 /**
@@ -79,7 +92,7 @@ export interface MapPhase {
   id: string;
   name: string;
   goal: string | null;
-  projectId: string;
+  projectId: string | null;
   position: number;
 }
 
@@ -172,6 +185,7 @@ export interface PlacedLaneHeader extends Box {
   /** The three counters §1 says the Map must answer at a glance, plus the
    *  completion ratio the lane's progress ring renders. */
   completed: number;
+  archived?: number;
   agentsLive: number;
   stuck: number;
   upNext: number;
@@ -324,7 +338,7 @@ export function computeDepths(ids: string[], edges: MapEdge[]): Map<string, numb
   const upstream = new Map<string, string[]>();
   for (const id of ids) upstream.set(id, []);
   for (const edge of edges) {
-    if (edge.kind !== 'dependency') continue;
+    if (edge.kind !== 'dependency' && edge.kind !== 'implicit-gate') continue;
     // `from` depends on `to` (the graph read emits task_id → depends_on).
     // A self-dependency orders nothing.
     if (edge.from === edge.to) continue;
@@ -465,10 +479,10 @@ export function layoutHorizontal(graph: MapGraph, sizes: SizeMap): LayoutResult 
     // §1: what is DONE, what is STUCK, which AGENTS work now, what is NEXT.
     // All four are derivable from the nodes already in scope.
     const laneCompleted = laneNodes.filter(node => node.status === 'completed').length;
+    const laneArchived = laneNodes.filter(node => node.status === 'archived').length;
     const laneAgentsLive = laneNodes.filter(node => Boolean(node.agent)).length;
     const laneStuck = laneNodes.filter(node => node.status === 'stuck').length;
     const laneUpNext = laneNodes.filter(node => node.status === 'todo' || node.status === 'ideas').length;
-    const laneActive = laneTaskCount - laneNodes.filter(node => node.status === 'archived').length;
     const headerSize = sizeOf(`lane:${laneKey}`, sizes, FALLBACK_LANE_HEADER);
     // §2: topology is computed WITHIN THE PROJECT, not within the phase. A
     // dependency that crosses a phase boundary is an ordinary dependency and
@@ -646,10 +660,11 @@ export function layoutHorizontal(graph: MapGraph, sizes: SizeMap): LayoutResult 
       label: laneLabel,
       taskCount: laneTaskCount,
       completed: laneCompleted,
+      archived: laneArchived,
       agentsLive: laneAgentsLive,
       stuck: laneStuck,
       upNext: laneUpNext,
-      progress: laneActive > 0 ? Number((laneCompleted / laneActive).toFixed(4)) : 0,
+      progress: laneTaskCount > 0 ? Number(((laneCompleted + laneArchived) / laneTaskCount).toFixed(4)) : 0,
       x: metrics.originX,
       y: laneTop + Math.max(0, (laneHeight - headerSize.h) / 2),
       w: headerSize.w,
@@ -739,10 +754,10 @@ export function layoutVertical(graph: MapGraph, sizes: SizeMap): LayoutResult {
     const laneNodes = [...bands.values()].flat();
     const laneTaskCount = laneNodes.length;
     const laneCompleted = laneNodes.filter(node => node.status === 'completed').length;
+    const laneArchived = laneNodes.filter(node => node.status === 'archived').length;
     const laneAgentsLive = laneNodes.filter(node => Boolean(node.agent)).length;
     const laneStuck = laneNodes.filter(node => node.status === 'stuck').length;
     const laneUpNext = laneNodes.filter(node => node.status === 'todo' || node.status === 'ideas').length;
-    const laneActive = laneTaskCount - laneNodes.filter(node => node.status === 'archived').length;
     const headerSize = sizeOf(`lane:${laneKey}`, sizes, FALLBACK_LANE_HEADER);
     // Depth within the PROJECT, exactly as layoutHorizontal computes it
     // (review ab5f3ca2): a dependency crossing a phase boundary drives the
@@ -921,10 +936,11 @@ export function layoutVertical(graph: MapGraph, sizes: SizeMap): LayoutResult {
       label: laneLabel,
       taskCount: laneTaskCount,
       completed: laneCompleted,
+      archived: laneArchived,
       agentsLive: laneAgentsLive,
       stuck: laneStuck,
       upNext: laneUpNext,
-      progress: laneActive > 0 ? Number((laneCompleted / laneActive).toFixed(4)) : 0,
+      progress: laneTaskCount > 0 ? Number(((laneCompleted + laneArchived) / laneTaskCount).toFixed(4)) : 0,
       x: laneLeft + Math.max(0, (laneWidth - headerSize.w) / 2),
       y: metrics.originY,
       w: headerSize.w,
@@ -1327,15 +1343,16 @@ export function layoutRadial(graph: MapGraph, sizes: SizeMap): LayoutResult {
     solid.push(box);
     const laneTaskCount = laneNodes.length;
     const laneCompleted = laneNodes.filter(node => node.status === 'completed').length;
-    const laneActive = laneTaskCount - laneNodes.filter(node => node.status === 'archived').length;
+    const laneArchived = laneNodes.filter(node => node.status === 'archived').length;
     headers.push({
       kind: 'lane', id: `lane:${laneKey}`, label: laneLabel,
       taskCount: laneTaskCount,
       completed: laneCompleted,
+      archived: laneArchived,
       agentsLive: laneNodes.filter(node => Boolean(node.agent)).length,
       stuck: laneNodes.filter(node => node.status === 'stuck').length,
       upNext: laneNodes.filter(node => node.status === 'todo' || node.status === 'ideas').length,
-      progress: laneActive > 0 ? Number((laneCompleted / laneActive).toFixed(4)) : 0,
+      progress: laneTaskCount > 0 ? Number(((laneCompleted + laneArchived) / laneTaskCount).toFixed(4)) : 0,
       x: box.x, y: box.y, w: box.w, h: box.h,
     });
   }
@@ -2112,16 +2129,17 @@ export function layoutOrganic(graph: MapGraph, sizes: SizeMap): LayoutResult {
     addSolid(box);
     const laneTaskCount = laneNodes.length;
     const laneCompleted = laneNodes.filter(node => node.status === 'completed').length;
-    const laneActive = laneTaskCount - laneNodes.filter(node => node.status === 'archived').length;
+    const laneArchived = laneNodes.filter(node => node.status === 'archived').length;
     headers.push({
       kind: 'lane', id: `lane:${laneKey}`,
       label: laneKey === UNASSIGNED_LANE ? 'No project' : laneKey,
       taskCount: laneTaskCount,
       completed: laneCompleted,
+      archived: laneArchived,
       agentsLive: laneNodes.filter(node => Boolean(node.agent)).length,
       stuck: laneNodes.filter(node => node.status === 'stuck').length,
       upNext: laneNodes.filter(node => node.status === 'todo' || node.status === 'ideas').length,
-      progress: laneActive > 0 ? Number((laneCompleted / laneActive).toFixed(4)) : 0,
+      progress: laneTaskCount > 0 ? Number(((laneCompleted + laneArchived) / laneTaskCount).toFixed(4)) : 0,
       x: box.x, y: box.y, w: box.w, h: box.h,
     });
   }
@@ -2418,7 +2436,6 @@ export function aggregateFactsOf(nodes: readonly MapTaskNode[]): AggregateFacts 
   const inFlight = nodes.filter(
     node => node.status === 'in-progress' || node.status === 'review').length;
   const archived = nodes.filter(node => node.status === 'archived').length;
-  const active = taskCount - archived;
   return {
     taskCount,
     completed,
@@ -2427,7 +2444,7 @@ export function aggregateFactsOf(nodes: readonly MapTaskNode[]): AggregateFacts 
     stuck,
     upNext,
     inFlight,
-    progress: active > 0 ? Number((completed / active).toFixed(4)) : 0,
+    progress: taskCount > 0 ? Number(((completed + archived) / taskCount).toFixed(4)) : 0,
   };
 }
 
@@ -2515,7 +2532,7 @@ export function aggregateChainState(
 ): 'dammed' | 'active' | 'satisfied' | 'neutral' {
   if (facts.stuck > 0) return 'dammed';
   if (facts.inFlight > 0) return 'active';
-  if (facts.taskCount > 0 && facts.completed === facts.taskCount) return 'satisfied';
+  if (facts.taskCount > 0 && facts.completed + facts.archived === facts.taskCount) return 'satisfied';
   return 'neutral';
 }
 
@@ -2576,16 +2593,17 @@ export function rollUpEdges(
     const from = keyByTask.get(edge.from);
     const to = keyByTask.get(edge.to);
     if (from === undefined || to === undefined) { danglingCount += 1; continue; }
+    const kind: 'dependency' | 'knowledge' = edge.kind === 'knowledge' ? 'knowledge' : 'dependency';
     if (from === to) {
       const counts = internal.get(from) ?? { dependency: 0, knowledge: 0 };
-      counts[edge.kind === 'dependency' ? 'dependency' : 'knowledge'] += 1;
+      counts[kind] += 1;
       internal.set(from, counts);
       continue;
     }
-    const pairKey = `${edge.kind}\u0000${from}\u0000${to}`;
+    const pairKey = `${kind}\u0000${from}\u0000${to}`;
     const existing = byPair.get(pairKey);
     if (existing) existing.multiplicity += 1;
-    else byPair.set(pairKey, { from, to, kind: edge.kind, multiplicity: 1 });
+    else byPair.set(pairKey, { from, to, kind, multiplicity: 1 });
   }
 
   // Deterministic order so identical input renders identically.
@@ -2648,7 +2666,7 @@ export function buildChain<T extends { from: string; to: string; kind: string }>
   const up = new Map<string, string[]>();
   const down = new Map<string, string[]>();
   for (const edge of edges) {
-    if (edge.kind !== 'dependency') continue;
+    if (edge.kind !== 'dependency' && edge.kind !== 'implicit-gate') continue;
     (up.get(edge.from) ?? up.set(edge.from, []).get(edge.from)!).push(edge.to);
     (down.get(edge.to) ?? down.set(edge.to, []).get(edge.to)!).push(edge.from);
   }
@@ -3384,6 +3402,7 @@ function corridorRoute(
   x1: number, y1: number, x2: number, y2: number,
   blocking: readonly Box[],
   envelope: Box | null,
+  local = false,
 ): { d: string; clear: boolean } {
   const clearRun = (points: Array<[number, number]>) => {
     for (let i = 0; i < points.length - 1; i += 1) {
@@ -3414,15 +3433,48 @@ function corridorRoute(
 
   let best = `M ${x1} ${y1} L ${x2} ${y2}`;
   const candidates: Array<{ points: Array<[number, number]>; cost: number }> = [];
-  for (const exit of exits) {
-    for (const entry of entries) {
-      for (const lane of lanes) {
-        const points: Array<[number, number]> = [
-          [x1, y1], [exit, y1], [exit, lane], [entry, lane], [entry, y2], [x2, y2],
-        ];
-        const cost = Math.abs(exit - x1) + Math.abs(lane - y1)
-          + Math.abs(entry - exit) + Math.abs(y2 - lane) + Math.abs(x2 - entry);
-        candidates.push({ points, cost });
+  const consider = (exit: number, entry: number, lane: number) => {
+    const points: Array<[number, number]> = [
+      [x1, y1], [exit, y1], [exit, lane], [entry, lane], [entry, y2], [x2, y2],
+    ];
+    const cost = Math.abs(exit - x1) + Math.abs(lane - y1)
+      + Math.abs(entry - exit) + Math.abs(y2 - lane) + Math.abs(x2 - entry);
+    candidates.push({ points, cost });
+  };
+  if (!local) {
+    for (const exit of exits) {
+      for (const entry of entries) {
+        for (const lane of lanes) consider(exit, entry, lane);
+      }
+    }
+  } else {
+    // A corridor only has to be clear WHERE THE ROUTE RUNS (card cf7d9c83,
+    // E833). Gaps between spans merged across the whole plane hide every
+    // local corridor that some box elsewhere happens to overlap: a wide
+    // project below a narrow column of projects closed the gap beside the
+    // column, and links between the column's projects were sent out to the
+    // first gap in the wide project (or past its far end) and back, all
+    // meeting at one point in empty plane. So the local search takes the gaps
+    // of the boxes each run can actually meet: the lane only boxes whose
+    // horizontal span overlaps the source-to-target extent, and a vertical
+    // run from `a` to `b` only boxes whose vertical span overlaps [a, b]. Only
+    // the triples the plane-wide search did not already try are considered;
+    // the caller keeps this route only when it is SHORTER than the one that
+    // search found (routeFlowEdge).
+    const xSpansAcross = (a: number, b: number) => mergeGapSpans(blocking
+      .filter(box => box.y <= Math.max(a, b) && box.y + box.h >= Math.min(a, b))
+      .map(box => [box.x, box.x + box.w] as const));
+    const localLanes = gapCentres(mergeGapSpans(blocking
+      .filter(box => box.x <= Math.max(x1, x2) && box.x + box.w >= Math.min(x1, x2))
+      .map(box => [box.y, box.y + box.h] as const)), (y1 + y2) / 2, loY, hiY);
+    for (const lane of [...lanes, ...localLanes.filter(lane => !lanes.includes(lane))]) {
+      const localExits = gapCentres(xSpansAcross(y1, lane), x1, lo, hi);
+      const localEntries = gapCentres(xSpansAcross(lane, y2), x2, lo, hi);
+      for (const exit of [...exits, ...localExits]) {
+        for (const entry of [...entries, ...localEntries]) {
+          if (exits.includes(exit) && entries.includes(entry) && lanes.includes(lane)) continue;
+          consider(exit, entry, lane);
+        }
       }
     }
   }
@@ -3762,11 +3814,74 @@ export function roundedRoutePath(raw: Array<[number, number]>, obstacles: readon
   return d+` L ${end[0]} ${end[1]}`;
 }
 
+/** The corner points of a corridor route's `M x y L x y ...` path. */
+function corridorPoints(d: string): Array<[number, number]> {
+  const numbers = d.match(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi)!.map(Number);
+  const points: Array<[number, number]> = [];
+  for (let i = 0; i < numbers.length; i += 2) points.push([numbers[i], numbers[i + 1]]);
+  return points;
+}
+
+/** Drawn length of a route's points (diagonals included), as a reader sees the ink. */
+function inkLength(points: ReadonlyArray<readonly [number, number]> | undefined): number {
+  let length = 0;
+  for (let i = 1; i < (points?.length ?? 0); i += 1) {
+    length += Math.hypot(points![i][0] - points![i - 1][0], points![i][1] - points![i - 1][1]);
+  }
+  return length;
+}
+
+function polylineLength(points: ReadonlyArray<readonly [number, number]>): number {
+  let length = 0;
+  for (let i = 1; i < points.length; i += 1) {
+    length += Math.abs(points[i][0] - points[i - 1][0]) + Math.abs(points[i][1] - points[i - 1][1]);
+  }
+  return length;
+}
+
+/**
+ * When the local corridor search is worth running (card cf7d9c83, E833): the
+ * route runs more than LOCAL_SEARCH_EXCESS beyond the plain elbow between the
+ * ports, that is, out and back by more than about two card widths. Around one
+ * row of cards a route spends a few hundred units; the reported detours spent
+ * about 6,000 (3,000 out past the wide project and back). Below this the
+ * route already hugs its ends, and the second search (whose cost is the whole
+ * obstacle list again per candidate) is skipped. An absolute excess, not a
+ * ratio: on a long link a ratio hides a far detour.
+ */
+export const LOCAL_SEARCH_EXCESS = 960;
+export function isCorridorDetour(
+  points: ReadonlyArray<readonly [number, number]>, x1: number, y1: number, x2: number, y2: number,
+): boolean {
+  const elbow = Math.abs(x2 - x1) + Math.abs(y2 - y1);
+  return polylineLength(points) - elbow > LOCAL_SEARCH_EXCESS;
+}
+
 export function routeFlowEdge(
   source: Box, target: Box, obstacles: readonly Box[], envelope: Box | null,
   organization: MapOrganization, report = false, portOffset = 0, curved = false,
+  /** Off only for the regression oracle: the router as it was before E833. */
+  localCorridorSearch = true,
 ): EdgeRoute {
-  if (source === target) return routeEdge(source, target, obstacles, envelope);
+  return routeFlowEdgeWithBefore(source, target, obstacles, envelope, organization, report, portOffset, curved,
+    localCorridorSearch).route;
+}
+
+/**
+ * The flow route, and the route the router drew before E833's repair (card
+ * cf7d9c83) for the same input: `before` is `route` unless the repair found a
+ * strictly shorter one. computeMapRoutes makes every choice and claims every
+ * corridor with `before`, so the links routed after a repaired one meet the
+ * same plane they met before the repair: no link gets longer because another
+ * one got shorter.
+ */
+export function routeFlowEdgeWithBefore(
+  source: Box, target: Box, obstacles: readonly Box[], envelope: Box | null,
+  organization: MapOrganization, report = false, portOffset = 0, curved = false,
+  localCorridorSearch = true,
+): { route: EdgeRoute; before: EdgeRoute } {
+  const same = (route: EdgeRoute) => ({ route, before: route });
+  if (source === target) return same(routeEdge(source, target, obstacles, envelope));
   const dx = target.x + target.w / 2 - source.x - source.w / 2;
   const dy = target.y + target.h / 2 - source.y - source.h / 2;
   const vertical = report ? organization !== 'vertical'
@@ -3810,22 +3925,31 @@ export function routeFlowEdge(
     const sx=x1+sign*stub, tx=x2-sign*stub;
     const middle=(sx+tx)/2;
     const direct: Array<[number,number]>=[[x1,y1],[sx,y1],[middle,y1],[middle,y2],[tx,y2],[x2,y2]];
-    if (sign*(tx-sx)>=0 && clear(direct)) return result(direct);
+    if (sign*(tx-sx)>=0 && clear(direct)) return same(result(direct));
     if (!clear([[x1,y1],[sx,y1]]) || !clear([[tx,y2],[x2,y2]])) continue;
     const route=corridorRoute(sx,y1,tx,y2,blocking,bounds);
     if (!route.clear) {
       const local=localGapRoute(sx,y1,tx,y2,blocking,bounds);
-      if(local)return result([[x1,y1],...local.map(p=>[p[0],p[1]] as [number,number]),[x2,y2]]);
+      if(local)return same(result([[x1,y1],...local.map(p=>[p[0],p[1]] as [number,number]),[x2,y2]]));
     }
-    if (route.clear) {
-      const numbers=route.d.match(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi)!.map(Number);
-      const points: Array<[number,number]>=[[x1,y1]];
-      for(let i=0;i<numbers.length;i+=2) points.push([numbers[i],numbers[i+1]]);
-      points.push([x2,y2]);
-      return result(points);
+    if (!route.clear) continue;
+    // Card cf7d9c83 (E833): the plane-wide corridor can be a far detour when
+    // a box elsewhere on the plane closes the gap the link needs. Only then,
+    // try the corridors local to the link, and keep that route only when the
+    // ink it draws is strictly SHORTER: every other link keeps exactly the
+    // route it had, so no link can get longer for this repair.
+    const points = corridorPoints(route.d);
+    const before = result([[x1,y1],...points,[x2,y2]]);
+    if (localCorridorSearch && isCorridorDetour(points, sx, y1, tx, y2)) {
+      const nearer = corridorRoute(sx,y1,tx,y2,blocking,bounds,true);
+      if (nearer.clear) {
+        const repaired = result([[x1,y1],...corridorPoints(nearer.d),[x2,y2]]);
+        if (inkLength(repaired.points) < inkLength(before.points)) return { route: repaired, before };
+      }
     }
+    return same(before);
   }
-  return result([[x1,y1],[x1+sign*16,y1],[x2-sign*16,y2],[x2,y2]], true);
+  return same(result([[x1,y1],[x1+sign*16,y1],[x2-sign*16,y2],[x2,y2]], true));
 }
 
 /* ======================================================================

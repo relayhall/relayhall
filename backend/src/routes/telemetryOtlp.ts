@@ -59,6 +59,7 @@ import {
   OTLP_REFUSAL_CODE_LOCAL, otlpGrpcListening,
 } from '../utils/otlp/otlpGrpc';
 import { telemetryAcceptedMajorsAdvertisement } from '../utils/telemetryEnvelopeValidator';
+import { TELEMETRY_ENVELOPE_ACCEPTED_MINOR } from '../types/TelemetryEnvelope';
 import { jsonBodyOptions } from '../utils/jsonBodyTypes';
 import { logCaughtFailure, logCaughtWarning } from '../utils/secretSafeLog';
 import { TELEMETRY_BATCH_MAX_BYTES, TELEMETRY_BATCH_MAX_RECORDS, NDJSON_BODY_TYPES } from '../utils/ndjsonBodyTypes';
@@ -292,6 +293,10 @@ export function registerOtlpRoutes(router: Router): void {
     res.json({
       success: true,
       ...otlpAdvertisement(),
+      // The highest 1.x minor understood (slice S-D1). A producer sends a 1.x
+      // field only when this is at least x; a board without it is a 1.0 board,
+      // and its closed blocks refuse the field.
+      acceptedMinor: TELEMETRY_ENVELOPE_ACCEPTED_MINOR,
       surfaces: {
         events: { path: '/telemetry/events', contentTypes: ['application/json'], maxBytes: jsonBodyOptions.limit },
         eventsBatch: {

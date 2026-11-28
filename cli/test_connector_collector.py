@@ -28,7 +28,7 @@ import relayhall_connector as connector
 import relayhall_connector_collector as C
 import relayhall_connector_trust as T
 from relayhall_connector_proc import run_bounded
-from connector_testkit import (CLAUDE_USAGE, CODEX_EMAIL, CODEX_LIMITS, HANDLE, PRINCIPAL_ID, TOKEN, FakeTrust,
+from connector_testkit import (ACCOUNT_UUID, CLAUDE_USAGE, CODEX_EMAIL, CODEX_LIMITS, HANDLE, PRINCIPAL_ID, TOKEN, FakeTrust,
                                StubBoard, accounts, claude_pin, codex_pin, make_runtime, output, registration, run_verb,
                                sign_in, use_collector, write_collector_config)
 
@@ -75,8 +75,13 @@ def test_the_codex_snapshot_is_the_pc_collectors_snapshot():
         "label": reg["label"], "schemaVersion": "rh.usage-quota/1", "observedAt": AT, "checkedAt": AT,
         "status": "reported", "windows": [
             {"id": f"quota-{bucket}-primary", "label": "codex 300 minutes", "unit": "percent", "used": 25,
-             "limit": 100, "resetsAt": epoch_iso(1761500000)},
-            {"id": f"quota-{bucket}-secondary", "label": "codex weekly", "unit": "percent", "used": 60, "limit": 100}]}
+             "limit": 100, "durationMinutes": 300, "resetsAt": epoch_iso(1761500000)},
+            {"id": f"quota-{bucket}-secondary", "label": "codex weekly", "unit": "percent", "used": 60, "limit": 100,
+             "durationMinutes": 10080}]}
+    # The Budgets design 3.3 (core H2): durationMinutes is the reported length in whole minutes, or absent.
+    odd = C.codex_windows({"rateLimitsByLimitId": {"codex": {"primary": {"usedPercent": 1, "windowDurationMins": 90.5},
+                                                             "secondary": {"usedPercent": 1, "windowDurationMins": 600000}}}})
+    assert [("durationMinutes" in window) for window in odd] == [False, False]
     with pytest.raises(C.Refusal) as caught:
         C.codex_snapshot(reg, {"rateLimitsByLimitId": {"codex": {"primary": {"usedPercent": 101,
                                                                             "windowDurationMins": 5}}}}, AT)
@@ -419,6 +424,241 @@ def test_the_codex_harness_posts_the_codex_rows(tmp_path):
         assert run_verb(rt, ["collect", "--once"]) == 0, output(rt)
         post = board.quota_posts()[0]
         assert post["provider"] == "openai" and post["sourceProduct"] == "codex" and len(post["windows"]) == 2
+
+
+# ── TEL-3 (design v3 section 3.2): collector fixes ───────────────────────────
+
+class FallbackTrust(FakeTrust):
+    """The verified Store package binary is what runs (TQ3 A: the per-user copy is missing or stale)."""
+
+    def check(self, product, binary_path=None):
+        verified = super().check(product, binary_path)
+        verified["measured"] = dict(verified["measured"], runtimeFallback="package-binary")
+        return verified
+
+
+def denied_start(*args, **kwargs):
+    raise C.ChildError("PROVIDER_START_FAILED", denied=True)
+
+
+def test_an_acl_denied_package_binary_is_named_runtime_copy_stale_and_not_retried(tmp_path):
+    """TQ3 A: Windows refuses to start a binary inside the package folder for a non-elevated user. That is the
+    stale runtime copy BY NAME (RUNTIME_COPY_STALE), never a generic BINARY_UNAVAILABLE, and never retried."""
+    slept = []
+    with StubBoard() as board:
+        rt, _ = setup(tmp_path, board, harness="codex", trust_checker=FallbackTrust(binary="/opt/pkg/codex.exe"),
+                      readers={"codex": denied_start})
+        collector = rt.collector(HANDLE, connector.load_manifest(rt, HANDLE))
+        collector.sleep = slept.append
+        record = collector.run("once")
+    entry = record["registrations"][0]
+    assert entry["failureCode"] == "RUNTIME_COPY_STALE" and entry["reportedErrorCode"] == "unavailable", entry
+    assert entry["attempts"] == 1 and slept == []
+    assert board.quota_posts()[-1]["errorCode"] == "unavailable"
+    assert events(board)[-1] == "connector.collector.refused.RUNTIME_COPY_STALE"
+    assert "RUNTIME_COPY_STALE" in C.CODES and "RUNTIME_COPY_STALE" not in T.CODES
+
+
+def test_a_denied_start_of_a_runtime_copy_stays_a_transient_start_failure(tmp_path):
+    with StubBoard() as board:
+        rt, _ = setup(tmp_path, board, harness="codex", readers={"codex": denied_start}, backoff=(0.0, 0.0))
+        record = rt.collector(HANDLE, connector.load_manifest(rt, HANDLE)).run("once")
+    entry = record["registrations"][0]
+    assert entry["failureCode"] == "PROVIDER_START_FAILED" and entry["attempts"] == C.PROVIDER_ATTEMPTS
+
+
+def test_an_owned_child_says_when_the_system_denied_the_start(tmp_path):
+    def permission(*args, **kwargs):
+        raise PermissionError(13, "denied")
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError(2, "missing")
+    with pytest.raises(C.ChildError) as caught:
+        C.OwnedChild(["x"], {}, popen=permission, platform="linux")
+    assert caught.value.code == "PROVIDER_START_FAILED" and caught.value.denied is True
+    with pytest.raises(C.ChildError) as caught:
+        C.OwnedChild(["x"], {}, popen=missing, platform="linux")
+    assert caught.value.code == "PROVIDER_START_FAILED" and caught.value.denied is False
+
+
+@posix_only
+def test_a_binary_the_system_will_not_execute_is_a_denied_start(tmp_path):
+    binary = fake_provider(tmp_path, ["ok"], name="codex.exe")
+    binary.chmod(0o644)
+    with pytest.raises(C.ChildError) as caught:
+        C.read_codex(str(binary), registration("codex"), dict(os.environ), timeout=5, cwd=tmp_path)
+    assert caught.value.code == "PROVIDER_START_FAILED" and caught.value.denied is True
+
+
+def test_claude_with_no_windows_is_named_and_keeps_the_last_reading(tmp_path):
+    """`get_usage` answered but no window could be read: QUOTA_WINDOWS_UNAVAILABLE BY NAME, never a silent
+    not-reported. The row keeps its last reading (UsageQuota.ts: reported iff windows) with errorCode unavailable."""
+    answers = [{"rate_limits": {}}, CLAUDE_USAGE, {"rate_limits": {"five_hour": {"utilization": None}}}]
+    reader = lambda *a, **k: answers.pop(0)  # noqa: E731
+    with StubBoard() as board:
+        rt, _ = setup(tmp_path, board, readers={"claude-code": reader})
+        assert run_verb(rt, ["collect", "--once"]) == 1
+        entry = last_attempt(rt)["registrations"][0]
+        assert entry["failureCode"] == "QUOTA_WINDOWS_UNAVAILABLE" and entry["reportedErrorCode"] == "unavailable"
+        first = board.quota_posts()[-1]
+        assert first["status"] == "not-reported" and first["windows"] == [] and first["errorCode"] == "unavailable"
+        assert events(board)[-1] == "connector.collector.refused.QUOTA_WINDOWS_UNAVAILABLE"
+        assert run_verb(rt, ["collect", "--once"]) == 0
+        good = board.quota_posts()[-1]
+        assert good["status"] == "reported" and "errorCode" not in good
+        assert run_verb(rt, ["collect", "--once"]) == 1
+        kept = board.quota_posts()[-1]
+        assert kept["status"] == "reported" and kept["windows"] == good["windows"]
+        assert kept["errorCode"] == "unavailable" and kept["checkedAt"] > good["checkedAt"]
+        assert kept["observedAt"] == good["observedAt"]
+
+
+def test_a_failed_refresh_never_keeps_a_row_that_breaks_the_reported_rule():
+    """UsageQuota.ts:43, (status === 'reported') === (windows.length > 0): a kept reading must satisfy it."""
+    reg = registration()
+    later = "2026-10-24T17:05:00.000Z"
+    good = C.claude_snapshot(reg, CLAUDE_USAGE, AT)
+    for broken in (dict(good, windows=[]), dict(good, status="not-reported"), dict(good, windows="x"),
+                   dict(good, status="unsupported", windows=[])):
+        row = C.failed_snapshot(reg, broken, later, "PROVIDER_EXITED")
+        assert row["status"] == "not-reported" and row["windows"] == [] and row["errorCode"] == "unavailable"
+        assert row["observedAt"] == later
+    assert C.failed_snapshot(reg, good, later, "PROVIDER_EXITED")["windows"] == good["windows"]
+
+
+def switched(tmp_path, board, match=True):
+    """Two Claude accounts registered on ONE configuration folder (the Account Switcher shape)."""
+    other = ACCOUNT_UUID[:-1] + "9"
+    regs = [registration(reg_id="pc-a"), registration(reg_id="pc-b", pin=claude_pin(other))]
+    rt, _ = setup(tmp_path, board, regs=regs)
+    extra = {"matchActiveAccount": True} if match else {}
+    write_collector_config(rt, HANDLE, "claude-code", regs, **extra)
+    return rt, Path(rt.environ["USERPROFILE"]), other
+
+
+def test_match_active_account_reads_the_signed_in_account_and_marks_the_other_inactive(tmp_path):
+    with StubBoard() as board:
+        rt, home, other = switched(tmp_path, board)
+        assert run_verb(rt, ["collect", "--once"]) == 0, output(rt)
+        a, b = last_attempt(rt)["registrations"]
+        assert a["result"] == "ok" and a["phase"] == "read"
+        assert b["result"] == "ok" and b["phase"] == "inactive" and b["reason"] == "ACCOUNT_SWITCHED_INACTIVE"
+        posts = {p["providerAccountId"]: p for p in board.quota_posts()}
+        b_row = posts[registration(reg_id="pc-b")["providerAccountId"]]
+        assert b_row["status"] == "not-reported" and b_row["windows"] == [] and b_row["errorCode"] == "unavailable"
+        assert not any(e.startswith("connector.collector.refused") for e in events(board))  # a switch is no fault
+        a_good = posts[registration(reg_id="pc-a")["providerAccountId"]]
+        # The person switches accounts: b is read, a keeps its last reading, marked unavailable.
+        sign_in(home, other)
+        assert run_verb(rt, ["collect", "--once"]) == 0, output(rt)
+        a, b = last_attempt(rt)["registrations"]
+        assert a["phase"] == "inactive" and b["phase"] == "read"
+        a_row = [p for p in board.quota_posts() if p["providerAccountId"] == a_good["providerAccountId"]][-1]
+        assert a_row["status"] == "reported" and a_row["windows"] == a_good["windows"]
+        assert a_row["errorCode"] == "unavailable" and a_row["observedAt"] == a_good["observedAt"]
+
+
+def test_match_active_account_still_fails_closed_on_an_unregistered_account(tmp_path):
+    with StubBoard() as board:
+        rt, home, _ = switched(tmp_path, board)
+        sign_in(home, ACCOUNT_UUID[:-1] + "7")
+        assert run_verb(rt, ["collect", "--once"]) == 1
+        codes = [r["failureCode"] for r in last_attempt(rt)["registrations"]]
+        assert codes == ["ACCOUNT_CHANGED_BEFORE_READ", "ACCOUNT_CHANGED_BEFORE_READ"]
+
+
+def test_match_active_account_still_fails_closed_when_the_account_changes_during_the_read(tmp_path):
+    with StubBoard() as board:
+        rt, home, other = switched(tmp_path, board)
+
+        def swap_then_answer(*args, **kwargs):
+            sign_in(home, other)
+            return CLAUDE_USAGE
+        use_collector(rt, readers={"claude-code": swap_then_answer})
+        run_verb(rt, ["collect", "--once"])
+        assert last_attempt(rt)["registrations"][0]["failureCode"] == "ACCOUNT_CHANGED_AFTER_READ"
+
+
+def test_match_active_account_only_matches_a_registration_on_the_same_folder(tmp_path):
+    """R1: a registered pin signed in on a DIFFERENT folder is not a switch on this one: refused, not inactive."""
+    with StubBoard() as board:
+        rt = make_runtime(tmp_path)
+        assert install(rt, board) == 0, output(rt)
+        home = Path(rt.environ["USERPROFILE"])
+        folder_b = home / "accounts" / "pc-b"
+        other = ACCOUNT_UUID[:-1] + "9"
+        regs = [registration(reg_id="pc-a"),
+                registration(reg_id="pc-b", config_dir=str(folder_b), pin=claude_pin(other))]
+        sign_in(home)              # pc-a's own folder: pc-a's account
+        sign_in(folder_b)          # pc-b's folder holds pc-a's account, registered only on the OTHER folder
+        write_collector_config(rt, HANDLE, "claude-code", regs, matchActiveAccount=True)
+        use_collector(rt)
+        assert run_verb(rt, ["collect", "--once"]) == 1
+        a, b = last_attempt(rt)["registrations"]
+        assert a["result"] == "ok" and a["phase"] == "read"
+        assert b["failureCode"] == "ACCOUNT_CHANGED_BEFORE_READ" and b.get("phase") != "inactive"
+        assert events(board)[-1] == "connector.collector.refused.ACCOUNT_CHANGED_BEFORE_READ"
+
+
+def test_a_kept_reading_never_rewrites_the_last_success_file(tmp_path):
+    """R1: an inactive registration posts its KEPT row (later checkedAt, errorCode); last-success stays the read."""
+    with StubBoard() as board:
+        rt, home, other = switched(tmp_path, board)
+        assert run_verb(rt, ["collect", "--once"]) == 0, output(rt)
+        last = connector.state_dir(rt, HANDLE) / "collector" / "last-success" / "pc-a.json"
+        before = last.read_bytes()
+        assert "errorCode" not in json.loads(before)
+        sign_in(home, other)
+        assert run_verb(rt, ["collect", "--once"]) == 0, output(rt)
+        assert last_attempt(rt)["registrations"][0]["phase"] == "inactive"
+        assert board.quota_posts()[-2]["errorCode"] == "unavailable"  # the kept row was posted ...
+        assert last.read_bytes() == before                          # ... and never stored as a reading
+
+
+def test_only_a_denied_start_of_the_package_binary_is_runtime_copy_stale(tmp_path):
+    """R1: any other start failure of the fallback binary keeps its own code and the normal retries."""
+    def missing_start(*args, **kwargs):
+        raise C.ChildError("PROVIDER_START_FAILED")
+    with StubBoard() as board:
+        rt, _ = setup(tmp_path, board, harness="codex", trust_checker=FallbackTrust(binary="/opt/pkg/codex.exe"),
+                      readers={"codex": missing_start}, backoff=(0.0, 0.0))
+        record = rt.collector(HANDLE, connector.load_manifest(rt, HANDLE)).run("once")
+    entry = record["registrations"][0]
+    assert entry["failureCode"] == "PROVIDER_START_FAILED", entry
+    assert entry["attempts"] == C.PROVIDER_ATTEMPTS and entry["retriedAfter"] == ["PROVIDER_START_FAILED"] * 3
+    assert events(board)[-1] == "connector.collector.refused.PROVIDER_START_FAILED"
+
+
+def test_without_match_active_account_a_switched_account_is_still_refused(tmp_path):
+    with StubBoard() as board:
+        rt, _, _ = switched(tmp_path, board, match=False)
+        assert run_verb(rt, ["collect", "--once"]) == 1
+        assert last_attempt(rt)["registrations"][1]["failureCode"] == "ACCOUNT_CHANGED_BEFORE_READ"
+
+
+@pytest.mark.parametrize("harness,value", [("claude-code", "yes"), ("claude-code", 1), ("codex", True)])
+def test_match_active_account_is_a_claude_only_boolean(tmp_path, harness, value):
+    rt = make_runtime(tmp_path)
+    folder = write_collector_config(rt, HANDLE, harness, [registration(harness)], matchActiveAccount=value)
+    with pytest.raises(C.Refusal) as caught:
+        C.load_config(folder, harness)
+    assert caught.value.code == "COLLECTOR_CONFIG_SHAPE"
+    write_collector_config(rt, HANDLE, "claude-code", [registration()], matchActiveAccount=False)
+    assert C.load_config(folder, "claude-code")["matchActiveAccount"] is False
+
+
+@pytest.mark.parametrize("harness,product", [("antigravity", "antigravity"), ("vscode", "github-copilot"),
+                                             ("codex", "codex"), ("claude-code", "claude-code"),
+                                             ("other-harness", "other-harness")])
+def test_a_health_event_names_a_product_for_every_harness(tmp_path, harness, product):
+    """Design v3 3.2(2): `_event()` raised KeyError for any harness outside SOURCES."""
+    collector = C.Collector("laptop", {"board": "http://127.0.0.1:9", "harness": harness}, tmp_path,
+                            lambda: TOKEN, {}, sleep=lambda s: None)
+    sent = []
+    record = {"events": []}
+    collector._event(lambda method, path, payload=None: sent.append(payload) or {}, "once", record,
+                     "connector.collector.refused", "HTTP_STATUS", "error", "k")
+    assert sent[0]["source"]["product"] == product and record["events"][0]["sent"] is True
 
 
 def test_a_harness_without_a_quota_source_says_unsupported(tmp_path):

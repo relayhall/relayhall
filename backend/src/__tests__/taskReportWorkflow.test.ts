@@ -76,7 +76,7 @@ test('create records authenticated author, server source and links automatically
  const f=fixture();await f.service.saveTaskReport(TASK,{title:'Progress',content:'Evidence'},actor);
  const call=f.client.query.mock.calls.find(([sql])=>sql.includes('INSERT INTO reports')) as any;
  expect(call[1][8]).toBe(OWNER);expect(call[1][9]).toBe(OWNER);expect(call[1][12]).toBe(TASK);
- expect(f.statements).toContain("UPDATE reports SET origin='task-report', visibility='private' WHERE id=$1");
+ expect(f.statements).toContain("UPDATE reports SET origin='task-report', visibility='private', via_gateway_service_id = COALESCE(via_gateway_service_id, $2) WHERE id=$1");
  expect((f.service as any).linkReport).toHaveBeenCalled();expect(f.statements).toContain('COMMIT');
  owner.mockRestore();emit.mockRestore();
 });

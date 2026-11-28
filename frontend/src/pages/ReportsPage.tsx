@@ -5,6 +5,7 @@ import { authenticatedFetch } from '../utils/auth';
 import './ReportsPage.css';
 import { isIntentionalAbort } from '../utils/fetchAbort';
 import { formatDate } from '../utils/dateFormat';
+import { projectPath } from '../utils/projectRoutes';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -27,6 +28,10 @@ interface Report {
   pinned: boolean;
   created_at: string;
   updated_at: string;
+  via_gateway_service_id?: string | null;
+  via_gateway_slug?: string | null;
+  last_updated_via_gateway_service_id?: string | null;
+  last_updated_via_gateway_slug?: string | null;
 }
 
 interface ReportHandover {
@@ -264,7 +269,7 @@ export const ReportsPage: React.FC = () => {
                 <div className="report-card-meta">
                   {report.project_name && (
                     <Link
-                      to={`/projects?open=${encodeURIComponent(report.project_name)}`}
+                      to={report.project_id ? projectPath(report.project_id) : `/projects?open=${encodeURIComponent(report.project_name)}`}
                       className="report-card-project report-card-project-link"
                       onClick={(e) => e.stopPropagation()}
                       title={`View project: ${report.project_name}`}
@@ -275,6 +280,20 @@ export const ReportsPage: React.FC = () => {
                   <span className="report-card-author">
                     {report.author_actor_name ?? 'Unattributed'}
                   </span>
+                  {report.via_gateway_service_id && (
+                    <span className="report-via-gateway-badge">
+                      via gateway ({report.via_gateway_slug ?? 'gateway'})
+                    </span>
+                  )}
+                  {report.last_updated_via_gateway_service_id && (
+                    !report.via_gateway_service_id
+                    || report.last_updated_via_gateway_service_id !== report.via_gateway_service_id
+                    || report.updated_at !== report.created_at
+                  ) && (
+                    <span className="report-via-gateway-badge">
+                      Edited via gateway ({report.last_updated_via_gateway_slug ?? 'gateway'})
+                    </span>
+                  )}
                   <time
                     className="report-card-time"
                     dateTime={report.created_at}

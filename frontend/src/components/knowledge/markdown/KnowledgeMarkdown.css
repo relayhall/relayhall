@@ -1,0 +1,332 @@
+/* A knowledge note, rendered (card d1063d31, design v5 §6, slice S3). Shared by
+   the side panel and the full-page reader. Theme tokens only, so each Theme
+   (dark, light, high contrast) draws it; the type scale is the estate's one
+   scale (24 / 20 / 14 / 12). Every class here is emitted by the renderer in
+   knowledgeMarkdown.ts or the diagram code in KnowledgeMarkdownView.tsx and
+   diagramFrameClient.ts; a note's own classes never survive the sanitiser. */
+
+.kn-md {
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.kn-md > :first-child {
+  margin-top: 0;
+}
+
+.kn-md h1,
+.kn-md h2,
+.kn-md h3,
+.kn-md h4,
+.kn-md h5,
+.kn-md h6 {
+  margin: var(--space-5) 0 var(--space-2);
+  color: var(--text-primary);
+  font-weight: var(--font-bold);
+  line-height: 1.3;
+  scroll-margin-top: var(--space-4);
+}
+
+/* Sizes follow the note's own heading level (the class), not the element, which a host may shift down. */
+.kn-md h1,
+.kn-md h2,
+.kn-md h3,
+.kn-md h4,
+.kn-md h5,
+.kn-md h6 {
+  font-size: var(--text-sm);
+}
+
+.kn-h--1 { font-size: var(--text-2xl); }
+.kn-h--2 { font-size: var(--text-xl); }
+.kn-h--3,
+.kn-h--4 { font-size: var(--text-sm); }
+.kn-h--5,
+.kn-h--6 { font-size: var(--text-xs); text-transform: uppercase; letter-spacing: 0.06em; }
+
+.kn-md .kn-h--1 { font-size: var(--text-2xl); }
+.kn-md .kn-h--2 { font-size: var(--text-xl); }
+.kn-md .kn-h--5,
+.kn-md .kn-h--6 { font-size: var(--text-xs); }
+
+.kn-md p,
+.kn-md ul,
+.kn-md ol,
+.kn-md dl,
+.kn-md table,
+.kn-md blockquote,
+.kn-md details {
+  margin: 0 0 var(--space-3);
+}
+
+.kn-md ul,
+.kn-md ol {
+  padding-left: var(--space-5);
+}
+
+.kn-md li + li {
+  margin-top: var(--space-1);
+}
+
+.kn-md a {
+  color: var(--text-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.kn-md a:focus-visible {
+  outline: none;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--focus-ring);
+}
+
+.kn-md blockquote {
+  padding: var(--space-1) var(--space-4);
+  border-left: 3px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.kn-md hr {
+  margin: var(--space-5) 0;
+  border: 0;
+  border-top: 1px solid var(--border-default);
+}
+
+.kn-md table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.kn-md th,
+.kn-md td {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  text-align: left;
+  vertical-align: top;
+}
+
+.kn-md th {
+  background: var(--bg-elevated);
+  font-weight: var(--font-semibold);
+}
+
+.kn-md :not(pre) > code {
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.kn-code {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  overflow-x: auto;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.kn-task-box {
+  margin: 0 var(--space-1) 0 0;
+  vertical-align: middle;
+}
+
+/* Callouts: `> [!note] Title`. Status families use status tokens only. */
+.kn-callout {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-default);
+  border-left: 3px solid var(--accent-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.kn-callout-title {
+  margin: 0 0 var(--space-1);
+  color: var(--text-primary);
+  font-weight: var(--font-semibold);
+}
+
+summary.kn-callout-title {
+  cursor: pointer;
+}
+
+.kn-callout-body > :last-child {
+  margin-bottom: 0;
+}
+
+.kn-callout--tip {
+  border-left-color: var(--status-success);
+}
+
+.kn-callout--warning {
+  border-left-color: var(--status-warning);
+}
+
+.kn-callout--danger {
+  border-left-color: var(--status-danger);
+}
+
+.kn-callout--quote {
+  border-left-color: var(--border-strong);
+}
+
+/* Links the reader cannot follow, and images it never fetches. */
+.kn-link-unavailable {
+  color: var(--text-secondary);
+  text-decoration: underline dotted;
+  cursor: help;
+}
+
+/* Link browsing (S2): a wikilink a links page released opens the target's own page. */
+.kn-wikilink {
+  text-decoration-style: solid;
+}
+
+/* A wikilink not released (yet): grey text; selecting it reads the next links page when there is one. */
+.kn-wikilink-unavailable {
+  cursor: default;
+}
+
+.kn-image-link {
+  font-style: italic;
+}
+
+.kn-image-unavailable {
+  color: var(--text-secondary);
+  font-style: italic;
+}
+
+/* Footnotes (marked-footnote). */
+.kn-footnotes {
+  margin-top: var(--space-5);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.kn-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Mermaid diagrams: an image drawn by the isolated frame, or the code when it cannot be drawn. */
+.kn-diagram {
+  margin: 0 0 var(--space-3);
+}
+
+.kn-diagram--code .kn-code {
+  margin-bottom: var(--space-1);
+}
+
+.kn-diagram-note {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.kn-diagram-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.kn-diagram-source summary {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+/* The frame is laid out (Mermaid measures text) but never seen or reached. */
+.kn-diagram-frame {
+  position: fixed;
+  top: 0;
+  left: -10000px;
+  width: 1024px;
+  height: 768px;
+  border: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Code highlighting (highlight.js classes), from Theme tokens. */
+.hljs {
+  color: var(--text-primary);
+}
+
+.hljs-comment,
+.hljs-quote,
+.hljs-meta {
+  color: var(--text-secondary);
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-built_in,
+.hljs-type,
+.hljs-doctag {
+  color: var(--text-accent);
+  font-weight: var(--font-semibold);
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-symbol,
+.hljs-template-tag {
+  color: var(--text-success);
+}
+
+.hljs-number,
+.hljs-literal,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-attr,
+.hljs-attribute {
+  color: var(--text-info);
+}
+
+.hljs-title,
+.hljs-section,
+.hljs-name,
+.hljs-selector-id,
+.hljs-selector-class {
+  color: var(--text-warning);
+}
+
+.hljs-deletion {
+  color: var(--text-error);
+}
+
+.hljs-emphasis {
+  font-style: italic;
+}
+
+.hljs-strong {
+  font-weight: var(--font-bold);
+}

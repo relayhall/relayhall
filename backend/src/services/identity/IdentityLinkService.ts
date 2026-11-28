@@ -35,6 +35,17 @@ import { auditService, type AuditActor } from '../AuditService';
 export type LinkKind = 'sso' | 'platform';
 export type LinkState = 'expected' | 'proven';
 
+export class IdentityLinkError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'IdentityLinkError';
+  }
+}
+
 export interface IdentityLink {
   id: string;
   accountPrincipalId: string;
@@ -42,6 +53,12 @@ export interface IdentityLink {
   state: LinkState;
   identityProviderId: string | null;
   subject: string | null;
+  platformProvider: string | null;
+  workspaceId: string | null;
+  externalUserId: string | null;
+  externalHandleHint: string | null;
+  clearanceEpoch: number;
+  revokedBy: string | null;
   establishedAt: Date;
   promotedAt: Date | null;
   lastSeenAt: Date | null;
@@ -51,6 +68,8 @@ export interface IdentityLink {
 
 const SELECT_COLUMNS = `
   id, account_principal_id, link_kind, state, identity_provider_id, subject,
+  platform_provider, workspace_id, external_user_id, external_handle_hint,
+  clearance_epoch, revoked_by,
   established_at, promoted_at, last_seen_at, revoked_at, revoke_reason`;
 
 function mapRow(row: Record<string, unknown>): IdentityLink {
@@ -63,6 +82,20 @@ function mapRow(row: Record<string, unknown>): IdentityLink {
       ? null
       : String(row.identity_provider_id),
     subject: row.subject === null || row.subject === undefined ? null : String(row.subject),
+    platformProvider: row.platform_provider === null || row.platform_provider === undefined
+      ? null
+      : String(row.platform_provider),
+    workspaceId: row.workspace_id === null || row.workspace_id === undefined
+      ? null
+      : String(row.workspace_id),
+    externalUserId: row.external_user_id === null || row.external_user_id === undefined
+      ? null
+      : String(row.external_user_id),
+    externalHandleHint: row.external_handle_hint === null || row.external_handle_hint === undefined
+      ? null
+      : String(row.external_handle_hint),
+    clearanceEpoch: row.clearance_epoch !== undefined && row.clearance_epoch !== null ? Number(row.clearance_epoch) : 1,
+    revokedBy: row.revoked_by === null || row.revoked_by === undefined ? null : String(row.revoked_by),
     establishedAt: row.established_at as Date,
     promotedAt: (row.promoted_at as Date | null) ?? null,
     lastSeenAt: (row.last_seen_at as Date | null) ?? null,
@@ -239,6 +272,8 @@ export class IdentityLinkService {
         await client.query('ROLLBACK');
         throw new Error('no such live Identity link');
       }
+      const { gatewayOboService } = await import('../gateway/GatewayOboService');
+      await gatewayOboService.revokeActiveOboByLinkWithin(client, linkId, 'identity link unlinked');
       await client.query('COMMIT');
       const link = mapRow(result.rows[0]);
       await auditService.record({
@@ -260,6 +295,48 @@ export class IdentityLinkService {
     } finally {
       client.release();
     }
+  }
+
+  async unlinkWithin(
+    client: PoolClient,
+    linkId: string,
+    reason: string,
+    actor: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<{ link: IdentityLink; sessionsRevoked: number }> {
+    const sessions = await client.query(
+      `UPDATE auth_sessions
+          SET revoked_at = now(), revoke_reason = 'admin',
+              id_token_ct = NULL, id_token_key_id = NULL
+        WHERE identity_link_id = $1 AND revoked_at IS NULL`,
+      [linkId],
+    );
+    const result = await client.query(
+      `UPDATE identity_links SET revoked_at = now(), revoke_reason = $2
+        WHERE id = $1 AND revoked_at IS NULL
+      RETURNING ${SELECT_COLUMNS}`,
+      [linkId, reason],
+    );
+    if (result.rows.length === 0) {
+      throw new Error('no such live Identity link');
+    }
+    const { gatewayOboService } = await import('../gateway/GatewayOboService');
+    await gatewayOboService.revokeActiveOboByLinkWithin(client, linkId, 'identity link unlinked');
+    const link = mapRow(result.rows[0]);
+    await auditService.record({
+      action: 'identity_link.unlink',
+      actor,
+      resourceType: 'identity_link',
+      resourceId: linkId,
+      metadata: {
+        account_principal_id: link.accountPrincipalId,
+        identity_provider_id: link.identityProviderId,
+        sessions_revoked: sessions.rowCount ?? 0,
+        reason,
+        ...(decisionLedger ? { decisionLedger } : {}),
+      },
+    }, client);
+    return { link, sessionsRevoked: sessions.rowCount ?? 0 };
   }
 
   /**
@@ -288,8 +365,10 @@ export class IdentityLinkService {
         `UPDATE identity_links SET revoked_at = now(), revoke_reason = $2
           WHERE account_principal_id = $1 AND revoked_at IS NULL
         RETURNING id`,
-        [accountPrincipalId, reason],
+        [accountPrincipalId, reason.slice(0, 64)],
       );
+      const { gatewayOboService } = await import('../gateway/GatewayOboService');
+      await gatewayOboService.revokeActiveOboBySubjectWithin(client, accountPrincipalId, reason);
       await client.query('COMMIT');
       return links.rowCount ?? 0;
     } catch (error) {
@@ -298,6 +377,196 @@ export class IdentityLinkService {
     } finally {
       client.release();
     }
+  }
+
+  async resolvePlatformLink(
+    platformProvider: string,
+    workspaceId: string,
+    externalUserId: string,
+    queryable: Pick<PoolClient, 'query'> = pool,
+  ): Promise<{
+    link: IdentityLink;
+    account: { id: string; handle: string; role: string | null };
+    subjectClearanceEpoch: number;
+    subjectEligible: boolean;
+  } | null> {
+    const r = await queryable.query(
+      `SELECT il.id, il.account_principal_id, il.link_kind, il.state, il.identity_provider_id, il.subject,
+              il.platform_provider, il.workspace_id, il.external_user_id, il.external_handle_hint,
+              il.clearance_epoch, il.revoked_by, il.established_at, il.promoted_at, il.last_seen_at,
+              il.revoked_at, il.revoke_reason,
+              subj_p.id AS subj_id, subj_p.handle AS subj_handle, subj_p.kind AS subj_kind,
+              subj_p.role AS subj_role, subj_p.status AS subj_status, subj_p.terminated_at AS subj_terminated_at,
+              subj_p.legacy_identity AS subj_legacy, subj_p.parent_principal_id AS subj_parent_id,
+              subj_p.clearance_epoch AS subj_epoch
+         FROM identity_links il
+         JOIN principals subj_p ON subj_p.id = il.account_principal_id
+        WHERE il.link_kind = 'platform'
+          AND il.platform_provider = $1
+          AND il.workspace_id = $2
+          AND il.external_user_id = $3
+          AND il.state = 'proven'
+          AND il.revoked_at IS NULL
+        LIMIT 1`,
+      [platformProvider, workspaceId, externalUserId],
+    );
+    const row = r.rows[0];
+    if (!row) return null;
+    const subjectEligible =
+      row.subj_status === 'active'
+      && row.subj_terminated_at === null
+      && !row.subj_legacy
+      && String(row.subj_kind) === 'human'
+      && row.subj_parent_id === null;
+    return {
+      link: mapRow(row),
+      account: {
+        id: String(row.subj_id),
+        handle: String(row.subj_handle),
+        role: row.subj_role ? String(row.subj_role) : null,
+      },
+      subjectClearanceEpoch: Number(row.subj_epoch ?? 1),
+      subjectEligible,
+    };
+  }
+
+  async establishPlatformProven(
+    input: {
+      accountPrincipalId: string;
+      platformProvider: string;
+      workspaceId: string;
+      externalUserId: string;
+      externalHandleHint?: string | null;
+      establishedByPrincipalId?: string | null;
+    },
+    client: PoolClient | typeof pool = pool,
+  ): Promise<IdentityLink> {
+    const existing = await client.query(
+      `SELECT ${SELECT_COLUMNS} FROM identity_links
+        WHERE link_kind = 'platform' AND platform_provider = $1 AND workspace_id = $2
+          AND external_user_id = $3 AND revoked_at IS NULL
+        FOR UPDATE`,
+      [input.platformProvider, input.workspaceId, input.externalUserId],
+    );
+    if (existing.rows[0]) {
+      const current = mapRow(existing.rows[0]);
+      if (current.accountPrincipalId.toLowerCase() !== input.accountPrincipalId.toLowerCase()) {
+        throw new IdentityLinkError(409, 'IDENTITY_LINK_CONFLICT',
+          'This external chat user is already linked to another RelayHall Account');
+      }
+      const refreshed = await client.query(
+        `UPDATE identity_links
+            SET last_seen_at = now(),
+                external_handle_hint = COALESCE($2, external_handle_hint)
+          WHERE id = $1 RETURNING ${SELECT_COLUMNS}`,
+        [current.id, input.externalHandleHint ?? null],
+      );
+      return mapRow(refreshed.rows[0]);
+    }
+    const inserted = await client.query(
+      `INSERT INTO identity_links (
+         account_principal_id, link_kind, state, platform_provider, workspace_id,
+         external_user_id, external_handle_hint, established_by, promoted_at, last_seen_at
+       ) VALUES ($1, 'platform', 'proven', $2, $3, $4, $5, $6, now(), now())
+       RETURNING ${SELECT_COLUMNS}`,
+      [
+        input.accountPrincipalId,
+        input.platformProvider,
+        input.workspaceId,
+        input.externalUserId,
+        input.externalHandleHint ?? null,
+        input.establishedByPrincipalId ?? input.accountPrincipalId,
+      ],
+    );
+    return mapRow(inserted.rows[0]);
+  }
+
+  async listPlatformLinksForAccount(accountPrincipalId: string): Promise<Array<IdentityLink & { accountHandle: string }>> {
+    const r = await pool.query(
+      `SELECT il.id, il.account_principal_id, il.link_kind, il.state, il.identity_provider_id, il.subject,
+              il.platform_provider, il.workspace_id, il.external_user_id, il.external_handle_hint,
+              il.clearance_epoch, il.revoked_by, il.established_at, il.promoted_at, il.last_seen_at,
+              il.revoked_at, il.revoke_reason, p.handle AS account_handle
+         FROM identity_links il
+         JOIN principals p ON p.id = il.account_principal_id
+        WHERE il.link_kind = 'platform' AND il.account_principal_id = $1 AND il.revoked_at IS NULL
+        ORDER BY il.established_at DESC`,
+      [accountPrincipalId],
+    );
+    return r.rows.map((row) => ({ ...mapRow(row), accountHandle: String(row.account_handle) }));
+  }
+
+  async listPlatformLinksAdmin(filters: { accountPrincipalId?: string; includeRevoked?: boolean } = {}): Promise<Array<IdentityLink & { accountHandle: string }>> {
+    const clauses = ["il.link_kind = 'platform'"];
+    const params: unknown[] = [];
+    if (!filters.includeRevoked) clauses.push('il.revoked_at IS NULL');
+    if (filters.accountPrincipalId) {
+      params.push(filters.accountPrincipalId);
+      clauses.push(`il.account_principal_id = $${params.length}`);
+    }
+    const r = await pool.query(
+      `SELECT il.id, il.account_principal_id, il.link_kind, il.state, il.identity_provider_id, il.subject,
+              il.platform_provider, il.workspace_id, il.external_user_id, il.external_handle_hint,
+              il.clearance_epoch, il.revoked_by, il.established_at, il.promoted_at, il.last_seen_at,
+              il.revoked_at, il.revoke_reason, p.handle AS account_handle
+         FROM identity_links il
+         JOIN principals p ON p.id = il.account_principal_id
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY il.established_at DESC`,
+      params,
+    );
+    return r.rows.map((row) => ({ ...mapRow(row), accountHandle: String(row.account_handle) }));
+  }
+
+  async getPlatformLinkById(linkId: string): Promise<IdentityLink | null> {
+    const r = await pool.query(
+      `SELECT ${SELECT_COLUMNS} FROM identity_links WHERE id = $1 AND link_kind = 'platform'`,
+      [linkId],
+    );
+    return r.rows[0] ? mapRow(r.rows[0]) : null;
+  }
+
+  async revokePlatformLinkWithin(
+    client: PoolClient,
+    linkId: string,
+    actorPrincipalId: string,
+    reason: string,
+    auditActor: AuditActor,
+    extraMetadata: Record<string, unknown> = {},
+  ): Promise<{ link: IdentityLink; revokedOboCount: number }> {
+    const locked = await client.query(
+      `SELECT ${SELECT_COLUMNS} FROM identity_links WHERE id = $1 AND link_kind = 'platform' AND revoked_at IS NULL FOR UPDATE`,
+      [linkId],
+    );
+    if (!locked.rows[0]) {
+      throw new IdentityLinkError(404, 'IDENTITY_LINK_NOT_FOUND', 'Active platform identity link not found');
+    }
+    const safeReason = (reason.trim() || 'revoked').slice(0, 64);
+    const { gatewayOboService } = await import('../gateway/GatewayOboService');
+    const revokedOboCount = await gatewayOboService.revokeActiveOboByLinkWithin(client, linkId, safeReason);
+    const updated = await client.query(
+      `UPDATE identity_links
+          SET revoked_at = now(), revoked_by = $2, revoke_reason = $3, clearance_epoch = clearance_epoch + 1
+        WHERE id = $1 RETURNING ${SELECT_COLUMNS}`,
+      [linkId, actorPrincipalId, safeReason],
+    );
+    const link = mapRow(updated.rows[0]);
+    await auditService.record({
+      action: 'identity_link.platform.revoke',
+      actor: auditActor,
+      resourceType: 'identity_link',
+      resourceId: linkId,
+      metadata: {
+        accountPrincipalId: link.accountPrincipalId,
+        platformProvider: link.platformProvider,
+        workspaceId: link.workspaceId,
+        externalUserId: link.externalUserId,
+        reason: safeReason,
+        revokedOboCount,
+        ...extraMetadata,
+      },
+    }, client);
+    return { link, revokedOboCount };
   }
 }
 

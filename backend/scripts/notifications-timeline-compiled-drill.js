@@ -29,8 +29,8 @@
  *     item stays listed and seen and the unseen count drops; a key alpha cannot
  *     see is ignored (nothing stored, nothing said), and the bearer marks its
  *     own list over the compiled route;
- *   - the old `GET /tasks/notifications` still answers (it retires one release
- *     after Slice B, not in this slice).
+ *   - the retired `GET /tasks/notifications*` and `GET /dashboard/activity`
+ *     routes are gone (E394 section 5 retirement release, card 48095ad2).
  *
  * Usage (after `npm run build`, from backend/):
  *   RELAYHALL_TEST_DB_URL=postgres://...@127.0.0.1:<port>/<name containing test> \
@@ -347,8 +347,12 @@ async function main() {
       && malformed.json && malformed.json.code === 'INVALID_ACTIONS_SEEN',
       { bearer: bearerMark.status, malformed: malformed.status });
 
-    const old = await send('GET', '/tasks/notifications?who=all&limit=5', alpha);
-    check('the old history route still answers in this slice', old.status === 200 && Array.isArray(old.json.notifications), old.status);
+    const oldHistoryGet = await send('GET', '/tasks/notifications?who=all&limit=5', alpha);
+    const oldHistoryReadAll = await send('POST', '/tasks/notifications/read-all', alpha, {});
+    const oldActivity = await send('GET', '/dashboard/activity?limit=5', alpha);
+    check('the retired history and dashboard activity routes are gone (E394 section 5)',
+      oldHistoryGet.status === 400 && oldHistoryReadAll.status === 404 && oldActivity.status === 404,
+      { oldHistoryGet: oldHistoryGet.status, oldHistoryReadAll: oldHistoryReadAll.status, oldActivity: oldActivity.status });
   } finally {
     child.kill('SIGTERM');
     const killer = setTimeout(() => child.kill('SIGKILL'), 10_000);

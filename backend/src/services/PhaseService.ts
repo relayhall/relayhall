@@ -1,3 +1,4 @@
+import { auditService, type AuditActor, type AuditAuthMethod } from './AuditService';
 import { blueprintProvenanceOf, type BlueprintProvenanceFields } from '../utils/blueprintProvenance';
 import type { CreationTransaction } from '../db/creationTransaction';
 // PhaseService.ts — the Phase object (RH-P2.4, task 8be358d2).
@@ -22,7 +23,7 @@ import type { CreationTransaction } from '../db/creationTransaction';
 import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
 import { v4 as uuidv4 } from 'uuid';
-import { feedEventService, feedActorFields, type FeedActorRef } from './FeedEventService';
+import { feedEventService, feedActorFields, resolveFeedActorHandle, type FeedActorRef } from './FeedEventService';
 import { creationFeedActor, creationTransactionOf, type CreationWriter } from '../db/creationWriter';
 import { lifecyclePolicyService } from './LifecyclePolicyService';
 import { reapAccessRequestsAtTerminal } from '../utils/accessRequestTerminal';
@@ -239,6 +240,8 @@ export interface SetPhaseAccessInput {
   restricted?: unknown;
   reason?: unknown;
   actorPrincipalId?: unknown;
+  actorHandle?: unknown;
+  audit?: AuditActor;
 }
 
 export interface ListPhaseFilters {
@@ -402,6 +405,118 @@ export class PhaseService {
   }
 
   /**
+   * Put a Project's Phases in a new order in ONE transaction (card c3853d59,
+   * owner ruling E832). `order` must name every non-archived Phase of the
+   * Project exactly once; anything else is refused whole and nothing moves.
+   * Archived Phases are never part of the set and keep their position.
+   *
+   * ORDER OF CHECKS. The Project row is locked first (concealed 404, archived
+   * 409), then its active Phases are locked in id order, then `authorizeWrite`
+   * must admit EVERY one of them (403, before the set is compared: a caller
+   * who may not write a Phase learns nothing about the set from a mismatch
+   * answer), then the set check (409 PHASE_ORDER_MISMATCH). Positions become
+   * 0..n-1 in the given order; a Phase whose position changes gets a new
+   * revision (so a concurrent PATCH holding the old one is refused
+   * REVISION_MISMATCH) and passes the lifecycle policy as a phase.update.
+   * One `project.updated` feed event and one `phase.reorder` audit row.
+   */
+  async reorder(
+    projectId: string,
+    order: unknown,
+    authorizeWrite: (phaseIds: string[], client: PoolClient) => Promise<Set<string>>,
+    actor?: FeedActorRef & { authMethod?: string; credentialId?: string | null },
+  ): Promise<{ projectId: string; order: string[]; moved: string[]; phases: Phase[] }> {
+    if (!UUID_PATTERN.test(projectId)) {
+      throw err(404, 'PROJECT_NOT_FOUND', 'Project not found');
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await lockProject(client, projectId, true);
+      if (!Array.isArray(order) || order.length === 0
+        || order.some((id) => typeof id !== 'string' || !UUID_PATTERN.test(id))) {
+        throw err(400, 'INVALID_PHASE_ORDER', 'order must be a non-empty array of Phase ids (UUIDs)', 'order');
+      }
+      const wanted = (order as string[]).map((id) => id.toLowerCase());
+      if (new Set(wanted).size !== wanted.length) {
+        throw err(400, 'INVALID_PHASE_ORDER', 'order names a Phase id more than once', 'order');
+      }
+      const locked = await client.query(
+        `SELECT * FROM phases WHERE project_id = $1 AND status <> 'archived' ORDER BY id FOR UPDATE`,
+        [projectId],
+      );
+      const current = locked.rows.map(mapRow);
+      const writable = await authorizeWrite(current.map((phase) => phase.id), client);
+      if (current.some((phase) => !writable.has(phase.id))) {
+        throw err(403, 'PHASE_REORDER_FORBIDDEN', 'Reordering needs write authority on every Phase of this Project');
+      }
+      const byId = new Map(current.map((phase) => [phase.id, phase]));
+      if (wanted.length !== current.length || wanted.some((id) => !byId.has(id))) {
+        throw err(
+          409,
+          'PHASE_ORDER_MISMATCH',
+          `order must name every non-archived Phase id of this Project exactly once (it has ${current.length}); re-read the Project's Phases and send their current ids`,
+          'order',
+        );
+      }
+      const moved: string[] = [];
+      for (let index = 0; index < wanted.length; index += 1) {
+        const phase = byId.get(wanted[index])!;
+        if (phase.position === index) continue;
+        await lifecyclePolicyService.evaluate(client, {
+          action: 'phase.update',
+          subject: { kind: 'phase', id: phase.id, revision: phase.revision },
+          current: { status: phase.status, position: phase.position },
+          proposed: { status: phase.status, position: index },
+        });
+        await client.query(
+          `UPDATE phases SET position = $2, revision = gen_random_uuid(), updated_at = NOW() WHERE id = $1`,
+          [phase.id, index],
+        );
+        moved.push(phase.id);
+      }
+      if (moved.length > 0) {
+        await feedEventService.emit(client, {
+          name: 'project.updated',
+          objectType: 'project',
+          objectId: projectId,
+          ...feedActorFields(actor),
+          projectId,
+          // The field NAME this write changed, never a value (card 5854f0d6).
+          payload: { fields: ['phaseOrder'] },
+        });
+        await auditService.record(
+          {
+            action: 'phase.reorder',
+            actor: {
+              principalId: actor?.principalId ?? null,
+              handle: actor?.handle || 'unknown',
+              authMethod: (actor?.authMethod as AuditAuthMethod | undefined) ?? 'unknown',
+              credentialId: actor?.credentialId ?? null,
+            },
+            resourceType: 'project',
+            resourceId: projectId,
+            metadata: { projectId, order: wanted, moved },
+          },
+          client,
+        );
+      }
+      const after = await client.query(
+        `SELECT * FROM phases WHERE project_id = $1 AND status <> 'archived' ORDER BY position ASC, created_at ASC, id ASC`,
+        [projectId],
+      );
+      await client.query('COMMIT');
+      const phases = after.rows.map(mapRow);
+      return { projectId, order: phases.map((phase) => phase.id), moved, phases };
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
    * Change the exceptional confidentiality mode and append its audit record
    * atomically. Ordinary content edits and grant creation cannot reach this
    * method, so neither can silently change inheritance semantics.
@@ -418,7 +533,9 @@ export class PhaseService {
       throw err(422, 'INVALID_PHASE_ACCESS', 'reason must be 3..1000 characters', 'reason');
     }
     const reason = input.reason.trim();
-    return this.withPhaseLock(id, revision, { requireActivePhase: true, actor: { principalId: actorPrincipalId }, client }, async (client, current) => {
+    const actorHandle = resolveFeedActorHandle(input.actorHandle, input.audit?.handle);
+    const outerClient = client;
+    return this.withPhaseLock(id, revision, { requireActivePhase: true, actor: { principalId: actorPrincipalId, handle: actorHandle }, client: outerClient }, async (client, current) => {
       if (current.restrictedAccess === input.restricted) {
         throw err(409, 'PHASE_ACCESS_UNCHANGED', 'Phase access policy already has the requested value');
       }
@@ -435,10 +552,32 @@ export class PhaseService {
         name: 'phase.acl_changed',
         objectType: 'phase',
         objectId: id,
-        ...feedActorFields({ principalId: actorPrincipalId }),
+        ...feedActorFields({ principalId: actorPrincipalId, handle: actorHandle }),
         projectId: current.projectId ?? null,
         payload: {},
       });
+      if (!outerClient) {
+        await auditService.record(
+          {
+            action: 'phase.access.set',
+            actor: input.audit ?? {
+              principalId: actorPrincipalId,
+              handle: actorHandle ?? (actorPrincipalId || 'unknown'),
+              authMethod: 'unknown',
+              credentialId: null,
+            },
+            resourceType: 'phase',
+            resourceId: id,
+            metadata: {
+              projectId: current.projectId ?? null,
+              previousRestrictedAccess: current.restrictedAccess,
+              restrictedAccess: input.restricted,
+              reason,
+            },
+          },
+          client,
+        );
+      }
       return mapRow(result.rows[0]);
     });
   }
@@ -497,61 +636,84 @@ export class PhaseService {
    * RESTRICT); the count is read inside the same transaction so the typed
    * 409 can say how many, rather than surfacing a constraint name.
    */
-  async remove(id: string): Promise<Phase> {
+  async removeWithin(
+    client: PoolClient,
+    id: string,
+    actor?: FeedActorRef & { authMethod?: string; credentialId?: string | null },
+    ledger?: Record<string, unknown>,
+  ): Promise<Phase> {
+    if (!UUID_PATTERN.test(id)) {
+      throw err(404, 'PHASE_NOT_FOUND', 'Phase not found');
+    }
+    const current = await client.query('SELECT * FROM phases WHERE id = $1 FOR UPDATE', [id]);
+    if (current.rows.length === 0) {
+      throw err(404, 'PHASE_NOT_FOUND', 'Phase not found');
+    }
+    const inbox = await client.query('SELECT 1 FROM projects WHERE inbox_phase_id = $1 LIMIT 1', [id]);
+    if (inbox.rows.length > 0) {
+      throw err(
+        409,
+        'PHASE_IS_INBOX',
+        "Phase is its Project's inbox phase; name another inbox phase or clear it (PATCH /projects/{id} inboxPhaseId) first",
+      );
+    }
+    const inUse = await client.query('SELECT COUNT(*)::int AS n FROM tasks WHERE phase_id = $1', [id]);
+    if (inUse.rows[0].n > 0) {
+      throw err(
+        409,
+        'PHASE_IN_USE',
+        `Phase still holds ${inUse.rows[0].n} task(s); move or unphase them first, or archive the Phase instead`,
+      );
+    }
+    await lifecyclePolicyService.evaluate(client, {
+      action: 'phase.delete',
+      subject: { kind: 'phase', id, revision: current.rows[0].revision },
+      current: { status: current.rows[0].status },
+      proposed: null,
+    });
+    await reapAccessRequestsAtTerminal(client, { type: 'phase', id, to: 'deleted', via: 'phase.remove' },
+      PHASE_TERMINAL_ACTOR);
+    const result = await client.query('DELETE FROM phases WHERE id = $1 RETURNING *', [id]);
+    await auditService.record(
+      {
+        action: 'phase.delete',
+        actor: {
+          principalId: actor?.principalId ?? null,
+          handle: actor?.handle || 'unknown',
+          authMethod: (actor?.authMethod as AuditAuthMethod | undefined) ?? 'unknown',
+          credentialId: actor?.credentialId ?? null,
+        },
+        resourceType: 'phase',
+        resourceId: id,
+        metadata: {
+          projectId: current.rows[0].project_id ?? null,
+          name: current.rows[0].name,
+          status: current.rows[0].status,
+          ...(ledger ?? {}),
+        },
+      },
+      client,
+    );
+    await feedEventService.emit(client, {
+      name: 'phase.deleted',
+      objectType: 'phase',
+      objectId: id,
+      projectId: result.rows[0].project_id ?? null,
+      payload: {},
+    });
+    return mapRow(result.rows[0]);
+  }
+
+  async remove(id: string, actor?: FeedActorRef & { authMethod?: string; credentialId?: string | null }): Promise<Phase> {
     if (!UUID_PATTERN.test(id)) {
       throw err(404, 'PHASE_NOT_FOUND', 'Phase not found');
     }
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const current = await client.query('SELECT * FROM phases WHERE id = $1 FOR UPDATE', [id]);
-      if (current.rows.length === 0) {
-        throw err(404, 'PHASE_NOT_FOUND', 'Phase not found');
-      }
-      // Card b13e5ac9: a Phase its Project names as the inbox phase is
-      // refused here, with a typed answer, rather than by the composite FK
-      // projects_inbox_phase_fk (migration 141) as an untranslated constraint
-      // violation. Deleting it must never silently clear where new cards land.
-      const inbox = await client.query('SELECT 1 FROM projects WHERE inbox_phase_id = $1 LIMIT 1', [id]);
-      if (inbox.rows.length > 0) {
-        throw err(
-          409,
-          'PHASE_IS_INBOX',
-          "Phase is its Project's inbox phase; name another inbox phase or clear it (PATCH /projects/{id} inboxPhaseId) first",
-        );
-      }
-      const inUse = await client.query('SELECT COUNT(*)::int AS n FROM tasks WHERE phase_id = $1', [id]);
-      if (inUse.rows[0].n > 0) {
-        throw err(
-          409,
-          'PHASE_IN_USE',
-          `Phase still holds ${inUse.rows[0].n} task(s); move or unphase them first, or archive the Phase instead`,
-        );
-      }
-      await lifecyclePolicyService.evaluate(client, {
-        action: 'phase.delete',
-        subject: { kind: 'phase', id, revision: current.rows[0].revision },
-        current: { status: current.rows[0].status },
-        proposed: null,
-      });
-      // AZ-A9 clause 12a, phase arm: a deleted phase is terminal for its
-      // requests, reaped BEFORE the delete (related_phase_id is ON DELETE SET
-      // NULL and would otherwise detach the request from its rows).
-      await reapAccessRequestsAtTerminal(client, { type: 'phase', id, to: 'deleted', via: 'phase.remove' },
-        PHASE_TERMINAL_ACTOR);
-      const result = await client.query('DELETE FROM phases WHERE id = $1 RETURNING *', [id]);
-      // RH-P3.C1: the content-free deletion tombstone rides the deleting
-      // transaction; the event row keeps project_id so delivery can still be
-      // authorized after the Phase is gone.
-      await feedEventService.emit(client, {
-        name: 'phase.deleted',
-        objectType: 'phase',
-        objectId: id,
-        projectId: result.rows[0].project_id ?? null,
-        payload: {},
-      });
+      const removed = await this.removeWithin(client, id, actor);
       await client.query('COMMIT');
-      return mapRow(result.rows[0]);
+      return removed;
     } catch (e) {
       await client.query('ROLLBACK');
       throw e;

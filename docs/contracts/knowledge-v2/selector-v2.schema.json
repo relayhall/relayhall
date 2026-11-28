@@ -124,8 +124,16 @@
         "sources": {
           "type": "array",
           "items": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+              },
+              {
+                "const": "codemap"
+              }
+            ],
+            "description": "A Service id, or the token \"codemap\" (CodeMap v2, CQ4): the core strips the token before narrowing by Service id and sets include_codemap / codemap_only on the sourceSearchRequest it sends."
           },
           "minItems": 1,
           "maxItems": 16,
@@ -166,6 +174,9 @@
           "maximum": 8000
         },
         "includeArchive": {
+          "type": "boolean"
+        },
+        "includeSuperseded": {
           "type": "boolean"
         }
       },
@@ -255,6 +266,12 @@
           "maxLength": 512,
           "pattern": "^[ -;=?-_a-~]+$"
         },
+        "original": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^(?:doc/[0-9a-f]{32}|kf:attachment/(?:att|drv)_[a-z2-7]{26})$"
+        },
         "parentRef": {
           "type": "string",
           "minLength": 1,
@@ -290,6 +307,141 @@
         "updatedAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "explain": {
+          "type": "object",
+          "properties": {
+            "retrievers": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "lexical",
+                  "semantic"
+                ]
+              },
+              "maxItems": 2,
+              "uniqueItems": true
+            },
+            "legs": {
+              "type": "object",
+              "properties": {
+                "lexical": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000
+                },
+                "semantic": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000
+                }
+              },
+              "additionalProperties": false
+            },
+            "sourceScore": {
+              "type": "number",
+              "minimum": 0
+            },
+            "sourceScoreMax": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1000
+            },
+            "scoreKind": {
+              "enum": [
+                "kf-weighted-rrf",
+                "rank-agreement"
+              ]
+            }
+          },
+          "required": [
+            "retrievers"
+          ],
+          "dependentRequired": {
+            "sourceScore": [
+              "sourceScoreMax",
+              "scoreKind"
+            ],
+            "sourceScoreMax": [
+              "sourceScore",
+              "scoreKind"
+            ],
+            "scoreKind": [
+              "sourceScore",
+              "sourceScoreMax"
+            ]
+          },
+          "additionalProperties": false
+        },
+        "authorityClass": {
+          "enum": [
+            "canonical",
+            "wrap-up",
+            "human-authored",
+            "agent-derived"
+          ]
+        },
+        "superseded": {
+          "type": "object",
+          "properties": {
+            "by": {
+              "type": "object",
+              "properties": {
+                "ref": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^[ -;=?-_a-~]+$"
+                },
+                "compartment": {
+                  "$ref": "#/$defs/compartment"
+                }
+              },
+              "required": [
+                "ref",
+                "compartment"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "match": {
+          "type": "object",
+          "properties": {
+            "meaning": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "words": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "strength": {
+              "enum": [
+                "strong",
+                "weak"
+              ]
+            },
+            "wordScoreRaw": {
+              "type": "number"
+            },
+            "rules": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "maxItems": 16
+            }
+          },
+          "required": [
+            "words"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -329,6 +481,17 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 8000
+        },
+        "include_superseded": {
+          "type": "boolean"
+        },
+        "include_codemap": {
+          "type": "boolean",
+          "description": "CodeMap v2 (CQ4): also search the CodeMap of the repositories the caller may read (category relaybrain:codemap, content kind code). Absent or false: prose only, unchanged. A source without the CodeMap extension answers the CodeMap part with retrieval partial / store-unavailable."
+        },
+        "codemap_only": {
+          "type": "boolean",
+          "description": "CodeMap v2 (CQ4): search the CodeMap only and skip every prose store. Requires include_codemap true."
         }
       },
       "required": [
@@ -336,6 +499,30 @@
         "q",
         "limit",
         "filter"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "codemap_only": {
+                "const": true
+              }
+            },
+            "required": [
+              "codemap_only"
+            ]
+          },
+          "then": {
+            "properties": {
+              "include_codemap": {
+                "const": true
+              }
+            },
+            "required": [
+              "include_codemap"
+            ]
+          }
+        }
       ]
     },
     "sourceSearchResponse": {
@@ -361,6 +548,44 @@
             "caller_deadline",
             "source_deadline"
           ]
+        },
+        "reading": {
+          "type": "object",
+          "properties": {
+            "kinds": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "maxItems": 16
+            },
+            "rules": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "maxItems": 16
+            },
+            "hint": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "reranker": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "kinds",
+            "rules"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

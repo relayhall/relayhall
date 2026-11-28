@@ -9,7 +9,6 @@
  * token cost and latency. Can be upgraded to use Claude API later.
  */
 
-import { v4 as uuidv4 } from 'uuid';
 import { taskManagerDB as taskManager, type Task, type Subtask } from './TaskManagerDB';
 import { EventEmitter } from 'events';
 import { logCaughtFailure } from '../utils/secretSafeLog';
@@ -149,8 +148,12 @@ export class TaskAnalyzer extends EventEmitter {
       // Save subtasks to the task
       // Card 5854f0d6, round 2: a requested breakdown is the requester's write
       // in the feed; the status listener's own breakdown stays the board's.
-      if (feedActor) await taskManager.updateTask(task.id, { subtasks: result.subtasks }, undefined, undefined, undefined, undefined, undefined, feedActor);
-      else await taskManager.updateTask(task.id, { subtasks: result.subtasks });
+      const updated = feedActor
+        ? await taskManager.updateTask(task.id, { subtasks: result.subtasks }, undefined, undefined, undefined, undefined, undefined, feedActor)
+        : await taskManager.updateTask(task.id, { subtasks: result.subtasks });
+      if (updated?.subtasks) {
+        result.subtasks = updated.subtasks;
+      }
       console.log(`[TaskAnalyzer] Created ${result.subtasks.length} subtasks (${result.method}, confidence: ${result.confidence})`);
 
       this.emit('subtask.generated', {
@@ -297,7 +300,9 @@ export class TaskAnalyzer extends EventEmitter {
    */
   private createSubtask(text: string): Subtask {
     return {
-      id: uuidv4(),
+      // Empty id tells TaskManagerDB.updateTask to INSERT new subtask rows and
+      // assign database SERIAL ids rather than rejecting an unknown id.
+      id: '',
       text,
       status: 'empty',
       completed: false,  // Legacy field for backward compatibility

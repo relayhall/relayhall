@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as inventoryPlane from './mapPlaneModel';
 
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import recorded from './__fixtures__/graph.task.json';
 import { clampScale } from './useMapViewState';
@@ -82,6 +82,12 @@ import {
   type PlacedTile,
   type SizeMap,
 } from './mapGraphModel';
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 
 const graphFromRecorded = (): MapGraph => ({
   nodes: (recorded as any).nodes as MapTaskNode[],
@@ -3125,4 +3131,81 @@ test.each([
   const boxes: Box[] = Array.from({length:cols*rows}, (_,i) => ({x:i%cols*198,y:Math.floor(i/cols)*124,w:170,h:96}));
   const envelope = {x:0,y:0,w:(cols-1)*198+170+32,h:(rows-1)*124+96+32};
   expect(routeEdge(boxes[from],boxes[to],reverse?[...boxes].reverse():boxes,envelope)).toEqual(expected);
+});
+
+
+describe('E938 — archived progress accounting & upstream chain satisfaction', () => {
+  const mkNode = (id: string, status: MapTaskNode['status'], phaseId = 'ph-0'): MapTaskNode => ({
+    id,
+    title: `Task ${id}`,
+    status,
+    priority: 'normal',
+    project: 'cink.uk',
+    phaseId,
+    updated: '2026-11-17T10:00:00.000Z',
+    agent: null,
+    progress: null,
+  });
+
+  test('wholly-archived phase/project reports 100% progress while keeping completed and archived counts distinct', () => {
+    const nodes = Array.from({ length: 12 }, (_, idx) => mkNode(`arch-${idx}`, 'archived'));
+    const facts = aggregateFactsOf(nodes);
+    expect(facts.taskCount).toBe(12);
+    expect(facts.completed).toBe(0);
+    expect(facts.archived).toBe(12);
+    expect(facts.progress).toBe(1);
+    expect(aggregateChainState(facts)).toBe('satisfied');
+  });
+
+  test('mixed completed + archived + open tasks account archived work toward progress and chain satisfaction', () => {
+    const partial = [
+      mkNode('c1', 'completed'),
+      mkNode('c2', 'completed'),
+      mkNode('a1', 'archived'),
+      mkNode('a2', 'archived'),
+      mkNode('a3', 'archived'),
+      mkNode('a4', 'archived'),
+      mkNode('t1', 'todo'),
+      mkNode('t2', 'ideas'),
+    ];
+    const partialFacts = aggregateFactsOf(partial);
+    expect(partialFacts.completed).toBe(2);
+    expect(partialFacts.archived).toBe(4);
+    expect(partialFacts.progress).toBe(0.75);
+    expect(aggregateChainState(partialFacts)).toBe('neutral');
+
+    const allDone = partial.map(n => (n.status === 'todo' || n.status === 'ideas' ? { ...n, status: 'completed' as const } : n));
+    const doneFacts = aggregateFactsOf(allDone);
+    expect(doneFacts.completed).toBe(4);
+    expect(doneFacts.archived).toBe(4);
+    expect(doneFacts.progress).toBe(1);
+    expect(aggregateChainState(doneFacts)).toBe('satisfied');
+
+    // Dammed and active still outrank archived satisfaction.
+    expect(aggregateChainState({ ...doneFacts, stuck: 1 })).toBe('dammed');
+    expect(aggregateChainState({ ...doneFacts, inFlight: 1 })).toBe('active');
+  });
+
+  test('all four layout organizations compute 100% lane progress on wholly-archived projects', () => {
+    const nodes = Array.from({ length: 12 }, (_, idx) => mkNode(`arch-${idx}`, 'archived'));
+    const graph: MapGraph = {
+      nodes,
+      edges: [],
+      phases: [{ id: 'ph-0', name: '00 - Design & architecture', goal: null, position: 0, projectId: 'cink' }],
+      reports: [],
+    };
+    const projectAgg = buildAggregates(graph, 'project')[0];
+    expect(projectAgg.progress).toBe(1);
+    expect(projectAgg.archived).toBe(12);
+    expect(projectAgg.completed).toBe(0);
+
+    for (const layoutFn of [layoutHorizontal, layoutVertical, layoutRadial, layoutOrganic]) {
+      const laid = layoutFn(graph, {});
+      const lane = laid.elements.find((el): el is PlacedLaneHeader => el.kind === 'lane');
+      expect(lane).toBeDefined();
+      expect(lane!.progress).toBe(1);
+      expect(lane!.archived).toBe(12);
+      expect(lane!.completed).toBe(0);
+    }
+  });
 });

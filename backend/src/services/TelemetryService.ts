@@ -82,7 +82,7 @@ export function stuckActivityAtSql(task: string): string {
                                  WHERE linked.task_id::uuid = ${task}.id)
                         OR EXISTS (SELECT 1 FROM task_references tr
                                     WHERE tr.task_id = ${task}.id AND tr.kind = 'report'
-                                      AND tr.target_id = r.id)
+                                      AND tr.target_id = r.id AND tr.unlinked_at IS NULL)
                       )), '-infinity'::timestamptz)
                 )`;
 }

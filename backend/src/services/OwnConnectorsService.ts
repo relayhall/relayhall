@@ -18,7 +18,14 @@
 // SECRETS. No secret, ciphertext or hash is selected here. `secret_ciphertext`
 // appears only as a NULL test, exactly as `PrincipalService.listCredentials`
 // does it.
+import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
+import { validateRules, AccessProfileError, type ProfileRule } from './AccessProfileService';
+import { auditService, type AuditActor } from './AuditService';
+import { authorizationRepository } from './AuthorizationRepository';
+import { delegationService, oauthChainFlagsSql, parseOwnExpression, type ChainLink, type DelegationChain } from './DelegationService';
+import { stepUpService } from './StepUpService';
+import { rulesCoveredWithCoordinates, sourcesFromRules, withImpliedVerbs } from '../utils/authorityContainment';
 
 export type CredentialUiState = 'live' | 'graced' | 'replaced' | 'expired' | 'revoked';
 
@@ -27,6 +34,9 @@ export interface OwnConnectorCredential {
   keyId: string | null;
   label: string | null;
   scopes: string[];
+  narrowedScopes: string[];
+  effectiveScopes: string[];
+  scopeSource: 'account-role' | 'credential';
   transport: string;
   createdAt: string | null;
   expiresAt: string | null;
@@ -37,6 +47,13 @@ export interface OwnConnectorCredential {
   revealable: boolean;
   /** Enumerated lifecycle word the UI renders; never derived in the client. */
   state: CredentialUiState;
+  /**
+   * CLI step-up design C15 (slice CS-3): when the owning Account enabled this
+   * Connector credential as a CLI hand-off requester, else null. Read here so
+   * the dashboard's control shows the state it changes; it is set and cleared
+   * only by POST /credentials/:id/cli-handoff-requester (stored session, step-up).
+   */
+  cliHandoffRequesterAt: string | null;
 }
 
 export interface OwnConnectorAgent {
@@ -51,7 +68,216 @@ export interface OwnConnectorAgent {
   credentials: OwnConnectorCredential[];
 }
 
+export interface OwnConnectorObjectCap {
+  mode: 'parent' | 'none' | 'projects' | 'custom';
+  rules: ProfileRule[];
+  projectIds: string[];
+}
+
+export type ConnectorObjectCapInput = 'parent' | { projectIds: string[] } | ProfileRule[];
+
+export const CONNECTOR_OBJECT_CAP_WIDEN_ACTION = 'connector.object_cap.widen' as const;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CANONICAL_PROJECT_TYPES = ['project', 'task', 'phase'] as const;
+const CANONICAL_PROJECT_VERB_SETS: readonly (readonly string[])[] = [
+  ['admin', 'read', 'write'],
+  ['read', 'write'],
+];
+
+export class ConnectorObjectCapError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly field?: string;
+  constructor(status: number, code: string, message: string, field?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.field = field;
+  }
+}
+
+export function canonicalizeObjectCapInput(rawObjects: unknown): 'parent' | ProfileRule[] {
+  if (rawObjects === 'parent') return 'parent';
+  if (Array.isArray(rawObjects)) {
+    if (rawObjects.length === 0) return [];
+    try {
+      const validated = validateRules(rawObjects);
+      return validated.map((rule) => ({
+        ...rule,
+        selectorIds: [...new Set(rule.selectorIds.map((id) => id.toLowerCase()))],
+      }));
+    } catch (e: any) {
+      const msg = e instanceof AccessProfileError ? e.message : 'Invalid object cap rules';
+      throw new ConnectorObjectCapError(422, 'INVALID_OBJECT_CAP', msg, 'objects');
+    }
+  }
+  if (rawObjects && typeof rawObjects === 'object') {
+    const obj = rawObjects as Record<string, unknown>;
+    const extra = Object.keys(obj).filter((k) => k !== 'projectIds');
+    if (extra.length > 0 || !('projectIds' in obj)) {
+      throw new ConnectorObjectCapError(422, 'INVALID_OBJECT_CAP', "objects object form accepts only { projectIds }", 'objects');
+    }
+    if (!Array.isArray(obj.projectIds)) {
+      throw new ConnectorObjectCapError(422, 'INVALID_OBJECT_CAP', 'objects.projectIds must be an array of project UUIDs', 'objects');
+    }
+    if (obj.projectIds.length > 500) {
+      throw new ConnectorObjectCapError(422, 'INVALID_OBJECT_CAP', 'objects.projectIds must contain at most 500 entries', 'objects');
+    }
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of obj.projectIds) {
+      if (typeof raw !== 'string' || !UUID_RE.test(raw)) {
+        throw new ConnectorObjectCapError(422, 'INVALID_OBJECT_CAP', 'objects.projectIds entries must be full UUIDs', 'objects');
+      }
+      const lower = raw.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        ids.push(lower);
+      }
+    }
+    if (ids.length === 0) return [];
+    const expanded: ProfileRule[] = [
+      { resourceType: 'project', selectorForm: 'exact', selectorIds: ids, verbs: ['read', 'write', 'admin'] },
+      { resourceType: 'task', selectorForm: 'all-in-project', selectorIds: ids, verbs: ['read', 'write', 'admin'] },
+      { resourceType: 'phase', selectorForm: 'all-in-project', selectorIds: ids, verbs: ['read', 'write', 'admin'] },
+    ];
+    try {
+      return validateRules(expanded);
+    } catch (e: any) {
+      throw new ConnectorObjectCapError(422, 'INVALID_OBJECT_CAP', e instanceof AccessProfileError ? e.message : 'Invalid project object cap', 'objects');
+    }
+  }
+  throw new ConnectorObjectCapError(422, 'INVALID_OBJECT_CAP', "objects must be 'parent', { projectIds }, or ProfileRule[]", 'objects');
+}
+
+function canonicalProjectIdsFromRules(rules: ProfileRule[]): string[] | null {
+  if (rules.length !== CANONICAL_PROJECT_TYPES.length) return null;
+  let expectedIds: string[] | null = null;
+  let expectedVerbs: string[] | null = null;
+  const byType = new Map<string, ProfileRule>();
+  for (const r of rules) {
+    if (byType.has(r.resourceType)) return null;
+    byType.set(r.resourceType, r);
+  }
+  for (const t of CANONICAL_PROJECT_TYPES) {
+    const rule = byType.get(t);
+    if (!rule) return null;
+    const wantForm = t === 'project' ? 'exact' : 'all-in-project';
+    if (rule.selectorForm !== wantForm || rule.selectorIds.length === 0) return null;
+    const verbs = [...new Set(rule.verbs)].sort();
+    if (!CANONICAL_PROJECT_VERB_SETS.some((allowed) => verbs.length === allowed.length && allowed.every((v, i) => verbs[i] === v))) {
+      return null;
+    }
+    if (!expectedVerbs) expectedVerbs = verbs;
+    else if (verbs.length !== expectedVerbs.length || !verbs.every((v, i) => v === expectedVerbs![i])) return null;
+    const ids = [...new Set(rule.selectorIds.map((id) => id.toLowerCase()))].sort();
+    if (!expectedIds) expectedIds = ids;
+    else if (ids.length !== expectedIds.length || !ids.every((id, i) => id === expectedIds![i])) return null;
+  }
+  return expectedIds;
+}
+
+export function summarizeObjectCap(ownExpression: unknown, sourceTag?: string | null): OwnConnectorObjectCap {
+  const parsed = parseOwnExpression(ownExpression);
+  if (!parsed) {
+    return sourceTag && sourceTag.startsWith('oauth:')
+      ? { mode: 'none', rules: [], projectIds: [] }
+      : { mode: 'parent', rules: [], projectIds: [] };
+  }
+  if (parsed.objects === 'parent') {
+    return { mode: 'parent', rules: [], projectIds: [] };
+  }
+  const rules = Array.isArray(parsed.objects) ? parsed.objects : [];
+  if (rules.length === 0) {
+    return { mode: 'none', rules: [], projectIds: [] };
+  }
+  const projectIds = canonicalProjectIdsFromRules(rules);
+  if (projectIds) {
+    return { mode: 'projects', rules, projectIds };
+  }
+  return { mode: 'custom', rules, projectIds: [] };
+}
+
+export async function isObjectCapNarrowingOrEqual(
+  client: PoolClient,
+  before: 'parent' | ProfileRule[],
+  after: 'parent' | ProfileRule[],
+): Promise<boolean> {
+  if (before === 'parent') return true;
+  if (after === 'parent') return false;
+  if (after.length === 0) return true;
+  if (before.length === 0) return false;
+  const res = await rulesCoveredWithCoordinates(
+    client,
+    withImpliedVerbs(sourcesFromRules(before)),
+    after,
+  );
+  return res.covered;
+}
+
+function hasLiveShape(resourceType: ProfileRule['resourceType']): boolean {
+  try {
+    authorizationRepository.sqlResource(resourceType);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function assertAccountReadsReferencedObjects(
+  client: PoolClient,
+  account: { id: string; handle?: string | null; role: string | null },
+  rules: ProfileRule[],
+): Promise<void> {
+  const idsByType = new Map<ProfileRule['resourceType'], Set<string>>();
+  for (const rule of rules) {
+    // R2-N1 / §2.2 step 5: probe only exact and all-in-project IDs on live-shaped
+    // resource types (skip all-except exclusions and surface/plugin types).
+    if (rule.selectorForm !== 'exact' && rule.selectorForm !== 'all-in-project') continue;
+    if (rule.selectorIds.length === 0) continue;
+    const targetType = rule.selectorForm === 'all-in-project' ? 'project' : rule.resourceType;
+    if (!hasLiveShape(targetType)) continue;
+    let bucket = idsByType.get(targetType);
+    if (!bucket) {
+      bucket = new Set<string>();
+      idsByType.set(targetType, bucket);
+    }
+    for (const rawId of rule.selectorIds) {
+      bucket.add(rawId.toLowerCase());
+    }
+  }
+  for (const [resourceType, idSet] of idsByType.entries()) {
+    const ids = [...idSet];
+    if (ids.length === 0) continue;
+    const readable = await authorizationRepository.authorizedIds(
+      {
+        principalId: account.id,
+        handle: account.handle ?? account.id,
+        role: account.role ?? 'user',
+        scopes: null,
+        authenticated: true,
+      },
+      resourceType,
+      ids,
+      'read',
+      client,
+    );
+    const readableLower = new Set([...readable].map((id) => id.toLowerCase()));
+    if (readableLower.size !== ids.length || ids.some((id) => !readableLower.has(id))) {
+      throw new ConnectorObjectCapError(
+        403,
+        'OBJECT_CAP_TARGET_NOT_READABLE',
+        `One or more referenced ${resourceType} targets do not exist or cannot be read by this Account`,
+        'objects',
+      );
+    }
+  }
+}
+
 export interface OwnConnector {
+  connectorOrigin?: 'registry' | 'oauth';
+  objectCap?: OwnConnectorObjectCap;
   ownerControl?: boolean;
   /** The Connector principal (layer 2 of the identity chain). */
   principalId: string;
@@ -124,12 +350,29 @@ export function credentialState(
   return 'live';
 }
 
-function mapCredential(row: Record<string, unknown>, now: number): OwnConnectorCredential {
+function mapCredential(
+  row: Record<string, unknown>,
+  now: number,
+  chain: DelegationChain | null,
+  accountRole: string | null,
+): OwnConnectorCredential {
+  const storedScopes = parseScopes(row.scopes);
+  const rawNarrowed = parseScopes(row.narrowed_scopes);
+  const inForce = chain
+    ? delegationService.scopesInForce(chain, row, accountRole)
+    : {
+        scopes: storedScopes.filter((s) => !rawNarrowed.includes(s)),
+        source: 'credential' as const,
+        narrowed: rawNarrowed,
+      };
   const base = {
     id: String(row.id),
     keyId: row.key_id === null || row.key_id === undefined ? null : String(row.key_id),
     label: row.label === null || row.label === undefined ? null : String(row.label),
-    scopes: parseScopes(row.scopes),
+    scopes: storedScopes,
+    narrowedScopes: inForce.narrowed,
+    effectiveScopes: inForce.scopes,
+    scopeSource: inForce.source,
     transport: row.transport ? String(row.transport) : 'any',
     createdAt: iso(row.created_at),
     expiresAt: iso(row.expires_at),
@@ -138,12 +381,13 @@ function mapCredential(row: Record<string, unknown>, now: number): OwnConnectorC
     graceUntil: iso(row.grace_until),
     revealCount: Number(row.reveal_count ?? 0),
     revealable: Boolean(row.revealable) && !row.revoked_at && !row.grace_until,
+    cliHandoffRequesterAt: iso(row.cli_handoff_requester_at),
   };
   return { ...base, state: credentialState(base, now) };
 }
 
-const CREDENTIAL_COLUMNS = `id, principal_id, key_id, label, scopes, created_at, expires_at,
-         revoked_at, last_used_at, reveal_count, grace_until, transport,
+const CREDENTIAL_COLUMNS = `id, principal_id, key_id, label, scopes, narrowed_scopes, metadata, created_at, expires_at,
+         revoked_at, last_used_at, reveal_count, grace_until, transport, cli_handoff_requester_at,
          secret_ciphertext IS NOT NULL AS revealable`;
 
 export class OwnConnectorsService {
@@ -154,14 +398,22 @@ export class OwnConnectorsService {
   async listForAccount(accountId: string, now: number = Date.now()): Promise<OwnConnector[]> {
     const connectorRows = await pool.query(
       `SELECT p.id, p.handle, p.display_name, p.status, p.last_seen_at, p.purpose, p.owner_control_account_id,
+              p.own_expression, p.bound_task_id, p.legacy_identity, p.source_tag,
+              ${oauthChainFlagsSql('p')},
+              acct.role AS account_role, acct.status AS account_status, acct.legacy_identity AS account_legacy_identity,
               s.id AS service_id, s.slug, s.name, s.description,
               s.status AS service_status, s.runtime_mode, s.created_at AS service_created_at
          FROM principals p
-         JOIN services s ON s.principal_id = p.id
+         JOIN principals acct ON acct.id = p.parent_principal_id
+         LEFT JOIN services s ON s.principal_id = p.id
         WHERE p.parent_principal_id = $1
           AND p.kind = 'service'
-          AND s.kind = 'connector'
-        ORDER BY s.name ASC, s.slug ASC`,
+          AND (
+            s.kind = 'connector'
+            OR (s.id IS NULL AND p.source_tag LIKE 'oauth:%')
+          )
+          AND NOT EXISTS (SELECT 1 FROM connector_hold_enrolments e WHERE e.connector_id = p.id)
+        ORDER BY COALESCE(s.name, p.display_name, p.handle) ASC, COALESCE(s.slug, p.handle) ASC`,
       [accountId],
     );
     if (connectorRows.rows.length === 0) return [];
@@ -169,7 +421,7 @@ export class OwnConnectorsService {
     const connectorIds = connectorRows.rows.map((row) => String(row.id));
     const agentRows = await pool.query(
       `SELECT id, handle, display_name, status, last_seen_at, parent_principal_id,
-              bound_task_id, minted_under_warrant_id, terminated_at
+              bound_task_id, minted_under_warrant_id, terminated_at, own_expression, legacy_identity
          FROM principals
         WHERE parent_principal_id = ANY($1::uuid[]) AND kind = 'agent'
         ORDER BY created_at DESC`,
@@ -180,16 +432,93 @@ export class OwnConnectorsService {
     const credentialRows = await pool.query(
       `SELECT ${CREDENTIAL_COLUMNS}
          FROM principal_credentials
-        WHERE principal_id = ANY($1::uuid[]) AND credential_type <> 'password'
+        WHERE principal_id = ANY($1::uuid[]) AND credential_type NOT IN ('password', 'obo_token')
         ORDER BY created_at DESC`,
       [[...connectorIds, ...agentIds]],
     );
+
+    const firstRow = connectorRows.rows[0] ?? {};
+    const accountRole = firstRow.account_role === undefined || firstRow.account_role === null
+      ? 'user'
+      : String(firstRow.account_role);
+    const accountLink: ChainLink = {
+      principalId: accountId,
+      kind: 'human',
+      role: accountRole,
+      status: firstRow.account_status ? String(firstRow.account_status) : 'active',
+      parentPrincipalId: null,
+      boundTaskId: null,
+      legacyIdentity: Boolean(firstRow.account_legacy_identity),
+      ownExpression: null,
+      liveCredentialCount: 0,
+      ownerControlAccountId: null,
+    };
+
+    const parseOwnOrParent = (raw: unknown) => {
+      if (raw === undefined) return { scopes: 'parent' as const, objects: 'parent' as const };
+      try {
+        return parseOwnExpression(raw);
+      } catch {
+        return null;
+      }
+    };
+
+    const chainsByPrincipal = new Map<string, DelegationChain>();
+    const connectorLinksById = new Map<string, ChainLink>();
+    for (const row of connectorRows.rows) {
+      const cid = String(row.id);
+      const link: ChainLink = {
+        principalId: cid,
+        kind: 'service',
+        role: 'service',
+        status: String(row.status),
+        parentPrincipalId: accountId,
+        boundTaskId: row.bound_task_id ? String(row.bound_task_id) : null,
+        legacyIdentity: Boolean(row.legacy_identity),
+        ownExpression: parseOwnOrParent(row.own_expression),
+        liveCredentialCount: 1,
+        ownerControlAccountId: row.owner_control_account_id ? String(row.owner_control_account_id) : null,
+        // Review 4.6: the resolver's two OAuth facts, from the same SQL
+        // definition, so this page agrees with the request path.
+        ...(row.has_oauth_credential ? { hasOauthCredential: true } : {}),
+        ...(row.has_live_oauth_main_transition ? { hasLiveOauthMainTransition: true } : {}),
+      };
+      connectorLinksById.set(cid, link);
+      chainsByPrincipal.set(cid, {
+        links: [link, accountLink],
+        alive: link.status === 'active' && accountLink.status === 'active',
+        deadReason: null,
+      });
+    }
+    for (const row of agentRows.rows) {
+      const aid = String(row.id);
+      const parentId = String(row.parent_principal_id);
+      const parentLink = connectorLinksById.get(parentId);
+      if (!parentLink) continue;
+      const agentLink: ChainLink = {
+        principalId: aid,
+        kind: 'agent',
+        role: null,
+        status: String(row.status),
+        parentPrincipalId: parentId,
+        boundTaskId: row.bound_task_id ? String(row.bound_task_id) : null,
+        legacyIdentity: Boolean(row.legacy_identity),
+        ownExpression: parseOwnOrParent(row.own_expression),
+        liveCredentialCount: 1,
+        ownerControlAccountId: null,
+      };
+      chainsByPrincipal.set(aid, {
+        links: [agentLink, parentLink, accountLink],
+        alive: agentLink.status === 'active' && parentLink.status === 'active' && accountLink.status === 'active',
+        deadReason: null,
+      });
+    }
 
     const credentialsByPrincipal = new Map<string, OwnConnectorCredential[]>();
     for (const row of credentialRows.rows) {
       const key = String(row.principal_id);
       const list = credentialsByPrincipal.get(key) ?? [];
-      list.push(mapCredential(row, now));
+      list.push(mapCredential(row, now, chainsByPrincipal.get(key) ?? null, accountRole));
       credentialsByPrincipal.set(key, list);
     }
 
@@ -211,26 +540,200 @@ export class OwnConnectorsService {
       agentsByConnector.set(key, list);
     }
 
-    return connectorRows.rows.map((row) => ({
-      principalId: String(row.id),
-      ownerControl: row.owner_control_account_id === accountId,
-      handle: String(row.handle),
-      displayName: row.display_name === null ? null : String(row.display_name),
-      status: String(row.status),
-      lastSeenAt: iso(row.last_seen_at),
-      purpose: row.purpose === null || row.purpose === undefined ? null : String(row.purpose),
-      service: {
-        id: String(row.service_id),
-        slug: String(row.slug),
-        name: String(row.name),
-        description: row.description === null || row.description === undefined ? '' : String(row.description),
-        status: String(row.service_status),
-        runtimeMode: String(row.runtime_mode),
-        createdAt: iso(row.service_created_at),
+    return connectorRows.rows.map((row) => {
+      const isRegistry = row.service_id !== null && row.service_id !== undefined;
+      const sourceTag = row.source_tag === null || row.source_tag === undefined ? null : String(row.source_tag);
+      return {
+        connectorOrigin: isRegistry ? 'registry' : 'oauth',
+        objectCap: summarizeObjectCap(row.own_expression, sourceTag),
+        principalId: String(row.id),
+        ownerControl: row.owner_control_account_id === accountId,
+        handle: String(row.handle),
+        displayName: row.display_name === null ? null : String(row.display_name),
+        status: String(row.status),
+        lastSeenAt: iso(row.last_seen_at),
+        purpose: row.purpose === null || row.purpose === undefined ? null : String(row.purpose),
+        service: isRegistry
+          ? {
+              id: String(row.service_id),
+              slug: String(row.slug),
+              name: String(row.name),
+              description: row.description === null || row.description === undefined ? '' : String(row.description),
+              status: String(row.service_status),
+              runtimeMode: String(row.runtime_mode),
+              createdAt: iso(row.service_created_at),
+            }
+          : {
+              id: String(row.id),
+              slug: String(row.handle),
+              name: String(row.display_name || row.handle),
+              description: row.purpose ? String(row.purpose) : 'OAuth 2.1 client',
+              status: String(row.status),
+              runtimeMode: 'oauth',
+              createdAt: null,
+            },
+        credentials: credentialsByPrincipal.get(String(row.id)) ?? [],
+        agents: agentsByConnector.get(String(row.id)) ?? [],
+      };
+    });
+  }
+
+  async loadLockedOwnerAndConnectorForObjectCap(
+    client: PoolClient,
+    humanId: string,
+    connectorId: string,
+  ): Promise<{ human: any; connector: any; connectorOrigin: 'registry' | 'oauth' }> {
+    const rows = await client.query(
+      `SELECT id, kind, handle, display_name, role, status, parent_principal_id,
+              legacy_identity, bound_task_id, source_tag, own_expression, owner_control_account_id
+         FROM principals
+        WHERE id = ANY($1::uuid[])
+        ORDER BY id FOR UPDATE`,
+      [[humanId, connectorId]],
+    );
+    const human = rows.rows.find((row: any) => String(row.id).toLowerCase() === humanId.toLowerCase());
+    const connector = rows.rows.find((row: any) => String(row.id).toLowerCase() === connectorId.toLowerCase());
+    if (!human || human.kind !== 'human' || human.status !== 'active' || human.parent_principal_id || human.legacy_identity) {
+      throw new ConnectorObjectCapError(403, 'OWNER_SESSION_REQUIRED', 'Only an active, parentless human Account may edit Connector object access');
+    }
+    if (!connector || connector.kind !== 'service' || connector.legacy_identity || connector.bound_task_id
+      || String(connector.parent_principal_id ?? '').toLowerCase() !== String(human.id).toLowerCase()) {
+      throw new ConnectorObjectCapError(403, 'OWN_CONNECTOR_REQUIRED', 'Only a direct Service Connector of this Account may have its object access edited');
+    }
+    const svcRes = await client.query(
+      `SELECT id, kind FROM services WHERE principal_id = $1`,
+      [connector.id],
+    );
+    const svc = svcRes.rows[0];
+    const isRegistryConnector = svc && svc.kind === 'connector';
+    const isOauthConnector = !svc && typeof connector.source_tag === 'string' && connector.source_tag.startsWith('oauth:');
+    if (!isRegistryConnector && !isOauthConnector) {
+      throw new ConnectorObjectCapError(403, 'OWN_CONNECTOR_REQUIRED', 'Only a registry or OAuth Connector of this Account may have its object access edited');
+    }
+    const holdEnrolment = await client.query(
+      `SELECT 1 FROM connector_hold_enrolments WHERE connector_id = $1 LIMIT 1`,
+      [connector.id],
+    );
+    if (holdEnrolment.rows.length > 0) {
+      throw new ConnectorObjectCapError(403, 'OWN_CONNECTOR_REQUIRED', 'Enrolled hold Connectors cannot have object access edited');
+    }
+    if (connector.status !== 'active') {
+      throw new ConnectorObjectCapError(409, 'CONNECTOR_INACTIVE', 'Cannot update object access for an inactive Connector');
+    }
+    return {
+      human,
+      connector,
+      connectorOrigin: isRegistryConnector ? 'registry' : 'oauth',
+    };
+  }
+
+  async updateConnectorObjectCapWithin(
+    client: PoolClient,
+    input: {
+      human: any;
+      connector: any;
+      rawObjects: unknown;
+      reason?: string;
+      stepUp: { kind: 'token'; token: string | null } | { kind: 'approval'; approvalId: string };
+      actor: AuditActor;
+      decisionLedger?: Record<string, unknown>;
+    },
+  ): Promise<{
+    connectorId: string;
+    before: 'parent' | ProfileRule[];
+    after: 'parent' | ProfileRule[];
+    objectCap: OwnConnectorObjectCap;
+    widened: boolean;
+    ownExpression: { scopes: 'parent' | string[]; objects: 'parent' | ProfileRule[] };
+  }> {
+    const { human, connector } = input;
+    if (!human || human.kind !== 'human' || human.status !== 'active' || human.parent_principal_id || human.legacy_identity) {
+      throw new ConnectorObjectCapError(403, 'OWNER_SESSION_REQUIRED', 'Only an active, parentless human Account may edit Connector object access');
+    }
+    if (!connector || connector.kind !== 'service' || connector.legacy_identity || connector.bound_task_id
+      || String(connector.parent_principal_id ?? '').toLowerCase() !== String(human.id).toLowerCase()) {
+      throw new ConnectorObjectCapError(403, 'OWN_CONNECTOR_REQUIRED', 'Only a direct Service Connector of this Account may have its object access edited');
+    }
+    if (connector.status !== 'active') {
+      throw new ConnectorObjectCapError(409, 'CONNECTOR_INACTIVE', 'Cannot update object access for an inactive Connector');
+    }
+    const nextObjects = canonicalizeObjectCapInput(input.rawObjects);
+    if (connector.owner_control_account_id !== null && connector.owner_control_account_id !== undefined && nextObjects !== 'parent') {
+      throw new ConnectorObjectCapError(
+        409,
+        'MAIN_CONNECTOR_REQUIRES_PARENT_OBJECTS',
+        "An appointed Main Connector inherits all Account items and must keep objects: 'parent'; withdraw Main appointment first",
+        'objects',
+      );
+    }
+    if (Array.isArray(nextObjects) && nextObjects.length > 0) {
+      await assertAccountReadsReferencedObjects(
+        client,
+        { id: String(human.id), role: human.role ?? null },
+        nextObjects,
+      );
+    }
+    const sourceTag = connector.source_tag === null || connector.source_tag === undefined ? null : String(connector.source_tag);
+    const parsedBefore = parseOwnExpression(connector.own_expression);
+    const beforeObjects: 'parent' | ProfileRule[] = parsedBefore
+      ? parsedBefore.objects
+      : (sourceTag && sourceTag.startsWith('oauth:') ? [] : 'parent');
+
+    const narrowing = await isObjectCapNarrowingOrEqual(client, beforeObjects, nextObjects);
+    if (!narrowing && input.stepUp.kind === 'token') {
+      await stepUpService.consume(client, {
+        token: input.stepUp.token ?? '',
+        principalId: String(human.id),
+        action: CONNECTOR_OBJECT_CAP_WIDEN_ACTION,
+        targetId: String(connector.id).toLowerCase(),
+      });
+    }
+
+    const updatedRes = await client.query(
+      `UPDATE principals
+          SET own_expression = CASE
+                WHEN own_expression IS NULL
+                  THEN jsonb_build_object('scopes', $2::jsonb, 'objects', $3::jsonb)
+                ELSE jsonb_set(own_expression, '{objects}', $3::jsonb, true)
+              END,
+              updated_at = now()
+        WHERE id = $1
+        RETURNING own_expression`,
+      [
+        connector.id,
+        JSON.stringify(sourceTag && sourceTag.startsWith('oauth:') ? [] : 'parent'),
+        JSON.stringify(nextObjects),
+      ],
+    );
+    const savedParsed = parseOwnExpression(updatedRes.rows[0]?.own_expression) ?? {
+      scopes: sourceTag && sourceTag.startsWith('oauth:') ? [] : 'parent',
+      objects: nextObjects,
+    };
+    const objectCap = summarizeObjectCap(updatedRes.rows[0]?.own_expression, sourceTag);
+    await auditService.record({
+      action: 'connector.object_cap.edit',
+      actor: input.actor,
+      resourceType: 'principal',
+      resourceId: String(connector.id),
+      metadata: {
+        accountPrincipalId: String(human.id),
+        before: beforeObjects,
+        after: nextObjects,
+        objectCap,
+        widened: !narrowing,
+        reason: input.reason ?? '',
+        ...(input.decisionLedger ? { decisionLedger: input.decisionLedger } : {}),
       },
-      credentials: credentialsByPrincipal.get(String(row.id)) ?? [],
-      agents: agentsByConnector.get(String(row.id)) ?? [],
-    }));
+    }, client);
+
+    return {
+      connectorId: String(connector.id),
+      before: beforeObjects,
+      after: nextObjects,
+      objectCap,
+      widened: !narrowing,
+      ownExpression: savedParsed,
+    };
   }
 }
 

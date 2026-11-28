@@ -88,3 +88,24 @@ test('submission snapshot retains numeric distinctions used by admission signatu
   expect(box.w).toBe(Infinity); expect(box.h).toBe(-Infinity);
   client.dispose(); expect(await pending).toMatchObject({ name: 'AbortError' });
 });
+
+// Card cf7d9c83 (E833, round 3): a repaired route's `before` is its claim; it must cross the worker both ways.
+const repairedInput = (): MapRoutesInput => ({ organization: 'horizontal', envelope: null,
+  obstacles: [{ x: 400, y: -200, w: 200, h: 460 }, { x: 3000, y: -1000, w: 200, h: 2000 }],
+  requests: [{ key: 'edge', mode: 'flow', source: { x: 0, y: 0, w: 100, h: 60 }, target: { x: 1000, y: 0, w: 100, h: 60 } }] });
+test('a repaired route keeps its before through the worker round trip, held or new; a malformed before is refused', async () => {
+  const value = repairedInput(), expected = computeMapRoutes(value);
+  expect(expected[0].before).toBeDefined();
+  expect(expected[0].before!.d).not.toBe(expected[0].route.d);
+  const { port, client } = setup();
+  const first = client.submit(value); port.reply(0);
+  expect(await first.result).toEqual(expected);
+  const held: MapRoutesInput = { ...value, requests: [{ ...value.requests[0], fixed: expected[0].route, fixedBefore: expected[0].before }] };
+  const second = client.submit(held);
+  expect(port.sent[1].input.requests[0].fixedBefore).toEqual(expected[0].before);
+  port.reply(1);
+  expect(await second.result).toEqual(expected);
+  const third = observe(client.submit(value));
+  port.reply(2, { result: [{ ...expected[0], before: { d: '', clipped: false } }] });
+  expect(await third).toMatchObject({ message: 'Invalid Map routes reply' });
+});

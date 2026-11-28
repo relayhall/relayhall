@@ -1,3 +1,4 @@
+import { RequestGroupChangeButton } from '../approvals/RequestGroupChangeDialog';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2, UsersRound } from 'lucide-react';
 import { Button } from '../Button';
@@ -332,6 +333,12 @@ export const GroupStewardsPanel: React.FC<{
           onCancel={() => setRemoving(null)}
         />
       )}
+      {/* Design section 9.4 (T3 S7): every plane files; the server decides who may. */}
+      <RequestGroupChangeButton
+        groupId={groupId}
+        groupName={groups.find((group) => group.id === groupId)?.name ?? ''}
+        accounts={principals.filter((p) => p.kind === 'human' && p.status === 'active').map((p) => ({ id: p.id, handle: p.handle }))}
+      />
     </section>
   );
 };

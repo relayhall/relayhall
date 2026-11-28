@@ -26,6 +26,16 @@ against `connect-src 'self'`, while the bare scheme permits a socket to any
 host — review S-F2), and the nested asset `location` must REPEAT the policy,
 because an `add_header` in a child block discards every inherited header (S-F3).
 
+And it holds the anti-framing rules of the CLI step-up design section 9.2
+(C13): the policy carries `frame-ancestors 'self'`; the CLI hand-off
+confirmation page's policy `$relayhall_csp_handoff` is the same string with
+`frame-ancestors 'none'` and nothing else changed (so it carries the same
+hash); the nested asset location repeats `X-Frame-Options`; and the exact
+`location ^~ /dashboard/cli-handoff/` sends that policy, `X-Frame-Options:
+DENY`, `Cache-Control: no-store` and nosniff, serving the shell from itself (a
+`try_files` fallback into /dashboard/ would be an internal redirect, and the
+response would leave with the dashboard's headers instead).
+
 Modes:
   (default)          check the source HTML against the recorded hash
   --html <path>      check that HTML instead (CI runs this over dist/)
@@ -127,6 +137,95 @@ def check_nginx(nginx_text: str, expected: str) -> list[str]:
             failures.append(
                 "frontend/nginx.conf: the nested asset location does not repeat "
                 "X-Content-Type-Options, for the same inheritance reason.")
+    failures += check_framing(nginx_text, policies[0], expected)
+    return failures
+
+
+FRAME_SELF = "frame-ancestors 'self'"
+FRAME_NONE = "frame-ancestors 'none'"
+HANDOFF_LOCATION = "/dashboard/cli-handoff/"
+
+
+def block_after(text: str, start: int) -> str:
+    """The body of the brace block whose opening brace is the first at or after `start`."""
+    open_at = text.find("{", start)
+    if open_at < 0:
+        return ""
+    depth, index = 0, open_at
+    while index < len(text):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_at + 1:index]
+        index += 1
+    return text[open_at + 1:]
+
+
+def check_framing(nginx_text: str, policy: str, expected: str) -> list[str]:
+    """CLI step-up design section 9.2 (C13): who may frame what."""
+    failures: list[str] = []
+    # Directives only: the config's comments name locations in prose.
+    nginx_text = re.sub(r"#[^\n]*", "", nginx_text)
+    if FRAME_SELF not in policy:
+        failures.append(
+            "frontend/nginx.conf: $relayhall_csp does not carry frame-ancestors 'self' - "
+            "any other origin could frame the dashboard (CLI step-up design section 9.2)")
+    handoff = re.findall(r"set\s+\$relayhall_csp_handoff\s+\"([^\"]+)\"", nginx_text)
+    if len(handoff) != 1:
+        failures.append(
+            "frontend/nginx.conf: exactly one $relayhall_csp_handoff policy (the CLI hand-off "
+            f"confirmation page's) must be defined; found {len(handoff)}")
+    else:
+        if handoff[0] != policy.replace(FRAME_SELF, FRAME_NONE):
+            failures.append(
+                "frontend/nginx.conf: $relayhall_csp_handoff must be $relayhall_csp with "
+                "frame-ancestors 'none' and nothing else changed - the two policies have drifted apart")
+        if expected not in handoff[0]:
+            failures.append(
+                f"frontend/nginx.conf: $relayhall_csp_handoff does not carry {expected}")
+
+    marker = re.search(r"location\s+~\*[^{]*\{", nginx_text)
+    if marker and 'X-Frame-Options "SAMEORIGIN"' not in block_after(nginx_text, marker.start()):
+        failures.append(
+            "frontend/nginx.conf: the nested asset location does not repeat X-Frame-Options "
+            "\"SAMEORIGIN\" - a child add_header block discards every inherited header")
+    # Every other location that sends the policy sends SAMEORIGIN beside it.
+    for found in re.finditer(r"location\s+([^{]+?)\s*\{", nginx_text):
+        body = block_after(nginx_text, found.start())
+        own = re.sub(r"location\s+[^{]*\{[^{}]*\}", "", body)
+        if "$relayhall_csp " in own and 'X-Frame-Options "SAMEORIGIN"' not in own:
+            failures.append(
+                f"frontend/nginx.conf: location {found.group(1).strip()} sends the CSP without "
+                "X-Frame-Options \"SAMEORIGIN\" (CLI step-up design section 9.2)")
+        # A location sending the hand-off policy sends exactly one framing header: DENY.
+        if "$relayhall_csp_handoff" in own and re.findall(r'add_header\s+X-Frame-Options\s+"([^"]*)"', own) != ["DENY"]:
+            failures.append(
+                f"frontend/nginx.conf: location {found.group(1).strip()} sends $relayhall_csp_handoff "
+                "with X-Frame-Options other than exactly one \"DENY\" (CLI step-up design section 9.2)")
+
+    located = re.search(r"location\s+\^~\s+" + re.escape(HANDOFF_LOCATION) + r"\s*\{", nginx_text)
+    if not located:
+        failures.append(
+            f"frontend/nginx.conf: no `location ^~ {HANDOFF_LOCATION}` - the CLI hand-off "
+            "confirmation page would be served with the dashboard's framing policy")
+        return failures
+    body = block_after(nginx_text, located.start())
+    for needed, why in (
+        ("add_header Content-Security-Policy $relayhall_csp_handoff always;", "the stricter policy"),
+        ('add_header X-Frame-Options "DENY" always;', "X-Frame-Options DENY"),
+        ('add_header Cache-Control "no-store" always;', "Cache-Control no-store"),
+        ('add_header X-Content-Type-Options "nosniff" always;', "nosniff"),
+    ):
+        if needed not in body:
+            failures.append(f"frontend/nginx.conf: the CLI hand-off location does not send {why} ({needed})")
+    tries = re.findall(r"try_files\s+([^;]+);", body)
+    if len(tries) != 1 or any(arg.startswith("/dashboard") for arg in tries[0].split()):
+        failures.append(
+            "frontend/nginx.conf: the CLI hand-off location must serve the shell itself "
+            "(`try_files /index.html =404;`): a fallback URI under /dashboard is an internal "
+            "redirect, and the page would leave with the dashboard's headers instead of DENY")
     return failures
 
 

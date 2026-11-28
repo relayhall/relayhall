@@ -108,9 +108,9 @@ test('delegated creator and verified human sponsor receive exact access; revoked
   const issued=await principalService.issueCredential({principalId:id,scopes:['tasks:read','tasks:write'],transport:'any'},{handle:'fixture',authMethod:'system'});
   const child={id,headers:{Authorization:`Bearer ${issued.fullKey}`}},task=await created(child);
   const rows=await grants(task.id);
-  expect(rows).toHaveLength(4);
+  expect(rows).toHaveLength(3);
   expect(rows.map((x:any)=>[x.grantee_type,x.grantee_id,x.resource_type,x.resource_id,x.verb,x.provenance]).sort()).toEqual([
-    ['principal',id,'task',task.id,'read',null],['principal',id,'task',task.id,'write',null],
+    ['principal',id,'task',task.id,'read','assignment:grant'],
     ['principal',parent.id,'task',task.id,'read',null],['principal',parent.id,'task',task.id,'write',null],
   ].sort());
   const view=await call(child,'GET',`/tasks/${task.id}`);
@@ -129,8 +129,8 @@ test('delegated creator and verified human sponsor receive exact access; revoked
   expect(deniedView.body.task.lifecycleAccess.arm).toEqual({allowed:false,reason:'TASK_WRITE_REQUIRED'});
   expect((await call(child,'PATCH',`/tasks/${deniedTask.id}`,{autoStart:true})).status).toBe(403);
   expect((await call(child,'POST',`/tasks/${deniedTask.id}/claim`,{})).status).toBe(403);
-  expect((await grants(deniedTask.id)).map((x:any)=>[x.grantee_id,x.verb]).sort()).toEqual([
-    [id,'read'],[id,'write'],[parent.id,'read'],
+  expect((await grants(deniedTask.id)).map((x:any)=>[x.grantee_id,x.verb,x.provenance]).sort()).toEqual([
+    [id,'read','assignment:grant'],[parent.id,'read',null],
   ].sort());
 });
 test('grant or audit failure rolls back new Task and both grants',async()=>{
@@ -454,8 +454,8 @@ test.each([false,true])('legitimate Agent creation supports direct human / Conne
  const agent=await delegated(connector,'agent',bound.id),task=await created(agent);
  expect(task.creatorPrincipalId).toBe(agent.id);expect((await call(parent,'GET','/tasks/'+task.id)).status).toBe(200);
  expect((await call(agent,'PATCH','/tasks/'+task.id,{description:'off-task'})).status).toBe(403);
- const own=(await grants(task.id)).map((x:any)=>x.grantee_id);
- expect(own.sort()).toEqual([agent.id,agent.id,parent.id,parent.id].sort());
+ const own=(await grants(task.id)).map((x:any)=>[x.grantee_id,x.verb,x.provenance]);
+ expect(own.sort()).toEqual([[agent.id,'read','assignment:grant'],[parent.id,'read',null],[parent.id,'write',null]].sort());
  expect((await sponsorAudit(task.id))[0].metadata.chain.map((x:any)=>x.principalId)).toEqual(viaConnector?[agent.id,connector.id,parent.id]:[agent.id,parent.id]);
 });
 test('explicit Connector object cap remains closed despite the new human grants',async()=>{
@@ -539,7 +539,7 @@ test('project list, board search and restricted sibling privacy retain the exact
 test('service Account ancestry infers no human sponsor',async()=>{
  const accountId=(await pool.query("INSERT INTO principals(kind,handle,status,role,purpose) VALUES('service',$1,'active','user','Owned service Account fixture') RETURNING id",[tag()])).rows[0].id;
  const child=await delegated({id:accountId,headers:{}}),task=await created(child);
- expect((await grants(task.id)).map((x:any)=>x.grantee_id)).toEqual([child.id,child.id]);
+ expect((await grants(task.id)).map((x:any)=>[x.grantee_id,x.verb,x.provenance])).toEqual([[child.id,'read','assignment:grant']]);
  expect(await sponsorAudit(task.id)).toEqual([]);
 });
 test('supported present-day exact grants remediate two owned legacy fixtures without fabricating sponsor provenance or altering unrelated grants',async()=>{

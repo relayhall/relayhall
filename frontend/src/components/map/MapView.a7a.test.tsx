@@ -36,6 +36,12 @@ import {
   MAP_SPLIT_STORAGE_KEY, SPLIT_KEY_STEP, clampListSize, readStoredSplit, splitBounds,
 } from './useMapSplit';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 vi.mock('./mapGraphApi', () => ({ fetchMapGraph: vi.fn() }));
 vi.mock('../../hooks/useWebSocket', () => ({
   useWebSocket: () => ({ subscribe: () => () => {}, connected: false, send: () => {} }),
@@ -395,7 +401,7 @@ describe('(e) hover linking between the list and the map', () => {
     expect(list.scrollTop).toBe(10);
     fireEvent.pointerLeave(tile('a0')!);
     expect(row('a0')!.hasAttribute('data-map-linked')).toBe(false);
-    act(() => { tile('c2')!.querySelector<HTMLElement>('button, [tabindex]')?.focus(); });
+    act(() => { tile('c2')!.querySelector<HTMLElement>('a[href], button, [tabindex]')?.focus(); });
     expect(row('c2')!.hasAttribute('data-map-linked')).toBe(true);
     // 1036 - 840 = 196 below the list's bottom edge.
     expect(list.scrollTop).toBe(10 + 196);

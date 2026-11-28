@@ -6,7 +6,7 @@ import type { Pool, PoolClient } from 'pg';
 import { pool as defaultPool } from '../db/connection';
 import { accessVehicleService, AssignmentAccessError } from './AccessVehicleService';
 import { feedEventService, type FeedActorRef } from './FeedEventService';
-import { reapAccessRequestsAtTerminal } from '../utils/accessRequestTerminal';
+import { lockRelatedApprovalsAtTerminal, reapAccessRequestsAtTerminal } from '../utils/accessRequestTerminal';
 import { syncTaskReadiness, syncDependentsReadiness } from '../utils/taskReadiness';
 import type { Subtask, Task } from './TaskManagerDB';
 
@@ -381,6 +381,11 @@ export class TaskReviewAttemptService {
           WHERE id=$1 AND status='review'
           RETURNING project_id, owner_principal_id`,
         [row.task_id, nextStatus, attemptCount, finalDecision === 'escalate']);
+      // Feed lock last (card 5752ccb0): a verdict that completes the Task reaps
+      // its related requests below, so they are locked now, before the feed row.
+      if (nextStatus === 'completed') {
+        await lockRelatedApprovalsAtTerminal(client, { type: 'task', id: String(row.task_id) });
+      }
       // RH-P3.C1 (round 2, F2): verdict application is a Task write every
       // consumer can observe; it and its feed event commit together.
       await feedEventService.emit(client, {

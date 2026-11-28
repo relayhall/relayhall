@@ -172,7 +172,7 @@ export function groupTransferDecider(standing: GroupTransferStanding): GroupTran
 }
 
 export interface GroupStandingInput {
-  objectType: 'project' | 'task' | 'skill';
+  objectType: 'project' | 'task' | 'skill' | 'blueprint';
   /** The object id as the row lock read it (canonical lowercase): the step-up target. */
   objectId: string;
   /** For a Task, the effective owner COALESCE(t.account_owner_principal_id, p.owner_principal_id). */
@@ -180,7 +180,7 @@ export interface GroupStandingInput {
   targetOwnerId: string | null;
   standing: GroupTransferStanding;
   audit: AuditActor;
-  auditAction: 'project.owner.change' | 'task.account_owner.change' | 'skill.owner.change';
+  auditAction: 'project.owner.change' | 'task.account_owner.change' | 'skill.owner.change' | 'blueprint.owner.change';
 }
 
 /**

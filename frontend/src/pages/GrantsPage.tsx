@@ -1,7 +1,9 @@
+import { RequestStatus } from '../components/RequestStatus';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Eraser, KeyRound, Loader2, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-react';
 import { StepUpDialog } from '../components/access/StepUpDialog';
 import { GrantCleanup } from '../components/access/GrantCleanup';
+import { ReportsAccessDryRun } from '../components/access/ReportsAccessDryRun';
 import { useStepUpRetry } from '../components/access/useStepUpRetry';
 import { sendWithStepUpRetry } from '../utils/stepUpChallenge';
 import { Button } from '../components/Button';
@@ -248,7 +250,7 @@ function createdGrantNotice(created: GrantRecord, identity: string): string {
 }
 
 export const GrantsPage: React.FC = () => {
-  const { me, scopes, loading: authorityLoading } = useMyPrincipal();
+  const { me, scopes, loading: authorityLoading, failed: authorityFailed, reload: reloadAuthority } = useMyPrincipal();
   const { principals, loading: principalsLoading, failed: principalsFailed, reload: reloadPrincipals } = usePrincipals();
   const [grants, setGrants] = useState<GrantRecord[]>([]);
   const [draft, setDraft] = useState<GrantDraft>(emptyDraft);
@@ -266,6 +268,7 @@ export const GrantsPage: React.FC = () => {
   // Owner ruling E418(b): a revoke takes a step-up bound to (grant.revoke, id).
   const [revokeStepUp, setRevokeStepUp] = useState<GrantRecord | null>(null);
   const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [reportsDryRunOpen, setReportsDryRunOpen] = useState(false);
   const { askForToken, retryDialog } = useStepUpRetry();
   // Card ff410dc4 (E407 item 1): the list is read one SERVER page at a time;
   // filters, sort and search are query parameters, never a filter over rows
@@ -283,6 +286,7 @@ export const GrantsPage: React.FC = () => {
   const canManage = Array.isArray(scopes)
     ? scopes.includes('root')
     : me?.role === 'admin' || me?.role === 'orchestrator';
+  const canPreviewReportsAccess = canManage || me?.role === 'admin' || me?.role === 'operator' || me?.role === 'orchestrator';
 
   const activePrincipals = useMemo(
     () => principals.filter(principal => principal.status === 'active').sort((a, b) => principalLabel(a).localeCompare(principalLabel(b))),
@@ -456,6 +460,11 @@ export const GrantsPage: React.FC = () => {
   };
 
   if (authorityLoading) return <div className="grants-state"><Loader2 className="grants-spin" aria-hidden="true" /> Checking authority…</div>;
+  // A FAILED identity read (429, 502/503, a network error) is not a refusal:
+  // say so and offer a retry, still showing nothing (review l29 R1 B1 sweep).
+  if (authorityFailed) {
+    return <RequestStatus loading={false} label="Checking authority…" error="Access grants could not be loaded. Please try again." onRetry={reloadAuthority} />;
+  }
   if (!canManage) {
     return <div className="grants-error" role="alert">Access grants are available only to authorised human administrators.</div>;
   }
@@ -479,7 +488,7 @@ export const GrantsPage: React.FC = () => {
         </button>
       </header>
       <p className="grants-intro">Give a specific identity additional access to one object or every object of a type. Normal project visibility remains the default; exceptional restrictions are configured explicitly on the relevant phase.</p>
-      <div className="grants-boundary" role="note"><ShieldCheck size={20} aria-hidden="true" /><span>This is a human administration surface. Agents may inspect their own grants, but cannot create, widen, or revoke them. Every change is attributed in the audit log.</span></div>
+      <div className="grants-boundary" role="note"><ShieldCheck size={20} aria-hidden="true" /><span>Looking to share a Project, Task, Confidential Phase, Report, Skill or Blueprint with people or groups? Open the object&apos;s Share button or a Project&apos;s Access &amp; sharing tab directly. This page remains the system-wide legacy grant ledger (public.grants). Agents may inspect their own grants, never create, widen, or revoke them.</span></div>
 
       {error && <div className="grants-error" role="alert">{error}</div>}
       {notice && <div className="grants-notice" role="status">{notice}</div>}
@@ -551,10 +560,21 @@ export const GrantsPage: React.FC = () => {
             ariaControls="grants-cleanup-panel" onClick={() => setCleanupOpen(open => !open)}>
             Clean up redundant grants
           </Button>
+          {canPreviewReportsAccess && (
+            <Button type="button" variant="secondary" size="compact" ariaExpanded={reportsDryRunOpen}
+              ariaControls="reports-access-dry-run-panel" onClick={() => setReportsDryRunOpen(open => !open)}>
+              Preview Reports follow Projects
+            </Button>
+          )}
         </div>
         {cleanupOpen && (
           <div id="grants-cleanup-panel">
             <GrantCleanup pageUrl={(cursor, limit) => listUrl(query, cursor, limit)} onFinished={() => { void loadGrants(); }} />
+          </div>
+        )}
+        {canPreviewReportsAccess && reportsDryRunOpen && (
+          <div id="reports-access-dry-run-panel">
+            <ReportsAccessDryRun />
           </div>
         )}
         {/* Card ff410dc4: the default view is hand-made grants only; system-made

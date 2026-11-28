@@ -179,9 +179,12 @@ CONTROLS = [
          ''),
     ], {C7_RECOMPUTE, C7_NULL}),
     ('clause 7 (unchanged by this lane): the terminal PATCH no longer reaps', [
-        (TASKS, "        await accessVehicleService.detach(client, id, vehicleAuditActor,\n"
-                "          'AZ-S7: the task reached a terminal status');\n",
-         ''),
+        # The PATCH arms the detach and the shared terminal helper runs it
+        # (TaskTerminalEffects; E462 S4b). Withdrawing the arming withdraws
+        # the PATCH's reap alone: a finish-completed Task still detaches.
+        (TASKS, "        // in the shared terminal helper below (E462 S4b, VM-B4).\n"
+                "        detachAtTerminal = true;\n",
+         "        // in the shared terminal helper below (E462 S4b, VM-B4).\n"),
     ], {T3, C4_TERMINAL, C5_PATCH, C5_ARCHIVE, C5_REOPEN, C7_RECOMPUTE, C7_NULL}),
     ('OP-11: a recovery retry with a different date answers replayed and drops the date', [
         (TASKS, "      const replayed = alreadyRecovered\n"

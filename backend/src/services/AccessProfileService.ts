@@ -35,7 +35,9 @@
 // (version_number monotonic). Restoring older authority = create a NEW
 // version with the prior content and publish it — history stays intact in
 // the append-only events (§4 "republish prior content as a NEW version").
+import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
+import type { AssumedGroupMembership } from '../utils/liveStewardCondition';
 import { auditService, type AuditActor } from './AuditService';
 import { GRANT_RESOURCE_TYPES, GRANT_VERBS, type GrantResourceType, type GrantVerb } from './GrantService';
 import {
@@ -497,9 +499,9 @@ export class AccessProfileService {
     return result.rows.map(mapProfile);
   }
 
-  async get(id: string): Promise<ProfileRecord> {
+  async get(id: string, queryable: Queryable = pool): Promise<ProfileRecord> {
     requireUuid(id, 'INVALID_PROFILE_ID', 'profile id');
-    const result = await pool.query(`${PROFILE_WITH_COUNTS} WHERE ap.id = $1`, [id]);
+    const result = await queryable.query(`${PROFILE_WITH_COUNTS} WHERE ap.id = $1`, [id]);
     if (result.rows.length === 0) throw err(404, 'PROFILE_NOT_FOUND', 'No such access profile');
     return mapProfile(result.rows[0]);
   }
@@ -526,12 +528,16 @@ export class AccessProfileService {
     }));
   }
 
-  async create(input: { name?: unknown; description?: unknown }, actor: AuditActor): Promise<ProfileRecord> {
+  async create(
+    input: { name?: unknown; description?: unknown },
+    actor: AuditActor,
+    within?: { transaction: PoolClient; ledger: Record<string, unknown> },
+  ): Promise<ProfileRecord> {
     const name = validateName(input.name);
     const description = validateDescription(input.description);
-    const client = await pool.connect();
+    const client = within ? within.transaction : await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const result = await client.query(
         `INSERT INTO access_profiles (name, description, created_by_principal_id)
          VALUES ($1, $2, $3)
@@ -539,25 +545,30 @@ export class AccessProfileService {
         [name, description, actor.principalId ?? null],
       );
       const profile = mapProfile(result.rows[0]);
-      await writeEvent(client, { profileId: profile.id, action: 'profile.created', actor, metadata: { name } });
+      await writeEvent(client, { profileId: profile.id, action: 'profile.created', actor, metadata: { name, ...(within?.ledger ?? {}) } });
       await auditService.record({
         action: 'profile.create', actor, resourceType: 'access_profile', resourceId: profile.id,
-        metadata: { name },
+        metadata: { name, ...(within?.ledger ?? {}) },
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
       return profile;
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       if (e instanceof Error && e.message.includes('duplicate key')) {
         throw err(409, 'PROFILE_NAME_EXISTS', 'An access profile with that name already exists (names are case-insensitive)');
       }
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
-  async update(id: string, input: { name?: unknown; description?: unknown }, actor: AuditActor): Promise<ProfileRecord> {
+  async update(
+    id: string,
+    input: { name?: unknown; description?: unknown },
+    actor: AuditActor,
+    within?: { transaction: PoolClient; ledger: Record<string, unknown> },
+  ): Promise<ProfileRecord> {
     requireUuid(id, 'INVALID_PROFILE_ID', 'profile id');
     const sets: string[] = [];
     const params: unknown[] = [];
@@ -574,39 +585,44 @@ export class AccessProfileService {
       throw err(422, 'INVALID_PROFILE_VALUE', 'nothing to update: provide name and/or description');
     }
     params.push(id);
-    const client = await pool.connect();
+    const client = within ? within.transaction : await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const result = await client.query(
         `UPDATE access_profiles SET ${sets.join(', ')}, updated_at = NOW() WHERE id = $${params.length} RETURNING id`,
         params,
       );
       if (result.rows.length === 0) throw err(404, 'PROFILE_NOT_FOUND', 'No such access profile');
-      await writeEvent(client, { profileId: id, action: 'profile.updated', actor, metadata: changed });
+      const meta = { ...changed, ...(within?.ledger ?? {}) };
+      await writeEvent(client, { profileId: id, action: 'profile.updated', actor, metadata: meta });
       await auditService.record({
-        action: 'profile.update', actor, resourceType: 'access_profile', resourceId: id, metadata: changed,
+        action: 'profile.update', actor, resourceType: 'access_profile', resourceId: id, metadata: meta,
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       if (e instanceof Error && e.message.includes('duplicate key')) {
         throw err(409, 'PROFILE_NAME_EXISTS', 'An access profile with that name already exists (names are case-insensitive)');
       }
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
-    return this.get(id);
+    return this.get(id, within ? within.transaction : pool);
   }
 
   /** Only a never-used draft can be deleted: versions are immutable history
    * and assignments are live authority — both refuse via typed errors
    * before any row is touched. */
-  async remove(id: string, actor: AuditActor): Promise<void> {
+  async remove(
+    id: string,
+    actor: AuditActor,
+    within?: { transaction: PoolClient; ledger: Record<string, unknown> },
+  ): Promise<void> {
     requireUuid(id, 'INVALID_PROFILE_ID', 'profile id');
-    const client = await pool.connect();
+    const client = within ? within.transaction : await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const versions = await client.query(
         'SELECT COUNT(*)::int AS n FROM access_profile_versions WHERE profile_id = $1', [id]);
       if ((versions.rows[0]?.n ?? 0) > 0) {
@@ -619,28 +635,34 @@ export class AccessProfileService {
       }
       const result = await client.query('DELETE FROM access_profiles WHERE id = $1 RETURNING name', [id]);
       if (result.rows.length === 0) throw err(404, 'PROFILE_NOT_FOUND', 'No such access profile');
-      await writeEvent(client, { profileId: id, action: 'profile.deleted', actor, metadata: { name: result.rows[0].name } });
+      const meta = { name: result.rows[0].name, ...(within?.ledger ?? {}) };
+      await writeEvent(client, { profileId: id, action: 'profile.deleted', actor, metadata: meta });
       await auditService.record({
         action: 'profile.delete', actor, resourceType: 'access_profile', resourceId: id,
-        metadata: { name: result.rows[0].name },
+        metadata: meta,
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
   /** Create an immutable version (next version_number) carrying the given
    * selector→verbs rules. Publication is a separate act. */
-  async createVersion(profileId: string, rulesInput: unknown, actor: AuditActor): Promise<ProfileVersionRecord> {
-    await this.get(profileId);
+  async createVersion(
+    profileId: string,
+    rulesInput: unknown,
+    actor: AuditActor,
+    within?: { transaction: PoolClient; ledger: Record<string, unknown> },
+  ): Promise<ProfileVersionRecord> {
+    await this.get(profileId, within ? within.transaction : pool);
     const rules = validateRules(rulesInput);
-    const client = await pool.connect();
+    const client = within ? within.transaction : await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       // THE CLOSURE ON `surface`, asynchronous half: selector ids must name
       // `governable` Access surfaces (AZ-A5 clause 3). Governance is a ROW, so
       // this cannot live in the synchronous validator above; it runs inside the
@@ -674,19 +696,29 @@ export class AccessProfileService {
       }
       await writeEvent(client, {
         profileId, versionId, action: 'version.created', actor,
-        metadata: { versionNumber, ruleCount: rules.length },
+        metadata: { versionNumber, ruleCount: rules.length, ...(within?.ledger ?? {}) },
       });
-      await client.query('COMMIT');
+      if (within) {
+        await auditService.record({
+          action: 'profile.version.create',
+          actor,
+          resourceType: 'access_profile',
+          resourceId: profileId,
+          metadata: { versionId, versionNumber, ruleCount: rules.length, ...within.ledger },
+        }, client);
+      } else {
+        await client.query('COMMIT');
+      }
       return {
         id: versionId, profileId, versionNumber,
         createdByPrincipalId: actor.principalId ?? null,
         createdAt: version.rows[0].created_at, rules,
       };
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -694,12 +726,17 @@ export class AccessProfileService {
    * ONE update; a failed publish leaves the prior version fully in force.
    * The pointer only moves FORWARD (§4): restoring older authority is
    * republishing that content as a NEW version, so history never rewrites. */
-  async publish(profileId: string, versionIdInput: unknown, actor: AuditActor): Promise<ProfileRecord> {
+  async publish(
+    profileId: string,
+    versionIdInput: unknown,
+    actor: AuditActor,
+    within?: { transaction: PoolClient; ledger: Record<string, unknown> },
+  ): Promise<ProfileRecord> {
     requireUuid(profileId, 'INVALID_PROFILE_ID', 'profile id');
     const versionId = requireUuid(versionIdInput, 'INVALID_PROFILE_VALUE', 'versionId');
-    const client = await pool.connect();
+    const client = within ? within.transaction : await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const profile = await client.query(
         'SELECT id, published_version_id FROM access_profiles WHERE id = $1 FOR UPDATE', [profileId]);
       if (profile.rows.length === 0) throw err(404, 'PROFILE_NOT_FOUND', 'No such access profile');
@@ -723,20 +760,20 @@ export class AccessProfileService {
       );
       await writeEvent(client, {
         profileId, versionId, action: 'profile.published', actor,
-        metadata: { versionNumber: Number(version.rows[0].version_number), previousVersionId: current },
+        metadata: { versionNumber: Number(version.rows[0].version_number), previousVersionId: current, ...(within?.ledger ?? {}) },
       });
       await auditService.record({
         action: 'profile.publish', actor, resourceType: 'access_profile', resourceId: profileId,
-        metadata: { versionId, versionNumber: Number(version.rows[0].version_number) },
+        metadata: { versionId, versionNumber: Number(version.rows[0].version_number), ...(within?.ledger ?? {}) },
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
-    return this.get(profileId);
+    return this.get(profileId, within ? within.transaction : pool);
   }
 
   async assignments(profileId: string): Promise<ProfileAssignmentRecord[]> {
@@ -759,6 +796,7 @@ export class AccessProfileService {
     profileId: string,
     input: { assigneeType?: unknown; assigneeId?: unknown },
     actor: AuditActor,
+    within?: { transaction: PoolClient; ledger: Record<string, unknown> },
   ): Promise<ProfileAssignmentRecord> {
     const profile = await this.get(profileId);
     if (!profile.publishedVersionId) {
@@ -842,9 +880,9 @@ export class AccessProfileService {
         throw err(422, 'ASSIGNEE_NOT_FOUND', 'assigneeId resolves to no group', 'assigneeId');
       }
     }
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const result = await client.query(
         `INSERT INTO access_profile_assignments (profile_id, assignee_type, assignee_id, assigned_by_principal_id)
          VALUES ($1, $2, $3, $4) RETURNING *`,
@@ -857,18 +895,18 @@ export class AccessProfileService {
       });
       await auditService.record({
         action: 'profile.assign', actor, resourceType: 'access_profile', resourceId: profileId,
-        metadata: { assigneeType, assigneeId },
+        metadata: { assigneeType, assigneeId, ...within?.ledger },
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
       return assignment;
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       if (e instanceof Error && e.message.includes('duplicate key')) {
         throw err(409, 'ASSIGNMENT_EXISTS', 'That assignee already holds this profile');
       }
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -880,7 +918,7 @@ export class AccessProfileService {
    * refused, naming the act that does remove it. An assignment the OWNER
    * made and a vehicle merely linked stays fully removable: the vehicle
    * never claimed it (created_by_vehicle = FALSE) and never deletes it. */
-  async unassign(profileId: string, assignmentId: string, actor: AuditActor): Promise<void> {
+  async unassign(profileId: string, assignmentId: string, actor: AuditActor, within?: { transaction: PoolClient; ledger: Record<string, unknown> }): Promise<void> {
     requireUuid(profileId, 'INVALID_PROFILE_ID', 'profile id');
     requireUuid(assignmentId, 'INVALID_PROFILE_VALUE', 'assignment id');
     const vehicleOwned = await pool.query(
@@ -897,9 +935,9 @@ export class AccessProfileService {
       throw err(409, 'PROFILE_CARRIES_ASSIGNMENT',
         'this profile assignment carries an execution assignment\u2019s access (ruling 7440b579 R1) — remove it by unassigning the task, or by revoking the warrant that carries it');
     }
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const result = await client.query(
         'DELETE FROM access_profile_assignments WHERE id = $1 AND profile_id = $2 RETURNING assignee_type, assignee_id',
         [assignmentId, profileId],
@@ -913,14 +951,14 @@ export class AccessProfileService {
       });
       await auditService.record({
         action: 'profile.unassign', actor, resourceType: 'access_profile', resourceId: profileId,
-        metadata: { assignmentId, assigneeType: result.rows[0].assignee_type, assigneeId: result.rows[0].assignee_id },
+        metadata: { assignmentId, assigneeType: result.rows[0].assignee_type, assigneeId: result.rows[0].assignee_id, ...within?.ledger },
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -954,13 +992,22 @@ export class AccessProfileService {
    * arm (094). Point/list parity is structural: both paths compose THIS
    * text.
    */
-  activeProfileCondition(paramOffset: number): {
+  activeProfileCondition(
+    paramOffset: number,
+    options: { assumeMembership?: AssumedGroupMembership } = {},
+  ): {
     sql: string;
     bind: (principalId: string, resourceType: GrantResourceType, verb: GrantVerb) => unknown[];
   } {
     const p1 = `$${paramOffset}`;
     const p2 = `$${paramOffset + 1}`;
     const p3 = `$${paramOffset + 2}`;
+    const assumed = options.assumeMembership;
+    const p4 = assumed ? `$${paramOffset + 3}` : null;
+    const assumedUnion = assumed && p4
+      ? ` UNION ALL SELECT ${p4}::uuid WHERE EXISTS (SELECT 1 FROM principals gp_assumed WHERE gp_assumed.id = ${p4}::uuid AND gp_assumed.kind = 'group' AND gp_assumed.status = 'active')`
+        + (assumed.syntheticBlank ? '' : ` AND EXISTS (SELECT 1 FROM principals mp_assumed WHERE mp_assumed.id = ${p1} AND mp_assumed.status = 'active')`)
+      : '';
     return {
       sql:
         `EXISTS (SELECT 1 FROM access_profile_assignments apa ` +
@@ -970,7 +1017,7 @@ export class AccessProfileService {
         `OR (apa.assignee_type = 'group' AND apa.assignee_id IN (` +
         `SELECT gm.group_id FROM group_members gm ` +
         `JOIN principals mp ON mp.id = gm.account_principal_id AND mp.status = 'active' ` +
-        `WHERE gm.account_principal_id = ${p1}))) ` +
+        `WHERE gm.account_principal_id = ${p1}${assumedUnion}))) ` +
         `AND apr.resource_type = ${p2} AND ${p3} = ANY(apr.verbs) ` +
         // The three ratified selector forms are untouched for the eight object
         // types. For `surface` the evaluator honours `exact` ONLY (AZ-A5
@@ -985,7 +1032,7 @@ export class AccessProfileService {
         `OR (apr.selector_form = 'all-except' AND apr.resource_type <> 'surface' ` +
         `AND NOT (<RESOURCE_ID_COLUMN> = ANY(apr.selector_ids))) ` +
         `OR <PROJECT_BOUNDED_ARM>))`,
-      bind: (principalId, resourceType, verb) => [principalId, resourceType, verb],
+      bind: (principalId, resourceType, verb) => (assumed ? [principalId, resourceType, verb, assumed.groupId] : [principalId, resourceType, verb]),
     };
   }
 

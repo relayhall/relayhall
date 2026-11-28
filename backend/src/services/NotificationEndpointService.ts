@@ -16,10 +16,15 @@
  * the cursor feed remains the authoritative record (a missed notification
  * is late awareness, never lost work).
  */
-import { Pool } from 'pg';
+import { Pool, PoolClient } from 'pg';
 import { pool as defaultPool } from '../db/connection';
 import { auditService, AuditActor } from './AuditService';
 import { logCaughtWarning } from '../utils/secretSafeLog';
+
+export interface NotificationEndpointTransactionContext {
+  client: PoolClient;
+  ledger: Record<string, unknown>;
+}
 
 export class NotificationEndpointValidationError extends Error {
   readonly code = 'INVALID_ENDPOINT';
@@ -120,6 +125,7 @@ export class NotificationEndpointService {
   async upsert(
     input: { principalId: string; kind: NotificationEndpointKind; target: string; enabled: boolean },
     actor: AuditActor,
+    within?: NotificationEndpointTransactionContext,
   ): Promise<NotificationEndpoint> {
     // Fail closed BEFORE any mutation: no derivable destination identity,
     // no stored endpoint (review f6a94595 R2-B1).
@@ -131,9 +137,9 @@ export class NotificationEndpointService {
           : 'an email target must be a plain address with a dotted domain',
       );
     }
-    const client = await this.pool.connect();
+    const client = within ? within.client : await this.pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const result = await client.query(
         `INSERT INTO notification_endpoints (principal_id, kind, target, enabled)
          VALUES ($1, $2, $3, $4)
@@ -153,31 +159,36 @@ export class NotificationEndpointService {
           enabled: input.enabled,
           endpointId: endpoint.id,
           destination,
+          ...(within?.ledger ?? {}),
         },
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
       return endpoint;
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw error;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
   /** Remove one endpoint by id. Root-surface only; mutation + audit are one
    * transaction (review 4243b06e B2). */
-  async remove(id: string, actor: AuditActor): Promise<boolean> {
-    const client = await this.pool.connect();
+  async remove(
+    id: string,
+    actor: AuditActor,
+    within?: NotificationEndpointTransactionContext,
+  ): Promise<boolean> {
+    const client = within ? within.client : await this.pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const result = await client.query(
         `DELETE FROM notification_endpoints WHERE id = $1
          RETURNING id, principal_id, kind, target, enabled`,
         [id],
       );
       if (result.rows.length === 0) {
-        await client.query('ROLLBACK');
+        if (!within) await client.query('ROLLBACK');
         return false;
       }
       await auditService.record({
@@ -190,15 +201,16 @@ export class NotificationEndpointService {
           enabled: Boolean(result.rows[0].enabled),
           endpointId: id,
           destination: NotificationEndpointService.destinationIdentity(result.rows[0].kind, String(result.rows[0].target)),
+          ...(within?.ledger ?? {}),
         },
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
       return true;
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw error;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -210,7 +222,6 @@ export class NotificationEndpointService {
    * the authoritative record.
    */
   async dispatchException(notice: ExceptionNotice): Promise<number> {
-    let dispatched = 0;
     let endpoints: NotificationEndpoint[] = [];
     try {
       const result = await this.pool.query(
@@ -223,11 +234,44 @@ export class NotificationEndpointService {
       logCaughtWarning('[NotificationEndpointService] endpoint lookup failed:', err);
       return 0;
     }
+    return this.deliver(endpoints, notice);
+  }
+
+  /**
+   * The same delivery to ONE person's own enabled webhook endpoints only (the
+   * universal change request's `approval.decided` notice, E325 section 9.5:
+   * "dispatched to the requester's Account"). Nobody else's endpoint is read.
+   */
+  async dispatchToPrincipal(principalId: string, notice: ExceptionNotice): Promise<number> {
+    let endpoints: NotificationEndpoint[] = [];
+    try {
+      const result = await this.pool.query(
+        `SELECT id, principal_id, kind, target, enabled, created_at, updated_at
+           FROM notification_endpoints
+          WHERE enabled AND kind = 'webhook' AND principal_id = $1`,
+        [principalId],
+      );
+      endpoints = result.rows.map(mapRow);
+    } catch (err) {
+      logCaughtWarning('[NotificationEndpointService] endpoint lookup failed:', err);
+      return 0;
+    }
+    // One notice per decision of this person's own request: not a broadcast, so
+    // the loop guard's interval floor (which would drop it silently within 60 s
+    // of any other notice to the endpoint) does not apply, and it leaves the
+    // floor's clock untouched for the broadcast notices.
+    return this.deliver(endpoints, notice, { floor: false });
+  }
+
+  private async deliver(endpoints: NotificationEndpoint[], notice: ExceptionNotice, options: { floor: boolean } = { floor: true }): Promise<number> {
+    let dispatched = 0;
     for (const endpoint of endpoints) {
-      const now = Date.now();
-      const last = this.lastDispatchAt.get(endpoint.id) ?? 0;
-      if (now - last < NOTIFICATION_DISPATCH_MIN_INTERVAL_MS) continue;
-      this.lastDispatchAt.set(endpoint.id, now);
+      if (options.floor) {
+        const now = Date.now();
+        const last = this.lastDispatchAt.get(endpoint.id) ?? 0;
+        if (now - last < NOTIFICATION_DISPATCH_MIN_INTERVAL_MS) continue;
+        this.lastDispatchAt.set(endpoint.id, now);
+      }
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), NOTIFICATION_DISPATCH_TIMEOUT_MS);

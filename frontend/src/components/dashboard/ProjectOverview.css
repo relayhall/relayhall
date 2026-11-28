@@ -6,7 +6,7 @@
   backdrop-filter: blur(12px);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
-  padding: var(--space-6);
+  padding: var(--space-5);
   box-shadow: var(--shadow-2);
   transition: border-color var(--transition-slow);
 }
@@ -38,19 +38,27 @@
   gap: var(--space-2);
 }
 
+/* A project name is free text and may be one long unbroken word. The name is
+   the row's only shrinkable item: it may get narrower than its longest word
+   and breaks anywhere, while the percentage keeps its own width, so neither
+   runs past the card at any column count. */
 .project-overview-item-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: var(--space-2);
 }
 
 .project-overview-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: var(--text-sm);
   font-weight: var(--font-semibold);
   color: var(--text-primary);
 }
 
 .project-overview-pct {
+  flex-shrink: 0;
   font-size: var(--text-xs);
   font-weight: var(--font-bold);
   color: var(--text-tertiary);

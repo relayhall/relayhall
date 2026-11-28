@@ -12,6 +12,7 @@ const {pool} = require('../db/connection');
 const {authMiddleware} = require('../middleware/auth');
 const {sharedAuthorizationMiddleware} = require('../middleware/sharedAuthorization');
 const {loginSessionService,SESSION_COOKIE_NAME} = require('../services/LoginSessionService');
+const {stepUpService} = require('../services/StepUpService');
 const {principalService} = require('../services/PrincipalService');
 const {apiErrorHandler} = require('../utils/apiErrors');
 jest.setTimeout(30000);
@@ -32,8 +33,14 @@ async function connector(parent:Caller):Promise<Caller>{
  return {id:row.id,headers:{Authorization:`Bearer ${credential.fullKey}`}};
 }
 async function call(who:Caller,method:string,path:string,body?:unknown,headers:Record<string,string>={}){
+ let payload = body as Record<string, unknown> | undefined;
+ const match = method === 'POST' ? /^\/principals\/([0-9a-f-]{36})\/owner-control$/i.exec(path) : null;
+ if (match && payload && payload.enabled === true && !('stepUpToken' in payload) && who.headers.Cookie) {
+  const minted = await stepUpService.mint(who.id, 'principal.owner_control', match[1].toLowerCase(), 'password');
+  payload = { ...payload, stepUpToken: minted.token };
+ }
  const res=await fetch(origin+path,{method,headers:{'Content-Type':'application/json',...who.headers,...headers},
- body:body===undefined?undefined:JSON.stringify(body)});
+ body:payload===undefined?undefined:JSON.stringify(payload)});
  return {status:res.status,body:await res.json() as any};
 }
 async function fixture(){
@@ -154,10 +161,17 @@ test('hard deletion rechecks Main appointment after waiting on the Report lock',
  const blocker=await pool.connect();
  try{
   await blocker.query('BEGIN');await blocker.query('SELECT id FROM reports WHERE id=$1 FOR UPDATE',[id]);
+  const blockerPid=(await blocker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
   const pending=call(f.main,'DELETE','/reports/'+id+'?hard=true');
   let waiting=false;
+  // The delete is found by WHAT it waits on, not by one spelling of its lock
+  // statement (E767 takes the Report row lock first in the delete's evidence
+  // guard): a session blocked by the blocker, which holds only this Report's
+  // row lock, while holding the tuple lock on a reports row.
   for(let i=0;i<100;i++){
-   const rows=await pool.query("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT id FROM reports WHERE id=%FOR UPDATE'");
+   const rows=await pool.query(`SELECT 1 FROM pg_stat_activity a WHERE a.datname=current_database() AND a.wait_event_type='Lock'
+     AND $1::int = ANY(pg_blocking_pids(a.pid))
+     AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid=a.pid AND l.locktype='tuple' AND l.relation='reports'::regclass)`,[blockerPid]);
    if(rows.rowCount){waiting=true;break;}await new Promise(r=>setTimeout(r,20));
   }
   expect(waiting).toBe(true);
@@ -225,4 +239,30 @@ test('owner/Main create completed tasks and children without inventing verificat
  expect((await call(f.owner,'POST','/principals/'+f.main.id+'/owner-control',{enabled:false,reason:'revoke completed creation'})).status).toBe(200);
  expect((await call(f.main,'POST','/tasks',{title:name(),...completed})).status).toBe(403);
  expect((await call(f.foreign,'POST','/tasks',{title:name(),...completed,project:f.project.name})).status).toBe(404);
+});
+
+
+test('E705: appointing Main requires a live single-use step-up bound to principal.owner_control and the connector id; revoking Main does not',async()=>{
+ const f=await fixture();
+ const noToken=await call(f.owner,'POST','/principals/'+f.main.id+'/owner-control',{enabled:true,reason:'no step-up',stepUpToken:''});
+ expect(noToken.status).toBe(403);
+ expect(noToken.body.code).toBe('STEP_UP_REQUIRED');
+ expect(noToken.body.stepUp).toMatchObject({error:'insufficient_user_authentication',action:'principal.owner_control',targetId:f.main.id,max_age:0});
+
+ const wrongAction=await stepUpService.mint(f.owner.id,'warrant.create',f.main.id,'password');
+ expect((await call(f.owner,'POST','/principals/'+f.main.id+'/owner-control',{enabled:true,reason:'wrong action',stepUpToken:wrongAction.token})).status).toBe(403);
+
+ const wrongTarget=await stepUpService.mint(f.owner.id,'principal.owner_control',crypto.randomUUID(),'password');
+ expect((await call(f.owner,'POST','/principals/'+f.main.id+'/owner-control',{enabled:true,reason:'wrong target',stepUpToken:wrongTarget.token})).status).toBe(403);
+
+ const foreignToken=await stepUpService.mint(f.foreign.id,'principal.owner_control',f.main.id,'password');
+ expect((await call(f.owner,'POST','/principals/'+f.main.id+'/owner-control',{enabled:true,reason:'foreign token',stepUpToken:foreignToken.token})).status).toBe(403);
+
+ const valid=await stepUpService.mint(f.owner.id,'principal.owner_control',f.main.id,'password');
+ expect((await call(f.owner,'POST','/principals/'+f.main.id+'/owner-control',{enabled:true,reason:'valid step-up',stepUpToken:valid.token})).status).toBe(200);
+ const audit=(await pool.query("SELECT metadata FROM audit_events WHERE resource_id=$1 AND action='principal.owner_control' ORDER BY occurred_at DESC LIMIT 1",[f.main.id])).rows[0];
+ expect(audit.metadata).toMatchObject({stepUpTokenId:valid.tokenId,stepUpMethod:'password'});
+
+ expect((await call(f.owner,'POST','/principals/'+f.main.id+'/owner-control',{enabled:false,reason:'revoke without step-up',stepUpToken:''})).status).toBe(200);
+ expect((await call(f.owner,'POST','/principals/'+f.main.id+'/owner-control',{enabled:true,reason:'replayed token',stepUpToken:valid.token})).status).toBe(403);
 });

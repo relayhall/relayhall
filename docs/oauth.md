@@ -12,7 +12,7 @@ credential and [mcp.md](mcp.md); that is Tier A, and it is simpler.
 
 | | |
 |---|---|
-| Grant | `authorization_code` — and only that one |
+| Grant | `authorization_code` (Tier-B interactive) and `urn:ietf:params:oauth:grant-type:token-exchange` (RFC 8693 gateway `rhob_` OBO minting) |
 | PKCE | **required**, `S256` only |
 | Client identity | a **Client ID Metadata Document**: an https URL your client controls |
 | Client registration | none — there is no DCR endpoint, and none is planned |

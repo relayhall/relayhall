@@ -55,19 +55,16 @@ jest.mock('../services/AuthorizationRepository', () => ({
     })),
   },
 }));
-// Card b1e3b16d (hub lane L2): the notification history is read from the
-// ledgers through NotificationHistoryService; ITS failure is the one the
-// envelope must not echo.
+// Card 5854f0d6 / 48095ad2 (E394 section 5): the action list is read from
+// NotificationActionsService; ITS failure is the one the envelope must not echo.
 const mockNotificationReadFailure = jest.fn(async () => { throw new Error('SECRET-DB-DETAIL row=(a,b,c)'); });
-jest.mock('../services/NotificationHistoryService', () => {
-  const actual = jest.requireActual('../services/NotificationHistoryService');
+jest.mock('../services/NotificationActionsService', () => {
+  const actual = jest.requireActual('../services/NotificationActionsService');
   return {
     ...actual,
-    notificationHistoryService: {
+    notificationActionsService: {
+      ...actual.notificationActionsService,
       list: (...args: unknown[]) => mockNotificationReadFailure(...(args as [])),
-      unreadCount: jest.fn(async () => 0),
-      markRead: jest.fn(async () => false),
-      markAllRead: jest.fn(async () => 0),
     },
   };
 });
@@ -121,6 +118,7 @@ jest.mock('../services/PrincipalService', () => ({ principalService: {} }));
 jest.mock('../services/UnifiedTaskTimeline', () => ({ unifiedTaskTimeline: {}, decodeCursor: jest.fn() }));
 
 import tasksRouter from '../routes/tasks';
+import notificationsRouter from '../routes/notifications';
 import { healthHandler } from '../routes/health';
 import { NotFoundFault } from '../utils/httpErrors';
 import { pool } from '../db/connection';
@@ -152,9 +150,24 @@ const APPROVED_CLASSES = new Set([
   'OrchestrationConflictError', 'ProfileValidationError', 'DependencyValidationError',
   'SkillContractError', 'TaskNotFoundError', 'TaskNotArchivedError',
   'CharterError', 'PhaseError', 'ResourceContractError',
+  // Repository map RM-1 (E538): the knowledge repository record's refusals.
+  // Status, code, field and message are developer-authored literals in
+  // services/KnowledgeRepositoryService (the store's trigger refusals are
+  // re-raised with fixed sentences); none quotes a caller value or a URL.
+  'KnowledgeRepositoryError',
+  // Note erase design v1.4 section 4.3: the receipt-back refusals. Status, code,
+  // field and message are developer-authored literals in
+  // services/KnowledgeNoteEraseChangeTargets; none quotes the envelope.
+  'NoteEraseReceiptError',
   'NotificationEndpointValidationError', 'ReportReferenceLookupError',
   'ReportHandoverValidationError', 'PreferencesValidationError', 'GrantError',
   'CredentialPolicyError', 'CredentialLifecycleError', 'StepUpError',
+  // CLI step-up (E560, slice CS-2): the hand-off refusals are CONTRACT
+  // answers (a program must learn HANDOFF_EXCHANGE_REFUSED, a person
+  // HANDOFF_STEP_UP_ARM). Status, code and message are developer-authored
+  // literals in services/CliHandoffService and utils/cliHandoffActs, and
+  // neither ever quotes a caller value, a code, a token or a verifier.
+  'CliHandoffError', 'HandoffActError',
   // Card 27322abb (owner ruling 60307311 §1.1). The first-run act's refusals
   // are CONTRACT ANSWERS: a person setting up a deployment has to learn that
   // the step is closed, that the handle is reserved, or that the password is
@@ -216,6 +229,14 @@ const APPROVED_CLASSES = new Set([
   // and services/PluginSettingsService; no arm quotes a caught value, a value
   // or a secret. PluginNotFoundError answers the fixed concealment body.
   'PluginSettingsError', 'PluginRevisionError', 'PluginNotFoundError',
+  // Card 33329326 (E945, D1 Option A2): per-object Connector cap refusals in
+  // services/OwnConnectorsService. Status, code, field and message are
+  // developer-authored literals or synchronous AccessProfileService schema
+  // hints; never a caught driver error, token or secret.
+  'ConnectorObjectCapError',
+  // Wave 10 F8 (E944): gateway border, platform identity link, and Main
+  // appointment refusals carry developer-authored status/code/messages only.
+  'GatewayError', 'IdentityLinkError', 'MainAppointmentError',
 ]);
 
 /** Calls whose return value is safe even though a caught value went in:
@@ -243,6 +264,18 @@ const APPROVED_RESPONSE_HELPERS = new Set([
   'sendStringTooLongError', 'sendSkillError', 'sendError', 'next',
   'respondFailure', 'sendGrantError', 'sendGroupError', 'sendAccessProfileError', 'sendCredentialLifecycleError', 'sendPhaseError', 'sendCharterError',
   'sendServiceError', 'sendTaskElementError',
+  // Card f3322b25 (E767): the Task Report link door's senders. Each forwards
+  // only an instanceof-guarded TaskElementError or TaskReportLinkRouteRequiredError
+  // (developer-authored code and message) or a constant busy envelope for the
+  // two review-time locks (PZ001), and otherwise delegates to sendTaskElementError.
+  'sendLinkDoorRefusal', 'sendTaskReportLinkRouteRequired', 'sendReportLinkError',
+  // CLI step-up (E560, slice CS-2): the hand-off routes' sender
+  // (routes/cliHandoffs.ts). It forwards only a typed CliHandoffError or
+  // HandoffActError (instanceof-guarded) with their developer-authored code
+  // and message, and the typed session-unavailable 503 with its errorId; it
+  // returns false for anything else, which then rides logCaughtFailure and
+  // the generic 500 envelope.
+  'sendHandoffError',
   // Exact PZ001-only helpers send fixed 409 envelopes; neither copies caught text.
   'sendFlatReviewContention', 'sendReviewEvidenceBusy',
   // RH-LENSES-a (card 74e02a05): forwards ONLY typed DirectoryCarriageError
@@ -300,6 +333,12 @@ const APPROVED_RESPONSE_HELPERS = new Set([
   // SU-14 challenge, and returns false for anything else, which then rides
   // logCaughtFailure and the generic 503 envelope with its errorId.
   'sendPluginSettingsError',
+  // Connector holds (E492): the /connector-holds routes' sender. It forwards
+  // only a typed ConnectorHoldError or StepUpError (instanceof-guarded) with developer-
+  // authored code and message plus the typed SU-14 challenge, and returns
+  // false for anything else, which then rides logCaughtFailure and the generic
+  // 503 envelope with its errorId.
+  'sendConnectorHoldError',
   // AZ-A9 clause 9 (card 785e1eed P1-B): the /delegation/access-requests
   // sender, the same shape as sendMintError beside it. It forwards only the
   // typed ApprovalError / AgentMintError / AccessProfileError refusals
@@ -332,6 +371,14 @@ const APPROVED_RESPONSE_HELPERS = new Set([
   // value. The SCIM error object is a protocol contract a conforming
   // client branches on, which is why this family answers in it at all.
   'sendScimError',
+  // Card fce79f19 (E950): unified object-role sharing sender. Forwards ONLY
+  // instanceof-guarded StepUpError or ObjectRoleError (developer-authored
+  // code/field/message, never caught driver text), returning false otherwise so
+  // the catch block logs with logCaughtFailure and returns a fixed 500 envelope.
+  'sendObjectRoleError',
+  // Wave 10 F8: route-local senders forwarding only instanceof-guarded
+  // GatewayError / IdentityLinkError / StepUpError and returning boolean.
+  'sendGatewayError', 'sendIdentityLinkError',
 ]);
 
 function calleeName(node: ts.CallExpression): string | null {
@@ -861,6 +908,7 @@ describe('behavioral proof: thrown text never reaches the caller', () => {
       next();
     });
     app.use('/tasks', tasksRouter);
+    app.use('/notifications', notificationsRouter);
     server = app.listen(0, () => {
       base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
       done();
@@ -870,16 +918,16 @@ describe('behavioral proof: thrown text never reaches the caller', () => {
   afterEach(() => { reviewerBehavior.runReview = null; });
 
   test('a failing read answers 500 with the fixed message, typed code, and errorId — and no caught detail', async () => {
-    const response = await fetch(`${base}/tasks/notifications?unread=true`);
+    const response = await fetch(`${base}/notifications/actions`);
     const body = (await response.json()) as any;
     expect(response.status).toBe(500);
     expect(body).toMatchObject({
       success: false,
-      code: 'NOTIFICATIONS_READ_FAILED',
-      error: 'Notifications could not be read',
+      code: 'NOTIFICATION_ACTIONS_READ_FAILED',
+      error: 'The action items could not be read',
     });
-    expect(typeof body.errorId).toBe('string');
-    expect(body.errorId.length).toBeGreaterThan(8);
+    expect(typeof body.details?.errorId).toBe('string');
+    expect(body.details.errorId.length).toBeGreaterThan(8);
     expect(JSON.stringify(body)).not.toContain('SECRET-DB-DETAIL');
     // The 500 is the read's own failure, not an earlier one.
     expect(mockNotificationReadFailure).toHaveBeenCalled();

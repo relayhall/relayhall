@@ -115,3 +115,59 @@ describe('portable Blueprint documents', () => {
   test('bounded pattern matches accepted language at boundaries', () => { const match = compileBlueprintPattern('^INC-[0-9]{1,6}$'); expect(match('INC-1')).toBe(true); expect(match('INC-123456')).toBe(true); expect(match('INC-')).toBe(false); expect(match('INC-1234567')).toBe(false); expect(match('xINC-1')).toBe(false); });
   test('bounded pattern agrees with the trusted finite fixture language', () => { const match = compileBlueprintPattern('^A[0-3]{0,4}B?$'); for (let n = 0; n < 500; n++) { const value = 'A' + String(n) + (n % 2 ? 'B' : ''); expect(match(value)).toBe(/^A[0-3]{0,4}B?$/.test(value)); } });
 });
+
+
+describe('BP-VALIDATE indexed element paths and unindexed list-cap preservation', () => {
+  test('reports exact array indices on element-level validation failures', () => {
+    const cases: Array<[string, (d: BlueprintDocument) => void]> = [
+      ['phases.1.name', d => { d.phases.push({ key: 'second-phase', name: '' }); }],
+      ['tasks.3.title', d => { d.tasks.push({ key: 't-four', title: '' }); }],
+      ['tasks.2.roles.verifier', d => { d.tasks[2].roles = { verifier: 'bad-literal-handle' }; }],
+      ['tasks.1.phase', d => { d.tasks[1].phase = 'missing-phase'; }],
+      ['tasks.0.subtasks.1.text', d => { d.tasks[0].subtasks!.push({ text: '' }); }],
+      ['tasks.0.defaults.executionProfile.service', d => { d.tasks[0].defaults = { executionProfile: { service: '', options: {} } }; }],
+      ['tasks.0.references.0', d => { d.tasks[0].references = ['undeclared-ref']; }],
+      ['tasks.1.verification', d => { d.tasks[1].verification = 'none'; }],
+      ['humanGates.0.decider', d => { d.humanGates[0].decider = 'undeclared-decider'; }],
+      ['humanGates.0.phase', d => { d.humanGates[0].phase = 'missing-phase'; }],
+      ['humanGates.0.arms.1.tasks.0', d => { d.humanGates[0].arms[1].tasks = ['missing-task']; }],
+      ['reports.0.tasks.1', d => { d.reports.push({ key: 'summary-report', title: 'Summary', content: 'Body', tasks: ['triage', 'missing-task'] }); }],
+      ['references.0.name', d => { d.references.push({ kind: 'skill', name: '{{incident_number}}', requirement: 'required' }); }],
+      ['dependencies.4', d => { d.dependencies.push({ task: 'triage', dependsOn: 'announce' }, { task: 'after', dependsOn: 'triage' }, { task: 'announce', dependsOn: 'triage' }, { task: 'after', dependsOn: 'missing-task' }); }],
+    ];
+    for (const [expectedField, mutate] of cases) {
+      const d = fixture();
+      mutate(d);
+      let caught: BlueprintError | undefined;
+      try { validateBlueprintDocument(d, config); }
+      catch (err) { caught = err as BlueprintError; }
+      expect(caught).toBeInstanceOf(BlueprintError);
+      expect(caught?.status).toBe(422);
+      expect(caught?.code).toBe('BLUEPRINT_DOCUMENT_REFUSED');
+      expect(caught?.field).toBe(expectedField);
+    }
+  });
+
+  test('preserves unindexed list fields on cap refusals', () => {
+    const overTasks = fixture();
+    overTasks.tasks = Array.from({ length: 101 }, (_, i) => ({ key: `task-${i}`, title: `Task ${i}` }));
+    overTasks.humanGates = [];
+    overTasks.dependencies = [];
+    expect(() => validateBlueprintDocument(overTasks, config)).toThrow(expect.objectContaining({
+      status: 422, code: 'BLUEPRINT_DOCUMENT_REFUSED', field: 'tasks',
+    }));
+
+    const overDeps = fixture();
+    overDeps.humanGates = [];
+    overDeps.dependencies = Array.from({ length: 501 }, () => ({ task: 'after', dependsOn: 'announce' }));
+    expect(() => validateBlueprintDocument(overDeps, config)).toThrow(expect.objectContaining({
+      status: 422, code: 'BLUEPRINT_DOCUMENT_REFUSED', field: 'dependencies',
+    }));
+
+    const overPhases = fixture();
+    overPhases.phases = Array.from({ length: 21 }, (_, i) => ({ key: `phase-${i}`, name: `Phase ${i}` }));
+    expect(() => validateBlueprintDocument(overPhases, config)).toThrow(expect.objectContaining({
+      status: 422, code: 'BLUEPRINT_DOCUMENT_REFUSED', field: 'phases',
+    }));
+  });
+});

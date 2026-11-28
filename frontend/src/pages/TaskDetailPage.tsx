@@ -1,7 +1,12 @@
 import { TaskAccountOwnershipPanel } from '../components/tasks/TaskAccountOwnershipPanel';
+import { RequestChangeDrawerButton } from '../components/approvals/RequestChangeDrawer';
 import { useTaskActivity } from '../hooks/useTaskActivity';
 import { TaskActivityBadge } from '../components/tasks/TaskActivityBadge';
+import { useTaskAgentWrites } from '../hooks/useTaskAgentWrites';
+import { TaskAgentWriteLine } from '../components/tasks/TaskAgentWriteLine';
+import { TaskAgentSessionsPanel } from '../components/tasks/TaskAgentSessionsPanel';
 import { ContextPreview, ContextPreviewTrigger, ContextPreviewPanel } from '../components/BriefContextPreview';
+import { ShareButton } from '../components/access/ShareButton';
 import { TaskTextSectionEditor as EditableSection } from '../components/tasks/TaskTextSectionEditor';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -12,6 +17,8 @@ import ExecutionProfileEditor from '../components/tasks/ExecutionProfileEditor';
 import TaskAccessVehicle from '../components/tasks/TaskAccessVehicle';
 import { authenticatedFetch } from '../utils/auth';
 import { TaskSuccessCriteria } from '../components/tasks/TaskSuccessCriteria';
+import { TaskDependenciesField, TaskDependentsList } from '../components/tasks/TaskDependenciesField';
+import { TaskReportLinksField } from '../components/tasks/TaskReportLinksField';
 import { getTaskBoardOriginBoardUrl } from '../utils/taskBoardNavigation';
 import { useRelayHallConfig } from '../contexts/RelayHallConfigContext';
 import { useOptionalToast } from '../contexts/ToastContext';
@@ -19,7 +26,7 @@ import { taskDetailSectionsFor } from '../components/tasks/taskDetailSectionRegi
 import { parseTaskDetailSections } from '../components/tasks/taskDetailSections';
 import { renderTaskMarkdown } from '../components/tasks/renderTaskMarkdown';
 import { SubtaskList } from '../components/tasks/SubtaskList';
-import { NativeReviewPanel, latestTaskReviewDecision, useNativeReviews } from '../components/tasks/NativeReviewPanel';
+import { NativeReviewPanel, ReviewEvidenceBreakdown, latestTaskReviewDecision, supersessionControlTaskId, useNativeReviews } from '../components/tasks/NativeReviewPanel';
 import { NativeExecutionPanel } from '../components/tasks/NativeExecutionPanel';
 import { TaskTimeline } from '../components/tasks/TaskTimeline';
 import { PrincipalName, principalDisplayLabel, usePrincipalDirectory, type DirectoryPrincipal } from '../components/principals/principalDirectory';
@@ -36,7 +43,9 @@ import './TaskDetailPage.css';
 import { dueTone, formatDateTime, formatDateTimeLong, formatInstantUtc, formatRelativeDue } from '../utils/dateFormat';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
-export const FULL_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+// The pattern lives in utils/uuid (design SK-S2); re-exported for this page's importers.
+import { FULL_UUID_PATTERN } from '../utils/uuid';
+export { FULL_UUID_PATTERN };
 
 // Status/priority vocabularies and controls are the SHARED field editors
 // (taskFieldEditors, candidate A5) — one source of truth for both modes.
@@ -76,22 +85,6 @@ export function reportPathGuidance(task: Task): string | null {
   if (claim?.allowed) return "Progress Reports are saved by this Task's Assignee while it is In progress: Claim Task, then set Status to In progress.";
   if (claim?.reason === 'TASK_NOT_ARMED') return "Progress Reports are saved by this Task's Assignee while it is In progress: Arm this Task, Claim Task, then set Status to In progress.";
   return null;
-}
-
-const DEPENDENCY_STATUS_CLASSES: Record<TaskStatus, string> = {
-  ideas: 'task-detail-status-dot--ideas',
-  todo: 'task-detail-status-dot--todo',
-  'in-progress': 'task-detail-status-dot--in-progress',
-  review: 'task-detail-status-dot--review',
-  stuck: 'task-detail-status-dot--stuck',
-  completed: 'task-detail-status-dot--completed',
-  archived: 'task-detail-status-dot--archived',
-};
-
-function dependencyStatusClass(status?: string) {
-  return status && status in DEPENDENCY_STATUS_CLASSES
-    ? DEPENDENCY_STATUS_CLASSES[status as TaskStatus]
-    : 'task-detail-status-dot--unknown';
 }
 
 interface TaskReference {
@@ -192,10 +185,18 @@ export function dueAtAmbiguityNote(resolution?: DueAtResolution): string {
     + `(UTC${resolution.offset}). If the local time happens twice, the server uses the offset after the clock change.`;
 }
 
+/** The agent-write line (contract v2), then the Assignee heartbeat line (v1),
+ * which leaves the board card but stays here (owner answer Q2 A). Each has its
+ * own refresh loop; the time of the write is a tab stop that shows the exact
+ * time when focused. */
 function TaskDetailActivity({ task }: { task: Task }) {
   const { me } = useMyPrincipal();
+  const writes = useTaskAgentWrites([task.id], me?.id ?? null);
   const activity = useTaskActivity([task], me?.id ?? null);
-  return <TaskActivityBadge activity={activity.get(task.id.toLowerCase())} />;
+  return <>
+    <TaskAgentWriteLine write={writes.get(task.id.toLowerCase())} focusableTime />
+    <TaskActivityBadge activity={activity.get(task.id.toLowerCase())} />
+  </>;
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -207,6 +208,14 @@ function DateValue({ value }: { value?: string | null }) {
   const date = new Date(value);
   return <time dateTime={value}>{Number.isNaN(date.valueOf()) ? value : formatDateTime(date)}</time>;
 }
+
+/**
+ * Card f3322b25 (E767): a `report` entry of the legacy `links` field is a
+ * Report link. It is shown and changed only in "Reports & handovers", through
+ * the Report link door; the Links editor neither shows it nor drops it, so a
+ * saved Links edit always sends the Task's report set back unchanged.
+ */
+const isReportLink = (link: { type: string }) => link.type === 'report';
 
 function TaskDetailState({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   const { taskId = '' } = useParams<{ taskId: string }>();
@@ -329,7 +338,7 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
       const response = await authenticatedFetch(`${API_BASE_URL}/tasks/${encodeURIComponent(task.id)}/dependencies`);
       const data = await readEnvelope(response);
       if (!response.ok || !data.success) throw new TaskDetailRequestError(response.status, data.error || 'Dependencies could not be loaded.');
-      return (data.dependsOn || []) as DependencyTask[];
+      return { dependsOn: (data.dependsOn || []) as DependencyTask[], blockedBy: (data.blockedBy || []) as DependencyTask[] };
     },
   });
   const projects = projectsQuery.data || [];
@@ -355,7 +364,8 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
     <Field label="Tags">{activeEditor === 'tags' ? <div className="task-detail-field-editor"><label className="sr-only" htmlFor="task-detail-tags-editor">Tags</label><TagsInput id="task-detail-tags-editor" value={tagsDraft} onChange={setTagsDraft} /><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => { update({ tags: parseTagsInput(tagsDraft) }); endEditor(); }}>Save Tags</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Tags</Button></div></div> : <EditableFrame label="Tags" onEdit={() => beginEditor('tags')}>{task.tags?.length ? <ul className="task-detail-chip-list">{task.tags.map(tag => <li key={tag}>{tag}</li>)}</ul> : <span>No Tags</span>}</EditableFrame>}</Field>
     <Field label="Due">{activeEditor === 'due' ? <div className="task-detail-field-editor"><label className="sr-only" htmlFor="task-detail-due-editor">Due</label><DueAtInput id="task-detail-due-editor" value={task.dueAt ?? null} refusal={dueRefusal} onChange={next => { setDueDraft(next); onDueEdited(); }} /><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" disabled={dueRefusal !== null} onClick={() => { update({ dueAt: dueDraft }, endEditor); }}>Save Due</Button><Button variant="secondary" size="compact" onClick={() => { setDueDraft(null); onDueEdited(); update({ dueAt: null }, endEditor); }}>Clear Due</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Due</Button></div></div> : <EditableFrame label="Due" onEdit={() => beginEditor('due')}>{task.dueAt ? <span className={`task-detail-due task-detail-due--${dueTone(task.dueAt)}`}>{formatDateTimeLong(task.dueAt)}<span className="task-detail-due-relative">{` — ${formatRelativeDue(task.dueAt)}`}</span></span> : <span>No due date</span>}</EditableFrame>}</Field>
   </dl></section>;
-  const dependencyTasks = dependenciesQuery.data || [];
+  const dependencyTasks = dependenciesQuery.data?.dependsOn || [];
+  const dependentTasks = dependenciesQuery.data?.blockedBy || [];
   const sections: Record<string, ReactNode> = {
     placement,
     people: <section className="task-detail-rail-group"><h3>People</h3>
@@ -370,6 +380,7 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
       <VerifierReviewBanner task={task}
         verifierName={task.verifierPrincipalId ? principalDisplayLabel(directory?.get(task.verifierPrincipalId), task.verifierPrincipalId) : null}
         onSetVerifier={canAssignRoles ? () => { setVerifierDraft(task.verifierPrincipalId || ''); setRolesError(''); beginEditor('verifier'); } : undefined} />
+      <RequestChangeDrawerButton target={{ kind: 'task', taskId: task.id, taskTitle: task.title }} />
     </section>,
     execution: <section className="task-detail-rail-group"><h3>Execution</h3>{activeEditor === 'execution' ? <div className="task-detail-rail-editor">
       <ExecutionProfileEditor value={executionDraft} onChange={setExecutionDraft} />
@@ -401,15 +412,16 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
       {task.legacyExecutionProfile ? <Field label="Legacy profile"><span className="task-detail-read-only">Read-only</span></Field> : null}
     </dl></EditableFrame><TaskAccessVehicle taskId={task.id} /></>}</section>,
     relations: <section className="task-detail-rail-group"><h3>Relations</h3><dl>
-      <Field label="Dependencies">{dependenciesQuery.isLoading ? 'Loading…' : dependenciesQuery.error ? <span role="alert">Dependencies could not be loaded.</span> : dependencyTasks.length ? <ul className="task-detail-relation-list">{dependencyTasks.map(dependency => <li key={dependency.id}><span className={`task-detail-status-dot ${dependencyStatusClass(dependency.status)}`} aria-hidden="true" />{dependency.title}</li>)}</ul> : 'No Dependencies'}</Field>
+      <Field label="Dependencies"><TaskDependenciesField taskId={task.id} access={task.dependencyAccess} dependencies={dependencyTasks} loading={dependenciesQuery.isLoading} failed={Boolean(dependenciesQuery.error)} /></Field>
+      {!dependenciesQuery.isLoading && !dependenciesQuery.error ? <Field label="Dependents"><TaskDependentsList dependents={dependentTasks} /></Field> : null}
       <Field label="References">{references.length ? <ul className="task-detail-reference-list">{references.map((reference, index) => <li key={`${reference.kind || 'reference'}-${index}`}><strong>{reference.kind || 'reference'}</strong><span>{reference.provenance || 'system'}</span><code>{String(reference.value ?? '')}</code></li>)}</ul> : 'No References'}</Field>
       <Field label="Links">{activeEditor === 'links' ? <div className="task-detail-field-editor">
         {linksDraft.length ? <ul className="task-detail-links-editor-list">{linksDraft.map((link, index) => <li key={`${link.url}-${index}`}><span>{link.title}</span><Button variant="secondary" size="compact" ariaLabel={`Remove link ${link.title}`} onClick={() => setLinksDraft(current => current.filter((_, i) => i !== index))}>Remove</Button></li>)}</ul> : <p className="task-detail-empty-line">No Links yet.</p>}
         <label>Link title<input value={linkTitleDraft} onChange={event => setLinkTitleDraft(event.target.value)} /></label>
         <label>Link URL<input value={linkUrlDraft} onChange={event => setLinkUrlDraft(event.target.value)} /></label>
         <Button variant="secondary" size="compact" disabled={!linkTitleDraft.trim() || !linkUrlDraft.trim()} onClick={() => { setLinksDraft(current => [...current, { type: 'reference', title: linkTitleDraft.trim(), url: linkUrlDraft.trim() }]); setLinkTitleDraft(''); setLinkUrlDraft(''); }}>Add link</Button>
-        <div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => { update({ links: linksDraft } as unknown as Partial<Task>); endEditor(); }}>Save Links</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Links</Button></div>
-      </div> : <EditableFrame label="Links" onEdit={() => { setLinksDraft(task.links ? task.links.map(link => ({ ...link })) : []); setLinkTitleDraft(''); setLinkUrlDraft(''); beginEditor('links'); }}>{task.links?.length ? <ul>{task.links.map(link => <li key={`${link.type}-${link.url}`}><a className="task-detail-inline-link" href={link.url}>{link.title}</a></li>)}</ul> : <span>No Links</span>}</EditableFrame>}</Field>
+        <div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => { update({ links: [...linksDraft, ...(task.links || []).filter(isReportLink)] } as unknown as Partial<Task>); endEditor(); }}>Save Links</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Links</Button></div>
+      </div> : <EditableFrame label="Links" onEdit={() => { setLinksDraft(task.links ? task.links.filter(link => !isReportLink(link)).map(link => ({ ...link })) : []); setLinkTitleDraft(''); setLinkUrlDraft(''); beginEditor('links'); }}>{task.links?.some(link => !isReportLink(link)) ? <ul>{task.links.filter(link => !isReportLink(link)).map(link => <li key={`${link.type}-${link.url}`}><a className="task-detail-inline-link" href={link.url}>{link.title}</a></li>)}</ul> : <span>No Links</span>}</EditableFrame>}</Field>
     </dl></section>,
     'dates-counters': <section className="task-detail-rail-group"><h3>Dates &amp; counters</h3><dl className="task-detail-dates-grid">
       <Field label="Created"><DateValue value={task.created} /></Field><Field label="Updated"><DateValue value={task.updated} /></Field>
@@ -423,7 +435,7 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
       {/* E387(4): Account ownership lives here, a nested disclosure of the
           Advanced section, instead of a full-width block above the columns.
           Keyed by Task so a pending read never crosses Tasks. */}
-      <details className="task-detail-ownership-disclosure"><summary>Account ownership</summary><TaskAccountOwnershipPanel key={task.id} taskId={task.id} /></details>
+      <details className="task-detail-ownership-disclosure"><summary>Account ownership</summary><TaskAccountOwnershipPanel key={task.id} taskId={task.id} hideRequestButton /></details>
     </details>,
   };
   return <>{taskDetailSectionsFor('left-rail').map(descriptor => <div key={descriptor.id}>{descriptor.render(task, { sections })}</div>)}</>;
@@ -448,6 +460,10 @@ interface TaskReport {
   updated_at?: string;
   summary?: string | null;
   handover?: Record<string, unknown> | null;
+  via_gateway_service_id?: string | null;
+  via_gateway_slug?: string | null;
+  last_updated_via_gateway_service_id?: string | null;
+  last_updated_via_gateway_slug?: string | null;
 }
 
 const listFrom = (value: string | string[] | undefined): string[] =>
@@ -1146,11 +1162,12 @@ function ContentRegion({ task, updatedElsewhere, onEditingChange, saveTask, refr
           : <EmptySection heading="No Constraints" description="No Constraints are stored." />}
     </EditableSection>,
     notes: <EditableSection id="notes" heading="Notes" value={task.notes || ''} activeEditor={activeEditor} updatedElsewhere={updatedElsewhere} onBegin={setEditor} onEnd={() => setEditor(null)} onSave={notes => saveTask({ notes })}><p className="task-detail-advisory" role="note">Use Notes for task-specific operational guidance. Put hard limits in Constraints. Advisory only — accountability comes from History.</p>{task.notes ? <div className="task-detail-markdown" dangerouslySetInnerHTML={{ __html: renderTaskMarkdown(task.notes) }} /> : <EmptySection heading="No Notes" description="No advisory Notes are stored." />}</EditableSection>,
-    'verifier-settings': <section className="task-detail-content-section" aria-labelledby="task-detail-verifier-heading"><h2 id="task-detail-verifier-heading">Verifier settings</h2><TaskSuccessCriteria task={task} onSaved={refreshTask} /><p>Latest decision: {nativeReviewsQuery.isPending ? 'Checking native verification…' : nativeReviewsQuery.isError ? 'Unavailable; native verification could not be read' : latestDecision} · Attempts: {task.attemptCount ?? 0} / {task.maxRetries ?? 3}</p><Link replace className="task-detail-inline-link" to={{ search: '?filter=handover', hash: '#task-detail-timeline' }} onClick={onViewReviewEvents}>View review events in Timeline</Link></section>,
+    'verifier-settings': <section className="task-detail-content-section" aria-labelledby="task-detail-verifier-heading"><h2 id="task-detail-verifier-heading">Verifier settings</h2><TaskSuccessCriteria task={task} onSaved={refreshTask} /><p>Latest decision: {nativeReviewsQuery.isPending ? 'Checking native verification…' : nativeReviewsQuery.isError ? 'Unavailable; native verification could not be read' : latestDecision} · Attempts: {task.attemptCount ?? 0} / {task.maxRetries ?? 3}</p><ReviewEvidenceBreakdown reviewHistory={task.reviewHistory} taskId={supersessionControlTaskId(task)} /><Link replace className="task-detail-inline-link" to={{ search: '?filter=handover', hash: '#task-detail-timeline' }} onClick={onViewReviewEvents}>View review events in Timeline</Link></section>,
     subtasks: <section className="task-detail-content-section" aria-labelledby="task-detail-subtasks-heading"><h2 id="task-detail-subtasks-heading">Subtasks</h2>{task.subtasks?.length ? <SubtaskList subtasks={task.subtasks} ownerControl={task.ownerControl} onStatusChange={transitionSubtask} onEditText={renameSubtask} /> : <EmptySection description="This Task has no Subtasks." />}
       <form className="task-detail-inline-add" aria-busy={savingSubtasks} onSubmit={event => { event.preventDefault(); void addSubtask(); }}><label className="sr-only" htmlFor="task-detail-subtask-add">Add a subtask</label><input className="form-input" id="task-detail-subtask-add" placeholder="Add a subtask" value={subtaskDraft} disabled={savingSubtasks} onChange={event => setSubtaskDraft(event.target.value)} /><Button type="submit" variant="secondary" size="compact" disabled={savingSubtasks || !subtaskDraft.trim()}>{savingSubtasks ? 'Adding subtask…' : 'Add subtask'}</Button></form>
       <span className="sr-only" role="status">{savingSubtasks ? 'Saving subtask changes' : ''}</span>
       {subtaskEditError ? <p className="task-detail-inline-error" role="alert">{subtaskEditError}</p> : null}</section>,
+    'agent-sessions': <TaskAgentSessionsPanel task={task} />,
     'reports-handovers': <section className="task-detail-content-section" aria-labelledby="task-detail-reports-heading"><h2 id="task-detail-reports-heading">Reports &amp; handovers</h2>{canMaintainReport && !reportRecoveryBlocked ? <form onSubmit={event => { event.preventDefault(); void saveProgressReport(); }}><p>Save your progress Report while assigned to this Task. Handing the Task over freezes editing.</p><label>Continue a progress Report<Select disabled={Boolean(pendingReport) || reportSaving || reportMutationBusy || canonicalMismatch} value={reportDraft.reportId} onChange={event => { if(reportMutation.current)return; if(reportDirty){setReportError('Report switch refused: keep your draft before switching.');return;} const search=new URLSearchParams(location.search); if(event.target.value)search.set('report',event.target.value);else search.delete('report');navigateReport({search:search.toString()},{replace:true}); const row = editableReports?.find(report => report.id === event.target.value); setReportDirty(false); setReportDraft(row ? { title: row.title, content: row.content, reportId: row.id, expectedContentHash: row.content_hash } : { title: '', content: '', reportId: '', expectedContentHash: '' }); }}><option value="">New Report</option>{editableReports?.map(report => <option key={report.id} value={report.id}>{report.title}</option>)}</Select></label><label>Report title<input disabled={Boolean(pendingReport) || reportSaving || reportMutationBusy || canonicalMismatch} value={reportDraft.title} onChange={event => editReportWork("title",event.target.value)} required /></label><label>Progress<textarea disabled={Boolean(pendingReport) || reportSaving || reportMutationBusy || canonicalMismatch} value={reportDraft.content} onChange={event => editReportWork("content",event.target.value)} required /></label><Button type="submit" disabled={reportSaving || reportMutationBusy || !reportStorageKey || canonicalMismatch}>{pendingReport?'Reconcile Task Report save':'Save Task Report'}</Button>{reportDraft.reportId ? <><Link to={`/reports/${reportDraft.reportId}`}>Open saved Report</Link><Button type="button" disabled={reportSaving || reportMutationBusy || reportDirty || Boolean(pendingReport) || canonicalMismatch} onClick={() => void handOverProgressReport()}>Hand over saved Report for review</Button></> : null}</form> : task.status === 'in-progress' ? <p>Only the current claimant with Task write access can maintain progress Reports.</p> : reportPathGuidance(task) ? <p role="status">{reportPathGuidance(task)}</p> : null}{reportRestore && reportRestore.swap.scope===`relayhall-task-report:${window.location.origin}:${reportRestore.principalId}:${task.id}` ? <section aria-label="Interrupted Report restoration">
       <ReadableReportVersion name="Version being restored" draft={validateStoredReportDraft(JSON.parse(reportRestore.swap.afterDraft)).draft} />
       {[...validatePreservedReportDrafts(reportRestore.swap.beforePreserved), ...(reportRestore.swap.beforeDraft ? [validateStoredReportDraft(JSON.parse(reportRestore.swap.beforeDraft))] : [])].map((item,index)=><ReadableReportVersion key={index} name={`Version kept before restoration ${index+1}`} draft={item.draft} />)}
@@ -1168,7 +1185,7 @@ function ContentRegion({ task, updatedElsewhere, onEditingChange, saveTask, refr
               ? <Button type="button" disabled={reportMutationBusy || choosingRecovery || !canChooseRecovery} onClick={()=>void chooseRecoveryVersion("pending")}>Continue uncertain save; keep other drafts</Button>
               : <><Button type="button" disabled={reportMutationBusy || choosingRecovery || !canChooseRecovery} onClick={()=>void chooseRecoveryVersion("memory")}>Continue work from this page; keep saved draft</Button><Button type="button" disabled={reportMutationBusy || choosingRecovery || !canChooseRecovery || !reportRecoveryConflict.saved.draft} onClick={()=>void chooseRecoveryVersion("saved")}>Continue saved draft; keep page work</Button></>}
           <Button type="button" disabled={copyingRecovery} onClick={()=>void copyRecoveryEvidence()}>Copy both versions for support</Button>
-          <details><summary>Technical evidence for support</summary><label>In-memory Report recovery evidence<textarea readOnly value={reportRecoveryConflict.memory} /></label><label>Repaired Report storage evidence<textarea readOnly value={reportRecoveryConflict.repaired} /></label></details></div> : null}<Button type="button" disabled={reportMutationBusy} onClick={() => { if(reportMutation.current)return; explicitReportRecovery.current = true; setIdentityRefresh(value => value + 1); }}>Recheck preserved Report storage</Button></div> : task.status === 'in-progress' && (restoreNotice || reportError) ? <p role="alert">{restoreNotice || reportError}</p> : null}{canMaintainReport && !reportRecoveryBlocked && preservedReportDrafts.length ? <section aria-label="Preserved Report drafts"><p>Other versions are kept only in this browser tab, for this sign-in and Task. Closing the tab ends this recovery copy. Restore a version to continue it; the current draft will be preserved in its place.</p>{preservedReportDrafts.map((version,index)=><div key={index}><ReadableReportVersion name={`Preserved version ${index+1}`} draft={version.draft}/><Button type="button" disabled={reportMutationBusy || choosingRecovery || reportSaving || Boolean(pendingReport)} onClick={()=>void chooseRecoveryVersion(index)}>Restore preserved version {index+1}</Button></div>)}</section> : null}{reportsQuery.isLoading ? <p role="status">Loading Reports…</p> : reportsQuery.error ? <div role="alert">{reportsQuery.error instanceof Error ? reportsQuery.error.message : 'Reports could not be loaded.'} <Button variant="secondary" size="compact" onClick={() => void reportsQuery.refetch()}>Retry</Button></div> : reportsQuery.data?.length ? <ul className="task-detail-report-list">{reportsQuery.data.map(report => <li key={report.id}><h3><Link to={`/reports/${report.id}`}>{report.title}</Link></h3><p>{report.author_actor_name || 'Unattributed'} · <DateValue value={report.updated_at || report.updated} /></p>{report.summary ? <BoardTextQuote>{report.summary}</BoardTextQuote> : null}{report.handover ? <dl>{Object.entries(report.handover).map(([label, value]) => <div key={label}><dt>{label.replace(/_/g, ' ')}</dt><dd><HandoverBoardText value={value} /></dd></div>)}</dl> : null}</li>)}</ul> : <EmptySection heading="No Reports or handovers" description="No Reports or handovers are linked to this Task." />}</section>,
+          <details><summary>Technical evidence for support</summary><label>In-memory Report recovery evidence<textarea readOnly value={reportRecoveryConflict.memory} /></label><label>Repaired Report storage evidence<textarea readOnly value={reportRecoveryConflict.repaired} /></label></details></div> : null}<Button type="button" disabled={reportMutationBusy} onClick={() => { if(reportMutation.current)return; explicitReportRecovery.current = true; setIdentityRefresh(value => value + 1); }}>Recheck preserved Report storage</Button></div> : task.status === 'in-progress' && (restoreNotice || reportError) ? <p role="alert">{restoreNotice || reportError}</p> : null}{canMaintainReport && !reportRecoveryBlocked && preservedReportDrafts.length ? <section aria-label="Preserved Report drafts"><p>Other versions are kept only in this browser tab, for this sign-in and Task. Closing the tab ends this recovery copy. Restore a version to continue it; the current draft will be preserved in its place.</p>{preservedReportDrafts.map((version,index)=><div key={index}><ReadableReportVersion name={`Preserved version ${index+1}`} draft={version.draft}/><Button type="button" disabled={reportMutationBusy || choosingRecovery || reportSaving || Boolean(pendingReport)} onClick={()=>void chooseRecoveryVersion(index)}>Restore preserved version {index+1}</Button></div>)}</section> : null}{reportsQuery.isLoading ? <p role="status">Loading Reports…</p> : reportsQuery.error ? <div role="alert">{reportsQuery.error instanceof Error ? reportsQuery.error.message : 'Reports could not be loaded.'} <Button variant="secondary" size="compact" onClick={() => void reportsQuery.refetch()}>Retry</Button></div> : reportsQuery.data?.length ? <ul className="task-detail-report-list">{reportsQuery.data.map(report => <li key={report.id}><h3><Link to={`/reports/${report.id}`}>{report.title}</Link></h3><p>{report.author_actor_name || 'Unattributed'}{report.via_gateway_service_id ? ` · via gateway (${report.via_gateway_slug ?? 'gateway'})` : ''}{report.last_updated_via_gateway_service_id ? ` · Edited via gateway (${report.last_updated_via_gateway_slug ?? 'gateway'})` : ''} · <DateValue value={report.updated_at || report.updated} /></p>{report.summary ? <BoardTextQuote>{report.summary}</BoardTextQuote> : null}{report.handover ? <dl>{Object.entries(report.handover).map(([label, value]) => <div key={label}><dt>{label.replace(/_/g, ' ')}</dt><dd><HandoverBoardText value={value} /></dd></div>)}</dl> : null}</li>)}</ul> : <EmptySection heading="No Reports or handovers" description="No Reports or handovers are linked to this Task." />}<TaskReportLinksField taskId={task.id} access={task.reportLinkAccess} /></section>,
   };
   return <>{taskDetailSectionsFor('content').map(descriptor => <div key={descriptor.id}>{descriptor.render(task, { sections })}</div>)}</>;
 }
@@ -1444,6 +1461,7 @@ export function TaskDetailPage() {
           <div className="task-detail-header-cluster task-detail-header-cluster--utilities">
             <button type="button" className="task-detail-timeline-toggle" aria-label="Go to Timeline" aria-controls="task-detail-timeline" onClick={() => { timelinePanelRef.current?.focus(); timelinePanelRef.current?.scrollIntoView({ block: 'nearest' }); }}><PanelRight size={20} aria-hidden="true" /> Timeline</button>
             <Button variant="secondary" icon={<Copy size={16} aria-hidden="true" />} onClick={() => void navigator.clipboard?.writeText(window.location.href)}>Copy link</Button>
+            <ShareButton objectType="task" objectId={task.id} objectTitle={task.title} size="standard" />
             <ContextPreviewTrigger size="standard" />
             <div className="task-detail-actions"><IconButton size="standard" ariaLabel="More Task actions" ariaExpanded={actionsOpen} icon={<MoreHorizontal size={20} aria-hidden="true" />} onClick={() => setActionsOpen(value => !value)} />
               {actionsOpen ? <div className="task-detail-actions-menu" role="menu">

@@ -25,7 +25,7 @@ authority shows no permitted objects in an owner preview. Evaluator failure is
 a whole-request 503, never partial success. Self credential failures are refused
 by ordinary authentication before the preview runs.
 
-The Access manager uses the existing root owner-plane
+Access review (Administration) uses the existing root owner-plane
 `GET /access-profiles/what-if?principalId=...`. Select one exact `credentialId`
 for a delegated identity; no union of several keys is invented. Up to 50 key
 references are listed.

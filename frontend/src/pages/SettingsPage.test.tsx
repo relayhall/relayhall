@@ -4,7 +4,10 @@
  *
  * WHAT THESE PIN.
  *
- *  1. ONE shell, three groups, and the entries in a stable order.
+ *  1. ONE shell, its groups, and the entries in a stable order. Since card
+ *     94e78d19 (slice ADM-S2) the Access grants, Identities, Appearance and
+ *     Services pages live in the Administration area; their gates and the
+ *     cases that pinned them moved with them (`AdminMovedPagesS2.test.tsx`).
  *  2. THE VISIBILITY IS THE SERVER'S. Every case below sets
  *     `settingsSurfaces` — the answer `AccessSurfaceService.armDecision`
  *     computed — and asserts the shell rendered exactly it. The shell holding
@@ -65,7 +68,7 @@ function session(me: unknown, scopes: string[] | null, settingsSurfaces: Setting
  * `settingsChildRoutes` — the same function `App.tsx` calls — and supplies
  * only the page element, which is the only thing App.tsx supplies either.
  */
-function renderShell(initial = '/settings/access') {
+function renderShell(initial = '/settings/agents') {
   return render(
     <MemoryRouter initialEntries={[initial]}>
       <Routes>
@@ -89,12 +92,15 @@ function navMentions(label: string): boolean {
 }
 
 describe('the Settings shell renders the information architecture', () => {
-  test('root sees all three groups, in order, with every entry', () => {
+  test('root sees every group, in order, with every entry', () => {
     session(ROOT, ['root'], allSurfaces(true));
     renderShell();
 
     const headings = within(nav()).getAllByRole('heading', { level: 2 }).map((h) => h.textContent);
-    expect(headings).toEqual(['Preferences', 'Access administration', 'Deployment']);
+    // Card 94e78d19 (slice ADM-S3): the Access administration group had
+    // only the Access manager; its personal half joined Preferences. Slice
+    // ADM-S4 named the one group for what it holds: a person's own things.
+    expect(headings).toEqual(['Personal']);
 
     for (const entry of settingsNavEntries) {
       expect(within(nav()).getByRole('link', { name: new RegExp(entry.label) })).toHaveAttribute(
@@ -106,23 +112,24 @@ describe('the Settings shell renders the information architecture', () => {
 
   test('the active entry carries aria-current="page", not only a class', () => {
     session(ROOT, ['root'], allSurfaces(true));
-    renderShell('/settings/access');
+    renderShell('/settings/agents');
 
-    const active = within(nav()).getByRole('link', { name: /Access grants/ });
+    const active = within(nav()).getByRole('link', { name: /Agents and warrants/ });
     expect(active).toHaveAttribute('aria-current', 'page');
-    expect(within(nav()).getByRole('link', { name: /Appearance/ })).not.toHaveAttribute('aria-current');
+    expect(within(nav()).getByRole('link', { name: /Preferences/ })).not.toHaveAttribute('aria-current');
   });
 
   // Owner bug report E406: the shell decides its current section by the same
   // whole-segment, longest-match rule as the sidebar, so exactly one entry is
   // the page, on every spelling the router sends to it.
-  test('exactly one entry is the current page, Access grants and Access manager never both', () => {
+  test('exactly one entry is the current page, on every spelling the router sends to it', () => {
     session(ROOT, ['root'], allSurfaces(true));
     for (const [path, expected] of [
-      ['/settings/access-manager', 'Access manager'],
-      ['/settings/access', 'Access grants'],
-      ['/settings/access-manager/', 'Access manager'],
-      ['/settings/ACCESS', 'Access grants'],
+      ['/settings/agents', 'Agents and warrants'],
+      ['/settings/preferences', 'Preferences'],
+      ['/settings/agents/', 'Agents and warrants'],
+      ['/settings/AGENTS', 'Agents and warrants'],
+      ['/settings/plugins', 'Plugin settings'],
     ] as const) {
       renderShell(path);
       const links = within(nav()).getAllByRole('link');
@@ -136,46 +143,45 @@ describe('the Settings shell renders the information architecture', () => {
 
   test('every rendered entry has a routed page behind it', () => {
     session(ROOT, ['root'], allSurfaces(true));
-    renderShell('/settings/appearance');
-    expect(screen.getByText('Appearance content')).toBeInTheDocument();
+    renderShell('/settings/connections');
+    expect(screen.getByText('My connections content')).toBeInTheDocument();
   });
 });
 
 describe('the SETGOV visibility predicate decides each entry, and the server owns it', () => {
-  test('an Account the arm admits on Appearance SEES Appearance — the case the root gate got wrong', () => {
-    // The arm's answer for a non-root Account in a Group placed at
-    // Administrative `use`: it may READ the Appearance families, so the entry
-    // is its to see. `scopes` holds no `root` — under the previous shell this
-    // Account was shown the Access manager and nothing else.
-    session(ACCOUNT, ['tasks:read'], withVisibility(allSurfaces(false), {
-      'settings.preferences': true,
-      'settings.access-manager': true,
-      'settings.appearance': true,
-    }));
-    renderShell('/settings/appearance');
-
-    expect(within(nav()).getByRole('link', { name: /Appearance/ })).toBeInTheDocument();
-    expect(within(nav()).getByRole('heading', { level: 2, name: 'Deployment' })).toBeInTheDocument();
+  // The Appearance case this block used to open with (an Account the arm
+  // admits on Appearance SEES it, the case the root gate got wrong) moved with
+  // the page to the Administration area (card 94e78d19, slice ADM-S2) and is
+  // pinned there (`AdminMovedPagesS2.test.tsx`).
+  test('the moved pages are not Settings entries, whatever the board answers for them', () => {
+    session(ROOT, ['root'], [
+      ...allSurfaces(true),
+      { key: 'settings.access-grants', visible: true },
+      { key: 'settings.identities', visible: true },
+      { key: 'settings.appearance', visible: true },
+    ]);
+    renderShell('/settings/agents');
+    for (const label of ['Appearance', 'Access grants', 'Identities', 'Services']) {
+      expect(navMentions(label), label).toBe(false);
+    }
+    expect(within(nav()).queryByRole('heading', { level: 2, name: 'Deployment' })).not.toBeInTheDocument();
   });
 
   test('a surface the arm conceals is NOT RENDERED — not a disabled control, not a label', () => {
     session(ACCOUNT, ['tasks:read'], withVisibility(allSurfaces(false), {
       'settings.preferences': true,
-      'settings.access-manager': true,
     }));
-    renderShell('/settings/access-manager');
+    renderShell('/settings/preferences');
 
     // Present.
-    expect(within(nav()).getByRole('link', { name: /Access manager/ })).toBeInTheDocument();
     expect(within(nav()).getByRole('link', { name: /Preferences/ })).toBeInTheDocument();
+    expect(within(nav()).getByRole('link', { name: /My connections/ })).toBeInTheDocument();
 
     // Absent — and absent in every form, which is the property. A `queryByRole`
     // on `link` alone would pass on a disabled <button> carrying the same word.
-    for (const label of ['Appearance', 'Access grants', 'Identities']) {
-      expect(navMentions(label)).toBe(false);
-    }
-    // The whole Deployment group goes with its only entry.
-    expect(within(nav()).queryByRole('heading', { level: 2, name: 'Deployment' })).not.toBeInTheDocument();
+    expect(navMentions('Agents and warrants')).toBe(false);
+    // The whole Access administration group goes with its only entry.
+    expect(within(nav()).queryByRole('heading', { level: 2, name: 'Access administration' })).not.toBeInTheDocument();
   });
 
   test('the shell does not second-guess the server: an entry marked visible is rendered', () => {
@@ -185,10 +191,10 @@ describe('the SETGOV visibility predicate decides each entry, and the server own
     // rather than applying a second, divergent rule of its own.
     session(ACCOUNT, ['tasks:read'], withVisibility(allSurfaces(false), {
       'settings.preferences': true,
-      'settings.access-grants': true,
+      'settings.access-manager': true,
     }));
-    renderShell('/settings/access');
-    expect(within(nav()).getByRole('link', { name: /Access grants/ })).toBeInTheDocument();
+    renderShell('/settings/agents');
+    expect(within(nav()).getByRole('link', { name: /Agents and warrants/ })).toBeInTheDocument();
   });
 
   test('My connections has no catalogue surface and belongs to every authenticated Account', () => {
@@ -201,9 +207,9 @@ describe('the SETGOV visibility predicate decides each entry, and the server own
 describe('a board that answers no settingsSurfaces degrades to the pre-SETGOV gate', () => {
   test('a non-root Account gets exactly the self-scope set it got before this card', () => {
     session(ACCOUNT, ['tasks:read'], null);
-    renderShell('/settings/access-manager');
+    renderShell('/settings/agents');
 
-    expect(within(nav()).getByRole('link', { name: /Access manager/ })).toBeInTheDocument();
+    expect(within(nav()).getByRole('link', { name: /Agents and warrants/ })).toBeInTheDocument();
     expect(within(nav()).getByRole('link', { name: /My connections/ })).toBeInTheDocument();
     expect(within(nav()).getByRole('link', { name: /Preferences/ })).toBeInTheDocument();
     for (const label of ['Appearance', 'Access grants', 'Identities']) {
@@ -223,10 +229,10 @@ describe('a board that answers no settingsSurfaces degrades to the pre-SETGOV ga
     // An answer that simply omits `settings.preferences`: not "invisible",
     // "unregistered". Preferences was reachable by every Account before this
     // card, so it stays reachable.
-    session(ACCOUNT, ['tasks:read'], [{ key: 'settings.appearance', visible: false }]);
+    session(ACCOUNT, ['tasks:read'], [{ key: 'settings.access-manager', visible: false }]);
     renderShell('/settings/preferences');
     expect(within(nav()).getByRole('link', { name: /Preferences/ })).toBeInTheDocument();
-    expect(navMentions('Appearance')).toBe(false);
+    expect(navMentions('Agents and warrants')).toBe(false);
   });
 });
 
@@ -235,14 +241,10 @@ describe('a concealed child is REFUSED, not rendered behind a hidden link', () =
   // direct visit to a concealed child still MOUNTED that page. The old suite
   // asserted only that the LABEL was absent, which the defect satisfied.
   test.each([
-    ['/settings/access', 'Access grants'],
-    ['/settings/principals', 'Identities'],
-    ['/settings/appearance', 'Appearance'],
+    ['/settings/agents', 'Agents and warrants'],
+    ['/settings/preferences', 'Preferences'],
   ])('a direct visit to %s renders a refusal, never %s content', (path, label) => {
-    session(ACCOUNT, ['tasks:read'], withVisibility(allSurfaces(false), {
-      'settings.preferences': true,
-      'settings.access-manager': true,
-    }));
+    session(ACCOUNT, ['tasks:read'], allSurfaces(false));
     renderShell(path);
     expect(screen.getByRole('alert')).toHaveTextContent('no access to that settings page');
     expect(screen.queryByText(`${label} content`)).not.toBeInTheDocument();
@@ -250,7 +252,7 @@ describe('a concealed child is REFUSED, not rendered behind a hidden link', () =
 
   test('the refusal names no surface — it cannot be used to probe for one', () => {
     session(ACCOUNT, ['tasks:read'], withVisibility(allSurfaces(false), { 'settings.preferences': true }));
-    renderShell('/settings/access');
+    renderShell('/settings/agents');
     const alert = screen.getByRole('alert');
     for (const entry of settingsNavEntries) {
       expect(alert.textContent).not.toContain(entry.label);
@@ -259,8 +261,8 @@ describe('a concealed child is REFUSED, not rendered behind a hidden link', () =
 
   test('the refusal is the SAME sentence whichever concealed child was asked for', () => {
     const texts: (string | null)[] = [];
-    for (const path of ['/settings/access', '/settings/principals', '/settings/appearance']) {
-      session(ACCOUNT, ['tasks:read'], withVisibility(allSurfaces(false), { 'settings.preferences': true }));
+    for (const path of ['/settings/agents', '/settings/preferences']) {
+      session(ACCOUNT, ['tasks:read'], allSurfaces(false));
       renderShell(path);
       texts.push(screen.getByRole('alert').textContent);
       cleanup();
@@ -270,11 +272,10 @@ describe('a concealed child is REFUSED, not rendered behind a hidden link', () =
 
   test('a child the session CAN see still renders, so the guard is not a blanket', () => {
     session(ACCOUNT, ['tasks:read'], withVisibility(allSurfaces(false), {
-      'settings.preferences': true,
       'settings.access-manager': true,
     }));
-    renderShell('/settings/access-manager');
-    expect(screen.getByText('Access manager content')).toBeInTheDocument();
+    renderShell('/settings/agents');
+    expect(screen.getByText('Agents and warrants content')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
@@ -375,7 +376,7 @@ describe('the /settings index and the refusal', () => {
           <Route path="/settings" element={<SettingsPage />}>
             <Route index element={<SettingsIndexRedirect />} />
             <Route path="connections" element={<div>My connections content</div>} />
-            <Route path="access-manager" element={<div>Access manager content</div>} />
+            <Route path="agents" element={<div>Agents and warrants content</div>} />
           </Route>
         </Routes>
       </MemoryRouter>,
@@ -407,9 +408,9 @@ describe('the /settings index and the refusal', () => {
 describe('failed or pending identity refresh does not expose a stale audience', () => {
   test.each(['failed', 'loading'])('%s wins over an old privileged answer before child mount', state => {
     useMyPrincipal.mockReturnValue({ me: ROOT, scopes: ['root'], settingsSurfaces: allSurfaces(true), loading: state === 'loading', failed: state === 'failed', reload: vi.fn() });
-    renderShell('/settings/access');
+    renderShell('/settings/agents');
     expect(screen.queryByRole('navigation', { name: 'Settings sections' })).not.toBeInTheDocument();
-    expect(screen.queryByText('Access grants content')).not.toBeInTheDocument();
+    expect(screen.queryByText('Agents and warrants content')).not.toBeInTheDocument();
     if (state === 'failed') expect(screen.getByRole('alert')).toHaveTextContent('Settings could not be loaded');
     else expect(screen.getByRole('status')).toHaveTextContent('Loading settings');
   });

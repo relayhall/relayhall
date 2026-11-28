@@ -43,7 +43,13 @@ controls=[
     {'name':'d19-draft-publish','selector':basic,'oracle':'draft409-to200',
      'mutate':lambda s:once(s,"if (row.status !== required) throw new BlueprintError(409, 'BLUEPRINT_VERSION_STATE', `Required version state: ${required}`);","if (row.status !== required && !(act === 'publish' && row.status === 'draft')) throw new BlueprintError(409, 'BLUEPRINT_VERSION_STATE', `Required version state: ${required}`);")},
     {'name':'d19-author-publish','selector':basic,'oracle':'author403-to200',
-     'mutate':lambda s:once(s,"if (act === 'publish' && row.author_principal_id === caller.actor.principalId) throw new BlueprintError(403, 'BLUEPRINT_SELF_REVIEW_REFUSED', 'Publication requires independent judgement');",'// mutation: publication author check removed')},
+     'mutate':lambda s:once(s,"""if (act === 'publish') {
+        const [authorRoot, callerRoot] = await Promise.all([
+          lineageAccount(row.author_principal_id, client),
+          lineageAccount(caller.actor.principalId, client),
+        ]);
+        if (authorRoot === callerRoot) throw new BlueprintError(403, 'BLUEPRINT_SELF_REVIEW_REFUSED', 'Publication requires independent judgement');
+      }""",'// mutation: publication author check removed')},
     {'name':'d19-review-edit','selector':basic,'oracle':'changed-review-content','mutate':review_edit},
     {'name':'d19-predecessor-status','selector':success,'oracle':'stored-predecessor-published',
      'mutate':lambda s:once(s,previous,"const previous = await client.query('SELECT version FROM blueprint_versions WHERE id=$1', [parent.published_version_id]);")},

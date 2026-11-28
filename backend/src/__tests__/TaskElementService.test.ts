@@ -108,6 +108,26 @@ describe('Task element operating contract', () => {
     }, actor)).rejects.toMatchObject({ code: 'INVALID_REFERENCE_KIND' });
   });
 
+  // Review brief 3.3: the automated Verifier supersedes a failing Report only
+  // through this recorded link, so its shape is refused before storage is read.
+  test.each([
+    ['a kind other than report', { kind: 'reference', targetId: '44444444-4444-4444-8444-444444444444', label: 'L',
+      metadata: { supersedesReportId: '55555555-5555-4555-8555-555555555555' } }],
+    ['no superseding targetId', { kind: 'report', targetUri: '/reports/x', label: 'L',
+      metadata: { supersedesReportId: '55555555-5555-4555-8555-555555555555' } }],
+    ['a superseded id that is not a UUID', { kind: 'report', targetId: '44444444-4444-4444-8444-444444444444', label: 'L',
+      metadata: { supersedesReportId: '55555555' } }],
+    ['a superseded id that is not a string', { kind: 'report', targetId: '44444444-4444-4444-8444-444444444444', label: 'L',
+      metadata: { supersedesReportId: ['55555555-5555-4555-8555-555555555555'] } }],
+    ['a Report superseding itself', { kind: 'report', targetId: '44444444-4444-4444-8444-444444444444', label: 'L',
+      metadata: { supersedesReportId: '44444444-4444-4444-8444-444444444444' } }],
+  ])('a supersession link with %s is refused by name before storage is read', async (_name, input) => {
+    await expect(service.createReference('task', { ...(input as any), dryRun: true }, actor))
+      .rejects.toMatchObject({ code: 'INVALID_SUPERSESSION_LINK' });
+    await expect(service.createReference('task', { ...(input as any) }, actor))
+      .rejects.toMatchObject({ code: 'INVALID_SUPERSESSION_LINK' });
+  });
+
   test('redaction is root-only even in dry-run', async () => {
     await expect(service.redact(
       'task', '22222222-2222-4222-8222-222222222222',

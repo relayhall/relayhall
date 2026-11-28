@@ -1,4 +1,5 @@
 import type { ProfileRule } from '../access/accessShared';
+import type { StepUpOffer } from '../../utils/approvalBatch';
 import { authenticatedFetch } from '../../utils/auth';
 import { createPolledResource, ReadFailure } from '../../utils/polledResource';
 
@@ -14,7 +15,8 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
  * and whether THIS session may (`decidable`). The page renders those fields;
  * it never works out authority for itself.
  */
-export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'collected' | 'lapsed';
+/** `fulfilled` (KA-4 part C): a request for a new source that a registration answered. */
+export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'collected' | 'lapsed' | 'fulfilled';
 
 /**
  * One requested row as the decider reads it (AZ-A9 clause 7; backend
@@ -74,6 +76,8 @@ export interface CredentialDecision {
   newScopes: string[];
   requestedTransport: string | null;
   approvedTransport: string | null;
+  effectiveTransport?: string | null;
+  scopeSource?: 'account-role' | 'credential';
   label: string | null;
   effectiveAfterIssue: string[];
   inertScopes: string[];
@@ -138,6 +142,8 @@ export interface ChangeRequestFields {
     requested: Record<string, unknown>;
     approved: Record<string, unknown> | null;
     diff: unknown;
+    /** A knowledge-source item only: what the drawer shows (public material, never a secret). */
+    facts?: Record<string, unknown>;
   };
   appliedAt: string | null;
   appliedEffect: Record<string, unknown> | null;
@@ -160,6 +166,43 @@ export interface RelationshipEdge {
 /** One changed field: its value before and after. */
 export interface FieldChange { field: string; before: unknown; after: unknown }
 
+/** A change request's lifetime (design sections 2.1 and 7.4). */
+export type ChangeLifetimeChoice = 'keep' | 'until-task' | 'until-date';
+export interface ChangeLifetimeValue { choice: ChangeLifetimeChoice; taskId?: string; phaseId?: string; revertAt?: string }
+/** What the server offers for one change: the admitted choices and the preselected one (the filed one, else the target's natural one). */
+export interface ChangeLifetimeOffer { options: ChangeLifetimeChoice[]; preselected: ChangeLifetimeChoice; filed: ChangeLifetimeValue | null }
+
+/** The words a lifetime choice is shown in. */
+export const CHANGE_LIFETIME_LABELS: Record<ChangeLifetimeChoice, string> = {
+  keep: 'Keep (until reversed)',
+  'until-date': 'Until a date',
+  'until-task': 'Until the related task ends',
+};
+
+/**
+ * The lifetime a decision sends (design section 5.4): nothing when the
+ * preselected choice is kept as filed; otherwise the chosen one. `revertInput`
+ * is a UTC datetime-local value, the date of until-date (required) or of
+ * until-task (optional) on a target without an expiry of its own. Null when the
+ * choice is not complete.
+ */
+export function changeLifetimeChoice(offer: ChangeLifetimeOffer, choice: ChangeLifetimeChoice, revertInput: string, now = Date.now()):
+  { send: ChangeLifetimeValue | undefined } | null {
+  if (!offer.options.includes(choice)) return null;
+  const dated = offer.options.includes('keep');
+  let revertAt: string | undefined;
+  if (dated && revertInput) {
+    const at = Date.parse(`${revertInput}Z`);
+    if (!Number.isFinite(at) || at <= now) return null;
+    revertAt = new Date(at).toISOString();
+  }
+  // The preselected choice kept as filed (its own date included) sends nothing.
+  if (choice === offer.preselected && !revertAt && (!offer.filed || offer.filed.choice === choice)
+    && (choice !== 'until-date' || !dated || Boolean(offer.filed?.revertAt))) return { send: undefined };
+  if (dated && choice === 'until-date' && !revertAt) return null;
+  return { send: { choice, ...(revertAt && choice !== 'keep' ? { revertAt } : {}) } };
+}
+
 export interface ApprovalItem {
   id: string;
   /**
@@ -180,6 +223,9 @@ export interface ApprovalItem {
     objectType: 'credential' | 'warrant' | 'grant';
     objectKindLabel: string;
     objectId: string;
+    before?: Record<string, unknown>;
+    requested?: Record<string, unknown>;
+    approved?: Record<string, unknown> | null;
     diff: Array<{ field: string; before: unknown; after: unknown }>;
     lifetime: { choice: 'keep' | 'until-task'; label: string; taskId: string | null; revertAt: string | null; revertedAt: string | null; due: boolean } | null;
   };
@@ -200,6 +246,8 @@ export interface ApprovalItem {
   deciders?: { rule: string; stepUp: boolean };
   /** Whether THIS session may decide it — the decide route's own rule, computed by the server. */
   decidable?: boolean;
+  /** W95 (E988): while a grace or batch switch is on, what the board offers for this pending item. */
+  stepUpOffer?: StepUpOffer;
   decideVia?: Record<string, string | null>;
   /** Kind `change` only: the typed target and its before/requested/approved change. */
   change?: ChangeRequestFields;
@@ -211,6 +259,20 @@ export interface ApprovalItem {
   view?: 'requester' | 'decider';
   /** Hub view, kind `change`: why THIS session does not decide an item it sees. */
   decisionRefusal?: { code: string; message: string } | null;
+  /** Hub view, kind `change` (design section 5.4): the lifetimes the decision may choose, the preselected one and the filed one. */
+  lifetime?: ChangeLifetimeOffer | null;
+  /** Hub view, a knowledge-source change: its approval carries a fingerprint confirmation, typed when it is your own Account's request. */
+  fingerprintConfirmation?: { required: true; typedRequired: boolean };
+  /**
+   * KA-3: a knowledge.source_configuration item's credential reference NAMES
+   * (before and after) and whether each resolves on the server now; for a
+   * decider's view only, never a value.
+   */
+  credentialReferences?: Array<{ side: 'before' | 'after'; name: string; resolves: boolean }>;
+  /** Hub view, kind `change`: the self-approval cases your administrator session lifts ('a': you, or your Connector/Agent, filed it). */
+  selfCases?: string[];
+  /** Hub view, a pending report.delete you decide (E767 amendment A1): approving would be refused because the Report is evidence on a Task you can read. */
+  reportDeleteEvidence?: { blocked: boolean };
   /** The skill-review adapter's items (kind `skill-publish`). */
   skill?: { id: string; name: string; version: number; description: string; provenance: string };
   /**
@@ -218,6 +280,39 @@ export interface ApprovalItem {
    * `native-review`): listed read-only, never decidable, decided by nobody on
    * the hub — the task's assigned verifier records the verdict on the task.
    */
+  /**
+   * A connector hold in force (kind `hold`; the Budgets design, owner ruling
+   * E492, section 3.2): the held Connector is the requester, and it is
+   * released here by a person with step-up when `decidable` says so. The
+   * reason is the holder's own short text: untrusted data.
+   */
+  connectorHold?: {
+    connectorId: string;
+    accountId: string;
+    holderKind: 'plugin' | 'account' | 'administrator' | string;
+    reasonCode: string;
+    reasonText: string;
+    agentsOnly: boolean;
+    expiresAt: string | null;
+  };
+  /**
+   * Lifecycle pin race design, slice S3 (kind `lifecycle-stale`; owner ruling E901,
+   * Q4 A): one standing-check owner item per knowledge source whose lifecycle
+   * snapshot has gone over 45 s without a good renewal.
+   */
+  lifecycleStale?: {
+    sourceId: string;
+    sourceSlug: string | null;
+    sourceName: string | null;
+    pinMode: 'state-digest' | 'revision' | string;
+    staleSinceAt: string;
+    lastGoodRenewalAt: string | null;
+    lastRefusalReason: string | null;
+    lastRefusalAt: string | null;
+    currentServiceState: string | null;
+    acceptedServiceStates: string[];
+    acceptedStateCount: number;
+  };
   verification?: {
     state: 'pending' | 'leased' | 'attested';
     serviceId: string;
@@ -259,10 +354,12 @@ const KIND_LABELS: Record<string, string> = {
   change: 'Change request',
   'skill-publish': 'Skill publish',
   'native-review': 'Verification request',
+  hold: 'Connector hold',
+  'lifecycle-stale': 'Lifecycle snapshot stale',
 };
 
 /** The kinds the hub can be filtered to (`?kind=`), in the order the page offers them. */
-export const HUB_KINDS = ['agent-mint', 'grant', 'credential', 'authority-edit', 'change', 'skill-publish', 'native-review'] as const;
+export const HUB_KINDS = ['agent-mint', 'grant', 'credential', 'authority-edit', 'change', 'skill-publish', 'native-review', 'hold', 'lifecycle-stale'] as const;
 
 /** A skill version waiting for review (the hub's read adapter, E44 Q2), never an Approval row. */
 export function isSkillPublish(approval: Pick<ApprovalItem, 'kind'>): boolean {
@@ -277,6 +374,16 @@ export function isSkillPublish(approval: Pick<ApprovalItem, 'kind'>): boolean {
  */
 export function waitingOnYou<T extends Pick<ApprovalItem, 'status' | 'decidable'>>(approvals: T[]): T[] {
   return approvals.filter((approval) => approval.status === 'pending' && approval.decidable !== false);
+}
+
+/** A connector hold in force (kind `hold`): released on the hub with step-up, never approved or denied. */
+export function isConnectorHold(approval: Pick<ApprovalItem, 'kind'>): boolean {
+  return approvalKind(approval) === 'hold';
+}
+
+/** A stale lifecycle snapshot standing check (kind `lifecycle-stale`, PIN S3): clears on host exporter renewal. */
+export function isLifecycleStale(approval: Pick<ApprovalItem, 'kind'>): boolean {
+  return approvalKind(approval) === 'lifecycle-stale';
 }
 
 /** A native verification request waiting on its verifier: listed, never decided on the hub. */

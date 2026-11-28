@@ -26,10 +26,23 @@
 // cannot prove contained REFUSES, loudly, per T2. Determinism beats
 // cleverness (the review M8 principle §6.3 applies to selection; the same
 // principle governs containment).
-import type { GrantVerb, GrantResourceType } from '../services/GrantService';
+import { GRANT_VERBS, type GrantVerb, type GrantResourceType } from '../services/GrantService';
+import { AUTHORIZATION_ACTIONS, grantAllows, type AuthorizationAction } from '../services/AuthorizationService';
 import { SELECTOR_FORMS, type ProfileRule, type SelectorForm } from '../services/AccessProfileService';
 
 /** One covering source: a wildcard/exact grant row or a profile/own rule. */
+export function actionsConferredBy(verbs: readonly GrantVerb[]): AuthorizationAction[] {
+  return AUTHORIZATION_ACTIONS.filter((action) => verbs.some((verb) => grantAllows(verb, action)));
+}
+
+export function withImpliedVerbs(sources: AuthoritySource[]): AuthoritySource[] {
+  return sources.map((source) => ({
+    ...source,
+    verbs: GRANT_VERBS.filter((requested) => actionsConferredBy([requested])
+      .every((action) => source.verbs.some((held) => grantAllows(held, action)))),
+  }));
+}
+
 export interface AuthoritySource {
   resourceType: GrantResourceType;
   /** 'wildcard' = a grants row with resource_id NULL (typed wildcard). */

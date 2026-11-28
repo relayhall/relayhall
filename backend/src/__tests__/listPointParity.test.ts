@@ -354,7 +354,7 @@ async function recordHistory(fixture: Fixture): Promise<void> {
 
 /** A Report, addressed the way the shared predicate reads one: `visibility`
  * and `author_principal_id` are the two columns `sqlResource('report')` names. */
-async function makeReport(label: string, visibility: 'private' | 'default'): Promise<string> {
+async function makeReport(label: string, visibility: 'private' | 'shared'): Promise<string> {
   const result = await pool.query(
     `INSERT INTO reports (title, content, author, author_actor_id, author_principal_id, visibility)
      VALUES ($1, $2, 'parity-suite', 'parity-suite', $3, $4) RETURNING id`,
@@ -834,35 +834,6 @@ describe('the board COUNT is narrowed, not just the page', () => {
  * surfaces, against the same outside anchor.
  */
 describe('the dashboard answers what the point route answers', () => {
-  it('GET /dashboard/activity discloses exactly the point-allowed set', async () => {
-    for (const who of [...CALLERS(), ROOT]) {
-      const allowed = await pointAllowed(who);
-      const answer = await call(who, 'GET', '/dashboard/activity?limit=100');
-      expect(answer.status).toBe(200);
-      expect(`${who.label}: ${disclosed(answer.json).join(',')}`)
-        .toBe(`${who.label}: ${idsOf(allowed).join(',')}`);
-    }
-  });
-
-  it('GET /dashboard/activity discloses no concealed TITLE', async () => {
-    // The ids are the assertion above. This one is about the field the report
-    // actually named: the feed carried `taskTitle`, and a narrowing that
-    // withheld the id while still rendering the title would pass the set
-    // assertion and leak exactly what the operator saw.
-    for (const who of CALLERS()) {
-      const readable = new Set(idsOf(await pointAllowed(who)));
-      const concealed = FIXTURES.filter((row) => !readable.has(row.id));
-      expect(concealed.length).toBeGreaterThan(0);
-      const answer = await call(who, 'GET', '/dashboard/activity?limit=100');
-      expect(answer.status).toBe(200);
-      const payload = JSON.stringify(answer.json);
-      for (const row of concealed) {
-        expect(`${who.label} leaked "${row.label}": ${payload.includes(`parity ${row.label}`)}`)
-          .toBe(`${who.label} leaked "${row.label}": false`);
-      }
-    }
-  });
-
   it('GET /dashboard/active discloses exactly the point-allowed in-progress set', async () => {
     for (const who of [...CALLERS(), ROOT]) {
       const allowed = (await pointAllowed(who)).filter((row) => row.status === 'in-progress');
@@ -931,8 +902,10 @@ describe('the dashboard answers what the point route answers', () => {
     for (const who of watched) before.set(who.label, await countOf(who));
 
     // One Report only its author may read, one every authenticated caller may.
+    // Migration 206 (amendment E1006, Part 2) stores a no-Project `default`
+    // Report as `private`; `shared` keeps it open to every signed-in caller.
     await makeReport(`private-${tag()}`, 'private');
-    await makeReport(`default-${tag()}`, 'default');
+    await makeReport(`shared-${tag()}`, 'shared');
 
     const expected: Record<string, number> = {
       [ROOT.label]: 2,
@@ -1307,7 +1280,7 @@ describe('relayhall_task_graph (MCP) conceals restricted Phases and private Repo
   /** A Report created through the production writer, so the Task link is the
    * one the route's linked-report read follows, then re-addressed to the
    * visibility the shared predicate reads (`sqlResource('report')`). */
-  const linkedReport = async (title: string, visibility: 'private' | 'default'): Promise<string> => {
+  const linkedReport = async (title: string, visibility: 'private' | 'shared'): Promise<string> => {
     const created = await call(ROOT, 'POST', '/reports', {
       title, content: `body of ${title}`, task_ids: [PHASED_TASK],
     });
@@ -1333,7 +1306,8 @@ describe('relayhall_task_graph (MCP) conceals restricted Phases and private Repo
     // by an explicit read grant on the Task — the fixture's ONE named cause.
     // The grant is on the Task row only; the Phase and the Reports carry none.
     await grantToChain(PHASED_TASK);
-    OPEN_REPORT = await linkedReport(OPEN_TITLE, 'default');
+    // Migration 206 (amendment E1006, Part 2): `default` is stored `private`; `shared` stays open.
+    OPEN_REPORT = await linkedReport(OPEN_TITLE, 'shared');
     PRIVATE_REPORT = await linkedReport(PRIVATE_TITLE, 'private');
   });
 
@@ -1930,5 +1904,150 @@ describe('a Task Brief shows its Phase only to a caller GET /phases/{id} answers
       expect(`${who.label} phase brief: ${phaseBrief.status}`).toBe(`${who.label} phase brief: 404`);
       expect(`${who.label} phase brief leaked: ${leaked(JSON.stringify(phaseBrief.json))}`).toBe(`${who.label} phase brief leaked: `);
     }
+  });
+});
+
+// ─────────────── the principal directory pages AFTER its filter ───────────────
+
+/**
+ * Card 419b1909 (subtask 2085330): `GET /principals` pages on the server. The
+ * outside anchor is the UNPAGED list the same caller receives, measured, never
+ * a predicate restated here: walking every page must yield exactly that list,
+ * in its order, and every page's `total` must equal its length. The hidden
+ * compatibility rows below exist in the table, so a count taken before the
+ * visibility filter would be larger than what the caller may list, and the
+ * equality would fail (the gate is not vacuous: root with includeHidden sees
+ * them, the restricted callers do not).
+ */
+describe('GET /principals pages after the visibility filter, and its total counts only what the caller may list', () => {
+  const HIDDEN: string[] = [];
+  const idsIn = (answer: Answer): string[] => (answer.json?.principals ?? []).map((row: any) => String(row.id));
+
+  async function walk(who: Caller, query: string, limit: number, by: 'cursor' | 'offset'): Promise<{ ids: string[]; totals: number[]; offsets: number[]; pages: any[] }> {
+    const ids: string[] = [];
+    const totals: number[] = [];
+    const offsets: number[] = [];
+    const pages: any[] = [];
+    let cursor: string | null = null;
+    for (let guard = 0; guard < 10_000; guard += 1) {
+      const position = by === 'cursor'
+        ? (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '')
+        : `&offset=${ids.length}`;
+      const answer = await call(who, 'GET', `/principals?${query}limit=${limit}${position}`);
+      expect(`${who.label} page: ${answer.status}`).toBe(`${who.label} page: 200`);
+      const page = answer.json.pagination;
+      pages.push(page);
+      totals.push(page.total);
+      offsets.push(page.offset);
+      ids.push(...idsIn(answer));
+      expect(page.returned).toBe(idsIn(answer).length);
+      expect(page.limit).toBe(limit);
+      if (!page.hasMore) {
+        expect(page.nextCursor).toBeNull();
+        return { ids, totals, offsets, pages };
+      }
+      expect(idsIn(answer).length).toBe(limit);
+      cursor = page.nextCursor;
+      expect(typeof cursor).toBe('string');
+    }
+    throw new Error('the principal page walk did not end');
+  }
+
+  beforeAll(async () => {
+    for (const flag of ['internal', 'hidden_until_configured']) {
+      const handle = `parity-hidden-${flag}-${tag()}`;
+      const inserted = await pool.query(
+        `INSERT INTO principals (kind, handle, display_name, status, role, purpose, metadata)
+         VALUES ('service', $1, $2, 'active', 'user', 'list parity hidden row', $3::jsonb) RETURNING id`,
+        [handle, `list parity ${handle}`, JSON.stringify({ [flag]: true })],
+      );
+      HIDDEN.push(String(inserted.rows[0].id));
+    }
+  });
+
+  it('the partition is real: root lists the hidden rows with includeHidden, the restricted callers never do (not vacuous)', async () => {
+    const all = await call(ROOT, 'GET', '/principals?includeHidden=true');
+    expect(all.status).toBe(200);
+    for (const id of HIDDEN) expect(idsIn(all)).toContain(id);
+    for (const who of CALLERS()) {
+      const listed = await call(who, 'GET', '/principals');
+      expect(`${who.label} list: ${listed.status}`).toBe(`${who.label} list: 200`);
+      expect(listed.json.pagination).toBeUndefined();
+      expect(idsIn(listed).filter((id) => HIDDEN.includes(id))).toEqual([]);
+      expect(idsIn(listed).length).toBeGreaterThan(2);
+      expect(idsIn(listed).length).toBeLessThan(idsIn(all).length);
+    }
+  });
+
+  it('every page of a restricted caller walks to exactly its unpaged list, and every total equals that list (cursor and offset)', async () => {
+    for (const who of CALLERS()) {
+      const expected = idsIn(await call(who, 'GET', '/principals'));
+      for (const by of ['cursor', 'offset'] as const) {
+        const walked = await walk(who, '', 2, by);
+        expect({ who: who.label, by, ids: walked.ids }).toEqual({ who: who.label, by, ids: expected });
+        expect(new Set(walked.totals)).toEqual(new Set([expected.length]));
+        expect(walked.offsets).toEqual(walked.offsets.map((_, index) => index * 2));
+        expect(walked.ids.filter((id) => HIDDEN.includes(id))).toEqual([]);
+        expect(walked.pages.every((page) => page.sort === 'kind')).toBe(true);
+      }
+    }
+  });
+
+  it('root with includeHidden pages the larger set, and its total is that set', async () => {
+    const expected = idsIn(await call(ROOT, 'GET', '/principals?includeHidden=true'));
+    const walked = await walk(ROOT, 'includeHidden=true&', 3, 'cursor');
+    expect(walked.ids).toEqual(expected);
+    expect(new Set(walked.totals)).toEqual(new Set([expected.length]));
+    for (const id of HIDDEN) expect(walked.ids).toContain(id);
+    const restricted = await call(SESSION_USER, 'GET', '/principals?limit=1');
+    expect(restricted.json.pagination.total).toBeLessThanOrEqual(expected.length - HIDDEN.length);
+  });
+
+  it('a caller without management authority asking for hidden rows is refused before any count', async () => {
+    const refused = await call(SESSION_USER, 'GET', '/principals?includeHidden=true&limit=1');
+    expect(refused.status).toBe(403);
+    expect(refused.json?.pagination).toBeUndefined();
+    expect(refused.json?.principals).toBeUndefined();
+  });
+
+  it('kind=group pages exactly the unpaged kind=group list, and the default never lists a Group', async () => {
+    const groups = idsIn(await call(ROOT, 'GET', '/principals?kind=group'));
+    const paged = await walk(ROOT, 'kind=group&', 2, 'cursor');
+    expect(paged.ids).toEqual(groups);
+    const kinds = await call(ROOT, 'GET', '/principals?limit=200');
+    expect((kinds.json.principals as any[]).some((row) => row.kind === 'group')).toBe(false);
+  });
+
+  it.each([
+    ['limit=0', 'limit'], ['limit=201', 'limit'], ['limit=two', 'limit'], ['limit=1&limit=2', 'limit'],
+    ['offset=-1', 'offset'], ['cursor=not-a-cursor', 'cursor'], ['cursor=pc1.e30', 'cursor'],
+    ['cursor=gc1.e30', 'cursor'],
+  ])('GET /principals?%s is refused 400 INVALID_QUERY_VALUE naming %s', async (query, field) => {
+    const answer = await call(CONNECTOR, 'GET', `/principals?${query}`);
+    expect([answer.status, answer.json?.code, answer.json?.details?.field]).toEqual([400, 'INVALID_QUERY_VALUE', field]);
+  });
+
+  it('a cursor together with an offset is refused', async () => {
+    const first = await call(CONNECTOR, 'GET', '/principals?limit=1');
+    const cursor = first.json.pagination.nextCursor;
+    const answer = await call(CONNECTOR, 'GET', `/principals?limit=1&offset=1&cursor=${encodeURIComponent(cursor)}`);
+    expect([answer.status, answer.json?.code]).toEqual([400, 'INVALID_QUERY_VALUE']);
+  });
+
+  it('relayhall_principal_list (MCP) answers the REST page and its total, and pages by the board cursor', async () => {
+    const { toolByName } = require('../mcp/registry');
+    const tool = toolByName('relayhall_principal_list');
+    const ctx = { authorization: CONNECTOR.headers.Authorization, toolName: 'relayhall_principal_list' };
+    const rest = await call(CONNECTOR, 'GET', '/principals?limit=2&offset=0');
+    const detailed = JSON.parse(await tool.handler({ response_format: 'detailed', limit: 2 }, ctx));
+    expect(detailed.pagination).toEqual(rest.json.pagination);
+    expect(detailed.principals.map((row: any) => row.id)).toEqual(idsIn(rest));
+    const next = JSON.parse(await tool.handler({ response_format: 'detailed', limit: 2, cursor: detailed.pagination.nextCursor }, ctx));
+    const restNext = await call(CONNECTOR, 'GET', `/principals?limit=2&cursor=${encodeURIComponent(rest.json.pagination.nextCursor)}`);
+    expect(next.principals.map((row: any) => row.id)).toEqual(idsIn(restNext));
+    expect(next.pagination.offset).toBe(2);
+    const concise: string = await tool.handler({ limit: 2 }, ctx);
+    expect(concise).toContain(`call again with cursor=${rest.json.pagination.nextCursor}`);
+    for (const id of HIDDEN) expect(concise.includes(id) || JSON.stringify(detailed).includes(id)).toBe(false);
   });
 });

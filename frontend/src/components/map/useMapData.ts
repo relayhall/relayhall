@@ -4,7 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useWebSocket } from '../../hooks/useWebSocket';
 import type { Task } from '../../types/task';
 import { fetchMapGraph, type MapGraphQuery, type MapGraphResponse } from './mapGraphApi';
-import { uniqueMapEdges, type MapGraph } from './mapGraphModel';
+import { uniqueMapEdges, type MapGraph, type MapTaskProgress } from './mapGraphModel';
+import { countSubtaskStatuses, subtasksDone } from '../tasks/SubtaskProgressBar';
 
 /**
  * The Map's data lifecycle (design 77950a97 §8): ONE read, WS patch-in-place,
@@ -59,11 +60,16 @@ export const DETAIL_MATRIX: Readonly<Record<DetailBand, {
  */
 
 
-/** Subtask counts in the shape the tile bar consumes; null when there is nothing to show. */
-function progressOf(subtasks: Task['subtasks']): { done: number; total: number } | null {
+/**
+ * Subtask counts in the shape the tile bar consumes, as the graph read sends
+ * them (done = completed or skipped, plus a count per state, E795); null when
+ * there is nothing to show.
+ */
+function progressOf(subtasks: Task['subtasks']): MapTaskProgress | null {
   const total = subtasks.length;
   if (total === 0) return null;
-  return { done: subtasks.filter(subtask => subtask.status === 'completed').length, total };
+  const byStatus = countSubtaskStatuses(subtasks);
+  return { done: subtasksDone(byStatus), total, byStatus };
 }
 
 const PULSE_MS = 1400;

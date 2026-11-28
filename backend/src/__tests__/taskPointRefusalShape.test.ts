@@ -305,6 +305,38 @@ describe('the census', () => {
   });
 });
 
+/**
+ * A refusal may echo the id the CALLER put in the path (the filing hint's `file.targetId`). That value
+ * is the caller's own, so it is the one field replaced by a placeholder before a hidden answer and an
+ * absent one are compared. Nothing else is replaced; any other occurrence of the id is a leak.
+ */
+export const REQUESTED_ID = '<the id in the path>';
+export function maskRequestedId(json: any, requestedId: string): { masked: any; echoLeaks: string[] } {
+  const echoLeaks: string[] = [];
+  const masked = json === null || json === undefined ? json : JSON.parse(JSON.stringify(json));
+  if (masked && typeof masked === 'object' && masked.file && typeof masked.file === 'object' && 'targetId' in masked.file) {
+    if (masked.file.targetId === requestedId) masked.file.targetId = REQUESTED_ID;
+    else echoLeaks.push(`file.targetId is ${JSON.stringify(masked.file.targetId)}, not the id in the path`);
+  }
+  if (JSON.stringify(masked ?? null).includes(requestedId)) echoLeaks.push('the id in the path appears outside file.targetId');
+  return { masked, echoLeaks };
+}
+
+describe('the requested id is the only value a refusal may echo', () => {
+  const ID = '11111111-1111-4111-8111-111111111111';
+  it('masks file.targetId when it is the requested id and nothing else', () => {
+    const body = { standard: 'X', file: { targetType: 'task.access', targetId: ID, change: { a: 1 } } };
+    const { masked, echoLeaks } = maskRequestedId(body, ID);
+    expect(echoLeaks).toEqual([]);
+    expect(masked.file.targetId).toBe(REQUESTED_ID);
+    expect(masked.file.change).toEqual({ a: 1 });
+  });
+  it('reports any other id in file.targetId, and the id anywhere else', () => {
+    expect(maskRequestedId({ file: { targetId: 'another' } }, ID).echoLeaks).toHaveLength(1);
+    expect(maskRequestedId({ file: { targetId: ID }, detail: `task ${ID}` }, ID).echoLeaks).toHaveLength(1);
+  });
+});
+
 describe('every Task point route answers absent and unreadable identically', () => {
   it('the fixtures are what they claim to be (not vacuous)', async () => {
     const hiddenToConnector = await call(CONNECTOR, 'GET', `/tasks/${HIDDEN_TASK}`);
@@ -345,7 +377,12 @@ describe('every Task point route answers absent and unreadable identically', () 
       for (const route of routes) {
         const hidden = await call(who, route.method, concretePath(route.template, HIDDEN_TASK));
         const absent = await call(who, route.method, concretePath(route.template, ABSENT_TASK));
-        if (hidden.status !== absent.status || JSON.stringify(hidden.json) !== JSON.stringify(absent.json)) {
+        const hiddenMasked = maskRequestedId(hidden.json, HIDDEN_TASK);
+        const absentMasked = maskRequestedId(absent.json, ABSENT_TASK);
+        for (const leak of [...hiddenMasked.echoLeaks, ...absentMasked.echoLeaks]) {
+          mismatches.push(`${route.method} ${route.template} [${route.action}]: ${leak}`);
+        }
+        if (hidden.status !== absent.status || JSON.stringify(hiddenMasked.masked) !== JSON.stringify(absentMasked.masked)) {
           mismatches.push(
             `${route.method} ${route.template} [${route.action}]: hidden ${hidden.status} `
             + `${JSON.stringify(hidden.json)} vs absent ${absent.status} ${JSON.stringify(absent.json)}`,

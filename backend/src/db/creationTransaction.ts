@@ -24,10 +24,11 @@ export async function runCreationTransaction<T>(pool: Pool, actor: TaskActor,
   const transaction: CreationTransaction = { client, actor, source, afterCommit: effect => effects.push(effect) };
   let value: T;
   try {
-    // Whole-plan callers retain their original repeatable-read snapshot.
-    // Standalone Report creation explicitly uses current reads under ordered
-    // principal row locks, then revalidates its authenticated chain/credential.
-    // This avoids treating asynchronous last-seen telemetry as a policy change.
+    // Blueprint setup retains its repeatable-read snapshot. Standalone Report
+    // creation, Project creation with an owner Group and Blueprint instantiation
+    // explicitly use current reads under ordered principal row locks, then
+    // revalidate the authenticated chain/credential. This avoids treating
+    // asynchronous last-seen telemetry as a policy change.
     await client.query(options.isolation === 'read-committed'
       ? 'BEGIN ISOLATION LEVEL READ COMMITTED' : 'BEGIN ISOLATION LEVEL REPEATABLE READ');
     await client.query("SET LOCAL statement_timeout = '15s'");

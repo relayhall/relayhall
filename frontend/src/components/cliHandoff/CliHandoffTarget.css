@@ -1,0 +1,103 @@
+/* The CLI hand-off page's target renderers (slice CS-3). Semantic tokens only. */
+
+.cho-heading {
+  margin: var(--space-5) 0 var(--space-2);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+}
+
+.cho-subheading {
+  margin: var(--space-3) 0 var(--space-1);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+}
+
+.cho-detail {
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.cho-untrusted {
+  margin: var(--space-2) 0;
+  padding: var(--space-3);
+  border: 1px dashed var(--border-default);
+  border-radius: var(--radius-md);
+}
+
+.cho-untrusted-label {
+  margin: 0 0 var(--space-1);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.cho-untrusted-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cho-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cho-chip {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.cho-table {
+  width: 100%;
+  margin: var(--space-3) 0;
+  border-collapse: collapse;
+}
+
+.cho-table th,
+.cho-table td {
+  padding: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.cho-caption {
+  color: var(--text-secondary);
+  text-align: left;
+}
+
+.cho-fingerprint {
+  font-size: var(--text-xs);
+}
+
+.cho-mono {
+  font-family: var(--font-mono);
+}
+
+.cho-confirm {
+  margin: var(--space-4) 0 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+
+.cho-confirm-legend {
+  padding: 0 var(--space-1);
+  font-weight: var(--font-semibold);
+}
+
+.cho-confirm-tick {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+}

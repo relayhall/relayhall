@@ -29,6 +29,7 @@
 import { pool } from '../db/connection';
 import { ProfileRule, validateRules } from './AccessProfileService';
 import { isScope } from '../utils/scopeMap';
+import { delegableScopes, scopesForRole } from '../utils/identityScopes';
 
 export class DelegationEvaluatorError extends Error {
   constructor(message: string) {
@@ -55,8 +56,11 @@ export interface ChainLink {
   boundTaskRole?: 'implementer' | 'verifier' | 'shepherd' | null;
   legacyIdentity: boolean;
   ownExpression: OwnExpression | null;
+  storedOwnExpression?: OwnExpression | null;
   liveCredentialCount: number;
   ownerControlAccountId?: string | null;
+  hasOauthCredential?: boolean;
+  hasLiveOauthMainTransition?: boolean;
 }
 
 export interface DelegationChain {
@@ -124,6 +128,7 @@ export function parseOwnExpression(raw: unknown): OwnExpression | null {
 }
 
 function mapLink(row: any): ChainLink {
+  const parsedOwn = parseOwnExpression(row.own_expression);
   return {
     principalId: String(row.id),
     kind: row.kind,
@@ -133,10 +138,113 @@ function mapLink(row: any): ChainLink {
     boundTaskId: row.bound_task_id ? String(row.bound_task_id) : null,
     boundTaskRole: row.bound_task_role ?? null,
     legacyIdentity: Boolean(row.legacy_identity),
-    ownExpression: parseOwnExpression(row.own_expression),
+    ownExpression: parsedOwn,
+    storedOwnExpression: parsedOwn,
     ownerControlAccountId: row.owner_control_account_id ?? null,
     liveCredentialCount: Number(row.live_credential_count ?? 0),
+    ...(row.has_oauth_credential ? { hasOauthCredential: true } : {}),
+    ...(row.has_live_oauth_main_transition ? { hasLiveOauthMainTransition: true } : {}),
   };
+}
+
+// The switch reader lives in a dependency-free module so server.ts can read
+// and validate it at boot without loading the evaluator (review 4.9).
+export {
+  type MainDerivationSwitchState,
+  readMainDerivationSwitch,
+  isMainDerivationEnabled,
+  readMainDerivationSwitchAtBoot,
+  assertMainDerivationSwitchExpected,
+} from '../utils/mainDerivationSwitch';
+import { isMainDerivationEnabled } from '../utils/mainDerivationSwitch';
+
+/**
+ * The ONE SQL definition of a Connector's two OAuth facts, shared by the
+ * resolver (resolveChain) and every reader that builds a chain itself (My
+ * connections), so they cannot disagree. `alias` is the principals row alias.
+ */
+export function oauthChainFlagsSql(alias: string): string {
+  if (!/^[a-z_][a-z0-9_]*$/.test(alias)) throw new Error('oauthChainFlagsSql: bad alias');
+  return `(
+         SELECT EXISTS (
+           SELECT 1 FROM principal_credentials oc
+            WHERE oc.principal_id = ${alias}.id
+              AND oc.metadata ->> 'issued_by' = 'oauth'
+         ) OR (${alias}.source_tag LIKE 'oauth:%')
+       ) AS has_oauth_credential, (
+         SELECT EXISTS (
+           SELECT 1 FROM oauth_main_transitions omt
+            WHERE omt.connector_principal_id = ${alias}.id
+              AND omt.account_principal_id = ${alias}.parent_principal_id
+              AND omt.withdrawn_at IS NULL
+         )
+       ) AS has_live_oauth_main_transition`;
+}
+
+
+export function isAppointedMainConnector(chain: Pick<DelegationChain, 'links'>): boolean {
+  const { links } = chain;
+  if (links.length !== 2 || links.some(link => link.status !== 'active' || link.legacyIdentity)) return false;
+  const [acting, parent] = links;
+  if (acting.kind !== 'service' || acting.boundTaskId
+    || parent.kind !== 'human' || parent.parentPrincipalId
+    || acting.parentPrincipalId !== parent.principalId
+    || acting.ownerControlAccountId !== parent.principalId) return false;
+  return true;
+}
+
+export function isOauthMainTransitionBypassActive(
+  link: ChainLink,
+  links?: readonly ChainLink[],
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!isMainDerivationEnabled(env) || link.hasLiveOauthMainTransition !== true) return false;
+  if (!link.parentPrincipalId || link.ownerControlAccountId !== link.parentPrincipalId) return false;
+  if (link.status !== 'active' || link.legacyIdentity || link.boundTaskId) return false;
+  const parent = links?.find((candidate) => candidate.principalId === link.parentPrincipalId);
+  if (parent) {
+    return isAppointedMainConnector({ links: [link, parent] });
+  }
+  return true;
+}
+
+export interface CredentialScopesInput {
+  scopes?: unknown;
+  narrowedScopes?: unknown;
+  narrowed_scopes?: unknown;
+  metadata?: unknown;
+}
+
+export interface ScopesInForceResult {
+  scopes: string[];
+  source: 'account-role' | 'credential';
+  narrowed: string[];
+}
+
+function parseScopeList(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.filter((s): s is string => typeof s === 'string');
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.filter((s): s is string => typeof s === 'string');
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function parseCredentialMetadata(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
+  return {};
 }
 
 export class DelegationService {
@@ -162,10 +270,11 @@ export class DelegationService {
        SELECT chain.*, (
          SELECT COUNT(*) FROM principal_credentials c
           WHERE c.principal_id = chain.id
+            AND c.credential_type <> 'obo_token'
             AND c.revoked_at IS NULL
             AND (c.expires_at IS NULL OR c.expires_at > clock_timestamp())
             AND (c.grace_until IS NULL OR c.grace_until > clock_timestamp())
-       ) AS live_credential_count
+       ) AS live_credential_count, ${oauthChainFlagsSql('chain')}
        FROM chain ORDER BY depth ASC`,
       [principalId],
     );
@@ -176,6 +285,11 @@ export class DelegationService {
       throw new DelegationEvaluatorError('delegation chain exceeds the ratified depth (§5.1)');
     }
     const links = result.rows.map(mapLink);
+    for (const link of links) {
+      if (isOauthMainTransitionBypassActive(link, links)) {
+        link.ownExpression = { scopes: 'parent', objects: 'parent' };
+      }
+    }
     const top = links[links.length - 1];
     if (top.parentPrincipalId && !top.legacyIdentity) {
       throw new DelegationEvaluatorError('delegation chain does not terminate at an Account');
@@ -228,7 +342,10 @@ export class DelegationService {
           effective = new Set([...effective].filter((scope) => accountScopes.includes(scope)));
         }
       } else {
-        const own = link.ownExpression;
+        const baseOwn = link.storedOwnExpression !== undefined ? link.storedOwnExpression : link.ownExpression;
+        const own = isOauthMainTransitionBypassActive(link, chain.links)
+          ? { scopes: 'parent' as const, objects: 'parent' as const }
+          : baseOwn;
         if (!own) {
           // Inheritance is never implicit (AZ-24): no expression, no authority.
           return [];
@@ -239,6 +356,61 @@ export class DelegationService {
       }
     }
     return [...effective];
+  }
+
+  /**
+   * Single authority scope resolver for any bearer credential (§2, §3.1,
+   * E689, E691, E696, E697, E698, E701, E704, E713).
+   */
+  scopesInForce(
+    chain: DelegationChain,
+    credential: CredentialScopesInput | readonly string[] | null | undefined,
+    accountRole?: string | null,
+  ): ScopesInForceResult {
+    const stored = parseScopeList(
+      Array.isArray(credential) ? credential : (credential as CredentialScopesInput | null | undefined)?.scopes,
+    );
+    const narrowed = parseScopeList(
+      Array.isArray(credential)
+        ? []
+        : ((credential as CredentialScopesInput | null | undefined)?.narrowedScopes ??
+           (credential as CredentialScopesInput | null | undefined)?.narrowed_scopes),
+    );
+    const metadata = Array.isArray(credential)
+      ? {}
+      : parseCredentialMetadata((credential as CredentialScopesInput | null | undefined)?.metadata);
+    const resolvedAccountRole =
+      accountRole !== undefined ? accountRole : (chain.links[chain.links.length - 1]?.role ?? null);
+    const accountScopes = scopesForRole(resolvedAccountRole);
+    const appointed = isAppointedMainConnector(chain);
+    const acting = chain.links[0];
+    // Review 4.8: the live receipt table is the ONE source of a transition
+    // (the chain's EXISTS); no credential-metadata flag stands in for it.
+    const hasLiveTransition = acting?.hasLiveOauthMainTransition === true;
+    const hasUntransitionedOauth =
+      !hasLiveTransition &&
+      (metadata.issued_by === 'oauth' || Boolean(acting?.hasOauthCredential));
+    const holdsWrite = stored.includes('holds:write');
+    const deriving =
+      appointed &&
+      isMainDerivationEnabled() &&
+      !holdsWrite &&
+      !hasUntransitionedOauth;
+    const narrowedSet = new Set(narrowed);
+    if (deriving) {
+      const base = delegableScopes(accountScopes).filter((s) => !narrowedSet.has(s));
+      return {
+        scopes: this.effectiveScopes(chain, base, accountScopes),
+        source: 'account-role',
+        narrowed,
+      };
+    }
+    const storedMinusNarrowed = stored.filter((s) => !narrowedSet.has(s));
+    return {
+      scopes: this.effectiveScopes(chain, storedMinusNarrowed, accountScopes),
+      source: 'credential',
+      narrowed,
+    };
   }
 }
 

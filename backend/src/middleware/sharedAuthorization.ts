@@ -11,16 +11,27 @@ import type { AuthorizationResource } from '../services/AuthorizationService';
 import { normalizePathForScope, requiredScopeFor, ROOT_SCOPE, scopesNamedByDenial } from '../utils/scopeMap';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import { sendApiError } from '../utils/apiErrors';
-import { logCaughtFailure } from '../utils/secretSafeLog';
+import { installHumanActRefusalInterceptor } from '../utils/humanActs';
+import { isBearerCredentialKind, isLoginSessionKind } from '../utils/administratorSession';
+import { objectRoleService } from '../services/ObjectRoleService';
+import { serviceRegistry } from '../services/ServiceRegistry';
+import { logCaughtFailure, logCaughtWarning } from '../utils/secretSafeLog';
 import { accessSurfaceService, type AccessLevel } from '../services/AccessSurfaceService';
 import { auditService } from '../services/AuditService';
 import { auditActorFromRequest } from '../utils/auditActor';
 import { attachSkillRefusalAudit } from '../utils/skillRefusalAudit';
 import { isTaskCompletionPatch } from '../utils/taskLifecycle';
+import { isSupersessionLinkBody } from '../utils/reportSupersession';
 import { projectOwnershipService } from '../services/ProjectOwnershipService';
 import { isFullUuid, refuseMalformedPathId } from './validate';
 import { charterService } from '../services/CharterService';
 import { verifierTaskActAllowed } from '../services/ExplicitTaskActionCaps';
+import {
+  actingIsAgent, connectorHoldService, heldConnectorOf, holdMessage, holdsApplying, releaseRouteOf, type HoldRow,
+} from '../services/ConnectorHoldService';
+import { connectorHoldRefuses, isRunStart } from '../utils/connectorHoldClassifier';
+import { gatewayClearanceRefusedBody } from '../services/gateway/GatewaySecurity';
+import { isValidSubtaskId } from '../utils/taskIds';
 
 /** Audit only the named Charter approval refusal, without changing any gate
  * or resolving concealed Charter content. Request attribution is trusted. */
@@ -55,16 +66,20 @@ async function phaseReadableThroughProject(actor: AuthorizationActor, phaseId: s
 }
 
 export function actorFromRequest(req: AuthRequest): AuthorizationActor {
+  const isGatewayObo = req.authMethod === 'gateway_obo';
   return {
     principalId: req.principal?.id ?? null,
     handle: req.userId ?? '',
-    role: resolveActorRole({
-      handle: req.userId ?? '',
-      principalRole: req.principal?.role,
-      sessionRole: req.sessionRole,
-    }),
+    role: isGatewayObo
+      ? 'agent'
+      : resolveActorRole({
+          handle: req.userId ?? '',
+          principalRole: req.principal?.role,
+          sessionRole: req.sessionRole,
+        }),
     scopes: req.scopes ?? null,
     authenticated: Boolean(req.userId),
+    ...(isGatewayObo ? { suppressAdministratorArm: true } : {}),
     // AZ-S3: the middleware-resolved delegation chain rides into every
     // authorization decision so the SQL chain intersection is live.
     delegation: req.delegationLinks && req.delegationLinks.length > 1
@@ -94,7 +109,107 @@ const NON_OBJECT_SEGMENTS = new Set([
   'ids', 'bulk-archive',
   // Candidate A3 scale-read collection routes (design 986be411 §5).
   'aggregates', 'graph', 'activity',
+  // Task-activity contract v2 (card 62fc7bef): a collection read beside
+  // /activity; without this the classifier synthesizes a Task id 'agent-writes'.
+  'agent-writes',
+  // Telemetry design v3 section 4.3 (E961): the session-activity collection
+  // read beside /activity and /agent-writes.
+  'session-activity',
+  // PAK-R1 admin-only Reports access dry-run collection endpoints.
+  'access-dry-run', 'access-preview',
 ]);
+
+const GATEWAY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isGatewayUuidSegment(seg: string | undefined): boolean {
+  if (!seg) return false;
+  return GATEWAY_UUID_RE.test(seg) && !NON_OBJECT_SEGMENTS.has(seg.toLowerCase());
+}
+
+/**
+ * Exact 30 REST OBO doors (F8 §2.7.3: 24 read + 6 write).
+ */
+export function isGatewayOboRestPathAllowed(method: string, mountedPath: string): boolean {
+  const upper = method.toUpperCase();
+  const clean = normalizePathForScope(mountedPath).replace(/\/+$/, '') || '/';
+  const rawParts = clean === '/' ? [] : clean.slice(1).split('/');
+  const parts: string[] = [];
+  for (const part of rawParts) {
+    try {
+      parts.push(decodeURIComponent(part));
+    } catch {
+      return false;
+    }
+  }
+  const [p0, p1, p2, p3, p4, p5] = parts;
+  if (upper === 'GET') {
+    if (parts.length === 1) {
+      return p0 === 'projects' || p0 === 'phases' || p0 === 'tasks' || p0 === 'reports'
+        || p0 === 'knowledge-sources' || p0 === 'knowledge-contents' || p0 === 'knowledge-notes';
+    }
+    if (parts.length === 2) {
+      if (p0 === 'principals' && p1 === 'me') return true;
+      if (p0 === 'tasks' && p1 === 'graph') return true;
+      if ((p0 === 'projects' || p0 === 'phases' || p0 === 'tasks' || p0 === 'reports') && isGatewayUuidSegment(p1)) return true;
+      return false;
+    }
+    if (parts.length === 3) {
+      if (p0 === 'principals' && p1 === 'me' && p2 === 'effective-access') return true;
+      if (p0 === 'notifications' && p1 === 'actions' && p2 === 'owner') return true;
+      if (p0 === 'projects' && isGatewayUuidSegment(p1) && (p2 === 'context' || p2 === 'resources')) return true;
+      if (p0 === 'tasks' && isGatewayUuidSegment(p1) && (p2 === 'timeline' || p2 === 'stream' || p2 === 'reports' || p2 === 'references')) return true;
+      return false;
+    }
+    if (parts.length === 4) {
+      if (p0 === 'projects' && isGatewayUuidSegment(p1) && p2 === 'resources' && isGatewayUuidSegment(p3)) return true;
+      if (p0 === 'tasks' && isGatewayUuidSegment(p1) && p2 === 'reports' && isGatewayUuidSegment(p3)) return true;
+      return false;
+    }
+    return false;
+  }
+  if (upper === 'POST') {
+    if (parts.length === 1 && (p0 === 'knowledge-queries' || p0 === 'reports')) return true;
+    if (parts.length === 3 && p0 === 'tasks' && isGatewayUuidSegment(p1) && (p2 === 'stream' || p2 === 'reports')) return true;
+    return false;
+  }
+  if (upper === 'PATCH') {
+    if (parts.length === 2 && p0 === 'reports' && isGatewayUuidSegment(p1)) return true;
+    if (parts.length === 6 && p0 === 'tasks' && isGatewayUuidSegment(p1) && p2 === 'subtasks' && p3 === 'by-id'
+      && isValidSubtaskId(p4) && (p5 === 'text' || p5 === 'status')) return true;
+    return false;
+  }
+  return false;
+}
+
+function installGatewayOboRefusalInterceptor(res: Response): void {
+  const marker = '__gatewayOboRefusalInstalled';
+  if ((res as any)[marker]) return;
+  (res as any)[marker] = true;
+  const origJson = res.json.bind(res);
+  res.json = function gatewayOboJson(body: any): Response {
+    const status = res.statusCode || 200;
+    const isTaskReportRouteRequired = Boolean(body && typeof body === 'object' && body.code === 'TASK_REPORT_ROUTE_REQUIRED');
+    if (status === 403 || status === 404 || isTaskReportRouteRequired) {
+      res.status(403);
+      return origJson(gatewayClearanceRefusedBody());
+    }
+    return origJson(body);
+  };
+}
+
+export function allowGatewayOboDoor(req: AuthRequest, res: Response, next: NextFunction): void {
+  if (req.authMethod !== 'gateway_obo') {
+    next();
+    return;
+  }
+  const mountedPath = `${req.baseUrl || ''}${req.path}`;
+  if (!isGatewayOboRestPathAllowed(req.method, mountedPath)) {
+    res.status(403).json(gatewayClearanceRefusedBody());
+    return;
+  }
+  installGatewayOboRefusalInterceptor(res);
+  next();
+}
 
 export interface PointAuthorizationTarget {
   alternativeAction?: 'shepherd';
@@ -103,11 +218,18 @@ export interface PointAuthorizationTarget {
   action: AuthorizationAction;
 }
 
+/**
+ * `queryable` is where the ONE SQL adapter below runs: omitted, the pool, as
+ * before. The Report collection reads pass their own executor, a read-only
+ * transaction with JIT off (row 2086773, `ReportVisibility.reportRead`); the
+ * statement is the same either way.
+ */
 export async function filterAuthorizedResources<T>(
   req: AuthRequest,
   action: AuthorizationAction,
   values: T[],
   resourceFor: (value: T) => AuthorizationResource,
+  queryable?: AuthorizationQueryable,
 ): Promise<T[]> {
   const actor = req.authorizationActor ?? actorFromRequest(req);
   const entries = values.map((value) => ({ value, resource: resourceFor(value) }));
@@ -130,7 +252,9 @@ export async function filterAuthorizedResources<T>(
   }
 
   await Promise.all([...pending.entries()].map(async ([type, ids]) => {
-    const authorized = await authorizationRepository.authorizedIds(actor, type, ids, action);
+    const authorized = queryable
+      ? await authorizationRepository.authorizedIds(actor, type, ids, action, queryable)
+      : await authorizationRepository.authorizedIds(actor, type, ids, action);
     for (const id of authorized) allowedKeys.add(`${type}:${id}`);
   }));
 
@@ -234,6 +358,28 @@ export function authorizedProjectTarget(req: AuthRequest): AuthorizedProjectTarg
 }
 
 /**
+ * PAK-R1 (Q14 ★A, §3.2): Filing a Report into a Project (POST /reports or
+ * PATCH /reports/:id changing project_id) requires Project WRITE on that
+ * Project, decided in the same transaction as the write. Unreadable,
+ * unwritable and absent Projects all resolve to null (404 PROJECT_NOT_FOUND).
+ */
+export function authorizedReportProjectTarget(req: AuthRequest): AuthorizedProjectTarget {
+  const actor = req.authorizationActor ?? actorFromRequest(req);
+  return async (nameOrId, queryable) => {
+    const found = await queryable.query(
+      'SELECT id::text AS id FROM projects WHERE id::text = $1 OR name = $1 ORDER BY id LIMIT 2',
+      [nameOrId],
+    );
+    if (found.rows.length !== 1) return null;
+    const projectId = String(found.rows[0].id);
+    const authorized = await authorizationRepository.authorizedIds(
+      actor, 'project', [projectId], 'write', queryable,
+    );
+    return authorized.has(projectId) ? projectId : null;
+  };
+}
+
+/**
  * The SAME decision `filterAuthorizedResources` makes row by row, in the form
  * a PAGINATED list query must carry in its own WHERE.
  *
@@ -311,8 +457,19 @@ export function pointAuthorizationTarget(method: string, mountedPath: string, bo
   if (upperMethod === 'GET') action = 'read';
   else if (upperMethod === 'DELETE') action = 'admin';
   else if (type === 'task' && upperMethod === 'PATCH' && segments.length === 2 && isTaskCompletionPatch(body)) action = 'verify';
+  // Review fix RF-2, owner ruling E762: recording a review-evidence
+  // supersession link (a Task Reference carrying metadata.supersedesReportId)
+  // is a VERIFY act, not a Task write: the Task's Verifier or the account
+  // owner/Main only. The handler repeats the exact rule under the write.
+  else if (type === 'task' && upperMethod === 'POST' && tail.length === 1 && tail[0] === 'references'
+    && isSupersessionLinkBody(body)) action = 'verify';
   else if (type === 'task' && tail[0] === 'native-reviews') action = 'read'; // Handler applies current Verifier/Shepherd and Service authority.
   else if (type === 'task' && tail[0] === 'native-executions') action = 'read'; // Handler checks current implementation owner/assignment or bounded Shepherd recovery.
+  // Card f3322b25 (E767, design section 2.7): the Report link door. One
+  // action cannot say "write or shepherd or verify", so the point stage asks
+  // `read` (an unreadable Task is concealed as not-found) and the handler
+  // decides link and unlink standing, as native-reviews does.
+  else if (type === 'task' && tail[0] === 'report-links') action = 'read';
   else if (tail.includes('prompt') || tail.includes('brief')) action = 'read';
   else if (type === 'task' && upperMethod === 'PUT' && tail.length === 1 && tail[0] === 'account-owner') action = 'admin';
   else if (type === 'project' && upperMethod === 'PUT'
@@ -328,6 +485,12 @@ export function pointAuthorizationTarget(method: string, mountedPath: string, bo
     && tail.length === 1 && tail[0] === 'default-verifier') action = 'write';
   else if (type === 'project' && upperMethod === 'POST'
     && tail.length === 2 && tail[0] === 'charter' && tail[1] === 'approve') action = 'write';
+  // Card c3853d59 (E832): the Phase reorder proves Project READ here, so an
+  // unreadable Project is concealed; the act's authority is the Phase write
+  // the handler checks on every Phase it moves (PhaseService.reorder), the
+  // same authority PATCH /phases/{id} asks of one Phase.
+  else if (type === 'project' && upperMethod === 'POST'
+    && tail.length === 2 && tail[0] === 'phases' && tail[1] === 'reorder') action = 'read';
   else if (routeWords.includes('reviewer') || tail.includes('approve') || tail.includes('reject')
     || type === 'task' && tail.length === 1 && tail[0] === 'success-criteria') action = 'verify';
   else if (tail.includes('roles')) action = 'shepherd';
@@ -566,26 +729,212 @@ async function refuseMalformedProjectId(
   return true;
 }
 
+/**
+ * THE CONNECTOR HOLD GATE (the Budgets design, owner ruling E492, section
+ * 3.1). A request is held when its chain carries a Connector link (`kind =
+ * 'service'` with a parent) and that Connector has a hold IN FORCE that
+ * applies to the acting link (every hold for an Agent; a hold that is not
+ * agents-only for the Connector's own token). Login sessions, an Account's own
+ * bearer, API keys and legacy identities carry no such link and are never
+ * held. What a held caller may still do is `connectorHoldRefuses`, the one
+ * classifier. The gate only ever REFUSES: it never grants or widens anything,
+ * and its answer names no object, so a concealed not-found stays concealed.
+ *
+ * The hold read is MEMOISED on the request (the four `/tasks` mounts run this
+ * middleware up to four times for one request and read it once). A failed read
+ * lets the request pass (C3, fail open) and is logged.
+ */
+const CONNECTOR_HOLD_MEMO = Symbol('connectorHoldMemo');
+type ConnectorHoldMemo = Promise<HoldRow[] | null>;
+
+/** The Connector this request could be held as: ONLY its delegation chain's Connector link, never the principal itself. */
+function connectorHoldSubjectOf(req: AuthRequest): string | null {
+  return heldConnectorOf(req.delegationLinks);
+}
+
+export function connectorHoldsFor(req: AuthRequest): ConnectorHoldMemo {
+  const holder = req as AuthRequest & { [CONNECTOR_HOLD_MEMO]?: ConnectorHoldMemo };
+  const memo = holder[CONNECTOR_HOLD_MEMO];
+  if (memo) return memo;
+  const connectorId = connectorHoldSubjectOf(req);
+  const read: ConnectorHoldMemo = connectorId
+    ? connectorHoldService.holdsInForceForConnector(connectorId).catch((err: unknown) => {
+      // A warning, not a refusal: the request passes, so no envelope carries an id.
+      logCaughtWarning('[Connector hold] hold read failed; the request passes (fail open)', err);
+      return null;
+    })
+    : Promise.resolve(null);
+  holder[CONNECTOR_HOLD_MEMO] = read;
+  return read;
+}
+
+async function refuseConnectorHold(req: AuthRequest, res: Response, mountedPath: string): Promise<boolean> {
+  const connectorId = connectorHoldSubjectOf(req);
+  if (!connectorId) return false;
+  if (!connectorHoldRefuses(req.method, normalizePathForScope(mountedPath), req.body)) return false;
+  const holds = await connectorHoldsFor(req);
+  if (!holds) return false;
+  // An agents-only hold applies to the Agents, and to the Connector's own mint
+  // or collect: the act that starts an unattended run (design 3.1, C12).
+  const path = normalizePathForScope(mountedPath);
+  const applying = holdsApplying(holds, actingIsAgent(req.delegationLinks) || isRunStart(req.method, path));
+  if (applying.length === 0) return false;
+  sendApiError(res, 423, 'USAGE_HOLD', holdMessage(applying), undefined, {
+    connectorId,
+    holds: applying.map((hold) => ({
+      id: hold.id, reasonCode: hold.reasonCode, reasonText: hold.reasonText, agentsOnly: hold.agentsOnly,
+      expiresAt: hold.expiresAt, releaseVia: releaseRouteOf(hold.id),
+    })),
+    releaseVia: releaseRouteOf(applying[0].id),
+  });
+  return true;
+}
+
+/** The Task success-criteria write: a verify act the account-control arm also admits. */
+function isCriteriaOwnerPath(target: PointAuthorizationTarget | null, mountedPath: string): boolean {
+  return target?.type === 'task' && target.action === 'verify'
+    && /^\/tasks\/[^/]+\/success-criteria\/?$/i.test(mountedPath);
+}
+
+/**
+ * The exact-resource account-control arm: an Account (or its Main) that
+ * controls the addressed Task, Project, Phase or Report holds its admin act
+ * (and the success-criteria verify act) although its scopes and role would not.
+ * It never adds estate-wide admin scopes. It reads only for a full-UUID
+ * identifier (card bc847bd0) and only for a caller whose credential carries
+ * the family's write scope. Throws when ownership cannot be read; each caller
+ * decides what that means (the middleware answers 503, a display hint denies).
+ */
+async function accountOwnedAdminArm(
+  req: AuthRequest, actor: AuthorizationActor, method: string, mountedPath: string, body: unknown,
+): Promise<boolean> {
+  const ownerTarget = pointAuthorizationTarget(method, mountedPath, body);
+  if (!ownerTarget || !(ownerTarget.action === 'admin' || isCriteriaOwnerPath(ownerTarget, mountedPath))) return false;
+  if (!req.principal?.id || !isFullUuid(ownerTarget.identifier)) return false;
+  if (!['task', 'project', 'phase', 'report'].includes(ownerTarget.type)) return false;
+  const family = ownerTarget.type as 'task' | 'project' | 'phase' | 'report';
+  const writeScope = ({ task: 'tasks:write', project: 'projects:write', phase: 'phases:write', report: 'reports:write' } as const)[family];
+  if (!authorizationService.authorizeRoute(actor, writeScope).allowed) return false;
+  const client = await pool.connect();
+  try {
+    return Boolean(await resourceAccountControl(client, family, ownerTarget.identifier, {
+      principalId: req.principal.id, handle: req.userId ?? '', authorization: actor,
+      authMethod: req.authMethod, credentialId: req.credentialId, sessionId: req.sessionId,
+    }));
+  } finally { client.release(); }
+}
+
+/**
+ * Card fce79f19 (B1.3, B1.4, V6): a direct Task/Phase Admin on a stored human
+ * login session may toggle restricted_access without global tasks:admin/phases:admin.
+ * Inherited Project/Phase roles and all non-session bearers stay excluded.
+ */
+async function objectRoleAccessToggleAdminArm(
+  req: AuthRequest, actor: AuthorizationActor, method: string, mountedPath: string, body: unknown,
+): Promise<boolean> {
+  const target = pointAuthorizationTarget(method, mountedPath, body);
+  if (!target || target.action !== 'admin' || (target.type !== 'task' && target.type !== 'phase')) return false;
+  if (!/^\/(?:tasks|phases)\/[^/]+\/access$/i.test(normalizePathForScope(mountedPath))) return false;
+  if (!isFullUuid(target.identifier) || !isLoginSessionKind(req.authMethod)) return false;
+  const writeScope = target.type === 'task' ? 'tasks:write' : 'phases:write';
+  if (!authorizationService.authorizeRoute(actor, writeScope).allowed) return false;
+  return objectRoleService.hasTierForPoint(req, target.type, target.identifier, 'admin', { suppressInheritedRoles: true });
+}
+
+export interface DisplayActDecision { allowed: boolean; reason: string | null }
+
+/**
+ * Card a5ff4546 (owner ruling E766): may THIS caller do ONE act on ONE route?
+ * A display hint for the dashboard, which shows a control only when the server
+ * says so. It asks the stages of `sharedAuthorizationMiddleware` below, in its
+ * order and through the same functions: the verifier-Agent cap, the
+ * account-control admin arm, the route ceiling and the point stage (with its
+ * concealment). It is NOT a gate and admits nothing: the act itself still goes
+ * through the middleware and its handler, which repeat every check and add the
+ * handler's own (a readable dependency target, cycle, self and duplicate
+ * rules). Two stages are not consulted and both can only HIDE a control the
+ * door would allow, never show one it refuses: the Access-surface arm (it
+ * substitutes only for the `root` sentinel on governable families) and the
+ * malformed-Project-id refusal (a Task route never reaches it). Any stage that
+ * cannot be evaluated denies.
+ *
+ * The Connector hold is deliberately NOT consulted. The hint is computed on a
+ * READ (GET /tasks/{id}), which the hold never refuses and so never reads the
+ * holds for (the hold's own contract: no hold read on an allowed route,
+ * connectorHoldsLive). Asking the hold here added one hold read to every Task
+ * read by a Connector chain. So a held Connector may be shown a control while
+ * it is held; the act itself still meets the gate and is answered 423
+ * USAGE_HOLD, which the dashboard shows in plain words. This is the one stage
+ * whose omission can SHOW a control the door refuses, and only while a hold
+ * stands (taskDependencyAccessParity pins both halves).
+ */
+export async function displayActDecision(
+  req: AuthRequest, method: string, mountedPath: string, body?: unknown,
+): Promise<DisplayActDecision> {
+  const deny = (reason: string): DisplayActDecision => ({ allowed: false, reason });
+  try {
+    const actor = actorFromRequest(req);
+    const required = requiredScopeFor(method, mountedPath);
+    const target = pointAuthorizationTarget(method, mountedPath, body);
+    // verifierTaskActAllowed admits every link that is not a verifier Agent,
+    // so this is the middleware's AZ-A10 11c cap without a second kind reader.
+    if (required === 'tasks:write' && !verifierTaskActAllowed(req.delegationLinks?.[0], target, { method, path: mountedPath })) return deny('VERIFIER_ACT_CAP');
+    const accountOwnedAdmin = await accountOwnedAdminArm(req, actor, method, mountedPath, body);
+    const objectRoleAdmin = !accountOwnedAdmin
+      ? await objectRoleAccessToggleAdminArm(req, actor, method, mountedPath, body)
+      : false;
+    if (!authorizationService.authorizeRoute(actor, required, mountedPath).allowed && !accountOwnedAdmin && !objectRoleAdmin) return deny('SCOPE_REQUIRED');
+    if (!target) return { allowed: true, reason: null };
+    let point = await authorizationRepository.authorizePoint(actor, target.type, target.identifier, target.action);
+    if ((accountOwnedAdmin || objectRoleAdmin) && (target.action === 'admin' || isCriteriaOwnerPath(target, mountedPath))) {
+      point = { ...point, allowed: true, concealed: false };
+    }
+    if (!point.allowed && target.alternativeAction) {
+      point = await authorizationRepository.authorizePoint(actor, target.type, target.identifier, target.alternativeAction);
+    }
+    if (!point.exists || point.concealed) return deny('RESOURCE_NOT_FOUND');
+    if (!point.allowed) return deny(`${target.type.toUpperCase()}_${target.action.toUpperCase()}_REQUIRED`);
+    return { allowed: true, reason: null };
+  } catch {
+    return deny('AUTHORIZATION_UNAVAILABLE');
+  }
+}
+
 export async function sharedAuthorizationMiddleware(
   req: AuthRequest,
   res: Response,
   next: NextFunction,
 ): Promise<void> {
+  installHumanActRefusalInterceptor(req, res);
   const mountedPath = `${req.baseUrl || ''}${req.path}`;
+  if (req.authMethod === 'gateway_obo') {
+    installGatewayOboRefusalInterceptor(res);
+    const normControl = normalizePathForScope(mountedPath).replace(/\/+$/, '') || '/';
+    const isSelfAccessCheck = req.method.toUpperCase() === 'POST' && normControl === '/gateway/access-check';
+    if (!isSelfAccessCheck && !isGatewayOboRestPathAllowed(req.method, mountedPath)) {
+      res.status(403).json(gatewayClearanceRefusedBody());
+      return;
+    }
+  }
   attachSkillRefusalAudit(req, res, normalizePathForScope(mountedPath));
   const required = requiredScopeFor(req.method, mountedPath);
   // AZ-A10 11c: a verifier Agent's tasks:write scope buys only its own
-  // verify act. Apply before the route ceiling and before any handler runs.
+  // verify act, and (E767) the Report link door's link and unlink on its
+  // bound Task. Apply before the route ceiling and before any handler runs.
   const actingLink = req.delegationLinks?.[0];
   if (required === 'tasks:write' && actingLink?.kind === 'agent'
     && actingLink.boundTaskRole === 'verifier') {
     const verdict = pointAuthorizationTarget(req.method, mountedPath, req.body);
-    if (!verifierTaskActAllowed(actingLink, verdict)) {
+    if (!verifierTaskActAllowed(actingLink, verdict, { method: req.method, path: mountedPath })) {
       sendApiError(res, 403, 'VERIFIER_ACT_CAP',
         'AZ-A10 clause 11c permits tasks:write only for the verify act on the bound task');
       return;
     }
   }
+  // Connector holds (owner ruling E492, Budgets design 3.1): a held Connector
+  // and its Agents stop starting or advancing work, over REST and MCP alike,
+  // before any handler.
+  if (await refuseConnectorHold(req, res, mountedPath)) return;
   const ownerChange = req.method.toUpperCase() === 'PUT'
     && /^\/projects\/[^/]+\/owner$/.test(normalizePathForScope(mountedPath));
   const actor = actorFromRequest(req);
@@ -615,25 +964,18 @@ export async function sharedAuthorizationMiddleware(
   // then (it threw 22P02 and answered 503 on every admin-action Task, Phase,
   // Report and Project route), and the request goes on to the route ceiling
   // and the point stage like any other.
-  const ownerTarget = pointAuthorizationTarget(req.method, mountedPath, req.body);
-  const criteriaOwnerPath = ownerTarget?.type === 'task' && ownerTarget.action === 'verify'
-    && /^\/tasks\/[^/]+\/success-criteria\/?$/i.test(mountedPath);
+  const criteriaOwnerPath = isCriteriaOwnerPath(pointAuthorizationTarget(req.method, mountedPath, req.body), mountedPath);
   let accountOwnedAdmin = false;
-  if ((ownerTarget?.action === 'admin' || criteriaOwnerPath) && ownerTarget && req.principal?.id && isFullUuid(ownerTarget.identifier)
-    && ['task','project','phase','report'].includes(ownerTarget.type)
-    && authorizationService.authorizeRoute(actor,
-      ({task:'tasks:write',project:'projects:write',phase:'phases:write',report:'reports:write'} as const)[ownerTarget.type as 'task'|'project'|'phase'|'report']).allowed) {
-    try {
-      const client = await pool.connect();
-      try { accountOwnedAdmin = Boolean(await resourceAccountControl(client,
-        ownerTarget.type as 'task'|'project'|'phase'|'report', ownerTarget.identifier, {
-          principalId: req.principal.id, handle: req.userId ?? '', authorization: actor,
-          authMethod: req.authMethod, credentialId: req.credentialId, sessionId: req.sessionId,
-        })); } finally { client.release(); }
-    } catch { sendApiError(res, 503, 'AUTHORIZATION_UNAVAILABLE', 'Ownership could not be evaluated'); return; }
+  let objectRoleAdmin = false;
+  try {
+    accountOwnedAdmin = await accountOwnedAdminArm(req, actor, req.method, mountedPath, req.body);
+    if (!accountOwnedAdmin) {
+      objectRoleAdmin = await objectRoleAccessToggleAdminArm(req, actor, req.method, mountedPath, req.body);
+    }
   }
-  const decision = authorizationService.authorizeRoute(actor, required);
-  if (!decision.allowed && !accountOwnedAdmin) {
+  catch { sendApiError(res, 503, 'AUTHORIZATION_UNAVAILABLE', 'Ownership could not be evaluated'); return; }
+  const decision = authorizationService.authorizeRoute(actor, required, mountedPath);
+  if (!decision.allowed && !accountOwnedAdmin && !objectRoleAdmin) {
     if (ownerChange) {
       try {
         const target = pointAuthorizationTarget(req.method, mountedPath, req.body)!;
@@ -651,6 +993,31 @@ export async function sharedAuthorizationMiddleware(
     // `root` sentinel on a governable surface's declared families.
     try {
       await auditCharterRefusal(req, mountedPath);
+      if (required === 'services:admin' && isBearerCredentialKind(req.authMethod)) {
+        const svcMatch = /^\/services\/([^/]+)(?:(\/retire)|\/descriptor\/versions\/(\d+)\/retire)?\/?$/i.exec(mountedPath);
+        if (svcMatch && (!svcMatch[3] || (Number(svcMatch[3]) >= 1 && Number(svcMatch[3]) <= 2147483647))) {
+          try {
+            const svc = await serviceRegistry.getByIdOrSlug(decodeURIComponent(svcMatch[1]));
+            if (svc) {
+              const isKs = await serviceRegistry.isKnowledgeSource(svc);
+              const op = req.method.toUpperCase() === 'DELETE'
+                ? 'delete'
+                : svcMatch[3]
+                  ? 'descriptor_retire'
+                  : 'retire';
+              (req as any).__humanActTargetId = svc.id;
+              (req as any).__humanActTargetType = isKs ? 'knowledge.source_retire' : 'service.lifecycle';
+              (req as any).__humanActChange = {
+                operation: op,
+                expectedRevision: svc.revision,
+                ...(svcMatch[3] ? { version: Number(svcMatch[3]) } : {}),
+              };
+            }
+          } catch {
+            // Fall back to default enrichment if DB is unavailable
+          }
+        }
+      }
       if (!await evaluateSurfaceStage(req, res, mountedPath, required, decision.denial)) return;
     } catch {
       sendApiError(res, 503, 'AUTHORIZATION_UNAVAILABLE', 'Authorization could not be evaluated');
@@ -705,7 +1072,7 @@ export async function sharedAuthorizationMiddleware(
       target.identifier,
       target.action,
     );
-    if (accountOwnedAdmin && (target.action === 'admin' || criteriaOwnerPath)) point = { ...point, allowed: true, concealed: false };
+    if ((accountOwnedAdmin || objectRoleAdmin) && (target.action === 'admin' || criteriaOwnerPath)) point = { ...point, allowed: true, concealed: false };
     if (!point.allowed && target.alternativeAction) {
       point = await authorizationRepository.authorizePoint(actor, target.type, target.identifier, target.alternativeAction);
     }

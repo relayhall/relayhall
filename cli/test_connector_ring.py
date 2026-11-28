@@ -726,9 +726,12 @@ def test_the_codex_session_line_is_read_and_nothing_else_is():
     for line in codex_stderr(("relayhall",)) + [b'INFO x: mcp_servers="other"\n',
                                                 b"\x1b[2m" + codex_stderr(("relayhall", "late"))[1] + b"\x1b[0m"]:
         ring_module.summarise_stderr("codex", line, summary)
-    assert summary == {"mcpServers": ["late", "relayhall"]}
+    # The servers of every session line, and the run's model from the first one (telemetry design S-A), and its
+    # reasoning effort from the first one too: this recorded 0.164 line states none, so None (slice S-D1).
+    seen = {"mcpServers": ["late", "relayhall"], "model": "gpt-model", "reasoningEffort": None}
+    assert summary == seen
     ring_module.summarise_stderr("claude-code", codex_stderr(("x",))[1], summary)
-    assert summary == {"mcpServers": ["late", "relayhall"]}
+    assert summary == seen
     assert ring_module.isolation_verdict({}) == "RUN_MCP_UNVERIFIED"
     assert ring_module.isolation_verdict({"mcpServers": ["relayhall"]}) is None
 
@@ -1272,26 +1275,40 @@ def test_the_daemon_loop_receives_reconnects_with_back_off_and_stops(setup):
     s = setup
     s["routes"].add_task(assigned_task())
     first = FakeSocket([{"type": "wake.status", "enabled": True}, wake()])
-    attempts = []
+    attempts, pauses = [], []
+    # The back-off is counted on the ring's OWN clock: a fake one that moves only when the ring sleeps. A wall-clock
+    # window let a loaded runner spend it all on the first session, so the loop stopped before any reconnect.
+    clock = FakeClock()
+
+    def sleep(seconds):
+        pauses.append(seconds)
+        clock.sleep(seconds)
 
     def connect(url, headers, timeout):
         attempts.append(url)
         if len(attempts) == 1:
             return first
+        if len(attempts) > 20:
+            ring.stopping.set()  # a lost back-off never advances the fake clock: end the spin here, then fail below
         dropped = FakeSocket()  # a socket the board drops at once (a refusal, a proxy that drops upgrades)
         dropped.end()
         return dropped
     ring = make_ring(s["rt"], spawn=RecordingSpawn(CLAUDE_STREAM, on_start=in_progress(s["routes"])),
-                     run_root=str(s["tmp"]), ws_connect=connect)
-    import time as _time
-    done = threading.Thread(target=ring.serve, kwargs={"stop_at": _time.monotonic() + 8}, daemon=True)
+                     run_root=str(s["tmp"]), ws_connect=connect, clock=clock, sleep=sleep)
+    done = threading.Thread(target=ring.serve, kwargs={"stop_at": clock() + 8}, daemon=True)
     done.start()
     assert wait_for(lambda: ("finished", None) in outcomes(first), 20), ring.events
+    assert pauses == []  # the live socket never paused, so the 8 s window opens when the board drops it
     first.end()
     done.join(20)
     assert not done.is_alive()
     assert first.sent[0] == {"type": "wake.ack", "wakeId": WAKE_ID}
-    assert 2 <= len(attempts) <= 6  # back-off: a closed socket never turns into a tight reconnect loop
+    assert 2 <= len(attempts) <= 6, len(attempts)  # back-off: a closed socket never turns into a tight reconnect loop
+    # Every reconnect waited first, and each wait doubled (jitter: a half to the whole step). Only the last wait
+    # may be cut short, where it meets the end of the window.
+    assert len(pauses) == len(attempts) - 1, (pauses, len(attempts))
+    for step, pause in enumerate(pauses[:-1]):
+        assert 0.5 * 2 ** step <= pause <= 2 ** step, pauses
     assert "wake=2" in attempts[0] and TOKEN not in attempts[0]
 
 
@@ -1541,3 +1558,761 @@ def test_end_to_end_the_run_reaches_the_board_only_as_its_agent(tmp_path, board,
     assert AGENT_TOKEN not in json.dumps(ring.events) and TOKEN not in json.dumps(ring.events)
     assert [r["who"] for r in routes.revoked] == ["connector"]
     assert ring.state.runs[-1]["mcpServers"] == ["relayhall"]  # read back from the harness's own output
+    # The run's usage reached the board under its Agent too: a start and a usage envelope, nothing else.
+    run_id = ring.state.runs[-1]["runId"]
+    assert [(t["authorization"], t["body"]["event_id"]) for t in routes.telemetry] == [
+        (f"Bearer {AGENT_TOKEN}", f"ring:{run_id}:start"), (f"Bearer {AGENT_TOKEN}", f"ring:{run_id}:usage")]
+
+
+# ── a run's usage on the board (telemetry design S-A) ──────────────────────────
+
+CANARY = "CANARY-5e1f0c"  # in the prompt the harness echoes, its result text and a tool input: never posted
+CLAUDE_SESSION = "1e22b7a1-0000-4000-8000-00000000c5a1"  # the harness's own session id: never posted
+CODEX_THREAD = "01a16fc0-0000-4000-8000-00000000c5a2"
+# Claude Code's stream with a `result.usage` and `total_cost_usd`, in the shape Claude Code 2.1.246 builds its result
+# message (read from the installed build; the recorded CLAUDE_STREAM has a cost and no usage object).
+CLAUDE_USAGE_STREAM = [
+    {"type": "system", "subtype": "init", "cwd": f"/work/{CANARY}", "session_id": CLAUDE_SESSION,
+     "tools": ["Bash", "Edit", "Read"], "mcp_servers": [{"name": "relayhall", "status": "connected"}],
+     "model": "claude-model-4", "permissionMode": "acceptEdits", "apiKeySource": "none"},
+    {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": f"Do the Task {CANARY}"}]},
+     "parent_tool_use_id": None, "session_id": CLAUDE_SESSION},
+    {"type": "assistant", "message": {"id": "b9f43965-0000-4000-8000-0000000000a1", "model": "claude-model-4",
+                                      "role": "assistant", "type": "message",
+                                      "content": [{"type": "tool_use", "id": "toolu_01", "name": "Bash",
+                                                   "input": {"command": f"cat /work/{CANARY}.txt"}}]},
+     "parent_tool_use_id": None, "session_id": CLAUDE_SESSION},
+    {"type": "result", "subtype": "success", "is_error": False, "duration_ms": 359, "duration_api_ms": 210,
+     "num_turns": 3, "result": f"Finished the Task {CANARY}", "stop_reason": "end_turn", "session_id": CLAUDE_SESSION,
+     "total_cost_usd": 0.0421,
+     "usage": {"input_tokens": 1200, "output_tokens": 340, "cache_creation_input_tokens": 50,
+               "cache_read_input_tokens": 9000, "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0},
+               "service_tier": "standard"},
+     "modelUsage": {"claude-model-4": {"inputTokens": 1200, "outputTokens": 340}}, "permission_denials": []},
+]
+# Codex's stream over THREE turns. Codex prints the THREAD's running total on each turn.completed (recorded,
+# cli/harness_recordings): per turn 100/200/300 input, so the totals read 100, 300, 600. Reasoning tokens are
+# printed on two of them; the middle turn prints its counts as strings, as Codex sometimes does.
+CODEX_USAGE_STREAM = [
+    {"type": "thread.started", "thread_id": CODEX_THREAD},
+    {"type": "turn.started"},
+    {"type": "item.completed", "item": {"id": "item_0", "type": "user_message", "text": f"Do the Task {CANARY}"}},
+    {"type": "item.completed", "item": {"id": "item_1", "type": "command_execution",
+                                        "command": f"bash -lc 'cat {CANARY}.txt'", "aggregated_output": CANARY,
+                                        "exit_code": 0, "status": "completed"}},
+    {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 7,
+                                         "reasoning_output_tokens": 3}},
+    {"type": "turn.started"},
+    {"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": f"Finished {CANARY}"}},
+    {"type": "turn.completed", "usage": {"input_tokens": "300", "cached_input_tokens": "60", "output_tokens": "18"}},
+    {"type": "turn.started"},
+    {"type": "turn.completed", "usage": {"input_tokens": 600, "cached_input_tokens": "120", "output_tokens": 31,
+                                         "reasoning_output_tokens": 8}},
+]
+ENVELOPE_KEYS = {"schema_version", "event_id", "occurred_at", "source", "correlation", "kind", "phase"}
+USAGE_ENVELOPE_KEYS = ENVELOPE_KEYS | {"model", "usage", "timing", "outcome"}
+USAGE_KEYS = {"input_tokens", "output_tokens", "cached_read_tokens", "cached_write_tokens", "reasoning_tokens", "cost"}
+
+
+def usage_run(s, lines, statuses=(), retry_after="0", sleeps=None, **spawn_kwargs):
+    """One implement run over the stub board; returns (ring, sock, routes, spawn, the posts seen at spawn time)."""
+    routes = s["routes"]
+    routes.telemetry_statuses = list(statuses)
+    routes.telemetry_retry_after = retry_after
+    at_spawn = []
+
+    def started():
+        routes.tasks[TASK_ID].update(status="in-progress")
+        at_spawn.append(len(routes.telemetry))
+    spawn = RecordingSpawn(lines, on_start=started, **spawn_kwargs)
+    extra = {} if sleeps is None else {"telemetry_sleep": sleeps.append}
+    ring, sock = started_ring(s, spawn=spawn, **extra)
+    ring.on_message(sock, json.dumps(wake()))
+    settle(ring)
+    return ring, sock, routes, spawn, at_spawn
+
+
+@pytest.fixture
+def codex_setup(tmp_path, board):
+    routes = RingRoutes(board)
+    rt = install_for_ring(tmp_path, board, harness="codex")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    write_ring_policy(rt, HANDLE, workdir)
+    return {"rt": rt, "routes": routes, "workdir": workdir, "board": board, "tmp": tmp_path}
+
+
+def report_content(routes):
+    """The one run Report the Agent saved (asserted, so a run without one is a failed assertion)."""
+    assert [r["who"] for r in routes.reports] == ["agent"]
+    return routes.reports[0]["body"]["content"]
+
+
+def assert_nothing_but_numbers_and_ids(routes):
+    """No canary, no harness session id, no attributes, no credential: the posted BYTES, every post."""
+    assert routes.telemetry
+    for post in routes.telemetry:
+        raw = post["raw"]
+        assert CANARY.encode() not in raw and b"Finished" not in raw and b"Bash" not in raw and b"/work" not in raw
+        assert CLAUDE_SESSION.encode() not in raw and CODEX_THREAD.encode() not in raw
+        assert b"01a170bf-0000-7000-8000-00000000c0de" not in raw  # Codex's conversation id on its stderr line
+        assert AGENT_TOKEN.encode() not in raw and TOKEN.encode() not in raw
+        assert "attributes" not in post["body"]
+
+
+def test_a_claude_run_posts_its_usage_under_its_agent_before_the_report_and_the_revoke(setup):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    ring, sock, routes, _spawn, at_spawn = usage_run(s, CLAUDE_USAGE_STREAM)
+    assert outcomes(sock) == [("started", None), ("finished", None)]
+    run = ring.state.runs[-1]
+    run_id = run["runId"]
+    assert len(routes.telemetry) == 2
+    start, end = [t["body"] for t in routes.telemetry]
+    # Both under the run's Agent, never the connector's token; the start before the harness ran.
+    assert [t["authorization"] for t in routes.telemetry] == [f"Bearer {AGENT_TOKEN}"] * 2
+    assert at_spawn == [1]
+    source = {"product": "claude-code", "adapter": "relayhall-connector-ring", "adapter_version": "1.0.0",
+              "mechanism": "push"}
+    assert set(start) == ENVELOPE_KEYS
+    assert dict(start, occurred_at=None) == {
+        "schema_version": "rh.ai.telemetry/1.0", "event_id": f"ring:{run_id}:start", "occurred_at": None,
+        "source": source, "correlation": {"session_id": run_id}, "kind": "session", "phase": "started"}
+    assert set(end) == USAGE_ENVELOPE_KEYS and set(end["usage"]) == USAGE_KEYS
+    assert dict(end, occurred_at=None) == {
+        "schema_version": "rh.ai.telemetry/1.0", "event_id": f"ring:{run_id}:usage", "occurred_at": None,
+        "source": source, "correlation": {"session_id": run_id}, "kind": "usage", "phase": "completed",
+        "model": {"provider": "anthropic", "resolved": "claude-model-4"},
+        "usage": {"input_tokens": 1200, "output_tokens": 340, "cached_read_tokens": 9000, "cached_write_tokens": 50,
+                  "reasoning_tokens": None, "cost": {"amount": 0.0421, "currency": "USD", "basis": "estimated"}},
+        "timing": {"duration_ms": run["durationMs"]}, "outcome": {"status": "ok"}}
+    assert isinstance(run["durationMs"], int) and run["durationMs"] != 359  # the ring's own clock, not the harness's
+    assert_nothing_but_numbers_and_ids(routes)
+    # Order: start, usage, then the Report, then the revoke (the Agent still holds its credential for both posts).
+    paths = [c["path"] for c in routes.calls]
+    posts = [i for i, p in enumerate(paths) if p == "/api/telemetry/events"]
+    reports = [i for i, p in enumerate(paths) if p == f"/api/tasks/{TASK_ID}/reports"]
+    revokes = [i for i, p in enumerate(paths) if p.endswith("/revoke")]
+    assert len(posts) == 2 and len(reports) == 1 and len(revokes) == 1 and posts[1] < reports[0] < revokes[0]
+    assert "usage not delivered" not in report_content(routes)
+
+
+def test_a_codex_run_posts_the_last_cumulative_usage_never_a_sum(codex_setup):
+    s = codex_setup
+    s["routes"].add_task(assigned_task())
+    ring, sock, routes, _spawn, at_spawn = usage_run(s, CODEX_USAGE_STREAM)
+    assert outcomes(sock) == [("started", None), ("finished", None)]
+    run_id = ring.state.runs[-1]["runId"]
+    assert len(routes.telemetry) == 2
+    start, end = [t["body"] for t in routes.telemetry]
+    assert [t["authorization"] for t in routes.telemetry] == [f"Bearer {AGENT_TOKEN}"] * 2 and at_spawn == [1]
+    assert (start["event_id"], start["source"]["product"], start["correlation"]) == (
+        f"ring:{run_id}:start", "codex", {"session_id": run_id})
+    assert end["event_id"] == f"ring:{run_id}:usage" and end["correlation"] == {"session_id": run_id}
+    # The model from Codex's session-start line on stderr; the counts are the LAST turn's running total (a sum of
+    # the three would read 1000 input); no cost (Codex prints none) and no cache-write count: null, never 0.
+    assert end["model"] == {"provider": "openai", "resolved": "gpt-model"}
+    assert end["usage"] == {"input_tokens": 600, "output_tokens": 31, "cached_read_tokens": 120,
+                            "cached_write_tokens": None, "reasoning_tokens": 8, "cost": None}
+    assert (end["phase"], end["outcome"]) == ("completed", {"status": "ok"})
+    assert end["timing"] == {"duration_ms": ring.state.runs[-1]["durationMs"]}
+    assert_nothing_but_numbers_and_ids(routes)
+
+
+@pytest.mark.parametrize("harness", ["claude-code", "codex"])
+def test_a_value_the_harness_did_not_print_is_null_never_zero(request, harness):
+    s = request.getfixturevalue("setup" if harness == "claude-code" else "codex_setup")
+    s["routes"].add_task(assigned_task())
+    if harness == "claude-code":
+        # No model on the init, no usage object and no cost on the result.
+        lines = [dict(CLAUDE_STREAM[0], model=None), CLAUDE_STREAM[1],
+                 {k: v for k, v in CLAUDE_STREAM[2].items() if k != "total_cost_usd"}]
+        stderr = None
+    else:
+        # Turns that print no usage (or a count that is not a number), and a session line that names no model.
+        lines = [CODEX_STREAM[0], {"type": "turn.started"}, {"type": "turn.completed"},
+                 {"type": "turn.completed", "usage": {"output_tokens": "many"}}]
+        stderr = [codex_stderr()[1].replace(b" model=gpt-model", b"")]
+    _ring, _sock, routes, _spawn, _ = usage_run(s, lines, stderr=stderr)
+    assert [t["body"]["kind"] for t in routes.telemetry] == ["session", "usage"]
+    end = routes.telemetry[1]["body"]
+    assert end["usage"] == dict.fromkeys(USAGE_KEYS)
+    assert end["model"]["resolved"] is None
+
+
+# Real `codex exec --json` stdout (S-B0, cli/harness_recordings): x1 is one fresh run (turn one of a thread); x2 is
+# `codex exec resume` of the SAME thread (turn two), whose turn.completed already includes turn one.
+RECORDINGS = Path(__file__).resolve().parent / "harness_recordings"
+
+
+def recorded_codex_events(name):
+    return json.loads((RECORDINGS / name).read_text(encoding="utf-8"))["events"]
+
+
+def codex_usage_of(events):
+    """The usage the ring folds from these stdout events, line by line as it reads them."""
+    summary = {}
+    for event in events:
+        ring_module.summarise_stream("codex", json.dumps(event), summary)
+    return summary.get("usage")
+
+
+X1_USAGE = {"input": 18324, "output": 5, "cachedRead": 12416, "cachedWrite": None, "reasoning": 0}
+X2_USAGE = {"input": 36805, "output": 10, "cachedRead": 30592, "cachedWrite": None, "reasoning": 0}
+
+
+def test_a_recorded_single_turn_codex_run_reports_exactly_its_one_turn():
+    assert codex_usage_of(recorded_codex_events("codex-exec-x1.json")) == X1_USAGE
+
+
+def test_recorded_cumulative_codex_turns_give_the_last_figure_never_the_sum():
+    first, resumed = recorded_codex_events("codex-exec-x1.json"), recorded_codex_events("codex-exec-x2-resume.json")
+    # Both turns of the thread in one stream: the last running total (36805), never 18324 + 36805.
+    assert codex_usage_of(first + resumed) == X2_USAGE
+    # The resumed process alone prints the THREAD total (it includes turn one's 18324): the ring never resumes, and
+    # a ring that did would have to subtract the total the thread had before the run.
+    assert codex_usage_of(resumed) == X2_USAGE
+
+
+def test_codex_counts_printed_as_strings_or_integers_both_parse():
+    events = recorded_codex_events("codex-exec-x1.json")
+    done = next(e for e in events if e["type"] == "turn.completed")
+    done["usage"] = {"input_tokens": "18324", "cached_input_tokens": 12416, "output_tokens": "5",
+                     "reasoning_output_tokens": "0"}
+    assert codex_usage_of(events) == X1_USAGE
+
+
+@pytest.mark.parametrize("bad", ["-5", "1.5", "12a", " 5", "", "\u0665", 1.5, -3, True, None, [5], {"n": 5}])
+def test_a_malformed_codex_count_is_absent_never_guessed(bad):
+    first, resumed = recorded_codex_events("codex-exec-x1.json"), recorded_codex_events("codex-exec-x2-resume.json")
+    last = next(e for e in resumed if e["type"] == "turn.completed")
+    last["usage"]["input_tokens"] = bad
+    usage = codex_usage_of(first + resumed)
+    # The malformed count is None: never 0, and never the earlier turn's 18324 standing in for it.
+    assert usage["input"] is None
+    assert usage == dict(X2_USAGE, input=None)
+
+
+@pytest.mark.parametrize("spawn_kwargs, phase, status", [
+    ({"exit_code": 3}, "failed", "error"), ({"hang": True}, "failed", "cancelled"), ({"fail": True}, "failed", "error")],
+    ids=["exit-3", "timeout", "start-failed"])
+def test_a_failed_run_still_posts_its_usage_with_its_outcome(setup, spawn_kwargs, phase, status):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    _ring, _sock, routes, _spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM, **spawn_kwargs)
+    assert [t["body"]["kind"] for t in routes.telemetry] == ["session", "usage"]
+    end = routes.telemetry[1]["body"]
+    assert (end["phase"], end["outcome"]) == (phase, {"status": status})
+    assert len(routes.revoked) == 1
+
+
+def test_a_claude_run_the_harness_marks_as_an_error_posts_an_error_outcome(setup):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    lines = CLAUDE_USAGE_STREAM[:-1] + [dict(CLAUDE_USAGE_STREAM[-1], is_error=True, subtype="error_max_turns")]
+    _ring, _sock, routes, _spawn, _ = usage_run(s, lines)
+    assert [t["body"]["kind"] for t in routes.telemetry] == ["session", "usage"]
+    end = routes.telemetry[1]["body"]
+    assert (end["phase"], end["outcome"], end["usage"]["input_tokens"]) == ("failed", {"status": "error"}, 1200)
+
+
+def test_a_refused_usage_post_is_not_retried_and_the_report_says_so(setup):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    sleeps = []
+    _ring, sock, routes, _spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM, statuses=[200, 403], sleeps=sleeps)
+    assert [t["body"]["kind"] for t in routes.telemetry] == ["session", "usage"]  # the 403 was not tried again
+    assert sleeps == []
+    assert outcomes(sock) == [("started", None), ("finished", None)]  # telemetry never fails the run
+    assert "usage not delivered (TELEMETRY_PRODUCT_NOT_DECLARED)" in report_content(routes)
+    assert len(routes.revoked) == 1
+
+
+@pytest.mark.parametrize("statuses, posts, line", [
+    ([200, 429], 3, None), ([200, 429, 429], 3, "usage not delivered (RATE_LIMITED)")], ids=["then-taken", "twice"])
+def test_a_rate_limited_usage_post_waits_its_retry_after_once(setup, statuses, posts, line):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    sleeps = []
+    _ring, sock, routes, _spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM, statuses=statuses, retry_after="2",
+                                               sleeps=sleeps)
+    assert len(routes.telemetry) == posts and sleeps == [2]
+    assert len({t["raw"] for t in routes.telemetry[1:]}) == 1  # the same envelope, the same fixed event id
+    content = report_content(routes)
+    assert (line in content) if line else ("usage not delivered" not in content)
+    assert outcomes(sock) == [("started", None), ("finished", None)]
+
+
+@pytest.mark.parametrize("statuses, posts, line", [
+    ([200, 503, 502], 4, None), ([200, 503, 500, 502], 4, "usage not delivered (INJECTED_FAILURE)")],
+    ids=["then-taken", "three-times"])
+def test_a_usage_post_that_meets_a_5xx_is_tried_three_times_with_back_off(setup, statuses, posts, line):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    sleeps = []
+    _ring, sock, routes, _spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM, statuses=statuses, sleeps=sleeps)
+    assert len(routes.telemetry) == posts and sleeps == list(ring_module.TELEMETRY_BACKOFF)
+    assert len({t["raw"] for t in routes.telemetry[1:]}) == 1
+    content = report_content(routes)
+    assert (line in content) if line else ("usage not delivered" not in content)
+    assert outcomes(sock) == [("started", None), ("finished", None)] and len(routes.revoked) == 1
+
+
+class TelemetryBoard:
+    """A run's board client for the post itself: answers (or raises) in turn, and records every envelope."""
+
+    def __init__(self, *answers):
+        self.answers, self.sent = list(answers), []
+
+    def request(self, method, path, body=None, idempotency_key=None):
+        self.sent.append((method, path, json.dumps(body)))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def test_a_network_failure_is_tried_three_times_and_any_other_failure_is_absorbed(setup):
+    ring = make_ring(setup["rt"], run_root=str(setup["tmp"]))
+    envelope = ring_module.start_envelope("claude-code", "9c1d0000-0000-4000-8000-00000000c5a3")
+    down = ring_module.RingError("BOARD_UNAVAILABLE")
+    board = TelemetryBoard(down, down, down)
+    assert ring._post_usage(board, envelope, "run") == "BOARD_UNAVAILABLE" and len(board.sent) == 3
+    board = TelemetryBoard(down, (200, {"success": True, "duplicate": True}, None))
+    assert ring._post_usage(board, envelope, "run") is None and len(board.sent) == 2  # a replay is taken
+    board = TelemetryBoard(RuntimeError("anything at all"))
+    assert ring._post_usage(board, envelope, "run") == "TELEMETRY_INTERNAL"
+    board = TelemetryBoard((400, {"code": "INVALID_ENVELOPE"}, None))
+    assert ring._post_usage(board, envelope, "run") == "INVALID_ENVELOPE" and len(board.sent) == 1
+    assert {(m, p) for m, p, _ in board.sent} == {("POST", "/telemetry/events")}
+
+
+def test_telemetry_that_fails_outright_never_fails_the_run(setup, monkeypatch):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    real = ring_module.Board.request
+
+    def broken(self, method, path, body=None, idempotency_key=None):
+        if path == "/telemetry/events":
+            raise RuntimeError("the telemetry client broke")
+        return real(self, method, path, body, idempotency_key)
+    monkeypatch.setattr(ring_module.Board, "request", broken)
+    _ring, sock, routes, _spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM)
+    assert outcomes(sock) == [("started", None), ("finished", None)]
+    assert "usage not delivered (TELEMETRY_INTERNAL)" in report_content(routes)
+    assert len(routes.revoked) == 1
+
+
+def test_the_usage_envelopes_pass_the_boards_validator_grammar():
+    """The receiver's grammar for what these envelopes carry (backend telemetryEnvelopeValidator: IDENTIFIER_RE for
+    event ids, CORRELATION_ID_RE, MODEL_NAME_RE, VERSION_RE, PRODUCT_RE), read from the backend source."""
+    source = (Path(__file__).resolve().parents[1] / "backend" / "src" / "utils" /
+              "telemetryEnvelopeValidator.ts").read_text(encoding="utf-8")
+
+    def grammar(name):
+        found = re.search(rf"const {name} = /(.+)/;", source)
+        assert found, name
+        return re.compile(found.group(1))
+    run_id = "9c1d0000-0000-4000-8000-00000000c5a4"
+    result = ring_module.RunResult()
+    result.summary = {"model": "claude-model-4", "usage": {"input": 1}}
+    result.duration_ms = 5
+    for envelope in (ring_module.start_envelope("claude-code", run_id),
+                     ring_module.usage_envelope("codex", run_id, result)):
+        assert grammar("IDENTIFIER_RE").fullmatch(envelope["event_id"])
+        assert grammar("CORRELATION_ID_RE").fullmatch(envelope["correlation"]["session_id"])
+        assert grammar("VERSION_RE").fullmatch(envelope["source"]["adapter_version"])
+        assert grammar("PRODUCT_RE").fullmatch(envelope["source"]["adapter"])
+        assert grammar("PRODUCT_RE").fullmatch(envelope["source"]["product"])
+    model = ring_module.usage_envelope("claude-code", run_id, result)["model"]
+    assert all(grammar("MODEL_NAME_RE").fullmatch(v) for v in model.values())
+    assert ring_module.model_id("a model with spaces") is None and ring_module.model_id("x" * 81) is None
+
+
+# ── review follow-up (Report 4b24bcfd): the board client, the revoke, the Codex model, the caps ──────────────
+
+RUN_CREDENTIAL_ID = "a9e7c300-0000-4000-8000-0000000c0001"
+REVOKE_ROUTE = f"/api/credentials/{RUN_CREDENTIAL_ID}/revoke"
+UNICODE_DIGIT = "²"  # a superscript two: str.isdigit() is true for it, int() refuses it
+
+
+def assert_run_ended_and_cleaned(ring, sock, spawn):
+    assert outcomes(sock) == [("started", None), ("finished", None)], ring.events
+    assert ring.state.active == {} and not spawn.calls[0]["folder"].exists()
+
+
+def test_a_unicode_digit_retry_after_on_a_telemetry_post_is_no_number(setup):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    sleeps = []
+    ring, sock, routes, spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM, statuses=[200, 429, 429],
+                                             retry_after=UNICODE_DIGIT, sleeps=sleeps)
+    assert len(routes.telemetry) == 3 and sleeps == [1]  # no number: the default one-second wait, once
+    assert "usage not delivered (RATE_LIMITED)" in report_content(routes)
+    assert_run_ended_and_cleaned(ring, sock, spawn)
+    assert [c["who"] for c in routes.calls if c["path"] == REVOKE_ROUTE] == ["connector"]
+
+
+def test_a_unicode_digit_retry_after_on_an_ordinary_board_call_is_a_status(setup):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    s["routes"].overrides[("POST", f"/api/tasks/{TASK_ID}/reports")] = [
+        (503, {"code": "INJECTED_FAILURE"}, {"Retry-After": UNICODE_DIGIT})]
+    ring, sock, routes, spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM)
+    # The Report answered 503 (a status, not an exception): the run's note went to the stream instead.
+    assert [c.get("override") for c in routes.calls if c["path"] == f"/api/tasks/{TASK_ID}/reports"] == [503]
+    assert [n["who"] for n in routes.stream] == ["agent"] and ring.state.runs[-1]["evidence"] == "stream"
+    assert_run_ended_and_cleaned(ring, sock, spawn)
+
+
+def test_a_unicode_digit_retry_after_on_the_revoke_is_a_failed_revoke_retried(setup):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    s["routes"].overrides[("POST", REVOKE_ROUTE)] = [(503, {"code": "INJECTED_FAILURE"}, {"Retry-After": UNICODE_DIGIT})]
+    ring, sock, routes, spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM)
+    assert_run_ended_and_cleaned(ring, sock, spawn)
+    retried = [e for e in ring.events if e.get("what") == "agent.revoke.retry"]
+    assert [(e["credentialId"], e["status"], e["failure"]) for e in retried] == [(RUN_CREDENTIAL_ID, 503, None)]
+    assert ring.state.revocations == [RUN_CREDENTIAL_ID]
+
+
+def test_any_failure_of_the_board_client_during_the_revoke_is_recorded_and_retried(setup, monkeypatch):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    real = ring_module.Board.call
+
+    def broken(self, method, path, body=None, idempotency_key=None):
+        if path.endswith("/revoke"):
+            raise RuntimeError("the board client broke")
+        return real(self, method, path, body, idempotency_key)
+    monkeypatch.setattr(ring_module.Board, "call", broken)
+    ring, sock, routes, spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM)
+    assert_run_ended_and_cleaned(ring, sock, spawn)
+    retried = [e for e in ring.events if e.get("what") == "agent.revoke.retry"]
+    assert [(e["credentialId"], e["status"], e["failure"]) for e in retried] == [(RUN_CREDENTIAL_ID, None,
+                                                                                 "RuntimeError")]
+    assert ring.state.revocations == [RUN_CREDENTIAL_ID]  # queued: the next reconcile revokes it
+    assert not [e for e in ring.events if e.get("what") == "agent.revoke.unrecorded"]
+
+
+def codex_line(extra):
+    """Codex's recorded session line with `extra` fields inserted before its own `model=` field."""
+    line = codex_stderr()[1]
+    return line.replace(b" terminal.type=", b" " + extra + b" terminal.type=", 1)
+
+
+@pytest.mark.parametrize("extra, model", [
+    (b'prompt="Do the Task model=CANARY-model-in-a-quote"', "gpt-model"),
+    (b'note="a \\" model=CANARY-after-an-escaped-quote"', "gpt-model"),
+    (b"", "gpt-model")], ids=["quoted", "escaped-quote", "plain"])
+def test_the_codex_model_is_the_top_level_field_never_text_inside_a_quote(extra, model):
+    summary = {}
+    ring_module.summarise_stderr("codex", codex_line(extra), summary)
+    assert summary.get("model") == model and summary["mcpServers"] == ["relayhall"]
+
+
+@pytest.mark.parametrize("value", [b"g" * 81, b'"gpt model"', b"gpt\xc2\xb2"], ids=["over-long", "spaced", "non-ascii"])
+def test_a_codex_model_that_is_not_a_model_id_in_full_is_null(value):
+    line = codex_stderr()[1].replace(b" model=gpt-model", b" model=" + value, 1)
+    summary = {}
+    ring_module.summarise_stderr("codex", line, summary)
+    assert "model" in summary and summary["model"] is None  # refused, never cut to 80 characters
+    assert ring_module.codex_log_field(b'a=1 model="gpt-5" b=2', b"model") == "gpt-5"
+
+
+def test_a_retry_after_above_the_cap_waits_only_the_cap(setup):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    sleeps = []
+    _ring, sock, routes, _spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM, statuses=[200, 429], retry_after="120",
+                                               sleeps=sleeps)
+    assert len(routes.telemetry) == 3 and sleeps == [ring_module.TELEMETRY_RETRY_AFTER_MAX] == [30]
+    assert outcomes(sock) == [("started", None), ("finished", None)]
+
+
+class TrustThatBreaksAfterTheRun(FakeRunTrust):
+    def recheck(self, product, verified):
+        self.rechecks += 1
+        if self.rechecks >= 2:
+            raise RuntimeError("not a TrustRefusal, after the run")
+        return verified
+
+
+def test_a_run_that_breaks_after_it_started_still_posts_a_failed_usage_envelope(setup):
+    s = setup
+    routes = s["routes"]
+    routes.add_task(assigned_task())
+    spawn = RecordingSpawn(CLAUDE_USAGE_STREAM, on_start=in_progress(routes))
+    ring, sock = started_ring(s, spawn=spawn, trust_gate=TrustThatBreaksAfterTheRun("/opt/fake/harness"))
+    ring.on_message(sock, json.dumps(wake()))
+    settle(ring)
+    assert outcomes(sock) == [("started", None), ("finished", "RUN_SETUP_FAILED")]
+    assert [(t["body"]["kind"], t["authorization"]) for t in routes.telemetry] == [
+        ("session", f"Bearer {AGENT_TOKEN}"), ("usage", f"Bearer {AGENT_TOKEN}")]
+    end = routes.telemetry[1]["body"]
+    assert (end["phase"], end["outcome"], end["timing"]) == ("failed", {"status": "error"}, {"duration_ms": None})
+    assert end["usage"] == dict.fromkeys(USAGE_KEYS) and end["model"]["resolved"] is None
+    paths = [c["path"] for c in routes.calls]
+    posts = [i for i, p in enumerate(paths) if p == "/api/telemetry/events"]
+    revokes = [i for i, p in enumerate(paths) if p.endswith("/revoke")]
+    assert len(posts) == 2 and len(revokes) == 1 and posts[1] < revokes[0]
+
+
+# ── reasoning effort, envelope 1.1 (telemetry second wave, slice S-D1) ───────────────────────────────────────
+
+NEW_BOARD = {"success": True, "schemaFamily": "rh.ai.telemetry", "acceptedMajors": [1], "acceptedMinor": 1}
+OLD_BOARD = {"success": True, "schemaFamily": "rh.ai.telemetry", "acceptedMajors": [1]}
+
+
+def codex_effort_stderr(value):
+    """Codex's recorded session lines with a top-level `reasoning_effort=` on the session line (codex-cli 0.167 puts
+    it on `codex.conversation_starts`, recorded in the S-B0 OTLP fixture codex-x1-exec.json)."""
+    lines = codex_stderr()
+    lines[1] = lines[1].replace(b" reasoning_summary=", b" reasoning_effort=" + value + b" reasoning_summary=", 1)
+    return lines
+
+
+def test_the_effort_list_is_the_boards_list():
+    """The ring's fixed list is the board's own (backend TELEMETRY_REASONING_EFFORTS), read from the backend source."""
+    source = (Path(__file__).resolve().parents[1] / "backend" / "src" / "types" /
+              "TelemetryEnvelope.ts").read_text(encoding="utf-8")
+    found = re.search(r"TELEMETRY_REASONING_EFFORTS = \[([^\]]*)\]", source)
+    assert found
+    assert tuple(re.findall(r"'([a-z]+)'", found.group(1))) == ring_module.REASONING_EFFORTS
+
+
+@pytest.mark.parametrize("line, effort", [
+    (codex_effort_stderr(b"low")[1], "low"),
+    (codex_effort_stderr(b"xhigh")[1], "xhigh"),
+    (codex_effort_stderr(b'"high"')[1], "high"),
+    (codex_stderr()[1], None),                                          # 0.164 printed none: never guessed
+    (codex_effort_stderr(b"turbo")[1], None),                           # not on the fixed list
+    (codex_effort_stderr(b"High")[1], None),                            # not the list's spelling
+    (codex_line(b'note="x reasoning_effort=high"'), None),              # text inside a quoted value
+], ids=["low", "xhigh", "quoted", "absent", "unlisted", "case", "inside-a-quote"])
+def test_the_codex_effort_is_read_only_where_its_session_line_states_it(line, effort):
+    summary = {}
+    ring_module.summarise_stderr("codex", line, summary)
+    # The session line was read (its model, and an effort decision, stated or not): asserted first, so a ring that
+    # never reads the line fails here by assertion, never by a missing key.
+    assert summary.get("model") == "gpt-model" and "reasoningEffort" in summary
+    assert summary["reasoningEffort"] == effort
+
+
+def test_only_the_runs_first_session_line_names_its_effort():
+    summary = {}
+    ring_module.summarise_stderr("codex", codex_stderr()[1], summary)
+    ring_module.summarise_stderr("codex", codex_effort_stderr(b"high")[1], summary)
+    assert summary.get("model") == "gpt-model" and "reasoningEffort" in summary
+    assert summary["reasoningEffort"] is None
+
+
+def posted_usage_envelope(routes):
+    """The run's usage envelope as the board took it. The run's two posts are asserted first (its start, then its
+    usage), so a run that posted no usage envelope fails by assertion, never by an index or unpacking error."""
+    assert [t["body"]["kind"] for t in routes.telemetry] == ["session", "usage"]
+    return routes.telemetry[1]["body"]
+
+
+def test_a_codex_run_sends_its_stated_effort_to_a_board_that_advertises_1_1(codex_setup):
+    s = codex_setup
+    s["routes"].add_task(assigned_task())
+    s["routes"].discovery = NEW_BOARD
+    ring, _sock, routes, _spawn, _ = usage_run(s, CODEX_USAGE_STREAM, stderr=codex_effort_stderr(b"low"))
+    assert ring.telemetry_minor == 1
+    assert [(c["method"], c["path"], c["who"]) for c in routes.calls if "discovery" in c["path"]] == [
+        ("GET", "/api/telemetry/discovery", "connector")]  # once per start, under the connector's own token
+    end = posted_usage_envelope(routes)
+    start = routes.telemetry[0]["body"]
+    assert start["schema_version"] == "rh.ai.telemetry/1.0" and "model" not in start
+    assert end["schema_version"] == "rh.ai.telemetry/1.1"
+    assert end["model"] == {"provider": "openai", "resolved": "gpt-model", "reasoning_effort": "low"}
+    assert_nothing_but_numbers_and_ids(routes)
+
+
+@pytest.mark.parametrize("discovery", [OLD_BOARD, None, {"acceptedMinor": "1"}, {"acceptedMinor": True}],
+                         ids=["says-no-minor", "no-discovery", "minor-as-text", "minor-as-bool"])
+def test_a_board_that_does_not_advertise_1_1_never_gets_the_field(codex_setup, discovery):
+    s = codex_setup
+    s["routes"].add_task(assigned_task())
+    s["routes"].discovery = discovery
+    ring, sock, routes, _spawn, _ = usage_run(s, CODEX_USAGE_STREAM, stderr=codex_effort_stderr(b"low"))
+    assert ring.telemetry_minor == 0
+    end = posted_usage_envelope(routes)
+    assert end["schema_version"] == "rh.ai.telemetry/1.0"
+    assert end["model"] == {"provider": "openai", "resolved": "gpt-model"}
+    assert b"reasoning_effort" not in routes.telemetry[1]["raw"]
+    assert outcomes(sock) == [("started", None), ("finished", None)]
+
+
+def test_a_codex_run_that_states_no_effort_sends_none_even_to_a_1_1_board(codex_setup):
+    s = codex_setup
+    s["routes"].add_task(assigned_task())
+    s["routes"].discovery = NEW_BOARD
+    _ring, _sock, routes, _spawn, _ = usage_run(s, CODEX_USAGE_STREAM)
+    end = posted_usage_envelope(routes)
+    assert end["schema_version"] == "rh.ai.telemetry/1.0" and "reasoning_effort" not in end["model"]
+
+
+def test_a_claude_run_never_sends_an_effort(setup):
+    """Claude Code's stream states none (S-B0: no effort on `result`; one only on an OTel `api_error`), so the ring
+    sends none, whatever the board advertises."""
+    s = setup
+    s["routes"].add_task(assigned_task())
+    s["routes"].discovery = NEW_BOARD
+    lines = [dict(CLAUDE_USAGE_STREAM[0], effort="high")] + CLAUDE_USAGE_STREAM[1:]
+    _ring, _sock, routes, _spawn, _ = usage_run(s, lines)
+    end = posted_usage_envelope(routes)
+    assert end["schema_version"] == "rh.ai.telemetry/1.0" and "reasoning_effort" not in end["model"]
+
+
+def test_fit_to_board_removes_only_the_1_1_field_and_only_for_an_older_board():
+    run_id = "9c1d0000-0000-4000-8000-00000000c5a5"
+    result = ring_module.RunResult()
+    result.summary = {"model": "gpt-model", "reasoningEffort": "medium", "usage": {"input": 1}}
+    stated = ring_module.usage_envelope("codex", run_id, result)
+    assert stated["schema_version"] == "rh.ai.telemetry/1.1" and stated["model"]["reasoning_effort"] == "medium"
+    assert ring_module.fit_to_board(stated, 1) is stated
+    older = ring_module.fit_to_board(stated, 0)
+    assert older["schema_version"] == "rh.ai.telemetry/1.0" and "reasoning_effort" not in older["model"]
+    assert dict(older, schema_version=None, model=None) == dict(stated, schema_version=None, model=None)
+    assert stated["model"]["reasoning_effort"] == "medium"  # the original is not changed
+    plain = ring_module.start_envelope("codex", run_id)
+    assert ring_module.fit_to_board(plain, 0) is plain
+    result.summary["reasoningEffort"] = "turbo"
+    assert "reasoning_effort" not in ring_module.usage_envelope("codex", run_id, result)["model"]
+
+
+# ── one producer per run (E903 Finding 1, owner answer Q-A = A; telemetry design v3 section 3.1(3)) ──────────────
+
+EXPORT_ENV = {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_LOGS_EXPORTER": "otlp",
+              "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://127.0.0.1:4999/pathpart/v1/logs",
+              "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": "http/protobuf", "OTEL_RESOURCE_ATTRIBUTES": "a=b",
+              "OTEL_METRICS_EXPORTER": "otlp", "otel_traces_exporter": "otlp",
+              "claude_code_enable_telemetry": "1"}
+NEAR_NAMES = {"HOTEL_NAME": "x", "MY_OTEL_THING": "y", "CLAUDE_CODE_ENABLE_TELEMETRY_X": "z", "PATH": "/bin"}
+
+
+def export_names(env):
+    return [key for key in env if key.upper().startswith("OTEL_") or key.upper() == "CLAUDE_CODE_ENABLE_TELEMETRY"]
+
+
+@pytest.mark.parametrize("harness", ["claude-code", "codex"])
+def test_a_run_gets_no_export_variable_from_the_daemons_environment(harness):
+    """Every OTEL_ variable and the Claude Code switch leave the run's environment, for every harness and in any
+    letter case (Windows environment names are case-insensitive); a name that only contains the prefix stays."""
+    env = ring_module.harness_env(dict(EXPORT_ENV, **NEAR_NAMES), harness)
+    assert export_names(env) == []
+    assert {key: env[key] for key in NEAR_NAMES} == NEAR_NAMES
+
+
+def test_a_claude_run_passes_a_settings_override_that_turns_its_export_off(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    policy = ring_module.validate_policy({"schemaVersion": "rh.connector-ring/1", "enabled": True})
+    argv, files = ring_module.harness_invocation("claude-code", "/opt/fake/claude", tmp_path, work, policy, TASK_ID,
+                                                 "implement", ["python", "relayhall", "connector", "mcp", "--run", "x"])
+    assert "--settings" in argv
+    settings = Path(argv[argv.index("--settings") + 1])
+    assert settings.parent == tmp_path and settings in files
+    assert json.loads(files[settings]) == {"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "0"}}
+    codex_argv, codex_files = ring_module.harness_invocation(
+        "codex", "/opt/fake/codex", tmp_path, work, policy, TASK_ID, "implement", ["python", "relayhall"])
+    assert "--settings" not in codex_argv and "--ignore-user-config" in codex_argv and codex_files == {}
+
+
+def test_a_claude_run_started_from_an_exporting_environment_exports_nothing_itself(setup):
+    """End to end: the daemon's environment carries the export variables (a daemon started from a session that has
+    them, E903 Finding 1); the harness the ring starts sees none of them and gets the override file."""
+    s = setup
+    s["rt"].environ.update(EXPORT_ENV)
+    s["routes"].add_task(assigned_task())
+    spawn = RecordingSpawn(CLAUDE_STREAM, on_start=in_progress(s["routes"]))
+    ring, sock = started_ring(s, spawn=spawn)
+    ring.on_message(sock, json.dumps(wake()))
+    settle(ring)
+    assert len(spawn.calls) == 1  # the run started (asserted, so a run that never starts fails by assertion)
+    call = spawn.calls[0]
+    assert export_names(call["env"]) == []
+    argv = call["argv"]
+    assert "--settings" in argv
+    name = Path(argv[argv.index("--settings") + 1]).name
+    assert name in call["files"] and json.loads(call["files"][name]) == {"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "0"}}
+
+
+# ── the run's Task on its envelopes (telemetry design v3 section 4.1, envelope 1.2) ─────────────────────────────
+
+BOARD_1_2 = {"success": True, "schemaFamily": "rh.ai.telemetry", "acceptedMajors": [1], "acceptedMinor": 2}
+
+
+def test_a_board_that_advertises_1_2_gets_the_runs_task_on_both_envelopes(setup):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    s["routes"].discovery = BOARD_1_2
+    ring, _sock, routes, _spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM)
+    assert ring.telemetry_minor == 2
+    end = posted_usage_envelope(routes)
+    start = routes.telemetry[0]["body"]
+    run_id = ring.state.runs[-1]["runId"]
+    for envelope in (start, end):
+        assert envelope["schema_version"] == "rh.ai.telemetry/1.2"
+        assert envelope["correlation"] == {"session_id": run_id, "task_ids": [TASK_ID]}
+    assert_nothing_but_numbers_and_ids(routes)
+
+
+@pytest.mark.parametrize("discovery", [NEW_BOARD, OLD_BOARD, None, {"acceptedMinor": "2"}, {"acceptedMinor": True}],
+                         ids=["minor-1", "says-no-minor", "no-discovery", "minor-as-text", "minor-as-bool"])
+def test_a_board_below_1_2_never_gets_the_task(setup, discovery):
+    s = setup
+    s["routes"].add_task(assigned_task())
+    s["routes"].discovery = discovery
+    _ring, sock, routes, _spawn, _ = usage_run(s, CLAUDE_USAGE_STREAM)
+    assert [t["body"]["kind"] for t in routes.telemetry] == ["session", "usage"]
+    for post in routes.telemetry:
+        assert set(post["body"]["correlation"]) == {"session_id"}
+        assert post["body"]["schema_version"] == "rh.ai.telemetry/1.0"
+        assert b"task_ids" not in post["raw"]
+    assert outcomes(sock) == [("started", None), ("finished", None)]
+
+
+def test_the_task_rides_only_a_known_canonical_task_id():
+    run_id = "9c1d0000-0000-4000-8000-00000000c5a6"
+    result = ring_module.RunResult()
+    result.summary = {"model": "claude-model-4", "usage": {"input": 1}}
+    for envelope in (ring_module.start_envelope("claude-code", run_id),
+                     ring_module.usage_envelope("claude-code", run_id, result)):
+        assert envelope["correlation"] == {"session_id": run_id}  # no Task known: none sent, never an empty list
+    for bad in ("", "not-a-task", TASK_ID + "0", TASK_ID + "\n", " " + TASK_ID, None, 7):
+        assert ring_module.start_envelope("claude-code", run_id, task_id=bad)["correlation"] == {"session_id": run_id}
+    upper = ring_module.start_envelope("claude-code", run_id, task_id=TASK_ID.upper())
+    assert upper["correlation"]["task_ids"] == [TASK_ID]  # one canonical lower-case form, as the board requires
+
+
+def test_fit_to_board_removes_the_task_for_a_board_below_1_2_and_keeps_the_effort_rule():
+    run_id = "9c1d0000-0000-4000-8000-00000000c5a7"
+    result = ring_module.RunResult()
+    result.summary = {"model": "gpt-model", "reasoningEffort": "medium", "usage": {"input": 1}}
+    both = ring_module.usage_envelope("codex", run_id, result, task_id=TASK_ID)
+    assert both["schema_version"] == "rh.ai.telemetry/1.2" and both["correlation"]["task_ids"] == [TASK_ID]
+    assert both["model"]["reasoning_effort"] == "medium"
+    assert ring_module.fit_to_board(both, 2) is both
+    one = ring_module.fit_to_board(both, 1)
+    assert one["schema_version"] == "rh.ai.telemetry/1.1" and one["correlation"] == {"session_id": run_id}
+    assert one["model"]["reasoning_effort"] == "medium"
+    plain = ring_module.start_envelope("codex", run_id, task_id=TASK_ID)
+    assert ring_module.fit_to_board(plain, 1) == dict(plain, schema_version="rh.ai.telemetry/1.0",
+                                                      correlation={"session_id": run_id})
+    assert both["correlation"]["task_ids"] == [TASK_ID]  # the original is not changed
+
+
+def test_the_1_2_label_and_task_id_shape_are_the_boards():
+    """Pinned to the board's own constants once the 1.2 board half is in this tree (it lands in the same train)."""
+    backend = Path(__file__).resolve().parents[1] / "backend" / "src"
+    envelope_source = (backend / "types" / "TelemetryEnvelope.ts").read_text(encoding="utf-8")
+    label = re.search(r"TELEMETRY_ENVELOPE_SCHEMA_VERSION_1_2 = '([^']+)'", envelope_source)
+    if label is None:
+        pytest.skip("the board half of envelope 1.2 is not in this tree yet")
+    assert label.group(1) == ring_module.TELEMETRY_SCHEMA_1_2
+    validator = (backend / "utils" / "telemetryEnvelopeValidator.ts").read_text(encoding="utf-8")
+    shape = re.search(r"CANONICAL_TASK_ID_RE = /\^(.+)\$/;", validator)
+    assert shape and shape.group(1) == ring_module.CANONICAL_TASK_ID.pattern

@@ -370,3 +370,74 @@ def test_documented_phase_commands_run_verbatim(monkeypatch):
         out, err, code = run_main(tokens[1:])
         assert code in (None, 0), f"documented command does not run verbatim: {line!r} -> exit {code}, {err.strip()}"
         assert calls, f"documented command performed no REST call: {line!r}"
+
+
+# ─── phase reorder (card c3853d59, owner ruling E832) ───
+
+PHASE_ID_2 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+
+def test_phase_reorder_sends_the_whole_order_and_the_retry_key(monkeypatch):
+    calls = []
+
+    def fake(method, path, data=None, headers=None):
+        calls.append((method, path, data, headers))
+        return 200, json.dumps({"success": True, "projectId": PROJECT_ID, "order": [PHASE_ID_2, PHASE_ID],
+                                "moved": [PHASE_ID_2, PHASE_ID],
+                                "phases": [sample_phase(id=PHASE_ID_2, name="Second"), sample_phase(position=1)]})
+    monkeypatch.setattr(cli, "resource_api", fake)
+    monkeypatch.setattr(cli, "resolve_project_id", lambda value: PROJECT_ID)
+    out, err, code = run_main(["phase", "reorder", "relayhall", PHASE_ID_2, PHASE_ID,
+                               "--idempotency-key", "phase-reorder-key-0001"])
+    assert code in (None, 0), err
+    assert calls == [("POST", f"/projects/{PROJECT_ID}/phases/reorder", {"order": [PHASE_ID_2, PHASE_ID]},
+                      {"Idempotency-Key": "phase-reorder-key-0001"})]
+    assert "2 moved" in out
+    assert out.index("eeeeeeee") < out.index("bbbbbbbb")
+
+
+def test_phase_reorder_without_a_key_sends_no_header(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli, "resource_api", lambda method, path, data=None, headers=None: (
+        calls.append((method, path, data, headers))
+        or (200, json.dumps({"success": True, "order": [PHASE_ID], "moved": [], "phases": [sample_phase()]}))))
+    monkeypatch.setattr(cli, "resolve_project_id", lambda value: PROJECT_ID)
+    out, err, code = run_main(["phase", "reorder", "relayhall", PHASE_ID])
+    assert code in (None, 0), err
+    assert calls[0][3] is None
+
+
+@pytest.mark.parametrize("status,code_word", [
+    (409, "PHASE_ORDER_MISMATCH"),
+    (403, "PHASE_REORDER_FORBIDDEN"),
+    (404, "RESOURCE_NOT_FOUND"),
+    (400, "INVALID_PHASE_ORDER"),
+])
+def test_phase_reorder_refusal_names_the_stable_code_and_exits_nonzero(monkeypatch, status, code_word):
+    monkeypatch.setattr(cli, "resource_api", lambda method, path, data=None, headers=None: (
+        status, json.dumps({"success": False, "code": code_word, "error": "refused"})))
+    monkeypatch.setattr(cli, "resolve_project_id", lambda value: PROJECT_ID)
+    out, err, code = run_main(["phase", "reorder", "relayhall", PHASE_ID, PHASE_ID_2])
+    assert code not in (None, 0)
+    assert f"[{code_word}]" in err
+
+
+def test_phase_reorder_json_passes_the_envelope_through(monkeypatch):
+    body = json.dumps({"success": True, "order": [PHASE_ID], "moved": [], "phases": []})
+    monkeypatch.setattr(cli, "resource_api", lambda method, path, data=None, headers=None: (200, body))
+    monkeypatch.setattr(cli, "resolve_project_id", lambda value: PROJECT_ID)
+    out, err, code = run_main(["phase", "reorder", "relayhall", PHASE_ID, "--json"])
+    assert code in (None, 0)
+    assert json.loads(out) == json.loads(body)
+
+
+def test_phase_reorder_sends_a_full_project_id_as_given_never_fuzzy_resolved(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli, "resource_api", lambda method, path, data=None, headers=None: (
+        calls.append(path) or (200, json.dumps({"success": True, "order": [PHASE_ID], "moved": [], "phases": []}))))
+    def no_lookup(value):
+        raise AssertionError("a full Project id must not be resolved by name")
+    monkeypatch.setattr(cli, "resolve_project_id", no_lookup)
+    out, err, code = run_main(["phase", "reorder", PROJECT_ID.upper(), PHASE_ID])
+    assert code in (None, 0), err
+    assert calls == [f"/projects/{PROJECT_ID}/phases/reorder"]

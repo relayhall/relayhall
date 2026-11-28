@@ -11,8 +11,18 @@ listPointParity too: a Warrant's linkage names a Project anchor only when the
 Project point route reads it. The Brief controls (owner ruling E338) drive
 listPointParity: a Task Brief shows its Phase only to a caller the Phase point
 route answers, at the task altitude (REST, AGENTS.md, MCP) and the project
-altitude. Every suite a selected control names gets its own green baseline, red
-run and final restoration.
+altitude. The Agent Report guard controls (row 2086774) drive
+agentReportGuardLive: the bound-task-context Report arm applies the parent
+Account's restricted-link guard, in SQL and in its in-memory twin; the chain
+controls (row 2086782) drop the per-link bound every intermediate Connector
+adds, in SQL and in the twin. The Reports amendment controls (E1006, card
+a4ee4a62) drive reportsProjectReadAmendmentLive (and the twin and in-memory
+arms their own suites): the label gate removed from the Project arms only (put
+back at each site, and dropped from the no-Project arm, each reddens), the
+restricted-link guard still ANDed on, and row 2086790's per-link guard on a
+Connector acting alone. Every suite
+a selected control names gets its own green baseline, red run and final
+restoration.
 """
 import argparse,fnmatch,hashlib,json,os,re,shutil,subprocess,tempfile
 from pathlib import Path
@@ -32,6 +42,32 @@ brief_task='POST /tasks/{id}/brief shows the Phase exactly when GET /phases/{id}
 brief_agentsmd='the AGENTS.md shape conceals the same way'
 brief_mcp='relayhall_brief_compile (MCP, taskId) answers as the point route does for Connectors and Agents, in both formats'
 brief_project='POST /projects/{id}/brief with the taskId conceals the Phase from a Project reader, and shows it to root'
+agent_guard='src/__tests__/agentReportGuardLive.test.ts'
+agent_guard_list='REST list: the bound Agent lists none of the six'
+agent_guard_twin='the twin conceals the six from the bound Agent, and admits nothing when it is not told the links'
+agent_guard_task_scoped={"GET /tasks/{id}/reports: the bound Task's Report list cites nothing the parent is refused","MCP relayhall_task_report_list: the bound Task's Report list cites nothing the parent is refused","brief_compile (task and session): the bound Agent's Briefs cite nothing the parent is refused"}
+chain_narrow="an Agent under a Connector that reads none of its Project's Reports reads none on any surface"
+chain_taskless='an Agent under a Connector that cannot read the restricted Tasks reads none of their Reports on any surface'
+chain_admin="an admin Account's narrower Connector bounds its Agent as well"
+chain_direct='Account -> Agent with no Connector is unchanged'
+chain_twin="the twin admits nothing a narrower Connector's authority refuses"
+chain_agree='for every Report in the bound Project and every chain Agent, the twin and SQL agree'
+amend='src/__tests__/reportsProjectReadAmendmentLive.test.ts'
+unit_rpa='src/__tests__/reportsProjectAccess.test.ts'
+amend_A='Account Project reader: every open X Report, private ones and Task Reports included, on the REST and MCP Report surfaces'
+amend_M='Group member Project reader: every open X Report on the REST and MCP Report surfaces'
+amend_task="Task-scoped surfaces: the Project reader's list of xHub's Reports cites its private Task and handover Reports"
+amend_briefs='Briefs (Project, REST Task, MCP task and session) cite nothing a Project reader may not read'
+amend_restricted='restricted-linked Reports stay hidden from Project readers who cannot read the Task, on every surface'
+amend_noproject='Reports with no Project keep their label: private (and default, stored private) stay closed; shared is open'
+amend_controls='controls: the owner reads every fixture Report; a Project reader exactly the open X Reports and the shared one'
+amend_agent='an Agent under a `parent` Connector reads in X exactly what its Account reads, private Reports included'
+amend_connproject="a Connector capped to Project X by own() reads X's private Reports and nothing past a restricted link"
+amend_alone='connTaskless (Projects and Reports, no Task) reads none of the seven restricted-linked Reports on any surface'
+amend_notblanket='the guard is not a blanket refusal: connTaskless still reads every open X Report, and its Agent reads no more than it'
+unit_amend="Amendment E1006 (\u00a73.2 rule 6): a private Report in a Project is read by the Project's readers, never past a restricted link, and never by a non-reader"
+agent_guard_three='for every Report in the bound Project and three bound Agents, the twin and SQL agree'
+agent_guard_sql_set=agent_guard_task_scoped|{agent_guard_list,'REST search: the bound Agent finds none of the six','REST count: the dashboard Report count counts none of the six','REST point read: every one of the six answers the bound Agent 404',"Project Brief: the bound Agent's Brief of its Project cites none of the six",'MCP relayhall_report_search: the bound Agent finds none of the six','MCP relayhall_report_get: every one of the six is refused to the bound Agent',"an Agent bound to a restricted Task its parent cannot read does not read that Task's Reports either",'for every Report in the bound Project and three bound Agents, the twin and SQL agree'}
 def once(s,a,b):
  assert s.count(a)==1,('anchor count',s.count(a),a[:90]);return s.replace(a,b,1)
 controls=[
@@ -47,7 +83,11 @@ controls=[
  ('archived-project',repo,'inheritanceAnchor: "t.project_id IS NOT NULL AND p.status = \'active\'"','inheritanceAnchor: "t.project_id IS NOT NULL"','uses the current own Project, never Phase ancestry, and requires an active existing Project','404','200'),
  ('expiry-ignored',grants,'`AND (g.expires_at IS NULL OR g.expires_at > NOW()) ` +','`AND TRUE ` +','revocation and expiry remove subsequent access without creating Task Grants or changing ownership','404','200'),
  ('membership-ignored',grants,'`WHERE gm.account_principal_id = ${p1}))) `','`WHERE (${p1} IS NOT NULL)))) `','Group membership is live and a disabled principal loses resource access','404','200'),
- ('own-ceiling-bypassed',service,"sides.push(`(${capSql} AND (${sourceParts.join(' OR ')}))`);","sides.push(`(${capSql} OR (${sourceParts.join(' OR ')}))`);",'Connector scopes and every link Task object ceiling intersect inherited authority','404','200'),
+ # E744 (Option A1): a parented link no longer reads its own sources, so its
+ # stored own() cap is the whole of its side of the chain intersection. The
+ # control widens that cap to admit everything (capSql stays read, so the
+ # mutant compiles), so the narrow Connector reads a Task beyond its exact rule.
+ ('own-ceiling-bypassed',service,"        sides.push(capSql);\n","        sides.push(`(${capSql} OR TRUE)`);\n",'Connector scopes and every link Task object ceiling intersect inherited authority','404','200'),
  ('agent-bound-cap-bypassed',service,'sql = `(${sql} AND ${resource.id} = ${bound})`;','sql = `(${sql} OR ${resource.id} = ${bound})`;','ordinary Agent mint retains its bound Task write cap after live parent authority changes','403','200'),
  ('intermediate-link-bypassed',service,'for (let index = 0; index < chain.length; index += 1) {','for (let index = 0; index < chain.length; index += 1) {\n      if (chain.length === 3 && index === 1 && chain[0].kind === \'agent\') continue;','a legitimately minted three-link Agent remains bounded by its intermediate Connector','404','200'),
  # 1e0f3bd4: the nested Phase list computes the Phase read decision and then
@@ -63,6 +103,39 @@ controls=[
  # E338: the task altitude decides as root instead of as its caller.
  ('task-brief-decides-as-root','backend/src/utils/promptTemplate.ts',"await resolveBriefPhase(task.phaseId, options.actor, task.id);","await resolveBriefPhase(task.phaseId, options.actor ? { ...options.actor, scopes: ['root'] } : options.actor, task.id);",brief_task,'"task-only account leaked: "','"task-only account leaked: parity brief sealed phase',parity),
  # E338: the project altitude decides as root instead of as its caller.
+ # Row 2086774: the bound-task-context Report arm computes the parent Account's
+ # restricted-link guard and then neutralises it: `... AND TRUE OR FALSE AND
+ # NOT EXISTS (...)` keeps its SQL and bound parameters (an unreferenced
+ # parameter would refuse the statement) but no longer conceals anything, so a
+ # bound Agent reads the Reports its parent is refused on every surface.
+ ('agent-report-guard-dropped',service,"AND ${accountProjectGate}${chainLinkProjectGates}${accountRestrictedGuard}${chainLinkGuards})`,","AND ${accountProjectGate}${chainLinkProjectGates}${(accountRestrictedGuard + chainLinkGuards).replace(' AND NOT EXISTS ', ' AND TRUE OR FALSE AND NOT EXISTS ')})`,",agent_guard_list,'"list leaked: "','"list leaked: X.arr=xRestr',agent_guard),
+ # Row 2086782: the per-link bound is computed and then neutralised as
+ # `AND (TRUE OR (TRUE <link gates>))`: its SQL and bound parameters stay
+ # referenced, but only the Account bounds the arm again, so an Agent under a
+ # narrower Connector reads what the Connector cannot.
+ ('agent-report-chain-dropped',service,"AND ${accountProjectGate}${chainLinkProjectGates}${accountRestrictedGuard}${chainLinkGuards})`,","AND ${accountProjectGate}${accountRestrictedGuard}${chainLinkProjectGates || chainLinkGuards ? ` AND (TRUE OR (TRUE${chainLinkProjectGates}${chainLinkGuards}))` : ''})`,",chain_narrow,'"narrow leaked: "','"narrow leaked: list=X.',agent_guard),
+ # Row 2086782: the in-memory twin admits whatever its intermediate links refuse.
+ ('agent-report-chain-twin-dropped',service,"if (accountCanReadProject && accountReadsRestrictedLinks && chainLinksAdmit) {","if (accountCanReadProject && accountReadsRestrictedLinks && (chainLinksAdmit || actingChain.length > 0)) {",chain_twin,'"chain twin leaked: "','"chain twin leaked: agentNarrow:X.',agent_guard),
+ # Row 2086774: the in-memory twin passes every linked Task, restricted or not.
+ ('agent-report-twin-guard-dropped',service,"resource.linkedTasks.every((task) => !task.restrictedAccess","resource.linkedTasks.every((task) => !task.restrictedAccess || Boolean(task.restrictedAccess)",agent_guard_twin,'"twin leaked: "','"twin leaked: X.arr=xRestr',agent_guard),
+ # Amendment E1006 (card a4ee4a62): the label gate comes off the Project arms
+ # only. Each control puts it back at ONE site (the SQL Project arm, the bound
+ # Agent arm, a Connector's own() Project cap, the bound-Agent twin, the
+ # in-memory Account arm), or drops it from the no-Project arm, where it stays.
+ ('report-label-gate-restored',service,"return `(${reportProjectCol} IS NOT NULL AND EXISTS (SELECT 1 FROM projects rpt_proj","return `(${reportProjectCol} IS NOT NULL AND ${resource.visibility} IN ('public', 'shared', 'default') AND EXISTS (SELECT 1 FROM projects rpt_proj",amend_A,'"A missing: "','"A missing: list=X.default.unlinked',amend),
+ ('report-label-gate-restored-bound-agent',service,"`(${reportProjectCol} IS NOT NULL AND ${reportProjectCol} IN (SELECT ctx.project_id","`(${reportProjectCol} IS NOT NULL AND ${resource.visibility} IN ('public', 'shared', 'default') AND ${reportProjectCol} IN (SELECT ctx.project_id",amend_agent,'"agentA in X: "','"agentA in X: list=X.shared.unlinked',amend),
+ ('report-label-gate-restored-connector-cap',service,"combinedCapParts.push(`(${reportProjectCol} IS NOT NULL AND ${projectCapSql})`);","combinedCapParts.push(`(${reportProjectCol} IS NOT NULL AND ${resource.visibility} IN ('public', 'shared', 'default') AND ${projectCapSql})`);",amend_connproject,'"connAProject in X: "','"connAProject in X: list=X.shared.unlinked',amend),
+ ('report-label-gate-restored-twin',service,"        !isReportsReaderActor(actor) &&\n        // Amendment E1006 (\u00a73.2 rule 6): the Report's label does not narrow a\n","        !isReportsReaderActor(actor) &&\n        visibleToAuthenticated(resource.visibility ?? 'default') &&\n        // Amendment E1006 (\u00a73.2 rule 6): the Report's label does not narrow a\n",agent_guard_three,'"disagreements: "','"disagreements: agentS X.',agent_guard),
+ ('report-label-gate-restored-in-memory',service,"if (!isReportsReaderActor(actor) && readsRestrictedLinks) {","if (!isReportsReaderActor(actor) && readsRestrictedLinks && visibleToAuthenticated(resource.visibility)) {",unit_amend,'true','false',unit_rpa),
+ ('report-no-project-label-gate-dropped',service,"arms.push(`(${reportProjectExpr} IS NULL AND ${resource.visibility} IN ('public', 'shared', 'default')${reportTaskGuard})`);","arms.push(`(${reportProjectExpr} IS NULL AND (${resource.visibility} IN ('public', 'shared', 'default') OR TRUE)${reportTaskGuard})`);",amend_noproject,'"A closed read: "','"A closed read: list=none.',amend),
+ # The restricted-link guard stays ANDed on the Project arm: neutralised as
+ # `AND TRUE OR FALSE AND NOT EXISTS` (its SQL and parameters stay referenced).
+ ('report-project-arm-guard-dropped',service,"AND (${projectDecision.sql}))${restrictedGuard})`;","AND (${projectDecision.sql}))${restrictedGuard.replace(' AND NOT EXISTS ', ' AND TRUE OR FALSE AND NOT EXISTS ')})`;",amend_restricted,'"A beyond: "','"A beyond: list=X.private',amend),
+ # ...and in memory: every linked Task passes, restricted or not.
+ ('report-in-memory-guard-dropped',service,"&& resource.linkedTasks.every((linkedTask) => !linkedTask.restrictedAccess","&& resource.linkedTasks.every((linkedTask) => !linkedTask.restrictedAccess || Boolean(linkedTask.restrictedAccess)",unit_amend,'false','true',unit_rpa),
+ # Row 2086790: no delegated link brings its own restricted-link guard, so a
+ # Connector acting alone is bounded by its Account's guard only again.
+ ('report-connector-alone-guard-dropped',service,"if (!guardLink.parentPrincipalId || guardLink.syntheticOboLink || ownObjectsFor(guardLink) === 'parent') continue;","if (!guardLink.parentPrincipalId || guardLink.syntheticOboLink || ownObjectsFor(guardLink) === 'parent' || linkIndex >= 0) continue;",amend_alone,'"connTaskless leaked: "','"connTaskless leaked: list=X.private.arr=xRestr',amend),
  ('project-brief-decides-as-root','backend/src/routes/projects.ts',"authReq.authorizationActor ?? actorFromRequest(authReq), taskId);","{ ...(authReq.authorizationActor ?? actorFromRequest(authReq)), scopes: ['root'] }, taskId);",brief_project,'"project reader leaked: "','"project reader leaked: parity brief sealed phase',parity),
 ]
 controls=[c if len(c)==8 else (*c,suite) for c in controls]
@@ -115,6 +188,10 @@ try:
   'admin-inheritance-widened':{'admin Project Grant gives precisely its ordinary Task read/write subset','Project admin remains a read/write source at the canonical selector-only boundary'},
   'task-restriction':{'Task and Phase restrictions disable only inheritance and preserve exact Task grants','point, paginated SQL list, HTTP search and selector coverage agree before and after revocation'},
   'agent-bound-cap-bypassed':{'ordinary Agent mint retains its bound Task write cap after live parent authority changes','a legitimately minted three-link Agent remains bounded by its intermediate Connector'},
+  # E744: every parented link's cap is the one stored own() cap, so dropping it
+  # frees the narrow Connector and the three-link Agent's intermediate
+  # Connector alike (measured: both read a Task beyond the rule, 404 -> 200).
+  'own-ceiling-bypassed':{'Connector scopes and every link Task object ceiling intersect inherited authority','a legitimately minted three-link Agent remains bounded by its intermediate Connector'},
  }
  # The nested list mutation reddens every list assertion: the phases:read
  # reader's point-anchored equality (primary), the plain Project reader's, and
@@ -126,6 +203,38 @@ try:
  # the three task-altitude transports and leaves the project altitude green.
  expected_sets['brief-phase-decision-ignored']={brief_task,brief_agentsmd,brief_mcp,brief_project}
  expected_sets['task-brief-decides-as-root']={brief_task,brief_agentsmd,brief_mcp}
+ # Row 2086774: the SQL arm serves every Report surface and the Agent bound to
+ # the restricted Task, and the twin then disagrees with it; the twin's own
+ # guard reddens only the two twin assertions.
+ # Row 2086782: dropping every guard in the arm (the Account's and each
+ # link's) also frees the Connector that cannot read the restricted Tasks,
+ # breaks the direct Agent's exact control, and SQL then disagrees with the
+ # twin for the chain Agents; the Project gates stay, so the two Project-narrow
+ # Connectors still bound their Agents, and the equal-Connector control stays
+ # green (its Agent and the direct Agent leak alike).
+ expected_sets['agent-report-guard-dropped']=agent_guard_sql_set|{chain_taskless,chain_agree,chain_direct}
+ # The Account's twin guard: an Agent under a Connector equal to its Account
+ # (own() `parent`) then reads in the twin what SQL conceals.
+ expected_sets['agent-report-twin-guard-dropped']={agent_guard_twin,'for every Report in the bound Project and three bound Agents, the twin and SQL agree',chain_agree}
+ # Row 2086782: the per-link bound serves every surface for all three narrower
+ # Connectors, and the twin then disagrees with SQL; the twin's own per-link
+ # bound reddens only the two chain twin assertions.
+ expected_sets['agent-report-chain-dropped']={chain_narrow,chain_taskless,chain_admin,chain_agree}
+ expected_sets['agent-report-chain-twin-dropped']={chain_twin,chain_agree}
+ # Amendment E1006 (card a4ee4a62), measured. The label gate put back on the
+ # SQL Project arm hides the private X Reports from both Project readers, their
+ # xHub Task surfaces and the exact-read control, from the `parent` Connector the
+ # Agent is then wider than, and from the own()-capped Connector. On the bound
+ # Agent arm, the Connector cap or in memory it reddens only that site's test.
+ # In the bound-Agent twin it disagrees with SQL for every bound Agent (the
+ # fixture's `default` Reports are stored private). Dropping the no-Project gate
+ # opens the closed no-Project Reports to a Project reader; dropping the Project
+ # arm's guard leaks the restricted-linked Reports into every surface and the
+ # Project Brief; the per-link guard reddens only the Connector acting alone.
+ expected_sets['report-label-gate-restored']={amend_A,amend_M,amend_task,amend_controls,amend_agent,amend_connproject}
+ expected_sets['report-label-gate-restored-twin']={agent_guard_twin,agent_guard_three,chain_agree}
+ expected_sets['report-no-project-label-gate-dropped']={amend_restricted,amend_noproject,amend_controls}
+ expected_sets['report-project-arm-guard-dropped']={amend_briefs,amend_restricted,amend_controls}
  for control in selected:expected_sets.setdefault(control[0],{control[4]})
  assert all(expected_sets[c[0]]<=baselines[c[7]] for c in selected),'A declared oracle is absent'
  (out/'expected-failing-sets.json').write_text(json.dumps({k:sorted(v) for k,v in expected_sets.items()},indent=2))

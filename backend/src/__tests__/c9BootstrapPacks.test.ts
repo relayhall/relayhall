@@ -29,7 +29,8 @@
  *     REFUSED BEFORE BOOTSTRAP is rendered by production
  *     (`bootstrapPolicySentence()`) and compared byte for byte, because that
  *     prose was previously unbound and could be inverted while this suite
- *     stayed green.
+ *     stayed green. The Worker inflow sentence is bound the same way, against
+ *     the constant production holds (`WORKER_INFLOW_SENTENCE`).
  *
  *  3. THE HOOK IS EXECUTED, NOT READ — and it is executed through the command
  *     `.claude/settings.json` configures, not by calling the script directly.
@@ -96,6 +97,7 @@ import type { McpCallContext } from '../mcp/rest';
 import { MCP_TOOLS, toolByName } from '../mcp/registry';
 import { BOOTSTRAP_TTL_MS } from '../services/McpBootstrapService';
 import { composeOnboardingPack } from '../utils/onboardingPack';
+import { BUILT_IN_WORKFLOW_GUIDANCE, WORKER_INFLOW_SENTENCE } from '../utils/workflowGuidance';
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const read = (relative: string): string =>
@@ -366,6 +368,71 @@ describe('every claim the packs make about the surface is checked against the su
   it('a changed lifetime would fail that check', () => {
     const drifted = read('CLAUDE.md').replace(`for **${TTL_HOURS} hours**`, `for **${TTL_HOURS + 1} hours**`);
     expect(drifted).not.toContain(`bootstrapped for **${TTL_HOURS} hours**`);
+  });
+});
+
+describe('every pack tells a Worker where its leftovers go, in the words production holds', () => {
+  const SECTION_START = '## Then work from the board, not from memory';
+  const SECTION_END = '## Working in this repository';
+
+  /** The one place in a pack the sentence may sit, and how many times it does. */
+  const occurrencesInWorkSection = (text: string): number => {
+    const start = text.indexOf(SECTION_START);
+    const end = text.indexOf(SECTION_END);
+    if (start < 0 || end < start) throw new Error('pack section markers moved');
+    return text.slice(start, end).split(WORKER_INFLOW_SENTENCE).length - 1;
+  };
+
+  it.each(ALL_PACK_FILES)('%s carries the sentence byte for byte, once, in the work section', (file) => {
+    const text = read(file);
+    expect(occurrencesInWorkSection(text)).toBe(1);
+    expect(text.split(WORKER_INFLOW_SENTENCE).length - 1).toBe(1);
+  });
+
+  it.each(ALL_PACK_FILES)('%s reworded by one word fails that check', (file) => {
+    const original = read(file);
+    const drifted = original.replace('A Worker does not create Tasks', 'A Worker may create Tasks');
+    expect(drifted).not.toEqual(original); // the mutation landed
+    expect(occurrencesInWorkSection(drifted)).toBe(0);
+  });
+
+  it('the built-in guidance reads the sentence in its Worker paragraph, once', () => {
+    const [worker, ...rest] = BUILT_IN_WORKFLOW_GUIDANCE.split('\n\n');
+    expect(worker.startsWith('Worker:')).toBe(true);
+    expect(worker).toContain(WORKER_INFLOW_SENTENCE);
+    expect(rest.join('\n\n')).not.toContain(WORKER_INFLOW_SENTENCE);
+  });
+
+  it('the workflow doc quotes the same sentence', () => {
+    expect(read('docs/task-orchestration.md')).toContain(WORKER_INFLOW_SENTENCE);
+  });
+
+  it('the sentence says what it is for, measured here and not from the constant', () => {
+    // An emptied constant is contained in every document, so the comparisons
+    // above alone would stay green. These clauses are written here.
+    for (const clause of [
+      'A Worker does not create Tasks',
+      'leftovers, nice-to-haves and findings',
+      '"Leftovers" section of its own Report',
+      'Orchestrator coordinating the board files them',
+    ]) expect(WORKER_INFLOW_SENTENCE).toContain(clause);
+  });
+
+  it('the sentence is guidance in product vocabulary: it claims no enforcement', () => {
+    // The packs ship publicly, and the board's refusals are the only enforcement.
+    const claimsEnforcement = /\b(cannot|may not|must not|refused|forbidden|denied)\b/i;
+    const internalVocabulary = /\b(lanes?|cards?|dispatcher|sitting|E\d+)\b/i;
+    // Each pattern is shown to catch its own kind first, so a broken pattern
+    // cannot pass the sentence by matching nothing.
+    expect('A Worker may not create Tasks').toMatch(claimsEnforcement);
+    expect('leftovers go on a card').toMatch(internalVocabulary);
+    expect('as ruled in E653').toMatch(internalVocabulary);
+    expect(WORKER_INFLOW_SENTENCE).not.toMatch(claimsEnforcement);
+    expect(WORKER_INFLOW_SENTENCE).not.toMatch(internalVocabulary);
+  });
+
+  it('a Task-creating tool stays on the work plane: the sentence moved no surface', () => {
+    expect(toolByName('relayhall_task_create')?.plane).toBe('work');
   });
 });
 

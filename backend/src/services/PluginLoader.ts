@@ -6,7 +6,7 @@
  */
 import fs from 'fs';
 import { createHash } from 'crypto';
-import { validatePluginContract, pluginPublicBasePath, isSafePluginPath, pluginLoadRefusalReason, pluginAssertionKeyShared } from './PluginHostContract';
+import { validatePluginContract, pluginPublicBasePath, isSafePluginPath, pluginLoadRefusalReason, pluginAssertionKeyShared, PluginContractError } from './PluginHostContract';
 import type { PluginSettingDeclaration } from './PluginSettingsSchema';
 import path from 'path';
 import { generateThemeCss, type ThemeCssOptions } from './pluginTheme';
@@ -272,6 +272,35 @@ function registrySidebarWidget(widget: SidebarWidgetDeclaration | undefined): Si
 /** An unchanged failing outcome is logged again every this many ticks. */
 const HEALTH_REPEAT_LOG_EVERY = 30;
 
+/**
+ * THE DASHBOARD SHELLS A PLUGIN UI ROUTE MAY NOT CLAIM (card 5f1e5cdb, slice
+ * ADM-S1; design section 7.1 S1, correction K11; `/skills` added by the SK-S2
+ * follow-up). The dashboard mounts a plugin UI route at `${path}/*` beside its
+ * own routes, so a route at or under `/admin`, `/settings` or `/skills` would
+ * sit beside that shell (the Administration area, Settings, the Skills pages)
+ * and reach neither the shell nor its guards. The comparison follows the router's own matching: case
+ * is ignored, repeated and trailing slashes do not count, and a path without a
+ * leading slash is read from the root.
+ *
+ * A SEGMENT PREFIX, never a substring: `/admin`, `/settings` or `/skills`
+ * exactly, or followed by `/`. `/ui/settings`, `/api/admin`, `/settings-x` and
+ * `/skillset` claim nothing. And ONLY `ui.routes[].path` is checked — the one manifest field the
+ * dashboard mounts as a route of its own. `ui.settings[].path`,
+ * `ui.sidebar_widget.path` and `api.allow[].path` are plugin-internal paths
+ * behind the plugin's own namespace, and live manifests use `/ui/settings` and
+ * `/api/admin` there; checking them would refuse a working plugin.
+ */
+export const PLUGIN_RESERVED_UI_SHELLS = ['/admin', '/settings', '/skills'] as const;
+
+/** The shell a UI route path claims, or `null` when it claims none. */
+export function pluginUiRouteShellClaim(routePath: string): (typeof PLUGIN_RESERVED_UI_SHELLS)[number] | null {
+  const normalised = `/${routePath}`.toLowerCase().replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
+  for (const shell of PLUGIN_RESERVED_UI_SHELLS) {
+    if (normalised === shell || normalised.startsWith(`${shell}/`)) return shell;
+  }
+  return null;
+}
+
 export class PluginLoader {
   private configPath: string;
   private plugins: Map<string, LoadedPlugin> = new Map();
@@ -460,6 +489,15 @@ export class PluginLoader {
       throw new Error(
         `Invalid api.base_path '${manifest.api.base_path}': must be '${expectedBasePath}'`
       );
+    }
+
+    // Card 5f1e5cdb (slice ADM-S1): `api.base_path` is constrained above,
+    // and now `ui.routes[].path` is too — no UI route may claim a dashboard
+    // shell. The message is a fixed literal; the path is never echoed.
+    for (const route of manifest.ui?.routes ?? []) {
+      if (typeof route?.path === 'string' && pluginUiRouteShellClaim(route.path) !== null) {
+        throw new PluginContractError('PLUGIN_UI_ROUTE_RESERVED', 'UI route claims a dashboard shell path');
+      }
     }
 
     // Check for port conflicts

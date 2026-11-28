@@ -9,7 +9,7 @@ interface StatsCardProps {
   value: number | string;
   trend?: string;
   description?: string;
-  color: 'blue' | 'orange' | 'green' | 'purple' | 'yellow' | 'red' | 'gray';
+  color: 'cyan' | 'blue' | 'yellow' | 'orange' | 'red' | 'green' | 'emerald' | 'purple' | 'gray';
   pulse?: boolean;
   to?: string;
 }

@@ -645,6 +645,13 @@ const GROUP_ROLE_GATE_IMPORTERS: Array<{ file: string; imports: string; calls: s
     calls: ['if (!isLoginSessionKind(input.caller.authMethod)) {'],
     why: "the steward transfers' standing, step 1 (C.6): a login session, else GROUP_OWNER_SESSION_ONLY",
   },
+  {
+    // LENSES-c c2 (AZ-A8, E483): the steward grant arm on /groups/:id/grants.
+    file: 'services/StewardGrantService.ts',
+    imports: "import { isLoginSessionKind } from '../utils/administratorSession';",
+    calls: ['if (!isLoginSessionKind(caller.authMethod)) {'],
+    why: "the steward grant arm's standing, step 1: a login session, else STEWARD_GRANT_REQUIRES_SESSION",
+  },
 ];
 
 describe('LC-C5 - the Group-role gates are importers of the one classification', () => {

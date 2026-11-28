@@ -60,7 +60,7 @@ beforeEach(() => {
   jest.spyOn(registry, 'resolve').mockResolvedValue({ id: 'parent', key: stored.blueprint.key });
   jest.spyOn(registry, 'get').mockImplementation(async () => ({ status: 'published', document: stored }));
 });
-afterEach(() => { jest.restoreAllMocks(); jsonBodyOptions.limit = 102400; Object.assign(documentCode.blueprintLimits, shippedLimits); });
+afterEach(() => { jest.restoreAllMocks(); jsonBodyOptions.limit = 1048576; Object.assign(documentCode.blueprintLimits, shippedLimits); });
 async function boundary(point: string, d: documentCode.BlueprintDocument) {
   stored = d;
   if (point === 'save') return registry.save(caller, d);

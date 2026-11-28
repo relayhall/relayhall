@@ -110,6 +110,66 @@ surfaces that exist and are granted; a missing source is unavailable, never
 zero and never passed. A disposable readiness run needs explicit fixture
 authority from the board owner.
 
+### Session continuity and MOC notes
+
+When a granted knowledge source declares notes support:
+
+- **Picking up where the last session left off:** search notes with
+  `relayhall_knowledge_source_search` narrowed by note categories
+  (`relaybrain:note-moc`, `relaybrain:note-session`,
+  `relaybrain:note-decision`, `relaybrain:note-architecture`,
+  `relaybrain:note-howto`, `relaybrain:note-note`), read a note with
+  `relayhall_knowledge_source_get`, and walk its outbound links, backlinks and
+  Report/Task references with `relayhall_knowledge_note_links` (bounded to
+  depth 1 or 2, up to 24 neighbours per page).
+- **One governed write door (`propose -> preview -> commit`):** writing requires
+  `knowledge-contents:write` (not in the default 16-scope harness template;
+  widened per connector or named at Agent mint). Use
+  `relayhall_knowledge_note_propose`, `relayhall_knowledge_note_preview` and
+  `relayhall_knowledge_note_commit`. Note types (`noteType`) are `note`
+  (default), `moc`, `architecture`, `decision`, `session` and `howto`; never
+  use reserved curator prefixes (`moc-*`, `hub-*`).
+- **Explicit links with revision provenance:** Markdown link targets use
+  `rh-handle:<sealed-handle>` for another note (`[[wikilinks]]` and bare
+  titles stay plain text and are never resolved; each note link is checked like
+  a declared basis item under the INTERSECTION audience rule, the Governor
+  replaces `rh-handle:<sealed-handle>` on commit with an opaque
+  `rb:link/<32-hex>` token in the stored body, and targets are revealed only
+  through `relayhall_knowledge_note_links`),
+  `relayhall:report/<id>@<content-hash>` for a Report,
+  `relayhall:task/<id>@stream:<stream-entry-id>` for a Task, and
+  `sha256:<64-hex>` for an attachment reference.
+- **One `session` note per `(account, project, bound Task or connector)`:**
+  record "what I did, what is open, next steps, links", carrying the
+  `(account, project, bound Task or connector)` key in the note's title or tags
+  (an agent convention, not a store key, because the write assertion names only
+  the Account plus `via`) so parallel lanes of one Account never collide on one
+  note (`revision_conflict`). The default target is the project compartment
+  when working on a project Task, else the personal compartment.
+- **MOC (`moc`) notes and the INTERSECTION audience rule:** a `moc` note's body
+  is a list of links, optionally grouped under headings. Its audience follows
+  **INTERSECTION** across its linked notes — it cannot be wider than the
+  narrowest note it links, so a project `moc` cannot link `session` or
+  `decision` notes written in a personal compartment
+  (`audience_exceeds_basis`). Update the project `moc` linking the current
+  `session`, `decision` and `architecture` notes **only at a session's end**
+  (no automatic regeneration).
+- **Shared Account ceilings (budget):** all Connectors and Agents of one
+  Account share its Governor ceilings (20 open proposals and 100 commits per
+  Account per UTC day, 40 open globally; 400/day on the Knowledge Fabric
+  relay). Keep proposals tidy and update the project `moc` once at session end.
+
+### Documents
+
+Document bytes never travel over MCP: use the CLI to upload, verify and download
+documents (`relayhall knowledge upload <file> [--target ...] [--attached-to <handle>] [--commit]`,
+`relayhall knowledge download <handle> -o <file>`, and
+`relayhall knowledge status <handle>`), and use the MCP document tools
+(`relayhall_knowledge_document_preview`, `relayhall_knowledge_document_commit`,
+`relayhall_knowledge_document_retire`, `relayhall_knowledge_document_status`)
+for metadata-only review, commit, retirement and digestion status under
+`knowledge-documents:write` and `knowledge-contents:read`.
+
 ## 6. Result
 
 Finish with one compact readiness matrix, one row per capability:

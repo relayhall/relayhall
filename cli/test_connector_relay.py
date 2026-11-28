@@ -1,0 +1,793 @@
+"""The connector's loopback OTLP/HTTP relay and `relayhall connector telemetry on | off | status` (telemetry design
+S-B sections 3.1 and 4, slices S-B1 and S-B2; design v3 section 3.1, E961).
+
+What these pin:
+ - the relay listens on 127.0.0.1 only and answers OTLP/HTTP logs under `/<path secret>/v1/logs` alone; any other
+   path, method or secret (or a relay switched off since) is a 404 with no body;
+ - it takes JSON or protobuf up to 4 MiB, answers the empty OTLP success, and a 503 with Retry-After when its 8 MiB
+   queue is full; it refuses a compressed body and an unknown media type;
+ - it forwards under the connector's token to POST /api/telemetry/otlp/v1/logs, joins JSON exports within 1 MiB
+   and 1000 records, sends protobuf one by one, and follows the board's answers (429 waits and resends, a 5xx or
+   no answer is tried three times, a 4xx is dropped under the board's code); it keeps counts and codes only;
+ - a port in use never moves it (RELAY_PORT_IN_USE);
+ - `telemetry on` writes exactly the four managed keys into Claude Code's user settings `env`, never
+   OTEL_LOG_USER_PROMPTS, refuses a file that already sets an export key it did not write (naming the key, never
+   its value; nothing changed), keeps the path secret out of connector.json and every output, and rotates it when
+   run again; `off` removes exactly what `on` wrote (a key changed since stays and is named) and restores the file;
+   both are idempotent; `status` writes nothing;
+ - Codex is refused as not yet supported (exit 3, nothing changed), VS Code and Antigravity too, and an unknown
+   harness fails closed;
+ - `connector run` serves the relay with or without the ring; uninstall removes the keys.
+"""
+import hashlib
+import json
+import re
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+import relayhall_connector as connector
+import relayhall_connector_relay as relay_module
+from connector_testkit import HANDLE, TOKEN, StubBoard, make_runtime, output, run_verb
+
+SECRET = "A" * 21 + "b" * 21 + "_"
+CANARY = "canary-value-0f3a-must-not-print"
+
+
+@pytest.fixture
+def board():
+    with StubBoard() as stub:
+        stub.otlp = []
+        stub.otlp_answers = []
+
+        def routes(method, path, headers, body):
+            if method == "POST" and path == "/api/telemetry/otlp/v1/logs":
+                stub.otlp.append({"headers": headers, "body": body})
+                if stub.otlp_answers:
+                    return stub.otlp_answers.pop(0)
+                encoding = headers.get("Content-Type")
+                return 200, (b"{}" if encoding == relay_module.JSON_TYPE else b""), encoding
+            return None
+        stub.routes = routes
+        yield stub
+
+
+def installed(tmp_path, board, harness="claude-code"):
+    rt = make_runtime(tmp_path, board)
+    rt.opener = None
+    assert run_verb(rt, ["install", "--harness", harness, "--board", board.origin, "--name", HANDLE]) == 0, output(rt)
+    rt.stdout.truncate(0)
+    rt.stdout.seek(0)
+    rt.stderr.truncate(0)
+    rt.stderr.seek(0)
+    return rt
+
+
+def settings_file(rt):
+    return Path(rt.environ["USERPROFILE"]) / ".claude" / "settings.json"
+
+
+def manifest(rt):
+    return connector.load_manifest(rt, HANDLE)
+
+
+def manifest_text(rt):
+    return (connector.state_dir(rt, HANDLE) / connector.MANIFEST).read_text(encoding="utf-8")
+
+
+def snapshot(root):
+    return {str(p): p.read_bytes() for p in Path(root).rglob("*") if p.is_file()}
+
+
+def export(records=1, marker="x"):
+    return {"resourceLogs": [{"resource": {"attributes": []}, "scopeLogs": [
+        {"scope": {"name": "s"}, "logRecords": [{"body": {"stringValue": f"{marker}{i}"}} for i in range(records)]}]}]}
+
+
+def post(port, path, body=b"{}", content_type="application/json", method="POST", headers=None):
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body if method == "POST" else None,
+                                     method=method)
+    if content_type:
+        request.add_header("Content-Type", content_type)
+    for key, value in (headers or {}).items():
+        request.add_header(key, value)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=10) as response:
+            return response.status, response.read(), dict(response.headers)
+    except urllib.error.HTTPError as error:
+        return error.code, error.read(), dict(error.headers)
+
+
+def make_relay(board, tmp_path, digest=None, interval=3600.0, **kwargs):
+    current = {"digest": hashlib.sha256(SECRET.encode()).hexdigest() if digest is None else digest}
+    relay = relay_module.Relay(relay_module.free_port(), lambda: current["digest"], board.origin, lambda: TOKEN,
+                               state_path=tmp_path / "relay-state.json", interval=interval, **kwargs)
+    relay.current = current
+    relay.waits = []
+    relay._wait = relay.waits.append  # retries and back-off are recorded, never slept
+    return relay
+
+
+@pytest.fixture
+def relay(board, tmp_path):
+    started = make_relay(board, tmp_path).start()
+    yield started
+    started.stop()
+
+
+LOGS = f"/{SECRET}/v1/logs"
+
+
+# ── the listener ───────────────────────────────────────────────────────────────
+
+def test_the_relay_listens_on_the_loopback_only(relay):
+    host, port = relay.server.server_address[:2]
+    assert (host, port) == ("127.0.0.1", relay.port)
+
+
+@pytest.mark.parametrize("path, method", [
+    ("/", "POST"), ("/v1/logs", "POST"), (f"/{SECRET}/v1/traces", "POST"), (f"/{SECRET}/v1/metrics", "POST"),
+    (f"/{SECRET}/v1/logs/", "POST"), (f"/{SECRET}/v1/logs?x=1", "POST"), (f"/{SECRET[:-1]}x/v1/logs", "POST"),
+    (f"/{SECRET}x/v1/logs", "POST"), (f"/{SECRET}/{SECRET}/v1/logs", "POST"), (LOGS, "GET"), (LOGS, "PUT"),
+    (LOGS, "DELETE")])
+def test_anything_but_the_secret_logs_path_is_a_404_with_no_body(relay, path, method):
+    status, body, _ = post(relay.port, path, json.dumps(export()).encode(), method=method)
+    assert (status, body) == (404, b"")
+    assert relay.queue == [] and relay.counts["received"] == 0
+
+
+def test_a_relay_switched_off_since_it_started_answers_404(relay):
+    relay.current["digest"] = None
+    assert post(relay.port, LOGS, json.dumps(export()).encode())[:2] == (404, b"")
+    relay.current["digest"] = hashlib.sha256(b"another-secret").hexdigest()
+    assert post(relay.port, LOGS, json.dumps(export()).encode())[:2] == (404, b"")
+    assert relay.counts["received"] == 0
+
+
+def test_json_and_protobuf_exports_get_the_empty_otlp_success(relay):
+    status, body, headers = post(relay.port, LOGS, json.dumps(export()).encode())
+    assert (status, body, headers.get("Content-Type")) == (200, b"{}", "application/json")
+    status, body, headers = post(relay.port, LOGS, b"\x0a\x00", content_type="application/x-protobuf")
+    assert (status, body, headers.get("Content-Type")) == (200, b"", "application/x-protobuf")
+    assert relay.counts["received"] == 2 and len(relay.queue) == 2
+
+
+@pytest.mark.parametrize("content_type, extra, status", [
+    ("text/plain", {}, 415), (None, {}, 415), ("application/json", {"Content-Encoding": "gzip"}, 415)])
+def test_an_export_the_relay_cannot_forward_unread_is_refused(relay, content_type, extra, status):
+    assert post(relay.port, LOGS, b"{}", content_type=content_type, headers=extra)[0] == status
+    assert relay.queue == []
+
+
+def test_an_export_over_four_mebibytes_is_refused(relay):
+    big = b"x" * (relay_module.MAX_REQUEST_BYTES + 1)
+    try:
+        status = post(relay.port, LOGS, big, content_type="application/x-protobuf")[0]
+    except (ConnectionError, urllib.error.URLError):
+        status = 413  # the relay may close before the client finished sending
+    assert status == 413 and relay.queue == []
+    assert post(relay.port, LOGS, b"x" * relay_module.MAX_REQUEST_BYTES, content_type="application/x-protobuf")[0] \
+        == 200
+
+
+def test_a_full_queue_answers_503_with_retry_after(relay, monkeypatch):
+    monkeypatch.setattr(relay_module, "QUEUE_MAX_BYTES", 10)
+    assert post(relay.port, LOGS, b"12345678", content_type="application/x-protobuf")[0] == 200
+    status, body, headers = post(relay.port, LOGS, b"12345678", content_type="application/x-protobuf")
+    assert (status, body, headers.get("Retry-After")) == (503, b"", "5")
+    assert len(relay.queue) == 1 and relay.counts["refused"] == {"QUEUE_FULL": 1}
+
+
+def test_a_port_in_use_never_moves_the_relay(board, tmp_path):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen(1)
+        relay = make_relay(board, tmp_path)
+        relay.port = taken.getsockname()[1]
+        with pytest.raises(relay_module.RelayError) as caught:
+            relay.start()
+    assert caught.value.code == "RELAY_PORT_IN_USE"
+    assert json.loads((tmp_path / "relay-state.json").read_text())["status"] == "RELAY_PORT_IN_USE"
+
+
+# ── forwarding ─────────────────────────────────────────────────────────────────
+
+def test_json_exports_are_joined_into_one_request_under_the_connectors_token(relay, board):
+    for marker in ("a", "b", "c"):
+        assert post(relay.port, LOGS, json.dumps(export(2, marker)).encode())[0] == 200
+    assert relay.forward_once() is True
+    assert len(board.otlp) == 1
+    sent = board.otlp[0]
+    assert sent["headers"]["Authorization"] == f"Bearer {TOKEN}"
+    assert sent["headers"]["Content-Type"] == "application/json"
+    joined = json.loads(sent["body"])
+    assert joined == {"resourceLogs": export(2, "a")["resourceLogs"] + export(2, "b")["resourceLogs"]
+                      + export(2, "c")["resourceLogs"]}
+    assert (relay.counts["forwarded"], relay.counts["joined"], relay.counts["batches"]) == (3, 2, 1)
+    assert relay.forward_once() is False and len(board.otlp) == 1
+
+
+def test_protobuf_exports_go_one_by_one_and_bytes_as_received(relay, board):
+    first, second = b"\x0a\x03abc", b"\x0a\x03def"
+    for body in (first, second):
+        post(relay.port, LOGS, body, content_type="application/x-protobuf")
+    relay.forward_once()
+    relay.forward_once()
+    assert [s["body"] for s in board.otlp] == [first, second]
+    assert {s["headers"]["Content-Type"] for s in board.otlp} == {"application/x-protobuf"}
+
+
+def test_a_join_stays_within_one_thousand_records(relay, board):
+    for count in (600, 600):
+        post(relay.port, LOGS, json.dumps(export(count)).encode())
+    relay.forward_once()
+    assert relay_module.count_records(json.loads(board.otlp[0]["body"])) == 600
+    relay.forward_once()
+    assert len(board.otlp) == 2
+
+
+def test_a_join_stays_within_one_mebibyte(relay, board):
+    half = relay_module.MAX_FORWARD_BYTES // 2 + 10
+    for marker in ("a", "b"):
+        document = export(1, marker)
+        document["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["body"]["stringValue"] = marker * half
+        post(relay.port, LOGS, json.dumps(document).encode())
+    relay.forward_once()
+    relay.forward_once()
+    assert len(board.otlp) == 2 and all(len(s["body"]) <= relay_module.MAX_FORWARD_BYTES for s in board.otlp)
+
+
+def test_an_export_that_is_not_plain_otlp_json_goes_alone_and_unchanged(relay, board):
+    odd = b'{"resourceLogs": [], "extra": 1}'
+    post(relay.port, LOGS, json.dumps(export()).encode())
+    post(relay.port, LOGS, odd)
+    post(relay.port, LOGS, json.dumps(export()).encode())
+    for _ in range(3):
+        relay.forward_once()
+    assert [s["body"] for s in board.otlp][1] == odd and len(board.otlp) == 3
+
+
+def test_a_429_waits_its_retry_after_and_resends_the_same_batch(relay, board):
+    board.otlp_answers = [(429, {"code": 8, "rhCode": "RATE_LIMITED"}, "application/json", {"Retry-After": "2"})]
+    post(relay.port, LOGS, json.dumps(export()).encode())
+    relay.forward_once()
+    assert len(board.otlp) == 2 and board.otlp[0]["body"] == board.otlp[1]["body"]
+    assert relay.waits == [2] and relay.counts["forwarded"] == 1 and relay.counts["dropped"] == {}
+
+
+def test_a_board_that_keeps_failing_is_tried_three_times_then_the_batch_is_dropped(relay, board):
+    board.otlp_answers = [(503, {"rhCode": "X"}), (502, None), (500, None)]
+    post(relay.port, LOGS, json.dumps(export()).encode())
+    relay.forward_once()
+    assert len(board.otlp) == 3 and relay.counts["dropped"] == {"HTTP_500": 1} and relay.counts["forwarded"] == 0
+    assert relay.queue == []  # nothing is spooled
+
+
+@pytest.mark.parametrize("answer, code", [
+    ((403, {"code": 7, "rhCode": "OTLP_PRODUCT_NOT_DECLARED"}), "OTLP_PRODUCT_NOT_DECLARED"),
+    ((400, {"code": 3, "rhCode": "OTLP_DECODE_FAILED"}), "OTLP_DECODE_FAILED"),
+    ((401, {"error": "Unauthorized"}), "HTTP_401"),
+    ((403, {"rhCode": "not a code; " + CANARY}), "HTTP_403")])
+def test_a_refusal_is_dropped_under_the_boards_code_and_never_retried(relay, board, answer, code):
+    board.otlp_answers = [answer]
+    post(relay.port, LOGS, json.dumps(export()).encode())
+    relay.forward_once()
+    assert len(board.otlp) == 1 and relay.counts["dropped"] == {code: 1} and relay.waits == []
+    assert CANARY not in json.dumps(relay_module.read_state(relay.state_path.parent))
+
+
+def test_an_unreachable_board_is_tried_three_times(board, tmp_path):
+    relay = make_relay(board, tmp_path)
+    relay.board = "http://127.0.0.1:9"
+    relay._bearer = TOKEN
+    relay.accept("application/json", json.dumps(export()).encode())
+    relay.forward_once()
+    assert relay.counts["dropped"] == {"BOARD_UNAVAILABLE": 1} and len(relay.waits) == 2
+
+
+def test_the_relay_keeps_counts_and_codes_only(relay, board, tmp_path):
+    post(relay.port, LOGS, json.dumps(export(1, CANARY)).encode())
+    relay.forward_once()
+    state_text = (tmp_path / "relay-state.json").read_text()
+    state = json.loads(state_text)
+    assert (state["forwarded"], state["status"], state["port"]) == (1, "listening", relay.port)
+    for secret in (SECRET, TOKEN, TOKEN.split(".", 1)[1], CANARY):
+        assert secret not in state_text
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["relay-state.json"]  # no spool
+
+
+def test_the_forwarder_sends_at_most_one_request_per_interval(board, tmp_path):
+    relay = make_relay(board, tmp_path, interval=0.3)
+    relay._wait = lambda seconds: relay.stopping.wait(seconds)
+    relay.start()
+    try:
+        for _ in range(4):
+            post(relay.port, LOGS, b"\x0a\x00", content_type="application/x-protobuf")
+        time.sleep(0.75)
+        assert 1 <= len(board.otlp) <= 3
+    finally:
+        relay.stop()
+
+
+# ── telemetry on | off | status ────────────────────────────────────────────────
+
+def test_on_writes_the_four_managed_keys_and_enables_the_relay(tmp_path, board):
+    rt = installed(tmp_path, board)
+    assert run_verb(rt, ["telemetry", "on"]) == 0, output(rt)
+    env = json.loads(settings_file(rt).read_text())["env"]
+    assert set(env) == {"CLAUDE_CODE_ENABLE_TELEMETRY", "OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                        "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"}
+    assert (env["CLAUDE_CODE_ENABLE_TELEMETRY"], env["OTEL_LOGS_EXPORTER"], env["OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"]) \
+        == ("1", "otlp", "http/protobuf")
+    found = re.fullmatch(r"http://127\.0\.0\.1:(\d+)/([A-Za-z0-9_-]{43})/v1/logs", env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"])
+    assert found
+    port, path_secret = int(found.group(1)), found.group(2)
+    relay = manifest(rt)["relay"]
+    assert relay == {"enabled": True, "port": port, "pathSecretSha256": hashlib.sha256(path_secret.encode()).hexdigest()}
+    assert path_secret not in manifest_text(rt) and path_secret not in output(rt)
+    assert "OTEL_LOG_USER_PROMPTS" not in settings_file(rt).read_text()
+
+
+def test_on_honours_claude_config_dir_and_keeps_the_persons_other_settings(tmp_path, board):
+    rt = installed(tmp_path, board)
+    folder = tmp_path / "claude-b"
+    folder.mkdir()
+    rt.environ["CLAUDE_CONFIG_DIR"] = str(folder)
+    before = {"model": "opus", "env": {"MY_VAR": "1"}, "permissions": {"allow": ["Bash(ls)"]}}
+    (folder / "settings.json").write_text(json.dumps(before, indent=2))
+    assert run_verb(rt, ["telemetry", "on"]) == 0, output(rt)
+    after = json.loads((folder / "settings.json").read_text())
+    assert after["model"] == "opus" and after["permissions"] == before["permissions"]
+    assert after["env"]["MY_VAR"] == "1" and len(after["env"]) == 5
+    assert not settings_file(rt).exists()
+
+
+@pytest.mark.parametrize("key", ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_LOGS_EXPORTER", "CLAUDE_CODE_ENABLE_TELEMETRY",
+                                 "OTEL_LOG_USER_PROMPTS", "otel_exporter_otlp_endpoint"])
+def test_on_refuses_a_file_with_an_export_key_it_did_not_write(tmp_path, board, key):
+    rt = installed(tmp_path, board)
+    settings_file(rt).parent.mkdir(parents=True, exist_ok=True)
+    settings_file(rt).write_text(json.dumps({"env": {key: CANARY}}))
+    before, record = snapshot(tmp_path), manifest_text(rt)
+    assert run_verb(rt, ["telemetry", "on"]) == 1
+    text = output(rt)
+    assert key in text and "Nothing was changed" in text and CANARY not in text
+    assert snapshot(tmp_path) == before and manifest_text(rt) == record
+
+
+@pytest.mark.parametrize("content", ["{\n  // a comment\n}", "[1, 2]", '{"env": []}', '{"env": {}, "env": {}}'])
+def test_on_refuses_a_file_it_cannot_rewrite_safely(tmp_path, board, content):
+    rt = installed(tmp_path, board)
+    settings_file(rt).parent.mkdir(parents=True, exist_ok=True)
+    settings_file(rt).write_text(content)
+    before = snapshot(tmp_path)
+    assert run_verb(rt, ["telemetry", "on"]) == 1
+    assert "Nothing was changed" in output(rt) and snapshot(tmp_path) == before
+
+
+def test_on_again_rotates_the_path_secret_and_keeps_the_port_and_the_record(tmp_path, board):
+    rt = installed(tmp_path, board)
+    original = json.dumps({"theme": "dark"}, indent=2) + "\n"
+    settings_file(rt).parent.mkdir(parents=True, exist_ok=True)
+    settings_file(rt).write_text(original)
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    first_env = json.loads(settings_file(rt).read_text())["env"]
+    first = manifest(rt)
+    assert run_verb(rt, ["telemetry", "on"]) == 0, output(rt)
+    second_env = json.loads(settings_file(rt).read_text())["env"]
+    second = manifest(rt)
+    assert set(first_env) == set(second_env)
+    assert first_env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] != second_env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"]
+    assert first["relay"]["port"] == second["relay"]["port"]
+    assert first["relay"]["pathSecretSha256"] != second["relay"]["pathSecretSha256"]
+    assert (second["telemetry"]["createdFile"], second["telemetry"]["createdEnv"]) == (False, True)
+    assert "rotated" in output(rt)
+    # ... and `off` still puts the file back exactly as it was before the first `on`.
+    assert run_verb(rt, ["telemetry", "off"]) == 0, output(rt)
+    assert settings_file(rt).read_text() == original
+    assert "telemetry" not in manifest(rt) and manifest(rt)["relay"] == {"enabled": False, "port": first["relay"]["port"]}
+
+
+def test_off_removes_a_file_on_created_and_is_idempotent(tmp_path, board):
+    rt = installed(tmp_path, board)
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    assert run_verb(rt, ["telemetry", "off"]) == 0, output(rt)
+    assert not settings_file(rt).exists()
+    before, record = snapshot(tmp_path), manifest_text(rt)
+    assert run_verb(rt, ["telemetry", "off"]) == 0
+    assert "already off" in output(rt) and snapshot(tmp_path) == before and manifest_text(rt) == record
+
+
+def test_off_leaves_a_key_changed_since_and_names_it(tmp_path, board):
+    rt = installed(tmp_path, board)
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    data = json.loads(settings_file(rt).read_text())
+    data["env"]["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = "http://collector.example.invalid/v1/logs"
+    settings_file(rt).write_text(json.dumps(data))
+    assert run_verb(rt, ["telemetry", "off"]) == 0
+    env = json.loads(settings_file(rt).read_text())["env"]
+    assert env == {"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://collector.example.invalid/v1/logs"}
+    assert "left OTEL_EXPORTER_OTLP_LOGS_ENDPOINT in place" in output(rt)
+
+
+def test_status_writes_nothing_and_never_shows_the_path_secret(tmp_path, board):
+    rt = installed(tmp_path, board)
+    assert run_verb(rt, ["telemetry", "status"]) == 0
+    assert "telemetry  off (claude-code)" in output(rt)
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    path_secret = json.loads(settings_file(rt).read_text())["env"]["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"].split("/")[3]
+    before = snapshot(tmp_path)
+    for _ in range(2):
+        assert run_verb(rt, ["telemetry", "status"]) == 0
+    assert snapshot(tmp_path) == before
+    text = output(rt)
+    assert "telemetry  on (claude-code)" in text and "OTEL_LOGS_EXPORTER present" in text
+    assert "<path secret>" in text and path_secret not in text
+    assert run_verb(rt, ["status"]) == 0 and path_secret not in output(rt)
+
+
+@pytest.mark.parametrize("harness", ["codex", "vscode", "antigravity"])
+def test_on_and_off_refuse_a_harness_without_a_recorded_export_route(tmp_path, board, harness):
+    rt = installed(tmp_path, board, harness=harness)
+    before, record = snapshot(tmp_path), manifest_text(rt)
+    for verb in ("on", "off"):
+        assert run_verb(rt, ["telemetry", verb]) == connector.EXIT_UNSUPPORTED
+        assert "Nothing was changed" in output(rt)
+    assert snapshot(tmp_path) == before and manifest_text(rt) == record
+    assert run_verb(rt, ["telemetry", "status"]) == 0 and "not available" in output(rt)
+    if harness == "codex":
+        assert "not yet supported for codex" in output(rt)
+
+
+def test_an_unknown_harness_fails_closed(tmp_path, board):
+    rt = installed(tmp_path, board)
+    record = manifest(rt)
+    record["harness"] = "something-else"
+    connector.save_manifest(rt, record)
+    before = snapshot(tmp_path)
+    for verb in ("on", "off", "status"):
+        assert run_verb(rt, ["telemetry", verb]) == 1
+    assert snapshot(tmp_path) == before and "unknown harness" in output(rt)
+
+
+def test_uninstall_removes_the_managed_keys(tmp_path, board):
+    rt = installed(tmp_path, board)
+    settings_file(rt).parent.mkdir(parents=True, exist_ok=True)
+    settings_file(rt).write_text(json.dumps({"theme": "dark"}))
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    (connector.state_dir(rt, HANDLE) / relay_module.STATE_FILE).write_text("{}")
+    assert run_verb(rt, ["uninstall"]) == 0, output(rt)
+    assert json.loads(settings_file(rt).read_text()) == {"theme": "dark"}
+    assert not connector.state_dir(rt, HANDLE).exists()
+
+
+# ── connector run ──────────────────────────────────────────────────────────────
+
+class StubRelay:
+    def __init__(self, fail=None):
+        self.fail, self.events = fail, []
+
+    def start(self):
+        self.events.append("start")
+        if self.fail:
+            raise relay_module.RelayError(self.fail)
+        return self
+
+    def stop(self):
+        self.events.append("stop")
+
+
+class StubDaemon:
+    def __init__(self, events):
+        self.events = events
+
+    def serve(self):
+        self.events.append("serve")
+        return 0
+
+    def stop(self):
+        self.events.append("daemon stop")
+
+
+def test_run_serves_the_relay_alone_when_the_ring_is_off(tmp_path, board):
+    rt = installed(tmp_path, board)
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    stub = StubRelay()
+    seen = []
+    rt.relay = lambda name, record, settings: seen.append(settings) or stub
+    rt.relay_daemon = lambda name, record, server: StubDaemon(stub.events)
+    rt.ring = lambda *a: pytest.fail("no ring without ring.json")
+    assert run_verb(rt, ["run", "--name", HANDLE]) == 0, output(rt)
+    assert stub.events == ["start", "serve", "stop"]
+    assert seen == [{"port": manifest(rt)["relay"]["port"], "digest": manifest(rt)["relay"]["pathSecretSha256"]}]
+    assert "relay stopped" in output(rt)
+
+
+def test_run_records_a_port_in_use_and_fails(tmp_path, board):
+    rt = installed(tmp_path, board)
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    stub = StubRelay(fail="RELAY_PORT_IN_USE")
+    rt.relay = lambda *a: stub
+    rt.relay_daemon = lambda *a: pytest.fail("no daemon without a relay")
+    assert run_verb(rt, ["run", "--name", HANDLE]) == connector.EXIT_FAILED
+    state = json.loads((connector.state_dir(rt, HANDLE) / "run-state.json").read_text())
+    assert "RELAY_PORT_IN_USE" in state["result"]
+
+
+def test_run_serves_the_relay_beside_the_ring(tmp_path, board):
+    import relayhall_connector_ring as ring_module
+    rt = installed(tmp_path, board)
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    work = tmp_path / "work"
+    work.mkdir()
+    (connector.state_dir(rt, HANDLE) / ring_module.RING_FILE).write_text(json.dumps(
+        {"schemaVersion": "rh.connector-ring/1", "enabled": True, "workdirs": [{"path": str(work)}]}))
+    stub = StubRelay()
+
+    class StubRing:
+        def serve(self):
+            stub.events.append("ring")
+            return 0
+
+        def stop(self):
+            pass
+    rt.relay = lambda *a: stub
+    rt.ring = lambda *a: StubRing()
+    assert run_verb(rt, ["run", "--name", HANDLE]) == 0, output(rt)
+    assert stub.events == ["start", "ring", "stop"] and "ring stopped" in output(rt)
+
+
+def test_run_without_the_relay_is_the_one_cycle_run(tmp_path, board):
+    rt = installed(tmp_path, board)
+    rt.relay = lambda *a: pytest.fail("no relay while telemetry is off")
+    assert run_verb(rt, ["run", "--name", HANDLE]) == 0
+    assert "collector not configured" in output(rt)
+    assert run_verb(rt, ["telemetry", "on"]) == 0 and run_verb(rt, ["telemetry", "off"]) == 0
+    assert run_verb(rt, ["run", "--name", HANDLE]) == 0
+
+
+def test_a_damaged_relay_record_is_named_and_the_relay_not_started(tmp_path, board):
+    rt = installed(tmp_path, board)
+    record = manifest(rt)
+    record["relay"] = {"enabled": True, "port": "4318"}
+    connector.save_manifest(rt, record)
+    rt.relay = lambda *a: pytest.fail("a damaged relay record starts nothing")
+    assert run_verb(rt, ["run", "--name", HANDLE]) == 0
+    assert "RELAY_CONFIG_INVALID" in output(rt)
+
+
+def test_end_to_end_a_claude_export_reaches_the_board_through_the_relay(tmp_path, board):
+    """`telemetry on`, then the real relay the daemon builds from connector.json, then an export posted to the very
+    endpoint Claude Code's settings now name: the board receives it under the connector's token."""
+    rt = installed(tmp_path, board)
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    endpoint = json.loads(settings_file(rt).read_text())["env"]["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"]
+    real = rt.relay(HANDLE, manifest(rt), relay_module.relay_settings(manifest(rt)))
+    real.start()
+    try:
+        port, path = endpoint.split("127.0.0.1:")[1].split("/", 1)
+        assert post(int(port), "/" + path, json.dumps(export()).encode())[0] == 200
+        real.forward_once()
+        assert len(board.otlp) == 1 and board.otlp[0]["headers"]["Authorization"] == f"Bearer {TOKEN}"
+        assert json.loads(board.otlp[0]["body"]) == export()
+        # `off` takes effect on the running relay at once.
+        assert run_verb(rt, ["telemetry", "off"]) == 0
+        assert post(int(port), "/" + path, json.dumps(export()).encode())[:2] == (404, b"")
+    finally:
+        real.stop()
+
+
+def test_end_to_end_a_claude_protobuf_export_reaches_the_board_through_the_relay(tmp_path, board):
+    """`telemetry on` configures `http/protobuf`, and an OTLP/HTTP protobuf export posted to that endpoint reaches
+    the board intact with `application/x-protobuf` under the connector's token."""
+    rt = installed(tmp_path, board)
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    env = json.loads(settings_file(rt).read_text())["env"]
+    assert env["OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"] == "http/protobuf"
+    endpoint = env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"]
+    payload = b"\x0a\x0d\x0a\x0bclaude-code"
+    real = rt.relay(HANDLE, manifest(rt), relay_module.relay_settings(manifest(rt)))
+    real.start()
+    try:
+        port, path = endpoint.split("127.0.0.1:")[1].split("/", 1)
+        status, body, headers = post(int(port), "/" + path, payload, content_type="application/x-protobuf")
+        assert (status, body, headers.get("Content-Type")) == (200, b"", "application/x-protobuf")
+        real.forward_once()
+        assert len(board.otlp) == 1
+        assert board.otlp[0]["headers"]["Authorization"] == f"Bearer {TOKEN}"
+        assert board.otlp[0]["headers"]["Content-Type"] == "application/x-protobuf"
+        assert board.otlp[0]["body"] == payload
+        assert run_verb(rt, ["telemetry", "off"]) == 0
+        assert post(int(port), "/" + path, payload, content_type="application/x-protobuf")[:2] == (404, b"")
+    finally:
+        real.stop()
+
+
+def test_on_again_upgrades_a_prior_http_json_install_to_http_protobuf(tmp_path, board):
+    """Re-running `telemetry on` on a connector previously enabled with `http/json` upgrades settings.json and the
+    manifest record cleanly to `http/protobuf`, and `off` still restores the original file."""
+    rt = installed(tmp_path, board)
+    original = json.dumps({"theme": "dark"}, indent=2) + "\n"
+    settings_file(rt).parent.mkdir(parents=True, exist_ok=True)
+    settings_file(rt).write_text(original)
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    # Simulate an existing manifest + settings written before the http/protobuf switch.
+    record = manifest(rt)
+    settings = json.loads(settings_file(rt).read_text())
+    settings["env"]["OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"] = "http/json"
+    settings_file(rt).write_text(json.dumps(settings, indent=2) + "\n")
+    record["telemetry"]["values"]["OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"] = "http/json"
+    connector.save_manifest(rt, record)
+    assert run_verb(rt, ["telemetry", "on"]) == 0, output(rt)
+    upgraded_env = json.loads(settings_file(rt).read_text())["env"]
+    assert upgraded_env["OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"] == "http/protobuf"
+    assert manifest(rt)["telemetry"]["values"]["OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"] == "http/protobuf"
+    assert run_verb(rt, ["telemetry", "status"]) == 0
+    assert "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL present" in output(rt)
+    assert run_verb(rt, ["telemetry", "off"]) == 0, output(rt)
+    assert settings_file(rt).read_text() == original
+
+
+# ── review B1: a running daemon follows a later `telemetry on|off` or ring enable ─────────────────────────────
+
+class BlockingRing:
+    """A ring that serves until stopped; `busy` stands for a run in progress (Ring.idle() is False)."""
+
+    def __init__(self, events, busy=False):
+        self.events, self.busy = events, busy
+        self.stopped = threading.Event()
+
+    def serve(self):
+        self.events.append("ring")
+        self.stopped.wait(30)
+        return 0
+
+    def stop(self):
+        self.events.append("ring stop")
+        self.stopped.set()
+
+    def idle(self):
+        return not self.busy
+
+
+def enable_ring(rt, tmp_path):
+    import relayhall_connector_ring as ring_module
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    (connector.state_dir(rt, HANDLE) / ring_module.RING_FILE).write_text(json.dumps(
+        {"schemaVersion": "rh.connector-ring/1", "enabled": True, "workdirs": [{"path": str(work)}]}))
+
+
+def run_in_thread(rt):
+    result = {}
+    thread = threading.Thread(target=lambda: result.setdefault("code", run_verb(rt, ["run", "--name", HANDLE])),
+                              daemon=True)
+    thread.start()
+    return thread, result
+
+
+def wait_until(predicate, seconds=10.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+def last_run_state(rt):
+    return json.loads((connector.state_dir(rt, HANDLE) / "run-state.json").read_text())["result"]
+
+
+def test_a_running_ring_daemon_stops_once_telemetry_is_turned_on_and_the_next_run_serves_the_relay(tmp_path, board):
+    """B1 (a): `telemetry on` while the ring daemon runs. The daemon notices, stops cleanly, and the task's next start
+    serves the ring AND the relay (the task ignores a start while a daemon holds the lock)."""
+    rt = installed(tmp_path, board)
+    rt.settings_poll_seconds = 0.05
+    enable_ring(rt, tmp_path)
+    events = []
+    ring = BlockingRing(events)
+    rt.ring = lambda *a: ring
+    rt.relay = lambda *a: pytest.fail("the relay is off when this daemon starts")
+    thread, result = run_in_thread(rt)
+    assert wait_until(lambda: events == ["ring"])
+    assert run_verb(rt, ["telemetry", "on"]) == 0, output(rt)
+    thread.join(10)
+    assert not thread.is_alive() and result["code"] == 0
+    assert "ring stop" in events and "settings changed" in last_run_state(rt)
+    # The task's next start, in the new shape: the ring and the relay together.
+    stub = StubRelay()
+    rt.relay = lambda *a: stub
+    ring2 = BlockingRing(stub.events)
+    rt.ring = lambda *a: ring2
+    thread, result = run_in_thread(rt)
+    assert wait_until(lambda: stub.events == ["start", "ring"])
+    ring2.stop()
+    thread.join(10)
+    assert stub.events[-1] == "stop"
+
+
+def test_a_ring_daemon_with_a_run_in_progress_waits_for_it_before_it_restarts(tmp_path, board):
+    rt = installed(tmp_path, board)
+    rt.settings_poll_seconds = 0.05
+    enable_ring(rt, tmp_path)
+    events = []
+    ring = BlockingRing(events, busy=True)
+    rt.ring = lambda *a: ring
+    rt.relay = lambda *a: StubRelay()
+    thread, _result = run_in_thread(rt)
+    assert wait_until(lambda: events == ["ring"])
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    time.sleep(0.4)
+    assert thread.is_alive() and "ring stop" not in events  # a run in progress is never cut short
+    ring.busy = False
+    thread.join(10)
+    assert not thread.is_alive() and "ring stop" in events
+
+
+def test_a_relay_only_daemon_stops_once_the_ring_is_enabled_and_the_next_run_serves_both(tmp_path, board):
+    """B1 (b): the relay-only daemon used to loop for ever, so a later ring enable never started the ring."""
+    rt = installed(tmp_path, board)
+    rt.settings_poll_seconds = 0.05
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    stub = StubRelay()
+    rt.relay = lambda *a: stub
+    rt.ring = lambda *a: pytest.fail("the ring is off when this daemon starts")
+    thread, result = run_in_thread(rt)  # the real RelayDaemon (no collector configured)
+    assert wait_until(lambda: stub.events == ["start"])
+    enable_ring(rt, tmp_path)
+    thread.join(10)
+    assert not thread.is_alive() and result["code"] == 0 and stub.events == ["start", "stop"]
+    assert "settings changed" in last_run_state(rt)
+    ring = BlockingRing(stub.events)
+    rt.ring = lambda *a: ring
+    thread, _result = run_in_thread(rt)
+    assert wait_until(lambda: stub.events[-2:] == ["start", "ring"])
+    ring.stop()
+    thread.join(10)
+
+
+def test_a_relay_only_daemon_stops_once_telemetry_is_turned_off(tmp_path, board):
+    rt = installed(tmp_path, board)
+    rt.settings_poll_seconds = 0.05
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    stub = StubRelay()
+    rt.relay = lambda *a: stub
+    thread, result = run_in_thread(rt)
+    assert wait_until(lambda: stub.events == ["start"])
+    assert run_verb(rt, ["telemetry", "off"]) == 0
+    thread.join(10)
+    assert not thread.is_alive() and result["code"] == 0 and stub.events == ["start", "stop"]
+
+
+def test_a_port_change_restarts_the_daemon_and_a_rotation_does_not(tmp_path, board):
+    rt = installed(tmp_path, board)
+    rt.settings_poll_seconds = 0.05
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    stub = StubRelay()
+    rt.relay = lambda *a: stub
+    thread, _result = run_in_thread(rt)
+    assert wait_until(lambda: stub.events == ["start"])
+    assert run_verb(rt, ["telemetry", "on"]) == 0  # a new path secret only: the running relay re-reads it
+    time.sleep(0.4)
+    assert thread.is_alive() and stub.events == ["start"]
+    port = manifest(rt)["relay"]["port"]
+    assert run_verb(rt, ["telemetry", "on", "--port", str(port + 1 if port < 65535 else port - 1)]) == 0
+    thread.join(10)
+    assert not thread.is_alive() and stub.events == ["start", "stop"]
+
+
+def test_on_says_how_a_running_daemon_picks_the_change_up(tmp_path, board):
+    rt = installed(tmp_path, board)
+    assert run_verb(rt, ["telemetry", "on"]) == 0
+    text = output(rt)
+    assert "the connector's task starts it within five minutes" in text
+    assert "a daemon already running stops on its own and the task starts it again" in text
+    assert run_verb(rt, ["telemetry", "off"]) == 0
+    assert "a daemon already running stops on its own and the task starts it again" in output(rt)

@@ -7,6 +7,7 @@
  * column's total honest, since the client only ever holds one page per column.
  */
 import { buildBoardOwnershipFilters } from '../utils/boardFilters';
+import { myWorkTaskIdsSql, mySubtreeCte, myWorkTaskCondition } from '../services/NotificationHistoryService';
 
 describe('buildBoardOwnershipFilters', () => {
   const principalId = '11111111-1111-4111-8111-111111111111';
@@ -15,9 +16,9 @@ describe('buildBoardOwnershipFilters', () => {
     expect(buildBoardOwnershipFilters({}, null)).toEqual({});
   });
 
-  it('maps mine=true to the caller principal id', () => {
+  it('maps mine=true to the caller principal id, as the My-work subtree filter (E826), never the exact-Assignee one', () => {
     expect(buildBoardOwnershipFilters({ mine: 'true' }, principalId))
-      .toEqual({ ownerPrincipalId: principalId });
+      .toEqual({ minePrincipalId: principalId });
   });
 
   it('signals empty when mine=true but no principal resolved', () => {
@@ -68,6 +69,24 @@ describe('buildBoardOwnershipFilters hostile input', () => {
   it('still accepts plain scalars', () => {
     expect(buildBoardOwnershipFilters({ owner: 42 }, principalId)).toEqual({ ownerHandle: '42' });
     expect(buildBoardOwnershipFilters({ mine: true }, principalId))
-      .toEqual({ ownerPrincipalId: principalId });
+      .toEqual({ minePrincipalId: principalId });
+  });
+});
+
+describe('"Mine" (E826): the viewer\'s whole subtree under the one My-work rule', () => {
+  it('walks DOWN from the viewer through every child principal, recursively, and never up to a parent', () => {
+    const cte = mySubtreeCte('$7');
+    expect(cte).toMatch(/^WITH RECURSIVE my_subtree\(id\) AS \(/);
+    expect(cte).toContain('SELECT id FROM principals WHERE id = $7::uuid');
+    // The recursive arm: a principal joins when its PARENT is already in the subtree.
+    expect(cte).toContain('SELECT c.id FROM principals c JOIN my_subtree s ON c.parent_principal_id = s.id');
+    expect(cte).not.toMatch(/ON s\.parent_principal_id = c\.id/);
+  });
+
+  it('is one statement: the subtree, then the Task ids the shared My-work rule selects, bound to the same parameter', () => {
+    const sql = myWorkTaskIdsSql('$3');
+    expect(sql.startsWith(mySubtreeCte('$3'))).toBe(true);
+    expect(sql).toContain(`SELECT tk.id FROM tasks tk WHERE ${myWorkTaskCondition('$3')}`);
+    expect(sql).not.toMatch(/\$(?!3\b)\d+/);
   });
 });

@@ -1,0 +1,74 @@
+/* The note erase section of a knowledge.note_erase request (note erase design
+   v1.4 sections 4.4 and 6): the order's state, the residual lines, the signed
+   order and the record form. Theme tokens only, so each Theme draws it. */
+
+.note-erase {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.note-erase-heading {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.note-erase-subheading {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.note-erase-state {
+  margin: 0;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.note-erase-residuals {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-sm);
+}
+
+.note-erase-order {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.note-erase-order-text {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.note-erase-form {
+  min-width: 0;
+}
+
+.note-erase-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.note-erase-envelope {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.note-erase-problem {
+  margin: 0;
+  color: var(--text-error);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}

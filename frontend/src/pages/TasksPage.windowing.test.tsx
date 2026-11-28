@@ -17,10 +17,13 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { authenticatedFetch } from '../utils/auth';
+import { fetchMapGraph } from '../components/map/mapGraphApi';
 import { TasksPage } from './TasksPage';
 
 const wsHandlers = new Map<string, (msg: unknown) => void>();
 const wsState = { connected: true };
+// The signed-in principal the page resolves (null: none resolved).
+const principalState: { me: { id: string; handle: string } | null } = { me: null };
 
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 vi.mock('../hooks/useWebSocket', () => ({
@@ -37,7 +40,7 @@ vi.mock('../hooks/useToast', () => ({
 }));
 vi.mock('../hooks/usePrincipals', () => ({
   usePrincipals: () => ({ byId: new Map(), principals: [] }),
-  useMyPrincipal: () => ({ me: null }),
+  useMyPrincipal: () => ({ me: principalState.me }),
 }));
 vi.mock('../components/tasks/TaskColumn', async () => {
   const actual = await vi.importActual<typeof import('../components/tasks/TaskColumn')>('../components/tasks/TaskColumn');
@@ -78,9 +81,9 @@ const flush = async () => {
   await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
 };
 
-const renderPage = async () => {
+const renderPage = async (entry = '/tasks') => {
   render(
-    <MemoryRouter initialEntries={['/tasks']}>
+    <MemoryRouter initialEntries={[entry]}>
       <Routes><Route path="/tasks" element={<TasksPage />} /></Routes>
     </MemoryRouter>,
   );
@@ -91,6 +94,7 @@ beforeEach(() => {
   localStorage.clear();
   wsHandlers.clear();
   wsState.connected = true;
+  principalState.me = null;
   boardRequests.length = 0;
   graphRequests.length = 0;
   secondPageItems = [];
@@ -301,5 +305,53 @@ describe('TaskColumn virtualization (real component)', () => {
     // Keep-alive: the roving stop's opener exists in the render tree even
     // though its row sits far outside the scrolled window (C2 §2.2).
     expect(document.querySelector(`.task-card-open-button[data-task-id="${offWindowId}"]`)).not.toBeNull();
+  });
+});
+
+describe('"Mine" is the server\'s My-work rule over the viewer\'s subtree (E826)', () => {
+  const ME = 'aaaaaaaa-0000-4000-8000-000000000001';
+  const MY_AGENT = 'aaaaaaaa-0000-4000-8000-000000000002';
+
+  test('the board asks the server for mine=true; a WS row an Agent of mine holds stays and is reconciled, never dropped', async () => {
+    vi.useFakeTimers();
+    principalState.me = { id: ME, handle: 'me' };
+    boardColumns.todo = {
+      items: [{ ...mkTask(81, 'todo'), ownerPrincipalId: MY_AGENT }, { ...mkTask(82, 'todo'), ownerPrincipalId: ME }],
+      total: 2, offset: 0, limit: 50, hasMore: false,
+    };
+    await renderPage('/tasks?mine=true');
+    expect(new URL(boardRequests[0], 'https://x').searchParams.get('mine')).toBe('true');
+    const fetchesBefore = boardRequests.length;
+
+    // The Agent's Task moves on: the client cannot decide "mine" for it, so
+    // the row stays where it is and the bounded reconcile asks the server.
+    await act(async () => { wsHandlers.get('task.updated')?.({ task: { ...mkTask(81, 'todo'), ownerPrincipalId: MY_AGENT, title: 'moved on' } }); });
+    const todo = document.querySelector('[data-status="todo"]')!;
+    expect(todo.getAttribute('data-count')).toBe('2');
+    expect(todo.getAttribute('data-total')).toBe('2');
+    expect(todo.querySelector(`[data-task="${uuid(81)}"]`)).not.toBeNull();
+    await act(async () => { vi.advanceTimersByTime(400); await Promise.resolve(); await Promise.resolve(); });
+    vi.useRealTimers();
+    await flush();
+    expect(boardRequests.length).toBe(fetchesBefore + 1);
+    expect(new URL(boardRequests[boardRequests.length - 1], 'https://x').searchParams.get('mine')).toBe('true');
+  });
+
+  test('a WS row the viewer is plainly the Assignee of patches in place with no refetch', async () => {
+    principalState.me = { id: ME, handle: 'me' };
+    boardColumns.todo = { items: [{ ...mkTask(83, 'todo'), ownerPrincipalId: ME }], total: 1, offset: 0, limit: 50, hasMore: false };
+    await renderPage('/tasks?mine=true');
+    const fetchesBefore = boardRequests.length;
+    await act(async () => { wsHandlers.get('task.updated')?.({ task: { ...mkTask(83, 'in-progress'), ownerPrincipalId: ME } }); });
+    await flush();
+    expect(boardRequests.length).toBe(fetchesBefore);
+    expect(document.querySelector('[data-status="in-progress"]')!.querySelector(`[data-task="${uuid(83)}"]`)).not.toBeNull();
+  });
+
+  test('the Map reads the same server-side narrowing: its graph read carries mine=true', async () => {
+    await fetchMapGraph({ mine: true });
+    expect(new URL(graphRequests[graphRequests.length - 1], 'https://x').searchParams.get('mine')).toBe('true');
+    await fetchMapGraph({});
+    expect(new URL(graphRequests[graphRequests.length - 1], 'https://x').searchParams.has('mine')).toBe(false);
   });
 });

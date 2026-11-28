@@ -1,6 +1,8 @@
 export interface QuotaWindow {
   id: string; label: string; unit: 'percent' | 'requests' | 'tokens' | 'credits';
   used: number; limit: number; resetsAt?: string;
+  /** The window's own length in minutes, when the source reports it (Budgets design 3.3, slice H2). */
+  durationMinutes?: number;
 }
 export interface UsageQuotaSnapshot {
   schemaVersion: 'rh.usage-quota/1'; sourceProduct: string; provider: string;
@@ -41,14 +43,17 @@ export function validateUsageQuota(value: unknown, now = Date.now()): UsageQuota
   if ((value.status === 'reported') !== (value.windows.length > 0)) return fail();
   const ids = new Set<string>();
   const windows: QuotaWindow[] = value.windows.map((w: unknown) => {
-    if (!closed(w, ['id','label','unit','used','limit','resetsAt']) || !text(w.id,slug) || ids.has(w.id) ||
+    if (!closed(w, ['id','label','unit','used','limit','resetsAt','durationMinutes']) || !text(w.id,slug) || ids.has(w.id) ||
         !text(w.label,label) || !['percent','requests','tokens','credits'].includes(w.unit) ||
         typeof w.used !== 'number' || !Number.isFinite(w.used) || w.used < 0 ||
         typeof w.limit !== 'number' || !Number.isFinite(w.limit) || w.limit <= 0 ||
         (w.unit === 'percent' && (w.limit !== 100 || w.used > 100)) ||
-        (w.resetsAt !== undefined && !validQuotaTimestamp(w.resetsAt))) return fail();
+        (w.resetsAt !== undefined && !validQuotaTimestamp(w.resetsAt)) ||
+        // Budgets design 3.3 (H2): an optional whole number of minutes, at most a leap year.
+        (w.durationMinutes !== undefined && (!Number.isInteger(w.durationMinutes) || w.durationMinutes <= 0 || w.durationMinutes > 527040))) return fail();
     ids.add(w.id);
-    return { id:w.id,label:w.label,unit:w.unit,used:w.used,limit:w.limit,...(w.resetsAt ? {resetsAt:new Date(w.resetsAt).toISOString()} : {}) };
+    return { id:w.id,label:w.label,unit:w.unit,used:w.used,limit:w.limit,...(w.resetsAt ? {resetsAt:new Date(w.resetsAt).toISOString()} : {}),
+      ...(w.durationMinutes !== undefined ? {durationMinutes:w.durationMinutes} : {}) };
   });
   return {schemaVersion:'rh.usage-quota/1',sourceProduct:value.sourceProduct,provider:value.provider,
     providerAccountId:value.providerAccountId,label:value.label,observedAt:new Date(value.observedAt).toISOString(),

@@ -1192,8 +1192,17 @@ describe('(10) drill 10, c1-A legs - nothing wider than E57', () => {
     expect(registry).not.toMatch(/['`]\/groups/);
   });
 
-  it("no act writes a grant: origin='steward' stays dormant after every steward act", async () => {
-    const steward = await pool.query(`SELECT count(*)::int AS n FROM grants WHERE origin = 'steward'`);
+  // LENSES-c c2 (AZ-A8, E483) gave origin='steward' its one writer, the steward
+  // grant act (StewardGrantService), which no c1 steward act calls. So the pin
+  // is repaired by name from "none exists" to "none exists that the c2 act did
+  // not write": a c1 act writing a grant would leave a row without the act's
+  // own audit row.
+  it("no c1 steward act writes a grant: every origin='steward' row is the c2 steward grant act's own", async () => {
+    const steward = await pool.query(
+      `SELECT count(*)::int AS n FROM grants g WHERE g.origin = 'steward'
+          AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.action = 'grant.create' AND a.outcome = 'success'
+                             AND a.resource_id = g.id::text AND a.metadata->>'origin' = 'steward'
+                             AND a.metadata->>'deciderStanding' IN ('group-owner', 'group-manager'))`);
     expect(steward.rows[0].n).toBe(0);
   });
 });

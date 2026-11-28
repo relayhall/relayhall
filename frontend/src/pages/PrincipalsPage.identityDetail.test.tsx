@@ -7,7 +7,7 @@
  * it holds, the Warrants it holds and the last audit rows about it or by it.
  * For an administrator the role change is an action on the same page: the
  * beta.61 confirmation with the role catalogue entry, posted to the same act
- * as the Access manager's Roles panel.
+ * as the Roles section of Identities (the Access manager's, until card 94e78d19).
  *
  * What is load-bearing here:
  *  - every fact on the page is the API's answer, read through a route that
@@ -29,6 +29,12 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import catalogueFixture from '../components/access/roleCatalogue.generated.json';
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 
 const ADA = '0a0a0a0a-0000-4000-8000-00000000a0a0';
 const TESSA = '1b1b1b1b-0000-4000-8000-00000000b1b1';
@@ -100,6 +106,7 @@ const calls: Array<{ url: string; method: string; body: unknown }> = [];
 const state = {
   me: DIRECTORY[0] as Record<string, unknown>,
   scopes: ['root'] as string[],
+  surfaces: null as null | Array<{ key: string; visible: boolean }>,
   grants: null as null | Scripted,
   roleAnswers: [] as Scripted[],
 };
@@ -113,9 +120,9 @@ vi.mock('../utils/auth', () => ({
     const method = (init?.method ?? 'GET').toUpperCase();
     calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
     const answer = ((): Scripted => {
-      if (url.endsWith('/principals/me')) return ok({ success: true, principal: state.me, scopes: state.scopes });
+      if (url.endsWith('/principals/me')) return ok({ success: true, principal: state.me, scopes: state.scopes, settingsSurfaces: state.surfaces });
       if (url.endsWith('/principals/roles')) return ok({ success: true, roles: catalogueFixture.roles });
-      if (url.endsWith('/principals')) return ok({ success: true, principals: DIRECTORY });
+      if (/\/principals(\?[^/]*)?$/.test(url)) return ok({ success: true, principals: DIRECTORY });
       if (url.endsWith(`/principals/${TESSA}/role`) && method === 'POST') {
         return state.roleAnswers.shift() ?? ok({
           success: true, principal: { ...DIRECTORY[1], role: 'editor' }, previousRole: 'viewer',
@@ -165,6 +172,7 @@ const gets = () => calls.filter((call) => call.method === 'GET').map((call) => c
 beforeEach(() => {
   state.me = DIRECTORY[0];
   state.scopes = ['root'];
+  state.surfaces = null;
   state.grants = null;
   state.roleAnswers = [];
 });
@@ -246,7 +254,7 @@ describe('the page renders each fact from the API', () => {
     await within(section(/^Recent audit$/)).findByText('task.update');
     await within(section(/^Connectors$/)).findByText('k1livekey');
     const urls = gets();
-    expect(urls).toContain('/principals');
+    expect(urls).toContain('/principals?limit=200');
     expect(urls).toContain(`/principals/${TESSA}/credentials`);
     expect(urls).toContain(`/principals/${LAPTOP}/credentials`);
     expect(urls).toContain(`/principals/${TESSA}/grants`);
@@ -278,6 +286,10 @@ describe('who is offered the role action', () => {
   test('a non-administrator sees no role action', async () => {
     state.me = { ...DIRECTORY[1], id: '7a7a7a7a-0000-4000-8000-00000000a7a7', handle: 'ulrich', role: 'user' };
     state.scopes = ['principals:read', 'tasks:read'];
+    // Card 94e78d19 (slice ADM-S3): the detail view is behind the directory's
+    // own guard, so a non-root session reaches it only where the catalogue
+    // answers `settings.identities` visible (an Administrative assignment).
+    state.surfaces = [{ key: 'settings.identities', visible: true }];
     await openTessa();
     const role = section(/^Role$/);
     expect(within(role).queryByRole('button', { name: 'Change role' })).not.toBeInTheDocument();
@@ -288,6 +300,7 @@ describe('who is offered the role action', () => {
   test('an administrator is offered it, bounded by their own role', async () => {
     state.me = { ...DIRECTORY[0], handle: 'olive', role: 'operator' };
     state.scopes = ['principals:admin'];
+    state.surfaces = [{ key: 'settings.identities', visible: true }];
     await openTessa();
     const select = within(section(/^Role$/)).getByLabelText(/New role/);
     const values = Array.from(select.querySelectorAll('option')).map((option) => option.getAttribute('value')).filter(Boolean);
@@ -332,7 +345,7 @@ describe('what the role action does', () => {
     // The board asked for no step-up, so none was minted.
     expect(calls.some((call) => call.url.includes('/auth/step-up'))).toBe(false);
     // The directory is read again, so the page shows the role the board now holds.
-    await waitFor(() => expect(gets().filter((url) => url === '/principals').length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(gets().filter((url) => url === '/principals?limit=200').length).toBeGreaterThanOrEqual(2));
   });
 
   test('a server refusal is surfaced verbatim', async () => {
@@ -413,7 +426,7 @@ function mediaMatches(list: string, width: number): boolean {
 /** The page's own sheets with every @media block resolved at `width`. */
 function stylesAt(width: number): string {
   const out: string[] = [];
-  for (const name of ['IdentityDetailPage.css', 'PrincipalsPage.css']) {
+  for (const name of ['AccessManagerPage.css', 'IdentityDetailPage.css', 'PrincipalsPage.css']) {
     const parse = document.createElement('style');
     parse.textContent = readFileSync(resolvePath(__dirname, name), 'utf8');
     document.head.appendChild(parse);
@@ -472,6 +485,43 @@ describe('narrow widths', () => {
       }
       expect(page.querySelectorAll('.idd-row').length).toBeGreaterThan(3);
       expect(problems).toEqual([]);
+    } finally {
+      style.remove();
+    }
+  });
+});
+
+// E802 item 3: under Connectors the links wore the browser's default colours
+// and the scopes rendered as bare grey tags. Links carry the accent link
+// token, and every scope wears the product's scope chip (.axm-scope, the chip
+// the Access manager and the approvals queue already use), whose stylesheet
+// this page imports so the chip is styled whichever route loaded first.
+describe('links and scopes match the rest of the product (E802 item 3)', () => {
+  const read = (name: string) => readFileSync(resolvePath(__dirname, name), 'utf8');
+
+  test('every scope under Connectors is the shared scope chip, from a stylesheet the page loads', async () => {
+    await openTessa();
+    const connectors = section(/^Connectors$/);
+    await within(connectors).findByText('k1livekey');
+    const chips = within(connectors).getAllByText(/^tasks:(read|write)$/);
+    expect(chips.length).toBeGreaterThan(1);
+    for (const chip of chips) expect(chip).toHaveClass('axm-scope');
+    expect(read('IdentityDetailPage.tsx')).toMatch(/^import '\.\/AccessManagerPage\.css';$/m);
+    expect(read('AccessManagerPage.css')).toMatch(/\n\.axm-scope \{[^}]*border: 1px solid var\(--border-accent\);[^}]*color: var\(--text-accent\);[^}]*background: var\(--accent-soft\);/);
+    // The page's own rule adds wrapping only: it never repaints the chip.
+    const own = /\n\.idd-scope \{([^}]*)\}/.exec(read('IdentityDetailPage.css'))![1];
+    expect(own.split(';').map((d) => d.split(':')[0].trim()).filter(Boolean)).toEqual(['overflow-wrap']);
+  });
+
+  test('the Connectors links carry the accent link token', async () => {
+    const style = document.createElement('style');
+    style.textContent = read('IdentityDetailPage.css');
+    document.head.appendChild(style);
+    try {
+      await openTessa();
+      const link = within(section(/^Connectors$/)).getByRole('link', { name: 'tessa-laptop' });
+      expect(getComputedStyle(link).color).toBe('var(--text-accent)');
+      expect(read('IdentityDetailPage.css')).toMatch(/\n\.idd-section a:hover \{\s*color: var\(--accent-hover\);/);
     } finally {
       style.remove();
     }

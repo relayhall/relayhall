@@ -10,7 +10,7 @@ export const NATIVE_REVIEW_INPUT_REPORTS_SQL = `SELECT r.id,r.title,r.summary,r.
   FROM reports r
   WHERE r.deleted_at IS NULL AND (
     EXISTS (SELECT 1 FROM task_references tr
-      WHERE tr.task_id=$1 AND tr.kind='report' AND tr.target_id=r.id)
+      WHERE tr.task_id=$1 AND tr.kind='report' AND tr.target_id=r.id AND tr.unlinked_at IS NULL)
     OR ($1::uuid=ANY(r.task_ids) AND NOT EXISTS (
       SELECT 1 FROM task_native_reviews prior
       WHERE prior.task_id=$1 AND prior.verdict->>'reportId'=r.id::text))

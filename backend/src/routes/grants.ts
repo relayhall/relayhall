@@ -146,7 +146,10 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
 });
 
 /**
- * POST /api/grants — create a grant (owner plane). v1: principals-only.
+ * POST /api/grants — create a grant (owner plane, `root`). The grantee is a
+ * principal or a Group (`granteeType: 'group'`, AZ-S1); every row written here
+ * is origin `manual`. A Group steward shares with its own Group through
+ * POST /groups/{id}/grants instead (AZ-A8, c2), never through this route.
  */
 router.post('/', async (req: AuthRequest, res: Response): Promise<void> => {
   try {

@@ -1,5 +1,5 @@
 /* Shared form vocabulary (P1.5c).
-   Moved verbatim from components/skills/SkillDetailModal.css so every page can
+   Moved verbatim from the Skill pop-up's stylesheet (retired by design SK-S2) so every page can
    adopt the same markup (.form-group / .form-input / .form-textarea /
    .form-select / .form-actions / .btn-cancel / .btn-save) without importing a
    modal's stylesheet. Loaded globally via index.css. */

@@ -3,6 +3,9 @@ import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
 import express from 'express';
 import jwt from 'jsonwebtoken';
+// The table half of file or table is measured on real rows in changeRequestPluginTargetLive; this suite has no table rows.
+jest.mock('../services/PluginAccessEntries', () => ({ pluginAccessEntriesFor: jest.fn(async () => new Set()),
+  pluginAccessEntriesOfAccount: jest.fn(async () => new Map()), setPluginAccessLoader: jest.fn(), loadedPlugin: jest.fn() }));
 jest.mock('../middleware/auth',()=>({authMiddleware:async(req:any,res:any,next:any)=>{
   const token=req.headers.authorization;
   if(!token){res.status(401).end();return;}

@@ -1,3 +1,4 @@
+import { auditService, type AuditActor } from './AuditService';
 // TaskAccessService.ts — the attributed writer for `tasks.restricted_access`
 // (RH-AZ.PROJ-a, card b363a38c; migration 117).
 //
@@ -22,7 +23,7 @@
 // rather than a second ledger row.
 import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
-import { feedEventService } from './FeedEventService';
+import { feedActorFields, feedEventService, resolveFeedActorHandle } from './FeedEventService';
 import { ConflictFault, InvalidRequestFault, NotFoundFault } from '../utils/httpErrors';
 
 /** The Task lifecycle's terminal, reversible deactivation. An archived row is
@@ -41,6 +42,8 @@ export interface SetTaskAccessInput {
   restricted?: unknown;
   reason?: unknown;
   actorPrincipalId?: unknown;
+  actorHandle?: unknown;
+  audit?: AuditActor;
 }
 
 export interface TaskAccessPolicy {
@@ -82,6 +85,7 @@ export class TaskAccessService {
     }
     const reason = input.reason.trim();
     const actorPrincipalId = input.actorPrincipalId;
+    const actorHandle = resolveFeedActorHandle(input.actorHandle, input.audit?.handle);
 
     const client = outer ?? await pool.connect();
     try {
@@ -125,12 +129,33 @@ export class TaskAccessService {
         name: 'task.acl_changed',
         objectType: 'task',
         objectId: id,
-        // Card 5854f0d6: the principal that changed access (resolved above).
-        actorPrincipalId,
+        // Card 5854f0d6: the principal and handle that changed access (resolved above).
+        ...feedActorFields({ principalId: actorPrincipalId, handle: actorHandle }),
         projectId: (found.rows[0].project_id as string | null) ?? null,
         payload: {},
       });
-      if (!outer) await client.query('COMMIT');
+      if (!outer) {
+        await auditService.record(
+          {
+            action: 'task.access.set',
+            actor: input.audit ?? {
+              principalId: actorPrincipalId,
+              handle: actorHandle ?? (actorPrincipalId || 'unknown'),
+              authMethod: 'unknown',
+              credentialId: null,
+            },
+            resourceType: 'task',
+            resourceId: id,
+            metadata: {
+              previousRestrictedAccess: current,
+              restrictedAccess: input.restricted,
+              reason,
+            },
+          },
+          client,
+        );
+        await client.query('COMMIT');
+      }
       return {
         taskId: String(result.rows[0].id),
         restrictedAccess: Boolean(result.rows[0].restricted_access),

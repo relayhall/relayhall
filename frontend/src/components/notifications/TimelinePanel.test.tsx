@@ -38,6 +38,12 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const fetchMock = vi.fn();
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
 const PERSON = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -50,7 +56,7 @@ vi.mock('../../hooks/usePrincipals', () => ({
 
 import { TimelinePanel, dividerBefore } from './TimelinePanel';
 import {
-  calendarDay, dayStartIso, mergeTimeline, timelineFilters, timelineQueryString, type TimelineItem,
+  calendarDay, dayStartIso, mergeTimeline, timelineFilters, timelineLink, timelineQueryString, type TimelineItem,
 } from './timeline';
 import { formatDayLabel } from '../../utils/dateFormat';
 
@@ -284,7 +290,7 @@ describe('every filter the route allows: in the bar, in the URL, at the server',
     const types = screen.getByRole('group', { name: 'Type: Every type' });
     expect(within(types).getAllByRole('checkbox').map((box) => box.parentElement!.textContent)).toEqual([
       'Task created or archived', 'Status moved', 'Task updated', 'Stuck', 'Review requested', 'Report', 'Phase',
-      'Project', 'Skill', 'Skill version decided', 'Approval',
+      'Project', 'Skill', 'Skill version decided', 'Approval', 'Connector hold',
     ]);
     await userEvent.click(within(types).getByRole('checkbox', { name: 'Report' }));
     await userEvent.click(within(types).getByRole('checkbox', { name: 'Status moved' }));
@@ -299,14 +305,20 @@ describe('every filter the route allows: in the bar, in the URL, at the server',
     renderAt();
     await screen.findByRole('link', { name: 'Task 30' });
     await unfold();
-    const phase = screen.getByRole('combobox', { name: 'Current phase' });
+    const phase = screen.getByLabelText('Current phase');
     expect(phase).toBeDisabled();
-    await user.selectOptions(await screen.findByRole('combobox', { name: 'Project' }), 'Relay project');
+    await user.click(screen.getByLabelText('Project', { selector: 'button' }));
+    await user.type(screen.getByRole('searchbox', { name: 'Search Project' }), 'relay');
+    await user.click(await screen.findByRole('option', { name: 'Relay project' }));
     await waitFor(() => expect(lastQuery().get('project')).toBe(PROJECT));
-    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Current phase' })).toBeEnabled());
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Current phase' }), await screen.findByRole('option', { name: 'Build' }));
+    await waitFor(() => expect(screen.getByLabelText('Current phase')).toBeEnabled());
+    await user.click(screen.getByLabelText('Current phase'));
+    await user.type(screen.getByRole('searchbox', { name: 'Search Current phase' }), 'bui');
+    await user.click(await screen.findByRole('option', { name: 'Build' }));
     await waitFor(() => expect(lastQuery().get('phase')).toBe(PHASE));
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Person' }), 'owner-one');
+    await user.click(screen.getByLabelText('Person'));
+    await user.type(screen.getByRole('searchbox', { name: 'Search Person' }), 'owner');
+    await user.click(screen.getByRole('option', { name: 'owner-one' }));
     await waitFor(() => expect(lastQuery().get('person')).toBe(PERSON));
     fireEvent.change(screen.getByLabelText('From'), { target: { value: '2026-10-01' } });
     await waitFor(() => expect(lastQuery().get('since')).toBe(new Date(2026, 9, 1).toISOString()));
@@ -324,8 +336,17 @@ describe('every filter the route allows: in the bar, in the URL, at the server',
     renderAt(`/action-center?tab=timeline&project=${PROJECT}&phase=${PHASE}`);
     await waitFor(() => expect(lastQuery().get('phase')).toBe(PHASE));
     await unfold();
-    await userEvent.selectOptions(await screen.findByRole('combobox', { name: 'Project' }), 'Every project');
+    await userEvent.click(screen.getByLabelText('Project', { selector: 'button' }));
+    await userEvent.click(await screen.findByRole('option', { name: 'Every project' }));
     expect(location).toBe('/action-center?tab=timeline');
+  });
+});
+
+describe('a Skill row opens the Skill page (Skills as full pages, design section 3.3)', () => {
+  test('the row has only the Skill id, so it links /skills/<id>, the id encoded', () => {
+    const skillRow = (id: string) => ({ object: { type: 'skill', id, title: 'terraform-review' }, project: null }) as unknown as TimelineItem;
+    expect(timelineLink(skillRow('sk-1'))).toBe('/skills/sk-1');
+    expect(timelineLink(skillRow('a/b'))).toBe('/skills/a%2Fb');
   });
 });
 
@@ -591,7 +612,7 @@ describe('the folded filter bar, its chips and the text search (owner ruling E45
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.getByRole('searchbox', { name: 'Search the timeline' })).toBeInTheDocument();
     expect(screen.queryByRole('group')).not.toBeInTheDocument();
-    expect(screen.queryByRole('combobox', { name: 'Project' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Project', { selector: 'button' })).not.toBeInTheDocument();
     expect(screen.queryByRole('list', { name: 'Applied filters' })).not.toBeInTheDocument();
     await userEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-expanded', 'true');

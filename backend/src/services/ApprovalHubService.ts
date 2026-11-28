@@ -46,6 +46,7 @@
  * NOTHING HERE WRITES, and the default `GET /approvals` response is untouched:
  * this read answers only `?view=hub`.
  */
+import { taskReportLinkService } from './TaskReportLinkService';
 import { pool } from '../db/connection';
 import type { AuthorizationActor } from './AuthorizationService';
 import { authorizationRepository } from './AuthorizationRepository';
@@ -53,18 +54,59 @@ import {
   approvalService, APPROVAL_KINDS, type ApprovalKind, type ApprovalRecord,
 } from './ApprovalService';
 import { scopesSatisfy } from '../utils/scopeMap';
-import { changeDecidersRule, changeTargetNeedsRootSession } from '../utils/changeTargets';
+import {
+  KNOWLEDGE_CONFIGURATION_TARGET, changeDecidersRule, changeTargetNeedsFingerprint, changeTargetNeedsRootSession,
+} from '../utils/changeTargets';
+import { configurationCredentialReferences } from './KnowledgeSourceChangeTargets';
 import {
   changeDiff, changeReach, changeRecordForRequester, changeRequestService, isRequesterSide, projectedRelationships,
   type ChangeDeciderArm, type CredentialReach, type RelationshipEdge,
 } from './ChangeRequestService';
 import { ownerKindOf, type OwnerKind } from '../utils/ownerFacts';
+import { isLoginSessionKind } from '../utils/administratorSession';
+import { connectorHoldService, releaseRouteOf, CONNECTOR_HOLD_RELEASE_STEP_UP_ACTION } from './ConnectorHoldService';
+import {
+  listStaleLifecyclePinStatuses,
+  type LifecyclePinMode,
+  type LifecycleRefusalReason,
+} from './KnowledgeLifecycleExporter';
+import { lifetimeOffer, storedLifetime } from './ChangeLifetime';
+import { stepUpOffersFor, type StepUpOffer } from '../utils/stepUpGrace';
+
 
 export const SKILL_PUBLISH_KIND = 'skill-publish' as const;
 /** A native verification request waiting on its verifier: listed, never decided here. */
 export const NATIVE_REVIEW_KIND = 'native-review' as const;
-export const HUB_KINDS: readonly string[] = [...APPROVAL_KINDS, SKILL_PUBLISH_KIND, NATIVE_REVIEW_KIND];
-export type HubKind = ApprovalKind | typeof SKILL_PUBLISH_KIND | typeof NATIVE_REVIEW_KIND;
+/**
+ * A connector hold in force (the Budgets design, owner ruling E492, section
+ * 3.2, "Visibility"): a READ ADAPTER over open `connector_holds` rows, with no
+ * `approvals` row behind it. Listed to an administrator login session (every
+ * hold) and to a login session of the connector's owning Account (its own);
+ * never to a bearer credential. Decidable (released) by an administrator, or
+ * by the owning Account for a hold a plugin or the Account itself opened.
+ */
+export const CONNECTOR_HOLD_KIND = 'hold' as const;
+/**
+ * Lifecycle pin race design, slice S3 (Option E #3, §4, Q4 A, owner ruling E901):
+ * a READ ADAPTER over in-process `listStaleLifecyclePinStatuses()`, raising at
+ * most one open owner action item per source lapse (`> 45 s` without a good
+ * lifecycle renewal) with zero SQL migrations. Listed only to root or an
+ * administrator login session; never to a bearer credential or a non-admin
+ * session; disappears automatically once `recordLifecyclePinRenewal` succeeds.
+ */
+export const LIFECYCLE_STALE_KIND = 'lifecycle-stale' as const;
+export function lifecycleStaleHubId(sourceId: string): string {
+  return `lifecycle-stale-${String(sourceId).toLowerCase()}`;
+}
+export const HUB_KINDS: readonly string[] = [
+  ...APPROVAL_KINDS, SKILL_PUBLISH_KIND, NATIVE_REVIEW_KIND, CONNECTOR_HOLD_KIND, LIFECYCLE_STALE_KIND,
+];
+export type HubKind =
+  | ApprovalKind
+  | typeof SKILL_PUBLISH_KIND
+  | typeof NATIVE_REVIEW_KIND
+  | typeof CONNECTOR_HOLD_KIND
+  | typeof LIFECYCLE_STALE_KIND;
 export type OwnershipClass = 'group' | 'shared' | 'private' | 'board';
 export type HubStatusFilter = 'pending' | 'decided' | 'all';
 export const HUB_STATUS_FILTERS: readonly HubStatusFilter[] = ['pending', 'decided', 'all'];
@@ -119,6 +161,12 @@ export function decidersRule(kind: string, targetType: string | null = null): st
   if (kind === NATIVE_REVIEW_KIND) {
     return 'The task\'s assigned verifier records the verdict on the task. Nothing is decided on this page.';
   }
+  if (kind === CONNECTOR_HOLD_KIND) {
+    return 'A person signed in to the dashboard, with step-up: the connector\'s own Account (a hold a plugin or the Account opened) or an administrator (any hold).';
+  }
+  if (kind === LIFECYCLE_STALE_KIND) {
+    return 'Root or an administrator signed in to the dashboard: renew the host exporter configuration or apply a deliberate stop on Services; clears automatically on the next good renewal.';
+  }
   return 'Root, or an administrator signed in to the dashboard, with step-up.';
 }
 
@@ -139,6 +187,9 @@ export interface HubViewer {
   actor: AuthorizationActor;
   /** The server-derived authentication kind, for the targets a stored session decides (E325 section 5.1 (1)). */
   authMethod?: string | null;
+  /** The session's own id and handle: the report.delete evidence hint asks the direct delete's standing check as THIS session (E767 amendment A1). */
+  sessionId?: string | null;
+  handle?: string | null;
 }
 
 export interface HubRef { id: string; title: string | null }
@@ -182,8 +233,42 @@ export interface HubApprovalExtras {
   fieldDiff?: Array<{ field: string; before: unknown; after: unknown }>;
   /** Whose view of the item this is: its requester's, or a decider's. */
   view?: 'requester' | 'decider';
+  /** A change item's lifetime offer (design section 5.4): the admitted choices, the preselected one and the filed one. */
+  lifetime?: ReturnType<typeof lifetimeOffer> | null;
   decisionRefusal?: { code: string; message: string } | null;
   requesterAccountId?: string | null;
+  /**
+   * KA-2 (the knowledge-source administration amendment section 4.4.2): a
+   * knowledge-source item's approval carries a fingerprint confirmation;
+   * `typedRequired` when its requester's chain-root Account is this viewer
+   * (K-C14: a self-prepared item is confirmed typed). Absent on every other item.
+   */
+  fingerprintConfirmation?: { required: true; typedRequired: boolean };
+  /**
+   * KA-3: a knowledge.source_configuration item's credential reference NAMES
+   * (before and after) and whether each resolves in this process, for a
+   * decider's view only. Absent on every other item.
+   */
+  credentialReferences?: Array<{ side: 'before' | 'after'; name: string; resolves: boolean }>;
+  /**
+   * Administrator self-approval: the section 5.5 cases this root or
+   * administrator stored session had lifted on a change item it reads as a
+   * decider ('a': she, or her Connector or Agent, filed it). Absent otherwise.
+   */
+  selfCases?: string[];
+  /**
+   * E767 amendment A1 section 6, a pending report.delete in a decider's view:
+   * whether approving would be refused REPORT_IS_TASK_EVIDENCE on a linked
+   * Task THIS session can read. One bit, no Task id, title or count; the
+   * apply repeats the check.
+   */
+  reportDeleteEvidence?: { blocked: boolean };
+  /**
+   * W95 (design v1.4 sections 3.2, 4.3; owner ruling E988): on a pending item
+   * this session decides, while a grace or batch switch is on, its class, the
+   * server's decision digest and the review page's red lines. Absent otherwise.
+   */
+  stepUpOffer?: StepUpOffer;
 }
 
 export type HubApprovalItem = ApprovalRecord & HubFields & HubApprovalExtras;
@@ -241,7 +326,73 @@ export interface HubVerificationItem extends HubFields {
   };
 }
 
-export type HubItem = HubApprovalItem | HubSkillItem | HubVerificationItem;
+export interface HubConnectorHoldItem extends HubFields {
+  /** The connector hold's id (`connector_holds.id`), not an Approval id. */
+  id: string;
+  kind: typeof CONNECTOR_HOLD_KIND;
+  status: 'pending';
+  /** The held Connector. */
+  requesterPrincipalId: string;
+  requesterHandle: string | null;
+  /** When the hold was opened. */
+  requestedAt: string;
+  pendingExpiresAt: string | null;
+  collectExpiresAt: null;
+  targetTaskId: null;
+  targetTaskTitle: null;
+  requestedScopes: string[];
+  requestedRules: unknown[];
+  approvedScopes: null;
+  lapseReason: null;
+  denialReason: null;
+  connectorHold: {
+    connectorId: string;
+    accountId: string;
+    holderKind: string;
+    /** The holder's code and short reason (untrusted data). */
+    reasonCode: string;
+    reasonText: string;
+    agentsOnly: boolean;
+    expiresAt: string | null;
+  };
+}
+
+export interface HubLifecycleStaleItem extends HubFields {
+  /** Synthetic read-adapter id (`lifecycle-stale-<sourceId>`), not an Approval id. */
+  id: string;
+  kind: typeof LIFECYCLE_STALE_KIND;
+  status: 'pending';
+  /** The guarded knowledge Service id. */
+  requesterPrincipalId: string;
+  /** The knowledge Service name or slug when present in `services`, else the Service id. */
+  requesterHandle: string | null;
+  /** Frozen `staleSinceAt` timestamp for this lapse (set once per lapse). */
+  requestedAt: string;
+  pendingExpiresAt: null;
+  collectExpiresAt: null;
+  targetTaskId: null;
+  targetTaskTitle: null;
+  requestedScopes: string[];
+  requestedRules: unknown[];
+  approvedScopes: null;
+  lapseReason: null;
+  denialReason: null;
+  lifecycleStale: {
+    sourceId: string;
+    sourceSlug: string | null;
+    sourceName: string | null;
+    pinMode: LifecyclePinMode;
+    staleSinceAt: string;
+    lastGoodRenewalAt: string | null;
+    lastRefusalReason: LifecycleRefusalReason | null;
+    lastRefusalAt: string | null;
+    currentServiceState: string | null;
+    acceptedServiceStates: string[];
+    acceptedStateCount: number;
+  };
+}
+
+export type HubItem = HubApprovalItem | HubSkillItem | HubVerificationItem | HubConnectorHoldItem | HubLifecycleStaleItem;
 
 export interface HubQuery {
   status: HubStatusFilter;
@@ -280,6 +431,16 @@ export class ApprovalHubService {
     // finished request is the task's review history, not a hub item.
     if ((query.kind === undefined || query.kind === NATIVE_REVIEW_KIND) && query.status !== 'decided') {
       items.push(...await this.verificationRequests(viewer));
+    }
+    // Only holds IN FORCE are listed, so `decided` lists none of them; a
+    // released hold is the Timeline's history, not a hub item.
+    if ((query.kind === undefined || query.kind === CONNECTOR_HOLD_KIND) && query.status !== 'decided') {
+      items.push(...await this.connectorHolds(viewer));
+    }
+    // Only CURRENTLY STALE lifecycle snapshots are listed (one item per source
+    // lapse, frozen `staleSinceAt`); once renewed, the item disappears.
+    if ((query.kind === undefined || query.kind === LIFECYCLE_STALE_KIND) && query.status !== 'decided') {
+      items.push(...await this.lifecycleStales(viewer));
     }
 
     const filtered = query.group ? items.filter((item) => matchesGroup(item.ownership, query.group as string)) : items;
@@ -330,7 +491,7 @@ export class ApprovalHubService {
     // cannot say "you may decide" where the route would refuse.
     // It is `decidability`: the session kind, liveness, self-approval (section
     // 5.5) and the standing arm, in the decide's own order.
-    const changeArms = new Map<string, ChangeDeciderArm & { cases: string[] }>();
+    const changeArms = new Map<string, ChangeDeciderArm & { cases: string[]; selfCases: string[] }>();
     const reaches = new Map<string, CredentialReach | null>();
     const requesterAccounts = new Map<string, string | null>();
     // section 5.1 (2), Q20 (a): the decide refuses a decider that is not live for EVERY kind, so the hub does too.
@@ -356,6 +517,23 @@ export class ApprovalHubService {
       }
     }
 
+    // E767 amendment A1 section 6: the report.delete evidence hint, for a
+    // pending item this session decides, read without locks.
+    const deleteEvidence = new Map<string, { blocked: boolean }>();
+    for (const { record } of located) {
+      if (record.kind !== 'change' || record.status !== 'pending' || record.change?.targetType !== 'report.delete' || !record.change.targetId) continue;
+      const arm = changeArms.get(record.id);
+      if (!arm?.standing || isRequesterSide(arm.cases)) continue;
+      deleteEvidence.set(record.id, await taskReportLinkService.deleteEvidenceHint(record.change.targetId, {
+        principalId: viewer.principalId, handle: viewer.handle ?? '', authorization: viewer.actor,
+        requestAuthMethod: (viewer.authMethod ?? undefined) as any, sessionId: viewer.sessionId ?? undefined,
+      }, record.requesterPrincipalId));
+    }
+
+    // W95: read from the stored rows, and only while a switch is on.
+    const stepUpOffers = await stepUpOffersFor(pool, located
+      .filter(({ record }) => record.status === 'pending').map(({ record }) => record.id));
+
     return located.map(({ record, at }) => {
       const kind = record.kind ?? 'agent-mint';
       const arm = changeArms.get(record.id) ?? null;
@@ -377,8 +555,40 @@ export class ApprovalHubService {
       const ownership = classify(project, groups.get(at.projectId ?? '') ?? [], viewer.principalId, disclose);
       // The record's own title fields follow the same rule, so a concealed
       // title appears nowhere in the hub's answer.
+      const terminateHubFacts = (() => {
+        if (kind !== 'change' || record.change?.targetType !== 'identity.terminate') return null;
+        const rawFacts = (record.change.spec.facts ?? {}) as Record<string, unknown>;
+        const rawBefore = (record.change.spec.before ?? {}) as Record<string, unknown>;
+        const subtreePrincipalIds = Array.isArray(rawFacts.subtreePrincipalIds)
+          ? (rawFacts.subtreePrincipalIds as string[])
+          : Array.isArray(rawBefore.subtreePrincipalIds)
+            ? (rawBefore.subtreePrincipalIds as string[])
+            : record.change.targetId ? [record.change.targetId] : [];
+        const subtreeCount = typeof rawFacts.subtreeCount === 'number'
+          ? rawFacts.subtreeCount
+          : typeof rawBefore.subtreeCount === 'number'
+            ? rawBefore.subtreeCount
+            : Math.max(1, subtreePrincipalIds.length);
+        const viewerIdLower = String(viewer.principalId ?? '').toLowerCase();
+        const holdsDecider = Boolean(
+          viewerIdLower && (
+            (record.change.targetId && record.change.targetId.toLowerCase() === viewerIdLower)
+            || subtreePrincipalIds.some((id) => String(id).toLowerCase() === viewerIdLower)
+          ),
+        );
+        return { subtreeCount, holdsDecider, subtreePrincipalIds };
+      })();
       const record2: ApprovalRecord = {
         ...record,
+        ...(terminateHubFacts && record.change ? {
+          change: {
+            ...record.change,
+            spec: {
+              ...record.change.spec,
+              facts: { ...(record.change.spec.facts ?? {}), ...terminateHubFacts },
+            },
+          },
+        } : {}),
         targetTaskTitle: record.targetTaskId ? refs.task?.title ?? null : record.targetTaskTitle,
         ...(record.accessRequest ? {
           accessRequest: {
@@ -412,12 +622,30 @@ export class ApprovalHubService {
         relationships,
         ...(kind === 'change' ? {
           fieldDiff: diff?.fields ?? [],
+          // section 5.4 (slice S6): the lifetimes the decision may choose and the preselected one.
+          lifetime: change ? lifetimeOffer(change.targetType, storedLifetime(change.requestedLifetime)) : null,
           view: requesterView ? 'requester' as const : 'decider' as const,
           decisionRefusal: standing === null && arm?.refusal ? { code: arm.refusal.code, message: arm.refusal.message } : null,
           requesterAccountId: requesterAccounts.get(record.requesterPrincipalId) ?? null,
+          ...(change && changeTargetNeedsFingerprint(change.targetType) ? {
+            fingerprintConfirmation: {
+              required: true as const,
+              typedRequired: String(requesterAccounts.get(record.requesterPrincipalId) ?? '').toLowerCase() === String(viewer.principalId).toLowerCase(),
+            },
+          } : {}),
+          ...(!requesterView && arm && arm.selfCases.length > 0 ? { selfCases: arm.selfCases } : {}),
+          ...(!requesterView && deleteEvidence.has(record.id) ? { reportDeleteEvidence: deleteEvidence.get(record.id) } : {}),
+          // KA-3 (the E597 amendment section 4.3): a configuration item shows its
+          // decider each credential reference NAME it names and whether it
+          // resolves in this process, read now; never a value, never to the requester.
+          ...(change && change.targetType === KNOWLEDGE_CONFIGURATION_TARGET && !requesterView ? {
+            credentialReferences: configurationCredentialReferences(change.spec),
+          } : {}),
         } : {}),
         deciders: { rule: decidersRule(kind, record.change?.targetType ?? null), stepUp: true },
         decidable: record.status === 'pending' && standing !== null && live,
+        ...(record.status === 'pending' && standing !== null && live && stepUpOffers.has(record.id.toLowerCase())
+          ? { stepUpOffer: stepUpOffers.get(record.id.toLowerCase()) } : {}),
         decideVia: {
           approve: `/approvals/${record.id}/approve`,
           deny: `/approvals/${record.id}/deny`,
@@ -556,6 +784,125 @@ export class ApprovalHubService {
         deciders: { rule: verifierRule(row.verifier_handle ?? null, serviceName), stepUp: false },
         decidable: false,
         decideVia: {},
+      };
+    });
+  }
+
+  /**
+   * THE CONNECTOR-HOLD READ ADAPTER (E492 section 3.2). Holds in force, listed
+   * to an administrator login session (every hold, decidable) or to a login
+   * session of the connector's owning Account (its own holds; decidable unless
+   * an administrator opened it). No other session sees one, and a bearer
+   * credential never does. `decidable` is the release route's own standing.
+   */
+  private async connectorHolds(viewer: HubViewer): Promise<HubConnectorHoldItem[]> {
+    if (!isLoginSessionKind(viewer.authMethod ?? undefined)) return [];
+    const rows = await connectorHoldService.hubReadings({ principalId: viewer.principalId, administrator: viewer.administratorOk });
+    return rows.map((row): HubConnectorHoldItem => ({
+      id: row.id,
+      kind: CONNECTOR_HOLD_KIND,
+      status: 'pending',
+      requesterPrincipalId: row.connectorId,
+      requesterHandle: row.connectorHandle,
+      requestedAt: row.openedAt,
+      pendingExpiresAt: row.expiresAt,
+      collectExpiresAt: null,
+      targetTaskId: null,
+      targetTaskTitle: null,
+      requestedScopes: [],
+      requestedRules: [],
+      approvedScopes: null,
+      lapseReason: null,
+      denialReason: null,
+      connectorHold: {
+        connectorId: row.connectorId, accountId: row.accountId, holderKind: row.holderKind,
+        reasonCode: row.reasonCode, reasonText: row.reasonText, agentsOnly: row.agentsOnly, expiresAt: row.expiresAt,
+      },
+      refs: { task: null, phase: null, project: null },
+      ownership: classify(null, [], viewer.principalId, false),
+      deciders: { rule: decidersRule(CONNECTOR_HOLD_KIND), stepUp: true },
+      decidable: viewer.administratorOk || (row.accountId === viewer.principalId && row.holderKind !== 'administrator'),
+      decideVia: { release: releaseRouteOf(row.id), stepUpAction: CONNECTOR_HOLD_RELEASE_STEP_UP_ACTION },
+    }));
+  }
+
+  /**
+   * Lifecycle pin race design, slice S3 (Option E #3, §4, Q4 A, owner ruling E901):
+   * at most one open item per guarded knowledge source whose lifecycle snapshot
+   * has gone `> 45 s` without a good renewal (`staleSinceAt` frozen per lapse).
+   * Listed only to root or an administrator login session; never to a bearer.
+   */
+  private async lifecycleStales(viewer: HubViewer): Promise<HubLifecycleStaleItem[]> {
+    if (!isLoginSessionKind(viewer.authMethod ?? undefined) || (!viewer.isRoot && !viewer.administratorOk)) {
+      return [];
+    }
+    const staleList = listStaleLifecyclePinStatuses();
+    if (staleList.length === 0) return [];
+    const seenSources = new Set<string>();
+    const deduped = staleList.filter((entry) => {
+      const id = String(entry.sourceId).toLowerCase();
+      if (!UUID_PATTERN.test(id) || entry.staleSinceAt === null || seenSources.has(id)) return false;
+      seenSources.add(id);
+      return true;
+    });
+    if (deduped.length === 0) return [];
+
+    const serviceIds = deduped.map((entry) => entry.sourceId);
+    const serviceRows = await pool
+      .query(
+        `SELECT id::text AS id, slug, name FROM services WHERE id = ANY($1::uuid[])`,
+        [serviceIds],
+      )
+      .then((res) => (Array.isArray(res?.rows) ? res.rows : []))
+      .catch(() => [] as Array<{ id: string; slug?: string | null; name?: string | null }>);
+    const serviceById = new Map<string, { slug: string | null; name: string | null }>();
+    for (const row of serviceRows) {
+      if (row && typeof row.id === 'string') {
+        serviceById.set(row.id.toLowerCase(), {
+          slug: typeof row.slug === 'string' && row.slug.length > 0 ? row.slug : null,
+          name: typeof row.name === 'string' && row.name.length > 0 ? row.name : null,
+        });
+      }
+    }
+
+    return deduped.map((entry): HubLifecycleStaleItem => {
+      const sourceId = entry.sourceId.toLowerCase();
+      const svc = serviceById.get(sourceId) ?? { slug: null, name: null };
+      const label = svc.name ?? svc.slug ?? sourceId;
+      return {
+        id: lifecycleStaleHubId(sourceId),
+        kind: LIFECYCLE_STALE_KIND,
+        status: 'pending',
+        requesterPrincipalId: sourceId,
+        requesterHandle: label,
+        requestedAt: entry.staleSinceAt!,
+        pendingExpiresAt: null,
+        collectExpiresAt: null,
+        targetTaskId: null,
+        targetTaskTitle: null,
+        requestedScopes: [],
+        requestedRules: [],
+        approvedScopes: null,
+        lapseReason: null,
+        denialReason: null,
+        lifecycleStale: {
+          sourceId,
+          sourceSlug: svc.slug,
+          sourceName: svc.name,
+          pinMode: entry.pinMode,
+          staleSinceAt: entry.staleSinceAt!,
+          lastGoodRenewalAt: entry.lastGoodRenewalAt,
+          lastRefusalReason: entry.lastRefusalReason,
+          lastRefusalAt: entry.lastRefusalAt,
+          currentServiceState: entry.currentServiceState,
+          acceptedServiceStates: [...entry.acceptedServiceStates],
+          acceptedStateCount: entry.acceptedStateCount,
+        },
+        refs: { task: null, phase: null, project: null },
+        ownership: classify(null, [], viewer.principalId, false),
+        deciders: { rule: decidersRule(LIFECYCLE_STALE_KIND), stepUp: false },
+        decidable: true,
+        decideVia: { services: '/settings/services' },
       };
     });
   }

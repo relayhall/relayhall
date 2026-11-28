@@ -17,16 +17,21 @@ import morgan from 'morgan';
 import http from 'http';
 import dotenv from 'dotenv';
 import { pool, BOOT_CHECK_MODE } from './db/connection';
-import { healthHandler, orchestrationConfigurationHandler } from './routes/health';
+import { healthHandler, livezHandler, orchestrationConfigurationHandler, readinessHandler, setServerDraining } from './routes/health';
 // RH-P3.C8: imported ahead of the interleaved route code below — server.ts
 // executes statements between import groups, so these must precede their
 // first use at the rate-limit/probe block.
 import { apiRateLimit } from './middleware/apiRateLimit';
+import { trustProxySetting } from './middleware/trustProxy';
+import { ingressTransportMiddleware } from './utils/auditTransportContext';
 import { runFunctionalProbe } from './utils/functionalProbe';
-import { runStartupChecks } from './db/migrate';
+import { logHandoffOriginOnce } from './utils/handoffOrigin';
+import { runStartupChecks, withPgAdvisoryLock } from './db/migrate';
 import { accessSurfaceService } from './services/AccessSurfaceService';
-import { WebSocketService } from './services/websocket';
+import { WebSocketService, wireTaskWebSocketEvents } from './services/websocket';
+import { createRealtimeTransportFromEnv, getRealtimeTransport, publishProjectAuthorityChanged, setRealtimeTransport } from './services/realtimeTransport';
 import { setProjectOwnerInvalidationSink } from './services/ProjectOwnershipService';
+import { setObjectRoleInvalidationSink } from './services/ObjectRoleService';
 import { ConnectorNotificationService } from './services/ConnectorNotificationService';
 import { connectorWakeService } from './services/ConnectorWakeService';
 import { taskManagerDB as taskManager } from './services/TaskManagerDB';
@@ -83,6 +88,18 @@ const bootCheckProbe = bootCheckProbePath();
 // source-order control is in `accessSurfaces.test.ts`.
 import { logCaughtFailure, logCaughtWarning } from './utils/secretSafeLog';
 
+// Review 4.9 (F2-MAIN design section 5): the Main derivation switch is read and
+// validated ONCE here, before bind and in boot-check mode too. A mismatch
+// between its two env names stops the process; otherwise one line names the
+// mode the rollout read-back checks. The module it comes from has no imports.
+import { readMainDerivationSwitchAtBoot } from './utils/mainDerivationSwitch';
+try {
+  console.log(readMainDerivationSwitchAtBoot().line);
+} catch (err) {
+  logCaughtFailure('❌ BOOT REFUSED: the Main derivation switch is inconsistent', err);
+  process.exit(1);
+}
+
 // Global error handlers - safety nets to prevent crashes
 process.on('uncaughtException', (err: Error) => {
   console.error('╔═══════════════════════════════════════════════════════════╗');
@@ -114,19 +131,29 @@ const app: Express = express();
 // Without this every proxied request reports the nginx container's address, so
 // a per-source throttle would collapse into one global bucket and a single
 // scanner could throttle the owner. Hop count is configurable because the edge
-// topology differs between environments.
-
-const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS);
-app.set('trust proxy', Number.isFinite(trustProxyHops) ? trustProxyHops : 1);
+// topology differs between environments; TRUSTED_EDGE_PROXY_IPS trusts the
+// further hops by address instead of by count (middleware/trustProxy.ts).
+app.set('trust proxy', trustProxySetting());
 const server = http.createServer(app);
 const PORT = process.env.PORT || 3000;
 const NODE_ENV = process.env.NODE_ENV || 'development';
 
 // Initialize WebSocket service for real-time task events
 const wsService = new WebSocketService(server, '/ws');
+if (!BOOT_CHECK_MODE) {
+  setRealtimeTransport(createRealtimeTransportFromEnv());
+}
+const realtimeTransport = getRealtimeTransport();
 // AZ-A12 clause 13: the recipients are both owners and, for a Group owner, its active members.
 setProjectOwnerInvalidationSink((recipientIds) => {
-  wsService.broadcastToPrincipals(recipientIds, { type: 'project.authority_changed' });
+  void publishProjectAuthorityChanged(realtimeTransport, recipientIds).catch((err) => {
+    logCaughtFailure('[Project ownership] realtime authority invalidation failed', err);
+  });
+});
+setObjectRoleInvalidationSink((recipientIds) => {
+  void publishProjectAuthorityChanged(realtimeTransport, recipientIds).catch((err) => {
+    logCaughtFailure('[Object role] realtime authority invalidation failed', err);
+  });
 });
 // Card 6dea3cca: `?wake=1` sockets double as Connector wake endpoints; the
 // dispatcher itself starts below with the other background workers.
@@ -162,16 +189,17 @@ app.use(express.urlencoded({ extended: true }));
 // monitor must never be told 429 about the thing it watches), and the login
 // path keeps its own stricter exponential backoff underneath.
 app.use(apiRateLimit);
+// CLI step-up §8 (CS-2): every request runs under the REST ingress's audit
+// transport `api`; the /mcp route and the in-process MCP ingress override it
+// with `mcp`, and a CLI act session's own rows read `cli`. Server-derived,
+// never read from a header; not an authority input.
+app.use(ingressTransportMiddleware('api'));
 
-// Readiness: can this process serve requests right now (DB answers)?
-app.get('/readiness', async (_req: Request, res: Response) => {
-  try {
-    await pool.query('SELECT 1');
-    res.json({ status: 'ready' });
-  } catch {
-    res.status(503).json({ status: 'not-ready' });
-  }
-});
+// Liveness: synchronous zero-DB event-loop check.
+app.get('/livez', livezHandler);
+
+// Readiness: can this process serve requests right now (not draining + DB answers)?
+app.get('/readiness', readinessHandler);
 
 // RH-P3.C8: the functional probe — "an HTTP 200 is not health". DB, auth
 // and the cursor feed must each actually work, or the probe fails 503 with
@@ -203,6 +231,7 @@ import oauthRoutes, { oauthWellKnownRoutes } from './routes/oauth';
 import appearanceRoutes from './routes/appearance';
 import { telemetryService } from './services/TelemetryService';
 import { telemetryRetentionService } from './services/TelemetryRetentionService';
+import { connectorHoldEnrolmentService } from './services/ConnectorHoldEnrolmentService';
 import { telemetryQuarantineService } from './services/TelemetryQuarantineService';
 import { registerTelemetrySchedules } from './utils/telemetrySchedules';
 import { warrantService } from './services/WarrantService';
@@ -210,6 +239,7 @@ import { oauthAuthorizationService } from './services/OAuthAuthorizationService'
 import { approvalService } from './services/ApprovalService';
 import { authorityEditExecutor } from './services/AuthorityEditExecutor';
 import { knowledgeSharedWriterService } from './services/KnowledgeSharedWriterService';
+import { changeRevertService } from './services/ChangeRevertService';
 import { loginSessionService } from './services/LoginSessionService';
 import { agentLifecycleService } from './services/AgentLifecycleService';
 import { setPluginLoader, publicPluginThemeRoutes } from './routes/plugins';
@@ -227,6 +257,8 @@ import mcpRoutes, { MCP_ROUTE_PATH } from './mcp/httpRoute';
 // evaluation ahead of the route list under either build.
 import { startOtlpGrpcIngress, type OtlpGrpcIngressHandle } from './services/otlp/OtlpGrpcIngress';
 import { otlpGrpcPortFromEnv } from './utils/otlp/otlpGrpc';
+import { telemetryExportConfig, validateTelemetryExportConfigAtBoot } from './utils/telemetryExportConfig';
+import { telemetryOtlpExporter } from './services/TelemetryOtlpExporter';
 import { OAUTH_ROUTE_PATH, OAUTH_WELL_KNOWN_ROUTE_PATH } from './utils/oauthMetadata';
 import knowledgeJwksRoutes from './routes/knowledgeJwks';
 import { buildOpenApiSpec } from './openapi/spec';
@@ -236,6 +268,7 @@ import { createPluginProxy } from './middleware/pluginProxy';
 import { setPluginHostLoader, PLUGIN_EFFECTIVE_SETTINGS_ROUTE_PATH, pluginEffectiveSettingsHandler } from './routes/pluginHost';
 import { refreshTrustedProxyAddresses } from './middleware/loginRateLimit';
 import { sweepExpiredIdempotencyRecords } from './middleware/idempotency';
+import { cliHandoffService } from './services/CliHandoffService';
 
 // RELAYHALL_OTLP_GRPC_PORT: unset or empty = no OTLP/gRPC listener. A value
 // that is not a port refuses the boot here, in boot-check mode too, so a typo
@@ -248,6 +281,16 @@ try {
   process.exit(1);
 }
 let otlpGrpcIngress: OtlpGrpcIngressHandle | null = null;
+
+// RELAYHALL_TELEMETRY_EXPORT_*: Option B env-only outbound OTLP export (OFF by
+// default). Validated at boot — in boot-check mode too — so invalid URL,
+// reserved headers, or unparseable numeric bounds fail closed before traffic.
+try {
+  validateTelemetryExportConfigAtBoot();
+} catch (err) {
+  logCaughtFailure('🛑 Invalid RELAYHALL_TELEMETRY_EXPORT_* configuration — refusing to start', err);
+  process.exit(1);
+}
 
 // Wire up route dependencies
 setPluginLoader(pluginLoader);
@@ -383,7 +426,7 @@ if (!BOOT_CHECK_MODE) {
 // inside the sweep; failures are logged and the next tick retries.
 if (!BOOT_CHECK_MODE) {
   setInterval(() => {
-    telemetryService.sweepStuckTasks().catch((err: unknown) => {
+    withPgAdvisoryLock('relayhall.sweeper.sweepStuckTasks', () => telemetryService.sweepStuckTasks()).catch((err: unknown) => {
       logCaughtWarning('[Startup] task.stuck sweep failed', err as Error);
     });
   }, 60_000).unref();
@@ -417,10 +460,24 @@ if (!BOOT_CHECK_MODE) {
 // hygiene, bounded per tick, and never a gate on the contract being true.
 if (!BOOT_CHECK_MODE) {
   setInterval(() => {
-    sweepExpiredIdempotencyRecords().catch((err: unknown) => {
+    withPgAdvisoryLock('relayhall.sweeper.idempotency', () => sweepExpiredIdempotencyRecords()).catch((err: unknown) => {
       logCaughtWarning('[Startup] retry-record sweep failed', err as Error);
     });
   }, 600_000).unref();
+}
+
+// CLI step-up (E560 §7.1, slice CS-2): the hand-off sweeper. Closes expired
+// hand-offs on the database clock, purges a body 10 minutes after close, and
+// after 24 h deletes each hand-off's spent or expired step-up rows BEFORE the
+// hand-off itself (the foreign key takes no ON DELETE action). Correctness
+// never rests on it: every read and every act-session check compares the
+// expiries itself.
+if (!BOOT_CHECK_MODE) {
+  setInterval(() => {
+    withPgAdvisoryLock('relayhall.sweeper.cliHandoffs', () => cliHandoffService.sweep()).catch((err: unknown) => {
+      logCaughtWarning('[Startup] CLI hand-off sweep failed', err as Error);
+    });
+  }, 60_000).unref();
 }
 
 // RH-TW1a: the telemetry plane's background schedules — the TS-9 retention
@@ -441,15 +498,21 @@ if (!BOOT_CHECK_MODE) {
   registerTelemetrySchedules({
     // Reuse the existing hourly retention tick. Product event detail must age
     // out even on an idle deployment with no new completion to trigger pruning.
-    sweepRetention: async () => {
+    sweepRetention: () => withPgAdvisoryLock('relayhall.sweeper.telemetryRetention', async () => {
       await telemetryRetentionService.sweep();
       await pool.query('SELECT product_metric_prune()');
-    },
+      // Budgets design 3.3 (E492, N7; slice H2): quota observations past
+      // their configured retention (default 40 days).
+      await connectorHoldEnrolmentService.pruneObservations();
+    }),
     evaluateAlarms: () => telemetryQuarantineService.evaluateAlarms(),
     // Identifiers and numbers only — the same rule the plane's audit writes
     // follow (§6.5.3). Nothing in the line comes from a payload.
     emitAlarm: (line: string) => { console.warn(line); },
     onFailure: (context: string, err: unknown) => { logCaughtWarning(context, err as Error); },
+    flushOtlpExport: () => telemetryOtlpExporter.flush(),
+    otlpExportIntervalMs: telemetryExportConfig().intervalMs,
+    otlpExportActive: telemetryExportConfig().active,
   }, setInterval as never);
 }
 
@@ -460,18 +523,20 @@ if (!BOOT_CHECK_MODE) {
 // TTLs, bound-credential death) and emits their events, the §7.3 doctrine.
 if (!BOOT_CHECK_MODE) {
   setInterval(() => {
-    void runWarrantLifecycleSweep({
+    withPgAdvisoryLock('relayhall.sweeper.warrantLifecycle', () => runWarrantLifecycleSweep({
       sweep: () => warrantService.sweepLifecycles(),
       onRetryable: (record) => logCaughtWarning('[Startup] warrant lifecycle sweep retryable ' + JSON.stringify(record), new Error('Retry on a later periodic sweep')),
       onFailure: (err) => logCaughtWarning('[Startup] warrant lifecycle sweep failed', err as Error),
+    })).catch((err: unknown) => {
+      logCaughtWarning('[Startup] warrant lifecycle sweep failed', err as Error);
     });
-    approvalService.sweepTtls().catch((err: unknown) => {
+    withPgAdvisoryLock('relayhall.sweeper.approvalTtls', () => approvalService.sweepTtls()).catch((err: unknown) => {
       logCaughtWarning('[Startup] approval TTL sweep failed', err as Error);
     });
     // RH-P3.AZ-S5 (AZ-29): persist terminal-state Agent auto-revokes — the
     // middleware refuses these live (T6); the sweep writes the durable
     // revocations, events and AZ-31c invalidations.
-    agentLifecycleService.sweepTerminalAgents().catch((err: unknown) => {
+    withPgAdvisoryLock('relayhall.sweeper.terminalAgents', () => agentLifecycleService.sweepTerminalAgents()).catch((err: unknown) => {
       logCaughtWarning('[Startup] terminal-agent sweep failed', err as Error);
     });
     // RH-P3.C6: retire spent authorization-code rows. They hold protocol state
@@ -479,7 +544,7 @@ if (!BOOT_CHECK_MODE) {
     // deleting them destroys no evidence: the audit ledger holds the approval
     // and the issuance, and the credential row holds the grant. Without this
     // the table grows one row per authorization forever.
-    oauthAuthorizationService.sweepExpired().catch((err: unknown) => {
+    withPgAdvisoryLock('relayhall.sweeper.oauthAuthorization', () => oauthAuthorizationService.sweepExpired()).catch((err: unknown) => {
       logCaughtWarning('[Startup] OAuth authorization-request sweep failed', err);
     });
     // RH-P5.SSO.W3 (review R2 F1): SSO-R16 binds retained-ID-token disposal to
@@ -488,13 +553,13 @@ if (!BOOT_CHECK_MODE) {
     // idle timeout writes nothing at all, so its artefact is disposed of here.
     // Liveness itself is enforced live in LoginSessionService.resolve — this
     // sweep persists the physical consequence and never extends a login session.
-    loginSessionService.disposeRetainedTokensOnDeadLoginSessions().catch((err: unknown) => {
+    withPgAdvisoryLock('relayhall.sweeper.loginSessionTokenDisposal', () => loginSessionService.disposeRetainedTokensOnDeadLoginSessions()).catch((err: unknown) => {
       logCaughtWarning('[Startup] retained ID-token disposal sweep failed', err as Error);
     });
     // Card 549cc51f (E298 Q5): a shared-area writer row whose expiry has
     // passed is removed, audited as actor `system`. The snapshot exporter and
     // the list already omit it live; the sweep persists the removal.
-    knowledgeSharedWriterService.sweepExpired().catch((err: unknown) => {
+    withPgAdvisoryLock('relayhall.sweeper.knowledgeSharedWriterExpiry', () => knowledgeSharedWriterService.sweepExpired()).catch((err: unknown) => {
       logCaughtWarning('[Startup] shared-area writer expiry sweep failed', err as Error);
     });
   }, 60_000).unref();
@@ -509,8 +574,21 @@ if (!BOOT_CHECK_MODE) {
 // revert is late by at most one minute.
 if (!BOOT_CHECK_MODE) {
   setInterval(() => {
-    authorityEditExecutor.sweepReverts().catch((err: unknown) => {
+    withPgAdvisoryLock('relayhall.sweeper.authorityEditReverts', () => authorityEditExecutor.sweepReverts()).catch((err: unknown) => {
       logCaughtWarning('[Startup] authority-edit revert sweep failed', err as Error);
+    });
+  }, 60_000).unref();
+}
+
+// E325 section 7.4 (card 9ce0b0b0, T2 S6): `sweepChangeReverts`, beside the
+// authority-edit revert sweep at the same cadence. A change request whose
+// revert date has passed is reverted by its target's protective executor, one
+// transaction per request; then every expired grant row an approval made is
+// deleted with a `system` grant.revoke audit row. Both only remove.
+if (!BOOT_CHECK_MODE) {
+  setInterval(() => {
+    withPgAdvisoryLock('relayhall.sweeper.changeReverts', () => changeRevertService.sweepChangeReverts()).catch((err: unknown) => {
+      logCaughtWarning('[Startup] change-request revert sweep failed', err as Error);
     });
   }, 60_000).unref();
 }
@@ -664,6 +742,10 @@ const startListening = (): void => { server.listen(PORT, async () => {
 ║   WebSocket: ws://localhost:${PORT}/ws    ║
 ╚═══════════════════════════════════════╝
   `);
+  // CLI step-up §9.1 (CS-0): one line naming the origin the hand-off approve
+  // and deny routes accept, or the variable that leaves them failing closed.
+  // Configuration only, no database, so it is printed in boot-check mode too.
+  logHandoffOriginOnce();
 
   // Boot-check mode ends here, deliberately BEFORE any database-touching
   // initialization (startup checks, task manager, auto-archive, heartbeat,
@@ -713,6 +795,11 @@ const startListening = (): void => { server.listen(PORT, async () => {
   // on ledger-vs-directory drift or missing critical tables; never crashes.
   await runStartupChecks();
   startKnowledgeLifecycleExporter();
+  // W95 (E988, design section 3.5): one audit row at boot with both step-up
+  // switch values. Required here, after boot-check mode has exited, so no
+  // import is added to the ordered groups above.
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  void (require('./services/StepUpGraceService') as typeof import('./services/StepUpGraceService')).recordStepUpSwitchesAtBoot();
 
   // SETGOV: the Access-surface census (design 7a9317b2 §3.3, acceptance annex
   // 85a2218d D2 clauses (i)(ii)(iii)(v)(vi)(vii), and D15's overlap refusal).
@@ -829,92 +916,32 @@ const startListening = (): void => { server.listen(PORT, async () => {
 
   // Plugin system is pre-initialized before server.listen() — no double-init needed here.
 
-  // Helper: enrich a task with computed dependency fields for WS broadcast.
-  // getTask() in TaskManagerDB always returns blockedBy: [] without computing it —
-  // this function adds the real blocked/blockingTasks/dependentTasks fields so the
-  // frontend can reactively update the locked/greyed visual state without a refresh.
-  async function enrichTaskWithDeps(task: any): Promise<any> {
-    try {
-      const [blocked, blockingTasks, dependentTasks] = await Promise.all([
-        taskManager.isTaskBlocked(task.id),
-        taskManager.getBlockingTasks(task.id),
-        taskManager.getDependentTasks(task.id),
-      ]);
-      return {
-        ...task,
-        blocked,
-        blockingTasks: blockingTasks.map((t: any) => ({ id: t.id, title: t.title })),
-        dependentTasks: dependentTasks.map((t: any) => ({ id: t.id, title: t.title })),
-      };
-    } catch (err) {
-      logCaughtFailure('[WebSocket] task dependency enrichment failed', err);
-      return task;
-    }
+  // Wire up task manager events to WebSocket with per-principal authorization
+  // filtering, pre-delete reader snapshots, and cross-project dependency stripping.
+  wireTaskWebSocketEvents({ wsService, taskManager });
+  try {
+    await realtimeTransport.start();
+    console.log(`✅ Realtime transport started (${realtimeTransport.mode})`);
+  } catch (err) {
+    logCaughtFailure('❌ Realtime transport failed to start — refusing to serve', err);
+    process.exit(1);
   }
 
-  // Wire up task manager events to WebSocket
-  taskManager.on('tasks.updated', (tasks) => {
-    wsService.broadcast({ type: 'tasks.updated', tasks });
-  });
-  
-  taskManager.on('task.created', async (task) => {
-    const enriched = await enrichTaskWithDeps(task);
-    wsService.broadcast({ type: 'task.created', task: enriched });
-  });
-  
-  taskManager.on('task.updated', async (task) => {
-    // Enrich the updated task with computed dependency state
-    const enriched = await enrichTaskWithDeps(task);
-    wsService.broadcast({ type: 'task.updated', task: enriched });
-
-    // Cascade: also emit updates for tasks that depend on this task.
-    // Their blocked state may have changed — e.g. this task was just completed
-    // (unblocking dependents) or a new dependency was added (blocking a dependent).
-    // Without this, dependent tasks only update on a full page refresh.
-    try {
-      const dependentTasks = await taskManager.getDependentTasks(task.id);
-      for (const depTask of dependentTasks) {
-        const enrichedDep = await enrichTaskWithDeps(depTask);
-        wsService.broadcast({ type: 'task.updated', task: enrichedDep });
-      }
-    } catch (err) {
-      logCaughtFailure('[WebSocket] dependent-task cascade failed', err);
-    }
-
-    // Cascade: also emit updates for tasks that THIS task depends on.
-    // Their dependentTasks list may have changed — e.g. when B.dependsOn=[A] is updated,
-    // A's "Blocks N tasks" badge should update immediately without a refresh.
-    try {
-      if (task.dependsOn && task.dependsOn.length > 0) {
-        for (const blockerId of task.dependsOn) {
-          const blockerTask = await taskManager.getTask(blockerId);
-          if (blockerTask) {
-            const enrichedBlocker = await enrichTaskWithDeps(blockerTask);
-            wsService.broadcast({ type: 'task.updated', task: enrichedBlocker });
-          }
-        }
-      }
-    } catch (err) {
-      logCaughtFailure('[WebSocket] blocker-task cascade failed', err);
-    }
-  });
-  
-  taskManager.on('task.deleted', (id) => {
-    wsService.broadcast({ type: 'task.deleted', id });
-  });
-  
-  taskManager.on('task.archived', (id) => {
-    wsService.broadcast({ type: 'task.archived', id });
-  });
-  
   console.log('✅ Task WebSocket events configured');
 });
 
 // Graceful shutdown
 process.on('SIGTERM', async () => {
   console.log('SIGTERM received, shutting down gracefully...');
+  setServerDraining(true);
+
+  const drainDelayMs = Number(process.env.RELAYHALL_SHUTDOWN_DRAIN_MS || 0);
+  if (Number.isFinite(drainDelayMs) && drainDelayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, drainDelayMs));
+  }
 
   autoArchive.stop();
+  await realtimeTransport.stop();
 
   // Stop plugin loader
   pluginLoader.stop();

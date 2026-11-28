@@ -4,6 +4,12 @@
 
 RelayHall supports a plugin system where each plugin runs as its own Docker container. Plugins can expose API endpoints, add sidebar navigation items, and serve their own UI — all integrated seamlessly into the RelayHall dashboard.
 
+The reference plugin for the current contract (`schema_version: "rh.plugin/1"`)
+is [`example-plugin`](example-plugin/): start from it. The Quick Start below
+still shows the legacy manifest shape, which loads but gets no v1 assertion,
+bridge or host settings. The normative text is the
+[plugin host contract](contracts/plugin-host-v1.md).
+
 ## Quick Start
 
 ### 1. Create Your Plugin Repository
@@ -191,7 +197,7 @@ Your plugin's sidebar item will appear automatically in the RelayHall dashboard!
 | `docker.network_mode` | string | `null` | Network mode (e.g., `"host"`) |
 | `ui.enabled` | boolean | `false` | Whether plugin has a UI |
 | `ui.sidebar` | array | `[]` | Sidebar navigation items |
-| `ui.routes` | array | `[]` | Frontend routes to proxy |
+| `ui.routes` | array | `[]` | Frontend routes to proxy. A `path` at or under `/admin`, `/settings` or `/skills` (case and trailing slashes ignored) belongs to the dashboard's own shells and refuses the installation (`PLUGIN_UI_ROUTE_RESERVED`) |
 | `ui.embedding` | string | `"proxy"` | UI embedding method |
 | `ui.sidebar_widget` | object | – | `rh.plugin/1` sidebar widget: `{path, height, grow?, frame?}`. `height` is an integer 48..240; see [Frame sizing](#frame-sizing) and [Sidebar section frame](#sidebar-section-frame) |
 | `ui.sidebar_widget.grow` | boolean | `false` | Opt in to growing past the declared height to fit the content the widget reports, up to the host ceiling of 1600 px; any value other than a boolean refuses the installation (`PLUGIN_SIDEBAR_WIDGET_INVALID`) |
@@ -338,16 +344,28 @@ Two rules keep this contract safe and stable:
 
 ### Plugin → Core API
 
-Access RelayHall's core API via the internal Docker network:
+A plugin never receives a board credential: the host proxy drops cookies,
+`Authorization` and API keys and sends only the assertion it signs. Never give
+a plugin the core's API key, `JWT_SECRET`, database variables or a person's
+`rh_` credential.
+
+- To read one Account's effective host settings, call
+  `GET /plugin-host/<name>/settings/effective` on the core's internal origin
+  with the `X-RelayHall-Assertion` the request carried, as
+  [`example-plugin`](example-plugin/) does:
 
 ```javascript
 const CORE_URL = process.env.RELAYHALL_CORE_URL || 'http://relayhall-backend:3001';
-const API_KEY = process.env.RELAYHALL_API_KEY;
 
-const response = await fetch(`${CORE_URL}/tasks`, {
-  headers: { 'Authorization': `Bearer ${API_KEY}` }
+const response = await fetch(`${CORE_URL}/plugin-host/${PLUGIN_NAME}/settings/effective`, {
+  headers: { 'X-RelayHall-Assertion': req.headers['x-relayhall-assertion'] }
 });
 ```
+
+- A plugin that reports into the board (quota or metrics telemetry, Task
+  Reports) does it with its own Connector credential holding only the scopes
+  it needs, configured by the installer, never with a credential relayed from
+  a request.
 
 ### Plugin → Plugin
 
@@ -407,7 +425,10 @@ plugin.json defaults → relayhall.plugins.json overrides → environment variab
 
 Who may use an installed plugin is deployment configuration, read from
 `relayhall.plugins.json` when the backend starts. Each installation's `access`
-block holds an optional deployment default and the per-Account list:
+block holds an optional deployment default and the per-Account list (a non-view
+capability can also be granted to an Account at run time, by a decided
+`plugin.capability` change request; the capability a plugin declares in its allow
+rules is what may be requested):
 
 ```json
 {
@@ -462,8 +483,8 @@ assertion each proxied request carries.
 
 - Declare the settings the host should store in `ui.settings_schema` (a closed
   set of types; see `docs/contracts/plugin-host-v1.md`). The host renders the
-  form in the Settings hub (My plugins for each person, Plugin administration
-  for administrators), validates every value, resolves the effective value per
+  form (My plugins for each person in the Settings hub, Plugin administration
+  for administrators in Administration, Plugins), validates every value, resolves the effective value per
   Account and hands it to your frame in the bridge (`settings`) and to your
   backend through `GET /plugin-host/<name>/settings/effective` with the
   `X-RelayHall-Assertion` you received.
@@ -476,6 +497,24 @@ assertion each proxied request carries.
   available on request or disabled for everyone; a hidden plugin's routes,
   bridge and proxy answer 404 to that Account. Your installation's capability
   grants are unchanged by this: availability only narrows.
+
+## Installing a plugin container (installer guidance)
+
+The core does not run, confine or inspect plugin containers: installed plugin
+code is trusted, and the host contract is not a sandbox for hostile code. What
+the core guarantees is in the [plugin host contract](contracts/plugin-host-v1.md).
+The rest is the installer's job. The [`example-plugin` README](example-plugin/README.md#container-hardening-installer-guidance)
+has a compose file that applies it:
+
+- a network shared only with the backend, marked `internal`, and no published
+  port (or the assertion enforced on any other ingress);
+- no database variables, `JWT_SECRET`, API key or `rh_` credential in the
+  plugin's environment;
+- a read-only root filesystem, writable state on one volume, a non-root user;
+- every Linux capability dropped, no privilege escalation, bounded processes
+  and memory;
+- one assertion key per installation, kept out of images and repositories;
+- only reviewed code installed.
 
 ## Upgrade compatibility (installed `rh.plugin/1` plugins)
 

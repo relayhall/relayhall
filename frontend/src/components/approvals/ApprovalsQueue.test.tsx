@@ -48,7 +48,7 @@ vi.mock('../../utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from '../../pages/AccessManagerPage';
+import { AccessManagerQueueMount } from './__fixtures__/accessManagerQueueMount';
 import { ApprovalsPage } from '../../pages/ApprovalsPage';
 import { NotificationsPage } from '../../pages/NotificationsPage';
 
@@ -85,7 +85,7 @@ function LocationProbe() {
 function renderAt(entry: string, page: 'hub' | 'access-manager' | 'tab') {
   return render(
     <MemoryRouter initialEntries={[entry]}>
-      {page === 'hub' ? <ApprovalsPage /> : page === 'tab' ? <NotificationsPage /> : <AccessManagerPage />}
+      {page === 'hub' ? <ApprovalsPage /> : page === 'tab' ? <NotificationsPage /> : <AccessManagerQueueMount />}
       <LocationProbe />
     </MemoryRouter>,
   );

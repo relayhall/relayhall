@@ -13,6 +13,8 @@ import {
   type StepUpLanding,
 } from '../../utils/stepUpLanding';
 import { reuseWait, type ReuseWaitSource } from '../../utils/stepUpReuseWait';
+import type { StepUpRequest } from './accessShared';
+import { formatTime } from '../../utils/dateFormat';
 import './StepUpDialog.css';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -89,9 +91,46 @@ interface StepUpDialogProps {
    * when the methods read fails; the board's fresh answer always wins.
    */
   advertisedMethods?: readonly StepUpMethod[];
+  /**
+   * CLI step-up design section 4.5 (C16, ruling R10; slice CS-3): the arm
+   * policy of a CLI hand-off approval, which is narrower than the dashboard's
+   * own rule. When this is set:
+   *  - an Account the board offers single sign-on for confirms THROUGH ITS
+   *    IDENTITY PROVIDER ONLY: no password field, no "Use password instead"
+   *    (the approve route refuses any password token there, HANDOFF_STEP_UP_ARM);
+   *  - an Account without single sign-on types ITS OWN password here, and the
+   *    dialog hands it to `submitPassword` (the hand-off approve route, which
+   *    verifies it against the Account's own password only). It never calls
+   *    `POST /auth/step-up`: a token minted there is refused for a hand-off;
+   *  - a methods read that fails offers NO proof (fail closed) and can only
+   *    ask again: guessing the arm here would offer one the board refuses.
+   * `submitPassword` answers null when the approval went through, else the
+   * sentence to show.
+   */
+  handoffArm?: { submitPassword: (password: string) => Promise<string | null> };
+  /**
+   * W95 (design v1.4 section 3; owner ruling E988): for an approval the board
+   * lists for grace, the server's digest of the request and the request in
+   * full. When the board says a sign-in of this session from the last two
+   * minutes can be reused, the dialog shows the request and one Approve
+   * button: no sign-in window, no wait. Any refusal falls back to signing in.
+   */
+  grace?: StepUpRequest['grace'];
+  /** W95 section 4.4: a batch sign-in bound to this manifest (the binding's target is its hash). */
+  batch?: StepUpRequest['batch'];
 }
 
 type StepUpMethod = 'password' | 'sso';
+
+/** The arm a CLI hand-off approval offers, from the board's methods answer (section 4.5). */
+export function handoffArmMethods(methods: readonly StepUpMethod[]): StepUpMethod[] {
+  if (methods.includes('sso')) return ['sso'];
+  if (methods.includes('password')) return ['password'];
+  return [];
+}
+
+/** The one sentence a failed methods read shows inside a CLI hand-off approval. */
+const HANDOFF_METHODS_UNREAD_SENTENCE = 'This page could not check how your account confirms it is you, and a request from a terminal is approved only with the proof your account requires. Check again.';
 
 /** The one sentence a failed methods read shows, whatever made it fail. */
 const METHODS_UNREAD_SENTENCE = 'This page could not check how your account confirms it is you, so every way it might is offered. Check again, or use the one you have.';
@@ -141,6 +180,12 @@ const REUSE_RETRYING_SENTENCE = 'Asking your identity provider again now.';
 const REUSE_BLOCKED_SENTENCE = 'Your browser did not let this page open the sign-in window by itself. Continue with single sign-on to ask your identity provider again.';
 
 const secondsWords = (seconds: number) => `${seconds} ${seconds === 1 ? 'second' : 'seconds'}`;
+
+// W95: the grace confirmation's words.
+const GRACE_UNAVAILABLE_SENTENCE = 'Your recent sign-in cannot be used for this request, so confirm it is you.';
+const GRACE_CHANGED_SENTENCE = 'This request changed after you saw it. Close this and review it again.';
+const clockTime = (iso: string) => formatTime(iso, iso);
+const graceLeft = (iso: string) => Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
 
 interface ReuseCountdown {
   /** When the countdown ends, in epoch milliseconds. */
@@ -192,7 +237,12 @@ function httpsUrl(value: unknown): URL | null {
   }
 }
 
-export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, description, onToken, onCancel, advertisedMethods }) => {
+export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, description, onToken, onCancel, advertisedMethods, handoffArm, grace, batch }) => {
+  const handoff = handoffArm !== undefined;
+  /** W95: the reusable sign-in the board offered for this approval, if any. */
+  const [graceOffer, setGraceOffer] = useState<{ expiresAt: string; authenticatedAt: string } | null>(null);
+  const graceAsked = !handoff && !batch && grace !== undefined;
+  const batchBody = batch ? { manifest: batch.manifest } : {};
   /** `checking` until the board answers for THIS binding (card f5a70765). */
   const [method, setMethod] = useState<StepUpMethod | 'none' | 'checking'>('checking');
   const [available, setAvailable] = useState<StepUpMethod[]>([]);
@@ -336,9 +386,12 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
     const advertised = advertisedKey ? (advertisedKey.split(',') as StepUpMethod[]) : undefined;
     setMethod('checking');
     setUnread(false);
+    setGraceOffer(null);
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = setTimeout(() => controller?.abort(), METHODS_READ_TIMEOUT_MS);
-    const offer = (methods: StepUpMethod[], preferred: unknown) => {
+    const offer = (answered: StepUpMethod[], preferred: unknown) => {
+      // Section 4.5: a hand-off approval offers exactly the arm the board requires.
+      const methods = handoff ? handoffArmMethods(answered) : answered;
       setAvailable(methods);
       if ((preferred === 'sso' || preferred === 'password') && methods.includes(preferred)) setMethod(preferred);
       else if (methods.length === 0) setMethod('none');
@@ -346,6 +399,13 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
     };
     const fallBack = () => {
       if (cancelled) return;
+      if (handoff) {
+        // Fail closed: no proof is offered until the board answers.
+        setUnread(true);
+        setAvailable([]);
+        setMethod('none');
+        return;
+      }
       const methods = fallbackMethods(advertised);
       setUnread(true);
       offer(methods, methods.includes('password') ? 'password' : 'sso');
@@ -362,6 +422,9 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
         if (cancelled) return;
         if (!data || !Array.isArray(data.methods)) { fallBack(); return; }
         offer(knownMethods(data.methods as unknown[]), data.preferred);
+        const offered = data.grace;
+        setGraceOffer(graceAsked && offered && typeof offered.expiresAt === 'string' && typeof offered.authenticatedAt === 'string'
+          && Date.parse(offered.expiresAt) > Date.now() ? { expiresAt: offered.expiresAt, authenticatedAt: offered.authenticatedAt } : null);
       } catch {
         fallBack();
       } finally {
@@ -373,20 +436,40 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
       clearTimeout(timer);
       controller?.abort();
     };
-  }, [binding, advertisedKey, readCount]);
+  }, [binding, advertisedKey, readCount, handoff, graceAsked]);
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (pending || !password) return;
     setPending(true);
     setError(null);
+    if (handoffArm) {
+      // Section 4.5 (R2-B1): the hand-off approve route verifies the Account's
+      // own password itself; nothing here mints a step-up.
+      try {
+        const refused = await handoffArm.submitPassword(password);
+        if (refused) setError(refused);
+        else setPassword('');
+      } catch {
+        setError('The approval could not be sent. Try again.');
+      } finally {
+        setPending(false);
+      }
+      return;
+    }
     try {
       const response = await authenticatedFetch(`${API_BASE}/auth/step-up`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password, action, targetId }),
+        body: JSON.stringify({ password, action, targetId, ...batchBody }),
       });
       const data = await response.json();
+      if (batch) {
+        if (!response.ok || !data.success || !Array.isArray(data.batch)) throw new Error(data.message || data.error || 'Step-up failed');
+        setPassword('');
+        batch.onTokens(data.batch.map((item: { approvalId: string; stepUpToken: string }) => ({ approvalId: item.approvalId, stepUpToken: item.stepUpToken })));
+        return;
+      }
       if (!response.ok || !data.success || typeof data.stepUpToken !== 'string') {
         throw new Error(data.message || data.error || 'Step-up failed');
       }
@@ -410,14 +493,21 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
       const response = await authenticatedFetch(`${API_BASE}/auth/step-up/collect`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ requestId }),
+        body: JSON.stringify({ requestId, ...batchBody }),
       });
       const data = await response.json();
       if (data?.code === 'STEP_UP_PENDING') {
         setNotice('Still waiting for your Identity provider. Finish signing in there, then check again.');
         return;
       }
-      if (!response.ok || !data?.success || typeof data.stepUpToken !== 'string') {
+      // W95 section 4.4: a batch sign-in answers with one token per item of
+      // the manifest this dialog is bound to, and nothing else is accepted.
+      if (batch && response.ok && data?.success && data.manifestHash === targetId && Array.isArray(data.batch)) {
+        setAwaiting(null);
+        batch.onTokens(data.batch.map((item: { approvalId: string; stepUpToken: string }) => ({ approvalId: item.approvalId, stepUpToken: item.stepUpToken })));
+        return;
+      }
+      if (batch || !response.ok || !data?.success || typeof data.stepUpToken !== 'string') {
         refuseSso(data?.code);
         return;
       }
@@ -436,7 +526,7 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
       collecting.current = false;
       setPending(false);
     }
-  }, [action, targetId, onToken, refuseSso]);
+  }, [action, targetId, onToken, refuseSso, batch]);
 
   // The landing window reports back by request id; only THIS dialog's counts.
   // It reports on two paths at once (the channel and the opener), and both
@@ -484,7 +574,7 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
     const response = await authenticatedFetch(`${API_BASE}/auth/step-up`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ method: 'sso', action, targetId }),
+      body: JSON.stringify({ method: 'sso', action, targetId, ...batchBody }),
     });
     const data = await response.json();
     const authorizeUrl = httpsUrl(data?.authorizeUrl);
@@ -622,6 +712,37 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
     return () => clearInterval(timer);
   }, [countdown]);
 
+  /**
+   * W95: approve with the reused sign-in. The board checks the window, the
+   * session, the device, the list and the digest again; any refusal sends
+   * the person to the ordinary sign-in, with the request unchanged.
+   */
+  const approveWithGrace = async () => {
+    if (pending || !grace) return;
+    setPending(true);
+    setError(null);
+    try {
+      const response = await authenticatedFetch(`${API_BASE}/auth/step-up`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ method: 'grace', action, targetId, decisionDigest: grace.decisionDigest }),
+      });
+      const data = await response.json();
+      if (response.ok && data?.success && typeof data.stepUpToken === 'string') {
+        onToken(data.stepUpToken);
+        return;
+      }
+      setGraceOffer(null);
+      if (data?.code === 'APPROVAL_CHANGED_SINCE_SHOWN') setError(GRACE_CHANGED_SENTENCE);
+      else setNotice(GRACE_UNAVAILABLE_SENTENCE);
+    } catch {
+      setGraceOffer(null);
+      setNotice(GRACE_UNAVAILABLE_SENTENCE);
+    } finally {
+      setPending(false);
+    }
+  };
+
   /** Cancel always works, and stops a running countdown before anything else. */
   const cancel = () => {
     stopCountdown();
@@ -675,11 +796,28 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
           <IconButton icon={<X size={16} aria-hidden="true" />} ariaLabel="Cancel step-up" onClick={cancel} variant="ghost" />
         </div>
         <p className="stepup-description">{description}</p>
-        <p className="stepup-note">This mints a single-use elevation token bound to exactly this act. It expires in about five minutes and is burned on use.</p>
+        <p className="stepup-note">{handoff
+          ? 'This confirms exactly this request, once. Your password or single sign-on stays in this browser: the terminal never sees it.'
+          : 'This mints a single-use elevation token bound to exactly this act. It expires in about five minutes and is burned on use.'}</p>
         {shownError && <div className="stepup-error" role="alert">{shownError}</div>}
         {notice && <p className="stepup-note" role="status">{notice}</p>}
         {/* E444: said politely, at the countdown's start and end only. */}
         <p className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</p>
+        {graceOffer && grace && method !== 'checking' && !awaiting && (
+          <>
+            <div className="stepup-grace-request">{grace.request}</div>
+            <p className="stepup-note" role="status">
+              Using your sign-in from {clockTime(graceOffer.authenticatedAt)} ({secondsWords(graceLeft(graceOffer.expiresAt))} left).
+            </p>
+            <div className="stepup-actions">
+              <Button type="button" variant="secondary" size="compact" onClick={() => { setGraceOffer(null); }}>Sign in instead</Button>
+              <Button type="button" variant="secondary" size="compact" onClick={cancel}>Cancel</Button>
+              <Button type="button" variant="primary" size="compact" disabled={pending} onClick={() => { void approveWithGrace(); }}>
+                {pending ? 'Approving…' : 'Approve'}
+              </Button>
+            </div>
+          </>
+        )}
         {method === 'checking' && (
           <>
             <p className="stepup-note" role="status">Checking how your account confirms it is you&hellip;</p>
@@ -688,15 +826,16 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
             </div>
           </>
         )}
-        {unread && method !== 'checking' && !awaiting && (
+        {!graceOffer && unread && method !== 'checking' && !awaiting && (
           <>
-            <p className="stepup-note">{METHODS_UNREAD_SENTENCE}</p>
+            <p className="stepup-note">{handoff ? HANDOFF_METHODS_UNREAD_SENTENCE : METHODS_UNREAD_SENTENCE}</p>
             <div className="stepup-actions">
+              {handoff && <Button type="button" variant="secondary" size="compact" onClick={cancel}>Cancel</Button>}
               <Button type="button" variant="secondary" size="compact" disabled={pending} onClick={checkAgain}>Check again</Button>
             </div>
           </>
         )}
-        {method === 'password' && (
+        {!graceOffer && method === 'password' && (
           <form onSubmit={submit}>
             <div className="form-group">
               <label htmlFor="stepup-password">Password</label>
@@ -722,7 +861,7 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
             </div>
           </form>
         )}
-        {method === 'sso' && countdown && (
+        {!graceOffer && method === 'sso' && countdown && (
           <>
             <p className="stepup-description">{REUSE_COUNTDOWN_SENTENCE}</p>
             <p className="stepup-countdown-timer" role="timer" aria-live="off">
@@ -737,7 +876,7 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
             </div>
           </>
         )}
-        {method === 'sso' && !countdown && (
+        {!graceOffer && method === 'sso' && !countdown && (
           <>
             {autoBlocked && !awaiting && <p className="stepup-description">{REUSE_BLOCKED_SENTENCE}</p>}
             <p className="stepup-description">
@@ -762,7 +901,7 @@ export const StepUpDialog: React.FC<StepUpDialogProps> = ({ action, targetId, de
             </div>
           </>
         )}
-        {method === 'none' && (
+        {method === 'none' && !(handoff && unread) && (
           <>
             <div className="stepup-error" role="alert">
               This account has no way to confirm it is you here: it holds no password and no linked Identity provider. An administrator can set a password for it.

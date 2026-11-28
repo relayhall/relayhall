@@ -29,10 +29,20 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 interface Member { accountPrincipalId: string; handle: string; kind: string; status: string; source: string }
 interface Steward { accountPrincipalId: string; handle: string; role: 'owner' | 'manager'; live: boolean; inertReason: string | null }
 interface TeamGrant { id: string; resourceType: string; resourceId: string | null; verb: string; expiresAt: string | null }
+interface GroupKnowledgeWriter {
+  accountId: string;
+  handle: string;
+  displayName: string | null;
+  grantedBy: string | null;
+  grantedByHandle: string | null;
+  reason: string;
+  createdAt: string;
+  expiresAt: string | null;
+}
 
 type Load =
   | { state: 'loading' }
-  | { state: 'ready'; members: Member[]; stewards: Steward[]; grants: TeamGrant[] }
+  | { state: 'ready'; members: Member[]; stewards: Steward[]; grants: TeamGrant[]; knowledgeWriters: GroupKnowledgeWriter[] }
   | { state: 'failed'; message: string };
 
 const INERT_TEXT: Record<string, string> = {
@@ -66,6 +76,8 @@ async function sendWithStepUp(
 const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
   const [load, setLoad] = useState<Load>({ state: 'loading' });
   const [appointee, setAppointee] = useState('');
+  const [writerAccountId, setWriterAccountId] = useState('');
+  const [writerReason, setWriterReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -75,16 +87,20 @@ const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
 
   const reload = useCallback(async () => {
     try {
-      const [members, stewards, grants] = await Promise.all([
+      const [members, stewards, grants, kwRes] = await Promise.all([
         readJson(await authenticatedFetch(`${API_BASE}/groups/${groupId}/members`)),
         readJson(await authenticatedFetch(`${API_BASE}/groups/${groupId}/stewards`)),
         readJson(await authenticatedFetch(`${API_BASE}/groups/${groupId}/grants`)),
+        authenticatedFetch(`${API_BASE}/groups/${groupId}/knowledge-writers`)
+          .then((r) => (r.ok ? r.json() : { writers: [] }))
+          .catch(() => ({ writers: [] })),
       ]);
       setLoad({
         state: 'ready',
         members: Array.isArray(members.members) ? members.members : [],
         stewards: Array.isArray(stewards.stewards) ? stewards.stewards : [],
         grants: Array.isArray(grants.grants) ? grants.grants : [],
+        knowledgeWriters: Array.isArray(kwRes?.writers) ? kwRes.writers : [],
       });
     } catch (caught) {
       setLoad({ state: 'failed', message: caught instanceof Error ? caught.message : 'The board did not answer' });
@@ -95,23 +111,25 @@ const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
 
   const act = async (
     binding: StepUpChallenge, request: (stepUpToken: string) => Promise<Response>, done: string, prompt: string,
-  ) => {
+  ): Promise<boolean> => {
     setBusy(true);
     setNotice(null);
     setError(null);
     setDescription(prompt);
     try {
       const { response, body } = await sendWithStepUp(request, binding, askForToken);
-      if (!response) return;
+      if (!response) return false;
       if (!response.ok || body?.success === false) {
         setError(body?.message || body?.error || `The board refused the request (${response.status})`);
-        return;
+        return false;
       }
       setNotice(done);
       setAppointee('');
       await reload();
+      return true;
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'The request could not be sent');
+      return false;
     } finally {
       setBusy(false);
     }
@@ -146,10 +164,54 @@ const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
     );
   };
 
+  const addKnowledgeWriter = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!writerAccountId || !writerReason.trim()) return;
+    const member = load.state === 'ready' ? load.members.find((row) => row.accountPrincipalId === writerAccountId) : undefined;
+    void act(
+      { action: 'group.knowledge_writer.add', targetId: groupId },
+      (stepUpToken) => authenticatedFetch(`${API_BASE}/groups/${groupId}/knowledge-writers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: writerAccountId,
+          reason: writerReason.trim(),
+          stepUpToken,
+        }),
+      }),
+      `${member?.handle ?? 'The member'} can now save to the ${group.name} knowledge space.`,
+      'Confirm it is you to delegate Group knowledge-space write access.',
+    ).then((ok) => {
+      if (ok) {
+        setWriterAccountId('');
+        setWriterReason('');
+      }
+    });
+  };
+
+  const revokeKnowledgeWriter = (writer: GroupKnowledgeWriter) => {
+    void act(
+      { action: 'group.knowledge_writer.remove', targetId: groupId },
+      (stepUpToken) => authenticatedFetch(`${API_BASE}/groups/${groupId}/knowledge-writers/${writer.accountId}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stepUpToken }),
+      }),
+      `${writer.handle} is no longer a delegated knowledge writer of ${group.name}.`,
+      'Confirm it is you to revoke Group knowledge-space write access.',
+    );
+  };
+
   const owner = group.role === 'owner';
   const holders = load.state === 'ready' ? new Set(load.stewards.map((row) => row.accountPrincipalId)) : new Set<string>();
   const candidates = load.state === 'ready'
     ? load.members.filter((row) => row.status === 'active' && !holders.has(row.accountPrincipalId))
+    : [];
+  const delegatedWriterIds = load.state === 'ready'
+    ? new Set(load.knowledgeWriters.map((w) => w.accountId))
+    : new Set<string>();
+  const writerCandidates = load.state === 'ready'
+    ? load.members.filter((row) => row.status === 'active' && row.kind === 'human' && !holders.has(row.accountPrincipalId) && !delegatedWriterIds.has(row.accountPrincipalId))
     : [];
   const headingId = `team-${groupId}-heading`;
 
@@ -285,6 +347,69 @@ const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
               ))}
             </tbody>
           </table>
+
+          <div data-testid={`group-knowledge-space-${groupId}`}>
+            <h3 id={`${headingId}-knowledge-space`}>Knowledge space &amp; writers</h3>
+            <p className="admin-page-muted">
+              Every active member of {group.name} can read its Group knowledge space; live owners and managers can save
+              notes and documents there by default, and stewards can delegate write access to additional active members.
+            </p>
+            {load.knowledgeWriters.length === 0 ? (
+              <p className="admin-page-muted">No additional members hold delegated knowledge-writer access (stewards write by default).</p>
+            ) : (
+              <ul className="admin-page-writer-list" aria-label={`Delegated knowledge writers of ${group.name}`}>
+                {load.knowledgeWriters.map((w) => (
+                  <li key={w.accountId} className="admin-page-writer-item">
+                    <span>
+                      <strong>{w.handle}</strong> &mdash; {w.reason}
+                      {w.expiresAt ? ` (until ${w.expiresAt})` : ' (no end date)'}
+                    </span>{' '}
+                    <Button
+                      size="compact"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() => revokeKnowledgeWriter(w)}
+                      ariaLabel={`Revoke ${w.handle} as a knowledge writer of ${group.name}`}
+                    >
+                      Revoke writer
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {writerCandidates.length > 0 && (
+              <form className="admin-page-form" onSubmit={addKnowledgeWriter} aria-labelledby={`${headingId}-delegate-writer`}>
+                <h4 id={`${headingId}-delegate-writer`}>Delegate knowledge-space writer</h4>
+                <label className="admin-page-label" htmlFor={`${headingId}-writer-member`}>Delegate knowledge writer</label>
+                <select
+                  id={`${headingId}-writer-member`}
+                  className="form-input"
+                  value={writerAccountId}
+                  onChange={(event) => setWriterAccountId(event.target.value)}
+                >
+                  <option value="">Choose an active member</option>
+                  {writerCandidates.map((row) => (
+                    <option key={row.accountPrincipalId} value={row.accountPrincipalId}>{row.handle}</option>
+                  ))}
+                </select>
+                <label className="admin-page-label" htmlFor={`${headingId}-writer-reason`}>Reason for knowledge write access</label>
+                <input
+                  id={`${headingId}-writer-reason`}
+                  className="form-input"
+                  type="text"
+                  value={writerReason}
+                  onChange={(event) => setWriterReason(event.target.value)}
+                  placeholder="Why this member saves to the Group knowledge space"
+                />
+                <div className="admin-page-actions">
+                  <Button type="submit" disabled={busy || !writerAccountId || !writerReason.trim()}>
+                    {busy ? 'Saving…' : 'Grant writer access'}
+                  </Button>
+                </div>
+              </form>
+            )}
+          </div>
         </>
       )}
       {retryDialog}

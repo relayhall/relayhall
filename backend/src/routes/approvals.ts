@@ -64,14 +64,23 @@ import {
   APPROVAL_DECIDE_ACT, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR, CHANGE_REQUEST_ACT, administratorSessionOf,
 } from '../utils/administratorSession';
 import {
-  changeEventsForRequester, changeRecordForRequester, changeRequestService, CHANGE_SESSION_FILING_FIELDS, type ChangeDeciderRequest,
+  changeEventsForRequester, changeRecordForErasureViewer, changeRecordForRequester, changeRequestService, CHANGE_SESSION_FILING_FIELDS, type ChangeDeciderRequest,
 } from '../services/ChangeRequestService';
 import { resolveActorRole } from '../utils/taskAutomationRole';
+import { changeTargetNeedsFingerprint } from '../utils/changeTargets';
+import { isRegisterNotice } from '../services/KnowledgeSourceChangeTargets';
+import { knowledgeAssertionIssuer, recordWithRequesterFulfilment, withRequesterFulfilment } from './knowledge';
+import { stepUpService } from '../services/StepUpService';
+import {
+  NOTE_ERASE_RECEIPT_STEP_UP_ACTION, NoteEraseReceiptError, recordNoteEraseReceipt,
+} from '../services/KnowledgeNoteEraseChangeTargets';
 import {
   approvalHubService, approvalDeciderStanding, HUB_KINDS, HUB_STATUS_FILTERS, isHubGroupFilter,
   type HubKind, type HubStatusFilter,
 } from '../services/ApprovalHubService';
 import { actorFromRequest } from '../middleware/sharedAuthorization';
+import { loginClientKey } from '../middleware/loginRateLimit';
+import { deviceKeyOf } from '../utils/stepUpGrace';
 
 const router = Router();
 
@@ -122,6 +131,8 @@ function changeDeciderRequestOf(req: AuthRequest): ChangeDeciderRequest {
     principalId: req.principal?.id ?? null, handle: req.userId ?? '', authMethod: req.authMethod,
     principalRole: req.principal?.role ?? null, sessionRole: req.sessionRole ?? null,
     scopes: req.scopes ?? [], sessionId: req.sessionId ?? null, credentialId: req.credentialId ?? null,
+    // Note erase design section 1.6: the order carries the same issuer the knowledge assertions carry.
+    assertionIssuer: knowledgeAssertionIssuer(req),
   };
 }
 
@@ -165,7 +176,7 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
       return;
     }
     const statusFilter = typeof req.query.status === 'string'
-      && ['pending', 'approved', 'denied', 'collected', 'lapsed'].includes(req.query.status)
+      && ['pending', 'approved', 'denied', 'collected', 'lapsed', 'fulfilled'].includes(req.query.status)
       ? req.query.status : undefined;
     const kindFilter = typeof req.query.kind === 'string'
       && (APPROVAL_KINDS as readonly string[]).includes(req.query.kind)
@@ -176,9 +187,10 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
     // type" for all-of-type). Agent-mint rows are returned unchanged.
     const found = await approvalService.list(standing, statusFilter, kindFilter);
     // E325 section 6: a change item its requester lists carries the field diff only, never the decider.
+    const erasureViewer = { isRoot: viewer.isRoot, administratorOk: viewer.administrator.ok };
     const listed = await Promise.all(found.map(async (approval) => (
-      approval.kind === 'change' && await changeRequestService.requesterSideOf(viewer.principalId, approval)
-        ? changeRecordForRequester(approval) : approval)));
+      approval.kind === 'change' && await changeRequestService.requesterSideOf(changeViewer(viewer), approval)
+        ? recordWithRequesterFulfilment(req, changeRecordForRequester(approval)) : changeRecordForErasureViewer(approval, erasureViewer))));
     res.json({
       success: true,
       approvals: listed.some((approval) => approval.accessRequest)
@@ -227,12 +239,19 @@ async function listHub(req: AuthRequest, res: Response, viewer: ApprovalsViewer)
     scopes: req.scopes ?? null,
     actor: req.authorizationActor ?? actorFromRequest(req),
     authMethod: viewer.authMethod,
+    sessionId: req.sessionId ?? null,
+    handle: req.userId ?? null,
   }, {
     status: status as HubStatusFilter,
     kind: kind as HubKind | undefined,
     group: group as string | undefined,
   });
-  res.json({ success: true, view: 'hub', approvals });
+  // KA-4 part C (owner ruling E634): a requester's fulfilled request for a new
+  // source names its Service only when it is in her own knowledge-source set.
+  const erasureViewer = { isRoot: viewer.isRoot, administratorOk: viewer.administrator.ok };
+  const shown = await Promise.all(approvals.map((item: any) => (item?.view === 'requester'
+    ? recordWithRequesterFulfilment(req, item) : changeRecordForErasureViewer(item, erasureViewer))));
+  res.json({ success: true, view: 'hub', approvals: shown });
 }
 
 // GET /approvals/:id — one approval with its event ledger.
@@ -268,12 +287,16 @@ router.get('/:id', async (req: AuthRequest, res: Response): Promise<void> => {
       : await approvalService.accessRequestDecisionContext(approval, standing);
     const requesterView = approval.kind === 'change' && decision?.view === 'requester';
     const events = await approvalService.events(approval.id);
+    // W95 section 4.3: the decider's view carries the server's decision digest while a switch is on.
+    const offer = requesterView ? undefined : (await approvalService.stepUpOffers([approval.id])).get(approval.id.toLowerCase());
     res.json({
       success: true,
-      approval: requesterView ? changeRecordForRequester(described) : described,
+      approval: requesterView ? await recordWithRequesterFulfilment(req, changeRecordForRequester(described))
+        : changeRecordForErasureViewer(described, { isRoot: viewer.isRoot, administratorOk: viewer.administrator.ok }),
       events: requesterView ? changeEventsForRequester(events, approval.requesterPrincipalId) : events,
       decision,
       viewer: viewerStanding(viewer),
+      ...(offer ? { stepUpOffer: offer } : {}),
     });
   } catch (e) {
     if (sendApprovalError(res, e)) return;
@@ -306,6 +329,48 @@ async function decide(req: AuthRequest, res: Response, decision: 'approve' | 'de
         rule: 'the decider is live at decide', subject: 'decider', clause: 'change requests section 5.1', kind: approval.kind,
       });
       return;
+    }
+    // KA-2 (the E597 amendment section 4.4.2, owner ruling E612): an approval
+    // of a knowledge-source item carries `fingerprintConfirmation {mode,
+    // value}`, checked against the stored spec BEFORE the step-up is consumed,
+    // so a missing or wrong one is refused with the token still usable. The
+    // field is read for those items only: on any other item, and on a deny, it
+    // is refused UNKNOWN_FIELD.
+    // KA-4 part C: a request for a new source asks no fingerprint (its approve
+    // is refused APPROVAL_WRITES_NOTHING in the decide, the step-up unspent).
+    const fingerprintItem = decision === 'approve' && approval.kind === 'change'
+      && changeTargetNeedsFingerprint(approval.change?.targetType ?? null)
+      && !isRegisterNotice(approval.change?.targetType ?? null, approval.change?.spec.requested ?? null);
+    const sentConfirmation = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      && Object.prototype.hasOwnProperty.call(req.body, 'fingerprintConfirmation');
+    if (sentConfirmation && !fingerprintItem) {
+      await auditService.record({
+        action: 'approval.decide', actor: auditActorFromRequest(req), outcome: 'denied',
+        resourceType: 'approval', resourceId: approval.id,
+        metadata: { refusal: 'UNKNOWN_FIELD', kind: approval.kind, subject: 'decider', clause: 'knowledge-source administration amendment section 4.4', decision },
+      }).catch(() => undefined);
+      res.status(422).json({
+        error: 'Refused', code: 'UNKNOWN_FIELD',
+        message: 'fingerprintConfirmation is read only when approving a knowledge.source_register or knowledge.source_certificate change',
+        rule: 'the fingerprint confirmation belongs to a knowledge-source approval', subject: 'decider',
+        clause: 'knowledge-source administration amendment section 4.4', kind: approval.kind, fields: ['fingerprintConfirmation'],
+      });
+      return;
+    }
+    if (fingerprintItem) {
+      try {
+        await changeRequestService.checkFingerprintConfirmation(approval, viewer.principalId, req.body?.fingerprintConfirmation);
+      } catch (e) {
+        if (e instanceof ApprovalError) {
+          await auditService.record({
+            action: 'approval.decide', actor: auditActorFromRequest(req), outcome: 'denied',
+            resourceType: 'approval', resourceId: approval.id,
+            metadata: { refusal: e.code, kind: approval.kind, targetType: approval.change?.targetType ?? null, subject: 'decider',
+              clause: 'knowledge-source administration amendment section 4.4', decision },
+          }).catch(() => undefined);
+        }
+        throw e;
+      }
     }
     // AZ-A9 clause 6: a grant or credential request is decided by root or an
     // administrator login session. Refused BEFORE the step-up is consumed,
@@ -370,6 +435,8 @@ async function decide(req: AuthRequest, res: Response, decision: 'approve' | 'de
       editedObject: decision === 'approve' ? req.body?.editedObject : undefined,
       // E325 section 5.4 (kind change): the narrowed change, field by field.
       editedChange: decision === 'approve' ? req.body?.editedChange : undefined,
+      // KA-2: checked above, before the step-up; the apply checks it again in the transaction.
+      fingerprintConfirmation: fingerprintItem ? req.body?.fingerprintConfirmation : undefined,
       denialReason: decision === 'deny' ? req.body?.reason : undefined,
       deciderPrincipalId: viewer.principalId,
       deciderStanding,
@@ -379,6 +446,8 @@ async function decide(req: AuthRequest, res: Response, decision: 'approve' | 'de
       deciderScopes: req.scopes ?? [],
       mintDeciderStanding,
       stepUpToken: typeof req.body?.stepUpToken === 'string' ? req.body.stepUpToken : '',
+      // W95 round-1 N1: a grace or batch token is spent only by the session and device it was minted for.
+      deciderSession: { sessionId: req.sessionId ?? null, deviceKey: deviceKeyOf(loginClientKey(req), req.headers['user-agent']) },
     }, auditActorFromRequest(req));
     res.json({ success: true, approval: decided });
   } catch (e) {
@@ -425,7 +494,7 @@ router.post('/requests', async (req: AuthRequest, res: Response): Promise<void> 
       granteePrincipalId: body.granteePrincipalId, granteeType: body.granteeType,
       reason: body.reason, lifetime: body.lifetime, relatedTaskId: body.relatedTaskId, relatedPhaseId: body.relatedPhaseId,
     }, auditActorFromRequest(req));
-    res.status(202).json({ success: true, approval: await approvalService.requesterView(approval) });
+    res.status(202).json({ success: true, approval: await withRequesterFulfilment(req, await approvalService.requesterView(approval)) });
   } catch (e) {
     if (sendApprovalError(res, e)) return;
     const errorId = logCaughtFailure('[Approvals API] change request failed:', e);
@@ -467,11 +536,53 @@ router.post('/:id/withdraw', async (req: AuthRequest, res: Response): Promise<vo
   try {
     const approval = await approvalService.withdrawAccessRequest(
       { approvalId: req.params.id, requesterPrincipalId: viewer.principalId }, auditActorFromRequest(req));
-    res.json({ success: true, approval: await approvalService.requesterView(approval) });
+    res.json({ success: true, approval: await withRequesterFulfilment(req, await approvalService.requesterView(approval)) });
   } catch (e) {
     if (sendApprovalError(res, e)) return;
     const errorId = logCaughtFailure('[Approvals API] withdraw failed:', e);
     res.status(500).json({ error: 'Internal Server Error', code: 'APPROVAL_WITHDRAW_FAILED', message: 'Failed to withdraw the request', errorId });
+  }
+});
+
+// POST /approvals/:id/erasure-receipt — RECORD the receipt of a run erasure
+// order, or the code an order was refused with (note erase design v1.4 section
+// 4.3). A login session of the note's owner Account, root or an administrator,
+// with a step-up bound to ('knowledge.note.erasure.receipt', approval id).
+// Body: { stepUpToken, envelope } or { stepUpToken, refusal: {request_id,
+// refused} }. The envelope is verified against the stored order and only the
+// kept fields are written; it is never logged and no idempotency record keeps
+// it (this router mounts no retry middleware). Recording the receipt is part of
+// carrying out the order: it is not fileable, not on MCP and not a CLI hand-off.
+router.post('/:id/erasure-receipt', async (req: AuthRequest, res: Response): Promise<void> => {
+  const viewer = await requireApprovalsViewer(req, res);
+  if (!viewer) return;
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body as Record<string, unknown> : {};
+  const unknown = Object.keys(body).filter((field) => !['stepUpToken', 'envelope', 'refusal'].includes(field)).sort();
+  if (unknown.length > 0) {
+    res.status(422).json({ error: 'Refused', code: 'UNKNOWN_FIELD', message: `Unknown fields: ${unknown.join(', ')}`, fields: unknown });
+    return;
+  }
+  try {
+    const recorded = await recordNoteEraseReceipt({
+      approvalId: String(req.params.id ?? ''),
+      viewer: { principalId: viewer.principalId, isRoot: viewer.isRoot, administratorOk: viewer.administrator.ok },
+      stepUpToken: body.stepUpToken,
+      ...(body.envelope !== undefined ? { envelope: body.envelope } : {}),
+      ...(body.refusal !== undefined ? { refusal: body.refusal } : {}),
+      actor: auditActorFromRequest(req),
+      consumeStepUp: (client, token, principalId, approvalId) => stepUpService.consume(client, {
+        token, principalId, action: NOTE_ERASE_RECEIPT_STEP_UP_ACTION, targetId: approvalId,
+      }),
+    });
+    res.json({ success: true, ...recorded });
+  } catch (e) {
+    if (e instanceof NoteEraseReceiptError) {
+      res.status(e.status).json({ error: 'Refused', code: e.code, message: e.message, ...(e.field ? { field: e.field } : {}) });
+      return;
+    }
+    if (sendApprovalError(res, e)) return;
+    const errorId = logCaughtFailure('[Approvals API] erasure receipt failed:', e);
+    res.status(500).json({ error: 'Internal Server Error', code: 'NOTE_ERASE_RECEIPT_FAILED', message: 'Failed to record the erasure receipt', errorId });
   }
 });
 

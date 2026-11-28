@@ -34,8 +34,12 @@ import { authorizationRepository } from './AuthorizationRepository';
 import { actorFromRequest } from '../middleware/sharedAuthorization';
 import type { AuthorizationActor } from './AuthorizationService';
 import type { AuthRequest } from '../middleware/auth';
-import { isKnowledgeCapable, isKnowledgeWriteCapable, KNOWLEDGE_BOARD_SOURCE_SLUG } from './KnowledgeSourcePolicy';
+import { isKnowledgeCapable, isKnowledgeWriteCapable, isKnowledgeDocumentWriteCapable, KNOWLEDGE_BOARD_SOURCE_SLUG, speaksKnowledgeWriteDoorD2 } from './KnowledgeSourcePolicy';
+import { isLoginSessionKind } from '../utils/administratorSession';
+import { actingIsAgent } from '../utils/connectorHoldClassifier';
 import { ROOT_SCOPE, scopesSatisfy } from '../utils/scopeMap';
+import { liveStewardCondition } from '../utils/liveStewardCondition';
+import { activeObjectRoleCondition } from '../utils/objectRoleCondition';
 import type { ServiceDescriptor } from '../utils/serviceDescriptor';
 
 /**
@@ -98,6 +102,19 @@ export function knowledgeAccountPrincipalId(req: AuthRequest): string | null {
   const principal = req.principal;
   if (!principal || principal.status !== 'active') return null;
   const links = req.delegationLinks;
+  if (req.authMethod === 'gateway_obo') {
+    if (
+      Array.isArray(links)
+      && links.length === 2
+      && links[0]?.syntheticOboLink === true
+      && links[1]?.principalId === principal.id
+      && links[1]?.kind === 'human'
+      && links[1]?.parentPrincipalId === null
+    ) {
+      return principal.id;
+    }
+    return null;
+  }
   if (links === undefined || links === null) {
     return ['human', 'service'].includes(principal.kind) && principal.parentPrincipalId === null ? principal.id : null;
   }
@@ -196,8 +213,15 @@ export function isBoardSource(slug: string): boolean {
 export const KNOWLEDGE_WRITE_OPS = ['propose', 'preview', 'commit'] as const;
 export type KnowledgeWriteOp = (typeof KNOWLEDGE_WRITE_OPS)[number];
 
-/** The scope the write arm asks for (D-8; distinct from the read scope). */
+/** DD-5 (§3.3): the write kinds supported on the three RB-11 verbs. */
+export const KNOWLEDGE_WRITE_KINDS = ['note', 'document'] as const;
+export type KnowledgeWriteKind = (typeof KNOWLEDGE_WRITE_KINDS)[number];
+
+/** The scope the note write arm asks for (D-8; distinct from the read scope). */
 export const KNOWLEDGE_WRITE_SCOPE = 'knowledge-contents:write';
+
+/** DD-5 (§12.2, Choice C19): the scope the document write arm asks for. */
+export const KNOWLEDGE_DOCUMENT_WRITE_SCOPE = 'knowledge-documents:write';
 
 /**
  * C.3's core-attested task context: the task and its project, BOTH or
@@ -209,6 +233,8 @@ export interface KnowledgeTaskContext {
   readonly projectId: string;
 }
 
+export type KnowledgeWriteVia = 'session' | 'connector' | 'agent';
+
 export interface KnowledgeWriteArmEvaluation {
   readonly sourceId: string;
   readonly sourceSlug: string;
@@ -219,6 +245,12 @@ export interface KnowledgeWriteArmEvaluation {
   readonly accountPrincipalId: string;
   /** The verb this evaluation authorises; the assertion carries it as `op`. */
   readonly op: KnowledgeWriteOp;
+  /** How the caller reached the door (§4.4): browser login session, Connector or Agent. */
+  readonly via: KnowledgeWriteVia;
+  /** NM D-2: the source's current descriptor declares the D-2 write door (`speaksKnowledgeWriteDoorD2`). */
+  readonly d2Door: boolean;
+  /** DD-5 (§3.3): the write kind ('note' | 'document') evaluated for this act. */
+  readonly kind?: KnowledgeWriteKind;
   /** `tsk` / `prj` of the assertion, or null for no task context. */
   readonly taskContext: KnowledgeTaskContext | null;
   readonly at: number;
@@ -260,9 +292,11 @@ export async function evaluateKnowledgeWriteArms(
   row: KnowledgeWriteSourceArmRow,
   op: KnowledgeWriteOp,
   taskContext: KnowledgeTaskContext | null,
+  kind: KnowledgeWriteKind = 'note',
 ): Promise<KnowledgeWriteArmEvaluation | KnowledgeWriteArmRefusal> {
   const actor: AuthorizationActor = req.authorizationActor ?? actorFromRequest(req);
   if (!(KNOWLEDGE_WRITE_OPS as readonly string[]).includes(op)) return 'arms';
+  if (!(KNOWLEDGE_WRITE_KINDS as readonly string[]).includes(kind)) return 'arms';
   if (taskContext !== null
     && (!CANONICAL_UUID.test(taskContext.taskId) || !CANONICAL_UUID.test(taskContext.projectId))) return 'arms';
 
@@ -274,12 +308,11 @@ export async function evaluateKnowledgeWriteArms(
   // ARM 2 — presented credential or live login session, as for reads.
   if (!req.credentialId && !req.sessionId) return 'arms';
 
-  // THE WRITE SCOPE — explicit, and evaluated per act. The route ceiling
-  // already named a missing scope by its own refusal before this point; this
-  // arm is the executor's own statement that the act needs it, so an
-  // in-process caller that skipped the ceiling cannot mint a write evaluation.
-  // `root` satisfies it by the A12.1 sentinel; the READ scope never does.
-  if (!scopesSatisfy(actor.scopes ?? null, KNOWLEDGE_WRITE_SCOPE)) return 'arms';
+  // THE WRITE SCOPE — explicit, and evaluated per act and per kind (DD-5 §12.2:
+  // `knowledge-documents:write` for documents, `knowledge-contents:write` for
+  // notes; neither satisfies the other, while `root` satisfies both).
+  const requiredWriteScope = kind === 'document' ? KNOWLEDGE_DOCUMENT_WRITE_SCOPE : KNOWLEDGE_WRITE_SCOPE;
+  if (!scopesSatisfy(actor.scopes ?? null, requiredWriteScope)) return 'arms';
 
   // ARM 5 — source knowledge configuration live, by the ONE read predicate.
   if (row.retired_at !== null || row.status === 'retired') return 'arms';
@@ -299,14 +332,24 @@ export async function evaluateKnowledgeWriteArms(
   }
 
   // WRITE CAPABILITY — the ONE write predicate (KnowledgeSourcePolicy).
-  if (!isKnowledgeWriteCapable({
+  const ownerPlane = {
     slug: row.slug,
     knowledgeQueryEndpoint: row.knowledge_query_endpoint,
     knowledgeWriteEndpoint: row.knowledge_write_endpoint,
     knowledgeClaimsMode: row.knowledge_claims_mode,
-  }, block)) {
+  };
+  const writeCapable = kind === 'document'
+    ? isKnowledgeDocumentWriteCapable(ownerPlane, block)
+    : isKnowledgeWriteCapable(ownerPlane, block);
+  if (!writeCapable) {
     return 'not_write_capable';
   }
+
+  const isSessionAuth = isLoginSessionKind(req.authMethod) && req.authMethod !== 'cli_session';
+  const isAgentPrincipal = actingIsAgent(
+    req.delegationLinks ?? actor.delegation?.links ?? (req.principal ? [req.principal] : null)
+  );
+  const via: KnowledgeWriteVia = isSessionAuth ? 'session' : isAgentPrincipal ? 'agent' : 'connector';
 
   const evaluation: KnowledgeWriteArmEvaluation = Object.freeze({
     sourceId: row.id,
@@ -316,9 +359,216 @@ export async function evaluateKnowledgeWriteArms(
     relevantGroups: Object.freeze([...(row.knowledge_relevant_groups ?? [])]),
     accountPrincipalId,
     op,
+    via,
+    d2Door: speaksKnowledgeWriteDoorD2(block),
+    ...(kind === 'document' ? { kind: 'document' as const } : {}),
     taskContext: taskContext === null ? null : Object.freeze({ taskId: taskContext.taskId, projectId: taskContext.projectId }),
     at: Math.floor(Date.now() / 1000),
   });
   WRITE_ARM_EVALUATIONS.add(evaluation);
   return evaluation;
+}
+
+export async function hasLiveProjectKnowledgeWriteTier(
+  queryable: { query: (text: string, params?: unknown[]) => Promise<{ rows: unknown[] }> },
+  accountPrincipalId: string | null,
+  projectId: string,
+  sourceId: string,
+): Promise<boolean> {
+  if (!accountPrincipalId) return false;
+  const result = await queryable.query(
+    `SELECT 1
+       FROM projects p
+       JOIN principals ap
+         ON ap.id = $1::uuid
+        AND ap.kind = 'human'
+        AND ap.status = 'active'
+        AND ap.parent_principal_id IS NULL
+      WHERE p.id = $2::uuid
+        AND p.status = 'active'
+        AND (
+          p.owner_principal_id = ap.id
+          OR EXISTS (
+            SELECT 1
+              FROM groups g
+              JOIN principals gp
+                ON gp.id = g.id
+               AND gp.kind = 'group'
+               AND gp.status = 'active'
+             WHERE g.id = p.owner_principal_id
+               AND ${liveStewardCondition({
+                 group: 'g.id',
+                 account: 'ap.id',
+                 roles: "ARRAY['owner', 'manager']::text[]",
+               })}
+          )
+          OR ${activeObjectRoleCondition({
+            objectTypeSql: "'project'",
+            objectIdSql: 'p.id',
+            accountParam: '$1',
+            rolesSql: "ARRAY['admin', 'manager']::text[]",
+          })}
+          OR EXISTS (
+            SELECT 1
+              FROM grants gr
+             WHERE gr.resource_type = 'project'
+               AND gr.resource_id = p.id
+               AND gr.verb IN ('write', 'admin')
+               AND (gr.expires_at IS NULL OR gr.expires_at > NOW())
+               AND (
+                 (gr.grantee_type = 'principal' AND gr.grantee_id = ap.id)
+                 OR (
+                   gr.grantee_type = 'group'
+                   AND EXISTS (
+                     SELECT 1
+                       FROM groups g
+                       JOIN principals gp
+                         ON gp.id = g.id
+                        AND gp.kind = 'group'
+                        AND gp.status = 'active'
+                      WHERE g.id = gr.grantee_id
+                        AND (
+                          EXISTS (
+                            SELECT 1
+                              FROM group_members gm
+                             WHERE gm.group_id = g.id
+                               AND gm.account_principal_id = ap.id
+                          )
+                          OR ${liveStewardCondition({
+                            group: 'g.id',
+                            account: 'ap.id',
+                            roles: "ARRAY['owner', 'manager']::text[]",
+                          })}
+                        )
+                   )
+                 )
+               )
+          )
+          OR EXISTS (
+            SELECT 1
+              FROM knowledge_compartment_grants kcg
+             WHERE kcg.source_id = $3::uuid
+               AND kcg.project_id = p.id
+               AND kcg.operation = 'write'
+               AND (kcg.expires_at IS NULL OR kcg.expires_at > NOW())
+               AND (
+                 (kcg.subject_type = 'user' AND kcg.subject_id = ap.id)
+                 OR (
+                   kcg.subject_type = 'group'
+                   AND EXISTS (
+                     SELECT 1
+                       FROM groups g
+                       JOIN principals gp
+                         ON gp.id = g.id
+                        AND gp.kind = 'group'
+                        AND gp.status = 'active'
+                      WHERE g.id = kcg.subject_id
+                        AND (
+                          EXISTS (
+                            SELECT 1
+                              FROM group_members gm
+                             WHERE gm.group_id = g.id
+                               AND gm.account_principal_id = ap.id
+                          )
+                          OR ${liveStewardCondition({
+                            group: 'g.id',
+                            account: 'ap.id',
+                            roles: "ARRAY['owner', 'manager']::text[]",
+                          })}
+                        )
+                   )
+                 )
+               )
+          )
+        )
+      LIMIT 1`,
+    [accountPrincipalId, projectId, sourceId],
+  );
+  return result.rows.length > 0;
+}
+
+export async function hasLiveGroupKnowledgeWriteTier(
+  queryable: { query: (text: string, params?: unknown[]) => Promise<{ rows: unknown[] }> },
+  accountPrincipalId: string | null,
+  groupId: string,
+  _sourceId: string,
+): Promise<boolean> {
+  if (!accountPrincipalId) return false;
+  const result = await queryable.query(
+    `SELECT 1
+       FROM groups g
+       JOIN principals gp
+         ON gp.id = g.id
+        AND gp.kind = 'group'
+        AND gp.status = 'active'
+       JOIN principals ap
+         ON ap.id = $1::uuid
+        AND ap.kind = 'human'
+        AND ap.status = 'active'
+        AND ap.parent_principal_id IS NULL
+       JOIN group_members gm
+         ON gm.group_id = g.id
+        AND gm.account_principal_id = ap.id
+      WHERE g.id = $2::uuid
+        AND (
+          ${liveStewardCondition({
+            group: 'g.id',
+            account: 'ap.id',
+            roles: "ARRAY['owner', 'manager']::text[]",
+          })}
+          OR EXISTS (
+            SELECT 1
+              FROM group_knowledge_writers gkw
+             WHERE gkw.group_id = g.id
+               AND gkw.account_id = ap.id
+               AND (gkw.expires_at IS NULL OR gkw.expires_at > NOW())
+          )
+        )
+      LIMIT 1`,
+    [accountPrincipalId, groupId],
+  );
+  return result.rows.length > 0;
+}
+
+export async function hasLivePublicKnowledgeWriteTier(
+  queryable: { query: (text: string, params?: unknown[]) => Promise<{ rows: unknown[] }> },
+  accountPrincipalId: string | null,
+  sourceId: string,
+): Promise<boolean> {
+  if (!accountPrincipalId) return false;
+  const result = await queryable.query(
+    `SELECT 1
+       FROM principals ap
+      WHERE ap.id = $1::uuid
+        AND ap.kind = 'human'
+        AND ap.status = 'active'
+        AND ap.parent_principal_id IS NULL
+        AND (
+          EXISTS (
+            SELECT 1
+              FROM knowledge_shared_writers w
+             WHERE w.source_id = $2::uuid
+               AND w.scope = 'organisation'
+               AND w.account_id = ap.id
+               AND (w.expires_at IS NULL OR w.expires_at > NOW())
+          )
+          OR EXISTS (
+            SELECT 1
+              FROM knowledge_public_group_writers gw
+              JOIN principals gp
+                ON gp.id = gw.group_id
+               AND gp.kind = 'group'
+               AND gp.status = 'active'
+              JOIN group_members gm
+                ON gm.group_id = gw.group_id
+               AND gm.account_principal_id = ap.id
+             WHERE gw.source_id = $2::uuid
+               AND gw.scope = 'organisation'
+               AND (gw.expires_at IS NULL OR gw.expires_at > NOW())
+          )
+        )
+      LIMIT 1`,
+    [accountPrincipalId, sourceId],
+  );
+  return result.rows.length > 0;
 }

@@ -58,7 +58,13 @@
 import { pool as defaultPool } from '../db/connection';
 import type { Pool } from 'pg';
 import type { AuthorizationListScope } from './AuthorizationRepository';
-import { approvalHubService, type HubItem, type HubViewer } from './ApprovalHubService';
+import {
+  approvalHubService,
+  CONNECTOR_HOLD_KIND,
+  LIFECYCLE_STALE_KIND,
+  type HubItem,
+  type HubViewer,
+} from './ApprovalHubService';
 import { stuckActivityAtSql, stuckEpisodeAnnouncedSql } from './TelemetryService';
 import { usableVerifierPrincipalIds, verifierUnusableSql } from './VerifierUsability';
 import { draftVisibilitySql, type SkillViewer } from './SkillManager';
@@ -120,6 +126,32 @@ export type ActionsSeenRequest = { all: true } | { all?: false; keys: string[] }
 
 const iso = (value: unknown): string => new Date(value as string).toISOString();
 
+/**
+ * An item's place in its kind's list: since when it has waited, to the
+ * MICROSECOND the database keeps (`since` itself is given to the millisecond),
+ * then its key. The Verify and Stuck queries order by exactly this (`since`,
+ * then the Task id, which is the key's tail); `list` and `listForOwner` sort
+ * every kind by it, so the two paths give items in one order even when two
+ * occurred in the same millisecond. A missing time sorts last, as the Stuck
+ * query's `NULLS LAST` does.
+ */
+interface OrderKey { at: bigint | null; key: string }
+/** Microseconds since the epoch: the database's own figure, or a millisecond time scaled. */
+const micros = (databaseMicros: unknown, fallback: unknown): bigint | null => {
+  if (databaseMicros !== null && databaseMicros !== undefined) return BigInt(String(databaseMicros));
+  const ms = fallback === null || fallback === undefined ? NaN : Date.parse(String(fallback));
+  return Number.isFinite(ms) ? BigInt(ms) * 1000n : null;
+};
+const compareOrder = (a: OrderKey, b: OrderKey): number => {
+  if (a.at !== b.at) {
+    if (a.at === null) return 1;
+    if (b.at === null) return -1;
+    return a.at < b.at ? -1 : 1;
+  }
+  // Code-point order, as the database compares the Task ids (lower-case hex), never a locale's.
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+};
+
 /** An open Verify item in the per-Task form: why it is open, since when, and
  * the active native reviews behind its `native-review` reason (their ids). */
 export interface OpenVerifyItem { reasons: string[]; since: string; nativeReviewIds?: string[] }
@@ -153,6 +185,25 @@ export interface OwnerActionsAnswer {
   asOf: string;
 }
 
+/**
+ * A Skill review's link, read from the item AS IT LEAVES THE MERGE (Skills as
+ * full pages, design section 3.3, rule B1; owner ruling E988). Every Skill item
+ * is built with the list link `/skills?skill=<id>`. This final step gives it the
+ * Version page `/skills/<id>/versions/<n>` only when the item it is handed still
+ * carries that Version's number in `detail.version`. An item whose detail was
+ * dropped keeps the list link: a Skill the caller cannot read, or one it reads
+ * without the review's detail. The link therefore never says more than the
+ * detail does. `list` and `listForOwner` each run it on their final items, never
+ * `compile`, whose items are pre-merge.
+ */
+export function reviewLink(item: Pick<ActionItem, 'kind' | 'object' | 'href' | 'detail'>): string {
+  const version = item.detail.version;
+  if (item.kind !== 'skill' || !item.object.id || typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+    return item.href;
+  }
+  return `/skills/${encodeURIComponent(item.object.id)}/versions/${version}`;
+}
+
 /** The hub's active native reviews that name the viewer's subtree as Verifier (the Verify item's native-review arm). */
 function nativeReviewsFor(hubItems: HubItem[], subtree: Set<string>): HubItem[] {
   return hubItems.filter((item) => item.kind === 'native-review'
@@ -163,14 +214,19 @@ export class NotificationActionsService {
   constructor(private readonly pool: Pool = defaultPool) {}
 
   async list(viewer: ActionsViewer): Promise<ActionsAnswer> {
-    return (await this.compile(viewer)).answer;
+    const { answer } = await this.compile(viewer);
+    // The link step (`reviewLink`): a list has no merge, so every item here is the caller's own, as it leaves.
+    for (const item of answer.items) item.href = reviewLink(item);
+    return answer;
   }
 
   /**
    * The list and, beside it, the objects each item points at (for the
-   * owner-queue form's read check). `list` is `compile(...).answer`: one body.
+   * owner-queue form's read check). `list` is `compile(...).answer` plus the
+   * link step (`reviewLink`): one body. Its items are pre-merge, so the link
+   * step never runs here.
    */
-  private async compile(viewer: ActionsViewer): Promise<{ answer: ActionsAnswer; targets: Map<string, ReadTargets> }> {
+  private async compile(viewer: ActionsViewer): Promise<{ answer: ActionsAnswer; targets: Map<string, ReadTargets>; order: Map<string, OrderKey> }> {
     // The hub, read once: a login session's whole pending list, a bearer only
     // its active native reviews (the Verify arm the hub serves to any reader).
     const hubItems: HubItem[] = await approvalHubService.list(
@@ -189,20 +245,39 @@ export class NotificationActionsService {
     const projectNames = await this.projectNames(viewer, [...verify.rows, ...stuck.rows].map((row) => row.project_id));
     const projectOf = (id: unknown) => (id ? { id: String(id), name: projectNames.get(String(id)) ?? null } : null);
 
+    const hubOrder = (kind: ActionKind, item: HubItem): OrderKey => ({ at: micros(null, item.requestedAt), key: `${kind}:${item.id}` });
     const decisionItems = decisions
-      .sort((a, b) => Date.parse(a.requestedAt) - Date.parse(b.requestedAt))
+      .sort((a, b) => compareOrder(hubOrder('decision', a), hubOrder('decision', b)))
       .slice(0, ACTIONS_KIND_CAP)
-      .map((item): ActionItem => ({
-        key: `decision:${item.id}`,
-        kind: 'decision',
-        seen: false,
-        reasons: [String(item.kind)],
-        since: iso(item.requestedAt),
-        object: { type: 'approval', id: String(item.id), title: item.refs?.task?.title ?? null },
-        project: item.refs?.project ? { id: item.refs.project.id, name: item.refs.project.title } : null,
-        href: `/notifications?tab=approvals&approval=${item.id}`,
-        detail: { approvalKind: item.kind, requesterHandle: item.requesterHandle ?? null },
-      }));
+      .map((item): ActionItem => {
+        const lifecycleStale = item.kind === LIFECYCLE_STALE_KIND ? item.lifecycleStale : null;
+        return {
+          key: `decision:${item.id}`,
+          kind: 'decision',
+          seen: false,
+          reasons: [String(item.kind)],
+          since: iso(item.requestedAt),
+          object: {
+            type: 'approval',
+            id: String(item.id),
+            title: lifecycleStale
+              ? (lifecycleStale.sourceName ?? lifecycleStale.sourceSlug ?? lifecycleStale.sourceId)
+              : (item.refs?.task?.title ?? null),
+          },
+          project: item.refs?.project ? { id: item.refs.project.id, name: item.refs.project.title } : null,
+          href: lifecycleStale ? '/settings/services' : `/notifications?tab=approvals&approval=${item.id}`,
+          detail: lifecycleStale
+            ? {
+                approvalKind: item.kind,
+                requesterHandle: item.requesterHandle ?? null,
+                sourceId: lifecycleStale.sourceId,
+                staleSinceAt: lifecycleStale.staleSinceAt,
+                lastGoodRenewalAt: lifecycleStale.lastGoodRenewalAt,
+                lastRefusalReason: lifecycleStale.lastRefusalReason,
+              }
+            : { approvalKind: item.kind, requesterHandle: item.requesterHandle ?? null },
+        };
+      });
     const verifyItems = verify.rows.slice(0, ACTIONS_KIND_CAP).map((row): ActionItem => ({
       key: `verify:${row.id}`,
       kind: 'verify',
@@ -226,7 +301,7 @@ export class NotificationActionsService {
       detail: row.reason ? { reason: row.reason } : {},
     }));
     const skillItems = skills
-      .sort((a, b) => Date.parse(a.requestedAt) - Date.parse(b.requestedAt))
+      .sort((a, b) => compareOrder(hubOrder('skill', a), hubOrder('skill', b)))
       .slice(0, ACTIONS_KIND_CAP)
       .map((item): ActionItem => {
         const skill = (item as { skill?: { id: string; name: string; version: number } }).skill;
@@ -243,6 +318,14 @@ export class NotificationActionsService {
         };
       });
 
+    const order = new Map<string, OrderKey>();
+    for (const item of decisions) order.set(`decision:${item.id}`, hubOrder('decision', item));
+    for (const item of skills) order.set(`skill:${item.id}`, hubOrder('skill', item));
+    for (const row of verify.rows) order.set(`verify:${row.id}`, { at: micros(row.since_us, row.since), key: `verify:${row.id}` });
+    for (const row of stuck.rows) order.set(`stuck:${row.id}`, { at: micros(row.since_us, row.since), key: `stuck:${row.id}` });
+    const byOrder = (a: ActionItem, b: ActionItem): number => compareOrder(order.get(a.key)!, order.get(b.key)!);
+    verifyItems.sort(byOrder);
+    stuckItems.sort(byOrder);
     const items = [...decisionItems, ...verifyItems, ...stuckItems, ...skillItems];
     // E455: an item is seen while the caller's own mark names THIS occurrence.
     const marks = await this.seenMarks(viewer.principalId, items.map((item) => item.key));
@@ -274,6 +357,7 @@ export class NotificationActionsService {
         },
       },
       targets,
+      order,
     };
   }
 
@@ -299,11 +383,14 @@ export class NotificationActionsService {
     const own = await this.compile(caller);
     const wait = (since: string): number => Math.max(0, Math.floor((now.getTime() - Date.parse(since)) / 1000));
     const merged = new Map<string, OwnerActionItem>();
+    // Each item's place, from the list it came from (the Account's, where it is on both: the same occurrence).
+    const order = new Map<string, OrderKey>(own.order);
     let accountCapped: Record<ActionKind, boolean> | null = null;
 
     if (account) {
       const theirs = await this.compile(account);
       accountCapped = theirs.answer.capped;
+      for (const [key, place] of theirs.order) order.set(key, place);
       const wanted = { task: [] as string[], project: [] as string[], skill: [] as string[] };
       for (const target of theirs.targets.values()) {
         if (target.task) wanted.task.push(target.task);
@@ -315,6 +402,10 @@ export class NotificationActionsService {
       const projectNames = await this.projectNames(caller, wanted.project);
       const openApprovals = this.openableApprovalKeys(caller, own.answer.items);
       for (const item of theirs.answer.items) {
+        // A connector hold is never listed to a bearer credential (E492 section 3.2), stripped or not.
+        if (item.kind === 'decision' && item.reasons.includes(CONNECTOR_HOLD_KIND)) continue;
+        // A stale lifecycle standing check is a dashboard owner item (E901 Q4 A); monitors read source status directly.
+        if (item.kind === 'decision' && item.reasons.includes(LIFECYCLE_STALE_KIND)) continue;
         const target = theirs.targets.get(item.key);
         const readable = item.kind === 'skill'
           ? Boolean(target?.skill && readableSkills.has(target.skill))
@@ -361,10 +452,12 @@ export class NotificationActionsService {
     const capped = { decision: false, verify: false, stuck: false, skill: false } as Record<ActionKind, boolean>;
     for (const kind of ACTION_KINDS) {
       const ofKind = [...merged.values()].filter((item) => item.kind === kind)
-        .sort((a, b) => Date.parse(a.since) - Date.parse(b.since) || a.key.localeCompare(b.key));
+        .sort((a, b) => compareOrder(order.get(a.key)!, order.get(b.key)!));
       capped[kind] = own.answer.capped[kind] || Boolean(accountCapped?.[kind]) || ofKind.length > ACTIONS_KIND_CAP;
       items.push(...ofKind.slice(0, ACTIONS_KIND_CAP));
     }
+    // The link step (`reviewLink`), on the merged items: an item carries a Version link only if its final detail names it.
+    for (const item of items) item.href = reviewLink(item);
     const counts = {
       decision: items.filter((item) => item.kind === 'decision').length,
       verify: items.filter((item) => item.kind === 'verify').length,
@@ -556,6 +649,7 @@ export class NotificationActionsService {
             AND (${onlyParam}::uuid[] IS NULL OR vt.id = ANY(${onlyParam}::uuid[]))
        )
        SELECT id::text AS id, title, project_id::text AS project_id, since,
+              (EXTRACT(EPOCH FROM since) * 1000000)::bigint::text AS since_us,
               array_remove(ARRAY[
                 CASE WHEN as_verifier THEN 'verifier' END,
                 CASE WHEN as_native THEN 'native-review' END,
@@ -580,17 +674,18 @@ export class NotificationActionsService {
     params.push(ACTIONS_KIND_CAP + 1);
     const result = await this.pool.query(
       `SELECT st.id::text AS id, st.title, st.project_id::text AS project_id, st.status,
-              CASE WHEN st.status = 'stuck'
+              stuck_at.since, (EXTRACT(EPOCH FROM stuck_at.since) * 1000000)::bigint::text AS since_us,
+              (SELECT fe.payload->>'reason' FROM feed_events fe
+                WHERE fe.name = 'task.stuck' AND fe.object_type = 'task' AND fe.object_id = st.id
+                ORDER BY fe.cursor DESC LIMIT 1) AS reason
+         FROM tasks st
+         CROSS JOIN LATERAL (SELECT CASE WHEN st.status = 'stuck'
                 THEN COALESCE((SELECT max(fe.occurred_at) FROM feed_events fe
                                 WHERE fe.object_type = 'task' AND fe.object_id = st.id
                                   AND fe.payload->>'status' = 'stuck'), st.updated_at)
                 ELSE (SELECT max(fe.occurred_at) FROM feed_events fe
                        WHERE fe.name = 'task.stuck' AND fe.object_type = 'task' AND fe.object_id = st.id)
-              END AS since,
-              (SELECT fe.payload->>'reason' FROM feed_events fe
-                WHERE fe.name = 'task.stuck' AND fe.object_type = 'task' AND fe.object_id = st.id
-                ORDER BY fe.cursor DESC LIMIT 1) AS reason
-         FROM tasks st
+              END AS since) AS stuck_at
         WHERE COALESCE(st.shepherd_principal_id, st.creator_principal_id, st.owner_principal_id) = $1::uuid
           AND (st.status = 'stuck'
             OR (st.status = 'in-progress' AND ${stuckEpisodeAnnouncedSql('st.id', stuckActivityAtSql('st'))}))

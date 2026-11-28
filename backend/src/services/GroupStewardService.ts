@@ -21,7 +21,8 @@
 //     rows; a live steward of the Group on a login session gets the rows
 //     WITHOUT grantedByPrincipalId; everyone else gets an empty list.
 //
-// WHAT IT NEVER DOES: write a grant (the grant origin `steward` stays dormant, c2),
+// WHAT IT NEVER DOES: write a grant (the steward grant arm, c2, is
+// StewardGrantService's, on POST and DELETE /groups/{id}/grants),
 // touch the evaluator (the edit tier is AZ-A12 build 2's, ee81ee0f), act on
 // termination (a terminated holder's row stays, inert, D-9), or let an owner
 // appoint or remove an OWNER row (LC-DD-6: owner rows are root's alone).
@@ -39,6 +40,7 @@ import { stepUpService, StepUpError } from './StepUpService';
 import { auditChainFor } from '../utils/auditChain';
 import { ELEVATED_ROLES } from '../utils/credentialAuthority';
 import { isLoginSessionKind } from '../utils/administratorSession';
+import { decisionEvidenceToken, type DecisionEvidence } from '../utils/decisionEvidence';
 import {
   GROUP_STEWARD_ROLES,
   liveStewardCondition,
@@ -97,6 +99,18 @@ export interface OwnerStandingCaller {
   principalId: string | null;
   /** The acting chain's length; an Account acting as itself has at most one link. */
   chainLength: number;
+}
+
+/**
+ * THE DECISION'S TRANSACTION (the universal change request, design sections 3
+ * and 5.3, slice S7): an approved group.steward change runs the act on the
+ * decide transaction, its audit row carrying the decision's ledger. The owner
+ * acts take the decision's consumed step-up as their evidence; `standing` names
+ * the arm that decided it on the root acts.
+ */
+export interface StewardActWithin {
+  transaction: PoolClient;
+  ledger: Record<string, unknown>;
 }
 
 export interface OwnerStandingCodes {
@@ -176,11 +190,11 @@ export class GroupStewardService {
    * is the shared fragment itself; `inertReason` names the first condition
    * that fails, in the order principal_inactive, elevated_role, not_a_member.
    */
-  async list(groupId: string): Promise<GroupStewardRecord[]> {
+  async list(groupId: string, q: Queryable = pool): Promise<GroupStewardRecord[]> {
     const id = canonicalGroupId(groupId);
-    const exists = await pool.query('SELECT 1 FROM groups WHERE id = $1', [id]);
+    const exists = await q.query('SELECT 1 FROM groups WHERE id = $1', [id]);
     if (exists.rows.length === 0) throw err(404, 'GROUP_NOT_FOUND', 'No such group');
-    const result = await pool.query(
+    const result = await q.query(
       `SELECT gs.account_principal_id, gs.role, gs.appointed_by_principal_id, gs.appointed_at,
               p.handle, p.kind, p.status,
               ${liveStewardCondition({ group: 'gs.group_id', account: 'gs.account_principal_id', roles: 'ARRAY[gs.role]' })} AS live,
@@ -208,6 +222,7 @@ export class GroupStewardService {
     groupId: string,
     input: { accountPrincipalId?: unknown; role?: unknown },
     actor: AuditActor,
+    within?: StewardActWithin & { standing: string },
   ): Promise<GroupStewardRecord> {
     const id = canonicalGroupId(groupId);
     const accountPrincipalId = requirePrincipalId(input.accountPrincipalId, 'accountPrincipalId');
@@ -215,9 +230,9 @@ export class GroupStewardService {
       throw err(422, 'INVALID_GROUP_VALUE', `role is required and must be one of: ${GROUP_STEWARD_ROLES.join(', ')}`, 'role');
     }
     const role = input.role as GroupStewardRole;
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const group = await client.query('SELECT 1 FROM groups WHERE id = $1 FOR SHARE', [id]);
       if (group.rows.length === 0) throw err(404, 'GROUP_NOT_FOUND', 'No such group');
       const holder = await client.query(
@@ -254,13 +269,14 @@ export class GroupStewardService {
         resourceId: id,
         metadata: {
           groupId: id, accountPrincipalId, role, appointedBy: actor.principalId ?? null,
-          standing: 'root', liveAtWrite, via: 'rest',
+          standing: within?.standing ?? 'root', liveAtWrite, via: within ? 'change-request' : 'rest',
           chain: actor.principalId ? await auditChainFor(client, actor.principalId) : [],
+          ...within?.ledger,
         },
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       if (e instanceof GroupError) throw e;
       const conflict = await this.alreadyAStewardFromConflict(client, id, accountPrincipalId, e);
       if (conflict) throw conflict;
@@ -268,9 +284,9 @@ export class GroupStewardService {
       if (reason) throw err(422, 'STEWARD_INELIGIBLE', INELIGIBLE_MESSAGE[reason], 'accountPrincipalId', { reason });
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
-    const rows = await this.list(id);
+    const rows = await this.list(id, within?.transaction ?? pool);
     const appointed = rows.find((row) => row.accountPrincipalId === accountPrincipalId);
     if (!appointed) throw new Error('LENSES-c: the appointed steward row is missing after commit');
     return appointed;
@@ -278,22 +294,24 @@ export class GroupStewardService {
 
   /** DELETE /groups/{id}/stewards/{principalId} (C.3): a root login session
    * removes ANY row, owner or manager, live or inert. */
-  async removeAsRoot(groupId: string, principalId: string, actor: AuditActor): Promise<{ role: GroupStewardRole }> {
+  async removeAsRoot(groupId: string, principalId: string, actor: AuditActor,
+    within?: StewardActWithin & { standing: string; managerOnly?: boolean }): Promise<{ role: GroupStewardRole }> {
     const id = canonicalGroupId(groupId);
     const accountPrincipalId = requirePrincipalId(principalId, 'principalId', 400);
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const group = await client.query('SELECT 1 FROM groups WHERE id = $1 FOR SHARE', [id]);
       if (group.rows.length === 0) throw err(404, 'GROUP_NOT_FOUND', 'No such group');
-      const removed = await this.removeRow(client, id, accountPrincipalId, actor, { standing: 'root' });
-      await client.query('COMMIT');
+      const removed = await this.removeRow(client, id, accountPrincipalId, actor, within
+        ? { standing: within.standing, managerOnly: within.managerOnly, ledger: within.ledger } : { standing: 'root' });
+      if (!within) await client.query('COMMIT');
       return removed;
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -397,13 +415,14 @@ export class GroupStewardService {
     caller: OwnerStandingCaller,
     stepUpToken: string,
     actor: AuditActor,
+    within?: StewardActWithin & { evidence: DecisionEvidence },
   ): Promise<{ steward: GroupStewardRecord; stepUpTokenId: string }> {
     const id = canonicalGroupId(groupId);
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     let stepUpTokenId = '';
     let accountPrincipalId = '';
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const ownerId = await this.requireGroupOwnerStanding(client, id, caller, {
         requiresSession: GROUP_MANAGER_APPOINT_REQUIRES_SESSION,
         requiresOwner: GROUP_MANAGER_APPOINT_REQUIRES_OWNER,
@@ -412,7 +431,7 @@ export class GroupStewardService {
       accountPrincipalId = requirePrincipalId(input.accountPrincipalId, 'accountPrincipalId');
       await this.requireEligibleManagerAppointee(client, id, accountPrincipalId);
       try {
-        const evidence = await stepUpService.consume(client, {
+        const evidence = within ? await decisionEvidenceToken(client, within.evidence) : await stepUpService.consume(client, {
           token: stepUpToken,
           principalId: ownerId,
           action: GROUP_MANAGER_APPOINT_ACT,
@@ -435,13 +454,14 @@ export class GroupStewardService {
         resourceId: id,
         metadata: {
           groupId: id, accountPrincipalId, role: 'manager', appointedBy: ownerId,
-          standing: 'group-owner', stepUpTokenId, liveAtWrite, via: 'rest',
+          standing: 'group-owner', stepUpTokenId, liveAtWrite, via: within ? 'change-request' : 'rest',
           chain: await auditChainFor(client, ownerId),
+          ...within?.ledger,
         },
       }, client);
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       if (e instanceof GroupError) throw e;
       // A concurrent appointment of the same Account committed first: the same
       // ALREADY_A_STEWARD (409). The rollback also returned this act's step-up.
@@ -451,9 +471,9 @@ export class GroupStewardService {
       if (reason) throw err(422, 'STEWARD_INELIGIBLE', INELIGIBLE_MESSAGE[reason], 'accountPrincipalId', { reason });
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
-    const appointed = (await this.list(id)).find((row) => row.accountPrincipalId === accountPrincipalId);
+    const appointed = (await this.list(id, within?.transaction ?? pool)).find((row) => row.accountPrincipalId === accountPrincipalId);
     if (!appointed) throw new Error('LENSES-c: the appointed manager row is missing after commit');
     return { steward: appointed, stepUpTokenId };
   }
@@ -475,12 +495,13 @@ export class GroupStewardService {
     caller: OwnerStandingCaller,
     stepUpToken: string,
     actor: AuditActor,
+    within?: StewardActWithin & { evidence: DecisionEvidence },
   ): Promise<{ role: GroupStewardRole; stepUpTokenId: string }> {
     const id = canonicalGroupId(groupId);
     const accountPrincipalId = requirePrincipalId(principalId, 'principalId', 400);
-    const client = await pool.connect();
+    const client = within?.transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!within) await client.query('BEGIN');
       const ownerId = await this.requireGroupOwnerStanding(client, id, caller, {
         requiresSession: GROUP_MANAGER_REMOVE_REQUIRES_SESSION,
         requiresOwner: GROUP_MANAGER_REMOVE_REQUIRES_OWNER,
@@ -490,14 +511,15 @@ export class GroupStewardService {
         standing: 'group-owner',
         managerOnly: true,
         stepUp: { token: stepUpToken, principalId: ownerId },
+        ...(within ? { stepUp: undefined, evidence: within.evidence, ledger: within.ledger } : {}),
       });
-      await client.query('COMMIT');
+      if (!within) await client.query('COMMIT');
       return { role: removed.role, stepUpTokenId: String(removed.stepUpTokenId) };
     } catch (e) {
-      await client.query('ROLLBACK');
+      if (!within) await client.query('ROLLBACK');
       throw e;
     } finally {
-      client.release();
+      if (!within) client.release();
     }
   }
 
@@ -530,7 +552,10 @@ export class GroupStewardService {
     groupId: string,
     accountPrincipalId: string,
     actor: AuditActor,
-    options: { standing: 'root' | 'group-owner'; managerOnly?: boolean; stepUp?: { token: string; principalId: string } },
+    options: {
+      standing: string; managerOnly?: boolean; stepUp?: { token: string; principalId: string };
+      evidence?: DecisionEvidence; ledger?: Record<string, unknown>;
+    },
   ): Promise<{ role: GroupStewardRole; stepUpTokenId?: string }> {
     // A WRITER read (LC-C2): the target row, locked for the delete.
     const target = await client.query(
@@ -561,6 +586,8 @@ export class GroupStewardService {
         throw e;
       }
     }
+    // Section 5.3: a decided change carries the decision's consumed step-up as its evidence.
+    if (options.evidence) stepUpTokenId = (await decisionEvidenceToken(client, options.evidence)).tokenId;
     const liveAtWrite = await this.isLive(client, groupId, accountPrincipalId, [role]);
     await client.query(
       'DELETE FROM group_stewards WHERE group_id = $1 AND account_principal_id = $2',
@@ -576,8 +603,9 @@ export class GroupStewardService {
         appointedBy: target.rows[0].appointed_by_principal_id ?? null,
         standing: options.standing,
         ...(stepUpTokenId ? { stepUpTokenId } : {}),
-        liveAtWrite, via: 'rest',
+        liveAtWrite, via: options.ledger ? 'change-request' : 'rest',
         chain: actor.principalId ? await auditChainFor(client, actor.principalId) : [],
+        ...options.ledger,
       },
     }, client);
     return { role, stepUpTokenId };

@@ -232,9 +232,44 @@ def test_lease_claim_renew_release(monkeypatch):
 
 
 def test_bulk_archive_names_every_task_in_input_order(monkeypatch):
-    calls, code = run(monkeypatch, ['bulk-archive', T2, T, '--reason', 'sprint closed'], {'success': True, 'results': []})
+    calls, code = run(monkeypatch, ['bulk-archive', T2, T, '--reason', 'sprint closed', '--idempotency-key', KEY],
+                      {'success': True, 'results': []})
     assert code == 0
-    assert calls == [('POST', '/tasks/bulk-archive', {'taskIds': [T2, T], 'reason': 'sprint closed'}, None)]
+    assert calls == [('POST', '/tasks/bulk-archive', {'taskIds': [T2, T], 'reason': 'sprint closed'},
+                      {'Idempotency-Key': KEY})]
+
+
+def test_bulk_archive_mints_and_prints_a_key_when_none_is_given(monkeypatch, capsys):
+    # Card 2bc7b303 (E960 item 3): the call always carries a key, and the caller
+    # is told which one, so a partial batch can be resumed with it.
+    calls, code = run(monkeypatch, ['bulk-archive', T], {'success': True, 'results': []})
+    assert code == 0
+    sent = calls[0][3]['Idempotency-Key']
+    assert sent.startswith('cli-bulk-archive-') and 16 <= len(sent) <= 128
+    assert f'Retry key: {sent}' in capsys.readouterr().err
+
+
+def test_bulk_archive_refuses_a_short_key_before_sending(monkeypatch):
+    calls, code = run(monkeypatch, ['bulk-archive', T, '--idempotency-key', 'short'])
+    assert code == 2 and calls == []
+
+
+def test_bulk_archive_reports_the_read_back(monkeypatch, capsys):
+    clean = {'success': True, 'results': [{'id': T, 'archived': True, 'code': 'ARCHIVED'}],
+             'readBack': {'checked': 1, 'clean': True, 'drift': []}}
+    calls, code = run(monkeypatch, ['bulk-archive', T, '--idempotency-key', KEY], clean)
+    assert code == 0
+    assert 'Read-back: 1 Task(s) checked, no drift' in capsys.readouterr().err
+    dirty = {'success': True, 'results': [{'id': T, 'archived': True, 'code': 'ARCHIVED'}],
+             'readBack': {'checked': 1, 'clean': False,
+                          'drift': [{'id': T, 'field': 'status', 'expected': 'archived', 'actual': 'todo'}]}}
+    calls, code = run(monkeypatch, ['bulk-archive', T, '--idempotency-key', KEY], dirty)
+    assert code == 1
+    err = capsys.readouterr().err
+    assert 'Read-back found 1 difference(s)' in err and f'{T} status: expected archived, found todo' in err
+    unavailable = {'success': True, 'results': [], 'readBack': {'checked': 0, 'clean': False, 'drift': [], 'unavailable': True}}
+    calls, code = run(monkeypatch, ['bulk-archive', T, '--idempotency-key', KEY], unavailable)
+    assert code == 1 and 'Read-back unavailable' in capsys.readouterr().err
 
 
 def test_bulk_archive_refuses_more_than_two_hundred_before_sending(monkeypatch):
@@ -250,8 +285,13 @@ def test_knowledge_note_propose_preview_commit(monkeypatch):
     assert calls == [('POST', '/knowledge-writes/propose', {
         'title': 'Parity', 'content': 'Body', 'source': T, 'noteType': 'decision', 'tags': ['cli'],
         'target': 'personal', 'taskId': T2, 'basis': ['h1'], 'expectedRevision': 'absent'}, None)]
-    calls, _ = run(monkeypatch, ['knowledge', 'propose', '--title', 'P', '--content', 'B', '--target', T2])
+    calls, _ = run(monkeypatch, ['knowledge', 'propose', '--title', 'P', '--content', 'B', '--target', T2,
+                                 '--revision-of', 'h-rev', '--expected-revision', 'b' * 64, '--retire',
+                                 '--nonce', 'n-1', '--link', 'h-link'])
     assert calls[0][2]['target'] == {'compartmentId': T2}
+    assert calls[0][2]['retire'] is True
+    assert calls[0][2]['nonce'] == 'n-1'
+    assert calls[0][2]['links'] == ['h-link']
     calls, _ = run(monkeypatch, ['knowledge', 'preview', T])
     assert calls == [('POST', '/knowledge-writes/preview', {'proposalId': T}, None)]
     digest = 'a' * 64
@@ -261,9 +301,35 @@ def test_knowledge_note_propose_preview_commit(monkeypatch):
                       {'proposalId': T, 'previewDigest': digest, 'expectedRevision': 'absent'}, {'Idempotency-Key': KEY})]
 
 
+def test_knowledge_propose_named_targets(monkeypatch):
+    # KF-CUT-T & K5: the CLI sends the same bodies REST and MCP take: "shared", "public", {"projectId"}, {"groupId"}; the rest unchanged.
+    expected = {'shared': 'shared', 'public': 'public', f'project:{T2}': {'projectId': T2}, f'group:{T2}': {'groupId': T2},
+                'default': 'default', 'personal': 'personal', T2: {'compartmentId': T2}}
+    for flag, target in expected.items():
+        calls, code = run(monkeypatch, ['knowledge', 'propose', '--title', 'N', '--content', 'B', '--target', flag])
+        assert code in (0, None)
+        assert calls == [('POST', '/knowledge-writes/propose', {'title': 'N', 'content': 'B', 'target': target}, None)]
+    calls, code = run(monkeypatch, ['knowledge', 'propose', '--title', 'N', '--content', 'B', '--group', T2])
+    assert code in (0, None)
+    assert calls == [('POST', '/knowledge-writes/propose', {'title': 'N', 'content': 'B', 'target': {'groupId': T2}}, None)]
+
+
 def test_knowledge_commit_requires_the_retry_key(monkeypatch):
     calls, code = run(monkeypatch, ['knowledge', 'commit', T, '--preview-digest', 'a' * 64, '--expected-revision', 'absent'])
     assert code == 2 and calls == []
+
+
+def test_knowledge_document_preview_commit_and_status_parity(monkeypatch):
+    digest = 'b' * 64
+    calls, _ = run(monkeypatch, ['knowledge', 'preview', T, '--kind', 'document', '--source', T2])
+    assert calls == [('POST', '/knowledge-writes/preview', {'proposalId': T, 'source': T2, 'kind': 'document'}, None)]
+    calls, _ = run(monkeypatch, ['knowledge', 'commit', T, '--kind', 'document', '--preview-digest', digest,
+                                 '--idempotency-key', KEY])
+    assert calls == [('POST', '/knowledge-writes/commit',
+                      {'proposalId': T, 'previewDigest': digest, 'expectedRevision': 'absent', 'kind': 'document'},
+                      {'Idempotency-Key': KEY})]
+    calls, _ = run(monkeypatch, ['knowledge', 'status', 'sealed.doc.handle'])
+    assert calls == [('POST', '/knowledge-sources/by-handle/documents/status', {'handle': 'sealed.doc.handle'}, None)]
 
 
 def test_access_request_actions(monkeypatch, tmp_path):
@@ -288,6 +354,26 @@ def test_access_request_actions(monkeypatch, tmp_path):
     assert calls == [('POST', f'/delegation/access-requests/{T}/withdraw', {}, None)]
     calls, _ = run(monkeypatch, ['access-request', 'collect', T])
     assert calls == [('POST', f'/delegation/access-requests/{T}/collect', {}, None)]
+
+
+def test_access_request_files_a_request_for_a_new_source_and_a_citing_registration(monkeypatch, tmp_path):
+    # KA-4 part C: no bundle and no --change-file is a request for a new source, change {}.
+    calls, _ = run(monkeypatch, ['access-request', 'file', '--kind', 'change', '--target-type', 'knowledge.source_register',
+                                 '--reason', 'please register the team handbook source'])
+    assert calls == [('POST', '/delegation/access-requests', {
+        'kind': 'change', 'targetType': 'knowledge.source_register', 'change': {},
+        'reason': 'please register the team handbook source'}, None)]
+    # A registration citing it: `fulfils` rides in --change-file beside the bundle.
+    bundle = tmp_path / 'bundle.json'
+    bundle.write_text(json.dumps({'schema': 'rh.knowledge-source.registration/2'}), encoding='utf-8')
+    change = tmp_path / 'change.json'
+    change.write_text(json.dumps({'fulfils': T}), encoding='utf-8')
+    calls, _ = run(monkeypatch, ['access-request', 'file', '--kind', 'change', '--bundle-file', str(bundle),
+                                 '--change-file', str(change), '--reason', 'register the source that request asked for'])
+    assert calls[0][2] == {'kind': 'change', 'targetType': 'knowledge.source_register', 'reason': 'register the source that request asked for',
+                           'change': {'fulfils': T, 'bundle': {'schema': 'rh.knowledge-source.registration/2'}}}
+    calls, _ = run(monkeypatch, ['access-request', 'status', '--status', 'fulfilled'])
+    assert query_of(calls[0][1]) == {'status': 'fulfilled'}
 
 
 def test_access_request_status_lists_every_kind_with_the_mints(monkeypatch, capsys):

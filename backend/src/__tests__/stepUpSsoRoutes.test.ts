@@ -85,6 +85,7 @@ jest.mock('../services/identity/SsoAuthenticationRequestService', () => {
 });
 
 import { SsoAuthenticationError } from '../services/identity/SsoAuthenticationService';
+import { loginThrottle, accountThrottleKey } from '../middleware/loginRateLimit';
 
 interface Reply { status: number; body: any; headers: http.IncomingHttpHeaders }
 
@@ -157,6 +158,14 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  // CS-0: the step-up routes now share `loginThrottle` (per source and per
+  // Account). This suite drives one Account from loopback through several
+  // refused collections on purpose, so each test starts with a clear throttle
+  // instead of inheriting the previous test's backoff. The throttle's own
+  // contract is `stepUpThrottle.test.ts`.
+  for (const key of ['::ffff:127.0.0.1', '127.0.0.1', '::1', accountThrottleKey(ACCOUNT_ID)]) {
+    loginThrottle.recordSuccess(key);
+  }
   sessionResolve.mockResolvedValue({ sessionId: 'sess-1', principalId: ACCOUNT_ID, roleSnapshot: null });
   getPrincipalById.mockResolvedValue(account());
   passwordHas.mockResolvedValue(false);

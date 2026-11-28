@@ -72,6 +72,7 @@ import { mcpActionErrorCode, type McpActionErrorCode } from '../services/McpActi
 import type { McpCallContext } from './rest';
 import { RELAYHALL_VERSION } from '../version';
 import { BUILT_IN_WORKFLOW_GUIDANCE } from '../utils/workflowGuidance';
+import { runInGatewayOboContext } from '../utils/gatewayOboContext';
 
 /**
  * The protocol revision this server speaks: read from the pinned SDK, and
@@ -81,6 +82,47 @@ import { BUILT_IN_WORKFLOW_GUIDANCE } from '../utils/workflowGuidance';
 export const MCP_PROTOCOL_REVISION: string = LATEST_PROTOCOL_VERSION;
 
 export const MCP_SERVER_INFO = { name: 'relayhall', version: RELAYHALL_VERSION } as const;
+
+export const GATEWAY_OBO_MCP_TOOLS: readonly string[] = [
+  'relayhall_principal_whoami',
+  'relayhall_access_preview',
+  'relayhall_project_list',
+  'relayhall_project_get',
+  'relayhall_project_context_get',
+  'relayhall_project_resource_list',
+  'relayhall_project_resource_get',
+  'relayhall_phase_list',
+  'relayhall_phase_get',
+  'relayhall_task_list',
+  'relayhall_task_get',
+  'relayhall_task_graph',
+  'relayhall_task_timeline_get',
+  'relayhall_task_stream_list',
+  'relayhall_task_report_list',
+  'relayhall_task_report_get',
+  'relayhall_task_reference_list',
+  'relayhall_action_items_list',
+  'relayhall_report_search',
+  'relayhall_report_get',
+  'relayhall_knowledge_source_search',
+  'relayhall_knowledge_source_get',
+  'relayhall_knowledge_note_list',
+  'relayhall_task_stream_append',
+  'relayhall_subtask_update_text',
+  'relayhall_subtask_set',
+  'relayhall_task_report_save',
+  'relayhall_report_create',
+  'relayhall_report_update',
+];
+
+export const GATEWAY_CONTROL_MCP_TOOLS: readonly string[] = [
+  'relayhall_gateway_verify_identity',
+  'relayhall_gateway_confirm_link',
+  'relayhall_gateway_access_check',
+  'relayhall_gateway_execute',
+  'relayhall_brief_compile',
+  'relayhall_principal_whoami',
+];
 
 /**
  * Server instructions: the one thing a harness reads before its first call.
@@ -116,18 +158,79 @@ export const INSTRUCTIONS = [
   BUILT_IN_WORKFLOW_GUIDANCE,
 ].join('\n');
 
-/**
- * Build a protocol server over the registry.
- *
- * `contextFor` supplies the per-call credential. On HTTP it closes over one
- * request's `Authorization` header; on stdio it reads the process env once.
- * Tools never see it any other way — there is no ambient identity here.
- *
- * SDK v2 registers handlers by METHOD NAME (`setRequestHandler('tools/list', …)`);
- * the v1 schema-object form throws against v2 (comparison `73f31bac` §6), so
- * this is a compile-and-run break, not a silent one. The posture gate reads
- * the method names off these two calls and refuses any third.
- */
+type McpExecutionOutcome =
+  | { path: 'unknown'; text: string }
+  | { path: 'bootstrap'; text: string }
+  | { path: 'success'; text: string }
+  | { path: 'failure'; text: string };
+
+async function runMcpToolExecution(
+  name: string,
+  args: Record<string, unknown>,
+  ctxInput: McpCallContext,
+): Promise<McpExecutionOutcome> {
+  const tool = MCP_TOOLS.find((candidate) => candidate.name === name);
+  if (!tool) {
+    return {
+      path: 'unknown',
+      text: `No such RelayHall tool: ${name}. Call tools/list for the current surface — the Phase-3 re-scope removed the identity and personality mutation verbs, and folded relayhall_task_phase_set into relayhall_task_update.`,
+    };
+  }
+  const ctx: McpCallContext = { ...ctxInput, boardWrites: 0 };
+  const refusal = await bootstrapGate(tool, ctx);
+  if (refusal) return { path: 'bootstrap', text: refusal };
+
+  const caller = await resolveMcpCaller(ctx);
+  if (ctx.authorization.startsWith('Bearer rhob_')) {
+    if (!caller?.gatewayOboContext || !GATEWAY_OBO_MCP_TOOLS.includes(tool.name)) {
+      return {
+        path: 'bootstrap',
+        text: 'GATEWAY_CLEARANCE_REFUSED: This operation is not permitted for the current user and venue clearance.',
+      };
+    }
+  } else if (caller?.isGatewayService && !GATEWAY_CONTROL_MCP_TOOLS.includes(tool.name)) {
+    return {
+      path: 'bootstrap',
+      text: 'GATEWAY_OBO_CREDENTIAL_REQUIRED: A gateway service credential may only call gateway control MCP tools.',
+    };
+  }
+
+  const observation = await mcpSessionTelemetry.observe(name, args, () => Promise.resolve(caller));
+  let succeeded = false;
+  let errorCode: McpActionErrorCode | null = null;
+  const startedAt = performance.now();
+  try {
+    const invoke = async () => await tool.handler(args, ctx);
+    const text = caller?.gatewayOboContext
+      ? await runInGatewayOboContext(caller.gatewayOboContext, invoke)
+      : await invoke();
+    succeeded = true;
+    return { path: 'success', text };
+  } catch (error) {
+    errorCode = mcpActionErrorCode(error);
+    const text = error instanceof McpToolError || error instanceof Error
+      ? error.message
+      : String(error);
+    return { path: 'failure', text };
+  } finally {
+    await observation.settle(succeeded, {
+      errorCode, durationMs: performance.now() - startedAt, boardWrites: ctx.boardWrites ?? 0,
+    });
+  }
+}
+
+export async function dispatchMcpToolCall(
+  name: string,
+  args: Record<string, unknown>,
+  ctxInput: McpCallContext,
+) {
+  const outcome = await runMcpToolExecution(name, args, ctxInput);
+  if (outcome.path === 'success') {
+    return markToolResultUntrusted({ content: [{ type: 'text' as const, text: outcome.text }] });
+  }
+  return markToolResultUntrusted({ isError: true, content: [{ type: 'text' as const, text: outcome.text }] });
+}
+
 export function buildMcpServer(contextFor: (toolName: string) => McpCallContext): Server {
   const server = new Server(MCP_SERVER_INFO, {
     capabilities: { tools: {} },
@@ -138,61 +241,24 @@ export function buildMcpServer(contextFor: (toolName: string) => McpCallContext)
     tools: MCP_TOOLS.map((tool) => ({
       name: tool.name,
       description: tool.description,
-      // The registry declares JSON Schema literals (every one `type: object`,
-      // pinned by c4McpSurface); v2 types the listed schema by that shape.
       inputSchema: tool.inputSchema as { type: 'object' } & Record<string, unknown>,
     })),
   }));
 
   server.setRequestHandler('tools/call', async (request) => {
     const name = String(request.params.name);
-    const tool = MCP_TOOLS.find((candidate) => candidate.name === name);
-    if (!tool) {
-      return markToolResultUntrusted({
-        isError: true,
-        content: [{
-          type: 'text' as const,
-          text: `No such RelayHall tool: ${name}. Call tools/list for the current surface — the Phase-3 re-scope removed the identity and personality mutation verbs, and folded relayhall_task_phase_set into relayhall_task_update.`,
-        }],
-      });
-    }
     const args = (request.params.arguments ?? {}) as Record<string, unknown>;
-    const ctx = contextFor(name);
-    // THE fail-closed bootstrap check (strategy §2.10 C2, subtask [1]). It sits
-    // here because this is the only site in the process that holds both the
-    // tool's plane and the call's credential, and because it is the only site
-    // that ever invokes `tool.handler` — so there is no second path a
-    // work-plane call could take around it. Both transports build their server
-    // through this function.
-    const refusal = await bootstrapGate(tool, ctx);
-    if (refusal) return markToolResultUntrusted({ isError: true, content: [{ type: 'text' as const, text: refusal }] });
-    // MCP-derived sessions (card 35b73092). Opened after the gate admitted the
-    // call — so a refused call records nothing — and settled exactly once,
-    // after the handler, whatever the handler did. The caller is resolved by
-    // the gate's own live credential resolution; the observer is handed no
-    // identity it could be told by a tool argument.
-    const observation = await mcpSessionTelemetry.observe(name, args, () => resolveMcpCaller(ctx));
-    let succeeded = false;
-    // The action log (card ab8f78e9) is handed closed values only: the
-    // handler's duration and, on failure, a code derived from the error's
-    // class and the board's status — never its message or the arguments.
-    let errorCode: McpActionErrorCode | null = null;
-    const startedAt = performance.now();
-    try {
-      const text = await tool.handler(args, ctx);
-      succeeded = true;
-      return markToolResultUntrusted({ content: [{ type: 'text' as const, text }] });
-    } catch (error) {
-      errorCode = mcpActionErrorCode(error);
-      // A tool failure is a TOOL error, never a protocol error (SEP-1303):
-      // the model must be able to read it and choose differently.
-      const text = error instanceof McpToolError || error instanceof Error
-        ? error.message
-        : String(error);
-      return markToolResultUntrusted({ isError: true, content: [{ type: 'text' as const, text }] });
-    } finally {
-      await observation.settle(succeeded, { errorCode, durationMs: performance.now() - startedAt });
+    const outcome = await runMcpToolExecution(name, args, contextFor(name));
+    if (outcome.path === 'unknown') {
+      return markToolResultUntrusted({ isError: true, content: [{ type: 'text' as const, text: outcome.text }] });
     }
+    if (outcome.path === 'bootstrap') {
+      return markToolResultUntrusted({ isError: true, content: [{ type: 'text' as const, text: outcome.text }] });
+    }
+    if (outcome.path === 'failure') {
+      return markToolResultUntrusted({ isError: true, content: [{ type: 'text' as const, text: outcome.text }] });
+    }
+    return markToolResultUntrusted({ content: [{ type: 'text' as const, text: outcome.text }] });
   });
 
   return server;

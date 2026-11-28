@@ -73,13 +73,16 @@ test('creator policy audit failure rolls back Project and both Grants',async()=>
  expect((await pool.query("SELECT id FROM projects WHERE name=$1",[name])).rows).toEqual([]);
  expect((await pool.query('SELECT count(*)::int AS n FROM grants')).rows[0].n).toBe(before);
 });
-test('available Service creates parked unassigned work and immutable private staging, without creator Grants',async()=>{
+test('available Service creates parked unassigned work and immutable private staging, and an administrator creator holds the pair with no row',async()=>{
  const f=await created();const tasks=await stored(f);expect(tasks).toHaveLength(2);
  expect(tasks.every((t:any)=>!t.auto_start&&!t.execution_service_id&&!t.owner_principal_id&&!t.execution_warrant_id)).toBe(true);
  expect(f.result.executionSetup).toEqual({required:true,taskCount:2});expect(JSON.stringify(f.result)).not.toContain('private runtime value');
  expect((await pool.query("SELECT * FROM access_vehicle_links WHERE task_id=ANY($1::uuid[])",[Object.values(f.result.tasks)])).rows).toEqual([]);
- // D7: Blueprint creation writes no ordinary creator Grant pair.
+ // Owner rulings E679 and E407 item 2: the creator policy runs on this channel. An administrator session is already
+ // admitted by the engine, so it writes no row and audits both verbs as held; the owner is recorded.
  expect((await pool.query("SELECT verb,grantee_id FROM grants WHERE resource_type='project' AND resource_id=$1 ORDER BY verb",[f.result.projectId])).rows).toEqual([]);
+ expect((await pool.query("SELECT metadata->>'verb' AS verb,metadata->>'alreadyHeld' AS held FROM audit_events WHERE resource_type='project' AND resource_id=$1 AND action='project.creator_access' ORDER BY 1",[f.result.projectId])).rows).toEqual([{verb:'read',held:'true'},{verb:'write',held:'true'}]);
+ expect((await pool.query('SELECT owner_principal_id FROM projects WHERE id=$1',[f.result.projectId])).rows[0].owner_principal_id).toBe(author.id);
  const ledger=ok(await call(author,'GET',`/instantiations/${f.result.instantiationId}`)).instantiation;
  expect(ledger.execution_defaults.map((x:any)=>x.executionProfile.options.command)).toEqual(Array(2).fill('Run '+f.input.parameterValues.answer));
  await expect(pool.query("UPDATE blueprint_instantiations SET execution_defaults='[]' WHERE id=$1",[f.result.instantiationId])).rejects.toThrow('immutable');

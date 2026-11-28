@@ -40,6 +40,19 @@ export function elevatedRoleSqlList(): string {
   return [...ELEVATED_ROLES].sort().map((role) => `'${role.replace(/'/g, "''")}'`).join(', ');
 }
 
+export interface AssumedGroupMembership {
+  groupId: string;
+  tier: 'use' | 'edit';
+  candidatePrincipalId?: string;
+  syntheticBlank?: boolean;
+}
+
+export interface LiveStewardAssumeInput {
+  groupParam: string;
+  tier: 'use' | 'edit';
+  syntheticBlank?: boolean;
+}
+
 export interface LiveStewardInput {
   /** SQL expression for the Group id, or null for every Group the holder stewards. */
   group: string | null;
@@ -47,6 +60,8 @@ export interface LiveStewardInput {
   account: string;
   /** SQL expression for a text[] of roles, e.g. `$3::text[]` or `ARRAY['owner']`. */
   roles: string;
+  /** Read-only simulation input (isolated by AST census to /access-map/simulate). */
+  assumeMembership?: LiveStewardAssumeInput;
 }
 
 /**
@@ -59,20 +74,37 @@ export interface LiveStewardInput {
  */
 export function liveStewardRows(input: LiveStewardInput & { lock?: boolean }): string {
   const group = input.group === null ? '' : ` AND steward_row.group_id = ${input.group}`;
-  return `SELECT steward_row.group_id, steward_row.role
+  const assumed = input.assumeMembership;
+  const memberJoin = assumed ? 'LEFT JOIN group_members steward_member' : 'JOIN group_members steward_member';
+  const memberGate = assumed
+    ? `\n              AND (steward_member.account_principal_id IS NOT NULL OR steward_row.group_id = ${assumed.groupParam}::uuid)`
+    : '';
+  const lockSuffix = !assumed && input.lock ? '\n            FOR SHARE OF steward_row, steward_member' : '';
+  const existingActivated = `SELECT steward_row.group_id, steward_row.role
              FROM group_stewards steward_row
-             JOIN group_members steward_member
+             ${memberJoin}
                ON steward_member.group_id = steward_row.group_id
               AND steward_member.account_principal_id = steward_row.account_principal_id
              JOIN principals steward_holder
                ON steward_holder.id = steward_row.account_principal_id
               AND steward_holder.status = 'active'
               AND (steward_holder.role IS NULL OR steward_holder.role NOT IN (${elevatedRoleSqlList()}))
-            WHERE steward_row.account_principal_id = ${input.account}
-              AND steward_row.role = ANY(${input.roles})${group}${input.lock ? '\n            FOR SHARE OF steward_row, steward_member' : ''}`;
+            WHERE steward_row.account_principal_id = ${input.account}${memberGate}
+              AND steward_row.role = ANY(${input.roles})${group}${lockSuffix}`;
+  if (!assumed) return existingActivated;
+  if (assumed.tier !== 'edit') return existingActivated;
+  const assumedGroupFilter = input.group === null ? '' : ` AND ${assumed.groupParam}::uuid = ${input.group}`;
+  const holderCheck = assumed.syntheticBlank
+    ? 'TRUE'
+    : `EXISTS (SELECT 1 FROM principals steward_holder_assumed WHERE steward_holder_assumed.id = ${input.account} AND steward_holder_assumed.status = 'active' AND (steward_holder_assumed.role IS NULL OR steward_holder_assumed.role NOT IN (${elevatedRoleSqlList()})))`;
+  return `(${existingActivated})
+          UNION ALL
+          SELECT ${assumed.groupParam}::uuid AS group_id, 'manager'::text AS role
+           WHERE 'manager' = ANY(${input.roles})${assumedGroupFilter}
+             AND ${holderCheck}`;
 }
 
 /** The same rows as a boolean condition, for a read that only asks "is it live?". */
 export function liveStewardCondition(input: LiveStewardInput): string {
-  return `EXISTS (${liveStewardRows({ ...input, lock: false })})`;
+  return `EXISTS (${liveStewardRows({ ...input, lock: false, assumeMembership: input.assumeMembership })})`;
 }

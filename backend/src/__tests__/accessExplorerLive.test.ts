@@ -81,6 +81,11 @@ Object.assign(process.env, {
   DB_HOST: parsed.hostname, DB_PORT: parsed.port || '5432', DB_NAME: TEST_DB_NAME,
   DB_USER: decodeURIComponent(parsed.username), DB_PASSWORD: decodeURIComponent(parsed.password),
   NODE_ENV: 'test', RELAYHALL_SESSIONS: 'on', JWT_SECRET: crypto.randomBytes(32).toString('hex'),
+  // A longer verdict statement timeout for this suite only (the product value
+  // stays 5 s; see verdictStatementTimeoutMs). A verdict costs 0.6-0.9 s on a
+  // quiet host; the 5 s budget ran out at about 6x contention on a loaded
+  // runner. 30 s gives the same 6x margin over the ~5 s seen under that load.
+  RELAYHALL_TEST_ACCESS_EXPLORER_VERDICT_TIMEOUT_MS: '30000',
 });
 
 const express = require('express');

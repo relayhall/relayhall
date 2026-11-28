@@ -69,7 +69,12 @@ RUN      For an `implement` run (and a `verify` run for a service Verifier,
          server but the run's own entry makes the run RUN_UNISOLATED, no
          record at all RUN_MCP_UNVERIFIED (a run that also failed keeps its
          failure's code), and either way the run's output is not passed on
-         as evidence, whatever the run's outcome. Afterwards the run's summary goes to the
+         as evidence, whatever the run's outcome. The run's usage goes to
+         `POST /telemetry/events` under the run's Agent: a `session`
+         envelope as the harness starts, a `usage` envelope when it ends
+         (model id, token counts, Claude Code's estimated cost, the ring's own
+         run time, the outcome; numbers and ids only, null when the harness
+         printed none). Afterwards the run's summary goes to the
          Task (its Report, or a stream note when the harness already handed
          the Task back), and the Agent is revoked.
 NOTIFY   A Windows toast (it stays in the Windows Action Center) naming only
@@ -85,6 +90,7 @@ import contextlib
 import datetime
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -141,6 +147,43 @@ RESULT_TEXT_LIMIT = 2000
 UUID_SHAPE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CODE_SHAPE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 TOOL_SHAPE = re.compile(r"[A-Za-z0-9_*().:-]{1,128}")
+MODEL_SHAPE = re.compile(r"[A-Za-z0-9._:+\-/]{1,80}")  # the board's model-name class: no space, so no sentence
+
+# A run's usage on the board (telemetry design S-A): one `session` envelope when the run starts and one `usage`
+# envelope when it ends, both under the run's Agent, built from numbers, the model id and the run id only.
+TELEMETRY_SCHEMA = "rh.ai.telemetry/1.0"
+# Telemetry second wave, slice S-D1: `model.reasoning_effort` is the 1.1 addition, from the board's fixed list (owner
+# answer Q4 = A; backend TELEMETRY_REASONING_EFFORTS). It is sent only to a board whose GET /telemetry/discovery says
+# `acceptedMinor` >= 1 (an older board refuses the unknown field), and only when the harness itself stated it.
+TELEMETRY_SCHEMA_1_1 = "rh.ai.telemetry/1.1"
+# Telemetry design v3 section 4.1 (E961): `correlation.task_ids` is the 1.2 addition. A ring run names its own Task
+# (the one its Agent is bound to; the board keeps only that one for a bound Agent), sent only to a board whose
+# discovery says `acceptedMinor` >= 2. The label and the id shape are the board's own
+# (TELEMETRY_ENVELOPE_SCHEMA_VERSION_1_2 and CANONICAL_TASK_ID_RE): one canonical lower-case UUID.
+TELEMETRY_SCHEMA_1_2 = "rh.ai.telemetry/1.2"
+CANONICAL_TASK_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# E903 Finding 1 (owner answer Q-A = A): a ring run is counted once, by its own two envelopes. The run's environment
+# carries no export variable (any letter case: Windows names are case-insensitive), and a Claude Code run also gets
+# a per-run settings override that turns its own export off.
+EXPORT_SWITCH = "CLAUDE_CODE_ENABLE_TELEMETRY"
+EXPORT_PREFIX = "OTEL_"
+CLAUDE_EXPORT_OFF = {"env": {EXPORT_SWITCH: "0"}}
+REASONING_EFFORTS =("none", "minimal", "low", "medium", "high", "xhigh", "max")
+TELEMETRY_ADAPTER = "relayhall-connector-ring"
+TELEMETRY_PROVIDER = {"claude-code": "anthropic", "codex": "openai"}
+TELEMETRY_TRIES = 3                 # network failure or 5xx; a 429 waits its Retry-After once; anything else: none
+TELEMETRY_BACKOFF = (1.0, 3.0)
+TELEMETRY_RETRY_AFTER_MAX = 30
+# The harness's own usage names, per harness, for each envelope count (the first name present wins). Claude Code's
+# `result.usage` is the Anthropic usage object; Codex's `turn.completed.usage` is the THREAD's running total (the
+# last one printed is the run's figure, never a sum: see summarise_stream).
+USAGE_NAMES = {
+    "claude-code": {"input": ("input_tokens",), "output": ("output_tokens",),
+                    "cachedRead": ("cache_read_input_tokens",), "cachedWrite": ("cache_creation_input_tokens",)},
+    "codex": {"input": ("input_tokens",), "output": ("output_tokens",), "cachedRead": ("cached_input_tokens",),
+              "reasoning": ("reasoning_output_tokens", "reasoning_tokens")},
+}
+USAGE_KEYS = ("input", "output", "cachedRead", "cachedWrite", "reasoning")
 
 # What a run's Agent may hold (design 6.5 step 4; N16): the role's working scopes plus telemetry:write. The
 # board intersects them with the connector's own authority; the connector never asks for more than it holds,
@@ -393,6 +436,7 @@ ROUTES = [(m, re.compile(p)) for m, p in (
     ("POST", rf"/tasks/{_ID}/stream"),
     ("POST", rf"/credentials/{_ID}/revoke"),
     ("POST", r"/telemetry/events"),
+    ("GET", r"/telemetry/discovery"),
 )]
 BOARD_CODE = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
 
@@ -440,6 +484,11 @@ class Board:
 
     def call(self, method, path, body=None, idempotency_key=None):
         """(status, parsed JSON or None). A transport failure is BOARD_UNAVAILABLE; a 3xx is never followed."""
+        status, parsed, _retry_after = self.request(method, path, body, idempotency_key)
+        return status, parsed
+
+    def request(self, method, path, body=None, idempotency_key=None):
+        """`call`, plus the answer's Retry-After in whole seconds (None when it is absent or not a number)."""
         need(any(m == method and p.fullmatch(path) for m, p in ROUTES), "BOARD_ROUTE")
         if self.gate is not None and not self.gate():
             raise RingError("RING_STOPPING")
@@ -451,11 +500,16 @@ class Board:
             request.add_header("Content-Type", "application/json")
         if idempotency_key:
             request.add_header("Idempotency-Key", idempotency_key)
+        retry_after = None
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
                 status, raw = response.status, response.read(8 * 1024 * 1024 + 1)
         except urllib.error.HTTPError as error:
             status = error.code
+            value = str((error.headers.get("Retry-After") if error.headers is not None else None) or "").strip()
+            # ASCII digits only: str.isdigit() is also true for superscript and other Unicode digits, which int()
+            # then refuses, and this client serves every board call (the run's revoke among them).
+            retry_after = int(value) if value.isascii() and value.isdigit() and len(value) <= 6 else None
             try:
                 raw = error.read(65536)
             except OSError:
@@ -469,7 +523,7 @@ class Board:
             parsed = json.loads(raw) if raw else None
         except ValueError:
             parsed = None
-        return status, parsed
+        return status, parsed, retry_after
 
     def ok(self, method, path, body=None, idempotency_key=None, expect=(200,)):
         status, parsed = self.call(method, path, body, idempotency_key)
@@ -554,10 +608,18 @@ def remove_run_folder(folder):
 
 # ── the harness invocation (design 6.5 step 5; 6.6) ────────────────────────────
 
+def exports_telemetry(key):
+    """Is this environment name one that switches a harness's own OpenTelemetry export on or points it somewhere?"""
+    name = str(key).upper()
+    return name == EXPORT_SWITCH or name.startswith(EXPORT_PREFIX)
+
+
 def harness_env(base_env, harness):
     """The run's environment: the connector's child environment, minus anything credential-shaped."""
     env = {key: value for key, value in base_env.items()
            if key != "RELAYHALL_TOKEN" and not custody_module.TOKEN_SHAPE.search(str(value))}
+    # One producer per run (E903 Finding 1): no export variable reaches any harness from the daemon's environment.
+    env = {key: value for key, value in env.items() if not exports_telemetry(key)}
     if harness == "claude-code":
         env["DISABLE_AUTOUPDATER"] = "1"  # a run never updates the binary publisher trust verified
     if harness == "codex":
@@ -578,12 +640,16 @@ def harness_invocation(harness, binary, folder, workdir, policy, task_id, kind, 
         config = {"mcpServers": {RUN_ENTRY: {"type": "stdio", "command": proxy_command[0],
                                              "args": list(proxy_command[1:]), "env": {}}}}
         mcp_file = Path(folder) / "mcp.json"
+        # E903 Finding 1: the per-run override beats the person's settings files (S-B0 runs c3/c4); the stripped
+        # environment (harness_env) covers the process-environment route the override cannot beat (run c2).
+        settings_file = Path(folder) / "settings.json"
         argv = [binary, "-p", prompt, "--output-format", "stream-json", "--verbose",
                 "--strict-mcp-config", "--mcp-config", str(mcp_file),
+                "--settings", str(settings_file),
                 "--permission-mode", policy["claude"]["permissionMode"]]
         if policy["claude"]["allowedTools"]:
             argv += ["--allowedTools", ",".join(policy["claude"]["allowedTools"])]
-        return argv, {mcp_file: json.dumps(config, indent=1)}
+        return argv, {mcp_file: json.dumps(config, indent=1), settings_file: json.dumps(CLAUDE_EXPORT_OFF)}
     if harness == "codex":
         entry = ("mcp_servers." + RUN_ENTRY + "={command=" + toml_string(proxy_command[0]) + ",args=["
                  + ",".join(toml_string(a) for a in proxy_command[1:]) + "]}")
@@ -616,8 +682,48 @@ class RunResult:
         self.duration_ms = 0
 
 
+def usage_count(value):
+    """A count as the harness printed it: a non-negative integer, else None (a missing count is never 0)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+_DIGITS = re.compile(r"[0-9]{1,18}")
+
+
+def codex_usage_count(value):
+    """A Codex count. Recorded Codex output (codex-cli 0.167.0) carries token counts both as integers and as
+    decimal strings, so a non-negative integer or a string of ASCII digits is the count; anything else (a sign, a
+    fraction, a word, a bool) is None: dropped, never guessed."""
+    if isinstance(value, str):
+        return int(value) if _DIGITS.fullmatch(value) else None
+    return usage_count(value)
+
+
+def usage_amount(value):
+    """A cost as the harness printed it: a finite non-negative number, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def model_id(value):
+    """A model id in the board's model-name class, else None (never a guess, never free text)."""
+    return value if isinstance(value, str) and MODEL_SHAPE.fullmatch(value) else None
+
+
+def _usage_of(harness, usage):
+    """{key: count or None} for one usage object, by the harness's own names; anything else in it is never read."""
+    usage = usage if isinstance(usage, dict) else {}
+    count = codex_usage_count if harness == "codex" else usage_count
+    counts = {}
+    for key, names in USAGE_NAMES[harness].items():
+        counts[key] = next((count(usage[name]) for name in names if count(usage.get(name)) is not None), None)
+    return counts
+
+
 def summarise_stream(harness, line, summary):
-    """Fold one stdout line of the harness's JSON stream into a summary of codes and counts."""
+    """Fold one stdout line of the harness's JSON stream into a summary of codes and counts (and the run's model and
+    usage numbers, for its usage envelope: never text)."""
     try:
         event = json.loads(line)
     except ValueError:
@@ -633,14 +739,30 @@ def summarise_stream(harness, line, summary):
         named = {str(s.get("name"))[:64] for s in servers if isinstance(s, dict)}
         # Every init the run reports counts (a sub-session's too): a later one never hides an earlier server.
         summary["mcpServers"] = sorted(set(summary.get("mcpServers") or []) | named)
+        # The run's model is the first session's (a sub-session's init never replaces it).
+        if summary.get("model") is None:
+            summary["model"] = model_id(event.get("model"))
     elif harness == "claude-code" and kind == "result":
         summary["isError"] = bool(event.get("is_error"))
         summary["numTurns"] = event.get("num_turns") if isinstance(event.get("num_turns"), int) else None
         summary["resultText"] = str(event.get("result") or "")[:RESULT_TEXT_LIMIT]
+        # The result's totals are the whole session's: the last result wins.
+        summary["usage"] = _usage_of(harness, event.get("usage"))
+        summary["costUsd"] = usage_amount(event.get("total_cost_usd"))
     elif harness == "codex" and kind in ("turn.completed", "turn.failed"):
         summary["lastTurn"] = kind
         if kind == "turn.failed":
             summary["isError"] = True
+        else:
+            # Codex's turn.completed usage is CUMULATIVE over the thread (recorded: a resumed thread's second turn
+            # printed 36805 input = 18324 from turn one + 18481 of its own), so the run's usage is the LAST one
+            # printed, whole: summing turns would count every earlier turn again. A count the last turn did not
+            # print, or printed malformed, is None; an earlier turn's figure never fills it in.
+            # The ring starts one fresh `codex exec` per run, so the thread total IS this run's usage. A future
+            # ring that RESUMES a thread (`codex exec resume`) must post the thread total at the end MINUS the
+            # total the thread already had before this run (read from that thread's last turn.completed); the
+            # last figure alone would charge this run for the earlier runs' turns.
+            summary["usage"] = dict(dict.fromkeys(USAGE_KEYS), **_usage_of(harness, event.get("usage")))
     elif harness == "codex" and kind == "item.completed":
         item = event.get("item") if isinstance(event.get("item"), dict) else {}
         if item.get("type") == "agent_message":
@@ -650,24 +772,83 @@ def summarise_stream(harness, line, summary):
 _ANSI = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
 _CODEX_SESSION = b'event.name="codex.conversation_starts"'
 _CODEX_SERVERS = re.compile(rb'\bmcp_servers="([^"]*)"')
+# One field of a Codex log line: a run of unquoted characters and quoted values ("..." with \-escapes), so text
+# inside an earlier quoted value is never read as a field of its own.
+_CODEX_FIELD = re.compile(rb'(?:[^\s"]|"(?:[^"\\]|\\.)*")+')
+
+
+def codex_log_field(line, key):
+    """The value of the first top-level `key=` field on a Codex log line (its quotes removed), else None. A value
+    that is not printable ASCII is None."""
+    prefix = key + b"="
+    for field in _CODEX_FIELD.finditer(line):
+        token = field.group(0)
+        if token.startswith(prefix):
+            value = token[len(prefix):]
+            if len(value) >= 2 and value[:1] == b'"' and value[-1:] == b'"':
+                value = value[1:-1]
+            try:
+                return value.decode("ascii")
+            except UnicodeDecodeError:
+                return None
+    return None
 
 
 def summarise_stderr(harness, line, summary):
     """Fold one stderr line into the summary. Codex logs one line per session it starts (recorded from codex-cli
     0.164.0 under RUST_LOG=CODEX_LOG_FILTER):
       ... INFO codex_otel.log_only: event.name="codex.conversation_starts" ... mcp_servers="relayhall" ...
-    naming every MCP server that session started (comma-separated). Every such line counts; nothing else is read
-    and no line is kept."""
+    naming every MCP server that session started (comma-separated), and the session's `model=`. Every such line
+    counts for the servers; the first one names the run's model. Nothing else is read and no line is kept."""
     if harness != "codex":
         return
     line = _ANSI.sub(b"", line)
     if _CODEX_SESSION not in line:
         return
+    if summary.get("model") is None:
+        # The top-level `model=` field only, and only a value that is a model id IN FULL (else null, never cut).
+        summary["model"] = model_id(codex_log_field(line, b"model"))
+    if "reasoningEffort" not in summary:
+        # The run's own (first) session line only: its top-level `reasoning_effort=` when Codex prints one (codex-cli
+        # 0.167 states it on `codex.conversation_starts`; 0.164 printed none), and only a value on the fixed list.
+        summary["reasoningEffort"] = reasoning_effort(codex_log_field(line, b"reasoning_effort"))
     match = _CODEX_SERVERS.search(line)
     if match is None:
         return
     named = {part.strip()[:64] for part in match.group(1).decode("utf-8", errors="replace").split(",") if part.strip()}
     summary["mcpServers"] = sorted(set(summary.get("mcpServers") or []) | named)
+
+
+def reasoning_effort(value):
+    """A reasoning effort the harness stated, if it is one of the board's fixed values IN FULL; else None (never a
+    default, never a near match)."""
+    return value if isinstance(value, str) and value in REASONING_EFFORTS else None
+
+
+def fit_task_to_board(envelope, accepted_minor):
+    """The 1.2 step of fit_to_board: `correlation.task_ids` goes only to a board that advertised `acceptedMinor` >= 2.
+    For any other board it is removed and the label falls back to what the rest still needs (1.1 for a stated
+    effort, else 1.0). An envelope without it is returned as it is."""
+    correlation = envelope.get("correlation") if isinstance(envelope, dict) else None
+    if accepted_minor >= 2 or not isinstance(correlation, dict) or "task_ids" not in correlation:
+        return envelope
+    model = envelope.get("model")
+    label = TELEMETRY_SCHEMA_1_1 if isinstance(model, dict) and "reasoning_effort" in model else TELEMETRY_SCHEMA
+    return dict(envelope, schema_version=label,
+                correlation={key: value for key, value in correlation.items() if key != "task_ids"})
+
+
+def fit_to_board(envelope, accepted_minor):
+    """The envelope as THIS board can take it. A 1.1 field goes only to a board that advertised `acceptedMinor` >= 1;
+    for any other board it is removed and the label is 1.0, because a board that predates 1.1 refuses an unknown
+    field and would drop the whole envelope. An envelope without the field is returned as it is. The 1.2 field (the
+    run's Task) is fitted first, the same way (fit_task_to_board)."""
+    envelope = fit_task_to_board(envelope, accepted_minor)
+    model = envelope.get("model") if isinstance(envelope, dict) else None
+    if accepted_minor >= 1 or not isinstance(model, dict) or "reasoning_effort" not in model:
+        return envelope
+    return dict(envelope, schema_version=TELEMETRY_SCHEMA,
+                model={key: value for key, value in model.items() if key != "reasoning_effort"})
 
 
 def isolation_verdict(summary):
@@ -697,6 +878,7 @@ def supervise(argv, env, cwd, timeout_seconds, harness, spawn=OwnedChild, clock=
         child = spawn(argv, env, cwd=cwd, max_output=1 << 34, max_line=4 << 20, code_prefix="RUN", **extra)
     except ChildError as error:
         result.code = error.code
+        result.duration_ms = int((clock() - began) * 1000)
         return result
     try:
         try:
@@ -727,7 +909,85 @@ def supervise(argv, env, cwd, timeout_seconds, harness, spawn=OwnedChild, clock=
             if "mcpServers" in stderr_summary:
                 result.summary["mcpServers"] = sorted(set(result.summary.get("mcpServers") or [])
                                                       | set(stderr_summary["mcpServers"]))
+            if result.summary.get("model") is None and stderr_summary.get("model") is not None:
+                result.summary["model"] = stderr_summary["model"]
+            if result.summary.get("reasoningEffort") is None and stderr_summary.get("reasoningEffort") is not None:
+                result.summary["reasoningEffort"] = stderr_summary["reasoningEffort"]
     return result
+
+
+# ── the run's usage envelopes (telemetry design S-A) ───────────────────────────
+
+def _telemetry_source(harness):
+    return {"product": collector_module.SOURCES[harness]["sourceProduct"], "adapter": TELEMETRY_ADAPTER,
+            "adapter_version": collector_module.COLLECTOR_VERSION, "mechanism": "push"}
+
+
+def canonical_task_id(value):
+    """The run's Task id in the one form 1.2 accepts (canonical lower-case UUID), or None when it is not one."""
+    if not isinstance(value, str):
+        return None
+    lowered = value.lower()
+    return lowered if CANONICAL_TASK_ID.fullmatch(lowered) else None
+
+
+def with_task(envelope, task_id):
+    """1.2: the run's Task on the envelope, when the ring knows it (never an empty list, never a guess). Whether this
+    board can take it is decided where the envelope is posted (fit_to_board)."""
+    task = canonical_task_id(task_id)
+    if task is not None:
+        envelope["correlation"]["task_ids"] = [task]
+        envelope["schema_version"] = TELEMETRY_SCHEMA_1_2
+    return envelope
+
+
+def start_envelope(harness, run_id, wall=time.time, task_id=None):
+    """The run's `session` envelope, posted once the harness is about to start. `session_id` is the RING's run id
+    (it groups the board's Sessions row); the harness's own session id is never sent."""
+    return with_task({"schema_version": TELEMETRY_SCHEMA, "event_id": f"ring:{run_id}:start",
+                      "occurred_at": iso_now(wall), "source": _telemetry_source(harness),
+                      "correlation": {"session_id": run_id}, "kind": "session", "phase": "started"}, task_id)
+
+
+def run_outcome(result):
+    """(phase, outcome.status) of an ended run: completed/ok for a clean run, failed/cancelled for RUN_TIMEOUT,
+    failed/error for anything else (a named failure, a non-zero exit, or a harness that reported an error)."""
+    if result.code == "RUN_TIMEOUT":
+        return "failed", "cancelled"
+    if result.code is None and not result.summary.get("isError"):
+        return "completed", "ok"
+    return "failed", "error"
+
+
+def usage_envelope(harness, run_id, result, wall=time.time, task_id=None):
+    """The run's `usage` envelope, built from an allowlist: the model id, the counts, the cost (Claude Code only),
+    the ring's own run time and the outcome. A value the harness did not print is null, never 0. Nothing the run
+    wrote (result text, prompt, tool names or inputs, paths, command lines) and no `attributes`."""
+    summary = result.summary if isinstance(result.summary, dict) else {}
+    usage = summary.get("usage") if isinstance(summary.get("usage"), dict) else {}
+    cost = usage_amount(summary.get("costUsd")) if harness == "claude-code" else None
+    phase, status = run_outcome(result)
+    envelope = {
+        "schema_version": TELEMETRY_SCHEMA, "event_id": f"ring:{run_id}:usage", "occurred_at": iso_now(wall),
+        "source": _telemetry_source(harness), "correlation": {"session_id": run_id},
+        "kind": "usage", "phase": phase,
+        "model": {"provider": TELEMETRY_PROVIDER[harness], "resolved": model_id(summary.get("model"))},
+        "usage": {"input_tokens": usage_count(usage.get("input")),
+                  "output_tokens": usage_count(usage.get("output")),
+                  "cached_read_tokens": usage_count(usage.get("cachedRead")),
+                  "cached_write_tokens": usage_count(usage.get("cachedWrite")),
+                  "reasoning_tokens": usage_count(usage.get("reasoning")),
+                  "cost": None if cost is None else {"amount": cost, "currency": "USD", "basis": "estimated"}},
+        "timing": {"duration_ms": usage_count(result.duration_ms)},
+        "outcome": {"status": status},
+    }
+    # 1.1 (slice S-D1): the effort only when the harness stated one; absent otherwise (never null, never a default).
+    # Whether this board can take it is decided where the envelope is posted (fit_to_board).
+    effort = reasoning_effort(summary.get("reasoningEffort"))
+    if effort is not None:
+        envelope["schema_version"] = TELEMETRY_SCHEMA_1_1
+        envelope["model"]["reasoning_effort"] = effort
+    return with_task(envelope, task_id)
 
 
 # ── notifications (design 6.6, N10) ────────────────────────────────────────────
@@ -814,8 +1074,11 @@ class Ring:
                  ws_connect=None, notifier=None, trust_gate=None, spawn=OwnedChild, run_root=None,
                  clock=time.monotonic, wall=time.time, sleep=None, isolation_probe=codex_isolates,
                  collector_cycle=None, reconcile_seconds=RECONCILE_SECONDS, rate_per_minute=RATE_PER_MINUTE,
-                 rate_burst=RATE_BURST):
+                 rate_burst=RATE_BURST, telemetry_backoff=TELEMETRY_BACKOFF, telemetry_sleep=None):
         self.name, self.manifest, self.folder, self.policy = name, manifest, Path(folder), policy
+        self.telemetry_backoff = tuple(telemetry_backoff)
+        self.telemetry_sleep = telemetry_sleep
+        self.telemetry_minor = 0  # the board's advertised 1.x minor, read at start; 0 = a 1.0 board
         self.board_origin = manifest["board"]
         self.harness = manifest.get("harness")
         self.principal_id = (manifest.get("principal") or {}).get("id")
@@ -872,9 +1135,20 @@ class Ring:
         principal = me.get("principal") if isinstance(me.get("principal"), dict) else {}
         need(principal.get("id") == self.principal_id, "CONNECTOR_NOT_INSTALLED_PRINCIPAL")
         self.connector_scopes = me.get("scopes") if isinstance(me.get("scopes"), list) else []
+        self.telemetry_minor = self._accepted_minor()
         self._recover_leftovers()
         self.triage_thread = threading.Thread(target=self._triage_loop, daemon=True)
         self.triage_thread.start()
+
+    def _accepted_minor(self):
+        """The board's `acceptedMinor` from GET /telemetry/discovery, read once per start. A board that does not say
+        (an older board), answers anything but 200, or cannot be read is a 1.0 board: no 1.x field is then sent."""
+        try:
+            status, answer = self._board().call("GET", "/telemetry/discovery")
+        except RingError:
+            return 0
+        value = answer.get("acceptedMinor") if status == 200 and isinstance(answer, dict) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9999 else 0
 
     # ── the loop ──────────────────────────────────────────────────────────
     def serve(self, stop_at=None):
@@ -1558,6 +1832,7 @@ class Ring:
         folder = None
         reported = False
         started = False
+        usage_posted = False
         try:
             if kind == "implement":
                 # N14 (settled): the Agent claims with an EMPTY body, the ordinary WRITE claim. The epoch body is the
@@ -1596,6 +1871,9 @@ class Ring:
                 self.state.update(lambda s: s.attempted.__setitem__(task_id, iso_now(self.wall)))
             self._outcome(candidate, "started", None)
             started = True
+            # The run's first usage envelope, under the run's Agent (never the connector's token): a Sessions row's
+            # run time is its last envelope's receiver time minus its first, so the run needs both.
+            self._post_usage(agent_board, start_envelope(self.harness, run_id, self.wall), run_id, task_id=task_id)
             result = supervise(argv, env, workdir, self.policy["runTimeoutMinutes"] * 60, self.harness,
                                spawn=self.spawn, clock=self.clock, wall=self.wall)
             if result.code is None:
@@ -1608,9 +1886,14 @@ class Ring:
             verdict = isolation_verdict(result.summary)
             if verdict == "RUN_UNISOLATED" or (verdict is not None and result.code is None):
                 result.code = verdict
+            # The run's usage, still under its Agent: before the Report (which says when it was not delivered) and
+            # before the Agent is revoked (finally, below). A telemetry failure never fails the run.
+            usage_posted = True
+            undelivered = self._post_usage(agent_board, usage_envelope(self.harness, run_id, result, self.wall),
+                                           run_id, task_id=task_id)
             try:
                 evidence = self._run_report(agent_board, task_id, run_id, kind, result, pack["agent_secret"],
-                                            verdict)
+                                            verdict, undelivered)
             except Exception:  # noqa: BLE001 - the outcome below is still sent, the revoke still runs
                 evidence = None
                 self._record(what="run.report.failed", runId=run_id)
@@ -1634,16 +1917,65 @@ class Ring:
                 code = error.code if isinstance(error, RingError) and CODE_SHAPE.fullmatch(error.code) \
                     else "RUN_SETUP_FAILED"
                 if started:
+                    if not usage_posted:
+                        # A started run still ends its Sessions row: a failed usage envelope, every count null.
+                        ended = RunResult()
+                        ended.code, ended.duration_ms = code, None
+                        self._post_usage(agent_board, usage_envelope(self.harness, run_id, ended, self.wall), run_id,
+                                         task_id=task_id)
                     self._outcome(candidate, "finished", code)
                 else:
                     self._finish_decision(candidate, code)
         finally:
-            self._revoke(board, pack["credentialId"])
+            try:
+                self._revoke(board, pack["credentialId"])
+            except Exception:  # noqa: BLE001 - only recording can fail here; the folder below is still removed
+                self._record(what="agent.revoke.unrecorded", credentialId=pack["credentialId"])
             if folder is not None and not remove_run_folder(folder):
                 self._record(what="run.folder.left", runId=run_id)
             self.state.update(lambda s: s.active.pop(run_id, None))
 
-    def _run_report(self, agent_board, task_id, run_id, kind, result, agent_secret, verdict):
+    def _post_usage(self, agent_board, envelope, run_id, task_id=None):
+        """POST one of the run's envelopes under the run's Agent. None when the board took it (a replay of the same
+        fixed event id is a duplicate, also taken); else the code it was not delivered on. A 429 waits its
+        Retry-After once; a network failure or a 5xx is tried TELEMETRY_TRIES times with back-off; anything else
+        (a 403: the product is not declared, or no telemetry:write; a 400) is not retried. Nothing is spooled and
+        nothing raised here reaches the run."""
+        pause = self.telemetry_sleep or self.sleep  # the ring's own wait: it ends early once the ring is stopping
+        # The run's Task (1.2) when the ring knows it, then the envelope as this board can take it.
+        envelope = fit_to_board(with_task(envelope, task_id), self.telemetry_minor)
+        try:
+            tries, waited = 0, False
+            while True:
+                try:
+                    status, answer, retry_after = agent_board.request("POST", "/telemetry/events", envelope)
+                except RingError as error:
+                    status, retry_after, code = None, None, error.code
+                    if code != "BOARD_UNAVAILABLE":
+                        break
+                else:
+                    if status in (200, 201, 202):
+                        self._record(what="telemetry.posted", runId=run_id, kind=envelope.get("kind"),
+                                     duplicate=bool(isinstance(answer, dict) and answer.get("duplicate")))
+                        return None
+                    named = answer.get("code") if isinstance(answer, dict) else None
+                    code = named if isinstance(named, str) and BOARD_CODE.fullmatch(named) else f"HTTP_{status}"
+                if status == 429 and not waited:
+                    waited = True
+                    pause(min(TELEMETRY_RETRY_AFTER_MAX, 1 if retry_after is None else retry_after))
+                    continue
+                if status is None or status >= 500:
+                    tries += 1
+                    if tries < TELEMETRY_TRIES:
+                        pause(self.telemetry_backoff[min(tries, len(self.telemetry_backoff)) - 1])
+                        continue
+                break
+        except Exception:  # noqa: BLE001 - telemetry never fails a run; the code alone
+            code = "TELEMETRY_INTERNAL"
+        self._record(what="telemetry.failed", runId=run_id, kind=envelope.get("kind"), code=code)
+        return code
+
+    def _run_report(self, agent_board, task_id, run_id, kind, result, agent_secret, verdict, undelivered=None):
         """The run's evidence on the Task, under the Agent: a Report while the Task is still in progress (only the
         claimant may write one, and only before it hands back), else a stream note. Credentials are redacted. A run
         whose isolation failed or cannot be shown (its isolation verdict is WITHHELD, whatever its outcome code: a run
@@ -1661,6 +1993,8 @@ class Ring:
         facts = [f"Connector run {run_id[:8]} ({kind}, {self.harness}): outcome {result.code or 'exited cleanly'}",
                  f"exit code {result.exit_code}, {result.lines} output lines, {result.duration_ms} ms",
                  f"MCP servers the harness started: {servers}"]
+        if undelivered:
+            facts.append(f"usage not delivered ({undelivered})")
         if verdict in WITHHELD:
             facts.append("The connector refuses this run's output as evidence: the harness "
                          + ("started an MCP server other than the run's own entry." if verdict == "RUN_UNISOLATED"
@@ -1683,11 +2017,18 @@ class Ring:
         return "stream" if status in (200, 201) else None
 
     def _revoke(self, board, credential_id):
-        """Revoke a run's Agent (it is the connector's own descendant). A failure is retried every reconcile."""
+        """Revoke a run's Agent (it is the connector's own descendant). A failure is retried every reconcile.
+
+        ANY exception from the board client (a RingError, or anything else: a header it could not parse, a bug) is
+        a failed revoke, never an escape: it is recorded by type name and queued for the retry, so the caller's
+        clean-up always continues."""
+        failure = None
         try:
             status, _ = board.call("POST", f"/credentials/{credential_id}/revoke", {"reason": "connector run ended"})
-        except RingError:
+        except Exception as error:  # noqa: BLE001 - any failure of the board client: recorded, retried every reconcile
             status = None
+            failure = error.code if isinstance(error, RingError) and CODE_SHAPE.fullmatch(error.code) \
+                else type(error).__name__[:64]
         done = status in (200, 201, 204, 404, 409)
 
         def change(s):
@@ -1697,7 +2038,7 @@ class Ring:
                 s.revocations.append(credential_id)
         self.state.update(change)
         self._record(what="agent.revoked" if done else "agent.revoke.retry", credentialId=credential_id,
-                     status=status)
+                     status=status, failure=failure)
         return done
 
     def _recover_leftovers(self):

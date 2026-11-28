@@ -1,4 +1,4 @@
-import { routeEdge, routeFlowEdge, type Box, type EdgeRoute, type MapOrganization } from './mapGraphModel';
+import { routeEdge, routeFlowEdgeWithBefore, type Box, type EdgeRoute, type MapOrganization } from './mapGraphModel';
 
 export interface MapRouteRequest {
   key: string;
@@ -6,6 +6,21 @@ export interface MapRouteRequest {
   target: Box;
   mode: 'flow' | 'plane-edge' | 'legacy-edge';
   report?: boolean;
+  /**
+   * A route the caller already holds for exactly this edge and endpoint
+   * geometry (the Map's route cache). It is returned as is, never re-routed,
+   * and on the flow plane it still claims its corridors, so the routes after
+   * it keep their separation from it.
+   */
+  fixed?: EdgeRoute;
+  /**
+   * The CLAIM of a held route, when it differs from the route drawn: the
+   * route the router drew before E833's repair (card cf7d9c83). A held route
+   * claims its corridors with this, exactly as it did in the batch that
+   * computed it, so the links routed later meet the plane they met before
+   * the repair, in every batch.
+   */
+  fixedBefore?: EdgeRoute;
 }
 export interface MapRoutesInput {
   requests: MapRouteRequest[];
@@ -15,7 +30,13 @@ export interface MapRoutesInput {
   /** Quantized screen scale; absent preserves legacy caller geometry. */
   scale?: number;
 }
-export type MapRoutesResult = Array<{ key: string; route: EdgeRoute }>;
+/**
+ * One row per request. `before` is present when the drawn route is E833's
+ * repair: it is the route the router drew before the repair, which is the
+ * one that claimed corridors in this batch and the one a cache must claim
+ * and revalidate with in later batches (card cf7d9c83).
+ */
+export type MapRoutesResult = Array<{ key: string; route: EdgeRoute; before?: EdgeRoute }>;
 
 /** Strip presentation/authority data while retaining reference-sensitive boxes. */
 export function snapshotMapRoutes(input: MapRoutesInput): MapRoutesInput {
@@ -27,10 +48,17 @@ export function snapshotMapRoutes(input: MapRoutesInput): MapRoutesInput {
   };
   return {
     requests: input.requests.map(request => ({ key: request.key, mode: request.mode,
-      source: copy(request.source), target: copy(request.target), report: Boolean(request.report) })),
+      source: copy(request.source), target: copy(request.target), report: Boolean(request.report),
+      ...(request.fixed ? { fixed: snapshotRoute(request.fixed) } : {}),
+      ...(request.fixedBefore ? { fixedBefore: snapshotRoute(request.fixedBefore) } : {}) })),
     obstacles: input.obstacles.map(copy), envelope: input.envelope && copy(input.envelope),
     organization: input.organization, scale: input.scale,
   };
+}
+
+function snapshotRoute(route: EdgeRoute): EdgeRoute {
+  return { d: route.d, clipped: route.clipped,
+    ...(route.points ? { points: route.points.map(([x, y]) => [x, y] as [number, number]) } : {}) };
 }
 
 /** Full ordered geometry plus alias topology; JSON alone loses endpoint identity. */
@@ -49,8 +77,10 @@ export function mapRoutesSignature(input: MapRoutesInput): string {
       Boolean(request.report), box(request.source), box(request.target)])]);
 }
 
-/** Exactly the three existing caller modes; no routing approximation or index. */
-export function computeMapRoutes(input: MapRoutesInput): MapRoutesResult {
+/** Exactly the three existing caller modes; no routing approximation or index.
+ * `localCorridorSearch` is off only for the regression oracle (card cf7d9c83):
+ * the flow router as it was before E833's repair. */
+export function computeMapRoutes(input: MapRoutesInput, localCorridorSearch = true): MapRoutesResult {
   const stableObstacles = input.obstacles.map(({ x, y, w, h }) => ({ x, y, w, h }));
   const contains = (outer: Box, inner: Box) => outer.x <= inner.x && outer.y <= inner.y
     && outer.x + outer.w >= inner.x + inner.w && outer.y + outer.h >= inner.y + inner.h;
@@ -62,7 +92,20 @@ export function computeMapRoutes(input: MapRoutesInput): MapRoutesResult {
     x: box.x-gap, y: box.y-gap, w: box.w+gap*2, h: box.h+gap*2,
   });
   const occupied: Box[] = [];
-  return input.requests.map(({ key, source, target, mode, report }, index) => {
+  const occupy = (route: EdgeRoute) => {
+    if (!route.clipped) for (let i=1;i<(route.points?.length ?? 0);i++) {
+      const a=route.points![i-1], b=route.points![i];
+      if (a[1]===b[1] && Math.abs(b[0]-a[0])>80) occupied.push({
+        x:Math.min(a[0],b[0])+24,y:a[1]-separation,w:Math.abs(b[0]-a[0])-48,h:separation*2 });
+      if (a[0]===b[0] && Math.abs(b[1]-a[1])>80) occupied.push({
+        x:a[0]-separation,y:Math.min(a[1],b[1])+24,w:separation*2,h:Math.abs(b[1]-a[1])-48 });
+    }
+  };
+  return input.requests.map(({ key, source, target, mode, report, fixed, fixedBefore }, index) => {
+    if (fixed) {
+      if (mode === 'flow') occupy(fixedBefore ?? fixed);
+      return fixedBefore ? { key, route: fixed, before: fixedBefore } : { key, route: fixed };
+    }
     const obstacles = mode === 'legacy-edge' ? input.obstacles : mode === 'plane-edge'
       ? stableObstacles : stableObstacles.filter(box => !contains(box, source) && !contains(box, target)
         && !contains(source, box) && !contains(target, box));
@@ -73,11 +116,21 @@ export function computeMapRoutes(input: MapRoutesInput): MapRoutesResult {
       && !contains(source, box) && !contains(target, box));
     const portOffset = index === 0 ? 0 : (([...key].reduce((hash, char) => (hash * 31 + char.charCodeAt(0)) >>> 0, 0) % 7) - 3) * 8;
     const padded = obstacles.map(box => inflate(box, clearance));
-    let route = routeFlowEdge(source, target, [...padded, ...nearby], input.envelope,
-      input.organization, report, portOffset, true);
+    // Every choice below is made on `before`, the route the router drew
+    // before E833's repair, and `before` claims the corridors, so each link
+    // meets exactly the plane it met before; the repair then only substitutes
+    // a strictly shorter route for the same choice (card cf7d9c83).
+    const flow = (boxes: Box[]) => routeFlowEdgeWithBefore(source, target, boxes, input.envelope,
+      input.organization, report, portOffset, true, localCorridorSearch);
+    let chosen = flow([...padded, ...nearby]);
     if (nearby.length) {
-      const direct = routeFlowEdge(source, target, padded,
-        input.envelope, input.organization, report, portOffset, true);
+      const direct = flow(padded);
+      const length = (candidate: EdgeRoute) => {
+        const points = candidate.points ?? [];
+        let total = 0;
+        for (let i = 1; i < points.length; i++) total += Math.hypot(points[i][0]-points[i-1][0], points[i][1]-points[i-1][1]);
+        return total;
+      };
       const cost = (candidate: EdgeRoute) => {
         const points = candidate.points ?? [];
         let length = 0, bends = 0;
@@ -90,20 +143,21 @@ export function computeMapRoutes(input: MapRoutesInput): MapRoutesResult {
       };
       // Other links are a preference, never a wall. Crossing one is better
       // than a large excursion around a whole row of task cards.
-      if (!direct.clipped && (route.clipped || cost(route) > cost(direct) * 1.15 + 16)) route = direct;
+      if (!direct.before.clipped && (chosen.before.clipped
+        || cost(chosen.before) > cost(direct.before) * 1.15 + 16)) chosen = direct;
+      // The same rule on the repaired routes: a repair can make the link that
+      // ignores other links the much shorter one. It is taken only when its
+      // ink is also shorter, so the link never gets longer for it.
+      else if (direct.route !== direct.before && !direct.route.clipped
+        && cost(chosen.route) > cost(direct.route) * 1.15 + 16
+        && length(direct.route) < length(chosen.route)) chosen = { route: direct.route, before: chosen.before };
     }
     // Preserve the real relation in a tight gap. Prefer card clearance over
     // avoiding crossings; only reduce the halo when no padded route exists.
-    if (route.clipped && clearance > 2) route = routeFlowEdge(source, target,
-      obstacles.map(box => inflate(box, 2)), input.envelope, input.organization, report, portOffset, true);
-    if (!route.clipped) for (let i=1;i<(route.points?.length ?? 0);i++) {
-      const a=route.points![i-1], b=route.points![i];
-      if (a[1]===b[1] && Math.abs(b[0]-a[0])>80) occupied.push({
-        x:Math.min(a[0],b[0])+24,y:a[1]-separation,w:Math.abs(b[0]-a[0])-48,h:separation*2 });
-      if (a[0]===b[0] && Math.abs(b[1]-a[1])>80) occupied.push({
-        x:a[0]-separation,y:Math.min(a[1],b[1])+24,w:separation*2,h:Math.abs(b[1]-a[1])-48 });
-    }
-    return { key, route };
+    if (chosen.before.clipped && clearance > 2) chosen = flow(obstacles.map(box => inflate(box, 2)));
+    occupy(chosen.before);
+    return chosen.route === chosen.before ? { key, route: chosen.route }
+      : { key, route: chosen.route, before: chosen.before };
   });
 }
 

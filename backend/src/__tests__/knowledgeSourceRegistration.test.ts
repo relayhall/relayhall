@@ -10,9 +10,14 @@
  *       refused as non-sessions; a non-administrator session is refused; root
  *       and an administrator session pass;
  *   (R) the return bundle and the state carry public material and NAMES only;
- *   (D) D7(a): nothing on the dial path reads the registration, so the
- *       confirmed fingerprint is never enforced at dial time and no installer
- *       CA is trusted; and nothing in the MCP registry names the family.
+ *   (D) D7(a) as amended by D1-d: nothing on the dial path reads the
+ *       registration; a dial trusts the default store, or exactly the one
+ *       certificate the SERVICE ROW is pinned to; and nothing in the MCP
+ *       registry names the family.
+ *   (P) D1-d: bundle format /2 carries the endpoint certificate PEM; the core
+ *       recomputes its sha256 and refuses unless it is the confirmed
+ *       fingerprint; exactly one certificate, naming every endpoint's host,
+ *       current; the state and the return bundle show the pin.
  *
  * The real-PostgreSQL half (the act, the audit rows, the step-up binding, the
  * duplicates and the dial refused until the reference resolves) is
@@ -27,9 +32,19 @@ jest.mock('../db/connection', () => ({ pool: { query: jest.fn(), connect: jest.f
 import {
   buildReturnBundle, checkFingerprintConfirmation, credentialReferenceFor, credentialReferenceKey, displayFingerprint, KnowledgeSourceRegistrationError,
   normalizeFingerprint, parseAllowedNetworks, parseRegistrationBundle, publicJwk, registrationState, slugFrom,
-  REGISTRATION_BUNDLE_SCHEMA, RETURN_BUNDLE_JWK_MEMBERS, type RegistrationRow,
+  REGISTRATION_BUNDLE_SCHEMA, REGISTRATION_BUNDLE_SCHEMA_V2, RETURN_BUNDLE_JWK_MEMBERS, type RegistrationRow,
 } from '../services/KnowledgeSourceRegistration';
-import { registrationStanding } from '../routes/knowledgeSourceRegistrations';
+import { certificateNamesEndpoint, parseEndpointCertificate, EndpointCertificateError } from '../services/KnowledgeEndpointTrust';
+import { generateSelfSignedCertificate } from './support/selfSignedCertificate';
+import express from 'express';
+import http from 'http';
+import * as KnowledgeSourceRegistrationModule from '../services/KnowledgeSourceRegistration';
+import { REGISTRATION_BUNDLE_MAX_BYTES } from '../services/KnowledgeSourceRegistration';
+import { DESCRIPTOR_MAX_BYTES } from '../utils/serviceDescriptor';
+import { jsonBodyOptions } from '../utils/jsonBodyTypes';
+import { apiErrorHandler } from '../utils/apiErrors';
+import { auditService } from '../services/AuditService';
+import { knowledgeSourceRegistrationsRouter, registrationStanding } from '../routes/knowledgeSourceRegistrations';
 import { resetKnowledgeAssertionKeysetCache } from '../services/KnowledgeAssertionSigner';
 import { recordLifecyclePublicKey } from '../services/KnowledgeLifecycleExporter';
 import type { ServiceRecord } from '../services/ServiceRegistry';
@@ -195,6 +210,7 @@ describe('(R) the return bundle and the state carry public material and names on
     service_id: service.id, certificate_sha256: FINGERPRINT, fingerprint_confirmation: 'checked',
     confirmed_by: '99999999-2222-4333-8444-555555555555', confirmed_at: new Date('2026-10-21T12:00:00Z'),
     bundle_sha256: 'cd'.repeat(32), step_up_token_id: '88888888-2222-4333-8444-555555555555',
+    knowledge_endpoint_trust: 'default', knowledge_endpoint_certificate_pem: null, knowledge_endpoint_certificate_sha256: null,
   };
 
   beforeAll(() => {
@@ -261,6 +277,7 @@ describe('(R) the return bundle and the state carry public material and names on
     expect(waiting.operatorSteps[0].text).toContain('"knowledge-source/team-knowledge"');
     expect(waiting.operatorSteps[0].text).toContain('RELAYHALL_KNOWLEDGE_SOURCE_CREDENTIALS');
     expect(waiting.fingerprint).toMatchObject({ sha256: FINGERPRINT, confirmation: 'checked', confirmedAt: '2026-10-21T12:00:00.000Z' });
+    expect(waiting.trust).toEqual({ mode: 'default', certificate: null, replace: null });
     expect(waiting.grantsForApproval).toEqual({
       scope: 'knowledge-contents:read', targetType: 'grant.rows', decidedOn: '/approvals',
       change: { rules: [{ resourceType: 'service', selectorForm: 'exact', selectorIds: [service.id], verbs: ['read'] }] },
@@ -275,25 +292,300 @@ describe('(R) the return bundle and the state carry public material and names on
   });
 });
 
-describe('(D) D7(a): the dial path never reads the registration, and MCP never names the family', () => {
+describe('(D) D7(a) as amended by D1-d: the dial path reads the Service row, never the registration, and MCP never performs the act', () => {
   const read = (relative: string) => fs.readFileSync(path.join(__dirname, '..', relative), 'utf8');
 
-  it('no dial-path module reads the confirmed fingerprint or the registration table', () => {
+  it('no dial-path module reads the registration table or the fingerprint as confirmed; the pin comes from the Service row', () => {
     const dialPath = fs.readdirSync(path.join(__dirname, '..', 'services'))
-      .filter((file) => /^Knowledge(DialClient|FanoutExecutor|GetExecutor|WriteExecutor|ChannelAuth|SourcePolicy|SourceService)\.ts$/.test(file));
-    expect(dialPath).toHaveLength(7);
+      .filter((file) => /^Knowledge(DialClient|FanoutExecutor|GetExecutor|NeighbourhoodExecutor|WriteExecutor|ChannelAuth|SourcePolicy|SourceService|EndpointTrust)\.ts$/.test(file));
+    expect(dialPath).toHaveLength(9);
     for (const file of dialPath) {
       const source = read(path.join('services', file));
-      expect({ file, reads: /certificate_sha256|certificateSha256|knowledge_source_registrations|KnowledgeSourceRegistration/.test(source) })
+      // The registration row's own column is `certificate_sha256`; the
+      // Service row's pin is `knowledge_endpoint_certificate_sha256`.
+      expect({ file, reads: /(?<!knowledge_endpoint_)certificate_sha256|knowledge_source_registrations|KnowledgeSourceRegistration/.test(source) })
         .toEqual({ file, reads: false });
     }
-    // The production dial leaves `ca` to Node's default trust store; the one
-    // seam that sets it is the test-only option, unchanged by this card.
-    expect(read('services/KnowledgeDialClient.ts')).toContain("...(options.trustAnchors !== undefined ? { ca: options.trustAnchors } : {}),");
+    // The test-only seam sets `ca` only from its option and never for a pinned
+    // row; a pinned row's `ca` is its one certificate (kw1KnowledgeOutboundPolicy).
+    expect(read('services/KnowledgeDialClient.ts')).toContain('...(pinned === null && options.trustAnchors !== undefined ? { ca: options.trustAnchors } : {}),');
     expect(read('services/KnowledgeSourceRegistration.ts')).not.toMatch(/trustAnchors|\bca:/);
   });
 
-  it('no MCP tool reaches the registration routes', () => {
-    expect(read('mcp/registry.ts')).not.toContain('knowledge-source-registrations');
+  it('no MCP tool performs the registration act: the registry reaches the family by GET only (owner ruling E612, K-C10)', () => {
+    const registry = read('mcp/registry.ts');
+    const calls = registry.split('\n').filter((line) => /board\(ctx,/.test(line) && line.includes('/knowledge-source-registrations'));
+    // The list, one registration and its return bundle: three reads, each a GET.
+    expect(calls).toHaveLength(3);
+    for (const line of calls) expect(line).toMatch(/method: 'GET'/);
+    expect(registry).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'[^\n]*knowledge-source-registrations/);
+  });
+});
+
+// ═══════════ (P) D1-d: format /2 and the pinned certificate ═══════════
+
+describe('(P) bundle format /2 carries the endpoint certificate; the core pins exactly the confirmed one', () => {
+  const ENDPOINT = 'https://relaybrain-gateway:8443/knowledge/search';
+  const gateway = generateSelfSignedCertificate({ commonName: 'relaybrain-gateway', dnsNames: ['relaybrain-gateway'] });
+  const other = generateSelfSignedCertificate({ commonName: 'relaybrain-gateway', dnsNames: ['relaybrain-gateway'] });
+  const sha = (pem: string) => crypto.createHash('sha256').update(new crypto.X509Certificate(pem).raw).digest('hex');
+  const NETWORKS = ['100.64.0.0/16'];
+  const v2 = (overrides: Record<string, unknown> = {}) => bundle({
+    schema: REGISTRATION_BUNDLE_SCHEMA_V2, endpoint: ENDPOINT, certificatePem: gateway.cert, certificateSha256: sha(gateway.cert), ...overrides,
+  });
+
+  it('accepts a /2 bundle for an undotted compose name, recomputing the fingerprint from the PEM', () => {
+    const parsed = parseRegistrationBundle(v2(), NETWORKS);
+    expect(parsed.endpoint).toBe(ENDPOINT);
+    expect(parsed.certificate).not.toBeNull();
+    expect(parsed.certificate!.sha256).toBe(sha(gateway.cert));
+    expect(parsed.certificateSha256).toBe(sha(gateway.cert));
+    // Format /1 records no certificate: the default trust store, unchanged.
+    expect(parseRegistrationBundle(bundle(), []).certificate).toBeNull();
+  });
+
+  it.each([
+    ['a certificate whose sha256 is not the bundle fingerprint', () => v2({ certificateSha256: sha(other.cert) }), 'REGISTRATION_CERTIFICATE_FINGERPRINT_MISMATCH'],
+    ['no certificate', () => { const b = v2(); delete b.certificatePem; return b; }, 'REGISTRATION_CERTIFICATE_INVALID'],
+    ['two certificates', () => v2({ certificatePem: gateway.cert + other.cert }), 'REGISTRATION_CERTIFICATE_NOT_ONE'],
+    ['a certificate with its private key', () => v2({ certificatePem: gateway.cert + gateway.key }), 'REGISTRATION_CERTIFICATE_NOT_ONE'],
+    ['bytes that are not a certificate', () => v2({ certificatePem: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n' }), 'REGISTRATION_CERTIFICATE_INVALID'],
+    ['a certificate that does not name the endpoint host', () => v2({ endpoint: 'https://other-gateway:8443/knowledge/search' }), 'REGISTRATION_CERTIFICATE_NAME_MISMATCH'],
+  ])('refuses %s by name', (_label, make, code) => {
+    expect(refusalOf(() => parseRegistrationBundle(make(), NETWORKS))).toMatchObject({ code, field: 'bundle.certificatePem', status: 422 });
+  });
+
+  it('registers a standard self-signed server leaf: CA:FALSE, keyUsage digitalSignature and keyEncipherment, serverAuth (owner ruling E617)', () => {
+    const leaf = generateSelfSignedCertificate({ commonName: 'relaybrain-gateway', dnsNames: ['relaybrain-gateway'], serverLeaf: true });
+    const read = new crypto.X509Certificate(leaf.cert);
+    expect(read.ca).toBe(false);
+    expect(read.keyUsage).toEqual(['1.3.6.1.5.5.7.3.1']);
+    const parsed = parseRegistrationBundle(v2({ certificatePem: leaf.cert, certificateSha256: sha(leaf.cert) }), NETWORKS);
+    expect(parsed.certificate?.sha256).toBe(sha(leaf.cert));
+  });
+
+  it('refuses an expired certificate by name', () => {
+    const old = generateSelfSignedCertificate({
+      commonName: 'relaybrain-gateway', dnsNames: ['relaybrain-gateway'],
+      validFrom: new Date(Date.now() - 3 * 86_400_000), validTo: new Date(Date.now() - 86_400_000),
+    });
+    expect(refusalOf(() => parseRegistrationBundle(v2({ certificatePem: old.cert, certificateSha256: sha(old.cert) }), NETWORKS)))
+      .toMatchObject({ code: 'REGISTRATION_CERTIFICATE_NOT_CURRENT', status: 422 });
+  });
+
+  it('keeps the field sets apart: certificatePem is unknown to /1', () => {
+    expect(refusalOf(() => parseRegistrationBundle(bundle({ certificatePem: gateway.cert }), [])))
+      .toMatchObject({ code: 'REGISTRATION_BUNDLE_INVALID', field: 'bundle.certificatePem' });
+    expect(refusalOf(() => parseRegistrationBundle(v2({ schema: 'rh.knowledge-source.registration/3' }), NETWORKS)))
+      .toMatchObject({ code: 'REGISTRATION_BUNDLE_INVALID' });
+  });
+
+  it('the confirmation still binds the fingerprint the administrator compared', () => {
+    const parsed = parseRegistrationBundle(v2(), NETWORKS);
+    expect(checkFingerprintConfirmation(parsed, displayFingerprint(sha(gateway.cert)), 'checked')).toBe('checked');
+    expect(refusalOf(() => checkFingerprintConfirmation(parsed, sha(other.cert), 'typed'))).toMatchObject({ code: 'REGISTRATION_FINGERPRINT_NOT_CONFIRMED' });
+  });
+
+  it('reads exactly one certificate and checks names the way the dial does', () => {
+    const read = parseEndpointCertificate(gateway.cert);
+    expect(certificateNamesEndpoint(read, ENDPOINT)).toBe(true);
+    expect(certificateNamesEndpoint(read, 'https://relaybrain-gateway.example:8443/x')).toBe(false);
+    const byAddress = parseEndpointCertificate(generateSelfSignedCertificate({ commonName: 'g', ipAddresses: ['100.64.0.9'] }).cert);
+    expect(certificateNamesEndpoint(byAddress, 'https://100.64.0.9:8443/knowledge/search')).toBe(true);
+    expect(certificateNamesEndpoint(byAddress, 'https://100.64.0.10:8443/knowledge/search')).toBe(false);
+    expect(() => parseEndpointCertificate(gateway.key)).toThrow(EndpointCertificateError);
+  });
+
+  it('the state and the return bundle show the pin the Service row holds now', () => {
+    const service = {
+      id: '33333333-2222-4333-8444-555555555555', slug: 'gateway', name: 'Gateway', status: 'published', currentDescriptorVersion: 1,
+      knowledgeQueryEndpoint: ENDPOINT, knowledgeGetEndpoint: null, knowledgeWriteEndpoint: null,
+      knowledgeCoreCredentialRef: 'knowledge-source/gateway', knowledgeAllowedNetworks: NETWORKS,
+    } as unknown as ServiceRecord;
+    const row: RegistrationRow = {
+      service_id: service.id, certificate_sha256: sha(gateway.cert), fingerprint_confirmation: 'checked',
+      confirmed_by: '99999999-2222-4333-8444-555555555555', confirmed_at: new Date('2026-10-30T12:00:00Z'),
+      bundle_sha256: 'cd'.repeat(32), step_up_token_id: '88888888-2222-4333-8444-555555555555',
+      // Replaced since registration: the row now holds the other certificate.
+      knowledge_endpoint_trust: 'pinned', knowledge_endpoint_certificate_pem: other.cert, knowledge_endpoint_certificate_sha256: sha(other.cert),
+    };
+    const state = registrationState(service, row);
+    expect(state.trust).toMatchObject({
+      mode: 'pinned',
+      certificate: { sha256: sha(other.cert), display: displayFingerprint(sha(other.cert)), current: true, subjectAltName: 'DNS:relaybrain-gateway' },
+      replace: { method: 'POST', path: `/knowledge-source-registrations/${service.id}/endpoint-certificate`, stepUpAction: 'knowledge.source.certificate_replace' },
+    });
+    expect(state.fingerprint.sha256).toBe(sha(gateway.cert));
+    expect(JSON.stringify(state)).not.toMatch(/PRIVATE KEY/);
+    expect(buildReturnBundle(service, row, 'https://board.example.org').certificateSha256).toBe(sha(other.cert));
+  });
+});
+
+// ═══════════ (F14 / D-2) registration bundles between 100 KiB and 300 KiB over jsonBodyOptions ═══════════
+
+function buildSizedV2Descriptor(optionCount: number, paramCount: number, helpChars: number) {
+  return {
+    options: Array.from({ length: optionCount }, (_, optIdx) => ({
+      key: `opt_${optIdx}`,
+      type: 'string',
+      label: `Option ${optIdx} configuration surface`,
+      help: 'h'.repeat(helpChars),
+      parameters: Array.from({ length: paramCount }, (__, paramIdx) => ({
+        key: `param_${optIdx}_${paramIdx}`,
+        type: 'string',
+        label: `Parameter ${optIdx}.${paramIdx} control`,
+        help: 'p'.repeat(helpChars),
+      })),
+    })),
+    knowledgeSource: {
+      ...DESCRIPTOR_V2.knowledgeSource,
+      write: { protocol_version: 1, kinds: ['note'] },
+    },
+  };
+}
+
+describe('(F14 / D-2) HTTP registration bundles between 100 KiB and 300 KiB under the 1 MiB JSON body ceiling', () => {
+  const leaf = generateSelfSignedCertificate({
+    commonName: 'relaybrain-f14-gateway',
+    dnsNames: ['relaybrain-f14-gateway'],
+    serverLeaf: true,
+  });
+  const leafSha = new crypto.X509Certificate(leaf.cert).fingerprint256.replace(/:/g, '').toLowerCase();
+  const network = ['100.64.0.0/10'];
+  let server: http.Server;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    const app = express();
+    app.use(express.json(jsonBodyOptions));
+    app.use((req, _res, next) => {
+      (req as any).authMethod = 'session';
+      (req as any).userId = 'alice';
+      (req as any).sessionRole = 'admin';
+      (req as any).principal = { id: '11111111-2222-4333-8444-555555555555', handle: 'alice', role: 'admin' };
+      next();
+    });
+    app.use('/knowledge-source-registrations', knowledgeSourceRegistrationsRouter);
+    app.use(apiErrorHandler);
+    server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  });
+
+  afterAll(async () => {
+    if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('accepts an F14 v2 registration bundle between 100 KiB and 300 KiB through express.json(jsonBodyOptions)', async () => {
+    const descriptor = buildSizedV2Descriptor(24, 8, 800);
+    const descriptorBytes = Buffer.byteLength(JSON.stringify(descriptor), 'utf8');
+    expect(descriptorBytes).toBeGreaterThan(100 * 1024);
+    expect(descriptorBytes).toBeLessThan(DESCRIPTOR_MAX_BYTES);
+
+    const registrationBundle = {
+      schema: REGISTRATION_BUNDLE_SCHEMA_V2,
+      name: 'F14 Knowledge Bundle',
+      slug: 'f14-knowledge-bundle',
+      endpoint: 'https://relaybrain-f14-gateway:8443/knowledge/search',
+      getEndpoint: 'https://relaybrain-f14-gateway:8443/knowledge/get',
+      writeEndpoint: 'https://relaybrain-f14-gateway:8443/knowledge/write',
+      descriptor,
+      certificateSha256: leafSha,
+      certificatePem: leaf.cert,
+    };
+    const bundleBytes = Buffer.byteLength(JSON.stringify(registrationBundle), 'utf8');
+    expect(bundleBytes).toBeGreaterThan(100 * 1024);
+    expect(bundleBytes).toBeLessThan(REGISTRATION_BUNDLE_MAX_BYTES);
+
+    const keyPair = crypto.generateKeyPairSync('ed25519');
+    process.env.RELAYHALL_KNOWLEDGE_ASSERTION_KEYS = JSON.stringify({
+      'f14-key': (keyPair.privateKey.export({ type: 'pkcs8', format: 'der' }) as Buffer).toString('base64'),
+    });
+    process.env.RELAYHALL_KNOWLEDGE_ASSERTION_ACTIVE_KEY = 'f14-key';
+    resetKnowledgeAssertionKeysetCache();
+
+    const serviceRecord = {
+      id: '33333333-2222-4333-8444-666666666666',
+      slug: 'f14-knowledge-bundle',
+      name: 'F14 Knowledge Bundle',
+      status: 'published',
+      currentDescriptorVersion: 1,
+      knowledgeQueryEndpoint: registrationBundle.endpoint,
+      knowledgeGetEndpoint: registrationBundle.getEndpoint,
+      knowledgeWriteEndpoint: registrationBundle.writeEndpoint,
+      knowledgeCoreCredentialRef: 'knowledge-source/f14-knowledge-bundle',
+      knowledgeAllowedNetworks: network,
+    } as unknown as ServiceRecord;
+    const registrationRow: RegistrationRow = {
+      service_id: serviceRecord.id,
+      certificate_sha256: leafSha,
+      fingerprint_confirmation: 'checked',
+      confirmed_by: '11111111-2222-4333-8444-555555555555',
+      confirmed_at: new Date('2026-11-18T00:00:00Z'),
+      bundle_sha256: 'ef'.repeat(32),
+      step_up_token_id: '77777777-2222-4333-8444-555555555555',
+      knowledge_endpoint_trust: 'pinned',
+      knowledge_endpoint_certificate_pem: leaf.cert,
+      knowledge_endpoint_certificate_sha256: leafSha,
+    };
+
+    const registerSpy = jest.spyOn(KnowledgeSourceRegistrationModule, 'registerKnowledgeSource')
+      .mockResolvedValue({ service: serviceRecord, registration: registrationRow });
+
+    const response = await fetch(`${baseUrl}/knowledge-source-registrations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bundle: registrationBundle,
+        confirmedFingerprint: leafSha,
+        confirmation: 'checked',
+        allowedNetworks: network,
+        stepUpToken: 'step-up-f14-token',
+      }),
+    });
+    const payload = await response.json() as Record<string, any>;
+    expect(response.status).toBe(201);
+    expect(payload.success).toBe(true);
+    expect(payload.registration?.service?.slug).toBe('f14-knowledge-bundle');
+    expect(registerSpy).toHaveBeenCalledTimes(1);
+    expect(registerSpy.mock.calls[0][0].bundle.descriptor.options).toHaveLength(24);
+  });
+
+  it('refuses a registration bundle above 300 KiB and below 1 MiB with named 413 REGISTRATION_BUNDLE_TOO_LARGE', async () => {
+    const oversizedBundle = {
+      schema: REGISTRATION_BUNDLE_SCHEMA_V2,
+      name: 'Oversized F14 Bundle',
+      endpoint: 'https://relaybrain-f14-gateway:8443/knowledge/search',
+      descriptor: buildSizedV2Descriptor(38, 8, 950),
+      certificateSha256: leafSha,
+      certificatePem: leaf.cert,
+    };
+    const bundleBytes = Buffer.byteLength(JSON.stringify(oversizedBundle), 'utf8');
+    expect(bundleBytes).toBeGreaterThan(REGISTRATION_BUNDLE_MAX_BYTES);
+    expect(bundleBytes).toBeLessThan(1024 * 1024);
+
+    jest.spyOn(auditService, 'record').mockResolvedValue(undefined as any);
+    const registerSpy = jest.spyOn(KnowledgeSourceRegistrationModule, 'registerKnowledgeSource');
+
+    const response = await fetch(`${baseUrl}/knowledge-source-registrations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bundle: oversizedBundle,
+        confirmedFingerprint: leafSha,
+        confirmation: 'checked',
+        allowedNetworks: network,
+        stepUpToken: 'step-up-f14-token',
+      }),
+    });
+    const payload = await response.json() as Record<string, any>;
+    expect(response.status).toBe(413);
+    expect(payload.code).toBe('REGISTRATION_BUNDLE_TOO_LARGE');
+    expect(payload.field).toBe('bundle');
+    expect(registerSpy).not.toHaveBeenCalled();
   });
 });

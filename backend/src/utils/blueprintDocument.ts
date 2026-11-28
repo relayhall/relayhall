@@ -238,26 +238,28 @@ export function validateBlueprintDocument(input: unknown, configuration: Bluepri
   };
   const keys = new Set<string>(); const phases = new Set<string>(); const tasks = new Set<string>();
   const key = (row: RecordValue, f: string) => { slug(row.key, f + '.key'); if (keys.has(row.key)) fail(f, 'Duplicate local key'); keys.add(row.key); };
-  for (const p of d.phases) { object(p, ['key', 'name', 'goal', 'position', 'status'], ['key', 'name'], 'phases'); key(p, 'phases'); text(p.name, 'phases.name', 200, 1); optionalText(p, ['goal'], 'phases'); if (p.status) choice(p.status, ['todo', 'in-progress', 'completed'], 'phases.status'); if (p.position !== undefined) integer(p.position, 'phases.position', 0, 100000); phases.add(p.key); }
-  for (const t of d.tasks) {
-    object(t, ['key', 'title', 'description', 'definitionOfDone', 'successCriteria', 'constraints', 'notes', 'phase', 'status', 'priority', 'tags', 'thinking', 'subtasks', 'roles', 'defaults', 'references', 'verification'], ['key', 'title'], 'tasks'); key(t, 'tasks'); tasks.add(t.key); text(t.title, 'tasks.title', 500, 1); optionalText(t, ['description', 'notes'], 'tasks');
+  d.phases.forEach((p, i) => { const f = `phases.${i}`; object(p, ['key', 'name', 'goal', 'position', 'status'], ['key', 'name'], f); key(p, f); text(p.name, f + '.name', 200, 1); optionalText(p, ['goal'], f); if (p.status) choice(p.status, ['todo', 'in-progress', 'completed'], f + '.status'); if (p.position !== undefined) integer(p.position, f + '.position', 0, 100000); phases.add(p.key); });
+  d.tasks.forEach((t, i) => {
+    const tf = `tasks.${i}`;
+    object(t, ['key', 'title', 'description', 'definitionOfDone', 'successCriteria', 'constraints', 'notes', 'phase', 'status', 'priority', 'tags', 'thinking', 'subtasks', 'roles', 'defaults', 'references', 'verification'], ['key', 'title'], tf); key(t, tf); tasks.add(t.key); text(t.title, tf + '.title', 500, 1); optionalText(t, ['description', 'notes'], tf);
     for (const field of ['definitionOfDone', 'successCriteria', 'constraints']) {
-      if (Array.isArray(t[field])) list(t[field], 'tasks.' + field, 100).forEach((value, index) => text(value, 'tasks.' + field + '.' + index));
-      else optionalText(t, [field], 'tasks');
+      if (Array.isArray(t[field])) list(t[field], `${tf}.${field}`, 100).forEach((value, index) => text(value, `${tf}.${field}.${index}`));
+      else optionalText(t, [field], tf);
     }
-    if (t.status) choice(t.status, ['ideas', 'todo'], 'tasks.status'); if (t.priority) fieldChoice(t.priority, ['urgent', 'high', 'normal', 'low', 'someday'], 'tasks.priority'); if (t.thinking) fieldChoice(t.thinking, ['low', 'medium', 'high'], 'tasks.thinking');
-    if (t.tags) strings(t.tags, 'tasks.tags'); if (t.references) strings(t.references, 'tasks.references', limits.references);
-    if (t.subtasks) list(t.subtasks, 'tasks.subtasks', limits.subtasks).forEach(s => { object(s, ['text'], ['text'], 'subtasks'); text(s.text, 'subtasks.text', 1000, 1); });
-    if (t.roles) { object(t.roles, ['shepherd', 'verifier'], [], 'tasks.roles'); optionalText(t.roles, ['shepherd', 'verifier'], 'tasks.roles', 68); }
+    if (t.status) choice(t.status, ['ideas', 'todo'], tf + '.status'); if (t.priority) fieldChoice(t.priority, ['urgent', 'high', 'normal', 'low', 'someday'], tf + '.priority'); if (t.thinking) fieldChoice(t.thinking, ['low', 'medium', 'high'], tf + '.thinking');
+    if (t.tags) strings(t.tags, tf + '.tags'); if (t.references) strings(t.references, tf + '.references', limits.references);
+    if (t.subtasks) list(t.subtasks, tf + '.subtasks', limits.subtasks).forEach((s, j) => { const sf = `${tf}.subtasks.${j}`; object(s, ['text'], ['text'], sf); text(s.text, sf + '.text', 1000, 1); });
+    if (t.roles) { object(t.roles, ['shepherd', 'verifier'], [], tf + '.roles'); optionalText(t.roles, ['shepherd', 'verifier'], tf + '.roles', 68); }
     // Section 6.8 (E462 S4b, VM-N6): the per-Task flag `verification: "none"`.
     // Never beside a Verifier, and only on a Task the plan creates in To Do.
     if (t.verification !== undefined) {
-      choice(t.verification, ['none'], 'tasks.verification');
-      if (t.roles?.verifier !== undefined) fail('tasks.verification', 'A Task with verification none names no Verifier');
-      if (t.status !== undefined && t.status !== 'todo') fail('tasks.verification', 'Verification none applies only to a Task created in To Do');
+      choice(t.verification, ['none'], tf + '.verification');
+      if (t.roles?.verifier !== undefined) fail(tf + '.verification', 'A Task with verification none names no Verifier');
+      if (t.status !== undefined && t.status !== 'todo') fail(tf + '.verification', 'Verification none applies only to a Task created in To Do');
     }
     if (t.defaults) {
-      const f = object(t.defaults, ['personality', 'model', 'maxRetries', 'executionProfile'], [], 'tasks.defaults'); optionalText(f, ['personality', 'model'], 'tasks.defaults', 200);
+      const df = tf + '.defaults';
+      const f = object(t.defaults, ['personality', 'model', 'maxRetries', 'executionProfile'], [], df); optionalText(f, ['personality', 'model'], df, 200);
       if (f.maxRetries !== undefined) {
         const match = typeof f.maxRetries === 'string' && /^\{\{([a-z][a-z0-9_]*)\}\}$/.exec(f.maxRetries);
         if (match) {
@@ -267,31 +269,33 @@ export function validateBlueprintDocument(input: unknown, configuration: Bluepri
             || parameter.constraints.min < 1 || parameter.constraints.max > 10) fail('maxRetries','Retry placeholder must be an integer bounded to 1..10');
         } else integer(f.maxRetries, 'maxRetries', 1, 10);
       }
-      if (f.executionProfile) { const e = object(f.executionProfile, ['service', 'options', 'parameters'], ['service', 'options'], 'executionProfile'); text(e.service, 'executionProfile.service', 200, 1); if (!e.options || typeof e.options !== 'object' || Array.isArray(e.options)) fail('executionProfile.options', 'Expected options object'); if (Object.keys(e.options).some(key => /\{\{|\}\}/.test(key))) fail('executionProfile.options', 'Substitution is not allowed in field names'); if (e.parameters !== undefined) {
-        if (!e.parameters || typeof e.parameters !== 'object' || Array.isArray(e.parameters)) fail('executionProfile.parameters','Expected parameter maps');
+      if (f.executionProfile) { const ef = df + '.executionProfile'; const e = object(f.executionProfile, ['service', 'options', 'parameters'], ['service', 'options'], ef); text(e.service, ef + '.service', 200, 1); if (!e.options || typeof e.options !== 'object' || Array.isArray(e.options)) fail(ef + '.options', 'Expected options object'); if (Object.keys(e.options).some(key => /\{\{|\}\}/.test(key))) fail(ef + '.options', 'Substitution is not allowed in field names'); if (e.parameters !== undefined) {
+        if (!e.parameters || typeof e.parameters !== 'object' || Array.isArray(e.parameters)) fail(ef + '.parameters','Expected parameter maps');
         for (const [key,map] of Object.entries(e.parameters)) {
           if (/\{\{|\}\}/.test(key) || !map || typeof map !== 'object' || Array.isArray(map)
-            || Object.keys(map).some(name=>/\{\{|\}\}/.test(name))) fail('executionProfile.parameters','Expected fixed parameter names and maps');
+            || Object.keys(map).some(name=>/\{\{|\}\}/.test(name))) fail(ef + '.parameters','Expected fixed parameter names and maps');
         }
       } }
     }
-  }
-  for (const g of d.humanGates) {
-    object(g, ['key', 'title', 'phase', 'decisionPrompt', 'decider', 'arms'], ['key', 'title', 'decisionPrompt', 'decider', 'arms'], 'humanGates'); key(g, 'humanGates'); tasks.add(g.key); text(g.title, 'humanGates.title', 500, 1); text(g.decisionPrompt, 'humanGates.decisionPrompt'); text(g.decider, 'humanGates.decider', 68);
-    const arms = list(g.arms, 'humanGates.arms', limits.arms); if (!arms.length) fail('humanGates.arms', 'At least one arm required'); const armKeys = new Set<string>();
-    for (const arm of arms) { object(arm, ['key', 'label', 'tasks'], ['key', 'label', 'tasks'], 'arm'); slug(arm.key, 'arm.key'); if (armKeys.has(arm.key)) fail('arm.key', 'Duplicate arm key'); armKeys.add(arm.key); text(arm.label, 'arm.label', 500, 1); strings(arm.tasks, 'arm.tasks', limits.tasks); }
-  }
+  });
+  d.humanGates.forEach((g, i) => {
+    const gf = `humanGates.${i}`;
+    object(g, ['key', 'title', 'phase', 'decisionPrompt', 'decider', 'arms'], ['key', 'title', 'decisionPrompt', 'decider', 'arms'], gf); key(g, gf); tasks.add(g.key); text(g.title, gf + '.title', 500, 1); text(g.decisionPrompt, gf + '.decisionPrompt'); text(g.decider, gf + '.decider', 68);
+    const arms = list(g.arms, gf + '.arms', limits.arms); if (!arms.length) fail(gf + '.arms', 'At least one arm required'); const armKeys = new Set<string>();
+    arms.forEach((arm, j) => { const af = `${gf}.arms.${j}`; object(arm, ['key', 'label', 'tasks'], ['key', 'label', 'tasks'], af); slug(arm.key, af + '.key'); if (armKeys.has(arm.key)) fail(af + '.key', 'Duplicate arm key'); armKeys.add(arm.key); text(arm.label, af + '.label', 500, 1); strings(arm.tasks, af + '.tasks', limits.tasks); });
+  });
   if (tasks.size > limits.tasks) fail('tasks', `Expanded task count exceeds ${limits.tasks}`);
-  for (const t of [...d.tasks, ...d.humanGates]) if (t.phase != null && !phases.has(t.phase) && !(target.mode === 'existing-project' && /^\{\{[a-z][a-z0-9_]*\}\}$/.test(t.phase))) fail('phase', 'Unknown phase key');
-  for (const r of d.reports) { object(r, ['key', 'title', 'summary', 'content', 'tasks', 'tags'], ['key', 'title', 'content', 'tasks'], 'reports'); key(r, 'reports'); text(r.title, 'reports.title', 500, 1); optionalText(r, ['summary'], 'reports', 500); text(r.content, 'reports.content', 65536); strings(r.tasks, 'reports.tasks', limits.tasks); for (const t of r.tasks) if (!tasks.has(t)) fail('reports.tasks', 'Unknown task key'); if (r.tags) strings(r.tags, 'reports.tags'); }
+  d.tasks.forEach((t, i) => { if (t.phase != null && !phases.has(t.phase) && !(target.mode === 'existing-project' && /^\{\{[a-z][a-z0-9_]*\}\}$/.test(t.phase))) fail(`tasks.${i}.phase`, 'Unknown phase key'); });
+  d.humanGates.forEach((g, i) => { if (g.phase != null && !phases.has(g.phase) && !(target.mode === 'existing-project' && /^\{\{[a-z][a-z0-9_]*\}\}$/.test(g.phase))) fail(`humanGates.${i}.phase`, 'Unknown phase key'); });
+  d.reports.forEach((r, i) => { const rf = `reports.${i}`; object(r, ['key', 'title', 'summary', 'content', 'tasks', 'tags'], ['key', 'title', 'content', 'tasks'], rf); key(r, rf); text(r.title, rf + '.title', 500, 1); optionalText(r, ['summary'], rf, 500); text(r.content, rf + '.content', 65536); strings(r.tasks, rf + '.tasks', limits.tasks); r.tasks.forEach((t: string, j: number) => { if (!tasks.has(t)) fail(`${rf}.tasks.${j}`, 'Unknown task key'); }); if (r.tags) strings(r.tags, rf + '.tags'); });
   const references = new Set<string>();
-  for (const r of d.references) { object(r, ['kind', 'name', 'service', 'minVersion', 'descriptorSha256', 'pluginVersion', 'tool', 'requirement', 'usedBy', 'purpose'], ['kind', 'name', 'requirement'], 'references'); if (!(typeof r.kind === 'string' && /^plugin:[a-z0-9][a-z0-9._-]{1,63}:[a-z0-9][a-z0-9_-]{1,63}$/.test(r.kind))) choice(r.kind, ['skill', 'personality', 'service', 'tool', 'plugin', 'principal', 'report', 'task', 'phase', 'project'], 'references.kind');
-    if (r.descriptorSha256 !== undefined && (typeof r.descriptorSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(r.descriptorSha256))) fail('references.descriptorSha256','Expected a descriptor digest');
-    if (r.kind.startsWith('plugin:') && (!r.service || !r.tool || typeof r.pluginVersion !== 'string')) fail('references','Plugin functions require the registry Service, tool and version');
- text(r.name, 'references.name', 200, 1); const refKey = `${r.kind}:${r.service || ''}:${r.name}`; if (references.has(refKey)) fail('references', 'Duplicate reference'); references.add(refKey); choice(r.requirement, ['required', 'optional'], 'references.requirement'); optionalText(r, ['purpose', 'service'], 'references'); if (r.kind === 'tool' && !r.service) fail('references.service', 'Tool references require a service name'); if (r.minVersion != null) { if (r.kind === 'plugin') { if (typeof r.minVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(r.minVersion)) fail('references.minVersion', 'Expected semantic version'); } else integer(r.minVersion, 'references.minVersion', 1, 2147483647); } if (r.usedBy) { strings(r.usedBy, 'references.usedBy', limits.tasks); if (r.usedBy.some((k: string) => !tasks.has(k))) fail('references.usedBy', 'Unknown task key'); } }
-  for (const t of d.tasks) for (const ref of t.references || []) if (!d.references.some(r => r.name === ref)) fail('tasks.references', 'Undeclared reference');
-  for (const edge of d.dependencies) { object(edge, ['task', 'dependsOn'], ['task', 'dependsOn'], 'dependencies'); if (!tasks.has(edge.task) || !tasks.has(edge.dependsOn) || edge.task === edge.dependsOn) fail('dependencies', 'Invalid dependency'); }
-  for (const g of d.humanGates) for (const arm of g.arms) for (const t of arm.tasks) if (!d.tasks.some(row => row.key === t)) fail('humanGates.arms.tasks', 'Unknown arm task');
+  d.references.forEach((r, i) => { const rf = `references.${i}`; object(r, ['kind', 'name', 'service', 'minVersion', 'descriptorSha256', 'pluginVersion', 'tool', 'requirement', 'usedBy', 'purpose'], ['kind', 'name', 'requirement'], rf); if (!(typeof r.kind === 'string' && /^plugin:[a-z0-9][a-z0-9._-]{1,63}:[a-z0-9][a-z0-9_-]{1,63}$/.test(r.kind))) choice(r.kind, ['skill', 'personality', 'service', 'tool', 'plugin', 'principal', 'report', 'task', 'phase', 'project'], rf + '.kind');
+    if (r.descriptorSha256 !== undefined && (typeof r.descriptorSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(r.descriptorSha256))) fail(rf + '.descriptorSha256','Expected a descriptor digest');
+    if (r.kind.startsWith('plugin:') && (!r.service || !r.tool || typeof r.pluginVersion !== 'string')) fail(rf,'Plugin functions require the registry Service, tool and version');
+    text(r.name, rf + '.name', 200, 1); const refKey = `${r.kind}:${r.service || ''}:${r.name}`; if (references.has(refKey)) fail(rf, 'Duplicate reference'); references.add(refKey); choice(r.requirement, ['required', 'optional'], rf + '.requirement'); optionalText(r, ['purpose', 'service'], rf); if (r.kind === 'tool' && !r.service) fail(rf + '.service', 'Tool references require a service name'); if (r.minVersion != null) { if (r.kind === 'plugin') { if (typeof r.minVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(r.minVersion)) fail(rf + '.minVersion', 'Expected semantic version'); } else integer(r.minVersion, rf + '.minVersion', 1, 2147483647); } if (r.usedBy) { strings(r.usedBy, rf + '.usedBy', limits.tasks); r.usedBy.forEach((k: string, j: number) => { if (!tasks.has(k)) fail(`${rf}.usedBy.${j}`, 'Unknown task key'); }); } });
+  d.tasks.forEach((t, i) => (t.references || []).forEach((ref: string, j: number) => { if (!d.references.some(r => r.name === ref)) fail(`tasks.${i}.references.${j}`, 'Undeclared reference'); }));
+  d.dependencies.forEach((edge, i) => { const df = `dependencies.${i}`; object(edge, ['task', 'dependsOn'], ['task', 'dependsOn'], df); if (!tasks.has(edge.task) || !tasks.has(edge.dependsOn) || edge.task === edge.dependsOn) fail(df, 'Invalid dependency'); });
+  d.humanGates.forEach((g, i) => g.arms.forEach((arm: RecordValue, j: number) => arm.tasks.forEach((t: string, k: number) => { if (!d.tasks.some(row => row.key === t)) fail(`humanGates.${i}.arms.${j}.tasks.${k}`, 'Unknown arm task'); })));
   const edges = expandedDependencies(d); if (edges.length > limits.dependencies) fail('dependencies', `Expanded dependency count exceeds ${limits.dependencies}`);
   const visiting = new Set<string>(), visited = new Set<string>();
   const visit = (id: string) => { if (visiting.has(id)) fail('dependencies', 'Dependency cycle'); if (visited.has(id)) return; visiting.add(id); for (const e of edges) if (e.task === id) visit(e.dependsOn); visiting.delete(id); visited.add(id); };
@@ -314,6 +318,30 @@ export function validateBlueprintDocument(input: unknown, configuration: Bluepri
   });
   return JSON.parse(stableBlueprintJson(d));
 }
+
+export type BlueprintValidationResult =
+  | { valid: true }
+  | { valid: false; error: { code: string; field: string; message: string } };
+
+/** Validate a portable Blueprint document and return a non-throwing result envelope. */
+export function validateBlueprintDocumentOutcome(
+  input: unknown,
+  configuration: BlueprintBodyConfiguration,
+): BlueprintValidationResult {
+  try {
+    validateBlueprintDocument(input, configuration);
+    return { valid: true };
+  } catch (error) {
+    if (error instanceof BlueprintError) {
+      return {
+        valid: false,
+        error: { code: error.code, field: error.field ?? 'document', message: error.message },
+      };
+    }
+    throw error;
+  }
+}
+
 function validateValue(p: RecordValue, value: unknown): void {
   const c = p.constraints || {}; const bad = () => { throw new BlueprintError(422, 'PARAMETER_VALUE_REFUSED', 'Parameter value refused', p.key); };
   if (p.type === 'integer') { if (!Number.isSafeInteger(value) || c.min != null && (value as number) < c.min || c.max != null && (value as number) > c.max) bad(); }

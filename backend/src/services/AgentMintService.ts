@@ -42,19 +42,15 @@ import { principalService } from './PrincipalService';
 import { delegationService } from './DelegationService';
 import { accessProfileService, type ProfileRule } from './AccessProfileService';
 import { authorizationRepository } from './AuthorizationRepository';
-import {
-  ADMINISTRATOR_ROLES, AUTHORIZATION_ACTIONS, grantAllows,
-  type AuthorizationAction, type AuthorizationActor,
-} from './AuthorizationService';
+import { ADMINISTRATOR_ROLES, type AuthorizationActor } from './AuthorizationService';
 import type { ChainLink } from './DelegationService';
-import { GRANT_VERBS, type GrantVerb } from './GrantService';
 import { isMintableScope } from '../utils/scopeMap';
-import { scopesForRole } from '../utils/identityScopes';
 import { accessVehicleService, AssignmentAccessError, type TaskGrantRole } from './AccessVehicleService';
 import {
-  rulesCovered, scopesWithin, sourcesFromEffectiveAccess, sourcesFromRules,
-  type AuthoritySource,
+  actionsConferredBy, rulesCovered, scopesWithin, sourcesFromEffectiveAccess, sourcesFromRules,
+  withImpliedVerbs,
 } from '../utils/authorityContainment';
+export { actionsConferredBy };
 
 export const AGENT_CREDENTIAL_DEFAULT_MAX_AGE_HOURS = 24;
 
@@ -86,26 +82,7 @@ type Queryable = { query: (text: string, params?: any[]) => Promise<{ rows: any[
  * let its Agent do: `write` confers read, write, claim, finish and release;
  * `admin` confers every action.
  */
-export function actionsConferredBy(verbs: readonly GrantVerb[]): AuthorizationAction[] {
-  return AUTHORIZATION_ACTIONS.filter((action) => verbs.some((verb) => grantAllows(verb, action)));
-}
-
-/**
- * Verb implication for the ALGEBRA arm of the ceiling (selector forms the live
- * predicate cannot decide object by object): a held source verb covers a
- * requested verb when every action the requested verb confers is conferred by
- * a held one. Derived from `grantAllows`, so `write` covers `read` and `admin`
- * covers every verb exactly as the evaluator reads them, with no table to keep
- * in step. The shared containment algebra is untouched: Warrant ceilings,
- * approval edit-down and assignment non-escalation keep their own semantics.
- */
-function withImpliedVerbs(sources: AuthoritySource[]): AuthoritySource[] {
-  return sources.map((source) => ({
-    ...source,
-    verbs: GRANT_VERBS.filter((requested) => actionsConferredBy([requested])
-      .every((action) => source.verbs.some((held) => grantAllows(held, action)))),
-  }));
-}
+// actionsConferredBy and withImpliedVerbs are exported from ../utils/authorityContainment.
 
 /** The id the ceiling probe link carries. It names no principal; its own()
  * is 'parent' on both halves, so its side of the intersection is TRUE and
@@ -256,9 +233,16 @@ export interface MintedAgentPack {
  * request at mint, inside the parent's grants (answer E2). Its edit-time twin,
  * `AGENT_MINT_ONLY_SCOPES` in `AuthorityEditExecutor`, refuses adding it to an
  * Agent credential by any edit (`AGENT_SCOPE_MINT_ONLY`), root included.
+ *
+ * `holds:write` (Budgets design A-n, owner ruling E492, section 3.2) joins the
+ * set: the hold switch is an Account's own hold Connector's act and never an
+ * Agent's, so no Agent mint carries it, explicit request or not. Its edit and
+ * issuance twin is `PrincipalService.assertCredentialPolicy`, which refuses it
+ * on any Agent credential (AGENT_EXCLUDED_SCOPE) and beside any other scope.
  */
 export const AGENT_EXCLUDED_SCOPES: ReadonlySet<string> = new Set([
   'knowledge-contents:read',
+  'holds:write',
 ]);
 
 export function validateRequestedScopes(scopes: unknown): string[] {
@@ -277,7 +261,7 @@ export function validateRequestedScopes(scopes: unknown): string[] {
     }
     if (AGENT_EXCLUDED_SCOPES.has(scope)) {
       // §5.2 rule 4: excluded from Agent-layer mints by default (A21).
-      throw err(422, 'AGENT_EXCLUDED_SCOPE', `${scope}: excluded from Agent-layer mints by default (vocabulary amendment A21)`, 'terminal');
+      throw err(422, 'AGENT_EXCLUDED_SCOPE', `${scope}: excluded from Agent-layer mints by default (vocabulary amendment ${scope === 'holds:write' ? 'A-n of the Budgets design' : 'A21'})`, 'terminal');
     }
     if (!isMintableScope(scope)) {
       throw err(422, 'INVALID_MINT_SCOPES', `'${scope}' is not a mintable scope`, 'terminal');
@@ -387,10 +371,13 @@ export class AgentMintService {
    * Account's role-derived set. Decision-time revalidation (§6.1/T27)
    * consumes this, never the raw stored credential scopes.
    */
-  async currentEffectiveScopes(principalId: string, credentialScopes: string[]): Promise<string[]> {
+  async currentEffectiveScopes(
+    principalId: string,
+    credential: string[] | { scopes?: unknown; narrowedScopes?: unknown; narrowed_scopes?: unknown; metadata?: unknown } | null | undefined,
+  ): Promise<string[]> {
     const chain = await delegationService.resolveChain(principalId);
     const account = chain.links[chain.links.length - 1];
-    return delegationService.effectiveScopes(chain, credentialScopes, scopesForRole(account.role));
+    return delegationService.scopesInForce(chain, credential as any, account.role).scopes;
   }
 
   /** The mint-time ⊆ check, SCOPE half (T2): requested scopes must lie

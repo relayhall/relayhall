@@ -101,15 +101,14 @@ export async function principalVerifierUsability(
       : { usable: false, failedArm: 'scope' };
   }
   const credentials = await queryable.query(
-    `SELECT scopes FROM principal_credentials
+    `SELECT scopes, narrowed_scopes, metadata FROM principal_credentials
       WHERE principal_id = $1 AND revoked_at IS NULL
         AND (expires_at IS NULL OR expires_at > clock_timestamp())
         AND (grace_until IS NULL OR grace_until > clock_timestamp())`,
     [principalId],
   );
   for (const credential of credentials.rows) {
-    const scopes: string[] = Array.isArray(credential.scopes) ? credential.scopes : [];
-    const effective = delegationService.effectiveScopes(chain, scopes, accountScopes);
+    const effective = delegationService.scopesInForce(chain, credential, account.role).scopes;
     if (scopesSatisfy(effective, VERIFIER_REQUIRED_SCOPE)) return { usable: true };
   }
   if (acting.legacyIdentity && scopesSatisfy(scopesForRole(acting.role), VERIFIER_REQUIRED_SCOPE)) {

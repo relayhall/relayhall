@@ -33,47 +33,28 @@ export interface WarrantSuggestion {
   holderHandle: string | null;
 }
 
-interface Props {
+export interface AccessVehiclePickerProps {
   /** The Phase the task is being created in, if any. */
   phaseId: string | null;
   /** Whether an execution assignment is actually being made. */
   assigned: boolean;
   value: string | null;
   onChange: (warrantId: string | null) => void;
+  /** Props-only mode (BP-FORM): when provided, zero network fetches run here. */
+  suggestions?: WarrantSuggestion[];
+  loading?: boolean;
+  unavailable?: boolean;
 }
 
-export default function AccessVehiclePicker({ phaseId, assigned, value, onChange }: Props) {
-  const [suggestions, setSuggestions] = useState<WarrantSuggestion[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [unavailable, setUnavailable] = useState(false);
-
-  useEffect(() => {
-    if (!assigned || !phaseId) {
-      setSuggestions([]);
-      setUnavailable(false);
-      return;
-    }
-    let live = true;
-    setLoading(true);
-    setUnavailable(false);
-    authenticatedFetch(`${API_BASE}/warrants/suggestions?phaseId=${encodeURIComponent(phaseId)}`)
-      .then((response) => (response.ok ? response.json() : Promise.reject(new Error('unavailable'))))
-      .then((data) => {
-        if (!live) return;
-        setSuggestions(Array.isArray(data?.suggestions) ? data.suggestions : []);
-      })
-      .catch(() => {
-        if (!live) return;
-        // The suggestion is an affordance, not a gate: a session that cannot
-        // read the warrant plane still creates the task and rides the
-        // auto-grant fallback.
-        setSuggestions([]);
-        setUnavailable(true);
-      })
-      .finally(() => { if (live) setLoading(false); });
-    return () => { live = false; };
-  }, [assigned, phaseId]);
-
+export function AccessVehiclePickerView({
+  phaseId,
+  assigned,
+  value,
+  onChange,
+  suggestions = [],
+  loading = false,
+  unavailable = false,
+}: AccessVehiclePickerProps) {
   // Never leave a stale choice pointing at a warrant that is no longer on
   // offer — the server would refuse it, and silently is the wrong way to
   // find that out.
@@ -127,4 +108,56 @@ export default function AccessVehiclePicker({ phaseId, assigned, value, onChange
       )}
     </div>
   );
+}
+
+function ConnectedAccessVehiclePicker({ phaseId, assigned, value, onChange }: AccessVehiclePickerProps) {
+  const [suggestions, setSuggestions] = useState<WarrantSuggestion[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [unavailable, setUnavailable] = useState(false);
+
+  useEffect(() => {
+    if (!assigned || !phaseId) {
+      setSuggestions([]);
+      setUnavailable(false);
+      return;
+    }
+    let live = true;
+    setLoading(true);
+    setUnavailable(false);
+    authenticatedFetch(`${API_BASE}/warrants/suggestions?phaseId=${encodeURIComponent(phaseId)}`)
+      .then((response) => (response.ok ? response.json() : Promise.reject(new Error('unavailable'))))
+      .then((data) => {
+        if (!live) return;
+        setSuggestions(Array.isArray(data?.suggestions) ? data.suggestions : []);
+      })
+      .catch(() => {
+        if (!live) return;
+        // The suggestion is an affordance, not a gate: a session that cannot
+        // read the warrant plane still creates the task and rides the
+        // auto-grant fallback.
+        setSuggestions([]);
+        setUnavailable(true);
+      })
+      .finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+  }, [assigned, phaseId]);
+
+  return (
+    <AccessVehiclePickerView
+      phaseId={phaseId}
+      assigned={assigned}
+      value={value}
+      onChange={onChange}
+      suggestions={suggestions}
+      loading={loading}
+      unavailable={unavailable}
+    />
+  );
+}
+
+export default function AccessVehiclePicker(props: AccessVehiclePickerProps) {
+  if (props.suggestions !== undefined) {
+    return <AccessVehiclePickerView {...props} />;
+  }
+  return <ConnectedAccessVehiclePicker {...props} />;
 }

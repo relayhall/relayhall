@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import { pool as defaultPool } from '../db/connection';
 import { feedEventService, feedActorFields } from './FeedEventService';
 import { syncTaskReadiness } from '../utils/taskReadiness';
+import { withPgAdvisoryLock } from '../db/migrate';
 
 export type LeaseHarness = 'hermes' | 'openclaw';
 
@@ -390,12 +391,19 @@ export class TaskOrchestrationService {
   }
 
   async expireActiveLeases(): Promise<number> {
-    const result = await this.pool.query(
-      `UPDATE task_execution_leases
-          SET status = 'expired', released_at = NOW()
-        WHERE status = 'active' AND expires_at <= NOW()`,
+    const locked = await withPgAdvisoryLock(
+      'relayhall.sweeper.expireActiveLeases',
+      async (client) => {
+        const result = await client.query(
+          `UPDATE task_execution_leases
+              SET status = 'expired', released_at = NOW()
+            WHERE status = 'active' AND expires_at <= NOW()`,
+        );
+        return result.rowCount || 0;
+      },
+      this.pool,
     );
-    return result.rowCount || 0;
+    return locked.acquired ? locked.result : 0;
   }
 
   private async expireLeases(client: PoolClient): Promise<void> {

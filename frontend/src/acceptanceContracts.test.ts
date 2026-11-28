@@ -6,6 +6,7 @@ import indexHtml from '../index.html?raw';
 import sidebarSource from './components/Sidebar.tsx?raw';
 import taskColumnSource from './components/tasks/TaskColumn.tsx?raw';
 import createTaskSource from './pages/TaskCreatePage.tsx?raw';
+import taskFormSource from './components/tasks/TaskForm.tsx?raw';
 import personalitiesSource from './pages/PersonalitiesPage.tsx?raw';
 import personalityDetailSource from './pages/PersonalityDetailPage.tsx?raw';
 import principalsSource from './pages/PrincipalsPage.tsx?raw';
@@ -63,7 +64,9 @@ import subtaskListSource from './components/tasks/SubtaskList.tsx?raw';
 import statusSelectSource from './components/tasks/SubtaskStatusSelect.tsx?raw';
 import taskDetailPageSource from './pages/TaskDetailPage.tsx?raw';
 import taskCardSource from './components/tasks/TaskCard.tsx?raw';
-import projectDetailSource from './components/projects/ProjectDetailModal.tsx?raw';
+import projectDetailSource from './components/projects/ProjectDetailView.tsx?raw';
+import projectTaskListSource from './components/projects/ProjectTaskList.tsx?raw';
+import phaseDetailPageSource from './pages/PhaseDetailPage.tsx?raw';
 import lifecycleRequestSource from './utils/subtaskLifecycle.ts?raw';
 import appSource from './App.tsx?raw';
 
@@ -281,6 +284,29 @@ describe('clean-install owner acceptance contracts', () => {
     expect(nginxDirectives).toMatch(/location \/dashboard\/ \{[\s\S]*?try_files \$uri \$uri\/ \/dashboard\/index\.html;/);
   });
 
+  // Card 5f1e5cdb, slice ADM-S1 (design section 4, "Cold loads"): the
+  // Administration shell's root path is the third guessable root path, given
+  // the same pair as /settings and nothing more. Still NOT A ROUTE CENSUS.
+  it('cold-loads the root Administration prefix through the secured dashboard SPA', () => {
+    const bare = nginxDirectives.match(/location = \/admin \{([\s\S]*?)\n    \}/)?.[1] ?? '';
+    const children = nginxDirectives.match(/location \/admin\/ \{([\s\S]*?)\n    \}/)?.[1] ?? '';
+    expect(bare, 'no exact /admin location').not.toBe('');
+    expect(children, 'no /admin/ prefix location').not.toBe('');
+    const settingsBare = nginxDirectives.match(/location = \/settings \{([\s\S]*?)\n    \}/)?.[1] ?? '';
+    const settingsChildren = nginxDirectives.match(/location \/settings\/ \{([\s\S]*?)\n    \}/)?.[1] ?? '';
+    // A copy of the /settings pair, directive for directive: same redirect,
+    // same headers, so the two root paths cannot drift apart.
+    expect(bare).toBe(settingsBare);
+    expect(children).toBe(settingsChildren);
+    for (const [name, block] of [['/admin', bare], ['/admin/', children]] as const) {
+      expect(block, `${name} emits an absolute redirect`).toContain('absolute_redirect off;');
+      expect(block, `${name} does not preserve the request URI`).toContain('return 302 /dashboard$request_uri;');
+      expect(block.match(/^\s*return\s/gm)?.length, `${name} has more than one return`).toBe(1);
+    }
+    expect(nginxDirectives).not.toMatch(/location\s+~\*?\s+[^\n]*admin/);
+    expect(appSource).toContain('<Route path="/admin" element={<AdminShell />}>');
+  });
+
   it('keeps a 44px hamburger target clear of About content at phone and tablet widths', () => {
     const hamburgerRule = sidebarCss.match(/\.sidebar-hamburger\s*\{([\s\S]*?)\}/)?.[1] ?? '';
     expect(hamburgerRule, 'sidebar hamburger rule missing').not.toBe('');
@@ -386,7 +412,7 @@ describe('clean-install owner acceptance contracts', () => {
     // Re-pinned 2026-08-09 (owner ruling): the repository sync was removed.
     // Personalities are board-native — the page must offer creation and must
     // NOT offer any repository import.
-    expect(createTaskSource).toContain('Personality (optional)');
+    expect(taskFormSource).toContain('Personality (optional)');
     expect(personalitiesSource).toContain('<h1>Personalities</h1>');
     expect(personalitiesSource).toContain('New personality');
     expect(personalitiesSource).not.toContain('Import repository');
@@ -465,14 +491,15 @@ describe('clean-install owner acceptance contracts', () => {
     expect(subtaskListSource).toContain('Review note:');
     expect(subtaskListSource).toContain('Stuck reason:');
     expect(createTaskSource).not.toContain('<SubtaskStatusSelect');
-    expect(createTaskSource).toContain("status: 'empty' as const");
+    expect(taskFormSource).not.toContain('<SubtaskStatusSelect');
+    expect(taskFormSource).toContain("status: 'empty'");
     expect(taskDetailPageSource).toContain('<SubtaskList');
     expect(taskDetailPageSource).toContain('/subtasks/by-id/${encodeURIComponent(subtaskId)}/status');
     expect(tasksPageSource).toContain('buildSubtaskLifecycleRequest');
     for (const endpoint of ['/approve', '/reject', '/skip', '/status']) {
       expect(lifecycleRequestSource).toContain(endpoint);
     }
-    for (const source of [createTaskSource, taskDetailPageSource, subtaskListSource]) {
+    for (const source of [createTaskSource, taskFormSource, taskDetailPageSource, subtaskListSource]) {
       expect(source).not.toMatch(/tri-state|click to cycle/i);
     }
     expect(tasksPageSource).not.toContain("target.status === 'review' ? 'stuck'");
@@ -481,7 +508,9 @@ describe('clean-install owner acceptance contracts', () => {
     // only — every task surface gates them on the absence of a connector
     // profile, and connector saves clear the board-native fields so a task
     // never carries two execution sources of truth.
-    expect(createTaskSource).toContain("!executionProfile?.serviceId && (");
+    expect(createTaskSource).toContain("<TaskForm");
+    expect(taskFormSource).toContain("!hasConnector && (");
+    expect(taskFormSource).toContain("value.executionProfile?.serviceId");
     expect(createTaskSource).toContain("executionProfile?.serviceId ? undefined : (model || undefined)");
     expect(taskDetailPageSource).toContain('<ExecutionProfileEditor');
     expect(taskDetailPageSource).toContain('legacyExecutionProfile');
@@ -498,7 +527,13 @@ describe('clean-install owner acceptance contracts', () => {
     expect(taskCardSource).not.toContain('TaskDetailModal');
     expect(taskCardSource).toContain('navigate(`/tasks/${task.id}`)');
     expect(projectDetailSource).not.toContain('TaskDetailModal');
-    expect(projectDetailSource).toContain('navigate(`/tasks/${task.id}`)');
+    // The Project Work view and each Phase's page (E797) draw their Task rows
+    // with the one shared list, whose row opener is the canonical page.
+    expect(projectTaskListSource).not.toContain('TaskDetailModal');
+    expect(projectTaskListSource).toContain('navigate(`/tasks/${task.id}`)');
+    expect(projectDetailSource).toContain('<ProjectTaskList');
+    expect(phaseDetailPageSource).not.toContain('TaskDetailModal');
+    expect(phaseDetailPageSource).toContain('<ProjectTaskList');
     expect(createTaskSource).toContain("import './TaskCreatePage.css'");
     expect(createTaskSource).not.toContain('EditTaskModal.css');
   });

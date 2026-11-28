@@ -44,6 +44,9 @@ from urllib.parse import unquote, urlparse
 ROOT = Path(__file__).resolve().parents[1]
 SUITE = 'src/__tests__/mintCeilingParityLive.test.ts'
 MINT = 'backend/src/services/AgentMintService.ts'
+# The verb implication (actionsConferredBy, withImpliedVerbs) moved out of the
+# mint service into the shared containment helper it imports.
+CONTAINMENT = 'backend/src/utils/authorityContainment.ts'
 APPROVAL = 'backend/src/services/ApprovalService.ts'
 
 PARITY = 'the filing verdict equals the live verdict in EVERY cell: never wider, never narrower'
@@ -67,7 +70,7 @@ ALGEBRA_REFUSALS = {ALG_EXACT_ALL, ALG_EXACT_EXCEPT, ALG_WILDCARD_ADMIN, ALG_PRO
 
 # (name, file, anchor, replacement, the exact set of tests that must fail)
 CONTROLS = [
-    ('wider: a write rule is asked only about read', MINT,
+    ('wider: a write rule is asked only about read', CONTAINMENT,
      'return AUTHORIZATION_ACTIONS.filter((action) => verbs.some((verb) => grantAllows(verb, action)));',
      'return AUTHORIZATION_ACTIONS.filter((action) => verbs.some((verb) => grantAllows(verb, action))).slice(0, 1);',
      # The same mapping feeds the algebra arm's verb implication: `admin` then
@@ -81,7 +84,7 @@ CONTROLS = [
      '        ...chain.map((link) => ({',
      '        ...chain.filter((link) => !link.parentPrincipalId).map((link) => ({',
      {PARITY}),
-    ('wider (M1): every algebra source holds every verb', MINT,
+    ('wider (M1): every algebra source holds every verb', CONTAINMENT,
      '      .every((action) => source.verbs.some((held) => grantAllows(held, action)))),',
      '      .every((action) => source.verbs.length > 0 || source.verbs.some((held) => grantAllows(held, action)))),',
      {ALG_WILDCARD_ADMIN, ALG_PROFILE_USE}),

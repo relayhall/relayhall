@@ -1,0 +1,1155 @@
+{
+  "contract": "lifecycle-state-digest-v1",
+  "description": "Shared state-digest contract between the core knowledge lifecycle exporter (backend/src/services/KnowledgeLifecycleExporter.ts) and the offline host command (scripts/lifecycle-state-digest.py). Every `valid` case must produce the exact `expectedDescriptorContentHash`, `expectedCanonicalStateJson` and `expectedDigest` in both implementations, every `sensitivity` mutation must produce a distinct digest matching `expectedDigest`, and every `invalid` case must be rejected fail-closed by both.",
+  "digestPattern": "^sha256:[0-9a-f]{64}$",
+  "minAcceptedStates": 1,
+  "maxAcceptedStates": 2,
+  "ownerPlaneFields": [
+    "knowledgeQueryEndpoint",
+    "knowledgeGetEndpoint",
+    "knowledgeWriteEndpoint",
+    "knowledgeCoreCredentialRef",
+    "knowledgeClaimsMode",
+    "knowledgeSubjectMode",
+    "knowledgeRelevantGroups",
+    "knowledgeAllowedNetworks"
+  ],
+  "canonicalStateKeys": [
+    "descriptorContentHash",
+    "ownerPlane",
+    "serviceId"
+  ],
+  "valid": [
+    {
+      "name": "v1 compartment source with omitted optional owner-plane keys",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      },
+      "expectedDescriptorContentHash": "31247e9c9c42eb0dece8343a04ab4f270ea2dbd088657c61cc0f744503cee502",
+      "expectedCanonicalStateJson": "{\"descriptorContentHash\":\"31247e9c9c42eb0dece8343a04ab4f270ea2dbd088657c61cc0f744503cee502\",\"ownerPlane\":{\"knowledgeAllowedNetworks\":null,\"knowledgeClaimsMode\":\"asserted\",\"knowledgeCoreCredentialRef\":\"knowledge-source/handbook\",\"knowledgeGetEndpoint\":null,\"knowledgeQueryEndpoint\":\"https://source.example.org/knowledge/search\",\"knowledgeRelevantGroups\":null,\"knowledgeSubjectMode\":\"pairwise\",\"knowledgeWriteEndpoint\":null},\"serviceId\":\"11111111-2222-4333-8444-555555555555\"}",
+      "expectedDigest": "sha256:801dd60279eee922f2e8008e266b4efdb6a1b6e8156669e1fb11fb8b224a1dca"
+    },
+    {
+      "name": "v2 dynamic-opaque source with write, document, notes and erasure",
+      "serviceId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "protocol_version": 2,
+          "compartment_mode": "dynamic-opaque",
+          "classes": [
+            {
+              "key": "notes",
+              "label": "Shared notes",
+              "content": "docs"
+            },
+            {
+              "key": "codebase",
+              "content": "code"
+            }
+          ],
+          "categories": [
+            "knowledge:note",
+            "knowledge:document",
+            "knowledge:archive"
+          ],
+          "archiveCategories": [
+            "knowledge:archive"
+          ],
+          "write": {
+            "protocol_version": 1,
+            "kinds": [
+              "note",
+              "document"
+            ],
+            "door_revision": 2,
+            "document": {
+              "maxBytes": 4194304,
+              "mediaTypes": [
+                "application/pdf",
+                "text/markdown"
+              ],
+              "digestion": {
+                "ocr": true,
+                "captions": false,
+                "layout": "docling"
+              }
+            }
+          },
+          "notes": {
+            "edges": true,
+            "protocol_version": 1,
+            "neighbourhood": true,
+            "backlinks": true
+          },
+          "erasure": {
+            "protocol_version": 1,
+            "kinds": [
+              "note",
+              "document"
+            ]
+          }
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/search",
+        "knowledgeGetEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/get",
+        "knowledgeWriteEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/write",
+        "knowledgeCoreCredentialRef": "knowledge-source/default-store",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise",
+        "knowledgeRelevantGroups": [
+          "22222222-3333-4444-8555-666666666666",
+          "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+        ],
+        "knowledgeAllowedNetworks": [
+          "198.51.100.0/24",
+          "203.0.113.0/24"
+        ]
+      },
+      "expectedDescriptorContentHash": "3037a643ac97697dfe21903f2bd16c389ac2caa95fb0126519573b5233d78a83",
+      "expectedCanonicalStateJson": "{\"descriptorContentHash\":\"3037a643ac97697dfe21903f2bd16c389ac2caa95fb0126519573b5233d78a83\",\"ownerPlane\":{\"knowledgeAllowedNetworks\":[\"198.51.100.0/24\",\"203.0.113.0/24\"],\"knowledgeClaimsMode\":\"asserted\",\"knowledgeCoreCredentialRef\":\"knowledge-source/default-store\",\"knowledgeGetEndpoint\":\"https://knowledge-gateway.example.org:8443/knowledge/get\",\"knowledgeQueryEndpoint\":\"https://knowledge-gateway.example.org:8443/knowledge/search\",\"knowledgeRelevantGroups\":[\"22222222-3333-4444-8555-666666666666\",\"77777777-8888-4999-8aaa-bbbbbbbbbbbb\"],\"knowledgeSubjectMode\":\"pairwise\",\"knowledgeWriteEndpoint\":\"https://knowledge-gateway.example.org:8443/knowledge/write\"},\"serviceId\":\"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\"}",
+      "expectedDigest": "sha256:c24358c841fff1faf836d64bc7f89a666719e6595bdc412cf85cb491f53f3564"
+    },
+    {
+      "name": "v2 source equivalent key order, uppercase UUIDs and duplicate list entries",
+      "serviceId": "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+      "descriptor": {
+        "knowledgeSource": {
+          "erasure": {
+            "kinds": [
+              "note",
+              "document"
+            ],
+            "protocol_version": 1
+          },
+          "notes": {
+            "neighbourhood": true,
+            "backlinks": true,
+            "edges": true,
+            "protocol_version": 1
+          },
+          "write": {
+            "document": {
+              "digestion": {
+                "layout": "docling",
+                "captions": false,
+                "ocr": true
+              },
+              "mediaTypes": [
+                "application/pdf",
+                "text/markdown"
+              ],
+              "maxBytes": 4194304
+            },
+            "door_revision": 2,
+            "kinds": [
+              "note",
+              "document"
+            ],
+            "protocol_version": 1
+          },
+          "archiveCategories": [
+            "knowledge:archive"
+          ],
+          "categories": [
+            "knowledge:note",
+            "knowledge:document",
+            "knowledge:archive"
+          ],
+          "compartments": [],
+          "compartment_mode": "dynamic-opaque",
+          "protocol_version": 2,
+          "classes": [
+            {
+              "content": "docs",
+              "label": "Shared notes",
+              "key": "notes"
+            },
+            {
+              "content": "code",
+              "key": "codebase"
+            }
+          ]
+        },
+        "options": []
+      },
+      "ownerPlane": {
+        "knowledgeAllowedNetworks": [
+          "198.51.100.0/24",
+          "203.0.113.0/24",
+          "198.51.100.0/24"
+        ],
+        "knowledgeRelevantGroups": [
+          "22222222-3333-4444-8555-666666666666",
+          "77777777-8888-4999-8AAA-BBBBBBBBBBBB",
+          "22222222-3333-4444-8555-666666666666"
+        ],
+        "knowledgeSubjectMode": "pairwise",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeCoreCredentialRef": "knowledge-source/default-store",
+        "knowledgeWriteEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/write",
+        "knowledgeGetEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/get",
+        "knowledgeQueryEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/search"
+      },
+      "expectedDescriptorContentHash": "3037a643ac97697dfe21903f2bd16c389ac2caa95fb0126519573b5233d78a83",
+      "expectedCanonicalStateJson": "{\"descriptorContentHash\":\"3037a643ac97697dfe21903f2bd16c389ac2caa95fb0126519573b5233d78a83\",\"ownerPlane\":{\"knowledgeAllowedNetworks\":[\"198.51.100.0/24\",\"203.0.113.0/24\"],\"knowledgeClaimsMode\":\"asserted\",\"knowledgeCoreCredentialRef\":\"knowledge-source/default-store\",\"knowledgeGetEndpoint\":\"https://knowledge-gateway.example.org:8443/knowledge/get\",\"knowledgeQueryEndpoint\":\"https://knowledge-gateway.example.org:8443/knowledge/search\",\"knowledgeRelevantGroups\":[\"22222222-3333-4444-8555-666666666666\",\"77777777-8888-4999-8aaa-bbbbbbbbbbbb\"],\"knowledgeSubjectMode\":\"pairwise\",\"knowledgeWriteEndpoint\":\"https://knowledge-gateway.example.org:8443/knowledge/write\"},\"serviceId\":\"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\"}",
+      "expectedDigest": "sha256:c24358c841fff1faf836d64bc7f89a666719e6595bdc412cf85cb491f53f3564"
+    },
+    {
+      "name": "rich descriptor with float normalisation, UTF-8 text, escapes and explicit nulls",
+      "serviceId": "33333333-4444-4555-8666-777777777777",
+      "descriptor": {
+        "options": [
+          {
+            "key": "model_tier",
+            "type": "enum",
+            "label": "Modèle — αβγ 😀",
+            "help": "Line 1\nLine 2\t\"quoted\"\\slash",
+            "required": true,
+            "default": "balanced",
+            "values": [
+              {
+                "value": "fast",
+                "label": "Fast"
+              },
+              {
+                "value": "balanced",
+                "label": "Balanced"
+              }
+            ],
+            "parameters": [
+              {
+                "key": "temperature",
+                "type": "number",
+                "default": 1.0
+              },
+              {
+                "key": "offset",
+                "type": "number",
+                "default": -0.0
+              },
+              {
+                "key": "upstream_token",
+                "type": "secretReference",
+                "allowedReferences": [
+                  "connector_primary",
+                  "connector_secondary"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "strict_mode",
+            "type": "boolean",
+            "default": false
+          }
+        ],
+        "telemetry": {
+          "tier": "full",
+          "products": [
+            "worker-core",
+            "worker.aux_1"
+          ]
+        },
+        "nativeReview": {
+          "protocolVersion": 1,
+          "sourceProduct": "worker-core"
+        },
+        "nativeExecution": {
+          "protocolVersion": 1,
+          "sourceProduct": "worker.aux_1"
+        },
+        "tools": [
+          {
+            "name": "search_docs",
+            "description": "Search indexed documentation"
+          }
+        ],
+        "discovery": {
+          "optionsEndpoint": "https://source.example.org/discovery/options"
+        },
+        "health": {
+          "endpoint": "https://source.example.org/healthz"
+        },
+        "knowledgeSource": {
+          "protocol_version": 2,
+          "compartment_mode": "dynamic-opaque",
+          "classes": [
+            {
+              "key": "mixed_corpus",
+              "content": "mixed"
+            }
+          ],
+          "categories": [
+            "docs:reference"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeGetEndpoint": null,
+        "knowledgeWriteEndpoint": null,
+        "knowledgeCoreCredentialRef": "knowledge-source/rich-service",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "direct",
+        "knowledgeRelevantGroups": [],
+        "knowledgeAllowedNetworks": []
+      },
+      "expectedDescriptorContentHash": "d863617bf213622c95367086843e088b4f5fc54e7dc52dedb0f0b5631af99be4",
+      "expectedCanonicalStateJson": "{\"descriptorContentHash\":\"d863617bf213622c95367086843e088b4f5fc54e7dc52dedb0f0b5631af99be4\",\"ownerPlane\":{\"knowledgeAllowedNetworks\":[],\"knowledgeClaimsMode\":\"asserted\",\"knowledgeCoreCredentialRef\":\"knowledge-source/rich-service\",\"knowledgeGetEndpoint\":null,\"knowledgeQueryEndpoint\":\"https://source.example.org/knowledge/search\",\"knowledgeRelevantGroups\":[],\"knowledgeSubjectMode\":\"direct\",\"knowledgeWriteEndpoint\":null},\"serviceId\":\"33333333-4444-4555-8666-777777777777\"}",
+      "expectedDigest": "sha256:6e9c5e82bfefb77514c8b58a5be02cd276da1873573ae406587a69f086e8d099"
+    },
+    {
+      "name": "IPv6 endpoint with query string and claimsMode none",
+      "serviceId": "88888888-9999-4aaa-8bbb-cccccccccccc",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "protocol_version": 2,
+          "compartment_mode": "dynamic-opaque",
+          "classes": [
+            {
+              "key": "data_tables",
+              "content": "data"
+            }
+          ],
+          "categories": [
+            "dataset:public"
+          ],
+          "write": {
+            "protocol_version": 1,
+            "kinds": [
+              "note"
+            ]
+          }
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://[2001:db8::1]:8443/knowledge/search?v=2",
+        "knowledgeCoreCredentialRef": "knowledge-source/ipv6-store",
+        "knowledgeClaimsMode": "none",
+        "knowledgeSubjectMode": "pairwise",
+        "knowledgeRelevantGroups": [],
+        "knowledgeAllowedNetworks": [
+          "2001:db8::/32"
+        ]
+      },
+      "expectedDescriptorContentHash": "e733db50d8b173587ee5e681f81fde656e8f2ca9c4d6af4af39860c1fb71b692",
+      "expectedCanonicalStateJson": "{\"descriptorContentHash\":\"e733db50d8b173587ee5e681f81fde656e8f2ca9c4d6af4af39860c1fb71b692\",\"ownerPlane\":{\"knowledgeAllowedNetworks\":[\"2001:db8::/32\"],\"knowledgeClaimsMode\":\"none\",\"knowledgeCoreCredentialRef\":\"knowledge-source/ipv6-store\",\"knowledgeGetEndpoint\":null,\"knowledgeQueryEndpoint\":\"https://[2001:db8::1]:8443/knowledge/search?v=2\",\"knowledgeRelevantGroups\":[],\"knowledgeSubjectMode\":\"pairwise\",\"knowledgeWriteEndpoint\":null},\"serviceId\":\"88888888-9999-4aaa-8bbb-cccccccccccc\"}",
+      "expectedDigest": "sha256:ad33b7f53999e7e47fd82db6d1ee4cc2c57a1666488c7142c7a1a62df01d2662"
+    }
+  ],
+  "sensitivity": [
+    {
+      "name": "serviceId changed",
+      "base": "v2 dynamic-opaque source with write, document, notes and erasure",
+      "serviceId": "ffffffff-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "expectedDigest": "sha256:2f3064a7ca45c9de7b7b5a5598618018b10bc0e56c94e544f26c0463932c162d"
+    },
+    {
+      "name": "descriptor content changed",
+      "base": "v2 dynamic-opaque source with write, document, notes and erasure",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "protocol_version": 2,
+          "compartment_mode": "dynamic-opaque",
+          "classes": [
+            {
+              "key": "notes",
+              "label": "Shared notes",
+              "content": "docs"
+            },
+            {
+              "key": "codebase",
+              "content": "code"
+            }
+          ],
+          "categories": [
+            "knowledge:note",
+            "knowledge:document",
+            "knowledge:archive",
+            "knowledge:playbook"
+          ],
+          "archiveCategories": [
+            "knowledge:archive"
+          ],
+          "write": {
+            "protocol_version": 1,
+            "kinds": [
+              "note",
+              "document"
+            ],
+            "door_revision": 2,
+            "document": {
+              "maxBytes": 4194304,
+              "mediaTypes": [
+                "application/pdf",
+                "text/markdown"
+              ],
+              "digestion": {
+                "ocr": true,
+                "captions": false,
+                "layout": "docling"
+              }
+            }
+          },
+          "notes": {
+            "edges": true,
+            "protocol_version": 1,
+            "neighbourhood": true,
+            "backlinks": true
+          },
+          "erasure": {
+            "protocol_version": 1,
+            "kinds": [
+              "note",
+              "document"
+            ]
+          }
+        }
+      },
+      "expectedDigest": "sha256:89c384a441896bc3db8c3bbf14ebdeb8f46b4251d875afd1ebd634157a7922e0"
+    },
+    {
+      "name": "knowledgeQueryEndpoint changed",
+      "base": "v2 dynamic-opaque source with write, document, notes and erasure",
+      "ownerPlanePatch": {
+        "knowledgeQueryEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/v2/search"
+      },
+      "expectedDigest": "sha256:7e22bbf1e1ee84cc7e7bfc1c00f6a8a40f784e7e857cc33d09af86adb370876e"
+    },
+    {
+      "name": "knowledgeGetEndpoint changed to null",
+      "base": "v2 dynamic-opaque source with write, document, notes and erasure",
+      "ownerPlanePatch": {
+        "knowledgeGetEndpoint": null
+      },
+      "expectedDigest": "sha256:7a30c2b9311f2e1ecf41b29f83e8eaa73886392ce447132ed7527d61eff43483"
+    },
+    {
+      "name": "knowledgeWriteEndpoint changed",
+      "base": "v2 dynamic-opaque source with write, document, notes and erasure",
+      "ownerPlanePatch": {
+        "knowledgeWriteEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/v2/write"
+      },
+      "expectedDigest": "sha256:d15053256e2cad85c72fbc987a9753667d47a7c586ff000e7a4feb368b663fce"
+    },
+    {
+      "name": "knowledgeCoreCredentialRef changed",
+      "base": "v2 dynamic-opaque source with write, document, notes and erasure",
+      "ownerPlanePatch": {
+        "knowledgeCoreCredentialRef": "knowledge-source/other-store"
+      },
+      "expectedDigest": "sha256:a8fc3de7a842cbb14a5f274be89e32166d1b9eb9bf6cfc9e01edb64d971714ff"
+    },
+    {
+      "name": "knowledgeClaimsMode changed",
+      "base": "v2 dynamic-opaque source with write, document, notes and erasure",
+      "ownerPlanePatch": {
+        "knowledgeClaimsMode": "none"
+      },
+      "expectedDigest": "sha256:cabdbd9ff5039fc0e6b54ed0b70a3da8f2c030b502f845edb8be1488941bd40c"
+    },
+    {
+      "name": "knowledgeSubjectMode changed",
+      "base": "v2 dynamic-opaque source with write, document, notes and erasure",
+      "ownerPlanePatch": {
+        "knowledgeSubjectMode": "direct"
+      },
+      "expectedDigest": "sha256:7cacf2aa3d2b4a436cd527c34318eb577c23e91796be1b8897dcfcc93c9a471c"
+    },
+    {
+      "name": "knowledgeRelevantGroups order changed",
+      "base": "v2 dynamic-opaque source with write, document, notes and erasure",
+      "ownerPlanePatch": {
+        "knowledgeRelevantGroups": [
+          "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+          "22222222-3333-4444-8555-666666666666"
+        ]
+      },
+      "expectedDigest": "sha256:7a52563ed7248ce4236d7b2d4cfbbf9ddf3ea348db04c45d2f706bd8b4267d60"
+    },
+    {
+      "name": "knowledgeAllowedNetworks changed",
+      "base": "v2 dynamic-opaque source with write, document, notes and erasure",
+      "ownerPlanePatch": {
+        "knowledgeAllowedNetworks": [
+          "198.51.100.0/24"
+        ]
+      },
+      "expectedDigest": "sha256:ef0505eff0f983ec4ee0b3d9316f128b7441aad9da04ec2cbcca4aa69b662582"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "serviceId is not a UUID",
+      "serviceId": "service-1",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "serviceId carries trailing newline",
+      "serviceId": "11111111-2222-4333-8444-555555555555\n",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "descriptor missing options array",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "descriptor carries unknown top-level key",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        },
+        "unexpected": true
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "descriptor option key carries trailing newline",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [
+          {
+            "key": "opt_one\n",
+            "type": "boolean"
+          }
+        ]
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "descriptor has nested parameters inside parameter",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [
+          {
+            "key": "outer",
+            "type": "string",
+            "parameters": [
+              {
+                "key": "inner",
+                "type": "string",
+                "parameters": [
+                  {
+                    "key": "too_deep",
+                    "type": "boolean"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "descriptor secretReference carries default",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [
+          {
+            "key": "secret_opt",
+            "type": "secretReference",
+            "allowedReferences": [
+              "ref_one"
+            ],
+            "default": "ref_one"
+          }
+        ]
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "descriptor v2 knowledgeSource has non-empty static compartments",
+      "serviceId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "protocol_version": 2,
+          "compartment_mode": "dynamic-opaque",
+          "classes": [
+            {
+              "key": "notes",
+              "content": "docs"
+            }
+          ],
+          "categories": [
+            "knowledge:note"
+          ],
+          "compartments": [
+            "illegal"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/search",
+        "knowledgeGetEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/get",
+        "knowledgeWriteEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/write",
+        "knowledgeCoreCredentialRef": "knowledge-source/default-store",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise",
+        "knowledgeRelevantGroups": [
+          "22222222-3333-4444-8555-666666666666",
+          "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+        ],
+        "knowledgeAllowedNetworks": [
+          "198.51.100.0/24",
+          "203.0.113.0/24"
+        ]
+      }
+    },
+    {
+      "name": "descriptor v2 archiveCategories outside declared categories",
+      "serviceId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "protocol_version": 2,
+          "compartment_mode": "dynamic-opaque",
+          "classes": [
+            {
+              "key": "notes",
+              "content": "docs"
+            }
+          ],
+          "categories": [
+            "knowledge:note"
+          ],
+          "archiveCategories": [
+            "knowledge:other"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/search",
+        "knowledgeGetEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/get",
+        "knowledgeWriteEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/write",
+        "knowledgeCoreCredentialRef": "knowledge-source/default-store",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise",
+        "knowledgeRelevantGroups": [
+          "22222222-3333-4444-8555-666666666666",
+          "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+        ],
+        "knowledgeAllowedNetworks": [
+          "198.51.100.0/24",
+          "203.0.113.0/24"
+        ]
+      }
+    },
+    {
+      "name": "descriptor write document kind missing document block",
+      "serviceId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "protocol_version": 2,
+          "compartment_mode": "dynamic-opaque",
+          "classes": [
+            {
+              "key": "notes",
+              "content": "docs"
+            }
+          ],
+          "categories": [
+            "knowledge:note"
+          ],
+          "write": {
+            "protocol_version": 1,
+            "kinds": [
+              "note",
+              "document"
+            ]
+          }
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/search",
+        "knowledgeGetEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/get",
+        "knowledgeWriteEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/write",
+        "knowledgeCoreCredentialRef": "knowledge-source/default-store",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise",
+        "knowledgeRelevantGroups": [
+          "22222222-3333-4444-8555-666666666666",
+          "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+        ],
+        "knowledgeAllowedNetworks": [
+          "198.51.100.0/24",
+          "203.0.113.0/24"
+        ]
+      }
+    },
+    {
+      "name": "descriptor notes protocol_version is boolean true instead of integer 1",
+      "serviceId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "protocol_version": 2,
+          "compartment_mode": "dynamic-opaque",
+          "classes": [
+            {
+              "key": "notes",
+              "content": "docs"
+            }
+          ],
+          "categories": [
+            "knowledge:note"
+          ],
+          "notes": {
+            "protocol_version": true,
+            "neighbourhood": true
+          }
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/search",
+        "knowledgeGetEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/get",
+        "knowledgeWriteEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/write",
+        "knowledgeCoreCredentialRef": "knowledge-source/default-store",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise",
+        "knowledgeRelevantGroups": [
+          "22222222-3333-4444-8555-666666666666",
+          "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+        ],
+        "knowledgeAllowedNetworks": [
+          "198.51.100.0/24",
+          "203.0.113.0/24"
+        ]
+      }
+    },
+    {
+      "name": "descriptor notes block has no read flags",
+      "serviceId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "protocol_version": 2,
+          "compartment_mode": "dynamic-opaque",
+          "classes": [
+            {
+              "key": "notes",
+              "content": "docs"
+            }
+          ],
+          "categories": [
+            "knowledge:note"
+          ],
+          "notes": {
+            "protocol_version": 1
+          }
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/search",
+        "knowledgeGetEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/get",
+        "knowledgeWriteEndpoint": "https://knowledge-gateway.example.org:8443/knowledge/write",
+        "knowledgeCoreCredentialRef": "knowledge-source/default-store",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise",
+        "knowledgeRelevantGroups": [
+          "22222222-3333-4444-8555-666666666666",
+          "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+        ],
+        "knowledgeAllowedNetworks": [
+          "198.51.100.0/24",
+          "203.0.113.0/24"
+        ]
+      }
+    },
+    {
+      "name": "ownerPlane is an array instead of an object",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": []
+    },
+    {
+      "name": "ownerPlane carries unknown key (misspelled knowledgeQueryEndPoint)",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndPoint": "https://source.example.org/knowledge/search"
+      }
+    },
+    {
+      "name": "ownerPlane query endpoint uses http instead of https",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "http://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "ownerPlane endpoint carries URL credentials",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://user:secret@source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "ownerPlane endpoint carries URL fragment",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search#frag",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "ownerPlane carries invalid knowledgeClaimsMode",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "implicit",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "ownerPlane carries invalid knowledgeSubjectMode",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "global"
+      }
+    },
+    {
+      "name": "ownerPlane carries invalid knowledgeCoreCredentialRef",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "../secret",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "ownerPlane carries non-UUID in knowledgeRelevantGroups",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise",
+        "knowledgeRelevantGroups": [
+          "not-a-uuid"
+        ]
+      }
+    },
+    {
+      "name": "ownerPlane carries whitespace in knowledgeAllowedNetworks",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise",
+        "knowledgeAllowedNetworks": [
+          "198.51.100.0/24 extra"
+        ]
+      }
+    },
+    {
+      "name": "raw descriptor JSON contains duplicate keys",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "rawDescriptorJson": "{\"options\":[],\"options\":[]}",
+      "ownerPlane": {
+        "knowledgeQueryEndpoint": "https://source.example.org/knowledge/search",
+        "knowledgeCoreCredentialRef": "knowledge-source/handbook",
+        "knowledgeClaimsMode": "asserted",
+        "knowledgeSubjectMode": "pairwise"
+      }
+    },
+    {
+      "name": "raw ownerPlane JSON contains duplicate keys",
+      "serviceId": "11111111-2222-4333-8444-555555555555",
+      "descriptor": {
+        "options": [],
+        "knowledgeSource": {
+          "classes": [
+            {
+              "key": "handbook",
+              "label": "Handbook",
+              "content": "docs"
+            }
+          ],
+          "compartments": [
+            "corpus"
+          ]
+        }
+      },
+      "rawOwnerPlaneJson": "{\"knowledgeClaimsMode\":\"asserted\",\"knowledgeClaimsMode\":\"none\"}"
+    }
+  ]
+}

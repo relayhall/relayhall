@@ -10,6 +10,7 @@
  */
 import { dispatchInProcess, type InProcessRequest } from './inProcess';
 import { errorFromRest } from './shape';
+import { BOARD_NO_CHANGE_ANSWERS } from '../services/McpActionLog';
 
 export interface McpCallContext {
   /** The caller's `Authorization` header, forwarded verbatim (§2.1). */
@@ -18,6 +19,47 @@ export interface McpCallContext {
   client?: { name?: string; version?: string };
   /** The tool being executed, for error text and audit correlation. */
   toolName: string;
+  /**
+   * Board writes this ONE call made (card 62fc7bef, task-activity contract
+   * v2): `callBoard` adds one for each 2xx non-GET board request whose body is
+   * not a dry run and whose answer does not say that nothing changed
+   * (`answerChangedNothing`). `tools/call` starts it at zero for every call
+   * and hands the count to the action log; a context without it counts
+   * nothing.
+   */
+  boardWrites?: number;
+}
+
+/**
+ * A request body that asks for a dry run. The four tools that offer one pass
+ * `dryRun` in the body, and the board routes and services behind them test it
+ * for truthiness (`if (input.dryRun)`), so any truthy value is a dry run here
+ * too: a call the board did not write never counts as a write.
+ */
+export function isDryRunBody(body: unknown): boolean {
+  return typeof body === 'object' && body !== null && !Array.isArray(body)
+    && Boolean((body as Record<string, unknown>).dryRun);
+}
+
+function fieldAt(body: unknown, path: ReadonlyArray<string>): unknown {
+  let value: unknown = body;
+  for (const key of path) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+    value = (value as Record<string, unknown>)[key];
+  }
+  return value;
+}
+
+/**
+ * Did this 2xx answer say that nothing changed (card 62fc7bef, round 1 B1)?
+ * Only signals the board already gives: the retry middleware's
+ * `Retry-Replayed: true` (an answer served from its store, so nothing ran),
+ * or one of the body fields routes return for their own no-op
+ * (`BOARD_NO_CHANGE_ANSWERS`). No tool is guessed at.
+ */
+export function answerChangedNothing(result: Pick<BoardResult, 'body' | 'headers'>): boolean {
+  if (String(result.headers['retry-replayed'] ?? '').toLowerCase() === 'true') return true;
+  return BOARD_NO_CHANGE_ANSWERS.some(([path, expected]) => fieldAt(result.body, path) === expected);
 }
 
 export interface BoardCall extends Omit<InProcessRequest, 'authorization'> {
@@ -36,7 +78,12 @@ export interface BoardResult {
 export async function callBoard(ctx: McpCallContext, call: BoardCall): Promise<BoardResult> {
   const { requiredScope, tolerate, ...request } = call;
   const result = await dispatchInProcess({ ...request, authorization: ctx.authorization });
-  if (result.status >= 200 && result.status < 300) return result;
+  if (result.status >= 200 && result.status < 300) {
+    if (ctx.boardWrites !== undefined && request.method !== 'GET' && !isDryRunBody(request.body)) {
+      if (!answerChangedNothing(result)) ctx.boardWrites += 1;
+    }
+    return result;
+  }
   if (tolerate?.includes(result.status)) return result;
   throw errorFromRest(ctx.toolName, result.status, result.body, requiredScope);
 }

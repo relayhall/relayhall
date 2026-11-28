@@ -320,3 +320,42 @@ describe('Edit and Revoke share one disabled condition', () => {
     await waitFor(() => { for (const button of actionButtons()) expect(button).toBeEnabled(); });
   });
 });
+
+// E802 item 2: the Actions column (Edit/Revoke) was clipped and content ran
+// outside the table, because the six fixed column floors outgrew the content
+// area while the collapse waited for a 1024px VIEWPORT, and the table hid its
+// overflow. The rows now answer the list's own width.
+describe('the Current grants table fits its card (E802 item 2)', () => {
+  const css = readFileSync(resolvePath(__dirname, 'GrantsPage.css'), 'utf8');
+  const rule = (selector: string) => {
+    const match = new RegExp(`(^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\{([^}]*)\\}`).exec(css);
+    expect(match, selector).not.toBeNull();
+    return match![2];
+  };
+
+  test('the list section the table renders in is a named size container, and the table never clips', async () => {
+    render(<GrantsPage />);
+    const table = await screen.findByRole('table', { name: 'Current access grants' });
+    expect(table).toHaveClass('grants-table');
+    expect(table.closest('section')).toHaveClass('grants-list');
+    expect(rule('.grants-list')).toContain('container: grants-list / inline-size');
+    expect(rule('.grants-table')).toContain('overflow-x: auto');
+    expect(rule('.grants-table')).not.toMatch(/overflow: hidden/);
+  });
+
+  test('the row collapse is keyed to the container, and no viewport query reshapes the rows', () => {
+    const viewportBlocks = css.match(/@media[^{]*\{[^@]*?\}\s*\}/g) ?? [];
+    expect(viewportBlocks.length).toBeGreaterThan(0);
+    for (const block of viewportBlocks) expect(block, block).not.toMatch(/\.grants-row\b/);
+    const two = /@container grants-list \(max-width: (\d+)px\) \{[^@]*\.grants-row \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/.exec(css);
+    const one = /@container grants-list \(max-width: (\d+)px\) \{[^@]*\.grants-row \{ grid-template-columns: minmax\(0, 1fr\); \}/.exec(css);
+    expect(two).not.toBeNull();
+    expect(one).not.toBeNull();
+    // The two-column collapse begins before the six column floors stop fitting.
+    const floors = /\n\.grants-row \{[^}]*grid-template-columns: ([^;]+);/.exec(css)![1].match(/minmax\((\d+)px/g)!.map((m) => Number(m.slice(7, -2)));
+    expect(floors).toHaveLength(6);
+    const needed = floors.reduce((a, b) => a + b, 0);
+    expect(Number(two![1])).toBeGreaterThanOrEqual(needed);
+    expect(Number(one![1])).toBeLessThan(Number(two![1]));
+  });
+});

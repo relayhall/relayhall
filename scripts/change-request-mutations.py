@@ -17,7 +17,8 @@ The controls withdraw, one at a time, what the design binds S1 and S2 to:
   4. the ELSE arm of approvals_kind_shape is changed (it must stay 148's,
      byte for byte, section 2.3 (c));
   5. the E299 F3 filter is dropped from the snapshot's compartment grants
-     (section 7.2 (b));
+     (section 7.2 (b)); 5a. the same filter's two gates on the implicit
+     Project-owner grant are dropped (CORE-ACCESS-P6);
   6. KNOWLEDGE_NOT_EXPORTED is no longer re-checked at decide (section 4.2, F7);
   7. a compartment's Projects are checked for existence instead of read through
      the filer's authority (section 4.2 TARGET_NOT_FOUND, the point-stage rule);
@@ -41,7 +42,10 @@ Slice S2 (sections 4, 5 and 6):
  15. the scoped-decider arm is dropped from the approvals self-scope (5.6);
  16. that arm admits an item by overlap instead of containment (F2);
  17-20. one control per self-approval case (a)-(d) (section 5.5, F6);
- 21. an administrator decides a root-ceiling target (section 5.1 (4));
+ 21. an administrator decides a root-ceiling target (section 5.1 (4)): the decider arm AND the apply
+     re-check (assertRegisteredDeciderReach) are withdrawn together, because either one alone still refuses her;
+     21a. the decider arm alone, which the token-unused and ordering assertions still catch;
+     (the apply re-check's root-tier branch alone is reddened by no live test: a test gap, not a control);
  22. a Group manager decides beyond grant.rows (section 5.2);
  23. the hub's decidable is not the decide route's arm for a change item;
  24. an executor applies an approved change without re-checking the
@@ -107,10 +111,11 @@ M2 = 'M2: the change arm admits a well-formed change row, and the other kinds re
 M3 = "M3: 158 restates 148's agent-mint, authority-edit and ELSE arms byte for byte: its text without the change arm is 148's"
 M4 = "M4: the five restated arms equal 158 by deparse, and the grant and credential conjuncts stay 145's (the M-2 reading)"
 D10 = 'D10: knowledge.shared_writer: approve adds the writer row with the approval and the expiry, and ONE step-up is consumed'
-D12 = "D12: self-decision: the requester's own Account is refused SELF_DECISION_REFUSED without spending its step-up"
-D13 = 'D13: self-decision: a member of the Group grantee is refused SELF_DECISION_REFUSED'
+D12 = "D12: self-decision: an administrator decides her own Connector's filing with ONE step-up, stamped a self-approval of case (a)"
+D13 = 'D13: self-decision: an administrator who is a member of the Group grantee decides it, stamped a self-approval of case (b)'
 D14 = 'D14: KNOWLEDGE_NOT_EXPORTED is re-checked at decide: a selection that drops the subject after filing refuses the approval'
 X3 = 'X3: E299 F3: a table row for a subject outside the export selection is filtered, never shipped'
+X3B = 'X3b: E299 F3: an implicit owner grant for a Project owner outside the export selection is filtered, never shipped'
 X4 = 'X4: a decided knowledge change no generation carried within 20 generations is marked export stalled, once'
 F8 = 'F8: a compartment naming a Project the filer cannot read is answered exactly as an absent one, audited; a readable one files'
 F9 = ('F9: a Group, an Account, a credential or a Connector the filer cannot read in the directory is answered exactly as an absent one;'
@@ -135,8 +140,8 @@ S5 = "S5: a scoped decider sees a stranger's request only on its own objects, 40
 S6 = "S6: an item spanning two owners' Projects is invisible to each owner and decided by root (F2)"
 S7 = "S7: self-approval (a): the requester's own Account is refused, the owner tier included"
 S8 = 'S8: self-approval (b): the owner who is a member of the Group grantee is refused'
-S9 = "S9: self-approval (c): the Account the target credential's holder lies under is refused"
-S10 = 'S10: self-approval (d): an Account the approved change names is refused'
+S9 = "S9: self-approval (c): the administrator Account the target credential's holder lies under decides it, stamped a self-approval"
+S10 = 'S10: self-approval (d): the administrator Account the approved change names decides it, stamped a self-approval'
 S11 = 'S11: an operator-filed root-only target is decided by a root session only'
 S12 = ("S12: a Group manager sees and decides grant.rows on its Group's Project, and is refused task.access on the same Project with"
        " the reason shown")
@@ -162,6 +167,16 @@ C1 = 'C1: preview over MCP answers what may be requested on a Project and writes
 C2 = 'C2: kind change files over MCP for another grantee; a repeat is refused CHANGE_PENDING naming the same request'
 C3 = 'C3: status lists every kind, the agent-mint requests included; the default REST list keeps its bytes'
 C4 = "C4: the requester's notification history never names the decider; the decider's does (sections 4.3 and 6)"
+
+# Administrator self-approval (owner rulings E625-E627).
+SA1 = ("SA1: administrator self-approval: the hub, the point read and the list give the decider's view, and the decision's event and"
+       " audit row are stamped selfApproved with the lifted cases")
+SA2 = ('SA2: the break-glass session is not exempt: its own filing is refused SELF_DECISION_REFUSED with the token unused; the same'
+       ' Account on a stored session decides it')
+SA3 = ("SA3: the standing arm still binds an administrator: an operator's own filing of a root-only target is refused"
+       " APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR with the token unused; root decides it")
+SA4 = ('SA4: a bearer standing lifts nothing: the route refuses a bearer SESSION_ONLY, and the decider predicate itself keeps every'
+       ' case for a root bearer')
 
 CHANGE_ARM = """    WHEN 'change' THEN
       target_type IS NOT NULL AND change_spec IS NOT NULL
@@ -192,23 +207,34 @@ CONTROLS = [
     ('section 5.5: a self-decision is admitted', SERVICE,
      "    if (cases.length > 0) {\n      throw refuse(403, 'SELF_DECISION_REFUSED',",
      "    if (cases.length < 0) {\n      throw refuse(403, 'SELF_DECISION_REFUSED',",
-     {D12, D13, S7, S8, S9, S10, S21}),
+     {S21, S7, S8, SA2}),
     ('section 5.3: the apply of an approved writer-list change consumes a second step-up', WRITERS,
-     '    await assertDecisionEvidence(client, input.evidence);\n',
-     '    await assertDecisionEvidence(client, input.evidence);\n'
+     '  }): Promise<SharedWriterChangeResult> {\n    await assertDecisionEvidence(client, input.evidence);\n',
+     '  }): Promise<SharedWriterChangeResult> {\n    await assertDecisionEvidence(client, input.evidence);\n'
      '    await stepUpService.consume(client, { token: input.evidence.tokenId, principalId: input.deciderPrincipalId,'
      ' action: SHARED_WRITER_STEP_UP_ACTIONS.add, targetId: input.accountId });\n',
-     {D10}),
+     {D10, S10}),
     ("section 2.3 (c): the ELSE arm of approvals_kind_shape is no longer 148's", MIGRATION,
      "      AND requested_expires_at <= requested_at + INTERVAL '90 days'\n",
      "      AND requested_expires_at <= requested_at + INTERVAL '91 days'\n",
      {M1, M3, M4}),
     ('section 7.2 (b), E299 F3: the snapshot ships compartment grants for subjects outside the selection', EXPORTER,
-     "    grants:p.status!=='active'?[]:(grantSource.find(x=>x.projectId===p.id)?.grants??[])"
-     ".filter(g=>g.subject_type==='user'?ids.has(g.subject_id):groupIds.has(g.subject_id))}));",
-     "    grants:p.status!=='active'?[]:(grantSource.find(x=>x.projectId===p.id)?.grants??[])"
-     ".filter(g=>g.subject_type.length>0||ids.has(g.subject_id)||groupIds.has(g.subject_id))}));",
+     ".filter(g=>(g.subject_type==='user'?ids.has(g.subject_id):groupIds.has(g.subject_id))&&(isActiveProject||g.operation==='read'));",
+     ".filter(g=>(g.subject_type.length>0||ids.has(g.subject_id)||groupIds.has(g.subject_id))&&(isActiveProject||g.operation==='read'));",
      {X3, X4}),
+    # CORE-ACCESS-P6: the implicit owner grant obeys the same filter. Both
+    # selection gates on it are withdrawn together (either one alone still
+    # refuses an owner outside the selection), so a selected Project ships
+    # system:project-owner for an owner the export does not select.
+    ('section 7.2 (b), E299 F3: the snapshot ships an implicit owner grant for an owner outside the selection',
+     (EXPORTER, EXPORTER),
+     ("      if(!parentlessIds.has(subjectId)||(!isActiveProject&&operation!=='read'))return;\n",
+      "    if(ownerId&&parentlessIds.has(ownerId)){\n"),
+     ("      if((!parentlessIds.has(subjectId)&&consentRef!=='system:project-owner')||(!isActiveProject&&operation!=='read'))return;\n",
+      "    if(ownerId){\n"),
+     # X4 too: its selection drops the change's subject, P2's owner, so the
+     # leaked implicit write matches the change's row and carries it.
+     {X3B, X4}),
     ('section 4.2 (F7): KNOWLEDGE_NOT_EXPORTED is not re-checked at decide', SERVICE,
      "    if (targetType === 'knowledge.compartment') {\n      this.assertExported(",
      "    if (targetType === 'knowledge.compartment' && targetType.length < 0) {\n      this.assertExported(",
@@ -261,7 +287,7 @@ CONTROLS = [
     ("section 5.5 (a): the requester's own Account decides", SERVICE,
      "    if (requesterRoot) named.push({ id: requesterRoot, case: 'a' });\n",
      "    if (requesterRoot && requesterRoot.length < 0) named.push({ id: requesterRoot, case: 'a' });\n",
-     {D12, S7, S19, S21}),
+     {D12, S19, S21, S7, SA1, SA2, SA4}),
     ('section 5.5 (b): a member or steward of a Group grantee decides', SERVICE,
      "    if (found?.member || found?.steward) cases.push('b');\n",
      "    if (found?.member === 'never') cases.push('b');\n",
@@ -274,10 +300,20 @@ CONTROLS = [
      "    if (approved.accountId) named.push({ id: String(approved.accountId), case: 'd' });\n",
      "    if (approved.accountId && targetType.length < 0) named.push({ id: String(approved.accountId), case: 'd' });\n",
      {S10}),
-    ('section 5.1 (4): an administrator decides a root-ceiling target', SERVICE,
+    # Two defences guard this rule: the decider arm (the hub and the decide route read it) and, since the apply re-check,
+    # the root-tier branch of assertRegisteredDeciderReach inside the decide transaction. Removing the arm alone leaves the
+    # apply refusing the administrator, so the control withdraws BOTH and requires the suite to notice the pair.
+    ('section 5.1 (4): an administrator decides a root-ceiling target (the decider arm and the apply re-check both withdrawn)',
+     (SERVICE, SERVICE),
+     ("    if (viewer.administratorOk && !rootOnly) return { standing: 'administrator', refusal: null };\n",
+      "  if (registered.decider.tier === 'root' && standing !== 'root') {\n"),
+     ("    if (viewer.administratorOk) return { standing: 'administrator', refusal: null };\n",
+      "  if (registered.decider.tier === 'root' && standing !== 'root' && targetType.length < 0) {\n"),
+     {D5, D6, S11, SA3}),
+    ('section 5.1 (4): the decider arm lets an administrator decide a root-ceiling target (the apply re-check still refuses)', SERVICE,
      "    if (viewer.administratorOk && !rootOnly) return { standing: 'administrator', refusal: null };\n",
      "    if (viewer.administratorOk) return { standing: 'administrator', refusal: null };\n",
-     {D5, D6, S11}),
+     {D5, S11, SA3}),
     ('section 5.2: a Group manager decides beyond grant.rows', SERVICE,
      "      else if (!personOnly && managerTier && object.group_manager) standing = 'group-manager';\n",
      "      else if (object.group_manager) standing = 'group-manager';\n",
@@ -285,7 +321,7 @@ CONTROLS = [
     ("section 5.6: the hub's decidable is not the decide route's arm for a change item", HUB,
      "      const standing = kind === 'change' ? arm?.standing ?? null\n",
      "      const standing = kind === 'change' ? 'administrator' as const\n",
-     {D5, S11, S12, S21, S22}),
+     {D5, S11, S12, S21, S22, SA2, SA3}),
     ("section 5.3: an executor applies an approved change without re-checking the decision's evidence", EXECUTOR,
      "    await assertDecisionEvidence(client, input.evidence);\n    const object = await this.lockObject(client, input.type, canonicalId(input.id));\n",
      "    void assertDecisionEvidence;\n    const object = await this.lockObject(client, input.type, canonicalId(input.id));\n",
@@ -303,7 +339,7 @@ CONTROLS = [
     ("section 6 (B1): the requester's own reads carry the relationship diff and the decider", SERVICE,
      "export function isRequesterSide(cases: readonly string[]): boolean {\n  return cases.includes('a');\n}\n",
      "export function isRequesterSide(cases: readonly string[]): boolean {\n  return cases.includes('a') && cases.length < 0;\n}\n",
-     {S19}),
+     {S19, SA2}),
     ('section 6 (B2): a credential change loses the effectiveAfterEdit and identitiesReached edges', SERVICE,
      "  if (reach && (targetType === 'credential.scopes' || targetType === 'credential.issue')) {\n",
      "  if (reach && targetType.length < 0) {\n",
@@ -311,7 +347,7 @@ CONTROLS = [
     ("section 5.5 (a), 5.6: the hub's decidable ignores self-approval", SERVICE,
      "    if (cases.length > 0) return { standing: null, cases, refusal: { status: 403, code: 'SELF_DECISION_REFUSED',",
      "    if (cases.length < 0) return { standing: null, cases, refusal: { status: 403, code: 'SELF_DECISION_REFUSED',",
-     {S21}),
+     {S21, SA2, SA4}),
     ("section 5.1 (2): the hub's decidable ignores the decider's liveness", SERVICE,
      "    if (!(await approvalService.deciderLive(viewer.principalId))) {\n      return { standing: null, cases, refusal: {\n",
      "    if (viewer.principalId.length < 0 && approvalService) {\n      return { standing: null, cases, refusal: {\n",
@@ -338,8 +374,8 @@ CONTROLS = [
      " FROM projects scope_project WHERE scope_project.id = ANY(${alias}.scope_project_ids))) && (ARRAY[${viewerParam}::uuid] ||",
      {S6, S14}),
     ("section 6 (B2): a credential.issue diff reads identities the credential request's block does not show", SERVICE,
-     "    { queryable: q, identities: targetType === 'credential.scopes' });\n",
-     "    { queryable: q, identities: targetType.length > 0 });\n",
+     "    { queryable: q, identities: targetType === 'credential.scopes', evaluateAs: 'hypothetical' });\n",
+     "    { queryable: q, identities: targetType.length > 0, evaluateAs: 'hypothetical' });\n",
      {S25}),
 
     # -- slice S3: the surfaces for the first use --
@@ -359,9 +395,47 @@ CONTROLS = [
      "                 WHEN a.requester_principal_id IN (SELECT id FROM my_subtree) THEN NULL\n",
      "                 WHEN a.requester_principal_id IS NULL THEN NULL\n",
      {C4}),
+
+    # -- administrator self-approval (owner rulings E625-E627) --
+    ('self-approval: an operator session is not an administrator for the lift', SERVICE,
+     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
+     "  if (!viewer || !(viewer.isRoot) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
+     {D12, D13, S10, S9, SA1, SA3}),
+    ('self-approval: the break-glass session is given the lift', SERVICE,
+     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
+     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !(isStoredLoginSessionKind(viewer.authMethod ?? undefined)"
+     " || viewer.authMethod === 'dashboard_jwt')) {\n",
+     {SA2}),
+    ('self-approval: a bearer standing is given the lift', SERVICE,
+     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
+     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !(isStoredLoginSessionKind(viewer.authMethod ?? undefined)"
+     " || viewer.authMethod === 'principal_api_key')) {\n",
+     {SA4}),
+    ('self-approval: an ordinary Account is given the lift', SERVICE,
+     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
+     "  if (!viewer || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
+     {S19, S21, S7, S8}),
+    ('self-approval: the decision ledger loses the stamp', SERVICE,
+     "      ...(selfCases.length > 0 ? { selfApproved: true, selfCases } : {}),\n",
+     "      ...(selfCases.length < 0 ? { selfApproved: true, selfCases } : {}),\n",
+     {D12, D13, S10, S9, SA1, SA2}),
+    ("self-approval: the queue list still cuts an administrator's own filing to the requester's record", SERVICE,
+     "    return isRequesterSide(selfPreparedCases(viewer, await this.selfDecisionCases(pool, {\n",
+     "    return isRequesterSide(selfPreparedCases(null, await this.selfDecisionCases(pool, {\n",
+     {SA1}),
 ]
 
 IGNORED = ('.git', 'graphify-out', 'node_modules', 'dist', 'coverage', '__pycache__', '.pytest_cache')
+
+
+def edits(control):
+    """A control edits one literal anchor, or several at once when path, anchor and replacement are tuples."""
+    _, path, anchor, replacement, _ = control
+    if isinstance(path, tuple):
+        if not len(path) == len(anchor) == len(replacement) > 1:
+            raise SystemExit(f'a multi-edit control needs equal-length tuples: {control[0]}')
+        return list(zip(path, anchor, replacement))
+    return [(path, anchor, replacement)]
 
 
 def once(text, anchor, replacement):
@@ -410,13 +484,14 @@ def main():
                         help='report what each control reddens and continue (for writing the must-fail sets)')
     args = parser.parse_args()
 
-    for _, path, anchor, replacement, _ in CONTROLS:
-        once((ROOT / path).read_text(), anchor, replacement)
+    for control in CONTROLS:
+        for path, anchor, replacement in edits(control):
+            once((ROOT / path).read_text(), anchor, replacement)
     sets = [frozenset(c[4]) for c in CONTROLS]
     if len(set(sets)) != len(sets) or any(not s for s in sets):
         raise SystemExit('every control must declare a non-empty must-fail set that no other control shares')
     if args.describe:
-        print(json.dumps([{'control': c[0], 'file': c[1], 'mustFail': sorted(c[4])} for c in CONTROLS], indent=2))
+        print(json.dumps([{'control': c[0], 'file': c[1] if isinstance(c[1], str) else list(c[1]), 'mustFail': sorted(c[4])} for c in CONTROLS], indent=2))
         print(f'{len(CONTROLS)} controls, every anchor found exactly once, every must-fail set distinct')
         return
 
@@ -445,14 +520,18 @@ def main():
             if not set(must_fail) <= set(titles):
                 raise SystemExit(f'a declared test is absent from the suite: {sorted(set(must_fail) - set(titles))}')
 
-        for index, (name, path, anchor, replacement, must_fail) in enumerate(CONTROLS, start=1):
-            target = copy / path
-            original = target.read_text()
-            target.write_text(once(original, anchor, replacement))
+        for index, control in enumerate(CONTROLS, start=1):
+            name, path, _, _, must_fail = control
+            originals = {}
             try:
+                for edit_path, anchor, replacement in edits(control):
+                    target = copy / edit_path
+                    originals.setdefault(edit_path, target.read_text())
+                    target.write_text(once(target.read_text(), anchor, replacement))
                 code, tests, suite_messages = run_suite(copy, out, f'control-{index}')
             finally:
-                target.write_text(original)
+                for edit_path, original in originals.items():
+                    (copy / edit_path).write_text(original)
             failed = {t['title'] for t in tests if t['status'] == 'failed'}
             messages = re.sub(r'\x1b\[[0-9;]*m', '', '\n'.join(
                 m for t in tests if t['status'] == 'failed' for m in t.get('failureMessages', [])))
@@ -460,7 +539,7 @@ def main():
                 and all('expect(' in '\n'.join(t.get('failureMessages', [])) for t in tests if t['status'] == 'failed') \
                 and not re.search(r'TS\d{4}|SyntaxError|Test suite failed to run|Exceeded timeout|ECONNREFUSED',
                                   messages + suite_messages)
-            receipts.append({'control': name, 'file': path, 'mustFail': sorted(must_fail),
+            receipts.append({'control': name, 'file': path if isinstance(path, str) else list(path), 'mustFail': sorted(must_fail),
                              'failed': sorted(failed), 'red': semantic})
             (out / 'receipts.json').write_text(json.dumps(receipts, indent=2))
             print(f"{'RED ' if semantic else 'MISS'} {name} -> {sorted(failed)}", flush=True)

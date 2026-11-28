@@ -1,0 +1,110 @@
+.gwv-page {
+  width: min(100%, 48rem);
+  margin: 0 auto;
+  padding: var(--space-8) var(--space-4);
+}
+
+.gwv-card {
+  padding: var(--space-6);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-1);
+  color: var(--text-primary);
+}
+
+.gwv-card--problem {
+  border-color: var(--status-danger);
+}
+
+.gwv-header {
+  display: flex;
+  gap: var(--space-4);
+  align-items: flex-start;
+  margin-bottom: var(--space-5);
+}
+
+.gwv-title {
+  margin: 0 0 var(--space-2);
+  color: var(--text-primary);
+  font-size: var(--text-xl);
+  font-weight: var(--font-semibold);
+}
+
+.gwv-lede {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.gwv-warning {
+  margin: 0 0 var(--space-4);
+  padding: var(--space-3);
+  border-left: 3px solid var(--status-warning);
+  background: var(--status-warning-soft);
+  color: var(--text-primary);
+}
+
+.gwv-facts {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-5);
+}
+
+.gwv-facts div {
+  display: grid;
+  grid-template-columns: minmax(8rem, 12rem) 1fr;
+  gap: var(--space-3);
+}
+
+.gwv-facts dt {
+  color: var(--text-secondary);
+}
+
+.gwv-facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.gwv-code-inline {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.gwv-code-big {
+  margin: var(--space-4) 0;
+  padding: var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xl);
+  font-weight: var(--font-semibold);
+  letter-spacing: 0.2em;
+  text-align: center;
+}
+
+.gwv-error {
+  margin: var(--space-4) 0 0;
+  color: var(--text-error);
+}
+
+.gwv-muted {
+  color: var(--text-secondary);
+}
+
+.gwv-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  justify-content: flex-end;
+  margin-top: var(--space-5);
+}
+
+@media (max-width: 639px) {
+  .gwv-facts div {
+    grid-template-columns: 1fr;
+    gap: var(--space-1);
+  }
+}

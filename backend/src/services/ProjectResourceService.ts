@@ -140,7 +140,7 @@ function validateHttpUrl(value: unknown, field: string): string {
 
 /** Git URL: https, ssh:// or canonical SCP-like syntax. No embedded credentials
  * beyond the conventional bare git user in SCP syntax. */
-function validateGitUrl(value: unknown, field: string): string {
+export function validateGitUrl(value: unknown, field: string): string {
   const raw = requireLocator(value, field, 2000);
   const scpLike = /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s]+$/;
   if (scpLike.test(raw)) {

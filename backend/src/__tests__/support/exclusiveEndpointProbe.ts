@@ -15,25 +15,32 @@ import { withPinnedBootCheckRecorder } from './pinnedBootCheckEndpoint';
 
 const holdMs = Number(process.env.PROBE_HOLD_MS ?? '400');
 
+/**
+ * The host's monotonic clock in milliseconds. The control compares these stamps ACROSS processes, so they need
+ * one clock shared by every process on the host that a clock step cannot move: process.hrtime is that clock,
+ * Date.now() can step back, and performance.now() counts from each process's own start.
+ */
+const monotonicMs = (): number => Number(process.hrtime.bigint() / BigInt(1_000_000));
+
 void (async (): Promise<void> => {
   try {
     await withPinnedBootCheckRecorder(async (recorder) => {
-      const heldAt = Date.now();
+      const heldAt = monotonicMs();
       process.stdout.write(`HELD ${heldAt} ${recorder.endpoint.host}:${recorder.endpoint.port}\n`);
       // Card d4315f28: the hold is measured on the clock that stamps it. A
       // timer is not that clock: setTimeout counts the event loop's cached
       // time in whole milliseconds, so it can resolve up to 1ms before
-      // Date.now() shows the full delay, and the control then read a 399ms
+      // the stamping clock shows the full delay, and the control then read a 399ms
       // window as a probe that did not hold. So the probe waits until
-      // Date.now() itself has advanced by holdMs, and prints the very reading
+      // that clock itself has advanced by holdMs, and prints the very reading
       // it checked.
-      let releasingAt = Date.now();
+      let releasingAt = monotonicMs();
       while (releasingAt - heldAt < holdMs) {
         const remaining = holdMs - (releasingAt - heldAt);
         await new Promise<void>((resolve) => {
           setTimeout(resolve, remaining);
         });
-        releasingAt = Date.now();
+        releasingAt = monotonicMs();
       }
       process.stdout.write(`RELEASING ${releasingAt}\n`);
     });

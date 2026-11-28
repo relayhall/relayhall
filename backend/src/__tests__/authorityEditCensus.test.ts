@@ -35,12 +35,12 @@ import path from 'path';
 
 const SRC = path.join(__dirname, '..');
 export const WRITER = /INSERT INTO (principal_credentials|warrants|grants)\b|UPDATE (principal_credentials|warrants|grants)\b|DELETE FROM grants\b/;
-export const READER = /c\.scopes|c\.transport|pc\.scopes|pc\.transport|SELECT scopes FROM principal_credentials|scopes, *transport|transport, *secret|c\.grace_until/;
+export const READER = /c\.scopes|c\.transport|pc\.scopes|pc\.transport|SELECT scopes FROM principal_credentials|SELECT scopes, *narrowed_scopes, *metadata FROM principal_credentials|scopes, *transport|transport, *secret|c\.grace_until/;
 const READER_DIRS = ['services', 'routes', 'utils', 'mcp', 'middleware'];
 
 /** The columns an AZ-A13 edit writes in place, per table. */
 export const EDITED_COLUMNS: Record<string, string[]> = {
-  principal_credentials: ['scopes', 'transport'],
+  principal_credentials: ['scopes', 'narrowed_scopes', 'transport'],
   warrants: ['ceiling_profile_version_id', 'ceiling_rules', 'ceiling_scopes', 'expires_at', 'transport_pin', 'max_concurrent', 'max_total'],
   grants: ['verb', 'expires_at', 'resource_id'],
 };
@@ -70,16 +70,25 @@ export const WRITER_REGISTER: Array<[string, string, WriterClass, string]> = [
   ["services/AgentLifecycleService.ts", "`UPDATE principal_credentials c", 'UPDATE_OTHER', "writes no edited column (asserted below by the SET clause)"],
   ["services/ApprovalService.ts", "await client.query('DELETE FROM grants WHERE id = $1', [prior.id]);", 'DELETE', "a DELETE: a grant is revoked by deleting it (078 doctrine)"],
   ["services/ChangeRequestService.ts", "await client.query('DELETE FROM grants WHERE id = $1', [existing.id]);", 'DELETE', "card 502fb19e: an EXPIRED identical row is replaced in a change decide (the legacy grant kind's rule); a DELETE, never an edit"],
+  ["services/AuthorityEditExecutor.ts", "`UPDATE principal_credentials SET narrowed_scopes = $2::jsonb, transport = $3, metadata = ${SEEDED_STAMP_SQL} WHERE id = $1`,", 'AUTHORITY_EDIT', "AuthorityEditExecutor.apply: the one writer of the edited columns (AZ-A13 clause 7, F2-MAIN S3); stamps the key seeded (RF-4 4.3)"],
+  ["services/AuthorityEditExecutor.ts", "`UPDATE principal_credentials SET scopes = $2::jsonb, transport = $3, narrowed_scopes = $4::jsonb, metadata = ${SEEDED_STAMP_SQL} WHERE id = $1`,", 'AUTHORITY_EDIT', "AuthorityEditExecutor.apply: an edit taking an appointed Main's key off holds:write writes its narrowing and stamps it (E773)"],
   ["services/AuthorityEditExecutor.ts", "`UPDATE principal_credentials SET scopes = $2::jsonb, transport = $3 WHERE id = $1`,", 'AUTHORITY_EDIT', "AuthorityEditExecutor.apply: the one writer of the edited columns (AZ-A13 clause 7)"],
+  ["services/AuthorityEditExecutor.ts", "`UPDATE principal_credentials SET scopes = $2::jsonb, narrowed_scopes = $3::jsonb, transport = $4, metadata = ${SEEDED_STAMP_SQL} WHERE id = $1`,", 'AUTHORITY_EDIT', "AuthorityEditExecutor.apply: a widening of an appointed Main's key with the derivation switch off (E754); stamps the key seeded (RF-4 4.3)"],
   ["services/AuthorityEditExecutor.ts", "`UPDATE warrants", 'AUTHORITY_EDIT', "AuthorityEditExecutor.apply: the one writer of the edited columns (AZ-A13 clause 7)"],
   ["services/AuthorityEditExecutor.ts", "await client.query('DELETE FROM grants WHERE id = $1', [clash.id]);", 'DELETE', "a DELETE: a grant is revoked by deleting it (078 doctrine)"],
   ["services/AuthorityEditExecutor.ts", "`UPDATE grants SET verb = $2, expires_at = $3, resource_id = $4::uuid WHERE id = $1`,", 'AUTHORITY_EDIT', "AuthorityEditExecutor.apply: the one writer of the edited columns (AZ-A13 clause 7)"],
   ["services/AuthorityEditExecutor.ts", "`UPDATE principal_credentials SET scopes = $2::jsonb WHERE id = $1 AND revoked_at IS NULL`,", 'AUTHORITY_EDIT', "AuthorityEditExecutor.apply: the one writer of the edited columns (AZ-A13 clause 7)"],
+  ["services/AuthorityEditExecutor.ts", "`UPDATE principal_credentials SET narrowed_scopes = $2::jsonb, metadata = ${SEEDED_STAMP_SQL} WHERE id = $1`,", 'AUTHORITY_EDIT', "AuthorityEditExecutor.seedMainConnectorCredentials: the one writer of the edited columns (F2-MAIN S3 E697/E717), with the seeded stamp (RF-4 4.3)"],
+  ["services/AuthorityEditExecutor.ts", "`UPDATE principal_credentials SET narrowed_scopes = $2::jsonb, metadata = $3::jsonb WHERE id = $1`,", 'AUTHORITY_EDIT', "AuthorityEditExecutor.narrowMainKeysOnPromotion: a role promotion narrows what the new role adds on every live credential of an appointed Main (E755, E776)"],
+  // CLI step-up C15 (E560, CS-2): the requester flag; writes no edited column.
+  ["routes/credentials.ts", "`UPDATE principal_credentials SET cli_handoff_requester_at = CASE WHEN $2::boolean THEN NOW() ELSE NULL END", 'UPDATE_OTHER', "writes no edited column (asserted below by the SET clause)"],
   ["services/CredentialLifecycleService.ts", "await client.query('UPDATE principal_credentials SET reveal_count = reveal_count + 1 WHERE id = $1', [credentialId]);", 'UPDATE_OTHER', "writes no edited column (asserted below by the SET clause)"],
   ["services/CredentialLifecycleService.ts", "`UPDATE principal_credentials", 'UPDATE_OTHER', "writes no edited column (asserted below by the SET clause)"],
   ["services/FirstRunService.ts", "`INSERT INTO principal_credentials", 'INSERT', "an INSERT writer: the row is written once, at issue or creation"],
   ["services/GrantService.ts", "`INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb, granted_by_principal_id, expires_at, approval_id)", 'INSERT', "an INSERT writer: the row is written once, at issue or creation"],
   ["services/GrantService.ts", "`INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb, granted_by_principal_id, expires_at)", 'INSERT', "an INSERT writer: the row is written once, at issue or creation"],
+  // LENSES-c c2 (AZ-A8, E483): the steward grant arm's row, origin steward, written once at the share.
+  ["services/GrantService.ts", "`INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb, granted_by_principal_id, expires_at, origin)", 'INSERT', "an INSERT writer: the row is written once, at issue or creation"],
   ["services/GrantService.ts", "const result = await client.query('DELETE FROM grants WHERE id = $1 RETURNING *', [id]);", 'DELETE', "a DELETE: a grant is revoked by deleting it (078 doctrine)"],
   ["services/GrantEffectService.ts", "const deleted = await client.query('DELETE FROM grants WHERE id = $1', [grant.id]);", 'DELETE', "E407/E413: the engine is asked without the row inside a SAVEPOINT that is always rolled back; a DELETE, never an edit"],
   ["services/GrantBulkRevokeService.ts", "if (redundant.length > 0) await client.query('DELETE FROM grants WHERE id = ANY($1::uuid[])', [redundant.map((item) => item.id)]);", 'DELETE', "E413: the dry run's simulated batch, inside a transaction that is always rolled back; a DELETE, never an edit"],
@@ -106,51 +115,59 @@ export const WRITER_REGISTER: Array<[string, string, WriterClass, string]> = [
   ["services/WarrantService.ts", "`UPDATE warrants SET status = 'expired', expired_at = NOW(), suspended_reason = NULL, suspended_at = NULL, updated_at = NOW() WHERE id = $1`,", 'UPDATE_OTHER', "writes no edited column (asserted below by the SET clause)"],
   ["utils/accessRequestTerminal.ts", "`UPDATE grants SET approval_id = NULL, provenance = $2 WHERE id = $1`,", 'UPDATE_OTHER', "writes no edited column (asserted below by the SET clause)"],
   ["utils/accessRequestTerminal.ts", "await client.query('DELETE FROM grants WHERE id = $1', [grantId]);", 'DELETE', "a DELETE: a grant is revoked by deleting it (078 doctrine)"],
+  ["services/gateway/GatewayOboService.ts", "`INSERT INTO principal_credentials (", 'INSERT', "an INSERT writer: mints a single OBO token row"],
+  ["services/gateway/GatewayOboService.ts", "`UPDATE principal_credentials pc", 'UPDATE_OTHER', "writes no edited column (only sets revoked_at and metadata revoke_reason)"],
+  ["services/BlueprintRegistryService.ts", "await client.query(\"DELETE FROM grants WHERE resource_type = 'blueprint' AND resource_id = $1\", [row.id]);", 'DELETE', "a DELETE: cleans up object grants when deleting an unused Blueprint (078 doctrine)"],
 ];
 
 export const READER_REGISTER: Array<[string, string, ReaderClass, string]> = [
-  ["mcp/registry.ts", "description: 'Who this credential acts as: handle, kind, role, and the credential\\'s own label, scopes, transport pin and expiry. The first call to make in a new agent session, and the one that proves your configuration works.',", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
+  ["services/KnowledgeRepositoryChangeTargets.ts", "`SELECT scopes, narrowed_scopes, metadata FROM principal_credentials WHERE id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`,", 'PER_REQUEST_READ', "repository map RM-1: the requesting credential's own scopes are reread at each decide, with no cache"],
+  ["mcp/registry.ts", "description: 'Who this credential acts as: handle, kind, role, and the credential\\'s own label, effective scopes, transport pin, expiry, authority source (account role or credential) and narrowed scopes. The first call to make in a new agent session, and the one that proves your configuration works.',", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["routes/delegation.ts", "scopes: issued.scopes, transport: issued.transport, expiresAt: issued.expiresAt,", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["routes/services.ts", "const scopes = Array.isArray(spec?.scopes) ? spec.scopes.map(String) : [];", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["routes/services.ts", "const transport = spec?.transport === undefined ? 'any' : String(spec.transport);", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["routes/webhooks.ts", "c.credential_type, c.revoked_at, c.expires_at, c.grace_until, c.transport,", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
-  ["services/AccountControlService.ts", "`SELECT scopes FROM principal_credentials WHERE id=$1 AND principal_id=$2", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/AccountControlService.ts", "`SELECT scopes, narrowed_scopes, metadata FROM principal_credentials WHERE id=$1 AND principal_id=$2", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/AccountControlService.ts", "`SELECT scopes, narrowed_scopes, metadata FROM principal_credentials WHERE id=$1 AND principal_id=$2`,", 'PER_REQUEST_READ', "RF-4 4.7: the disposition audit reads the acting key's row to name its scope source, with no cache"],
   ["services/ProductMetricsService.ts", "const credential = await client.query(`SELECT scopes FROM principal_credentials", 'PER_REQUEST_READ', "the collector credential is reread inside each scrape's read-only transaction"],
+  // Owner ruling E492 (Budgets H2): the hold Connector check rereads the presented credential on every request.
+  ["services/ConnectorHoldEnrolmentService.ts", "`SELECT c.scopes FROM principal_credentials c", 'PER_REQUEST_READ', "the holder check rereads the presented credential's scopes and its live enrolment on every request, with no cache"],
   ["services/AgentLifecycleService.ts", "AND c.grace_until IS NULL", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
   ["services/AgentMintService.ts", "AND (c.grace_until IS NULL OR c.grace_until > NOW())", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
   ["services/AgentMintService.ts", "AND c.scopes::jsonb ? 'tasks:write')", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/AccessVehicleService.ts", "AND (c.grace_until IS NULL OR c.grace_until > clock_timestamp())`,", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
-  ["services/ApprovalService.ts", "? await pool.query('SELECT scopes FROM principal_credentials WHERE id = $1', [input.requestingCredentialId])", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/ApprovalService.ts", "? await pool.query('SELECT scopes, narrowed_scopes, metadata FROM principal_credentials WHERE id = $1', [input.requestingCredentialId])", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/ChangeRequestService.ts", "'requester', '3', 'the credential.issue spec is {scopes, transport?, label?, expiresAt?}', { fields: unknown });", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/ChangeRequestService.ts", "const has = new Set<string>(Array.isArray(spec.scopes) ? spec.scopes : []);", 'NOT_A_READER', "card 502fb19e S2: the relationship diff reads the approved or requested spec, a value already read"],
   ["services/ChangeRequestService.ts", "for (const scope of [...new Set<string>(Array.isArray(spec.scopes) ? spec.scopes : [])].sort()) {", 'NOT_A_READER', "card 502fb19e S2: the relationship diff reads the approved or requested spec, a value already read"],
   ["services/ChangeRequestService.ts", "const reach = await credentialReach(connectorId, [targetType === 'credential.scopes' ? scopes(before.scopes) : [], scopes(spec.scopes)],", 'NOT_A_READER', "card 502fb19e S2 repair: the change diff hands the stored before-state and the spec, values already read, to credentialReach, whose per-request read is ApprovalService's"],
-  ["services/ChangeRequestService.ts", "`SELECT id, label, key_id, scopes, transport FROM principal_credentials", 'PER_REQUEST_READ', "card 502fb19e: the credential.issue ALREADY_HELD check reads the Connector's live credentials when it runs, at filing, decide and collect"],
+  ["services/ChangeRequestService.ts", "`SELECT id, label, key_id, scopes, transport, narrowed_scopes, metadata FROM principal_credentials", 'PER_REQUEST_READ', "card 502fb19e: the credential.issue ALREADY_HELD check reads the Connector's live credentials when it runs, at filing, decide and collect"],
   ["services/ChangeRequestService.ts", "await this.assertCredentialNotHeld(pool, String(row.id), scopes, transport);", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/ChangeRequestService.ts", "const metadata = { kind: 'change', targetType: 'credential.issue', ...effect, scopes: issued.scopes, transport: issued.transport, expiresAt: issued.expiresAt };", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/ChangeRequestService.ts", "requested: { scopes, transport, label, expiresAt },", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/ChangeRequestService.ts", "spec.transportPin = prepared.transportPin;", 'NOT_A_READER', "card 9ce0b0b0 S4: a warrant.create filing records the pin the creation validators normalised from its own request body, a value already read"],
-  ["services/ChangeRequestService.ts", "requested: { scopes: (target.after as { scopes: string[] }).scopes, transport: before.transport },", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
+  ["services/ChangeRequestService.ts", "requested: { scopes: (target.after as { scopes: string[] }).scopes, transport: before.transport,", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/ChangeRequestService.ts", "return { after: { authorized: { scopes, transport: approved.transport, expiresAt: approved.expiresAt } }, effect: {}, revertAt: String(approved.expiresAt) };", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/ChangeRequestService.ts", "throw refuse(422, 'INVALID_ACCESS_REQUEST', `a credential.issue change carries scopes, transport, label and expiresAt only (got ${unknown.join(', ')})`,", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
-  ["services/ApprovalService.ts", "const credential = await client.query('SELECT scopes FROM principal_credentials WHERE id = $1', [row.requesting_credential_id]);", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/ApprovalService.ts", "const credential = await client.query('SELECT scopes, narrowed_scopes, metadata FROM principal_credentials WHERE id = $1', [row.requesting_credential_id]);", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/ApprovalService.ts", "await this.assertCredentialNotAlreadyHeld(pool, input.requesterPrincipalId, scopes, transport as string, kind);", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/ApprovalService.ts", "relatedTaskId: related.taskId, relatedPhaseId: related.phaseId, scopes, transport, label,", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/ApprovalService.ts", "scopes: filed.scopes, transport: filed.transport, label: filed.label,", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
-  ["services/ApprovalService.ts", "`SELECT id, key_id, label, scopes, transport, expires_at, revoked_at FROM principal_credentials WHERE id = $1`,", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/ApprovalService.ts", "`SELECT id, key_id, label, scopes, transport, expires_at, revoked_at, narrowed_scopes, metadata FROM principal_credentials WHERE id = $1`,", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/ApprovalService.ts", "await this.assertCredentialNotAlreadyHeld(client, requesterId, scopes, transport, kind);", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/ApprovalService.ts", "scopes: issued.scopes, transport: issued.transport, expiresAt: issued.expiresAt, label: issued.label,", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
-  ["services/ApprovalService.ts", "`SELECT id, label, key_id, scopes, transport, expires_at FROM principal_credentials", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/ApprovalService.ts", "`SELECT id, label, key_id, scopes, transport, expires_at, narrowed_scopes, metadata FROM principal_credentials", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/ApprovalService.ts", "`SELECT p.id, p.handle, c.id AS credential_id, c.scopes FROM principals p", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/ApprovalService.ts", "WHERE p.parent_principal_id = $1 AND p.status = 'active' AND c.revoked_at IS NULL AND c.grace_until IS NULL", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
-  ["services/ApprovalService.ts", "`SELECT id, label, key_id, scopes, transport, revoked_at, expires_at FROM principal_credentials WHERE id = $1`,", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
-  ["services/ApprovalService.ts", "`SELECT id, label, key_id, scopes, transport, expires_at FROM principal_credentials", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/ApprovalService.ts", "`SELECT id, label, key_id, scopes, transport, revoked_at, expires_at, narrowed_scopes, metadata FROM principal_credentials WHERE id = $1`,", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/ApprovalService.ts", "`SELECT id, label, key_id, scopes, transport, expires_at, narrowed_scopes, metadata FROM principal_credentials", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/ApprovalService.ts", "OR c.grace_until IS NOT NULL)`,", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
   // P2-D (card 80892045): each preview request reads the identity's credential rows
   // (and a selected credential beyond the bounded list) when it is used; no cache.
   ["services/AuthorityPreviewService.ts", "`SELECT id,scopes,transport,expires_at,revoked_at,grace_until,", 'PER_REQUEST_READ', "each preview request reads the identity's credential rows when it is used, with no cache"],
   ["services/AuthorityPreviewService.ts", "`SELECT id,scopes,transport,expires_at,", 'PER_REQUEST_READ', "a selected credential beyond the bounded list is reread by id in the same request, with no cache"],
   ["services/AuthorityEditExecutor.ts", "`SELECT id, principal_id, credential_type, key_id, label, scopes, transport, expires_at, revoked_at,", 'EDIT_PATH', "the edit itself reads the row under FOR UPDATE"],
+  ["services/AuthorityEditExecutor.ts", "return { scopes, transport };", 'EDIT_PATH', "the edit itself reads the row under FOR UPDATE"],
   ["services/AuthorityEditExecutor.ts", "return { scopes, transport };", 'EDIT_PATH', "the edit itself reads the row under FOR UPDATE"],
   ["services/AuthorityEditExecutor.ts", "{ principalId: String(object.row.principal_id), scopes: target.scopes, transport: target.transport },", 'EDIT_PATH', "the edit itself reads the row under FOR UPDATE"],
   ["services/AuthorityEditExecutor.ts", "finalState = { scopes: target.scopes, transport: target.transport };", 'EDIT_PATH', "the edit itself reads the row under FOR UPDATE"],
@@ -163,7 +180,7 @@ export const READER_REGISTER: Array<[string, string, ReaderClass, string]> = [
   ["services/AuthorizationRepository.ts", "AND (c.expires_at IS NULL OR c.expires_at>NOW()) AND (c.grace_until IS NULL OR c.grace_until>NOW())))", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
   ["services/ConnectorCredentialIssuance.ts", "{ principalId: input.connectorPrincipalId, scopes, transport: input.transport }, actor, client);", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/DelegationService.ts", "AND (c.grace_until IS NULL OR c.grace_until > clock_timestamp())", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
-  ["services/GrantService.ts", "`SELECT scopes FROM principal_credentials", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/GrantService.ts", "`SELECT scopes, narrowed_scopes, metadata FROM principal_credentials", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/PrincipalService.ts", "c.scopes, c.expires_at, c.revoked_at, c.transport, c.grace_until,", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/PrincipalService.ts", "{ principalId: input.principalId, scopes: input.scopes, transport: input.transport }, actor, transaction);", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/PrincipalService.ts", "transport, secret_ciphertext, encryption_key_id, rotated_from_id,", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
@@ -172,16 +189,28 @@ export const READER_REGISTER: Array<[string, string, ReaderClass, string]> = [
   ["services/PrincipalService.ts", "c.credential_type, c.expires_at, c.revoked_at, c.transport, p.*", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/PrincipalService.ts", "`SELECT c.id AS cred_id, c.principal_id, c.key_id, c.label, c.scopes, c.transport,", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/PrincipalService.ts", "c.credential_type, c.expires_at, c.revoked_at, c.grace_until, c.rotated_from_id, p.*", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
+  ["services/PrincipalService.ts", "`SELECT id, key_id, label, scopes, narrowed_scopes, transport, metadata, credential_type, created_at, expires_at", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/PrincipalService.ts", "scopes: c.scopes,", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
+  ["services/PrincipalService.ts", "transport: c.transport,", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
+  ["services/IdentityAndConnectorChangeTargets.ts", "!Array.isArray(ic.scopes) ||", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
+  ["services/IdentityAndConnectorChangeTargets.ts", "!ic.scopes.every((s): s is string => typeof s === 'string' && s.trim().length > 0)", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
+  ["services/IdentityAndConnectorChangeTargets.ts", "const rawTransport = ic.transport ?? 'any';", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
+  ["services/IdentityAndConnectorChangeTargets.ts", "const scopes = [...new Set(ic.scopes.map((s) => s.trim()))];", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
+  ["services/IdentityAndConnectorChangeTargets.ts", "ic.scopes.length === 0 ||", 'NOT_A_READER', "not a read of a stored credential (text, a request body, an INSERT column list or a value already read)"],
   ["services/SubscriberActorService.ts", "c.scopes AS credential_scopes,", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/SubscriberActorService.ts", "c.grace_until AS credential_grace_until,", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
   ["services/SubscriberActorService.ts", "c.transport AS credential_transport", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/SubscriberActorService.ts", "AND (c.grace_until IS NULL OR c.grace_until > NOW())", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
   ["services/SubscriberActorService.ts", "AND COALESCE(c.transport, 'any') IN ('any', $2)", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
-  ["services/TaskElementService.ts", "const credential = await client.query(`SELECT scopes FROM principal_credentials WHERE id=$1 AND principal_id=$2 AND revoked_at IS NULL", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/TaskElementService.ts", "const credential = await client.query(`SELECT scopes, narrowed_scopes, metadata FROM principal_credentials WHERE id=$1 AND principal_id=$2 AND revoked_at IS NULL", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   // Card 41e24358: arm 3 of the usable-Verifier predicate reads every live credential's scopes when it is evaluated.
-  ["services/VerifierUsability.ts", "`SELECT scopes FROM principal_credentials", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
+  ["services/VerifierUsability.ts", "`SELECT scopes, narrowed_scopes, metadata FROM principal_credentials", 'PER_REQUEST_READ', "reads the stored row when it is used, with no cache"],
   ["services/WarrantService.ts", "AND (c.grace_until IS NULL OR c.grace_until > NOW()))`,", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
   ["services/WarrantService.ts", "AND (c.grace_until IS NULL OR c.grace_until > NOW())) AS live", 'LIVENESS_FILTER', "a grace/liveness filter, not a scope reader"],
+  ["services/gateway/GatewayOboService.ts", "pc.secret_hash AS pc_secret_hash, pc.scopes AS pc_scopes, pc.metadata AS pc_metadata,", 'PER_REQUEST_READ', "reads the stored OBO token row per request under pool.query, with no cache"],
+  ["services/gateway/GatewayOboService.ts", "pc.expires_at AS pc_expires_at, pc.revoked_at AS pc_revoked_at, pc.grace_until AS pc_grace_until,", 'LIVENESS_FILTER', "a grace/liveness filter on the OBO token row, not a scope reader"],
+  ["services/gateway/GatewayOboService.ts", "src_pc.id AS src_id, src_pc.scopes AS src_scopes, src_pc.narrowed_scopes AS src_narrowed_scopes,", 'PER_REQUEST_READ', "reads the stored source gateway credential scopes per request under pool.query, with no cache"],
+  ["services/gateway/GatewayOboService.ts", "src_pc.grace_until AS src_grace_until, src_pc.transport AS src_transport,", 'PER_REQUEST_READ', "reads the stored source gateway grace/transport per request under pool.query, with no cache"],
 ];
 
 function walk(dir: string, out: string[] = []): string[] {
@@ -277,7 +306,11 @@ describe('C-1 the writer register (AZ-A13 G.1): AuthorityEditExecutor.apply is t
     expect(WRITER_REGISTER.filter((entry) => entry[2] === 'AUTHORITY_EDIT').every((entry) => entry[0] === 'services/AuthorityEditExecutor.ts')).toBe(true);
     // The executor writes the edited columns in place, and nothing else of the row.
     const executor = WRITERS.filter((hit) => hit.file === 'services/AuthorityEditExecutor.ts' && /UPDATE principal_credentials/.test(hit.text));
-    expect(executor.map((hit) => setColumns(hit.content, hit.index).sort().join(','))).toEqual(['scopes,transport', 'scopes']);
+    // E754/E768: a switch-off widening of an appointed Main writes the stored scopes, the narrowing and the pin together;
+    // E755, E776: a role promotion narrows Main keys and records on an unstamped key what it added. RF-4 4.3: a write that decides a
+    // Main key's narrowing (the edit and the seed) also stamps it seeded in its metadata, and nothing else. E773: an edit taking a
+    // Main key off holds:write writes the stored scopes, the pin, its narrowing and the stamp together.
+    expect(executor.map((hit) => setColumns(hit.content, hit.index).sort().join(','))).toEqual(['metadata,narrowed_scopes,scopes,transport', 'metadata,narrowed_scopes,transport', 'metadata,narrowed_scopes,scopes,transport', 'scopes,transport', 'scopes', 'metadata,narrowed_scopes', 'metadata,narrowed_scopes']);
   });
 
   it('every UPDATE_OTHER really writes no edited column (the SET clause is read)', () => {

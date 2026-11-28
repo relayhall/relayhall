@@ -29,6 +29,25 @@ that is the same name after folding, and a reference any Service row records;
 and the order of a refused act: its denied audit row is written before the
 refusal answers.
 
+D1-d (owner ruling E500) adds four controls on the format /2 certificate,
+each run against the unit suite alone: its sha256 compared with the bundle
+fingerprint, exactly one PEM block, the endpoint host named, and the validity
+dates; and three against the live trust suite
+(knowledgeEndpointTrustLive.test.ts): the registration's pin write, the replace
+act's step-up burn, and migration 175's pinned-for-life trigger (the suite
+re-applies the migration FILE inside a rolled-back probe, so a mutated trigger
+is what it meets).
+
+KA-3 (owner ruling E612, the E597 amendment B1 and K-C6) adds eight controls
+on the `knowledge.source_configuration` change target, each run against its
+live suite alone (knowledgeSourceConfigurationTargetLive.test.ts): the target
+decided by a root session only (an operator administrator refused), the
+apply's own DECIDER_CEILING_EXCEEDED for a session without root, a secret
+field and an endpoint carrying URL credentials refused, every filed "before"
+field re-checked at decide (not only the first), every changed field filed
+with its before value, the stored-session rule (the break-glass session
+refused), and nothing edited at decide.
+
 Each run gets one of three verdicts:
   RED           every test ran, and exactly the declared tests failed, each at
                 an expect().
@@ -67,8 +86,19 @@ SUITES = [
     'src/__tests__/knowledgeSourceRegistration.test.ts',
 ]
 ORDER_SUITE = 'src/__tests__/refusalAuditOrder.test.ts'
-ALL_SUITES = [*SUITES, ORDER_SUITE]
+UNIT_SUITE = 'src/__tests__/knowledgeSourceRegistration.test.ts'
+# D1-d (owner ruling E500): the pinned trust dial and "Replace endpoint certificate", live.
+TRUST_SUITE = 'src/__tests__/knowledgeEndpointTrustLive.test.ts'
+# KA-3 (owner ruling E612): a knowledge source's configuration as a change request, live.
+CONFIGURATION_SUITE = 'src/__tests__/knowledgeSourceConfigurationTargetLive.test.ts'
+ALL_SUITES = [*SUITES, ORDER_SUITE, TRUST_SUITE, CONFIGURATION_SUITE]
+CONFIGURATION_SERVICE = 'backend/src/services/KnowledgeSourceChangeTargets.ts'
+TARGETS = 'backend/src/utils/changeTargets.ts'
+TARGET_TABLE = 'backend/src/utils/changeTargetTable.ts'
 SERVICE = 'backend/src/services/KnowledgeSourceRegistration.ts'
+# D1-d (owner ruling E500): the endpoint certificate reader of format /2.
+TRUST = 'backend/src/services/KnowledgeEndpointTrust.ts'
+MIGRATION_175 = 'backend/src/migrations/175_knowledge_endpoint_trust.sql'
 ROUTE = 'backend/src/routes/knowledgeSourceRegistrations.ts'
 
 LS = '(S) the step-up is bound to the action and the fingerprint '
@@ -80,6 +110,7 @@ UC = '(C) the fingerprint confirmation '
 UR = '(R) the return bundle and the state carry public material and names only '
 LK = '(K) the derived channel-credential reference must be free '
 LO = '(O) the registration act answers a refusal only after its denied audit row is written '
+UP = '(P) bundle format /2 carries the endpoint certificate; the core pins exactly the confirmed one '
 
 STEP_UP = {
     LS + 'refuses a missing token with the challenge naming the action and the fingerprint',
@@ -88,6 +119,10 @@ STEP_UP = {
     LS + "refuses a token bound to another Account's and spends nothing",
     LS + 'refuses a spent token on replay',
     LA + '(A) an administrator session registers the source in one act with one audit row',
+    # The F14 format /2 bundle case (D-2) asserts its own step-up is spent, so an
+    # act that burns nothing reddens it too (measured on the full tier, 21 Nov).
+    ('(F14 / D-2) registration bundles between 100 KiB and 300 KiB under the 1 MiB JSON body ceiling '
+     'registers an F14 format /2 bundle between 100 KiB and 300 KiB end-to-end and spends its step-up'),
 }
 SESSION_ONLY = {
     LG + 'a root bearer is refused on the act and on every read',
@@ -98,7 +133,27 @@ SESSION_ONLY = {
 CONFIRMATION_CHECKED = {
     LB + 'a fingerprint that does not match',
     UC + 'records how it was confirmed, and refuses a mismatch or a missing method by name',
+    UP + 'the confirmation still binds the fingerprint the administrator compared',
 }
+# D1-d: each guard of the format /2 certificate, red alone in the unit suite.
+PEM_FINGERPRINT = {UP + 'refuses a certificate whose sha256 is not the bundle fingerprint by name'}
+PEM_EXACTLY_ONE = {UP + 'refuses two certificates by name', UP + 'refuses a certificate with its private key by name'}
+PEM_NAMES_ENDPOINT = {UP + 'refuses a certificate that does not name the endpoint host by name'}
+PEM_CURRENT = {UP + 'refuses an expired certificate by name'}
+TP = '(P) a format /2 registration pins the Service; its search trusts exactly that certificate '
+TR = '"Replace endpoint certificate": a session + step-up act on a pinned source '
+TC = 'the core function runs in the transaction of its caller, burns no step-up and records the evidence it is given '
+PIN_WRITE = {
+    TP + 'a /2 registration records the certificate and pins the row in the same act, with one audit row',
+    TP + 'the administration read (the Knowledge page) reports the pinned source as pinned, with the pinned fingerprint',
+    TP + 'the search reaches the pinned source with no test trust anchor',
+    TC + 'refuses a stale expected certificate, applies with the current one, names the evidence, and rolls back with its caller',
+}
+REPLACE_STEP_UP = {
+    TR + '(A) the act re-pins the row in one transaction, keeps the revision, writes ONE audit row, and the next search trusts the new certificate',
+    TR + "(S) after the act, the step-up is bound to the action and the NEW fingerprint: none, another action's, another fingerprint's and another Account's are refused",
+}
+PINNED_FOR_LIFE = {'(M) migration 175 pins its CHECKs by name, and a pinned row stays pinned for life'}
 CONFIRMATION_RECORDED = {
     LA + '(A) an administrator session registers the source in one act with one audit row',
 }
@@ -129,6 +184,37 @@ AUDIT_BEFORE_ANSWER = {
     LO + 'the denied row carries the named details of the refusal it answers',
     LO + 'a failed denied-audit write still answers the refusal by name, after the attempt, and is logged as a warning '
          'without the caught text',
+}
+
+CF = '(F) filing: anyone the door admits prepares; filing changes nothing and reads no owner-plane value '
+CD = '(D) deciding: a root session only, one step-up, applied as filed '
+CP = '(P) parity per plane (E537): MCP, REST, the CLI and the session door '
+CONFIGURATION_ROOT_ONLY = {
+    CD + 'D1: an operator administrator sees the item and is refused, before the step-up is spent; her own filing too',
+    CP + 'P2: the preview names the target as requestable on every filing door, decided by a root session only',
+}
+CONFIGURATION_CEILING = {
+    CD + 'D3: the apply refuses DECIDER_CEILING_EXCEEDED to a session without root, and applies for one with it',
+}
+CONFIGURATION_SECRET_FIELD = {
+    CF + 'F2: a secret value is refused SECRET_VALUE_REFUSED wherever it is named, and nothing is written',
+    CP + 'P1: the same change files the same stored request on every plane, and each refuses a secret alike',
+}
+CONFIGURATION_SECRET_URL = {
+    CF + 'F2: a secret value is refused SECRET_VALUE_REFUSED wherever it is named, and nothing is written',
+}
+CONFIGURATION_EVERY_BEFORE = {
+    CD + 'D4: a stale before value lapses the item TARGET_CHANGED, committed; every filed field is compared, not only the first',
+}
+CONFIGURATION_BEFORE_FILED = {
+    CF + 'F3: every changed field carries its before value; unknown fields, an unchanged change and a non-knowledge Service are '
+         'refused by name',
+}
+CONFIGURATION_STORED_SESSION = {
+    CD + 'D5: a bearer and the break-glass session are refused, the token unspent and the item pending',
+}
+CONFIGURATION_AS_FILED = {
+    CD + 'D6: approved or denied as filed: any edit is EDIT_ONLY_NARROWS and a fingerprint is UNKNOWN_FIELD, the token unspent',
 }
 
 # (name, file, anchor, replacement, the exact set of tests that must fail)
@@ -172,10 +258,99 @@ CONTROLS = [
      '  if (beforeAnswer) await beforeAnswer(code, details);\n  answer();\n',
      '  answer();\n  if (beforeAnswer) await beforeAnswer(code, details);\n',
      AUDIT_BEFORE_ANSWER),
+    ('the certificate of a /2 bundle is not compared with its fingerprint', SERVICE,
+     '  if (certificate.sha256 !== expectedSha256) {\n',
+     '  if (false && certificate.sha256 !== expectedSha256) {\n',
+     PEM_FINGERPRINT),
+    ('more than one PEM block is read as one certificate', TRUST,
+     "  if (blocks.length !== 1 || blocks[0][1] !== 'CERTIFICATE' || outside.length > 0) {\n",
+     "  if (false && (blocks.length !== 1 || blocks[0][1] !== 'CERTIFICATE' || outside.length > 0)) {\n",
+     PEM_EXACTLY_ONE),
+    ('a certificate that does not name the endpoint host is accepted', SERVICE,
+     '  if (unnamed !== undefined) {\n',
+     '  if (false && unnamed !== undefined) {\n',
+     PEM_NAMES_ENDPOINT),
+    ('an expired certificate is accepted', SERVICE,
+     '  if (!certificateCurrent(certificate)) {\n',
+     '  if (false && !certificateCurrent(certificate)) {\n',
+     PEM_CURRENT),
+    ('a /2 registration does not pin the Service row', SERVICE,
+     '    if (bundle.certificate) {\n',
+     "    if (bundle.certificate && bundle.bundleSha256 === '') {\n",
+     PIN_WRITE),
+    ('the replace act burns no step-up', SERVICE,
+     "    if (typeof input.stepUpToken !== 'string' || input.stepUpToken.length === 0) {\n"
+     "      throw await stepUpRequiredError(input.principalId, KNOWLEDGE_SOURCE_CERTIFICATE_REPLACE_STEP_UP_ACTION, certificate.sha256,\n"
+     "        `Replacing an endpoint certificate needs a single-use step-up bound to (${KNOWLEDGE_SOURCE_CERTIFICATE_REPLACE_STEP_UP_ACTION}, the new certificate fingerprint)`,\n"
+     "        client);\n"
+     "    }\n"
+     "    const stepUp = await stepUpService.consume(client, {\n"
+     "      token: input.stepUpToken, principalId: input.principalId,\n"
+     "      action: KNOWLEDGE_SOURCE_CERTIFICATE_REPLACE_STEP_UP_ACTION, targetId: certificate.sha256,\n"
+     "    });\n",
+     "    const stepUp = { tokenId: '00000000-0000-4000-8000-000000000000', method: 'none' };\n",
+     REPLACE_STEP_UP),
+    ('a pinned row may go back to the default trust store', MIGRATION_175,
+     "  IF OLD.knowledge_endpoint_trust = 'pinned' AND NEW.knowledge_endpoint_trust IS DISTINCT FROM 'pinned' THEN\n",
+     '  IF false THEN\n',
+     PINNED_FOR_LIFE),
+    # KA-3: the configuration target (owner ruling E612, B1 and K-C6).
+    # The root-only list in changeTargets.ts is the fallback for a target the table does not define;
+    # this one is defined, so its row's decider tier is the live rule.
+    ('a configuration change is decided by an administrator, not by a root session alone', TARGET_TABLE,
+     "    type: 'knowledge.source_configuration',\n    family: 'knowledge',\n    actIds: ['R9'],\n    filerTier: 'user',\n    decider: { tier: 'root' },\n",
+     "    type: 'knowledge.source_configuration',\n    family: 'knowledge',\n    actIds: ['R9'],\n    filerTier: 'user',\n    decider: { tier: 'administrator' },\n",
+     CONFIGURATION_ROOT_ONLY),
+    ("the configuration apply runs for a session without root (no DECIDER_CEILING_EXCEEDED)", CONFIGURATION_SERVICE,
+     "  if (!input.deciderScopes.includes('root')) {\n",
+     "  if (!input.deciderScopes.includes('root') && input.deciderScopes.length < 0) {\n",
+     CONFIGURATION_CEILING),
+    ('a configuration change may carry a secret field', CONFIGURATION_SERVICE,
+     "export const CONFIGURATION_SECRET_FIELDS: readonly string[] = ['deliverySecret'];\n",
+     "export const CONFIGURATION_SECRET_FIELDS: readonly string[] = [];\n",
+     CONFIGURATION_SECRET_FIELD),
+    ('a configuration change may carry an endpoint with URL credentials', CONFIGURATION_SERVICE,
+     "    return parsed.username.length > 0 || parsed.password.length > 0;\n",
+     "    return (parsed.username.length > 0 || parsed.password.length > 0) && parsed.port === 'never';\n",
+     CONFIGURATION_SECRET_URL),
+    ('the configuration re-check compares only the first filed before field', CONFIGURATION_SERVICE,
+     "  const moved = Object.keys(before).sort()\n",
+     "  const moved = Object.keys(before).sort().slice(0, 1)\n",
+     CONFIGURATION_EVERY_BEFORE),
+    ('a configuration change may name a field without its before value', CONFIGURATION_SERVICE,
+     "  if (unpaired.length > 0) {\n",
+     "  if (unpaired.length > 0 && unpaired.length < 0) {\n",
+     CONFIGURATION_BEFORE_FILED),
+    # The decide path reads this list itself (ChangeRequestService, the STORED_SESSION_TARGETS test), whatever
+    # the table row says, so the list line is the live rule that the break-glass session meets at decide.
+    ('a configuration change is decided on the break-glass session', TARGETS,
+     "  'knowledge.source_register', 'knowledge.source_certificate', KNOWLEDGE_CONFIGURATION_TARGET,\n",
+     "  'knowledge.source_register', 'knowledge.source_certificate',\n",
+     CONFIGURATION_STORED_SESSION),
+    ('a configuration change may be edited at decide', CONFIGURATION_SERVICE,
+     "  [KNOWLEDGE_CONFIGURATION_TARGET]: [],\n",
+     "  [KNOWLEDGE_CONFIGURATION_TARGET]: ['knowledgeSubjectMode'],\n",
+     CONFIGURATION_AS_FILED),
 ]
 # The suites a control runs, when not SUITES (see the module docstring).
 CONTROL_SUITES = {
     'a refusal of the act answers before its denied audit row is written (respond first)': [ORDER_SUITE],
+    'the certificate of a /2 bundle is not compared with its fingerprint': [UNIT_SUITE],
+    'more than one PEM block is read as one certificate': [UNIT_SUITE],
+    'a certificate that does not name the endpoint host is accepted': [UNIT_SUITE],
+    'an expired certificate is accepted': [UNIT_SUITE],
+    'a /2 registration does not pin the Service row': [TRUST_SUITE],
+    'the replace act burns no step-up': [TRUST_SUITE],
+    'a pinned row may go back to the default trust store': [TRUST_SUITE],
+    # KA-3: each configuration control runs against its live suite alone.
+    'a configuration change is decided by an administrator, not by a root session alone': [CONFIGURATION_SUITE],
+    'the configuration apply runs for a session without root (no DECIDER_CEILING_EXCEEDED)': [CONFIGURATION_SUITE],
+    'a configuration change may carry a secret field': [CONFIGURATION_SUITE],
+    'a configuration change may carry an endpoint with URL credentials': [CONFIGURATION_SUITE],
+    'the configuration re-check compares only the first filed before field': [CONFIGURATION_SUITE],
+    'a configuration change may name a field without its before value': [CONFIGURATION_SUITE],
+    'a configuration change is decided on the break-glass session': [CONFIGURATION_SUITE],
+    'a configuration change may be edited at decide': [CONFIGURATION_SUITE],
 }
 
 IGNORED = ('.git', 'graphify-out', 'node_modules', 'dist', 'coverage', '__pycache__', '.pytest_cache')

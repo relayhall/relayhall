@@ -9,14 +9,49 @@ through the production router and the MCP ingress:
   backend/src/__tests__/knowledgeConsoleLive.test.ts           (two Accounts, router + MCP + stub source)
   frontend/src/pages/KnowledgePage.console.test.tsx             (the console page, vitest)
   frontend/src/components/knowledge/KnowledgeReader.test.tsx    (the shared reader, vitest)
+  frontend/src/components/knowledge/markdown/knowledgeMarkdown.test.ts  (the note renderer and its sanitiser, vitest)
+  frontend/src/components/knowledge/markdown/diagramFrame.test.ts       (the isolated diagram frame, vitest)
+  frontend/src/pages/KnowledgeReadPage.test.tsx                 (the full-page reader, vitest)
+  frontend/src/components/knowledge/KnowledgeNotes.test.tsx     (the Notes explorer, vitest)
+  frontend/src/components/knowledge/KnowledgeBrowse.test.tsx    (Browse, knowledge views slice S4, vitest)
 
 The first three controls remove a core arm the console relies on: the selector
 limb of the source list, the selector limb of the search fan-out, and the
 selector arm of the get route. Each must redden the live tests that show a
 caller without access to a source seeing nothing from it. The next four break
 the page or the reader: filter results on the client, drop a fact from the
-explain view, drop a degraded source from the coverage lines, and render source
-bytes as markup.
+explain view, drop a degraded source from the coverage lines, and render the
+Raw view's source bytes as markup.
+
+Since KV-1 (card d1063d31) the reader shows a note as RENDERED Markdown by
+default, and the plain-text `<pre>` serves only the Raw view and a binary
+window. Seven controls attack that default path, each through the reader
+where a reader test can see it: the renderer's output inserted without the
+sanitiser; the sanitiser keeping event handlers; the sanitiser's URL rule
+dropped; a drawn diagram inlined as markup instead of a `data:` image; the
+frame's answer used without the output pass; and either side of the frame
+protocol accepting a message from any window and origin.
+
+Seven more reach every other place where note or source bytes meet the DOM
+(review round 3): the full page's Raw view as markup; the loading fallback of
+the page and of the side panel as markup (the gate in their tests holds the
+renderer chunk); a code block's or a diagram's source put in unescaped; the
+full-page link built without its encoding; and a reference link made for an id
+that is not a UUID. The full page shares the failure map, so the two failure-map
+controls that redden a page test declare it too.
+
+Review round 3c adds 59 more (CENSUS_CONTROLS): every place the full page,
+the side panel, the console's results and the Notes explorer show note, source
+or answer text as React text (titles and the table of contents with their
+entities decoded, source names, facts, tags, snippets, references, the core's
+own failure words), each rendered as markup instead. Their suites carry one
+test per place, each holding a markup-shaped value that must stay text. Values
+that pass a pattern admitting no markup and the code's own literals have none.
+
+Browse (card 864da0f4, knowledge views slice S4) adds eleven (S4_CONTROLS): every
+place Browse shows source or core text rendered as markup, the link index state
+shown as a failure, an "updated" order offered, and the paging guards (re-arm
+after a failure, read past a seen cursor, no ceiling, two reads in flight).
 
 The rest hold the ONE failure map the reader and the console share
 (knowledgeModel.ts classifyKnowledgeFailure), one control per class of code the
@@ -28,6 +63,13 @@ search input, and an unknown code each shown as the access sentence. One drops
 the read receipt's UUID form of the audit reference, and one drops a v1
 answer's compartment from the reader.
 
+Before any suite runs, the mutated frontend copy must type-check (`tsc
+--noEmit`, incremental across the runs): a control whose mutant does not
+compile proves nothing, so it stops the drill as an error, as does an anchor
+that does not match exactly once. The check keeps every rule of the project's
+tsconfig except the two unused-declaration rules: a mutant that removes the
+only use of a constant (the failure-map controls do) is still a valid program.
+
 Each run gets one of three verdicts:
   RED           every test ran, and exactly the declared tests failed, each at
                 an assertion.
@@ -38,10 +80,11 @@ Each run gets one of three verdicts:
                 database, a test that failed by a thrown error). No verdict on
                 the control; the drill still fails (exit status 3).
 A jest failure is at an assertion when its message carries `expect(`; a vitest
-failure when every message is an assertion's own (`expected ...`, or a jest-dom
-matcher's `expect(element)...`) or a Testing Library query that found nothing
-(`Unable to find ...`), because the vitest JSON report carries the message
-without the error's name. Every control declares a
+failure when every message is an assertion's own (`expected ...`; after the
+assertion's own message, the chai shape `<message>: expected <x> [not ]to ...`;
+or a jest-dom matcher's `expect(element)...`) or a Testing Library query that
+found nothing (`Unable to find ...`), because the vitest JSON report carries
+the message without the error's name. Every control declares a
 different set, so no two can be satisfied by one assertion. The source tree is
 never edited: its bytes are fingerprinted before and after.
 
@@ -78,13 +121,27 @@ from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = ['src/__tests__/knowledgeConsoleLive.test.ts']
-FRONTEND_SUITES = ['src/pages/KnowledgePage.console.test.tsx', 'src/components/knowledge/KnowledgeReader.test.tsx']
+FRONTEND_SUITES = ['src/pages/KnowledgePage.console.test.tsx', 'src/components/knowledge/KnowledgeReader.test.tsx',
+                   'src/components/knowledge/markdown/knowledgeMarkdown.test.ts',
+                   'src/components/knowledge/markdown/diagramFrame.test.ts', 'src/pages/KnowledgeReadPage.test.tsx',
+                   'src/components/knowledge/KnowledgeNotes.test.tsx', 'src/components/knowledge/KnowledgeBrowse.test.tsx']
 ROUTE = 'backend/src/routes/knowledge.ts'
 EXECUTOR = 'backend/src/services/KnowledgeFanoutExecutor.ts'
 ARMS = 'backend/src/services/KnowledgeArmEvaluator.ts'
 PAGE = 'frontend/src/pages/KnowledgePage.tsx'
 MODEL = 'frontend/src/components/knowledge/knowledgeModel.ts'
 READER = 'frontend/src/components/knowledge/KnowledgeReader.tsx'
+RENDERER = 'frontend/src/components/knowledge/markdown/knowledgeMarkdown.ts'
+VIEW = 'frontend/src/components/knowledge/markdown/KnowledgeMarkdownView.tsx'
+CLIENT = 'frontend/src/components/knowledge/markdown/diagramFrameClient.ts'
+PROTOCOL = 'frontend/src/components/knowledge/markdown/diagramProtocol.ts'
+READ_PAGE = 'frontend/src/pages/KnowledgeReadPage.tsx'
+READ_LINKS = 'frontend/src/components/knowledge/knowledgeRead.ts'
+NOTES = 'frontend/src/components/knowledge/knowledgeNotes.ts'
+NOTES_VIEW = 'frontend/src/components/knowledge/KnowledgeNotes.tsx'
+BROWSE = 'frontend/src/components/knowledge/KnowledgeBrowse.tsx'
+BROWSE_MODEL = 'frontend/src/components/knowledge/knowledgeBrowse.ts'
+PROPERTIES = 'frontend/src/components/knowledge/KnowledgeNoteProperties.tsx'
 
 L_LIST = ('(1) the queryable set the console lists each Account lists only the sources its selector covers, and the '
           'other source is absent from the bytes')
@@ -118,18 +175,150 @@ P_ACCESS = 'honest states a search refused for access shows the one access sente
 P_UNKNOWN = 'honest states an unknown search failure is a generic failure with Retry, never the access sentence'
 P_LIST_RETRY = 'honest states a source list that fails to load offers Retry, which reads the list again'
 R_CHANGED = 'refusals and failures content that changed between windows has its own words'
-R_READS = ('reading reads the sealed handle through GET /knowledge-contents only, and shows the bytes as quoted plain '
-           'text')
+R_READS = ('reading reads the sealed handle through GET /knowledge-contents only, and shows the bytes rendered '
+           '(sanitised) or raw')
+R_DIAGRAM = ('reading a drawn diagram is shown as a data: image, never as markup in the panel; its source stays as code')
+M_MEDIA = 'rendering raw HTML images and media are removed, so nothing is fetched'
+M_URL_RULE = ('raw HTML links (m1, m3) a raw link to anything but http(s), mailto or an in-note anchor loses its href')
+M_INERT = 'sanitisation (no script execution, no javascript: links) payload is inert after rendering: '
+# The corpus payloads the sanitiser alone makes inert: raw HTML. The other seven (the Markdown links and image to
+# javascript:/data:, the reference link, and <BODY ONLOAD>) are inert before it: the link and image renderers never
+# emit such a URL, and the HTML parser drops a body tag inside the reader's container.
+RAW_HTML_PAYLOADS = (
+    '<script>alert(1)</script>',
+    '<SCRIPT SRC=https://xss.example/xss.js></SCRIPT>',
+    '<IMG SRC="javascript:alert(\'XSS\');">',
+    '<IMG SRC=javascript:alert(&quot;XSS&quot;)>',
+    '<IMG """><SCRIPT>alert("XSS")</SCRIPT>">',
+    '<IMG SRC=# onmouseover="alert(\'xxs\')">',
+    '<img src=x onerror="&#0000106&#0000097&#0000118&#0000097&#0000115&#0000099&#0000114&#0000105&#0000112&#0000116&#0000058alert(1)">',
+    '<a href="jav&#x09;ascript:alert(1)">tab</a>',
+    '<a href=" &#14;  javascript:alert(1)">space</a>',
+    '<a href="JaVaScRiPt:alert(1)">case</a>',
+    '<a href="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==">data</a>',
+    '<a href="vbscript:msgbox(1)">vb</a>',
+    '<svg onload=alert(1)>',
+    '<svg><script>alert(1)</script></svg>',
+    '<math><mtext><table><mglyph><style><img src=x onerror=alert(1)>',
+    '<iframe src="javascript:alert(1)"></iframe>',
+    '<object data="javascript:alert(1)"></object>',
+    '<embed src="javascript:alert(1)">',
+    '<form action="javascript:alert(1)"><button>go</button></form>',
+    '<input type="text" value="x" onfocus="alert(1)" autofocus>',
+    '<div style="background:url(javascript:alert(1))">style</div>',
+    '<details open ontoggle=alert(1)>',
+    '<a href="#" onclick="alert(1)">click</a>',
+    '<div id="root" class="modal-overlay">clobber</div>',
+    '<base href="https://evil.example/">',
+    '<meta http-equiv="refresh" content="0;url=javascript:alert(1)">',
+    '<style>body{display:none}</style>',
+    '<noscript><p title="</noscript><img src=x onerror=alert(1)>">',
+    '<a href="https://ok.example" onmouseover="alert(1)">ok</a>',
+)
+# The corpus payloads that carry an event handler on a tag the sanitiser keeps.
+HANDLER_PAYLOADS = (
+    '<details open ontoggle=alert(1)>',
+    '<a href="#" onclick="alert(1)">click</a>',
+    '<a href="https://ok.example" onmouseover="alert(1)">ok</a>',
+)
+P_RAW_PAGE = 'a deep link Raw shows the exact text, and the page title comes back as its own heading'
+P_FALLBACK = 'a deep link while the renderer is still loading, the note is shown as text, never as markup'
+P_DEEP_LINK = ('a deep link loads the note through GET /knowledge-contents with the handle from the link, rendered, with a '
+               'table of contents')
+P_LINKS = ('the links panel is capability-aware (design B6) a declaring source gets outgoing links, backlinks and '
+           'references, each note at its own full-page link')
+P_PAGE_ACCESS = ('the page refusal comes only from the get read five refused codes are one page state that names no code '
+                 '(403 {"success":false,"refused":"not_authorized","protocol_version":2,"status":"refused","code":"refused",'
+                 '"auditRef":"22222222-2222-4222-8222-222222222222"})')
+P_PAGE_TRANSIENT = 'the page refusal comes only from the get read a source that is unavailable for now offers Retry, not the refusal'
+R_FALLBACK = 'reading while the renderer is still loading, the note is shown as text, never as markup'
+R_FULL_PAGE = 'reading the side panel offers "Open full page" at the note\'s own link (S1), from the read\'s provenance'
+M_CODE = 'rendering code is highlighted with spans and classes only; an unknown language stays plain'
+M_DIAGRAM_TEXT = ('diagram pre-check (design \u00a76.1 control 3) a diagram keeps its source as text in the placeholder, '
+                  'whatever markup it holds')
+F_SHAPE = ('message checks the dashboard accepts an answer only from the frame window, from an opaque origin, in the '
+           'exact shape')
+F_FRAME_SHAPE = 'message checks the frame accepts a request only from its parent, from the dashboard origin, in the exact shape'
+F_READY = ("the frame element (isolation) a ready frame gets the request; its answer passes the output pass; another "
+           "window's answer is ignored")
+F_ENTRY = ('the frame entry (review round 1, m6) the frame draws only for its parent posting from the dashboard origin; '
+           'a message from any other origin is ignored')
 R_RETRY = 'refusals and failures an unreachable service offers Retry, which reads again'
-R_PANEL = ('the panel closes on its button, on Escape and on the scrim, never on a click inside; Expand is a toggle '
-           'that keeps its name')
+R_PANEL = 'the panel closes on its button, on Escape and on the scrim, never on a click inside'
+
+# Link browsing (card dc72ced5, knowledge views design v5 section 5, slice S2): the link rewrite before the
+# sanitiser (the design's mutant: rewrite after it), the sanitiser keeping only this render's reader links, the reader
+# resolving no name, the one links read on a refused get, the link index update, and every new place link browsing
+# shows source text. Each declares exactly the drill-suite tests its mutant reddened (measured on the candidate).
+S2_CONTROLS = [
+    ('rewrite wikilinks after the sanitiser', RENDERER,
+     '  return { html: sanitizeKnowledgeHtml(raw, readerHrefs), headings, diagrams, unresolvedLinks };',
+     '  return { html: sanitizeKnowledgeHtml(raw, readerHrefs).replace(/<span class="kn-link-unavailable kn-wikilink-unavailable"[^>]*>([^<]*)<\\/span>/g, (_m, t: string) => `<a href="${t}" data-kn-link="">${t}</a>`), headings, diagrams, unresolvedLinks };',
+     {'bounded link paging (review round 1, B1) a grey link while more pages remain says plainly it is not loaded yet, and reads nothing for it', 'link browsing (S2) a grey link says it is not loaded yet; the next links page then opens a later link, at its heading', 'link browsing (S2) a links failure leaves the note and its wikilinks grey, with the panel saying links are not available', 'link browsing (S2) wikilinks a links page released become reader links before the sanitiser; the rest is grey; a javascript: raw stays dead', 'link browsing before the link index is present (not_available_yet) outgoing links and backlinks both say they come with the link index update; body links stay grey; no error, no "no links"', 'link browsing: the wikilink rewrite (S2) a javascript: raw stays dead: it opens the reader page the source released, never a javascript: URL', 'link browsing: the wikilink rewrite (S2) a released wikilink becomes a reader link with its alias as text; anything else is grey text that says why', "link browsing: the wikilink rewrite (S2) a wikilink's text is shown as text, whatever markup it holds"}),
+    ('keep any reader-shaped href the note wrote', RENDERER,
+     "    const rewritten = element.tagName === 'A' && target !== null && rewrittenHrefs.has(target);",
+     "    const rewritten = element.tagName === 'A' && target !== null && (rewrittenHrefs.has(target) || target.startsWith('/knowledge/read?'));",
+     {'link browsing: the wikilink rewrite (S2) the rewrite runs before the sanitiser: a note cannot write its own reader link or mark an anchor as released'}),
+    ("put a wikilink's text in unescaped", RENDERER,
+     '          const text = escapeHtml(wikilinkText(body));',
+     '          const text = wikilinkText(body);',
+     {"link browsing: the wikilink rewrite (S2) a wikilink's text is shown as text, whatever markup it holds"}),
+    ('put a vault image name in unescaped', RENDERER,
+     'Image (not shown here): ${escapeHtml(name.trim())}</span>`;',
+     'Image (not shown here): ${name.trim()}</span>`;',
+     {'link browsing: the wikilink rewrite (S2) a vault image name is shown as text, whatever markup it holds'}),
+    ('resolve a wikilink by its name, not the released text', READ_PAGE,
+     '    return { hrefFor: (raw: string) => targets.get(raw) ?? null };',
+     "    return { hrefFor: (raw: string) => targets.get(raw) ?? [...targets.entries()].find(([k]) => k.split('|')[0].trim().toLowerCase() === raw.split('|')[0].trim().toLowerCase())?.[1] ?? null };",
+     {'link browsing (S2) a grey link says it is not loaded yet; the next links page then opens a later link, at its heading', 'link browsing (S2) wikilinks a links page released become reader links before the sanitiser; the rest is grey; a javascript: raw stays dead'}),
+    ('ask the links read on any refused get', READ_PAGE,
+     '  const probeMap = accessRefused && sourcesKnown && sourceDeclaresOutgoingLinks(source);',
+     "  const probeMap = doc.status === 'failed' && handle !== '' && sourcesKnown;",
+     {'link browsing (S2) a refused get on a source without the links read asks no links read; a retired key or an outage never does'}),
+    ('show the link index update as links unavailable', MODEL,
+     "    if (code === 'not_available_yet') return make('request', LINK_INDEX_PENDING_TEXT, false);",
+     "    if (code === 'not_available_yet') return make('request', 'This source does not support note link navigation.', false);",
+     {'link browsing (S2) the backlinks part says the link index update is pending; outgoing links and the page still show', 'link browsing before the link index is present (not_available_yet) outgoing links and backlinks both say they come with the link index update; body links stay grey; no error, no "no links"'}),
+    ('render the outgoing links: title as markup', READ_PAGE,
+     'entry.handle)}>{unescapeKnowledgeTitle(entry.title)}</Link>',
+     'entry.handle)}><span dangerouslySetInnerHTML={{ __html: String(unescapeKnowledgeTitle(entry.title)) }} /></Link>',
+     {'note and source text on the full page is shown as text (review round 3c) a map of content entry title is shown as text', 'note and source text on the full page is shown as text (review round 3c) an outgoing link title is shown as text'}),
+    ('render the outgoing links: compartment as markup', READ_PAGE,
+     '<span className="knowledge-read-link-meta">{compartmentText(entry.compartment)}</span>',
+     '<span className="knowledge-read-link-meta" dangerouslySetInnerHTML={{ __html: String(compartmentText(entry.compartment)) }} />',
+     {'note and source text on the full page is shown as text (review round 3c) an outgoing link compartment is shown as text'}),
+    ('render the map of content eyebrow source name as markup', READ_PAGE,
+     '<p className="knowledge-read-eyebrow">{`Knowledge · ${sourceName}`}</p>',
+     '<p className="knowledge-read-eyebrow" dangerouslySetInnerHTML={{ __html: `Knowledge · ${sourceName}` }} />',
+     {'note and source text on the full page is shown as text (review round 3c) the map of content eyebrow shows the source name as text'}),
+    ('render the trail step titles as markup', READ_PAGE,
+     'state={{ knReadTrail: trail.slice(0, index), ...originState(origin) }}>{unescapeKnowledgeTitle(step.title)}</Link>',
+     'state={{ knReadTrail: trail.slice(0, index), ...originState(origin) }}><span dangerouslySetInnerHTML={{ __html: String(unescapeKnowledgeTitle(step.title)) }} /></Link>',
+     {'note and source text on the full page is shown as text (review round 3c) a trail step title is shown as text'}),
+    ("render the trail's current title as markup", READ_PAGE,
+     '<li aria-current="page">{title}</li>',
+     '<li aria-current="page" dangerouslySetInnerHTML={{ __html: String(title) }} />',
+     {'note and source text on the full page is shown as text (review round 3c) the trail shows the current note title (decoded heading text) as text'}),
+    ('re-arm the automatic links read after a failure', READ_PAGE,
+     '        walk.blocked = true;\n        setOutgoing({ ...current, loadingMore: false, moreFailed: true });',
+     '        setOutgoing({ ...current, loadingMore: false });',
+     {'bounded link paging (review round 1, B1) a failing next page is read automatically exactly once; the pages already read stay; the button retries', 'bounded link paging (review round 1, B1) a protocol error on page 2 keeps page 1 and says the rest could not be read'}),
+    ('read on past a cursor the walk has already seen', READ_PAGE,
+     '      if (result.page.truncated && (!next || walk.seen.has(next))) {',
+     '      if (result.page.truncated && !next) {',
+     {'bounded link paging (review round 1, B1) a cursor already seen earlier in the walk stops it too', 'bounded link paging (review round 1, B1) a source that gives the same cursor again stops the walk: no loop, no button'}),
+    ('no ceiling on automatic links reads', READ_PAGE,
+     '      if (walk.blocked || walk.autoReads >= AUTO_PAGE_READ_CEILING) return;',
+     '      if (walk.blocked || walk.autoReads < 0) return;',
+     {'bounded link paging (review round 1, B1) automatic reads stop at the ceiling; the button reads on'}),
+]
 
 # (name, file, anchor, replacement, the exact set of tests that must fail)
 CONTROLS = [
     # The source list without limb (c): every visible source is listed.
     ('list every visible source', ROUTE,
-     '    res.json({ success: true, sources: visible.filter((source) => covered.has(source.id)) });',
-     '    res.json({ success: true, sources: visible.filter((source) => covered.has(source.id) || source.id.length > 0) });',
+     '  return visible.filter((source) => covered.has(source.id));',
+     '  return visible.filter((source) => covered.has(source.id) || source.id.length > 0);',
      {L_LIST}),
     # The fan-out without limb (c) at selection: every visible knowledge
     # source is selected. An asserted source is still stopped by its own arm
@@ -164,17 +353,86 @@ CONTROLS = [
      "  for (const entry of coverage.unavailable) states.push(",
      "  for (const entry of coverage.unavailable.slice(coverage.unavailable.length)) states.push(",
      {P_PARTIAL}),
-    # The reader renders source bytes as markup.
-    ('render source bytes as markup', READER,
+    # The reader's plain-text <pre> renders source bytes as markup. Since KV-1 it serves only the Raw view and a
+    # binary window (whose text is the reader's own sentence), so only the test that opens Raw can see it.
+    ("render the Raw view's source bytes as markup", READER,
      "<pre className={`knowledge-reader-text${decoded.binary ? ' knowledge-reader-text--binary' : ''}`}>{decoded.text}</pre>",
      "<pre className={`knowledge-reader-text${decoded.binary ? ' knowledge-reader-text--binary' : ''}`} dangerouslySetInnerHTML={{ __html: decoded.text }} />",
-     {R_READS, R_RETRY, R_PANEL}),
+     {R_READS, 'the leading metadata block (KV-8) a window at offset 0: the block is split off, the body rendered after it, the properties under the facts'}),
+    # -- THE RENDERED DEFAULT PATH (KV-1, card d1063d31) --
+    # The renderer hands marked's output on without its last pass, the sanitiser.
+    ('insert the rendered note without the sanitiser', RENDERER,
+     '  return { html: sanitizeKnowledgeHtml(raw, readerHrefs), headings, diagrams, unresolvedLinks };',
+     '  return { html: raw, headings, diagrams, unresolvedLinks };',
+     {R_READS, M_MEDIA, *(M_INERT + payload for payload in RAW_HTML_PAYLOADS)}),
+    # The sanitiser's attribute list lets event handlers through.
+    ('let the sanitiser keep event handlers', RENDERER,
+     "  'data-kn-diagram', 'data-kn-link',\n];",
+     "  'data-kn-diagram', 'data-kn-link', 'onclick', 'onerror', 'onmouseover', 'onfocus', 'ontoggle',\n];",
+     {R_READS, *(M_INERT + payload for payload in HANDLER_PAYLOADS)}),
+    # The sanitiser's URL rule is dropped: DOMPurify alone keeps relative, tel: and ftp: links.
+    ("drop the sanitiser's URL rule", RENDERER,
+     "    if (target !== null && !rewritten && !ALLOWED_HREF.test(target.trim())) element.removeAttribute('href');\n",
+     "    if (target !== null && !rewritten && !ALLOWED_HREF.test(target.trim()) && target.length < 0) element.removeAttribute('href');\n",
+     {R_READS, M_URL_RULE}),
+    # A drawn diagram is inlined into the note as SVG markup instead of shown as a data: image.
+    ('inline a drawn diagram as markup', VIEW,
+     '        placeholder.replaceChildren(image, details);',
+     "        placeholder.innerHTML = atob(src.slice(src.indexOf(',') + 1));",
+     {R_DIAGRAM}),
+    # The frame's answer becomes an image source without the output pass.
+    ("use the frame's answer without the output pass", CLIENT,
+     '    const clean = sanitizeDiagramSvg(svg);',
+     '    const clean = svg.length > 0 ? svg : sanitizeDiagramSvg(svg);',
+     {F_READY}),
+    # The dashboard accepts a diagram answer from any window and any origin.
+    ('accept a diagram answer from any sender', PROTOCOL,
+     "  if (!frameWindow || event.source !== frameWindow || event.origin !== 'null') return null;",
+     '  if (!frameWindow) return null;',
+     {F_SHAPE, F_READY}),
+    # The frame draws for any window and any origin.
+    ('accept a diagram request from any sender', PROTOCOL,
+     '  if (event.source !== expected.parent || event.origin !== expected.origin) return null;',
+     '  if (expected.parent === undefined) return null;',
+     {F_FRAME_SHAPE, F_ENTRY}),
+    # The full-page reader's Raw view renders source bytes as markup (review round 3, B1).
+    ("render the full page's Raw view as markup", READ_PAGE,
+     "            ) : view === 'raw' ? (\n              <pre className=\"knowledge-read-raw\">{text}</pre>",
+     "            ) : view === 'raw' ? (\n              <pre className=\"knowledge-read-raw\" dangerouslySetInnerHTML={{ __html: text }} />",
+     {P_RAW_PAGE, 'the leading metadata block (KV-8) the Raw view still shows the exact text, block and all'}),
+    # While the renderer chunk loads, the page and the panel show the note through a fallback <pre>.
+    ("render the full page's loading fallback as markup", READ_PAGE,
+     '<Suspense fallback={<pre className="knowledge-read-raw">{text}</pre>}>',
+     '<Suspense fallback={<pre className="knowledge-read-raw" dangerouslySetInnerHTML={{ __html: text }} />}>',
+     {P_FALLBACK}),
+    ("render the side panel's loading fallback as markup", READER,
+     '<Suspense fallback={<pre className="knowledge-reader-text">{decoded.text}</pre>}>',
+     '<Suspense fallback={<pre className="knowledge-reader-text" dangerouslySetInnerHTML={{ __html: decoded.text }} />}>',
+     {R_FALLBACK}),
+    # The renderer puts a code block's or a diagram's source into its markup without escaping it.
+    ("put a code block's source in unescaped", RENDERER,
+     '<code class="hljs">${highlighted ?? escapeHtml(source)}</code>',
+     '<code class="hljs">${highlighted ?? source}</code>',
+     {M_CODE}),
+    ("put a diagram's source in unescaped", RENDERER,
+     'const code = `<pre class="kn-code"><code>${escapeHtml(source)}</code></pre>`;',
+     'const code = `<pre class="kn-code"><code>${source}</code></pre>`;',
+     {M_DIAGRAM_TEXT}),
+    # Links built from source data: the full-page link without its encoding, and a reference link for any id.
+    ('build the full-page link without encoding', READ_LINKS,
+     '  return `/knowledge/read?${new URLSearchParams({ s: sourceId, h: handle }).toString()}`;',
+     '  return `/knowledge/read?s=${sourceId}&h=${handle}`;',
+     {P_DEEP_LINK, R_FULL_PAGE, P_LINKS}),
+    ('link a reference whose id is not a UUID', NOTES,
+     '  if (!isSafeReferenceId(ref.id)) return null;\n',
+     '  if (!isSafeReferenceId(ref.id) && ref.id.length < 0) return null;\n',
+     {P_LINKS}),
     # -- THE SHARED FAILURE MAP, one control per class --
     # An access refusal (the v2 collapsed `refused`) shown as a generic failure.
     ('show an access refusal as a failure', MODEL,
      "  'refused', 'not_authorized', 'source_refused', 'FORBIDDEN',",
      "  'not_authorized', 'source_refused', 'FORBIDDEN',",
-     {R_SAME}),
+     {R_SAME, P_PAGE_ACCESS}),
     # An access refusal that names its cause.
     ('name the cause of an access refusal', MODEL,
      "    if (ACCESS_CODES.has(code)) return make('access', ACCESS_TEXT[surface], false);",
@@ -184,7 +442,7 @@ CONTROLS = [
     ('show a transient code as the access sentence', MODEL,
      "    if (TRANSIENT_CODES.has(code)) return make('unavailable', UNAVAILABLE_TEXT[surface], true);",
      "    if (TRANSIENT_CODES.has(code)) return make('access', ACCESS_TEXT[surface], false);",
-     {R_TRANSIENT, P_TRANSIENT}),
+     {R_TRANSIENT, P_TRANSIENT, P_PAGE_TRANSIENT}),
     ('show an unreadable source answer as the access sentence', MODEL,
      "    if (INVALID_ANSWER_CODES.has(code)) return make('invalidAnswer', INVALID_ANSWER_TEXT, true);",
      "    if (INVALID_ANSWER_CODES.has(code)) return make('access', ACCESS_TEXT[surface], false);",
@@ -214,7 +472,445 @@ CONTROLS = [
      '  const compartment = provenance?.compartment ?? content?.compartment;',
      '  const compartment = provenance?.compartment;',
      {R_V1}),
+    ('open the properties panel by default', PROPERTIES,
+     '    <details className="knowledge-properties" open={defaultOpen}>',
+     '    <details className="knowledge-properties" open>',
+     {'the leading metadata block (KV-8) a window at offset 0: the block is split off, the body rendered after it, the properties under the facts',
+      'the leading metadata block (KV-8) no heading and no "On this page" entry comes from the block; its properties are listed under About this note'}),
 ]
+
+# Review round 3c: every place the page, the side panel, the console results and the Notes explorer show
+# note, source or answer text as React text. Each control renders that text as markup instead; each declares
+# exactly the drill-suite tests its mutant reddened in three runs (the census and its measured table are in
+# the round-3c evidence Report). Values that pass a pattern admitting no markup (failure audit references, a
+# reference label shown only for a UUID) and the code's own literals (explain-view terms) have no control.
+CENSUS_CONTROLS = [
+    # p-toc: table of contents entries (decoded heading text)
+    ('render the table of contents entries (decoded heading text) as markup', READ_PAGE,
+     'hash: heading.id }} state={anchorState}>{unescapeKnowledgeTitle(heading.text)}</Link>',
+     'hash: heading.id }} state={anchorState}><span dangerouslySetInnerHTML={{ __html: String(unescapeKnowledgeTitle(heading.text)) }} /></Link>',
+     {'note and source text on the full page is shown as text (review round 3c) the table of contents shows markup-shaped headings as text'}),
+    # p-title: page title h1 (decoded heading text)
+    ('render the page title h1 (decoded heading text) as markup', READ_PAGE,
+     '<h1>{title}</h1>',
+     '<h1><span dangerouslySetInnerHTML={{ __html: String(title) }} /></h1>',
+     {'note and source text on the full page is shown as text (review round 3c) the page title shows a markup-shaped heading as text, and so does the document title',
+      'the leading metadata block (KV-8) hostile values are shown as text: never markup, never a link, never Markdown'}),
+    # p-eyebrow: eyebrow source name
+    ('render the eyebrow source name as markup', READ_PAGE,
+     'Knowledge · {sourceName}</p>',
+     'Knowledge · <span dangerouslySetInnerHTML={{ __html: String(sourceName) }} /></p>',
+     {'a deep link loads the note through GET /knowledge-contents with the handle from the link, rendered, with a table of contents', 'note and source text on the full page is shown as text (review round 3c) the eyebrow shows the source name as text'}),
+    # p-caption: quote caption source name
+    ('render the quote caption source name as markup', READ_PAGE,
+     'Quoted from {sourceName}. Reference',
+     'Quoted from <span dangerouslySetInnerHTML={{ __html: String(sourceName) }} />. Reference',
+     {'note and source text on the full page is shown as text (review round 3c) the caption shows the source name as text'}),
+    # p-kind: fact: kind
+    ('render the fact: kind as markup', READ_PAGE,
+     '<dd>{provenance.contentKind}</dd>',
+     '<dd><span dangerouslySetInnerHTML={{ __html: String(provenance.contentKind) }} /></dd>',
+     {'note and source text on the full page is shown as text (review round 3c) the kind is shown as text'}),
+    # p-category: fact: category
+    ('render the fact: category as markup', READ_PAGE,
+     '<dd>{provenance.category}</dd>',
+     '<dd><span dangerouslySetInnerHTML={{ __html: String(provenance.category) }} /></dd>',
+     {'note and source text on the full page is shown as text (review round 3c) the category is shown as text'}),
+    # p-compartment: fact: compartment
+    ('render the fact: compartment as markup', READ_PAGE,
+     '<dd>{compartmentText(compartment)}</dd>',
+     '<dd><span dangerouslySetInnerHTML={{ __html: String(compartmentText(compartment)) }} /></dd>',
+     {'note and source text on the full page is shown as text (review round 3c) the compartment is shown as text'}),
+    # p-size: fact: size
+    ('render the fact: size as markup', READ_PAGE,
+     '<dd>{first.totalBytes} bytes</dd>',
+     '<dd><span dangerouslySetInnerHTML={{ __html: String(first.totalBytes) }} /> bytes</dd>',
+     {'note and source text on the full page is shown as text (review round 3c) the size is shown as text'}),
+    # p-sha: fact: SHA-256
+    ('render the fact: SHA-256 as markup', READ_PAGE,
+     '<dd className="knowledge-read-digest">{first.sha256}</dd>',
+     '<dd className="knowledge-read-digest"><span dangerouslySetInnerHTML={{ __html: String(first.sha256) }} /></dd>',
+     {'note and source text on the full page is shown as text (review round 3c) the SHA-256 is shown as text'}),
+    # p-audit: fact: audit reference
+    ('render the fact: audit reference as markup', READ_PAGE,
+     '<dd className="knowledge-read-digest">{first.auditRef}</dd>',
+     '<dd className="knowledge-read-digest"><span dangerouslySetInnerHTML={{ __html: String(first.auditRef) }} /></dd>',
+     {'note and source text on the full page is shown as text (review round 3c) the audit reference is shown as text'}),
+    # p-failure: page refusal or failure text
+    ('render the page refusal or failure text as markup', READ_PAGE,
+     "<p>{doc.failure.kind === 'other' ? doc.failure.failure.text : doc.failure.text}</p>",
+     "<p><span dangerouslySetInnerHTML={{ __html: String(doc.failure.kind === 'other' ? doc.failure.failure.text : doc.failure.text) }} /></p>",
+     {'note and source text on the full page is shown as text (review round 3c) a failure the core words itself is shown as text'}),
+    # p-more-failure: "Load the rest" failure text
+    ('render the "Load the rest" failure text as markup', READ_PAGE,
+     "The rest of the note could not be loaded. {doc.moreFailure.kind === 'other' ? doc.moreFailure.failure.text : doc.moreFailure.text}",
+     "The rest of the note could not be loaded. <span dangerouslySetInnerHTML={{ __html: String(doc.moreFailure.kind === 'other' ? doc.moreFailure.failure.text : doc.moreFailure.text) }} />",
+     {'note and source text on the full page is shown as text (review round 3c) a "Load the rest" failure the core words itself is shown as text'}),
+    # p-node-title: links panel: note title
+    ('render the links panel: note title as markup', READ_PAGE,
+     'node.handle)}>{unescapeKnowledgeTitle(node.title)}</Link>',
+     'node.handle)}><span dangerouslySetInnerHTML={{ __html: String(unescapeKnowledgeTitle(node.title)) }} /></Link>',
+     {'note and source text on the full page is shown as text (review round 3c) a linked note title is shown as text'}),
+    # p-node-meta: links panel: direction and compartment
+    ('render the links panel: direction and compartment as markup', READ_PAGE,
+     '<span className="knowledge-read-link-meta">{directionLabel(node)} · {compartmentText(node.compartment)}</span>',
+     '<span className="knowledge-read-link-meta" dangerouslySetInnerHTML={{ __html: `${directionLabel(node)} · ${compartmentText(node.compartment)}` }} />',
+     {'note and source text on the full page is shown as text (review round 3c) a linked note compartment is shown as text'}),
+    # p-ref-link: links panel: reference shown as a link
+    ('render the links panel: reference shown as a link as markup', READ_PAGE,
+     '<Link to={to}>{referenceProvenanceText(ref)}</Link>',
+     '<Link to={to}><span dangerouslySetInnerHTML={{ __html: String(referenceProvenanceText(ref)) }} /></Link>',
+     {'note and source text on the full page is shown as text (review round 3c) a reference shown as a link has text only'}),
+    # p-ref-text: links panel: reference shown as text
+    ('render the links panel: reference shown as text as markup', READ_PAGE,
+     '</Link> : referenceProvenanceText(ref)}</li>',
+     '</Link> : <span dangerouslySetInnerHTML={{ __html: String(referenceProvenanceText(ref)) }} />}</li>',
+     {'note and source text on the full page is shown as text (review round 3c) a reference shown as text has text only'}),
+    # r-eyebrow: panel eyebrow source label
+    ('render the panel eyebrow source label as markup', READER,
+     'Knowledge · {activeItem.sourceLabel}</p>',
+     'Knowledge · <span dangerouslySetInnerHTML={{ __html: String(activeItem.sourceLabel) }} /></p>',
+     {'note and source text in the panel is shown as text (review round 3c) the eyebrow shows the source label as text'}),
+    # r-title: panel title h2 (the item title)
+    ('render the panel title h2 (the item title) as markup', READER,
+     '<h2 id={headingId}>{displayTitle}</h2>',
+     '<h2 id={headingId}><span dangerouslySetInnerHTML={{ __html: String(displayTitle) }} /></h2>',
+     {'note and source text in the panel is shown as text (review round 3c) the title shows the item title as text'}),
+    # r-failure: panel refusal or failure text
+    ('render the panel refusal or failure text as markup', READER,
+     '<p>{state.failure.text}</p>',
+     '<p><span dangerouslySetInnerHTML={{ __html: String(state.failure.text) }} /></p>',
+     {'note and source text in the panel is shown as text (review round 3c) a failure the core words itself is shown as text'}),
+    # r-caption: panel quote caption source label
+    ('render the panel quote caption source label as markup', READER,
+     'Quoted from {activeItem.sourceLabel}. Reference',
+     'Quoted from <span dangerouslySetInnerHTML={{ __html: String(activeItem.sourceLabel) }} />. Reference',
+     {'the reader opens a result through the governed get route the title opens the shared side panel with the sealed handle; Escape closes it and focus returns to the title', 'note and source text in the panel is shown as text (review round 3c) the caption shows the source label as text'}),
+    # r-partial: panel partial-read reasons
+    ('render the panel partial-read reasons as markup', READER,
+     "Partial read: {content.retrieval.reasons.join(', ')}</p>",
+     "Partial read: <span dangerouslySetInnerHTML={{ __html: String(content.retrieval.reasons.join(', ')) }} /></p>",
+     {'note and source text in the panel is shown as text (review round 3c) the partial-read line shows its reasons as text', 'reading a byte window that is not UTF-8 is said to be binary; a partial read is named'}),
+    # r-compartment: panel fact: compartment
+    ('render the panel fact: compartment as markup', READER,
+     '<dd>{compartmentText(compartment)}</dd>',
+     '<dd><span dangerouslySetInnerHTML={{ __html: String(compartmentText(compartment)) }} /></dd>',
+     {'note and source text in the panel is shown as text (review round 3c) the compartment is shown as text'}),
+    # r-kind: panel fact: content kind
+    ('render the panel fact: content kind as markup', READER,
+     '<dd>{provenance.contentKind}</dd>',
+     '<dd><span dangerouslySetInnerHTML={{ __html: String(provenance.contentKind) }} /></dd>',
+     {'note and source text in the panel is shown as text (review round 3c) the content kind is shown as text'}),
+    # r-category: panel fact: category
+    ('render the panel fact: category as markup', READER,
+     '<dd>{provenance.category}</dd>',
+     '<dd><span dangerouslySetInnerHTML={{ __html: String(provenance.category) }} /></dd>',
+     {'note and source text in the panel is shown as text (review round 3c) the category is shown as text'}),
+    # r-sha: panel fact: SHA-256
+    ('render the panel fact: SHA-256 as markup', READER,
+     '<dd className="knowledge-reader-digest">{content.sha256}</dd>',
+     '<dd className="knowledge-reader-digest"><span dangerouslySetInnerHTML={{ __html: String(content.sha256) }} /></dd>',
+     {'note and source text in the panel is shown as text (review round 3c) the SHA-256 is shown as text'}),
+    # r-window: panel fact: byte window
+    ('render the panel fact: byte window as markup', READER,
+     "<dd>From byte {content.offset ?? 0}{content.totalBytes !== undefined ? ` of ${content.totalBytes}` : ''}</dd>",
+     "<dd dangerouslySetInnerHTML={{ __html: `From byte ${content.offset ?? 0}${content.totalBytes !== undefined ? ` of ${content.totalBytes}` : ''}` }} />",
+     {'note and source text in the panel is shown as text (review round 3c) the byte window is shown as text'}),
+    # r-audit: panel fact: audit reference
+    ('render the panel fact: audit reference as markup', READER,
+     '<dd className="knowledge-reader-digest">{content.auditRef}</dd>',
+     '<dd className="knowledge-reader-digest"><span dangerouslySetInnerHTML={{ __html: String(content.auditRef) }} /></dd>',
+     {'note and source text in the panel is shown as text (review round 3c) the audit reference is shown as text'}),
+    # r-why-term: panel "why this matched" term
+    ('render the panel "why this matched" term as markup', READER,
+     '<dt>{row.term}</dt>',
+     '<dt><span dangerouslySetInnerHTML={{ __html: String(row.term) }} /></dt>',
+     {'note and source text in the panel is shown as text (review round 3c) a why-this-matched term is shown as text'}),
+    # r-why-detail: panel "why this matched" detail
+    ('render the panel "why this matched" detail as markup', READER,
+     '<dd>{row.detail}</dd>',
+     '<dd><span dangerouslySetInnerHTML={{ __html: String(row.detail) }} /></dd>',
+     {'note and source text in the panel is shown as text (review round 3c) a why-this-matched detail is shown as text'}),
+    # c-chip-name: sources chip: source name
+    ('render the sources chip: source name as markup', PAGE,
+     'aria-describedby={`knowledge-source-${s.id}`}/>{s.name}</label>',
+     'aria-describedby={`knowledge-source-${s.id}`}/><span dangerouslySetInnerHTML={{ __html: String(s.name) }} /></label>',
+     {'source and answer text in the console is shown as text (review round 3c) a source name in the sources chip is shown as text'}),
+    # c-chip-compartments: sources chip: declared compartments
+    ('render the sources chip: declared compartments as markup', PAGE,
+     'id={`knowledge-source-${s.id}`}>{sourceCompartmentsText(s)}</span>',
+     'id={`knowledge-source-${s.id}`}><span dangerouslySetInnerHTML={{ __html: String(sourceCompartmentsText(s)) }} /></span>',
+     {'source and answer text in the console is shown as text (review round 3c) declared compartments in the sources chip are shown as text'}),
+    # c-vocab: categories chip: category names
+    ('render the categories chip: category names as markup', PAGE,
+     'onChange={()=>setCategories(toggle(categories,c))}/>{c}</label>',
+     'onChange={()=>setCategories(toggle(categories,c))}/><span dangerouslySetInnerHTML={{ __html: String(c) }} /></label>',
+     {'source and answer text in the console is shown as text (review round 3c) a category in the categories chip is shown as text'}),
+    # c-disclosure: "Searching ..." source names
+    ('render the "Searching ..." source names as markup', PAGE,
+     "<span>Searching {sources.filter(s=>allSources||selected.includes(s.id)).map(s=>s.name).join(', ')||'none'}</span>",
+     "<span dangerouslySetInnerHTML={{ __html: `Searching ${sources.filter(s=>allSources||selected.includes(s.id)).map(s=>s.name).join(', ')||'none'}` }} />",
+     {'source and answer text in the console is shown as text (review round 3c) the searched sources are named as text'}),
+    # c-error: search error text
+    ('render the search error text as markup', PAGE,
+     '<div role="alert" className="knowledge-error"><p>{error}</p>',
+     '<div role="alert" className="knowledge-error"><p><span dangerouslySetInnerHTML={{ __html: String(error) }} /></p>',
+     {'source and answer text in the console is shown as text (review round 3c) a search failure the core words itself is shown as text'}),
+    # c-states: coverage lines (source names, reasons)
+    ('render the coverage lines (source names, reasons) as markup', PAGE,
+     '<li key={s.kind+s.id}>{s.text}</li>',
+     '<li key={s.kind+s.id}><span dangerouslySetInnerHTML={{ __html: String(s.text) }} /></li>',
+     {'source and answer text in the console is shown as text (review round 3c) a coverage line names its source as text'}),
+    # c-audit: search audit reference
+    ('render the search audit reference as markup', PAGE,
+     '<small>Audit reference: {answer?.auditRef}</small>',
+     '<small>Audit reference: <span dangerouslySetInnerHTML={{ __html: String(answer?.auditRef) }} /></small>',
+     {'source and answer text in the console is shown as text (review round 3c) the search audit reference is shown as text'}),
+    # c-group: result group heading (source name)
+    ('render the result group heading (source name) as markup', PAGE,
+     '<h2 id={`knowledge-group-${gi}`}>{label}</h2>',
+     '<h2 id={`knowledge-group-${gi}`}><span dangerouslySetInnerHTML={{ __html: String(label) }} /></h2>',
+     {'source and answer text in the console is shown as text (review round 3c) a result group heading names its source as text'}),
+    # c-tags: result tags (kind, category, compartment)
+    ('render the result tags (kind, category, compartment) as markup', PAGE,
+     '<div className="knowledge-tags">{h.contentKind}{h.category?\' · \'+h.category:\'\'} · {compartmentText(h.compartment)}</div>',
+     '<div className="knowledge-tags" dangerouslySetInnerHTML={{ __html: `${h.contentKind}${h.category?\' · \'+h.category:\'\'} · ${compartmentText(h.compartment)}` }} />',
+     {'source and answer text in the console is shown as text (review round 3c) a result tag line is shown as text'}),
+    # c-title: result title
+    ('render the result title as markup', PAGE,
+     'derivedSnippet:h.snippet}:{})})}>{h.title}</button>',
+     'derivedSnippet:h.snippet}:{})})}><span dangerouslySetInnerHTML={{ __html: String(h.title) }} /></button>',
+     {'source and answer text in the console is shown as text (review round 3c) a result title is shown as text'}),
+    # c-snippet: result snippet
+    ('render the result snippet as markup', PAGE,
+     '<p className="knowledge-snippet">{h.snippet}</p>',
+     '<p className="knowledge-snippet"><span dangerouslySetInnerHTML={{ __html: String(h.snippet) }} /></p>',
+     {'source and answer text in the console is shown as text (review round 3c) a result snippet is shown as text'}),
+    # c-label: result source label
+    ('render the result source label as markup', PAGE,
+     '<span>Source: {label}</span>',
+     '<span>Source: <span dangerouslySetInnerHTML={{ __html: String(label) }} /></span>',
+     {'source and answer text in the console is shown as text (review round 3c) a result source label is shown as text'}),
+    # c-explain-detail: explain view detail
+    ('render the explain view detail as markup', PAGE,
+     '<dd>{row.detail}</dd>',
+     '<dd><span dangerouslySetInnerHTML={{ __html: String(row.detail) }} /></dd>',
+     {'source and answer text in the console is shown as text (review round 3c) the explain view details are shown as text'}),
+    # n-card-tags: neighbour card tags (type, category, compartment)
+    ('render the neighbour card tags (type, category, compartment) as markup', NOTES_VIEW,
+     '        {noteTypeBadge(node.category)} · {node.category} · {compartmentText(node.compartment)} · Depth {node.depth} · {directionLabel(node)}\n',
+     '        <span dangerouslySetInnerHTML={{ __html: `${noteTypeBadge(node.category)} · ${node.category} · ${compartmentText(node.compartment)} · Depth ${node.depth} · ${directionLabel(node)}` }} />\n',
+     {'note text in the Notes explorer is shown as text (review round 3c) a neighbour tag line is shown as text'}),
+    # n-card-title: neighbour card title
+    ('render the neighbour card title as markup', NOTES_VIEW,
+     '          {nodeTitle}\n        </button>',
+     '          <span dangerouslySetInnerHTML={{ __html: String(nodeTitle) }} />\n        </button>',
+     {'note text in the Notes explorer is shown as text (review round 3c) a neighbour title is shown as text'}),
+    # n-card-source: neighbour card source name
+    ('render the neighbour card source name as markup', NOTES_VIEW,
+     '<span>Source: {sourceName}</span>',
+     '<span>Source: <span dangerouslySetInnerHTML={{ __html: String(sourceName) }} /></span>',
+     {'note text in the Notes explorer is shown as text (review round 3c) a neighbour source name is shown as text'}),
+    # n-list-failure: note list failure text
+    ('render the note list failure text as markup', NOTES_VIEW,
+     '<p>{failureMessage(listState.failure)}</p>',
+     '<p><span dangerouslySetInnerHTML={{ __html: String(failureMessage(listState.failure)) }} /></p>',
+     {'note text in the Notes explorer is shown as text (review round 3c) a note list failure the core words itself is shown as text'}),
+    # n-hit-tags: note list tags (type, category, compartment)
+    ('render the note list tags (type, category, compartment) as markup', NOTES_VIEW,
+     "                            {noteTypeBadge(hit.category)}\n                            {hit.category ? ` · ${hit.category}` : ''} · {compartmentText(hit.compartment)}\n",
+     "                            <span dangerouslySetInnerHTML={{ __html: `${noteTypeBadge(hit.category)}${hit.category ? ` · ${hit.category}` : ''} · ${compartmentText(hit.compartment)}` }} />\n",
+     {'note text in the Notes explorer is shown as text (review round 3c) a listed note tag line is shown as text'}),
+    # n-hit-title: note list title
+    ('render the note list title as markup', NOTES_VIEW,
+     '                              {hitTitle}\n',
+     '                              <span dangerouslySetInnerHTML={{ __html: String(hitTitle) }} />\n',
+     {'note text in the Notes explorer is shown as text (review round 3c) a listed note snippet is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a neighbour tag line is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a neighbour source name is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a listed note source name is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a reference provenance is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a neighbour title is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a next-page failure the core words itself is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) the start note source name is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) the start note tag line is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a listed note title is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) the start note title is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a reference citation is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) the walk trail shows note titles as text', 'note text in the Notes explorer is shown as text (review round 3c) a reference whose id is not a UUID is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a links failure the core words itself is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a listed note tag line is shown as text'}),
+    # n-hit-snippet: note list snippet
+    ('render the note list snippet as markup', NOTES_VIEW,
+     '<p className="knowledge-notes-snippet">{hit.snippet}</p>',
+     '<p className="knowledge-notes-snippet"><span dangerouslySetInnerHTML={{ __html: String(hit.snippet) }} /></p>',
+     {'note text in the Notes explorer is shown as text (review round 3c) a listed note snippet is shown as text'}),
+    # n-hit-source: note list source name
+    ('render the note list source name as markup', NOTES_VIEW,
+     '<span>Source: {label} · Rank {index + 1}</span>',
+     '<span dangerouslySetInnerHTML={{ __html: `Source: ${label} · Rank ${index + 1}` }} />',
+     {'note text in the Notes explorer is shown as text (review round 3c) a listed note source name is shown as text'}),
+    # n-trail: walk trail titles
+    ('render the walk trail titles as markup', NOTES_VIEW,
+     '{index === 0 ? `Walked: ${stepTitle}` : `→ ${stepTitle}`}',
+     '<span dangerouslySetInnerHTML={{ __html: String(index === 0 ? `Walked: ${stepTitle}` : `→ ${stepTitle}`) }} />',
+     {'note text in the Notes explorer is shown as text (review round 3c) the walk trail shows note titles as text'}),
+    # n-nb-failure: neighbourhood failure text
+    ('render the neighbourhood failure text as markup', NOTES_VIEW,
+     '<p>{neighbourhoodState.failure.text}</p>',
+     '<p><span dangerouslySetInnerHTML={{ __html: String(neighbourhoodState.failure.text) }} /></p>',
+     {'note text in the Notes explorer is shown as text (review round 3c) a links failure the core words itself is shown as text'}),
+    # n-start-tags: start note tags
+    ('render the start note tags as markup', NOTES_VIEW,
+     'Start note · {noteTypeBadge(currentNeighbourhood.start.category)} · {currentNeighbourhood.start.category} · {compartmentText(currentNeighbourhood.start.compartment)}',
+     '<span dangerouslySetInnerHTML={{ __html: `Start note · ${noteTypeBadge(currentNeighbourhood.start.category)} · ${currentNeighbourhood.start.category} · ${compartmentText(currentNeighbourhood.start.compartment)}` }} />',
+     {'note text in the Notes explorer is shown as text (review round 3c) the start note tag line is shown as text'}),
+    # n-start-title: start note title
+    ('render the start note title as markup', NOTES_VIEW,
+     '                  {unescapeKnowledgeTitle(currentNeighbourhood.start.title)}\n',
+     '                  <span dangerouslySetInnerHTML={{ __html: String(unescapeKnowledgeTitle(currentNeighbourhood.start.title)) }} />\n',
+     {'note text in the Notes explorer is shown as text (review round 3c) the start note title is shown as text'}),
+    # n-start-meta: start note source and audit reference
+    ('render the start note source and audit reference as markup', NOTES_VIEW,
+     "                Source: {sourceLabel(currentNeighbourhood.sourceId)}\n                {currentNeighbourhood.auditRef ? ` · Audit reference: ${currentNeighbourhood.auditRef}` : ''}\n",
+     "                <span dangerouslySetInnerHTML={{ __html: `Source: ${sourceLabel(currentNeighbourhood.sourceId)}${currentNeighbourhood.auditRef ? ` · Audit reference: ${currentNeighbourhood.auditRef}` : ''}` }} />\n",
+     {'note text in the Notes explorer is shown as text (review round 3c) the start note source name is shown as text'}),
+    # n-more-failure: "Load next page" failure text
+    ('render the "Load next page" failure text as markup', NOTES_VIEW,
+     '<p>{failureMessage(neighbourhoodState.moreFailure)}</p>',
+     '<p><span dangerouslySetInnerHTML={{ __html: String(failureMessage(neighbourhoodState.moreFailure)) }} /></p>',
+     {'note text in the Notes explorer is shown as text (review round 3c) a next-page failure the core words itself is shown as text'}),
+    # n-ref-text: reference label shown as text
+    ('render the reference label shown as text as markup', NOTES_VIEW,
+     ': <span>{label}</span>}',
+     ': <span dangerouslySetInnerHTML={{ __html: String(label) }} />}',
+     {'note text in the Notes explorer is shown as text (review round 3c) a reference whose id is not a UUID is shown as text'}),
+    # n-ref-prov: reference provenance
+    ('render the reference provenance as markup', NOTES_VIEW,
+     '<span>{referenceProvenanceText(ref)}</span>',
+     '<span dangerouslySetInnerHTML={{ __html: String(referenceProvenanceText(ref)) }} />',
+     {'note text in the Notes explorer is shown as text (review round 3c) a reference whose id is not a UUID is shown as text', 'note text in the Notes explorer is shown as text (review round 3c) a reference provenance is shown as text'}),
+    # n-ref-cite: reference citation
+    ('render the reference citation as markup', NOTES_VIEW,
+     '<code className="knowledge-notes-code">{referenceCitation(ref)}</code>',
+     '<code className="knowledge-notes-code"><span dangerouslySetInnerHTML={{ __html: String(referenceCitation(ref)) }} /></code>',
+     {'note text in the Notes explorer is shown as text (review round 3c) a reference citation is shown as text'}),
+] + S2_CONTROLS
+
+# The failure-map controls also redden the new round-3c tests whose failure text the core words itself (measured).
+EXTRA_REDS = {
+    "link a reference whose id is not a UUID": [
+        "bounded neighbourhood navigation, links, backlinks and references validates reference IDs against path traversal and renders non-UUID reference IDs as plain text instead of Router links"
+    ],
+    "show an access refusal as a failure": [
+        "no-disclosure and refusal classification on neighbourhood reads an unreadable note, an absent note and a source refusal produce the exact same concealed sentence with no Retry and no count"
+    ],
+    "name the cause of an access refusal": [
+        "no-disclosure and refusal classification on neighbourhood reads an unreadable note, an absent note and a source refusal produce the exact same concealed sentence with no Retry and no count"
+    ],
+    "show a transient code as the access sentence": [
+        "no-disclosure and refusal classification on neighbourhood reads a transiently unavailable source offers Retry on the neighbourhood read"
+    ],
+    "drop the UUID form of the audit reference": [
+        "no-disclosure and refusal classification on neighbourhood reads an unreadable note, an absent note and a source refusal produce the exact same concealed sentence with no Retry and no count"
+    ]
+}
+# Link browsing (card dc72ced5): the new S2 tests these existing controls also redden (measured on the candidate).
+S2_EXTRA_REDS = {
+    'insert the rendered note without the sanitiser': ['link browsing: the wikilink rewrite (S2) the rewrite runs before the sanitiser: a note cannot write its own reader link or mark an anchor as released'], "drop the sanitiser's URL rule": ['link browsing: the wikilink rewrite (S2) the rewrite runs before the sanitiser: a note cannot write its own reader link or mark an anchor as released'],
+    'build the full-page link without encoding': ['link browsing (S2) a map of content the get refuses: the links read is asked once for the same handle, and its titles are the page', 'link browsing (S2) back and forward walk three hops, each a history entry, with the trail of the hops behind', 'link browsing (S2) wikilinks a links page released become reader links before the sanitiser; the rest is grey; a javascript: raw stays dead'],
+    'show an access refusal as a failure': ['link browsing (S2) a map of content the get refuses: the links read is asked once for the same handle, and its titles are the page', 'link browsing (S2) a refused get on a source without the links read asks no links read; a retired key or an outage never does', 'link browsing (S2) a refused get whose links read also refuses shows the one refusal, after one links read', 'note and source text on the full page is shown as text (review round 3c) a map of content entry title is shown as text', 'note and source text on the full page is shown as text (review round 3c) the map of content eyebrow shows the source name as text', 'link browsing before the link index is present (not_available_yet) a map of content the get refuses, whose links read answers not_available_yet, is the normal refusal'],
+    'show a transient code as the access sentence': ['link browsing (S2) a refused get on a source without the links read asks no links read; a retired key or an outage never does']}
+for _name, _tests in S2_EXTRA_REDS.items():
+    EXTRA_REDS[_name] = EXTRA_REDS.get(_name, []) + _tests
+# Notes and map-of-content Browse (card 864da0f4, knowledge views design v5 section 12, slice S4): every place Browse
+# shows source or core text, the link index state, and the paging guards (the reader's rule from KV-6). Each declares
+# exactly the drill-suite tests its mutant reddened (measured on the candidate).
+B_TEXT = 'source text in Browse is shown as text '
+B_PAGING = 'bounded Browse paging '
+B_MOC = 'a map of content opened from Browse (v6 item d) '
+B_REFUSAL = 'Browse (S4) an access refusal is the one concealed sentence; an outage offers Retry, which reads again'
+# The Browse tests these existing failure-map controls also redden (measured on the candidate).
+S4_EXTRA_REDS = {
+    'show an access refusal as a failure': [
+        B_REFUSAL,
+        B_MOC + 'the get refuses, one links read answers: the reader shows the entries you can read and nothing else of the note',
+        B_MOC + 'when the links read answers not_available_yet the page is the normal refusal, never an empty map'],
+    'name the cause of an access refusal': [B_REFUSAL],
+    'show a transient code as the access sentence': [B_REFUSAL],
+    'show the link index update as links unavailable': [
+        'Browse (S4) a source whose link index is not updated yet shows the link index state, never an empty list or an error'],
+}
+for _name, _tests in S4_EXTRA_REDS.items():
+    EXTRA_REDS[_name] = EXTRA_REDS.get(_name, []) + _tests
+# KV-MOC-UX (f8726834): the map-of-content fallback opens on a classified access
+# refusal, and its refusal case asserts the concealed sentence and the audit
+# reference; the reader header shows the unescaped title as text. Each test below
+# failed at that property under the named control (discovery pass, 21 Nov).
+MOC_UX = 'governed Topic Map (MOC) fallback and Quick-Peek navigation stack (KV-MOC-UX) '
+MOC_REFUSAL = MOC_UX + 'preserves exact refusal alert and auditRef with zero leakage on genuine non-MOC refusals or non-links sources'
+MOC_UX_EXTRA_REDS = {
+    'show an access refusal as a failure': [
+        'escaped Unicode titles (KV-MOC-UX) unescapes \\u2014 in page title, table of contents, trail, outgoing links, backlinks and MOC entries',
+        MOC_UX + 'Quick-Peek navigation stack opens linked notes in place with "← Back to map" and resets cleanly when item.handle prop changes',
+        MOC_UX + 'checks any authorized source for outgoing links when sourceId is absent, and populates Open full page from links page sourceId',
+        MOC_REFUSAL,
+        MOC_UX + 'renders Map of Content on refused get when source declares outgoing links, supports More outgoing links pagination, and keeps Open full page',
+        MOC_UX + 'renders hostile markup in Map of Content entries strictly as inert text'],
+    'name the cause of an access refusal': [MOC_REFUSAL],
+    'drop the UUID form of the audit reference': [MOC_REFUSAL],
+    'render the panel title h2 (the item title) as markup': [
+        'unescapeKnowledgeTitle and reader title unescaping (KV-MOC-UX) KnowledgeReader header unescapes \\u2014 in displayed titles as plain text'],
+}
+for _name, _tests in MOC_UX_EXTRA_REDS.items():
+    EXTRA_REDS[_name] = EXTRA_REDS.get(_name, []) + _tests
+S4_CONTROLS = [
+    ('render a Browse note title as markup', BROWSE,
+     'to={knowledgeReadPath(activeId, note.handle)} state={linkState}>{noteTitle}</Link>',
+     'to={knowledgeReadPath(activeId, note.handle)} state={linkState}><span dangerouslySetInnerHTML={{ __html: String(noteTitle) }} /></Link>',
+     {B_TEXT + 'a note title is shown as text'}),
+    ('render a Browse note category and compartment as markup', BROWSE,
+     '<span className="knowledge-browse-meta">{note.category} · {compartmentText(note.compartment)}</span>',
+     '<span className="knowledge-browse-meta" dangerouslySetInnerHTML={{ __html: `${note.category} · ${compartmentText(note.compartment)}` }} />',
+     {B_TEXT + 'a note compartment label is shown as text', B_TEXT + 'a note category is shown as text'}),
+    ('render a Browse note snippet as markup', BROWSE,
+     '<p className="knowledge-browse-snippet">{note.snippet}</p>',
+     '<p className="knowledge-browse-snippet" dangerouslySetInnerHTML={{ __html: String(note.snippet) }} />',
+     {B_TEXT + 'a note snippet is shown as text'}),
+    ('render the Browse source names as markup', BROWSE,
+     '<option key={entry.id} value={entry.id}>{entry.name}</option>',
+     '<option key={entry.id} value={entry.id} dangerouslySetInnerHTML={{ __html: String(entry.name) }} />',
+     {B_TEXT + 'a source name and a declared area are shown as text'}),
+    ("render Browse's failure words as markup", BROWSE,
+     '          <p>{failureMessage(state.failure)}</p>',
+     '          <p dangerouslySetInnerHTML={{ __html: `${failureMessage(state.failure)}<b>${state.failure.text}</b>` }} />',
+     {B_TEXT + "the core's own failure words are shown as text"}),
+    ('show the link index update in Browse as a failure', BROWSE,
+     "      else setState(result.failure.text === LINK_INDEX_PENDING_TEXT ? { status: 'notYet' } : { status: 'failed', failure: result.failure });",
+     "      else setState({ status: 'failed', failure: result.failure });",
+     {'Browse (S4) a source whose link index is not updated yet shows the link index state, never an empty list or an error'}),
+    ('re-arm the automatic Browse read after a failure', BROWSE,
+     '        walk.blocked = true;\n        setState({ ...current, loadingMore: false, moreFailed: true });',
+     '        setState({ ...current, loadingMore: false });',
+     {B_PAGING + 'a failing next page is read automatically exactly once; the pages already read stay; the button retries',
+      B_PAGING + 'a protocol error on page 2 keeps page 1 and says the rest could not be read'}),
+    ('read on past a cursor the Browse walk has already seen', BROWSE,
+     '      if (result.page.truncated && (!next || walk.seen.has(next))) {',
+     '      if (result.page.truncated && !next) {',
+     {B_PAGING + 'a cursor already seen earlier in the walk stops it too',
+      B_PAGING + 'a source that gives the same cursor again stops the walk: no loop, no button'}),
+    ('no ceiling on automatic Browse reads', BROWSE,
+     '      if (walk.blocked || walk.autoReads >= BROWSE_AUTO_PAGE_CEILING) return;',
+     '      if (walk.blocked || walk.autoReads < 0) return;',
+     {B_PAGING + 'endless cursors: automatic reads stop at the ceiling; the button reads on, one page per click'}),
+    ('two Browse reads in flight at once', BROWSE,
+     "    if (state.status !== 'ready' || !state.page.truncated || !state.page.after || state.loadingMore || walk.inFlight) return;",
+     "    if (state.status !== 'ready' || !state.page.truncated || !state.page.after || state.loadingMore) return;",
+     # Every paging test whose end comes into view twice per page (the stand-in observer) reads twice without it.
+     {B_PAGING + 'one read in flight: an end in view while the next page is read makes no second read',
+      B_PAGING + 'a failing next page is read automatically exactly once; the pages already read stay; the button retries',
+      B_PAGING + 'a protocol error on page 2 keeps page 1 and says the rest could not be read',
+      B_PAGING + 'a source that gives the same cursor again stops the walk: no loop, no button',
+      B_PAGING + 'a cursor already seen earlier in the walk stops it too',
+      B_PAGING + 'an honest list of 2 pages is read in exactly that many reads',
+      B_PAGING + 'an honest list of 3 pages is read in exactly that many reads',
+      B_PAGING + 'endless cursors: automatic reads stop at the ceiling; the button reads on, one page per click'}),
+    ('Browse resolves no list order: ask "updated"', BROWSE_MODEL,
+     "  { value: 'path', label: 'Path' },\n];",
+     "  { value: 'path', label: 'Path' },\n  { value: 'updated' as unknown as BrowseOrder, label: 'Updated' },\n];",
+     {'Browse (S4) the show, area and order choices ask exactly that list; the order is title or path, never updated'}),
+]
+CONTROLS = [(name, path, anchor, replacement, set(must) | set(EXTRA_REDS.get(name, ())))
+            for (name, path, anchor, replacement, must) in CONTROLS + CENSUS_CONTROLS + S4_CONTROLS]
+_NAMES = [control[0] for control in CONTROLS]
+if len(set(_NAMES)) != len(_NAMES) or not set(EXTRA_REDS) <= set(_NAMES):
+    raise SystemExit('every control has its own name, and every extra red names a control')
 
 IGNORED = ('.git', 'graphify-out', 'node_modules', 'dist', 'coverage', '__pycache__', '.pytest_cache')
 NOT_MEASURED = (
@@ -333,10 +1029,30 @@ def run_suites(copy, out, label):
     return code, backend[1] + frontend[1], suite_messages, backend[3] or frontend[3]
 
 
+def typecheck(copy, out):
+    """tsc over the frontend copy (incremental across runs); returns the first lines of any error, or ''.
+    Every tsconfig rule holds except noUnusedLocals/noUnusedParameters (a removed use is not a type error)."""
+    result = subprocess.run(['node', 'node_modules/typescript/bin/tsc', '--noEmit', '--incremental',
+                             '--noUnusedLocals', 'false', '--noUnusedParameters', 'false',
+                             '--tsBuildInfoFile', str(out / 'frontend.tsbuildinfo')],
+                            cwd=copy / 'frontend', capture_output=True, text=True, timeout=SUITE_RUN_TIMEOUT_SECONDS)
+    if result.returncode == 0:
+        return ''
+    return (result.stdout + result.stderr).strip()[:600] or f'tsc exited {result.returncode}'
+
+
+VITEST_ASSERTION = re.compile(r'(TestingLibraryElementError: )?(expected |Unable to find |expect\()')
+# An assertion given its own message reports `<message>: expected <actual> [not ]to <matcher>` (the chai shape). Two
+# controls' reds take this form (the sanitiser bypassed; event handlers kept: the corpus test names the element and
+# attribute). A thrown error whose message merely contains ": expected" ("JSON parse failed: expected property
+# name") lacks the chai shape and is still a thrown error.
+VITEST_OWN_MESSAGE = re.compile(r'[^\n]{1,200}?: expected [^\n]*? (?:not )?to ')
+
+
 def at_assertion(test):
     messages = [re.sub(r'\x1b\[[0-9;]*m', '', m) for m in test.get('failureMessages', [])]
     if test['runner'] == 'vitest':
-        return bool(messages) and all(re.match(r'(TestingLibraryElementError: )?(expected |Unable to find |expect\()', m) for m in messages)
+        return bool(messages) and all(VITEST_ASSERTION.match(m) or VITEST_OWN_MESSAGE.match(m) for m in messages)
     return 'expect(' in '\n'.join(messages)
 
 
@@ -412,6 +1128,9 @@ def main():
         (copy / 'backend/node_modules').symlink_to((ROOT / 'backend/node_modules').resolve(), target_is_directory=True)
         (copy / 'frontend/node_modules').symlink_to((ROOT / 'frontend/node_modules').resolve(), target_is_directory=True)
 
+        failure = typecheck(copy, out)
+        if failure:
+            raise SystemExit(f'the unmutated frontend copy does not type-check: {failure}')
         fresh_database()
         code, tests, suite_messages, timed_out = run_suites(copy, out, 'baseline')
         names = {t['fullName'] for t in tests}
@@ -429,6 +1148,10 @@ def main():
             source_text = target.read_text(encoding='utf-8')
             target.write_text(once(source_text, anchor, replacement), encoding='utf-8')
             try:
+                failure = typecheck(copy, out) if path.startswith('frontend/') else ''
+                if failure:
+                    raise SystemExit(f'control {index} ({name}): the mutant does not type-check, so it proves '
+                                     f'nothing: {failure}')
                 fresh_database()
                 code, tests, suite_messages, timed_out = run_suites(copy, out, f'control-{index}')
             finally:

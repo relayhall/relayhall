@@ -16,7 +16,9 @@ ROUTE = '/notifications/actions/owner'
 
 
 def register(sub):
-    command = sub.add_parser('actions', help='List the Action Center items waiting on you and your person (read only)')
+    # `action-items` is the name the note erase design gives this read (v1.4 section 2.4); one parser, two names.
+    command = sub.add_parser('actions', aliases=['action-items'],
+                             help='List the Action Center items waiting on you and your person (read only)')
     verbs = command.add_subparsers(dest='actions_command')
     listing = verbs.add_parser('list', help='List the open items (the default verb)')
     command.add_argument('--json', action='store_true', help='Raw JSON envelope')
@@ -54,7 +56,7 @@ def line(item):
 
 def run(args, request):
     if getattr(args, 'actions_command', None) not in (None, 'list'):
-        raise SystemExit('Use relayhall actions [list]')
+        raise SystemExit('Use relayhall actions [list] (or relayhall action-items [list])')
     result = request('GET', ROUTE)
     if not isinstance(result, dict) or result.get('success') is False:
         raise SystemExit('The Action Center queue could not be read.')

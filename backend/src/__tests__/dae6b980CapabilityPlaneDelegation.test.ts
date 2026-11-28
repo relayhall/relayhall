@@ -246,10 +246,10 @@ describe('dae6b980 — the capability plane is reachable by a delegated actor', 
     // matching the cap POSITION is what keeps `parent` (`TRUE`) and
     // `all-of-type` (`(TRUE)`) apart.
     const WITNESS: Record<string, RegExp> = {
-      'parent': /\bTRUE AND \(TRUE OR /,
-      'all-of-type': /\(TRUE\) AND \(\(TRUE\) OR /,
-      'exact': /\([\w.]+ = ANY\(\$\d+::uuid\[\]\)\) AND \(\([\w.]+ = ANY\(\$\d+::uuid\[\]\)\) OR /,
-      'all-except': /\(NOT \([\w.]+ = ANY\(\$\d+::uuid\[\]\)\)\) AND \(\(NOT \([\w.]+ = ANY\(\$\d+::uuid\[\]\)\)\) OR /,
+      'parent': /\(TRUE AND /,
+      'all-of-type': /\(\(TRUE\) AND /,
+      'exact': /\(\([\w.]+ = ANY\(\$\d+::uuid\[\]\)\) AND /,
+      'all-except': /\(\(NOT \([\w.]+ = ANY\(\$\d+::uuid\[\]\)\)\) AND /,
     };
 
     // Every form the sweep produced must have a witness. `all-of-type` had

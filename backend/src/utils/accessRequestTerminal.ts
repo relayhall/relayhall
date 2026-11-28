@@ -48,6 +48,14 @@
 //      failed revert never blocks the task's terminal (the periodic sweep
 //      retries it). It runs at completed, archived AND a hard delete, before
 //      the delete's ON DELETE SET NULL detaches the record from its task.
+//   5. (E325 section 7.4, the task-bound class; T2 S6) a request of kind
+//      `change` related to the subject is handled as the legacy kind it
+//      generalises: grant.rows rows revoked (the same per-row revoke and
+//      hand-over as step 1) and the request stamped reverted; a collected
+//      credential.issue's credential revoked; an approved one not yet
+//      collected lapsed; and any other change the decider approved "until
+//      this task ends" (section 12 Q11 (a): task-bound by the decider's
+//      choice, not by kind) is reverted the same way, stamped once.
 //
 // An `authority-edit` request is NOT lapsed at step 3: clauses 6a and 6f make
 // its related task and phase references only. Clause 12a does not apply to it
@@ -96,9 +104,107 @@ export interface AccessRequestTerminalResult {
   lapsedApprovalIds: string[];
   /** AZ-A13 clause 6j: the until-task edits reverted (or closed) at this terminal. */
   revertedEditApprovalIds: string[];
+  /** E325 section 7.4 (T2 S6): the task-bound change requests reverted, revoked or lapsed at this terminal. */
+  changeApprovalIds: string[];
 }
 
 const FEED_OBJECT_TYPES = new Set(['task', 'phase', 'project', 'report', 'skill', 'personality']);
+
+/**
+ * ONE request-made grant row leaves its request (clause 12a, and the E325
+ * section 7.4 sweep): deleted with an automatic `grant.revoke`, or, when an
+ * assignment vehicle links it, HANDED OVER to that vehicle (the ONE SHARED ROW
+ * rule above). The caller holds the row FOR UPDATE and names the request, its
+ * kind, the reason and where it happened; the ledger rows are the ones the
+ * terminal reaper has always written.
+ */
+export async function revokeApprovalGrantRow(
+  client: Queryable,
+  grant: { id: unknown; grantee_type: unknown; grantee_id: unknown; resource_type: unknown; resource_id: unknown; verb: unknown; origin: unknown },
+  actor: AuditActor,
+  context: { approvalId: string; kind: string; reason: string; where: Record<string, unknown> },
+): Promise<{ revokedGrantId?: string; handedOver?: { grantId: string; taskIds: string[] } }> {
+  const { approvalId, kind, reason, where } = context;
+  const grantId = String(grant.id);
+  const links = await client.query(
+    `SELECT task_id, vehicle_kind FROM access_vehicle_links
+      WHERE target_kind = 'grant' AND target_id = $1 ORDER BY task_id`,
+    [grantId],
+  );
+  if (links.rows.length > 0) {
+    const provenance = links.rows.some((link) => link.vehicle_kind === 'warrant') ? 'assignment:warrant' : 'assignment:grant';
+    await client.query(
+      `UPDATE grants SET approval_id = NULL, provenance = $2 WHERE id = $1`,
+      [grantId, provenance],
+    );
+    await client.query(
+      `UPDATE access_vehicle_links SET created_by_vehicle = TRUE
+        WHERE target_kind = 'grant' AND target_id = $1`,
+      [grantId],
+    );
+    const taskIds = [...new Set(links.rows.map((link) => String(link.task_id)))];
+    await auditService.record({
+      action: 'grant.handover', actor, resourceType: 'grant', resourceId: grantId,
+      metadata: {
+        approvalId, kind, retainedBy: { provenance, linkedTaskIds: taskIds },
+        reason, ...where,
+        granteeId: String(grant.grantee_id), resourceType: grant.resource_type,
+        resourceId: grant.resource_id ?? null, verb: grant.verb,
+      },
+    }, client as any);
+    return { handedOver: { grantId, taskIds } };
+  }
+  await client.query('DELETE FROM grants WHERE id = $1', [grantId]);
+  await auditService.record({
+    action: 'grant.revoke', actor, resourceType: 'grant', resourceId: grantId,
+    metadata: {
+      automatic: true, reason, approvalId, kind, ...where,
+      granteeId: String(grant.grantee_id), resourceType: grant.resource_type,
+      resourceId: grant.resource_id ?? null, verb: grant.verb, origin: grant.origin,
+    },
+  }, client as any);
+  if (grant.resource_id && FEED_OBJECT_TYPES.has(String(grant.resource_type))) {
+    await feedEventService.emit(client as any, {
+      name: `${grant.resource_type}.acl_changed`,
+      objectType: String(grant.resource_type) as FeedObjectType,
+      objectId: String(grant.resource_id),
+      actorPrincipalId: actor.principalId ?? null,
+      actorHandle: actor.handle ?? null,
+      // The party whose entitlement this removes (the C1 round-2 F3 rule).
+      ownerPrincipalId: grant.grantee_type === 'principal' ? String(grant.grantee_id) : null,
+      payload: {},
+    });
+  }
+  return { revokedGrantId: grantId };
+}
+
+/**
+ * THE FEED LOCK IS TAKEN LAST (card 5752ccb0, E767 amendment A1). A decide
+ * holds its approval row and then emits a feed event inside its apply, so it
+ * waits on the feed advisory lock while holding that row. A Task terminal
+ * writer that took the feed lock and only then locked the Task's related
+ * approval rows waited on the decide in turn: a lock cycle (40P01). So every
+ * Task terminal writer calls this right after its Task row lock and BEFORE
+ * its first feed emit, and the reaper below locks through it again, re-taking
+ * rows its transaction already holds. One statement, the reaper's own: a
+ * request naming a task belongs to that task's terminal; the phase arm reaches
+ * only requests that name a phase and NO task (E43 Q3).
+ */
+export async function lockRelatedApprovalsAtTerminal(
+  client: Queryable,
+  subject: Pick<AccessRequestTerminalSubject, 'type' | 'id'>,
+): Promise<any[]> {
+  return (await client.query(
+    subject.type === 'task'
+      ? `SELECT id, kind, status, issued_credential_id, target_type, target_id FROM approvals
+          WHERE related_task_id = $1 AND kind <> 'agent-mint'
+          ORDER BY id FOR UPDATE`
+      : `SELECT id, kind, status, issued_credential_id, target_type, target_id FROM approvals
+          WHERE related_phase_id = $1 AND related_task_id IS NULL AND kind <> 'agent-mint'
+          ORDER BY id FOR UPDATE`,
+    [subject.id],
+  )).rows;
+}
 
 export async function reapAccessRequestsAtTerminal(
   client: Queryable,
@@ -108,10 +214,13 @@ export async function reapAccessRequestsAtTerminal(
   const reason = subject.type === 'task' ? TASK_TERMINAL_REASON : PHASE_TERMINAL_REASON;
   const result: AccessRequestTerminalResult = {
     revokedGrantIds: [], handedOverGrantIds: [], revokedCredentialIds: [], revokedApprovalIds: [], lapsedApprovalIds: [],
-    revertedEditApprovalIds: [],
+    revertedEditApprovalIds: [], changeApprovalIds: [],
   };
-  // 4. (AZ-A13 clause 6j) the until-task reverts of this task's edits. First,
-  // so a hard delete has not yet detached them.
+  // The related requests are locked FIRST: step 4 below can emit a feed
+  // event, and the feed lock is taken last (lockRelatedApprovalsAtTerminal).
+  const related = { rows: await lockRelatedApprovalsAtTerminal(client, subject) };
+  // 4. (AZ-A13 clause 6j) the until-task reverts of this task's edits. Before
+  // the steps below, so a hard delete has not yet detached them.
   if (subject.type === 'task') {
     // Loaded lazily: the executor reaches the warrant and vehicle services,
     // and this module is imported by the task writer they sit beside.
@@ -119,18 +228,6 @@ export async function reapAccessRequestsAtTerminal(
     const { authorityEditExecutor } = require('../services/AuthorityEditExecutor');
     result.revertedEditApprovalIds = await authorityEditExecutor.revertAtTaskTerminal(client, subject.id, actor);
   }
-  // A request naming a task belongs to that task's terminal; the phase arm
-  // reaches only requests that name a phase and NO task (E43 Q3).
-  const related = await client.query(
-    subject.type === 'task'
-      ? `SELECT id, kind, status, issued_credential_id FROM approvals
-          WHERE related_task_id = $1 AND kind <> 'agent-mint'
-          ORDER BY id FOR UPDATE`
-      : `SELECT id, kind, status, issued_credential_id FROM approvals
-          WHERE related_phase_id = $1 AND related_task_id IS NULL AND kind <> 'agent-mint'
-          ORDER BY id FOR UPDATE`,
-    [subject.id],
-  );
   if (related.rows.length === 0) return result;
   const where = { [`${subject.type}Id`]: subject.id, to: subject.to, via: subject.via };
 
@@ -147,58 +244,9 @@ export async function reapAccessRequestsAtTerminal(
     const revoked: string[] = [];
     const handedOver: Array<{ grantId: string; taskIds: string[] }> = [];
     for (const grant of rows.rows) {
-      const grantId = String(grant.id);
-      const links = await client.query(
-        `SELECT task_id, vehicle_kind FROM access_vehicle_links
-          WHERE target_kind = 'grant' AND target_id = $1 ORDER BY task_id`,
-        [grantId],
-      );
-      if (links.rows.length > 0) {
-        const provenance = links.rows.some((link) => link.vehicle_kind === 'warrant') ? 'assignment:warrant' : 'assignment:grant';
-        await client.query(
-          `UPDATE grants SET approval_id = NULL, provenance = $2 WHERE id = $1`,
-          [grantId, provenance],
-        );
-        await client.query(
-          `UPDATE access_vehicle_links SET created_by_vehicle = TRUE
-            WHERE target_kind = 'grant' AND target_id = $1`,
-          [grantId],
-        );
-        const taskIds = [...new Set(links.rows.map((link) => String(link.task_id)))];
-        handedOver.push({ grantId, taskIds });
-        await auditService.record({
-          action: 'grant.handover', actor, resourceType: 'grant', resourceId: grantId,
-          metadata: {
-            approvalId, kind: 'grant', retainedBy: { provenance, linkedTaskIds: taskIds },
-            reason, ...where,
-            granteeId: String(grant.grantee_id), resourceType: grant.resource_type,
-            resourceId: grant.resource_id ?? null, verb: grant.verb,
-          },
-        }, client as any);
-        continue;
-      }
-      await client.query('DELETE FROM grants WHERE id = $1', [grantId]);
-      revoked.push(grantId);
-      await auditService.record({
-        action: 'grant.revoke', actor, resourceType: 'grant', resourceId: grantId,
-        metadata: {
-          automatic: true, reason, approvalId, kind: 'grant', ...where,
-          granteeId: String(grant.grantee_id), resourceType: grant.resource_type,
-          resourceId: grant.resource_id ?? null, verb: grant.verb, origin: grant.origin,
-        },
-      }, client as any);
-      if (grant.resource_id && FEED_OBJECT_TYPES.has(String(grant.resource_type))) {
-        await feedEventService.emit(client as any, {
-          name: `${grant.resource_type}.acl_changed`,
-          objectType: String(grant.resource_type) as FeedObjectType,
-          objectId: String(grant.resource_id),
-          actorPrincipalId: actor.principalId ?? null,
-          actorHandle: actor.handle ?? null,
-          // The party whose entitlement this removes (the C1 round-2 F3 rule).
-          ownerPrincipalId: grant.grantee_type === 'principal' ? String(grant.grantee_id) : null,
-          payload: {},
-        });
-      }
+      const outcome = await revokeApprovalGrantRow(client, grant, actor, { approvalId, kind: 'grant', reason, where });
+      if (outcome.handedOver) handedOver.push(outcome.handedOver);
+      else revoked.push(outcome.revokedGrantId as string);
     }
     const metadata = {
       kind: 'grant', reason, ...where,
@@ -240,10 +288,31 @@ export async function reapAccessRequestsAtTerminal(
     result.revokedCredentialIds.push(credentialId);
   }
 
+  // 2b. (E325 section 7.4, card 9ce0b0b0 T2 S6) the task-bound class of kind
+  // change: an approved grant.rows change filed for this subject has its rows
+  // revoked exactly as clause 12a revokes a grant request's (the same per-row
+  // revoke and hand-over) and is stamped reverted; a collected credential.issue
+  // change has its issued credential revoked; an approved credential.issue not
+  // yet collected lapses. Loaded lazily, as the executor above is.
+  const changeRows = related.rows.filter((row) => row.kind === 'change' && row.status !== 'pending');
+  if (changeRows.length > 0) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { changeRevertService } = require('../services/ChangeRevertService');
+    const reaped = await changeRevertService.reapTaskBoundChanges(client, changeRows.map((row) => String(row.id)), { reason, where }, actor);
+    result.changeApprovalIds = reaped.approvalIds;
+    result.revokedGrantIds.push(...reaped.revokedGrantIds);
+    result.handedOverGrantIds.push(...reaped.handedOverGrantIds);
+    result.revokedCredentialIds.push(...reaped.revokedCredentialIds);
+    result.lapsedApprovalIds.push(...reaped.lapsedApprovalIds);
+  }
+
   // 3. Lapse what is still waiting. For kind grant, approved is terminal and
   // was handled above; an approved CREDENTIAL request is approved-uncollected.
-  const waiting = related.rows.filter((row) => row.kind !== 'authority-edit' && (row.status === 'pending'
-    || (row.kind === 'credential' && row.status === 'approved')));
+  const SELF_LIFECYCLE_TARGETS = new Set(['task.archive', 'task.delete', 'phase.delete', 'task.owner_completion']);
+  const waiting = related.rows.filter((row) => row.kind !== 'authority-edit'
+    && !(row.kind === 'change' && SELF_LIFECYCLE_TARGETS.has(String(row.target_type ?? ''))
+      && String(row.target_id ?? '').toLowerCase() === subject.id.toLowerCase())
+    && (row.status === 'pending' || (row.kind === 'credential' && row.status === 'approved')));
   for (const approval of waiting) {
     const approvalId = String(approval.id);
     const lapsed = await client.query(

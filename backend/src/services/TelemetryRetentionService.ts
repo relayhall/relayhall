@@ -46,6 +46,7 @@ export const TELEMETRY_RETENTION_CLASSES = [
   'native_review_session_link',
   'native_execution_session_link',
   'mcp_action_log',
+  'session_task_links',
 ] as const;
 export type TelemetryRetentionClass = (typeof TELEMETRY_RETENTION_CLASSES)[number];
 
@@ -179,6 +180,26 @@ export class TelemetryRetentionService {
       )
       INSERT INTO session_retention_receipts ${RECEIPT_COLUMNS}
       SELECT $2, NULL, 'mcp_action_log', NULL, 'expired',
+             examined.n, evidence.n, evidence.hash
+        FROM examined, evidence
+      RETURNING receipt_id, copies_examined, copies_removed, evidence_hash`, [cutoff]));
+
+    // 7 — THE SESSION-TO-TASK LINKS (migration 201; telemetry design v3
+    // section 4.2). The SAME bound as the event metadata, keyed on the newest
+    // event time seen for the pair, so a link never outlives every event that
+    // could have made it.
+    receipts.push(await this.run('session_task_links', `
+      WITH examined AS (
+        SELECT COUNT(*)::int AS n FROM session_task_links
+      ), removed AS (
+        DELETE FROM session_task_links
+              WHERE last_event_at < $1
+          RETURNING id
+      ), evidence AS (
+        SELECT COUNT(*)::int AS n, ${EVIDENCE('id')} AS hash FROM removed
+      )
+      INSERT INTO session_retention_receipts ${RECEIPT_COLUMNS}
+      SELECT $2, NULL, 'session_task_links', NULL, 'expired',
              examined.n, evidence.n, evidence.hash
         FROM examined, evidence
       RETURNING receipt_id, copies_examined, copies_removed, evidence_hash`, [cutoff]));

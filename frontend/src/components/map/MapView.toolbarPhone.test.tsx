@@ -25,6 +25,12 @@ import { ThemeProvider } from '../../contexts/ThemeContext';
 import { MapView } from './MapView';
 import { fetchMapGraph, type MapGraphResponse } from './mapGraphApi';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 vi.mock('./mapGraphApi', () => ({ fetchMapGraph: vi.fn() }));
 vi.mock('../../hooks/useWebSocket', () => ({
   useWebSocket: () => ({ subscribe: () => () => {}, connected: false, send: () => {} }),
@@ -218,7 +224,7 @@ describe('the toolbar markup: the same controls, in the same tab order, each wit
   });
   afterEach(() => { cleanup(); client.clear(); vi.restoreAllMocks(); });
 
-  test('one flat row: zoom, re-pack, organization, reports, list, split, then the count', async () => {
+  test('one flat row: zoom, re-pack, organization, reports, list, split, legend, then the count', async () => {
     render(
       <QueryClientProvider client={client}>
         <MemoryRouter><ThemeProvider authenticated={false}>
@@ -234,7 +240,7 @@ describe('the toolbar markup: the same controls, in the same tab order, each wit
     expect(names).toEqual([
       'Zoom out', 'Zoom in', 'Fit view', 'Re-pack layout',
       'Horizontal', 'Vertical', 'Collapsed', 'Expanded',
-      'Show as list', 'Map and list',
+      'Show as list', 'Map and list', 'Legend',
     ]);
     // The count follows the last control inside the same row.
     const count = toolbar.querySelector('.map-scope-count') as HTMLElement;
@@ -249,7 +255,7 @@ describe('the toolbar markup: the same controls, in the same tab order, each wit
     }
   });
 
-  test('E466: the three icon-only buttons keep their visible words as the accessible name, add a tooltip and keep their icon', async () => {
+  test('E466: the four icon-only buttons keep their visible words as the accessible name, add a tooltip and keep their icon', async () => {
     render(
       <QueryClientProvider client={client}>
         <MemoryRouter><ThemeProvider authenticated={false}>
@@ -258,7 +264,7 @@ describe('the toolbar markup: the same controls, in the same tab order, each wit
       </QueryClientProvider>,
     );
     await waitFor(() => expect(screen.getByText(/tasks? in view/)).toBeInTheDocument());
-    for (const name of ['Re-pack layout', 'Show as list', 'Map and list']) {
+    for (const name of ['Re-pack layout', 'Show as list', 'Map and list', 'Legend']) {
       const control = screen.getByRole('button', { name });
       expect(control, name).toHaveClass('map-toolbar-iconbtn');
       expect(control, name).toHaveAttribute('title', name);
@@ -267,7 +273,7 @@ describe('the toolbar markup: the same controls, in the same tab order, each wit
     }
     // No other control of the row became icon-only.
     const iconOnly = [...document.querySelectorAll('.map-toolbar .map-toolbar-iconbtn')];
-    expect(iconOnly).toHaveLength(3);
+    expect(iconOnly).toHaveLength(4);
     // The tooltip follows the toggled name.
     fireEvent.click(screen.getByRole('button', { name: 'Show as list' }));
     const back = screen.getByRole('button', { name: 'Show as map' });
@@ -287,7 +293,7 @@ describe('the toolbar markup: the same controls, in the same tab order, each wit
     const toolbar = document.querySelector('.map-toolbar') as HTMLElement;
     const labelled = [...toolbar.querySelectorAll<HTMLElement>('[data-label-tip]')]
       .map(control => control.getAttribute('aria-label') ?? control.textContent?.trim());
-    expect(labelled).toEqual(['Zoom out', 'Zoom in', 'Fit view', 'Re-pack layout', 'Show as list', 'Map and list']);
+    expect(labelled).toEqual(['Zoom out', 'Zoom in', 'Fit view', 'Re-pack layout', 'Show as list', 'Map and list', 'Legend']);
     // The segmented options have visible words on a phone: no label.
     expect(toolbar.querySelectorAll('[role="radio"][data-label-tip]')).toHaveLength(0);
   });

@@ -57,6 +57,18 @@ it has a descriptor version, and retires irreversibly.
 | Retire a service or a descriptor version, hard delete | `services:admin` |
 | Delivery configuration, visibility tier, runtime mode | owner plane (`root`) |
 
+On a Service that is a **knowledge source**, publishing a descriptor
+(`PUT /services/{id}/descriptor`) and updating its metadata
+(`PATCH /services/{id}`) are a person's acts, like retiring or deleting it:
+every bearer credential (a Connector or Agent `rh_` credential, the CLI's
+token, the legacy service key, and the MCP ingress, which reaches the same
+routes) is refused `403 BEARER_ACT_REQUIRES_SESSION`, and a signed-in session
+keeps working. Either act changes the record the lifecycle exporter pins, so a
+bearer could otherwise stop the source's knowledge reads and writes. MCP has
+no tool for either act. On a knowledge source both acts write an audit row
+(`service.descriptor_publish`, `service.update`); a change request for them is
+not offered yet. Other Services are unchanged.
+
 The last row is deliberate: the delivery endpoint — and the delivery-mode
 switch itself — is **subscription-class** configuration. It is settable only
 through the owner plane, never with agent-plane `services:write`, so a
@@ -80,6 +92,7 @@ relayhall service get <service>
 relayhall service register <slug> --name <name>
 relayhall service register <slug> --name <name> --kind connector --dry-run
 relayhall service update <service> --name <name> --revision <revision>
+relayhall service update-owner-plane <service> --file <file> --revision <revision> --dry-run
 relayhall service publish-descriptor <service> --file <file> --revision <revision>
 relayhall service descriptor <service>
 relayhall service descriptor <service> --version <version>
@@ -163,7 +176,7 @@ data — never in instruction position.
 
 A knowledge source installed with its own installer joins the board in two
 steps, with no new credential type. Registration is a human act on the
-**Services** page (Settings → Services): root or an administrator, signed in
+**Services** page (Administration → Services): root or an administrator, signed in
 to the dashboard. Bearer credentials, root bearers included, are refused, and
 no MCP tool offers it.
 
@@ -172,7 +185,10 @@ no MCP tool offers it.
    `description`, `endpoint` (the search URL), optional `getEndpoint` and
    `writeEndpoint`, a `descriptor` whose `knowledgeSource` block is
    `protocol_version: 2`, and `certificateSha256`, the sha256 fingerprint of
-   the endpoint's TLS certificate.
+   the endpoint's TLS certificate. A source on a private network prints format
+   **/2** (`rh.knowledge-source.registration/2`), which also carries
+   `certificatePem`, the endpoint's certificate itself (see "Private sources:
+   the pinned certificate" below).
 2. **An administrator uploads it** on the Services page, compares the
    fingerprint the page shows with the one the installer printed on its
    console, ticks that they match, and confirms it is them (a single-use
@@ -225,24 +241,252 @@ no MCP tool offers it.
    search. That is not yet a successful connection; the certificate rule below
    still decides it.
 
-The board reaches a knowledge source only through Node's default trust store,
-so the certificate at the endpoint must chain to a public certificate
-authority for the endpoint's name. The fingerprint is checked by a person at
-upload; it is not pinned when the board dials, and no installer certificate
-authority is trusted.
+A source registered from a format /1 bundle is reached only through Node's
+default trust store, so the certificate at the endpoint must chain to a public
+certificate authority for the endpoint's name. Its fingerprint is checked by a
+person at upload; it is not pinned when the board dials, and no installer
+certificate authority is trusted.
+
+### Private sources: the pinned certificate
+
+A source on a private network (for example a gateway on the compose network,
+with a self-signed certificate its installer issued) cannot chain to a public
+authority. Its installer prints a format /2 bundle carrying `certificatePem`:
+
+- The board reads exactly one PEM certificate (a chain, or a key beside it, is
+  refused `REGISTRATION_CERTIFICATE_NOT_ONE`), recomputes its sha256 and refuses
+  unless it equals `certificateSha256`, and so the fingerprint you confirm
+  (`REGISTRATION_CERTIFICATE_FINGERPRINT_MISMATCH`). The certificate must name
+  the host of every endpoint in its subjectAltName
+  (`REGISTRATION_CERTIFICATE_NAME_MISMATCH`) and be inside its validity dates
+  (`REGISTRATION_CERTIFICATE_NOT_CURRENT`).
+- In the same act the Service is **pinned** to that certificate, for its whole
+  life: the trust mode is chosen by the Service row, never by the address the
+  endpoint resolves to. Every search, read and write of it trusts exactly that
+  one certificate: no certificate authority (neither the default store nor
+  `NODE_EXTRA_CA_CERTS`), the host name is still checked against the
+  certificate, the presented certificate's sha256 must be the pinned one (a
+  different certificate with the same name, even one the pinned certificate
+  signed, is refused), no connection or session is reused, and an expired pin
+  refuses the dial before anything is sent. Every other Service keeps the
+  default trust store, unchanged.
+- An undotted compose service name (`https://relaybrain-gateway:8443/...`) is a
+  valid endpoint; give the compose network's subnet as the allowed networks.
+- The page shows **Endpoint trust: Pinned to one certificate**, the pinned
+  fingerprint and its validity dates.
+
+**Replace endpoint certificate.** The pinned certificate changes only by this
+act, on the source's card (`POST /knowledge-source-registrations/{id}/endpoint-certificate`):
+root or an administrator, signed in, with a single-use step-up bound to
+`knowledge.source.certificate_replace` and the NEW certificate's fingerprint.
+In order: (a) the installer stages the new key and certificate on the source;
+(b) you paste the new certificate, type the fingerprint the installer's console
+shows, and confirm; the board checks it as at registration, refuses the same
+certificate (`REGISTRATION_CERTIFICATE_UNCHANGED`), a pin that changed since
+the page showed it (`REGISTRATION_CERTIFICATE_STALE`, from `expectedCurrentSha256`), one another Service
+presents (`REGISTRATION_FINGERPRINT_TAKEN`) and a source that is not pinned
+(`REGISTRATION_NOT_PINNED`), re-pins the row (its revision is unchanged, so the
+lifecycle exporter keeps running) and writes one audit row
+(`knowledge.source.certificate_replace`, the old and the new fingerprint);
+(c) the gateway reloads with the new pair. Between (b) and (c) searches of the
+source are refused, so do (c) at once. The installer issues a 2-year
+certificate and its `doctor` prompts for the replacement 30 days before it
+expires. Like registration, the act is a login-session act and is not offered
+over MCP or the CLI (owner ruling E549).
+
+### The built-in default knowledge connector: RelayBrain
+
+A fresh install offers RelayBrain (slug `relaybrain`, the `solo-compose`
+profile, the standalone plugin `relaybrain`) as its built-in default knowledge
+connector (owner ruling E543). Nothing is seeded for it: the core describes it
+on every read of `GET /knowledge-source-administration` and
+`GET /knowledge-source-registrations` as `defaultConnector`, derived from the
+Services, registration and grant tables and this process's own channel and
+lifecycle state, and marks each row `builtInDefault` when its slug is
+`relaybrain`. The description has four states: `available` (no non-retired
+Service has the slug), `registered-pending-operator`, `core-side-ready` (the core
+holds the bearer and has signed a lifecycle generation; it does not mean
+RelayBrain imported the return bundle or passed its `verify`; both lifecycle
+fields are in process memory and read false after a restart until the next
+signed generation) and `by-hand` (a Service with the slug and no registration
+row). It lists six set-up steps; the core ticks the ones it can see, and the two
+only the RelayBrain host can observe (importing the return bundle with the
+lifecycle soak, and `verify`) are never ticked: they say "confirm on the
+RelayBrain host". A credential entry named `knowledge-source/relaybrain` placed
+before registration is shown as a problem (`credentialEntryConflict`): the
+registration refuses `REGISTRATION_CREDENTIAL_REFERENCE_TAKEN` until it is
+removed, so the bearer is placed only after registration (step 3).
+
+The Sources tab shows a RelayBrain card after the board's own source while it is
+`available`, with a link to this page (`/admin/services?connector=relaybrain`,
+which fills in the slug); this page shows the same checklist in a banner, and
+**Use RelayBrain defaults** fills in the slug `relaybrain` and nothing else. MCP
+leads the concise answers of `relayhall_knowledge_source_administration_list`
+and `relayhall_knowledge_source_registration_list` with its status and next
+step; the CLI prints it in `relayhall knowledge-sources admin` and
+`relayhall knowledge-source-registrations list`. Registering it is the usual act
+on this page or through the CLI hand-off, never over MCP (E549). Nothing skips
+either clock soak or the fingerprint confirmation with a step-up.
+
+`./setup.sh --with-default-knowledge` checks the host (the key sets, Docker
+without `userns-remap`, time discipline, the `relaybrain` CLI on `PATH`) and
+prints the six steps, with the Service id once one has the slug. It writes
+nothing and needs no root; it exits 1 when a check fails. Where neither
+`timedatectl` nor `chronyc` answers (a container), it warns instead.
+
+`sudo ./setup.sh --with-default-knowledge --install --estate <dir> [--non-interactive] [--dry-run] [--init-arg <arg>]`
+drives the Solo-Compose host steps in order (owner ruling E820 C0(b)) while
+keeping `./setup.sh --with-default-knowledge` read-only:
+
+- checks root, `--estate <dir>` (an absolute non-symlink directory outside the
+  RelayHall stack directory; never defaulted), the key sets, Docker without
+  `userns-remap` or rootless mode, synchronised host time discipline, the
+  `relaybrain` CLI on `PATH`, the running `relayhall-db` and `relayhall-backend`
+  containers, and that no `knowledge-source/relaybrain` entry is placed in
+  `RELAYHALL_KNOWLEDGE_SOURCE_CREDENTIALS` before registration;
+- runs `relaybrain install init --estate <dir> --profile solo-compose` (pass
+  RelayBrain's release flags such as `--source-dir`, `--clock-probe`,
+  `--clock-probe-sha256`, or `--accept-docker-group` with repeatable
+  `--init-arg`, for example `--init-arg --source-dir=/opt/relaybrain --init-arg --clock-probe=/opt/relaybrain/clock_probe --init-arg --clock-probe-sha256=<sha256>`),
+  `relaybrain install register` / `register-bundle` once (echoing the
+  installer's non-secret console output including `allowedNetworks` for the
+  core's Docker network and writing `<dir>/relaybrain-registration.json`), the
+  return-bundle import once `<dir>/relaybrain-return.json` carries all eight
+  `rh.knowledge-source.return/1` fields and a valid `lifecycleKey` (`{kid, jwk}`),
+  and `relaybrain install verify --estate <dir>`;
+- stops cleanly with **exit status 2** at every human or root gate, printing the
+  exact action and the resume command:
+  1. `[GATE:soak-clock]` — D1 Part 1 clock soak under load and operator bounds
+     acceptance (`sudo relaybrain install soak-clock --estate <dir>`; tracked
+     authoritatively from `<dir>/install-state.json` `step`, never from
+     pre-acceptance measurement files);
+  2. `[GATE:register-step-up]` — format /2 bundle registration with the exact
+     `allowedNetworks` CIDRs reported by the installer and SHA-256 fingerprint
+     confirmation with single-use step-up on Administration → Services
+     (`/admin/services?connector=relaybrain`) or
+     `relayhall knowledge source register --bundle-file ...` (CS-4);
+  3. `[GATE:knowledge-exporter]` — lifecycle exporter `y/N` confirmation (run
+     inline in interactive mode via `setup_knowledge_exporter`, or paused in
+     `--non-interactive` mode);
+  4. `[GATE:place-channel-bearer]` and `[GATE:restart-core]` — manual placement
+     of `knowledge-source/relaybrain` in `RELAYHALL_KNOWLEDGE_SOURCE_CREDENTIALS`
+     (in `relayhall.keys.env` or a Compose override passed to
+     `relayhall-backend`; `secrets/channel.secret` is never read, printed,
+     defaulted or copied) followed by `docker compose up -d --wait relayhall-backend`;
+  5. `[GATE:return-bundle]` — authenticated administrator export of the return
+     bundle (`relayhall knowledge-source-registrations return-bundle <id> --json > <dir>/relaybrain-return.json`);
+  6. `[GATE:soak-lifecycle]` — D1 Part 2 lifecycle soak (at least 20 minutes)
+     and operator bounds acceptance (`sudo relaybrain install soak-lifecycle --estate <dir>`).
+- resumes idempotently from `<dir>` and `relayhall-db` when re-run, never
+  re-runs `register` / `register-bundle` once a bundle exists in `<dir>` so
+  `secrets/channel.secret` and `tls/gateway.pem` are preserved, refuses if the
+  estate bundle's SHA-256 fingerprint drifts from the Service's pinned
+  fingerprint, and exits **0** once `verify` succeeds (or **1** on any refusal
+  or command failure). `--dry-run` needs no root, writes nothing, and prints the
+  next driven command or gate.
+
+### The lifecycle exporter: `sudo ./setup.sh --with-knowledge-exporter --service <id>`
+
+After the source is registered, the core host's root act sets up the core's
+lifecycle exporter for it (see `docs/contracts/knowledge-v2/lifecycle-exporter.md`).
+Run it as root from the RelayHall directory, with the stack running:
+
+```sh
+sudo ./setup.sh --with-knowledge-exporter --service <the Service id>
+```
+
+It refuses without root, and refuses a Service that is not a published,
+registered knowledge source on this board. `--service` may be left out when
+exactly one published, registered Service has the slug `relaybrain` (owner
+ruling E543): setup then shows its name, endpoint and pinned fingerprint and
+asks y/N before anything is written (this choice decides where account and
+project data is exported); any other answer writes nothing. Two such Services,
+or none, are refused. It then:
+
+- reads the backend's PUID and PGID from its running container's main process
+  (never assumed) and the Service's revision from the database;
+- creates the named volume `relayhall-lifecycle`, its root owned PUID:PGID
+  mode 0700, and seeds `generation.json` (`{"generation":0,"lastIat":0}`, mode
+  0600) exactly once for this new Service identity; a volume that already
+  holds a generation is never reseeded;
+- asks for the issuer (the return bundle's `issuer`), the source configuration
+  version the source's installer pins, an actor reference, and the Accounts and
+  Projects to export: explicit ids by default; only a deployment owner may
+  answer `all-human` or `all-projects`;
+- generates a dedicated Ed25519 lifecycle key and writes the exporter
+  configuration, each `root:PGID` mode 0640, in a root-owned 0755 directory
+  outside the board's data (`/etc/relayhall/knowledge-exporter/<id>`, or the
+  directory in `RELAYHALL_KNOWLEDGE_EXPORTER_ROOT`); the key is never printed.
+  Only the directories it creates are made root-owned 0755: a directory that
+  already exists keeps its owner and mode, and a per-Service directory that is
+  writable by its group or others is refused;
+- seeds the volume LAST and only then names the configuration `config.json`,
+  so a failure before that (a key OpenSSL could not generate, say) leaves the
+  volume untouched and a re-run completes the act;
+- writes `docker-compose.knowledge-exporter.yml` (the
+  `RELAYHALL_KNOWLEDGE_LIFECYCLE_CONFIG` variable, the read-only configuration
+  mount and the volume) and adds it to `COMPOSE_FILE` in `.env`, then reads the
+  result back through Compose.
+
+Restart the core once (`docker compose up -d --wait relayhall-backend`), then
+download the return bundle again: it now carries the lifecycle public key. A
+re-run for the same Service changes nothing; a second Service is refused, as
+the core runs one exporter. The knowledge source mounts the volume read-only as
+an external volume.
 
 People who search the source need `knowledge-contents:read` and a read grant
-on its Service. The grant is made on Settings → Access grants (`POST /grants`:
+on its Service. The grant is made on Administration → Access grants (`POST /grants`:
 resource type `service`, the Service id, verb `read`). That route's ceiling is
 the `root` scope, so root, or an `admin` or `orchestrator` Account signed in to
-the dashboard, makes it; an `operator` is refused there (the live suite proves
-both an `admin` session's 201 and an `operator` session's 403). The page offers
-no change request for this grant: today a `grant.rows` filing for a Service
-read grant by an administrator is refused `ALREADY_HELD`, so the page links to
-Access grants only.
+the dashboard, makes it; an `operator` cannot make it on that direct route,
+which stays root-only (the live suite proves both an `admin` session's 201 and
+an `operator` session's 403). The page offers no change request for this grant
+and links to Access grants only. A `grant.rows` read request on a knowledge
+source is filed by anyone the source is not yet usable for and is refused
+`ALREADY_HELD` for one who can already use it: root, or an Account with a grant
+or selector on it. So an operator (an administrator who is not root) may file a
+`grant.rows` read on a knowledge source outside her set and decide it under the
+change-request rules, including her own self-approval with one step-up on a
+stored login session; only the direct Access-grants route is closed to her.
 
-REST (root or an administrator login session; every bearer is refused
-`KNOWLEDGE_SOURCE_REGISTER_REQUIRES_SESSION`). A refused registration is
+### Reading the sources (the Knowledge page, Sources tab)
+
+Registration stays here, on Administration, Services. The **Sources** tab of the
+Knowledge page lists every knowledge source the viewer may see and links to
+this page for registering a new one. For root and administrators the tab reads
+`GET /knowledge-source-administration`: every capable source, including one
+registered by hand (the production source has no registration row, so it never
+appears in `GET /knowledge-source-registrations`), marked **Registered by hand**,
+**Registered through Services** or **Built in**, with the settings the core
+holds for it as names and booleans (endpoints, the credential reference name and
+whether it resolves, claims and subject mode, relevant groups, allowed networks)
+and the registration state where there is one. The page never reads these from
+`GET /services` and never edits them: changing an owner-plane setting stays the
+root act on `PATCH /services/{id}/owner-plane`. Anyone, an agent included, may
+also PREPARE such a change as a `knowledge.source_configuration` change request
+(KA-3; [API](api.md)) naming each field's current value; a root session decides
+it on `/approvals` with one step-up, and the decision runs that same act.
+An administrator who is not root sees the request and cannot decide it.
+
+Reachability for each source comes from the core's own audit of searches and
+reads (`GET /knowledge-source-status/{id}`, [API](api.md#knowledge-sources-administration-and-reachability-f14-knowledge-pages)):
+estate-wide for root and administrators, the viewer's own searches for everyone
+else (for an Account, together with those of its own Connectors and Agents; for an
+`rh_` credential, over MCP or the CLI token, only that credential's own principal's). A source's own settings (embedder, content store, ingest) belong to its
+plugin and are not shown here; the tab links to the plugin's settings page when
+a plugin for that source is installed.
+
+Who may use each source, the Projects exported to it, their compartment grants,
+the shared-area writers and (for administrators) the personal-consent count, is
+on the Knowledge page's **Access** tab (`GET /knowledge-source-access/{id}`,
+[API](api.md#knowledge-source-access-f14-knowledge-pages-access-tab)). It is
+read-only beside the existing acts: a compartment changes through a
+`knowledge.compartment` request, the writer list through the shared-writer act.
+
+REST (root or an administrator login session for all four; the three reads
+also answer an administrator bearer, owner ruling E612: an administrator Account's own credential, its Main Connector or a Connector holding `services:admin` (owner ruling E612; never an Agent); every other bearer is refused
+`KNOWLEDGE_SOURCE_REGISTER_REQUIRES_SESSION`, and the reads carry the
+`services:read` ceiling). A refused registration is
 audited as denied with its code; a refused read (the three `GET` routes) is
 not audited, by design, because it changes nothing:
 
@@ -250,6 +494,14 @@ not audited, by design, because it changes nothing:
 - `POST /knowledge-source-registrations` — `{bundle, confirmedFingerprint, confirmation, allowedNetworks?, slug?, stepUpToken}`
 - `GET /knowledge-source-registrations/{id}` — one source's state and the operator's step, by name
 - `GET /knowledge-source-registrations/{id}/return-bundle` — the return bundle;
+  the CLI reads all three after `relayhall login` or with an administrator
+  credential (`relayhall knowledge-source-registrations list|show|return-bundle`;
+  owner rulings E549, E612), and MCP serves them to an administrator bearer
+  (`relayhall_knowledge_source_registration_list`, `_registration_get`,
+  `relayhall_knowledge_source_return_bundle_get`). Registering and replacing the
+  certificate stay on this page and REST until the CLI has its signed-in step-up
+  path, and never reach MCP (K-C10: administrator credentials read only).
+  The bundle itself:
   it carries Ed25519 (OKP) public keys only and answers 503
   `RETURN_BUNDLE_KEY_UNSUPPORTED` for a key of any other type rather than
   cutting it down

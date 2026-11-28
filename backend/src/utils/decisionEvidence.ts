@@ -34,6 +34,12 @@ export class DecisionEvidenceError extends Error {
   }
 }
 
+/** The evidence checked, as the consumed token the direct act's own step-up would have answered with. */
+export async function decisionEvidenceToken(client: Queryable, evidence: DecisionEvidence): Promise<{ tokenId: string }> {
+  await assertDecisionEvidence(client, evidence);
+  return { tokenId: evidence.tokenId };
+}
+
 export async function assertDecisionEvidence(client: Queryable, evidence: DecisionEvidence | null | undefined): Promise<void> {
   if (!evidence || !evidence.tokenId || !evidence.approvalId || !evidence.deciderPrincipalId) {
     throw new DecisionEvidenceError('this act applies an approved change only with the decision\'s own consumed step-up as evidence');

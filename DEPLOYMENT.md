@@ -76,6 +76,7 @@ Important `.env` settings:
 | `CORS_ORIGIN` | The exact browser origin: scheme, host and port (a scheme's default port left out) | `http://localhost:8082` |
 | `RELAYHALL_PUBLIC_API_URL` | The API's public URL, ending in `/api`. Every onboarding pack names it, and single sign-on needs it. Empty = derived from each request | empty |
 | `TRUST_PROXY_HOPS` | Proxies in front of the backend it trusts for the client address and scheme; `2` behind one more reverse proxy | `1` |
+| `TRUSTED_EDGE_PROXY_IPS` | That reverse proxy's address(es) as the frontend sees it, comma-separated; the extra hops are then trusted only from these addresses | empty (trust by count) |
 | `DATA_DIR` | Core-owned bind-mounted data | `./data` |
 | `VITE_API_BASE_URL` | Browser API base | `/api` |
 | `LITELLM_ADMIN_API_URL` | Optional read-only model catalogue endpoint | empty |
@@ -225,6 +226,48 @@ TRUST_PROXY_HOPS=2
   proxy and the frontend's own nginx, so per-client sign-in throttling does not
   treat every visitor as the proxy. Set it only when every browser request
   passes through that proxy.
+- If the frontend port can also be reached without that proxy, add
+  `TRUSTED_EDGE_PROXY_IPS=<the proxy's address as the frontend sees it>`
+  (comma-separated for more than one). The second hop is then believed only
+  when it names one of those addresses; a caller that connects to the frontend
+  port directly is recorded at its own address, whatever it writes in
+  `X-Forwarded-For`, for the API rate limit, the sign-in throttle and audit
+  rows. The first hop stays the frontend's nginx, recognised as the sign-in
+  throttle recognises it (`TRUSTED_PROXY_IPS` or `TRUSTED_PROXY_HOSTS` when set,
+  otherwise loopback and the Docker bridge ranges). When non-empty,
+  `TRUSTED_EDGE_PROXY_IPS` wins over trusting hops by count (`TRUST_PROXY_HOPS`
+  stays a ceiling only; invalid entries are dropped, and if none remain no edge
+  is trusted). Empty, the default, trusts hops by count exactly as before.
+  - Pin the first hop too. Unpinned, any process on loopback or a Docker
+    bridge network, such as a sibling container calling the backend port
+    directly, can still write its own `X-Forwarded-For`. Prefer
+    `TRUSTED_PROXY_HOSTS=relayhall-frontend` (the frontend's Compose service
+    name): the backend resolves it at start and every minute, so it follows the
+    container when it is recreated. `TRUSTED_PROXY_IPS=<the frontend
+    container's address>` also works, but a recreated container can come back
+    at another address, and every caller then shares the frontend's rate-limit
+    bucket until you update the pin.
+    An address pin (`TRUSTED_PROXY_IPS`) wins over the service name
+    (`TRUSTED_PROXY_HOSTS`) whenever non-empty — even if every entry in
+    `TRUSTED_PROXY_IPS` is invalid — so leave `TRUSTED_PROXY_IPS` unset when
+    using `TRUSTED_PROXY_HOSTS`.
+    The shipped Compose file does not pass either name from `.env`; set them in
+    the backend's `environment:` in a Compose override file.
+  - Trust is by address: anything that shares the proxy's address (a process
+    on the proxy's host, or traffic NATed or port-proxied to that address) can
+    still choose its recorded address. Check in the frontend's nginx log that a
+    direct request and a request through the proxy arrive from different
+    addresses.
+  - Write the address as the frontend sees it (for `TRUSTED_PROXY_IPS`, as the
+    backend sees the frontend). IPv4 is compared as written (no leading
+    zeros), and an IPv4 entry also matches its IPv4-mapped form
+    (`::ffff:<address>`), which is how the backend sees an IPv4 peer, so write
+    it once, plainly. IPv6 may be written in any case or compression.
+  - A wrong address fails closed but silently: every visitor is then recorded
+    as the proxy and shares one rate-limit bucket. After setting it, send one
+    request through the proxy and confirm in the backend log (the first field
+    of each request line) that your own client address is recorded, not the
+    proxy's.
 
 Check it: `curl --fail https://board.example.com/api/health` answers, and a new
 connection's setup pack (Connect your agent) names `https://board.example.com/api`.
@@ -236,6 +279,7 @@ authenticated route.
 ## Persistent state
 
 - PostgreSQL uses the project-scoped `postgres_data` named volume.
+- No JIT setting is needed; the Report list, search and count turn JIT off for their own read transaction.
 - `${DATA_DIR}` is a bind mount for RelayHall-owned runtime data.
 - `relayhall.config.json` and `relayhall.plugins.json` are mounted read-only.
   The backend runs as an unprivileged user (`PUID`, default `1002`) that does
@@ -500,7 +544,7 @@ Operational ownership and alert delivery are deployment decisions.
       RELEASE_DIRTY=$(test -z "$(git status --porcelain)" && echo false || echo true) \
       RELEASE_BUILD_CONTEXT=$(basename "$(git rev-parse --show-toplevel)") \
       RELEASE_BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
-      RELAYHALL_RELEASE_VERSION=1.0.0-beta.102 \
+      RELAYHALL_RELEASE_VERSION=1.0.0-beta.189 \
       docker compose build --no-cache
       ```
 

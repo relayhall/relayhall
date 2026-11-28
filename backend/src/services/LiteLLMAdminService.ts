@@ -191,13 +191,25 @@ function healthCheck(value: unknown, status: LiteLLMModelHealthCheck['status'], 
 }
 
 export class LiteLLMAdminService {
+  private readonly explicitConfig?: LiteLLMAdminConfig;
+
   constructor(
-    private readonly config: LiteLLMAdminConfig = readConfig(),
+    config?: LiteLLMAdminConfig,
     private readonly fetchImpl: FetchLike = fetch,
-  ) {}
+  ) {
+    this.explicitConfig = config;
+  }
+
+  private get config(): LiteLLMAdminConfig {
+    return this.explicitConfig ?? readConfig();
+  }
 
   isConfigured(): boolean {
     return Boolean(this.config.baseUrl && this.config.masterKey);
+  }
+
+  isMutationsAllowed(): boolean {
+    return Boolean(this.config.allowMutations);
   }
 
   private assertConfigured(): void {
@@ -272,8 +284,14 @@ export class LiteLLMAdminService {
     };
   }
 
-  async createModel(input: CreateLiteLLMModelInput): Promise<unknown> {
-    this.assertMutationsAllowed();
+  validateCreateModelInput(input: CreateLiteLLMModelInput): {
+    modelName: string;
+    providerModel: string;
+    apiBase?: string;
+    apiKeyEnv?: string;
+    mode?: CreateLiteLLMModelInput['mode'];
+    litellmParams: Record<string, unknown>;
+  } {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new LiteLLMAdminError('request body must be a JSON object', 400, 'invalid_input');
     }
@@ -288,6 +306,8 @@ export class LiteLLMAdminService {
     const modelName = requireText(input.modelName, 'modelName');
     const providerModel = requireText(input.providerModel, 'providerModel');
     const litellmParams: Record<string, unknown> = { model: providerModel };
+    let cleanApiBase: string | undefined;
+    let cleanApiKeyEnv: string | undefined;
 
     if (input.apiBase !== undefined) {
       const apiBase = requireText(input.apiBase, 'apiBase', 500);
@@ -304,6 +324,7 @@ export class LiteLLMAdminService {
         throw new LiteLLMAdminError('apiBase must not contain credentials', 400, 'raw_secret_rejected');
       }
       litellmParams.api_base = apiBase;
+      cleanApiBase = apiBase;
     }
 
     if (input.apiKeyEnv !== undefined) {
@@ -312,28 +333,48 @@ export class LiteLLMAdminService {
         throw new LiteLLMAdminError('apiKeyEnv must be an uppercase environment variable name', 400, 'invalid_input');
       }
       litellmParams.api_key = `os.environ/${apiKeyEnv}`;
+      cleanApiKeyEnv = apiKeyEnv;
     }
 
     if (input.mode !== undefined && !MODEL_MODES.has(input.mode)) {
       throw new LiteLLMAdminError('mode is not supported', 400, 'invalid_input');
     }
 
+    return {
+      modelName,
+      providerModel,
+      ...(cleanApiBase ? { apiBase: cleanApiBase } : {}),
+      ...(cleanApiKeyEnv ? { apiKeyEnv: cleanApiKeyEnv } : {}),
+      ...(input.mode ? { mode: input.mode } : {}),
+      litellmParams,
+    };
+  }
+
+  async createModel(input: CreateLiteLLMModelInput): Promise<unknown> {
+    this.assertMutationsAllowed();
+    const validated = this.validateCreateModelInput(input);
+
     return this.request('/model/new', {
       method: 'POST',
       body: JSON.stringify({
-        model_name: modelName,
-        litellm_params: litellmParams,
-        model_info: input.mode ? { mode: input.mode } : {},
+        model_name: validated.modelName,
+        litellm_params: validated.litellmParams,
+        model_info: validated.mode ? { mode: validated.mode } : {},
       }),
     });
   }
 
-  async deleteModel(idValue: unknown): Promise<unknown> {
-    this.assertMutationsAllowed();
+  validateDeleteModelId(idValue: unknown): string {
     const id = requireText(idValue, 'id', 128);
     if (!/^[A-Za-z0-9_-]+$/.test(id)) {
       throw new LiteLLMAdminError('id contains invalid characters', 400, 'invalid_input');
     }
+    return id;
+  }
+
+  async deleteModel(idValue: unknown): Promise<unknown> {
+    this.assertMutationsAllowed();
+    const id = this.validateDeleteModelId(idValue);
     return this.request('/model/delete', {
       method: 'POST',
       body: JSON.stringify({ id }),
@@ -346,8 +387,16 @@ export class LiteLLMAdminService {
     return redact(keys) as unknown[];
   }
 
-  async generateKey(input: GenerateLiteLLMKeyInput): Promise<GeneratedLiteLLMKey> {
-    this.assertMutationsAllowed();
+  validateGenerateKeyInput(input: GenerateLiteLLMKeyInput): {
+    name: string;
+    agentId?: string;
+    projectId?: string;
+    models: string[];
+    maxBudget: number;
+    budgetDuration?: string;
+    duration?: string;
+    keyAlias: string;
+  } {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new LiteLLMAdminError('request body must be a JSON object', 400, 'invalid_input');
     }
@@ -385,12 +434,29 @@ export class LiteLLMAdminService {
     }
 
     const keyAlias = `relayhall:${projectId || 'global'}:${agentId || name}`;
+    return {
+      name,
+      ...(agentId ? { agentId } : {}),
+      ...(projectId ? { projectId } : {}),
+      models,
+      maxBudget: input.maxBudget,
+      ...(budgetDuration ? { budgetDuration } : {}),
+      ...(duration ? { duration } : {}),
+      keyAlias,
+    };
+  }
+
+  async generateKey(input: GenerateLiteLLMKeyInput): Promise<GeneratedLiteLLMKey> {
+    this.assertMutationsAllowed();
+    const validated = this.validateGenerateKeyInput(input);
+    const { name, agentId, projectId, models, maxBudget, budgetDuration, duration, keyAlias } = validated;
+
     const body = await this.request('/key/generate', {
       method: 'POST',
       body: JSON.stringify({
         key_alias: keyAlias,
         models,
-        max_budget: input.maxBudget,
+        max_budget: maxBudget,
         ...(budgetDuration ? { budget_duration: budgetDuration } : {}),
         ...(duration ? { duration } : {}),
         metadata: {
@@ -409,17 +475,22 @@ export class LiteLLMAdminService {
       keyAlias,
       ...(typeof body.token_id === 'string' ? { tokenId: body.token_id } : {}),
       ...(typeof body.expires === 'string' ? { expires: body.expires } : {}),
-      maxBudget: input.maxBudget,
+      maxBudget,
       models,
     };
   }
 
-  async deleteKey(idValue: unknown): Promise<unknown> {
-    this.assertMutationsAllowed();
+  validateDeleteKeyId(idValue: unknown): string {
     const id = requireText(idValue, 'id', 256);
     if (!/^[A-Za-z0-9._-]+$/.test(id)) {
       throw new LiteLLMAdminError('id contains invalid characters', 400, 'invalid_input');
     }
+    return id;
+  }
+
+  async deleteKey(idValue: unknown): Promise<unknown> {
+    this.assertMutationsAllowed();
+    const id = this.validateDeleteKeyId(idValue);
     return this.request('/key/delete', {
       method: 'POST',
       body: JSON.stringify({ keys: [id] }),

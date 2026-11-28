@@ -1,0 +1,51 @@
+# Line endings. The repository stores LF and checks LF out on every platform.
+#
+# Without this file a clone made with core.autocrlf=true (the Git for Windows
+# default, and what a Windows checkout reached through WSL commonly carries)
+# writes shell scripts and container entrypoints with CRLF line endings. The
+# kernel then reads the interpreter line as `/bin/sh\r` and the stack fails on
+# first start. `eol=lf` overrides core.autocrlf for every text file.
+* text=auto eol=lf
+
+# Files that run on Linux are text without exception: the content heuristic is
+# not consulted, so they can never be left as CRLF by a clone.
+*.sh text eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.cjs text eol=lf
+*.mjs text eol=lf
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+*.conf text eol=lf
+*.yml text eol=lf
+cli/relayhall text eol=lf
+
+# Binary files are never converted. (SVG is XML text and stays text.)
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.eot binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.tgz binary
+*.mp4 binary
+*.webm binary
+
+# Stored with CRLF (or a mix) from before this file existed: kept byte for byte,
+# so a clone neither adds nor removes a carriage return in them and no stored
+# file changes. None is a script or entrypoint.
+backend/src/__tests__/taskReportContext.test.ts -text
+backend/src/__tests__/taskReportContextLive.test.ts -text
+backend/src/utils/reportContextContract.ts -text
+backend/src/__tests__/LegacyNativeImport.test.ts -text
+backend/src/services/BlueprintProvenanceService.ts -text
+backend/src/utils/blueprintProvenance.ts -text
+docs/third-party-licenses.md -text

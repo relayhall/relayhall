@@ -1,12 +1,11 @@
 {
-  "name": "claw-hello",
-  "version": "1.0.0",
-  "description": "Minimal example RelayHall plugin",
+  "name": "example-plugin",
+  "version": "2.0.0",
+  "private": true,
+  "description": "The reference plugin for the RelayHall plugin host contract v1",
   "main": "server.js",
+  "license": "MIT",
   "scripts": {
     "start": "node server.js"
-  },
-  "dependencies": {
-    "express": "^4.18.0"
   }
 }

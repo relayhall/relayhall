@@ -398,3 +398,46 @@ describe('the section frame paints no panel and aligns with the menu (E465)', ()
     expect(css.indexOf('.sidebar-plugin-widget-body--section {')).toBeGreaterThan(css.indexOf('.sidebar-plugin-widget-body {'));
   });
 });
+
+describe('the Orb has a dark stage in every Theme (E803 item 3)', () => {
+  // The Orb is a LIGHT particle cloud drawn on a transparent frame, so it
+  // reads only on a dark ground. The rule is stated per Theme, from the
+  // stylesheet's own definitions: the stage the host paints behind the
+  // widget resolves to a ground that light ink clears at text contrast.
+  const themeBlock = (selector: string): string => {
+    const at = variables.indexOf(`${selector} {`);
+    expect(at, `${selector} is missing from variables.css`).toBeGreaterThan(-1);
+    return variables.slice(at, variables.indexOf('\n}', at));
+  };
+  const palette = themeBlock(':root');
+  const resolveIn = (theme: string, name: string, depth = 0): string => {
+    expect(depth, `${name} does not resolve`).toBeLessThan(10);
+    const pattern = new RegExp(`(?:^|\\n)\\s*${name}:\\s*([^;]+);`);
+    const raw = (themeBlock(`[data-theme="${theme}"]`).match(pattern) ?? palette.match(pattern))?.[1]?.trim();
+    expect(raw, `${name} is not defined for ${theme}`).toBeTruthy();
+    const reference = /^var\((--[\w-]+)\)$/.exec(raw!);
+    return reference ? resolveIn(theme, reference[1], depth + 1) : raw!;
+  };
+  const luminance = (hex: string): number => {
+    expect(hex, `${hex} is not an opaque #rrggbb colour`).toMatch(/^#[0-9a-f]{6}$/i);
+    const [r, g, b] = [1, 3, 5].map((at) => {
+      const v = parseInt(hex.slice(at, at + 2), 16) / 255;
+      return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a: string, b: string) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+
+  it('the widget host paints the stage token', () => {
+    expect(block('.avatar-container--widget')).toMatch(/(^|[\s;])background:\s*var\(--orb-stage\);/);
+  });
+
+  it.each(['relay-dark', 'relay-light', 'high-contrast'])('%s: the stage is a dark ground light ink reads on', (theme) => {
+    const stage = resolveIn(theme, '--orb-stage');
+    const light = resolveIn(theme, '--white');
+    expect(contrast(stage, light), `${theme} --orb-stage ${stage}`).toBeGreaterThanOrEqual(7);
+  });
+});

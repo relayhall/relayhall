@@ -45,6 +45,7 @@ export interface TimelineEvent {
   harness: string | null;
   metadata: Record<string, unknown>;
   redaction?: { mode: string; redactedAt: string } | null;
+  viaGateway?: { serviceId: string; slug: string | null; provider: string | null; venueKind: string | null } | null;
 }
 
 interface TimelinePage {
@@ -133,6 +134,11 @@ function TimelineEventItem({ event, highlighted, directory }: { event: TimelineE
       </div>
       <div className="task-timeline-event-meta">
         <span title={event.actorDetail?.principalId ?? undefined}>{actorLabel(event, directory)}</span>
+        {event.viaGateway && (
+          <span className="task-timeline-gateway-badge">
+            via gateway ({event.viaGateway.slug ?? 'gateway'})
+          </span>
+        )}
         <time dateTime={event.at} title={absoluteDate(event.at)}>{relativeDate(event.at)}</time>
       </div>
       {/* Plain text, React-escaped: board text is data and never markup. */}

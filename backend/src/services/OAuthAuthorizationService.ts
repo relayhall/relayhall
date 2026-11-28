@@ -56,6 +56,7 @@ import { principalService } from './PrincipalService';
 import { sha256Hex } from '../utils/credentialCrypto';
 import { MINTABLE_SCOPES, ROOT_SCOPE, type Scope } from '../utils/scopeMap';
 import { scopesForRole } from '../utils/identityScopes';
+import { isMainDerivationEnabled } from './DelegationService';
 import {
   oauthResourceIdentifier,
   OAUTH_CODE_CHALLENGE_METHODS_SUPPORTED,
@@ -206,6 +207,7 @@ export interface IssuedToken {
   tokenType: 'Bearer';
   expiresInSeconds: number;
   scope: string;
+  effectiveAuthority?: 'account-derived';
   credentialId: string;
   connectorPrincipalId: string;
 }
@@ -550,9 +552,13 @@ export class OAuthAuthorizationService {
     redirectUri: unknown;
     codeVerifier: unknown;
   }, actor: AuditActor): Promise<IssuedToken> {
-    if (input.grantType !== 'authorization_code') {
+    if (input.grantType !== 'authorization_code' && input.grantType !== 'urn:ietf:params:oauth:grant-type:token-exchange') {
       return fail(400, 'UNSUPPORTED_GRANT_TYPE', 'unsupported_grant_type',
-        'this authorization server implements the authorization_code grant only');
+        'this authorization server implements authorization_code and urn:ietf:params:oauth:grant-type:token-exchange grants only');
+    }
+    if (input.grantType === 'urn:ietf:params:oauth:grant-type:token-exchange') {
+      return fail(400, 'INVALID_REQUEST', 'invalid_request',
+        'RFC 8693 token exchange requires an active gateway credential and subject_token');
     }
     if (typeof input.code !== 'string' || input.code.length === 0 || input.code.length > 512) {
       return fail(400, 'INVALID_GRANT', 'invalid_grant', 'code is required');
@@ -612,11 +618,37 @@ export class OAuthAuthorizationService {
       const connectorId = await this.connectorFor(
         client, accountPrincipalId, String(row.client_id), granted,
       );
+      // §3.3 (E199, E200): while a live oauth_main_transitions receipt exists
+      // on this Connector, copy its narrowed_scopes onto the newly minted
+      // token so a refresh never widens past a saved narrowing, and advertise
+      // effective_authority: "account-derived" when deriving.
+      const transitionCheck = await client.query(
+        `SELECT omt.id, omt.narrowed_scopes,
+                p.owner_control_account_id, p.status AS connector_status
+           FROM principals p
+           LEFT JOIN oauth_main_transitions omt
+             ON omt.connector_principal_id = p.id
+            AND omt.account_principal_id = $2
+            AND omt.withdrawn_at IS NULL
+          WHERE p.id = $1`,
+        [connectorId, accountPrincipalId],
+      );
+      const transitionRow = transitionCheck.rows[0];
+      const hasLiveTransition = Boolean(transitionRow?.id);
+      const narrowedFromReceipt = hasLiveTransition
+        ? parseStoredScopes(transitionRow.narrowed_scopes)
+        : [];
+      const isDerivingOAuthMain =
+        hasLiveTransition &&
+        transitionRow.connector_status === 'active' &&
+        transitionRow.owner_control_account_id === accountPrincipalId &&
+        isMainDerivationEnabled();
       const ttlHours = accessTokenTtlHours();
       const expiresAt = new Date(Date.now() + ttlHours * 60 * 60 * 1000);
       const issued = await principalService.issueCredential({
         principalId: connectorId,
         scopes: granted,
+        narrowedScopes: narrowedFromReceipt,
         label: `oauth:${String(row.client_id)}`,
         expiresAt,
         // The audience restriction: this token is refused on every REST route
@@ -655,6 +687,7 @@ export class OAuthAuthorizationService {
         tokenType: 'Bearer',
         expiresInSeconds: Math.floor((expiresAt.getTime() - Date.now()) / 1000),
         scope: granted.join(' '),
+        ...(isDerivingOAuthMain ? { effectiveAuthority: 'account-derived' as const } : {}),
         credentialId: issued.credentialId,
         connectorPrincipalId: connectorId,
       };
@@ -707,9 +740,14 @@ export class OAuthAuthorizationService {
       // `connectorReuseVerdict`.
       await client.query(
         `UPDATE principals
-            SET own_expression = $2::jsonb, updated_at = now()
+            SET own_expression = CASE
+                  WHEN own_expression IS NULL OR NOT (own_expression ? 'objects')
+                    THEN $3::jsonb
+                  ELSE jsonb_set(own_expression, '{scopes}', $2::jsonb, true)
+                END,
+                updated_at = now()
           WHERE id = $1`,
-        [id, JSON.stringify({ scopes: granted, objects: [] })],
+        [id, JSON.stringify(granted), JSON.stringify({ scopes: granted, objects: [] })],
       );
       return id;
     }

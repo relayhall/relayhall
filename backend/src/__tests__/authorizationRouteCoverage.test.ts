@@ -119,7 +119,11 @@ const EXPECTED_MOUNTS: Mount[] = [
   { method: 'use', literal: null, symbol: null, guards: ['express.json()'] },
   { method: 'use', literal: null, symbol: null, guards: ['express.urlencoded()'] },
   { method: 'use', literal: null, symbol: null, guards: ['apiRateLimit'] },
-  { method: 'get', literal: '/readiness', symbol: null, guards: ['<inline handler>'] },
+  // CLI step-up §8 (E560 CS-2): the audit ingress stamp, `api` for every
+  // request; not a guard and not an authority input (MCP overrides it).
+  { method: 'use', literal: null, symbol: null, guards: ['ingressTransportMiddleware()'] },
+  { method: 'get', literal: '/livez', symbol: null, guards: ['livezHandler'] },
+  { method: 'get', literal: '/readiness', symbol: null, guards: ['readinessHandler'] },
   { method: 'get', literal: '/health/functional', symbol: null, guards: ['<inline handler>'] },
   { method: 'get', literal: '/health', symbol: null, guards: ['healthHandler'] },
   { method: 'get', literal: '/health/orchestration', symbol: null, guards: ['orchestrationConfigurationHandler'] },
@@ -173,7 +177,8 @@ const ALLOWED_LITERAL_MOUNTS = new Set<string>([
 /** Path-less global middleware, in the exact order the server installs it. */
 const EXPECTED_GLOBAL_MIDDLEWARE = [
   'helmet()', 'cors()', 'morgan()', 'express.json()', 'express.urlencoded()',
-  'apiRateLimit', 'createPluginProxy()', 'apiErrorHandler',
+  // CLI step-up §8 (E560 CS-2): the audit ingress stamp, not a guard.
+  'apiRateLimit', 'ingressTransportMiddleware()', 'createPluginProxy()', 'apiErrorHandler',
   '<inline handler>', '<inline handler>',
 ];
 
@@ -361,7 +366,7 @@ describe('shared authorization route coverage', () => {
 
   it('pins the deliberately public mounts as a short review-visible list', () => {
     expect([...PUBLIC_ROUTE_MOUNTS]).toEqual([
-      '/', '/health', '/readiness', '/health/functional', '/health/orchestration',
+      '/', '/health', '/livez', '/readiness', '/health/functional', '/health/orchestration',
       '/auth', '/config', '/oauth', '/.well-known', '/appearance',
       '/plugin-proxy', '/plugins/theme.css',
     ]);

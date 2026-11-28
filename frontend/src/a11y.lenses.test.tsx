@@ -2,7 +2,8 @@
 /**
  * axe-core over the surfaces RH-LENSES-d adds (card 4e159741; design
  * 96f0bd3d s8.4, "the catalog UI, per-lens navigation, designed empty states,
- * a11y"): the Sidebar's Administration group, the Directory page populated
+ * a11y"): the Sidebar's Administration link (one link since card 94e78d19,
+ * slice ADM-S4, where the admin lens's group was), the Directory page populated
  * (with the Use this group form open) and in its first-week empty state, and
  * the Groups page populated and empty.
  *
@@ -22,10 +23,17 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 let replies: Record<string, unknown> = {};
 
 const useMyPrincipal = vi.fn(() => ({ me: { id: 'p0', role: 'admin', handle: 'root-person' }, scopes: ['root'], loading: false }));
-vi.mock('./hooks/usePrincipals', () => ({ useMyPrincipal: () => useMyPrincipal() }));
+// Card 94e78d19 (slice ADM-S3): Groups now reads the directory for its Group roles panel.
+vi.mock('./hooks/usePrincipals', () => ({ useMyPrincipal: () => useMyPrincipal(), usePrincipals: () => ({ principals: [] }) }));
 vi.mock('./contexts/PluginContext', () => ({
   usePlugins: () => ({ plugins: [], pluginSidebarItems: [], loading: false }),
 }));
@@ -88,11 +96,11 @@ describe('the audit itself', () => {
 });
 
 describe('the lens surfaces are accessible', () => {
-  test('the Sidebar with the Administration group drawn', async () => {
+  test('the Sidebar with the Administration link drawn', async () => {
     replies = POPULATED;
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }));
     const { container } = render(<MemoryRouter><Sidebar connected /></MemoryRouter>);
-    expect(await screen.findByRole('link', { name: 'Directory' })).toBeInTheDocument();
+    expect(await screen.findByRole('link', { name: 'Administration' })).toBeInTheDocument();
     const violations = await auditOf(container);
     expect(violations, describeViolations(violations)).toEqual([]);
   });
@@ -109,7 +117,9 @@ describe('the lens surfaces are accessible', () => {
   test('the Directory page in its first-week empty state', async () => {
     replies = EMPTY;
     const { container } = render(<MemoryRouter><DirectoryPage /></MemoryRouter>);
-    expect(await screen.findByText('No Identity provider is connected yet.')).toBeInTheDocument();
+    // Card 94e78d19 (slice ADM-S3): for root the Identity providers editor
+    // replaces the read-only list, so the empty state is the editor's own.
+    expect(await screen.findByText(/No Identity provider is configured/)).toBeInTheDocument();
     const violations = await auditOf(container);
     expect(violations, describeViolations(violations)).toEqual([]);
   });

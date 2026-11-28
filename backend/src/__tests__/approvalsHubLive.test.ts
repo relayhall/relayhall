@@ -182,6 +182,34 @@ async function groupGrant(groupId: string, projectId: string, origin: 'manual' |
   );
 }
 
+/**
+ * PRECONDITION, not an assertion (machinery 9b761f09). Section (8) compares the
+ * native verification requests a session lists with exactly the ones this run filed.
+ * An active request that ANOTHER suite or drill left on a task any new Account may
+ * read is listed too, so on such a database (8) would read a defect into foreign
+ * rows. Measured before this run writes anything, through the Task point read (never
+ * the hub, which the drill's controls edit): a new Account that reads the Task of any
+ * active request means a polluted database, and the suite stops with the refusal
+ * below, which the drill reports as such. This run's own requests, and an earlier
+ * run's, sit on private Tasks no new Account reads. The full tier runs this suite
+ * after steps that leave no such request (docs/ci.md, "Fresh database").
+ */
+const FRESH_DATABASE_REQUIRED = 'NEEDS A FRESH DATABASE';
+async function requireNoForeignVerificationRequests(newAccount: Caller): Promise<void> {
+  const active = await pool.query(
+    `SELECT DISTINCT task_id::text AS id FROM task_native_reviews
+      WHERE (state = 'pending' AND request_expires_at > NOW())
+         OR (state IN ('leased', 'attested') AND lease_expires_at > NOW())`);
+  const readable: string[] = [];
+  for (const row of active.rows) {
+    if ((await call(newAccount, 'GET', `/tasks/${row.id}`)).status === 200) readable.push(String(row.id));
+  }
+  if (readable.length > 0) {
+    throw new Error(`${FRESH_DATABASE_REQUIRED}: ${readable.length} active native verification request(s) that this run `
+      + 'did not file sit on Tasks a new Account may read, so section (8) would list them');
+  }
+}
+
 const hub = (who: Caller, query = '') => call(who, 'GET', `/approvals?view=hub${query ? `&${query}` : ''}`);
 const byId = (answer: Answer, id: string) => answer.json.approvals.find((item: any) => item.id === id);
 
@@ -207,6 +235,7 @@ beforeAll(async () => {
   STRANGER = await sessionFor('stranger', await makeAccount('user', 'stranger'));
   OPERATOR = await sessionFor('operator', await makeAccount('operator', 'operator'));
   ROOT = await sessionFor('root', await makeAccount('admin', 'root'));
+  await requireNoForeignVerificationRequests(STRANGER);
   CONNECTOR = await registerConnector(OWNER);
 
   const P_DEFAULT = await project(OWNER, 'creation-default');
@@ -518,8 +547,11 @@ describe('(7) controls', () => {
       .sort();
     // Card 502fb19e slice S2 (E325 section 9.2): the session door files and
     // withdraws a change request and previews one; none of them decides.
+    // Note erase design v1.4 section 4.3: the erasure receipt route records the
+    // run of an already approved order; it decides nothing.
     expect(mounted).toEqual([
-      'GET /', 'GET /:id', 'GET /requests/preview', 'POST /:id/approve', 'POST /:id/deny', 'POST /:id/withdraw', 'POST /requests',
+      'GET /', 'GET /:id', 'GET /requests/preview', 'POST /:id/approve', 'POST /:id/deny', 'POST /:id/erasure-receipt',
+      'POST /:id/withdraw', 'POST /requests',
     ]);
   });
 

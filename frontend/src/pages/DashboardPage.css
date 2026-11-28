@@ -1,13 +1,16 @@
 /* DashboardPage - Main Dashboard Layout */
 @import '../styles/variables.css';
 
+/* The app shell already insets the page (--page-inset on .main-content), so
+   the page adds no padding of its own: a second inset only narrowed every
+   card and lengthened the page. */
 .dashboard-page {
   max-width: 1400px;
   margin: 0 auto;
-  padding: var(--space-8);
+  padding: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--space-8);
+  gap: var(--space-6);
 }
 
 /* Seven lifecycle cards, including Review as distinct from Stuck. */
@@ -38,11 +41,64 @@
   font-size: var(--text-xs);
 }
 
-/* Two-column widget grid */
-.dashboard-widget-grid {
+/* The home page's six section cards share one grid, in reading order.
+   The column count follows the width the page actually has (a container
+   query on the wrapper), not the viewport: the sidebar takes 280px at
+   desktop width, 80px when collapsed and nothing below 1280px.
+     - under 44rem (phones, narrow windows): one column;
+     - 44rem and wider (tablets, desktop with the sidebar open): two;
+     - 78rem and wider (wide screens, or the sidebar collapsed): three.
+   Cards keep their own height (align-items: start), so a short card is not
+   stretched to its row's tallest neighbour, and pack as masonry (below).
+   Cards are laid out in source order, so keyboard order follows the visual
+   order. */
+.dashboard-page-sections {
+  container: dashboard-page-sections / inline-size;
+}
+
+.dashboard-page-section-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--space-6);
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-5);
+}
+
+/* Masonry (owner ruling E825). MasonryGrid marks the grid once it has
+   measured the cards; the grid then has 1px rows and no row gap, and each
+   card spans its own height plus one gap (set on the card by MasonryGrid
+   from this grid's column gap, so the gap token above stays the one source
+   of the spacing). Each card has a fixed column by its id
+   (HOME_SECTION_COLUMNS) and starts right under the card above it; the DOM
+   order, which is the reading and keyboard order, is unchanged. Unmarked
+   (no ResizeObserver), the plain grid above stands. */
+.dashboard-page-section-grid[data-masonry='on'] {
+  grid-auto-rows: 1px;
+  row-gap: 0;
+}
+
+/* One grid item per card. A card that renders nothing (still loading, or
+   nothing to show) leaves its item empty: it takes no cell and no gap. In the
+   masonry grid MasonryGrid still writes its placement (its column, the row
+   where its card will start), so a card that arrives late is drawn in place
+   from its first frame. */
+.dashboard-page-section-item {
+  min-width: 0;
+}
+
+.dashboard-page-section-item:empty {
+  display: none;
+}
+
+@container dashboard-page-sections (min-width: 44rem) {
+  .dashboard-page-section-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container dashboard-page-sections (min-width: 78rem) {
+  .dashboard-page-section-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 /* Loading State */
@@ -91,13 +147,20 @@
 /* Responsive Design */
 /* Tablet: four cards on the first row, three on the second. */
 @media (max-width: 1279px) {
+  /* Below 1280px the sidebar is off-canvas and its menu button and the
+     account chip float over the top of the page: start the hero below them.
+     The bar is fixed 14px from the top of the viewport and 44px tall (the
+     `.sidebar-hamburger` declarations, written out term by term so the page
+     test can derive them from the bar's own rule), and the page already sits
+     --page-inset below that top edge. Measured from the viewport, the hero
+     clears the bar by --space-2 whatever the inset is at this width. */
+  .dashboard-page {
+    padding-top: max(0px, calc(14px + 44px + var(--space-2) - var(--page-inset, 0px)));
+  }
+
   .dashboard-page-dashboard-stats-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: var(--space-5);
-  }
-
-  .dashboard-widget-grid {
-    grid-template-columns: 1fr;
   }
 }
 
@@ -111,8 +174,11 @@
 /* Mobile: two readable cards per row. */
 @media (max-width: 640px) {
   .dashboard-page {
-    padding: var(--space-4);
-    gap: var(--space-6);
+    gap: var(--space-4);
+  }
+
+  .dashboard-page-section-grid {
+    gap: var(--space-4);
   }
 
   .dashboard-page-dashboard-stats-grid {

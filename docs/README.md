@@ -34,6 +34,7 @@ Index of the documentation in this directory. Start with the main [README](../RE
 - [harness-support.md](harness-support.md) — the A/B/C support tiers: what each class of client can do today
 - [oauth.md](oauth.md) — the OAuth 2.1 authorization server: the Tier-B front door, Client ID Metadata Documents, and what an access token actually is
 - [Principals](principals.md) — clean-install identity provenance and lifecycle
+- [sso-group-admission.md](sso-group-admission.md) — group-only OIDC login admission, zero-leak onboarding, offboarding, and login-session revocation
 - [roles.md](roles.md) — every Account role: purpose, scope ceiling, who it is meant for and who assigns it (generated from the role catalogue)
 - [task-elements.md](task-elements.md) — what the Task core carries and what is composed around it
 - [lifecycle-policy-contract.md](lifecycle-policy-contract.md) — the evaluator contract: what RelayHall owns and what an installed evaluator owns
@@ -41,7 +42,7 @@ Index of the documentation in this directory. Start with the main [README](../RE
 
 ## Plugins
 - [plugin-development.md](plugin-development.md) — how to build a plugin
-- [example-plugin/](example-plugin/) — minimal hello-world plugin
+- [example-plugin/](example-plugin/) — the reference `rh.plugin/1` plugin, with installer hardening guidance
 - [seams.md](seams.md) — the five deployment seams the core never embeds a vendor on
 
 ## Engineering References

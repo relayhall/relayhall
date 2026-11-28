@@ -62,6 +62,8 @@
 
 import http from 'http';
 import crypto from 'crypto';
+import path from 'path';
+import { spawn } from 'child_process';
 
 // ─────────────────────────── the database contract ───────────────────────────
 
@@ -112,6 +114,9 @@ const { TELEMETRY_MIN_INTERVAL_MS } = require('../services/TelemetryRateLimitSer
 // The PRODUCTION builder of the MCP-derived session shape (card `35b73092`),
 // so the short-session fixtures carry exactly what that path stores.
 const { mcpSessionEnvelope } = require('../services/McpSessionTelemetry');
+// Slice S-D2: the MCP ingress, mounted as the server mounts it, so the four
+// telemetry tools are measured through the same routers as REST.
+const mcpHttp = require('../mcp/httpRoute');
 
 /** The batch interval, taken from the limiter itself and never copied. */
 const TELEMETRY_BATCH_INTERVAL_MS: number = TELEMETRY_MIN_INTERVAL_MS.events_batch;
@@ -127,6 +132,7 @@ function buildApp(): any {
   const app = express();
   app.use(express.json(jsonBodyOptions));
   app.use(express.urlencoded({ extended: true }));
+  app.use(mcpHttp.MCP_ROUTE_PATH, mcpHttp.default);
   registerProtectedRoutes((mountPath: string, ...handlers: any[]) => {
     app.use(mountPath, authMiddleware, sharedAuthorizationMiddleware, ...handlers);
   });
@@ -829,8 +835,21 @@ describe('the Account narrows a read; it never keys an identity', () => {
     expect(String(parent.rows[0].parent_principal_id)).toBe(DEEP.middleId);
     expect(DEEP.middleId).not.toBe(DEEP.headId);
 
+    // Telemetry design v3 TQ4 A (E961): a legacy frame is now shown only for a
+    // FRAME-ONLY picture — an ACTIVE source withholds it. So the source is first
+    // seen active (no frame), and then its envelope rows are aged past the stale
+    // window while the frame stays the newest observation, which is exactly the
+    // state in which the frame arm's ownership decides what is shown.
+    const active = (await sourcesOf(DEEP.reader)).filter((s) => s.connectorId === DEEP.connectorId);
+    expect(active).toHaveLength(1);
+    expect([active[0].state, active[0].connectorFrame]).toEqual(['active', null]);
+    await pool.query(
+      "UPDATE session_events SET observed_at = observed_at - interval '20 minutes' WHERE connector_id = $1",
+      [DEEP.connectorId]);
+
     const rows = (await sourcesOf(DEEP.reader)).filter((s) => s.connectorId === DEEP.connectorId);
     expect(rows).toHaveLength(1);
+    expect(rows[0].state).toBe('stale');
     // Write attribution took the chain HEAD, so this Account owns the rows.
     expect(rows[0].accountId).toBe(DEEP.headId);
     // And it owns the reporter's frame. Under the one-hop test this is null,
@@ -1275,8 +1294,12 @@ describe('short sessions are hidden before the LIMIT and counted; the filter and
     let offset: number | null = 0;
     while (offset !== null) {
       const page = await listOf(X.reader, `?limit=2&offset=${offset}`);
-      expect({ offset, hiddenCount: page.hiddenCount, total: page.total, echoed: page.offset })
-        .toEqual({ offset, hiddenCount: 4, total: 5, echoed: offset });
+      expect({ offset, hiddenCount: page.hiddenCount, shortCount: page.shortCount, total: page.total, echoed: page.offset })
+        .toEqual(
+          offset === 0
+            ? { offset: 0, hiddenCount: 4, shortCount: 4, total: 5, echoed: 0 }
+            : { offset, hiddenCount: null, shortCount: null, total: null, echoed: offset },
+        );
       walked.push(...(page.sessions as any[]).map(key));
       offset = page.nextOffset;
       offsets.push(offset);
@@ -1366,5 +1389,277 @@ describe('short sessions are hidden before the LIMIT and counted; the filter and
       shortSessionEvents: shortEvents,
     });
     expect({ sessions: every.total, short: every.shortCount, shortEvents }).toEqual({ sessions: 9, short: 4, shortEvents: 9 });
+  });
+});
+
+// ───── slice S-D2 (card 0edd72e4): effort, All tokens, and the four planes ─────
+
+/**
+ * Design E888 section 3.3 (slice S-D2) and owner rule E537: the reads carry
+ * the stated reasoning effort and the derived All tokens figure, and the MCP
+ * tools and the CLI verbs return the SAME rows and the SAME refusals as REST
+ * to the same credential, because they ride the same routes. Measured here,
+ * against the stored rows, for an Account's own bearer, one of its
+ * Connectors with services:read, a stranger Account's Connector with
+ * services:read (it may see nothing) and the reporter itself (telemetry:write
+ * only: refused). The dashboard is the login session (`E.reader`), which reads
+ * REST with its cookie.
+ */
+describe('S-D2 / S-D3: efforts, effortMix and allTokens by translation and provider, with REST/MCP/CLI parity', () => {
+  interface Bearer extends Caller { token: string }
+  let E: { accountId: string; reader: Caller; reporter: Caller; connectorId: string; product: string };
+  let ACCOUNT_BEARER: Bearer;
+  let CONNECTOR_READER: Bearer;
+  let STRANGER_READER: Bearer;
+  let REPORTER_ONLY: Bearer;
+  const seeds = {
+    anthropic: `sd2-a-${tag()}`,
+    genaiAnthropic: `sd3-ga-${tag()}`,
+    openinferenceAnthropic: `sd3-oa-${tag()}`,
+    genaiOther: `sd3-gx-${tag()}`,
+    openai: `sd2-o-${tag()}`,
+    other: `sd2-x-${tag()}`,
+  };
+
+  async function bearer(label: string, principalId: string, scopes: string[]): Promise<Bearer> {
+    const issued = await principalService.issueCredential({ principalId, scopes, transport: 'any' }, SYSTEM_ACTOR);
+    return { label, principalId, token: issued.fullKey, headers: { Authorization: `Bearer ${issued.fullKey}` } };
+  }
+
+  /** An rh_ credential that resolves to the Account itself (issued on a carrier, then moved, as connectorHoldsLive does). */
+  async function accountBearer(accountId: string): Promise<Bearer> {
+    const carrier = await pool.query(
+      `INSERT INTO principals (kind, handle, display_name, status, parent_principal_id, purpose, own_expression)
+       VALUES ('service', $1, $1, 'active', $2, 'carrier', $3::jsonb) RETURNING id`,
+      [`tel-carrier-${tag()}`, accountId, JSON.stringify({ scopes: 'parent', objects: 'parent' })]);
+    const carrierId = String(carrier.rows[0].id);
+    const minted = await bearer('account bearer', carrierId, ['services:read']);
+    await pool.query('UPDATE principal_credentials SET principal_id = $2 WHERE principal_id = $1', [carrierId, accountId]);
+    principalService.invalidatePrincipals([carrierId, accountId]);
+    return { ...minted, principalId: accountId };
+  }
+
+  function line(seed: string, index: number, body: Record<string, unknown>, effort?: string, adapter?: string): string {
+    const model = body.model as Record<string, unknown> | undefined;
+    return JSON.stringify({
+      schema_version: effort ? 'rh.ai.telemetry/1.1' : 'rh.ai.telemetry/1.0',
+      event_id: `sd2-${seed}-${index}`,
+      occurred_at: new Date(Date.now() - (index + 1) * 1000).toISOString(),
+      source: { product: E.product, adapter: adapter ?? `${E.product}-adapter`, adapter_version: '1.2.3', mechanism: 'push', support_level: 'tested' },
+      correlation: { session_id: seed },
+      outcome: { status: 'ok' },
+      ...body,
+      ...(model ? { model: { ...model, ...(effort ? { reasoning_effort: effort } : {}) } } : {}),
+    });
+  }
+
+  beforeAll(async () => {
+    const accountId = await makeHuman('user');
+    const product = `tel-sd2-${tag()}`;
+    const reporter = await makeReporter(accountId, product);
+    E = { accountId, reader: await sessionCallerFor('S-D2 reader', accountId), reporter: reporter.caller, connectorId: reporter.connectorId, product };
+    await pushLines(E.reporter, [
+      // Claude Code + connector-ring anthropic: cache traffic is IN ADDITION to input (120 + 80 = 200).
+      line(seeds.anthropic, 0, { kind: 'usage', phase: 'completed', model: { provider: 'anthropic', resolved: 'claude-opus-5' },
+        usage: { input_tokens: 60, output_tokens: 10, cached_read_tokens: 30, cached_write_tokens: 20, requests: 1 } }, 'high', 'otlp.claude-code'),
+      line(seeds.anthropic, 1, { kind: 'usage', phase: 'completed', model: { provider: 'anthropic', resolved: 'claude-opus-5' },
+        usage: { input_tokens: 40, output_tokens: 10, cached_read_tokens: 20, cached_write_tokens: 10, requests: 1 } }, 'high', 'relayhall-connector-ring'),
+      line(seeds.anthropic, 2, { kind: 'session', phase: 'started' }, undefined, 'otlp.claude-code'),
+      // S-D3 (Q-D = A): otlp.genai with provider anthropic counts input + output = 85 (cache inside input), unknown = 0.
+      line(seeds.genaiAnthropic, 0, { kind: 'model_call', phase: 'completed', model: { provider: 'anthropic', resolved: 'claude-sonnet-5' },
+        usage: { input_tokens: 70, output_tokens: 15, cached_read_tokens: 45, cached_write_tokens: 25, requests: 1 } }, 'medium', 'otlp.genai'),
+      // S-D3 (Q-D = A): otlp.openinference with provider anthropic counts input + output = 35, unknown = 0.
+      line(seeds.openinferenceAnthropic, 0, { kind: 'model_call', phase: 'completed', model: { provider: 'anthropic', resolved: 'claude-haiku-5' },
+        usage: { input_tokens: 30, output_tokens: 5, cached_read_tokens: 20, cached_write_tokens: 10, requests: 1 } }, undefined, 'otlp.openinference'),
+      // S-D3 (Q-D = A): otlp.genai with non-anthropic/non-openai provider counts input + output = 25, unknown = 0.
+      line(seeds.genaiOther, 0, { kind: 'model_call', phase: 'completed', model: { provider: 'vertexai', resolved: 'gemini-3' },
+        usage: { input_tokens: 20, output_tokens: 5, cached_read_tokens: 10, requests: 1 } }, undefined, 'otlp.genai'),
+      // openai: cached input is INSIDE input, so All tokens = 100 + 10 = 110.
+      line(seeds.openai, 0, { kind: 'usage', phase: 'completed', model: { provider: 'openai', resolved: 'gpt-6' },
+        usage: { input_tokens: 100, output_tokens: 10, cached_read_tokens: 40, requests: 1 } }, 'low', 'relayhall-connector-ring'),
+      // non-GenAI / non-OpenInference unknown provider: input + output = 10, all of unknown convention; no effort stated.
+      line(seeds.other, 0, { kind: 'usage', phase: 'completed', model: { provider: 'acme', resolved: 'acme-1' },
+        usage: { input_tokens: 5, output_tokens: 5, requests: 1 } }),
+    ], 'S-D2/S-D3 tenant');
+    // A second credential on the reporting Connector, carrying the read ceiling.
+    CONNECTOR_READER = await bearer('connector reader', E.connectorId, ['services:read']);
+    ACCOUNT_BEARER = await accountBearer(accountId);
+    REPORTER_ONLY = await bearer('reporter only', E.connectorId, ['telemetry:write']);
+    const strangerAccount = await makeHuman('user');
+    const stranger = await makeReporter(strangerAccount, `tel-sd2-s-${tag()}`);
+    STRANGER_READER = await bearer('stranger connector reader', stranger.connectorId, ['services:read']);
+  });
+
+  const summary = (rows: any[]) => rows
+    .map((row) => [row.efforts, row.allTokens, row.allTokensUnknownConvention])
+    .sort((a, b) => Number(b[1]) - Number(a[1]));
+
+  test('the dashboard session reads the stated efforts, All tokens by translation and provider, and the effort mix', async () => {
+    const sessions = (await call(E.reader, 'GET', '/telemetry/sessions?includeShort=true')).json.sessions;
+    expect(summary(sessions)).toEqual([
+      [['high'], 200, 0],
+      [['low'], 110, 0],
+      [['medium'], 85, 0],
+      [[], 35, 0],
+      [[], 25, 0],
+      [[], 10, 10],
+    ]);
+    const anthropic = sessions.find((row: any) => row.allTokens === 200);
+    const detail = (await call(E.reader, 'GET', pointPath(anthropic))).json;
+    expect(detail.session.efforts).toEqual(['high']);
+    expect(detail.events
+      .map((event: any) => [event.kind, event.reasoningEffort, event.allTokens, event.allTokensUnknownConvention])
+      .sort((a: any[], b: any[]) => String(a[0]).localeCompare(String(b[0])) || (Number(a[2] ?? -1) - Number(b[2] ?? -1))))
+      .toEqual([['session', null, null, null], ['usage', 'high', 80, 0], ['usage', 'high', 120, 0]]);
+    const stats = (await call(E.reader, 'GET', '/telemetry/stats')).json;
+    expect(stats.effortMix).toEqual([
+      { effort: 'low', sessions: 1 },
+      { effort: 'medium', sessions: 1 },
+      { effort: 'high', sessions: 1 },
+      { effort: null, sessions: 3 },
+    ]);
+    expect([stats.totals.allTokens, stats.totals.allTokensUnknownConvention]).toEqual([465, 10]);
+    // The reported figures keep their meaning: total is still input + output.
+    expect(stats.totals.totalTokens).toBe(385);
+    expect(stats.modelMix
+      .map((row: any) => [row.provider, row.model, row.allTokens, row.allTokensUnknownConvention])
+      .sort((a: any[], b: any[]) => String(a[0]).localeCompare(String(b[0])) || String(a[1]).localeCompare(String(b[1]))))
+      .toEqual([
+        ['acme', 'acme-1', 10, 10],
+        ['anthropic', 'claude-haiku-5', 35, 0],
+        ['anthropic', 'claude-opus-5', 200, 0],
+        ['anthropic', 'claude-sonnet-5', 85, 0],
+        ['openai', 'gpt-6', 110, 0],
+        ['vertexai', 'gemini-3', 25, 0],
+      ]);
+    expect(stats.modelMixByHarness
+      .map((row: any) => [row.sourceProduct, row.provider, row.model, row.allTokens, row.allTokensUnknownConvention])
+      .sort((a: any[], b: any[]) => String(a[0]).localeCompare(String(b[0])) || String(a[1]).localeCompare(String(b[1])) || String(a[2]).localeCompare(String(b[2]))))
+      .toEqual([
+        [E.product, 'acme', 'acme-1', 10, 10],
+        [E.product, 'anthropic', 'claude-haiku-5', 35, 0],
+        [E.product, 'anthropic', 'claude-opus-5', 200, 0],
+        [E.product, 'anthropic', 'claude-sonnet-5', 85, 0],
+        [E.product, 'openai', 'gpt-6', 110, 0],
+        [E.product, 'vertexai', 'gemini-3', 25, 0],
+      ]);
+  });
+
+  /** Drop the clock readings (windowStart) and the MCP marker; everything else must be equal. */
+  function comparable(value: any): any {
+    if (Array.isArray(value)) return value.map(comparable);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value)
+        .filter(([key]) => key !== 'windowStart' && key !== '__relayhall_untrusted_fields')
+        .map(([key, inner]) => [key, comparable(inner)]));
+    }
+    return value;
+  }
+
+  async function viaMcp(who: Bearer, name: string, args: Record<string, unknown>): Promise<{ isError: boolean; text: string }> {
+    const response = await fetch(`${origin}${mcpHttp.MCP_ROUTE_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${who.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { ...args, response_format: 'detailed' } } }),
+    });
+    const raw = await response.text();
+    let parsedBody: any = null;
+    try { parsedBody = JSON.parse(raw); } catch { parsedBody = null; }
+    return { isError: Boolean(parsedBody?.result?.isError || parsedBody?.error), text: String(parsedBody?.result?.content?.[0]?.text ?? raw) };
+  }
+
+  function viaCli(who: Bearer, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      const env: Record<string, string | undefined> = { ...process.env, RELAYHALL_TOKEN: who.token, RELAYHALL_API_URL: origin };
+      const child = spawn('python3', [path.resolve(__dirname, '../../../cli/relayhall'), '--api', origin, ...args],
+        { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = ''; let stderr = '';
+      child.stdout.on('data', (chunk) => { stdout += chunk; });
+      child.stderr.on('data', (chunk) => { stderr += chunk; });
+      child.once('error', reject);
+      child.once('close', (code) => resolve({ code: code ?? -1, stdout, stderr }));
+    });
+  }
+
+  test('REST, MCP and the CLI give the same rows and the same refusals to the same credential', async () => {
+    const anthropic = (await call(E.reader, 'GET', '/telemetry/sessions?includeShort=true')).json.sessions
+      .find((row: any) => row.allTokens === 200);
+    const reads: Array<[string, string, string, Record<string, unknown>, string[]]> = [
+      ['presence', '/telemetry/presence', 'relayhall_telemetry_presence_list', {}, ['telemetry', 'presence']],
+      ['sessions', '/telemetry/sessions?includeShort=true', 'relayhall_telemetry_sessions_list', { includeShort: true },
+        ['telemetry', 'sessions', '--include-short']],
+      ['sessions of one connector', `/telemetry/sessions?connectorId=${E.connectorId}`, 'relayhall_telemetry_sessions_list',
+        { connectorId: E.connectorId }, ['telemetry', 'sessions', '--connector', E.connectorId]],
+      ['one session', pointPath(anthropic), 'relayhall_telemetry_session_get',
+        { sessionRef: anthropic.sessionRef, connectorId: anthropic.connectorId, sourceProduct: anthropic.sourceProduct },
+        ['telemetry', 'session', anthropic.sessionRef, '--connector', anthropic.connectorId, '--product', anthropic.sourceProduct]],
+      ['stats', '/telemetry/stats', 'relayhall_telemetry_stats_get', {}, ['telemetry', 'stats']],
+    ];
+    const seen: Record<string, Record<string, number>> = {};
+    for (const who of [ACCOUNT_BEARER, CONNECTOR_READER, STRANGER_READER, REPORTER_ONLY]) {
+      seen[who.label] = {};
+      for (const [label, restPath, tool, args, cliArgs] of reads) {
+        const rest = await call(who, 'GET', restPath);
+        const mcpAnswer = await viaMcp(who, tool, args);
+        const cliAnswer = await viaCli(who, [...cliArgs, '--json']);
+        seen[who.label][label] = rest.status;
+        const at = `${who.label} / ${label}`;
+        if (rest.status === 200) {
+          expect([at, mcpAnswer.isError]).toEqual([at, false]);
+          expect([at, comparable(JSON.parse(mcpAnswer.text))]).toEqual([at, comparable(rest.json)]);
+          expect([at, cliAnswer.code]).toEqual([at, 0]);
+          expect([at, comparable(JSON.parse(cliAnswer.stdout))]).toEqual([at, comparable(rest.json)]);
+        } else {
+          expect([at, mcpAnswer.isError, mcpAnswer.text.includes(`(HTTP ${rest.status})`)]).toEqual([at, true, true]);
+          if (rest.json?.code) expect([at, mcpAnswer.text.includes(`[${rest.json.code}]`)]).toEqual([at, true]);
+          expect([at, cliAnswer.code === 0]).toEqual([at, false]);
+          expect([at, comparable(JSON.parse(cliAnswer.stdout))]).toEqual([at, comparable(rest.json)]);
+        }
+      }
+    }
+    // Who sees what is the route's: the Account's own bearer and its Connector see the Account's three
+    // sessions; a stranger's Connector reads nothing (and the foreign session is not found); the
+    // reporter, without services:read, is refused on every read.
+    expect(seen).toEqual({
+      'account bearer': { presence: 200, sessions: 200, 'sessions of one connector': 200, 'one session': 200, stats: 200 },
+      'connector reader': { presence: 200, sessions: 200, 'sessions of one connector': 200, 'one session': 200, stats: 200 },
+      'stranger connector reader': { presence: 200, sessions: 200, 'sessions of one connector': 200, 'one session': 404, stats: 200 },
+      'reporter only': { presence: 403, sessions: 403, 'sessions of one connector': 403, 'one session': 403, stats: 403 },
+    });
+    for (const who of [ACCOUNT_BEARER, CONNECTOR_READER]) {
+      expect(summary((await call(who, 'GET', '/telemetry/sessions?includeShort=true')).json.sessions))
+        .toEqual([
+          [['high'], 200, 0],
+          [['low'], 110, 0],
+          [['medium'], 85, 0],
+          [[], 35, 0],
+          [[], 25, 0],
+          [[], 10, 10],
+        ]);
+    }
+    const strangerSessions = await call(STRANGER_READER, 'GET', '/telemetry/sessions?includeShort=true');
+    expect(strangerSessions.json.sessions).toEqual([]);
+    expect((await call(STRANGER_READER, 'GET', `/telemetry/sessions?connectorId=${E.connectorId}`)).json.sessions).toEqual([]);
+    const strangerStats = (await call(STRANGER_READER, 'GET', '/telemetry/stats')).json;
+    expect(strangerStats.effortMix).toEqual([{ effort: null, sessions: 0 }]);
+    expect(strangerStats.modelMixByHarness).toEqual([]);
+  });
+
+  test('a foreign session and a missing one answer identically on all three bearer planes', async () => {
+    const anthropic = (await call(E.reader, 'GET', '/telemetry/sessions?includeShort=true')).json.sessions
+      .find((row: any) => row.allTokens === 200);
+    const missingRef = `${anthropic.sessionRef.slice(0, -1)}${anthropic.sessionRef.endsWith('A') ? 'B' : 'A'}`;
+    const answers = [];
+    for (const ref of [anthropic.sessionRef, missingRef]) {
+      const key = { sessionRef: ref, connectorId: anthropic.connectorId, sourceProduct: anthropic.sourceProduct };
+      answers.push({
+        rest: (await call(STRANGER_READER, 'GET', pointPath(key))).raw,
+        mcp: (await viaMcp(STRANGER_READER, 'relayhall_telemetry_session_get', key)).text,
+        cli: await viaCli(STRANGER_READER, ['telemetry', 'session', ref, '--connector', key.connectorId, '--product', key.sourceProduct])
+          .then((answer) => [answer.code, answer.stdout, answer.stderr]),
+      });
+    }
+    expect(answers[0]).toEqual(answers[1]);
+    expect(JSON.parse(answers[0].rest).code).toBe('TELEMETRY_SESSION_NOT_FOUND');
   });
 });

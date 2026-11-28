@@ -21,6 +21,8 @@
  * 080's CHECK constraint. `scripts/check-theme-parity.py` proves they do.
  */
 
+import { DERIVED_ACCENT_TOKENS, deriveAccentTokens, readAccentGround } from './accentTokens';
+
 /** Built-in Theme names (A16 value space). Order is the display order. */
 export const BUILT_IN_THEMES = ['relay-dark', 'relay-light', 'high-contrast'] as const;
 export type BuiltInTheme = (typeof BUILT_IN_THEMES)[number];
@@ -320,23 +322,30 @@ export function pickOnFillInk(accent: string, lightInk: string, darkInk: string)
 function syncDeploymentAccentOverride(): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
+  // Clear the whole family first: the grounds below are read from the cascade
+  // and must be the Theme's own, never a previous derivation's.
+  root.style.removeProperty('--accent-color');
+  for (const token of DERIVED_ACCENT_TOKENS) root.style.removeProperty(token);
   if (deploymentAccentOverride && root.getAttribute('data-theme') !== 'high-contrast') {
     root.style.setProperty('--accent-color', deploymentAccentOverride);
-    // The on-fill ink follows the override (68b1e12f): the server floor
-    // guarantees at least one ink clears 4.5:1 on the accent; pick it here so
-    // text-bearing accent fills stay AA in EVERY non-HC Theme. White ink
-    // clears 4.5:1 up to luminance ~0.183; dark ink from ~0.209.
-    // Ink values come from the palette TOKENS (no literal colours in TS —
-    // the acceptance ratchet): white ink clears 4.5:1 up to luminance ~0.183.
-    const inks = typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
-    const lightInk = inks?.getPropertyValue('--white').trim();
-    const darkInk = inks?.getPropertyValue('--slate-900').trim();
+    const computed = typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
+    // E803 item 2: the accent drives its whole family (text tier, hover and
+    // active steps, soft fill, focus ring), derived inside the contrast
+    // matrix's pairs for this Theme (utils/accentTokens.ts).
+    const family = deriveAccentTokens(deploymentAccentOverride, readAccentGround(computed));
+    if (family) {
+      for (const [token, value] of Object.entries(family)) root.style.setProperty(token, value);
+      return;
+    }
+    // Without a resolvable ground (no stylesheet applied) only the on-fill
+    // ink follows (68b1e12f): the server floor guarantees at least one ink
+    // clears 4.5:1 on the accent. Ink values come from the palette TOKENS (no
+    // literal colours in TS — the acceptance ratchet).
+    const lightInk = computed?.getPropertyValue('--white').trim();
+    const darkInk = computed?.getPropertyValue('--slate-900').trim();
     if (lightInk && darkInk) {
       root.style.setProperty('--text-on-fill', pickOnFillInk(deploymentAccentOverride, lightInk, darkInk));
     }
-  } else {
-    root.style.removeProperty('--accent-color');
-    root.style.removeProperty('--text-on-fill');
   }
 }
 

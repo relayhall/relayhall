@@ -5,7 +5,10 @@ import { Button } from '../components/Button';
 import { authenticatedFetch } from '../utils/auth';
 import { readJson } from '../components/access/accessShared';
 import { useMyLenses } from '../hooks/useMyLenses';
+import { useMyPrincipal } from '../hooks/usePrincipals';
+import { adminAudienceFrom } from '../config/adminNavigation';
 import { formatDateTime } from '../utils/dateFormat';
+import { GroupDirectoryBindings, IdentityProviders } from './AccessManagerPage';
 import './AdministrationPages.css';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -25,6 +28,12 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
  * and refuse anyone else, which this page renders as the section being absent,
  * never as an error. *Use this group* is offered to the admin lens and decided
  * by the route's own root ceiling.
+ *
+ * Card 94e78d19 (slice ADM-S3; design 3.2): the Identity providers editor and
+ * the Group directory bindings moved here from the Access manager, with the
+ * root mount they had there (design 5.1 rule 7). For a root session the
+ * editor REPLACES the read-only provider list, so there is one list of
+ * providers and one place to edit them.
  */
 
 interface CatalogRow {
@@ -71,6 +80,10 @@ const when = (value: string | null): string => (value ? formatDateTime(value, 'n
 
 export const DirectoryPage: React.FC = () => {
   const { lenses } = useMyLenses();
+  // The Access manager's root predicate for its editors: root scope, or role
+  // admin/orchestrator when the board did not answer scopes.
+  const { me, scopes, settingsSurfaces, loading: identityLoading } = useMyPrincipal();
+  const rootEditors = !identityLoading && adminAudienceFrom({ me, scopes, settingsSurfaces }, false).canManage;
   const [providers, setProviders] = useState<Section<ProviderRow>>({ state: 'loading' });
   const [sync, setSync] = useState<Section<SyncRow>>({ state: 'loading' });
   const [catalog, setCatalog] = useState<Section<CatalogRow>>({ state: 'loading' });
@@ -98,6 +111,11 @@ export const DirectoryPage: React.FC = () => {
     if (providers.state === 'ready') for (const provider of providers.rows) names.set(provider.id, provider.name);
     return (id: string): string => names.get(id) ?? names.get(id.replace(/^scim:/, '')) ?? id;
   }, [providers]);
+
+  const surface = useCallback((kind: 'notice' | 'error', message: string) => {
+    if (kind === 'notice') { setNotice(message); setError(null); }
+    else { setError(message); setNotice(null); }
+  }, []);
 
   const startUsing = (row: CatalogRow) => {
     setUsing(row);
@@ -142,7 +160,8 @@ export const DirectoryPage: React.FC = () => {
       {notice && <div className="admin-page-notice" role="status">{notice}</div>}
       {error && <div className="admin-page-error" role="alert">{error}</div>}
 
-      {providers.state !== 'refused' && (
+      {rootEditors && <IdentityProviders surface={surface} />}
+      {!rootEditors && !identityLoading && providers.state !== 'refused' && (
         <section className="admin-page-panel" aria-labelledby="directory-providers-heading">
           <h2 id="directory-providers-heading">Identity providers</h2>
           {providers.state === 'loading' && <p className="admin-page-muted"><Loader2 className="admin-page-spin" aria-hidden="true" /> Loading…</p>}
@@ -151,8 +170,8 @@ export const DirectoryPage: React.FC = () => {
             <div className="admin-page-empty">
               <p><strong>No Identity provider is connected yet.</strong></p>
               <p>
-                People sign in with a board password until one is. Connect an Identity provider under{' '}
-                <Link to="/settings/access-manager">Advanced</Link>; its groups then appear below as people sign in.
+                People sign in with a board password until one is. A root session connects one in the Identity
+                providers editor on this page; its groups then appear below as people sign in.
               </p>
             </div>
           )}
@@ -238,7 +257,7 @@ export const DirectoryPage: React.FC = () => {
                   <td>{when(row.lastSeenAt)}</td>
                   <td>
                     {row.boundGroupName
-                      ? <Link to="/groups">{row.boundGroupName}</Link>
+                      ? <Link to="/admin/groups">{row.boundGroupName}</Link>
                       : lenses.admin
                         ? (
                           <Button
@@ -280,6 +299,8 @@ export const DirectoryPage: React.FC = () => {
           </form>
         )}
       </section>
+
+      {rootEditors && <GroupDirectoryBindings surface={surface} />}
     </div>
   );
 };

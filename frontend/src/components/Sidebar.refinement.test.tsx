@@ -8,6 +8,12 @@ import { Sidebar } from './Sidebar';
 import { MEMBER_ONLY, type MyLenses } from '../types/lenses';
 import type { PluginNavItem } from '../types/plugin';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 // Each test starts from a member session with no plugin entries; the
 // current-page test widens both through these.
 let pluginSidebarItems: PluginNavItem[] = [];
@@ -64,7 +70,8 @@ test('a collapsed navigation group excludes hidden links and names its controlle
 });
 
 // Owner bug report E406: on the Advanced page both Access and Advanced were
-// highlighted, because each link matched by a character prefix. Exactly one
+// highlighted, because each link matched by a character prefix (the entries
+// of that report left the rail in slice ADM-S4; the rule stays pinned). Exactly one
 // entry of the whole rail (its groups and its plugin entries, in the mobile
 // drawer as on the desktop rail) is the current page, matched by whole path
 // segments with the longest match winning.
@@ -76,12 +83,17 @@ test('marks exactly one entry as the current page, by whole path segments and th
     { label: 'Insights', path: '/tasks/insights', icon: 'chart', pluginName: 'insights', healthy: true } as PluginNavItem,
     { label: 'Knowledge base', path: '/knowledgebase', icon: 'book', pluginName: 'kb', healthy: true } as PluginNavItem,
   ];
+  // Card 94e78d19 (slice ADM-S4): the Administration group, whose Access and
+  // Advanced entries were the report's case, gave way to one Administration
+  // link at the foot of the rail, which is no section and is never the page.
+  // The same rule is pinned here on the sections that remain: a plugin entry
+  // nested under Tasks, and two entries that share a character prefix.
   const cases: Array<[string, string[]]> = [
-    ['/settings/access-manager', ['Advanced']],
-    ['/settings/access', ['Access']],
-    ['/settings/access-manager/approvals', ['Advanced']],
-    ['/settings/access/grant-1', ['Access']],
-    ['/settings/accessory', []],
+    ['/settings/agents', []],
+    ['/admin/access', []],
+    ['/tasks/insightsx', ['Tasks']],
+    ['/knowledgebase/x', ['Knowledge base']],
+    ['/knowledge/x', ['Knowledge']],
     ['/', ['Dashboard']],
     ['/tasks', ['Tasks']],
     ['/tasks/abc', ['Tasks']],
@@ -94,8 +106,9 @@ test('marks exactly one entry as the current page, by whole path segments and th
     await user.click(screen.getByRole('button', { name: 'Open menu' }));
     const sidebar = document.getElementById('sidebar-navigation')!;
     const links = within(sidebar).getAllByRole('link');
-    // The Administration entries are drawn: the case is not vacuous.
-    expect(within(sidebar).getByRole('link', { name: 'Advanced' })).toBeInTheDocument();
+    // The overlapping entries are drawn: the case is not vacuous.
+    expect(within(sidebar).getByRole('link', { name: 'Insights' })).toBeInTheDocument();
+    expect(within(sidebar).getByRole('link', { name: 'Knowledge base' })).toBeInTheDocument();
     // The highlight is checked FIRST: the two-highlight bug is two entries
     // drawn with the active class, so a regression of the rule fails here, on
     // the highlighted list itself, before the announced page is looked at.

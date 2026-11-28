@@ -128,10 +128,12 @@ describe('throttle key cannot be chosen by the caller', () => {
   // trust proxy alone is not enough: the backend port is published, so a direct
   // client can set X-Forwarded-For, rotate buckets to escape the throttle, and
   // pin the owner's bucket at 429 — a targeted lockout of the break-glass path.
-  const { isTrustedPeer } = require('../middleware/loginRateLimit');
+  const { isTrustedPeer, __setResolvedProxyAddressesForTests } = require('../middleware/loginRateLimit');
 
   afterEach(() => {
     delete process.env.TRUSTED_PROXY_IPS;
+    delete process.env.TRUSTED_PROXY_HOSTS;
+    __setResolvedProxyAddressesForTests([]);
   });
 
   it('does not trust the LAN, where a direct attacker would connect from', () => {
@@ -153,6 +155,32 @@ describe('throttle key cannot be chosen by the caller', () => {
     expect(isTrustedPeer('172.28.0.6')).toBe(false);
   });
 
+  it('an IPv4 pin also matches its IPv4-mapped form, and nothing wider', () => {
+    // Node reports an IPv4 peer on a dual-stack listener as ::ffff:x.y.z.w.
+    process.env.TRUSTED_PROXY_IPS = '192.0.2.5';
+    expect(isTrustedPeer('192.0.2.5')).toBe(true);
+    expect(isTrustedPeer('::ffff:192.0.2.5')).toBe(true);
+    expect(isTrustedPeer('192.0.2.6')).toBe(false);
+    expect(isTrustedPeer('::ffff:192.0.2.6')).toBe(false);
+    expect(isTrustedPeer('127.0.0.1')).toBe(false);
+    expect(isTrustedPeer('::ffff:127.0.0.1')).toBe(false);
+    expect(isTrustedPeer('10.250.1.4')).toBe(false);
+  });
+
+  it('a pin entry that is not an address matches nothing and is logged once, by count only', () => {
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      process.env.TRUSTED_PROXY_IPS = 'frontend.example.test';
+      expect(isTrustedPeer('127.0.0.1')).toBe(false);
+      expect(isTrustedPeer('::ffff:127.0.0.1')).toBe(false);
+      expect(errors).toHaveBeenCalledTimes(1);
+      expect(errors.mock.calls.flat().join(' ')).toContain('TRUSTED_PROXY_IPS');
+      expect(errors.mock.calls.flat().join(' ')).not.toContain('frontend.example.test');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it('ignores a spoofed X-Forwarded-For from an untrusted direct peer', () => {
     const key = loginClientKey({ ip: '198.51.100.9', socket: { remoteAddress: '192.0.2.77' } });
     expect(key).toBe('192.0.2.77');
@@ -161,6 +189,43 @@ describe('throttle key cannot be chosen by the caller', () => {
   it('uses the forwarded address only behind a trusted proxy', () => {
     const key = loginClientKey({ ip: '203.0.113.7', socket: { remoteAddress: '172.28.0.5' } });
     expect(key).toBe('203.0.113.7');
+  });
+
+  it('trusts a resolved TRUSTED_PROXY_HOSTS address in both plain and IPv4-mapped forms and excludes other bridge peers', () => {
+    process.env.TRUSTED_PROXY_HOSTS = 'relayhall-frontend';
+    __setResolvedProxyAddressesForTests(['172.28.0.10']);
+    expect(isTrustedPeer('172.28.0.10')).toBe(true);
+    expect(isTrustedPeer('::ffff:172.28.0.10')).toBe(true);
+    expect(isTrustedPeer('172.28.0.5')).toBe(false);
+    expect(isTrustedPeer('::ffff:172.28.0.5')).toBe(false);
+  });
+
+  it('matches resolved IPv6 TRUSTED_PROXY_HOSTS addresses regardless of spelling', () => {
+    process.env.TRUSTED_PROXY_HOSTS = 'relayhall-frontend';
+    __setResolvedProxyAddressesForTests(['2001:DB8:0:0:0:0:0:A']);
+    expect(isTrustedPeer('2001:db8::a')).toBe(true);
+    expect(isTrustedPeer('2001:0db8::000A')).toBe(true);
+    expect(isTrustedPeer('2001:db8::b')).toBe(false);
+  });
+
+  it('TRUSTED_PROXY_IPS wins over TRUSTED_PROXY_HOSTS in every direction, including invalid pin entries', () => {
+    process.env.TRUSTED_PROXY_HOSTS = 'relayhall-frontend';
+    __setResolvedProxyAddressesForTests(['172.28.0.10']);
+
+    // Pin admits an address not in TRUSTED_PROXY_HOSTS and rejects the resolved host address.
+    process.env.TRUSTED_PROXY_IPS = '172.28.0.20';
+    expect(isTrustedPeer('172.28.0.20')).toBe(true);
+    expect(isTrustedPeer('::ffff:172.28.0.20')).toBe(true);
+    expect(isTrustedPeer('172.28.0.10')).toBe(false);
+
+    // An invalid TRUSTED_PROXY_IPS still wins and fails closed instead of falling back to TRUSTED_PROXY_HOSTS.
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      process.env.TRUSTED_PROXY_IPS = 'frontend.example.test';
+      expect(isTrustedPeer('172.28.0.10')).toBe(false);
+    } finally {
+      errors.mockRestore();
+    }
   });
 });
 

@@ -18,13 +18,10 @@
       "modal-content",
       "modal-overlay"
     ],
-    "frontend/src/components/projects/ProjectDetailModal.tsx": [
+    "frontend/src/components/projects/ProjectDetailView.tsx": [
       "brief-modal",
       "brief-modal-overlay",
       "project-detail-header"
-    ],
-    "frontend/src/components/skills/SkillDetailModal.tsx": [
-      "form-row"
     ],
     "frontend/src/pages/AuditPage.tsx": [
       "audit-header"
@@ -76,9 +73,9 @@
       "hero-action-btn": ".hero-card",
       "hero-quick-actions": ".hero-card"
     },
-    "frontend/src/components/projects/ProjectDetailModal.css": {
-      "context-preview": ".project-detail-modal",
-      "form-row": ".project-detail-modal"
+    "frontend/src/components/projects/ProjectDetailView.css": {
+      "context-preview": ".project-detail-page",
+      "form-row": ".project-detail-page"
     },
     "frontend/src/components/tasks/TaskCard.css": {
       "priority-high": ".task-card",
@@ -116,16 +113,13 @@
       "stat-progress": "project-card-stat-progress",
       "stat-total": "project-card-stat-total"
     },
-    "frontend/src/components/projects/ProjectDetailModal.css": {
+    "frontend/src/components/projects/ProjectDetailView.css": {
       "brief-modal": "project-detail-modal-brief-modal",
       "brief-modal-overlay": "project-detail-modal-brief-modal-overlay",
       "project-detail-header": "project-detail-modal-project-detail-header"
     },
     "frontend/src/components/projects/ProjectResources.css": {
       "resources-hint": "project-resources-resources-hint"
-    },
-    "frontend/src/components/skills/SkillDetailModal.css": {
-      "form-row": "skill-detail-modal-form-row"
     },
     "frontend/src/pages/AuditPage.css": {
       "audit-header": "audit-page-audit-header"
@@ -174,16 +168,13 @@
       "stat-progress": "project-card-stat-progress",
       "stat-total": "project-card-stat-total"
     },
-    "frontend/src/components/projects/ProjectDetailModal.tsx": {
+    "frontend/src/components/projects/ProjectDetailView.tsx": {
       "brief-modal": "project-detail-modal-brief-modal",
       "brief-modal-overlay": "project-detail-modal-brief-modal-overlay",
       "project-detail-header": "project-detail-modal-project-detail-header"
     },
     "frontend/src/components/projects/ProjectResources.tsx": {
       "resources-hint": "project-resources-resources-hint"
-    },
-    "frontend/src/components/skills/SkillDetailModal.tsx": {
-      "form-row": "skill-detail-modal-form-row"
     },
     "frontend/src/pages/AuditPage.tsx": {
       "audit-header": "audit-page-audit-header"

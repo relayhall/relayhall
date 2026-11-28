@@ -126,22 +126,13 @@ function buildUrl(path: string, query?: Record<string, string | undefined>): str
  * (de73f9f8 §2.1, SEP-1303 semantics).
  */
 export function dispatchInProcess(input: InProcessRequest): Promise<InProcessResponse> {
-  const app = getInternalApp();
   const payload = input.body === undefined ? undefined : Buffer.from(JSON.stringify(input.body), 'utf8');
-
-  const socket = new DetachedSocket();
-  const req = new IncomingMessage(socket as never);
-  req.method = input.method;
-  req.url = buildUrl(input.path, input.query);
-  req.httpVersion = '1.1';
-  req.httpVersionMajor = 1;
-  req.httpVersionMinor = 1;
   // ORDER IS THE CONTROL. Tool-supplied headers go in FIRST; identity and the
   // framing headers are written over them. A tool that (now or later) put a
   // caller-steerable value under `authorization` could otherwise swap the
   // credential this whole path exists to carry faithfully — and it would look
   // like an ordinary header map while doing it.
-  req.headers = {
+  const headers: Record<string, string> = {
     ...Object.fromEntries(
       Object.entries(input.headers ?? {}).map(([key, value]) => [key.toLowerCase(), value]),
     ),
@@ -151,6 +142,31 @@ export function dispatchInProcess(input: InProcessRequest): Promise<InProcessRes
       ? { 'content-type': 'application/json', 'content-length': String(payload.byteLength) }
       : {}),
   };
+  return dispatchThroughApp(getInternalApp(), input.method, buildUrl(input.path, input.query), headers, payload);
+}
+
+/**
+ * Run one request through `app` with exactly `headers` and return its
+ * outcome. The shared engine of `dispatchInProcess` and of the CLI hand-off
+ * page's reads under the approver (`services/cliHandoffApproverReads`), which
+ * sends the approver's own session cookie through the REST ingress's own
+ * authentication instead of an `rh_` bearer through this one.
+ */
+export function dispatchThroughApp(
+  app: Express,
+  method: InProcessRequest['method'],
+  url: string,
+  headers: Record<string, string>,
+  payload: Buffer | undefined,
+): Promise<InProcessResponse> {
+  const socket = new DetachedSocket();
+  const req = new IncomingMessage(socket as never);
+  req.method = method;
+  req.url = url;
+  req.httpVersion = '1.1';
+  req.httpVersionMajor = 1;
+  req.httpVersionMinor = 1;
+  req.headers = headers;
   if (payload) req.push(payload);
   req.push(null);
 

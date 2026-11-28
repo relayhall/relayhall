@@ -50,10 +50,26 @@ module.exports = {
     '<rootDir>/src/__tests__/productMetricsLive.test.ts',
     // Card b595b3b0: task activity attribution and reads need migrated PostgreSQL; ci-full runs it by name.
     '<rootDir>/src/__tests__/taskActivityLive.test.ts',
+    // Card 62fc7bef: agent writes (contract v2) are action-log rows read back through the
+    // production MCP server and router; they need migrated PostgreSQL, and ci-full runs
+    // 'npm run test:task-agent-writes' by name.
+    '<rootDir>/src/__tests__/taskAgentWritesLive.test.ts',
+    // Cards dac2ca71 / 5854f0d6 (E961): session-to-Task links are read back through the production
+    // MCP server and routers on migrated PostgreSQL; ci-full runs 'npm run test:task-session-linkage' by name.
+    '<rootDir>/src/__tests__/taskSessionLinkageLive.test.ts',
     // Card bedf50cc: plugin availability and settings are measured on stored rows; ci-full runs it by name.
     '<rootDir>/src/__tests__/pluginAvailabilityLive.test.ts',
+    // Card bedf50cc slice 4: the example plugin is proven live on stored rows; ci-full runs it by name.
+    '<rootDir>/src/__tests__/pluginExampleLive.test.ts',
     // Card 08792425: knowledge source registration is measured on stored rows; ci-full runs it by name.
     '<rootDir>/src/__tests__/knowledgeSourceRegistrationLive.test.ts',
+    // D1-d (E500): the pinned trust dial and its replace act are measured on stored rows; ci-full runs it by name.
+    '<rootDir>/src/__tests__/knowledgeEndpointTrustLive.test.ts',
+    // KA-2 (E612): knowledge-source change requests are measured on stored rows; ci-full runs it by name.
+    '<rootDir>/src/__tests__/knowledgeSourceChangeTargetsLive.test.ts',
+    // Repository map RM-1 (E538): records, attachments, change requests and the exporter section on stored rows; ci-full runs it by name.
+    '<rootDir>/src/__tests__/knowledgeRepositoriesLive.test.ts',
+    '<rootDir>/src/__tests__/knowledgeSourceConfigurationTargetLive.test.ts',
     '<rootDir>/src/__tests__/charterApprovalAuditLive.test.ts',
     // P2-C Task history readers require migrated PostgreSQL; ci-full runs this exact suite.
     'mcpTaskHistoryLive\\.test\\.ts$',
@@ -106,8 +122,15 @@ module.exports = {
     '<rootDir>/src/__tests__/connectorWakeKindsDb.integration.test.ts',
     // Owner ruling E462 S4b: verification modes (section 6.8) need their disposable PostgreSQL.
     '<rootDir>/src/__tests__/verificationModesLive.test.ts',
+    // Card 9b761f09: the Task predicate's planner cost at board size needs its disposable PostgreSQL.
+    '<rootDir>/src/__tests__/authorizationPlannerCostLive.test.ts',
+    // Owner ruling E492 (Budgets H1): connector holds are measured on stored rows in their disposable PostgreSQL.
+    '<rootDir>/src/__tests__/connectorHoldsLive.test.ts',
+    // Owner ruling E492 (Budgets H2): the hold Connector and its reads, on stored rows in their disposable PostgreSQL.
+    '<rootDir>/src/__tests__/connectorHoldEnrolmentLive.test.ts',
     // C9 live Blueprint contract fails closed without its disposable PostgreSQL.
     '<rootDir>/src/__tests__/blueprintLiveContract.test.ts',
+    '<rootDir>/src/__tests__/blueprintCreatorAccessLive.test.ts',
     '<rootDir>/src/__tests__/blueprintGateAuthorityLive.test.ts',
     '<rootDir>/src/__tests__/blueprintExamplesLive.test.ts',
     '<rootDir>/src/__tests__/blueprintDescriptorLive.test.ts',
@@ -146,6 +169,16 @@ module.exports = {
     // 'npm run test:step-up-sso' and unconditionally in CI against the same
     // 'services: postgres' block.
     '<rootDir>/src/__tests__/stepUpSsoLive.test.ts',
+    // CLI step-up (E560) slice CS-1: migration 174's constraints measured on stored rows;
+    // fails - never skips - without a real PostgreSQL; 'npm run test:cli-handoffs-schema'.
+    '<rootDir>/src/__tests__/cliHandoffsMigrationLive.test.ts',
+    // CLI step-up (E560) slice CS-2: the hand-off routes, the act session and the sweeper over
+    // real rows; fails - never skips - without a real PostgreSQL; 'npm run test:cli-handoffs'.
+    '<rootDir>/src/__tests__/cliHandoffsLive.test.ts',
+    // W95 (card 0ea090b2, E988): the step-up grace window and batch approval over real step-up,
+    // approval and hand-off rows; fails - never skips - without a real PostgreSQL;
+    // 'npm run test:step-up-grace'.
+    '<rootDir>/src/__tests__/stepUpGraceLive.test.ts',
     // Card 8491557e: the touch-burst gate measures POOL behaviour under
     // contention - a tuple lock and a connection ceiling, neither of which a
     // mocked pool has - so it fails, never skips, without a real PostgreSQL,
@@ -166,6 +199,16 @@ module.exports = {
     // runs from 'npm run test:report-link' on the VM gate chain and
     // unconditionally in CI against the same 'services: postgres' block.
     '<rootDir>/src/__tests__/reportLinkAuthorization.test.ts',
+    // Row 2086774: a bound Agent never reads a Report its parent Account is
+    // refused, measured over real rows through the routers and MCP; it fails,
+    // never skips, without PostgreSQL and runs from 'npm run test:report-link'.
+    '<rootDir>/src/__tests__/agentReportGuardLive.test.ts',
+    // Amendment E1006 (card a4ee4a62): a Project reader reads every Report of the
+    // Project whatever its label (row 2086790 with it), and migration 206 stores
+    // a no-Project Report private; both need migrated PostgreSQL, fail without it
+    // and run from 'npm run test:report-link'.
+    '<rootDir>/src/__tests__/reportsProjectReadAmendmentLive.test.ts',
+    '<rootDir>/src/__tests__/privateReportDefaultsMigrationLive.test.ts',
     '<rootDir>/src/__tests__/taskReportAcceptanceLive.test.ts',
     // Card 50b5e9c4 slice 3: which Reports two principals are COUNTED for one
     // Task is the shared READ predicate over real rows, read back from the
@@ -230,6 +273,14 @@ module.exports = {
     // chain and unconditionally in CI against the same 'services: postgres'
     // block.
     '<rootDir>/src/__tests__/scaleReadLoad.test.ts',
+    // Row 2086755: a Report search reads each matching body once; the cost is a
+    // property of the planner over real Report bodies, so it needs migrated
+    // PostgreSQL and runs from 'npm run test:report-search-cost' in ci-full.
+    '<rootDir>/src/__tests__/reportSearchCostLive.test.ts',
+    // Row 2086773: a Report list, search or count compiles no JIT code; the plan
+    // is PostgreSQL's, so it needs migrated PostgreSQL and runs from
+    // 'npm run test:report-read-jit' in ci-full.
+    '<rootDir>/src/__tests__/reportReadJitLive.test.ts',
     // Cards 9c3a1aa4 / 7d38a6e0: the Task write-field contract measures what
     // POST /tasks actually STORES, compared against what PATCH /tasks/:id
     // stores, and who may read or alter the stored value. The defect it
@@ -312,15 +363,6 @@ module.exports = {
     '<rootDir>/src/__tests__/taskServerWrittenColumnsLive.test.ts',
     // Physical column retirement and canonical evidence require disposable PG.
     '<rootDir>/src/__tests__/taskColumnRetirementLive.test.ts',
-    // Card b1e3b16d (hub lane L2): whether a notification is read FOR ONE
-    // principal and unread for another, whether mark-all stays inside the
-    // caller's filter and visibility, and whether the stuck notice stays
-    // addressed are properties of feed, approval, skill and read-state rows over
-    // the production router. A mocked pool has none of them, so the drill fails
-    // - never skips - without a real PostgreSQL, and runs from
-    // 'npm run test:notification-read-state' on the VM gate chain and
-    // unconditionally in CI against the same 'services: postgres' block.
-    '<rootDir>/src/__tests__/notificationReadStateLive.test.ts',
     // Card 5854f0d6 (Notifications and Timeline, E394): two Accounts, the
     // in-query arms, keyset windows, EXPLAIN on a seeded feed and the payload
     // emits, over the production router. Real PostgreSQL only: it fails, never
@@ -443,6 +485,7 @@ module.exports = {
     // PostgreSQL, and runs from 'npm run test:access-explorer' and in the full
     // CI tier.
     '<rootDir>/src/__tests__/accessExplorerLive.test.ts',
+    '<rootDir>/src/__tests__/accessMapLive.test.ts',
     // Card 4e159741 (RH-LENSES-d): the lens contract. Whether a bearer holding
     // root is refused the admin lens while the same Account's login session
     // and dashboard token receive it, and whether every outcome and body of the
@@ -461,6 +504,14 @@ module.exports = {
     // never skips - without a real PostgreSQL, and runs from
     // 'npm run test:lenses-gates' and in the full CI tier.
     '<rootDir>/src/__tests__/lensesGatesLive.test.ts',
+    // LENSES-c c2 (AZ-A8, ratified E483; F2 subtask 2085756): the steward
+    // grant arm. Whether a live owner or manager shares an object it holds with
+    // its own Group, and whether every refusal comes before the token is spent,
+    // are properties of stored grant, steward, step-up and audit rows through
+    // the production router, so it fails - never skips - without a real
+    // PostgreSQL, and runs from 'npm run test:steward-grants' and in the full
+    // CI tier.
+    '<rootDir>/src/__tests__/stewardGrantArmLive.test.ts',
     // RB-11 Governor v0 (card b796067e): the knowledge write door. The
     // fail-closed audit table, the route ceiling that names the write scope,
     // the proposal binding and the schema-wide no-content scan are properties
@@ -479,6 +530,7 @@ module.exports = {
     // runs from 'npm run test:authority-edit' on the VM gate chain and
     // unconditionally in CI against the same 'services: postgres' block.
     '<rootDir>/src/__tests__/authorityEditLive.test.ts',
+    '<rootDir>/src/__tests__/authorityEditE754MatrixLive.test.ts',
     // Card 1a38270d follow-ups (owner rulings E148 and E149): the residual a
     // revert keeps and the closing record that names it, and the edit routes
     // refusing to add knowledge-contents:write to an Agent credential, are
@@ -519,6 +571,30 @@ module.exports = {
     // it fails - never skips - without a database, and runs from
     // 'npm run test:knowledge-console' unconditionally in the CI full tier.
     '<rootDir>/src/__tests__/knowledgeConsoleLive.test.ts',
+    // F14 Knowledge pages, slice F14-3a (E497): the Sources tab's two core reads
+    // (the administrator list and a source's reachability from the core's own
+    // audit) over stored source, grant and audit rows and several Accounts; it
+    // fails - never skips - without a database, and runs from
+    // 'npm run test:knowledge-source-pages' in the CI full tier.
+    '<rootDir>/src/__tests__/knowledgeSourcePagesLive.test.ts',
+    // Owner ruling E612 (slice KA-1): the administrator bearer over stored chains and credentials; it runs from
+    // `npm run test:knowledge-source-pages` in the full tier.
+    '<rootDir>/src/__tests__/knowledgeAdministratorBearerLive.test.ts',
+    // F14 Knowledge pages, slice F14-3b (E497, choice C4): the Access tab read
+    // over stored ownership, Group steward, grant, consent and writer rows and
+    // several Accounts; it fails - never skips - without a database, and runs
+    // from 'npm run test:knowledge-source-access' in the CI full tier.
+    '<rootDir>/src/__tests__/knowledgeSourceAccessLive.test.ts',
+    // Owner ruling E622 (K-C8 option A): "Sources I can use" over stored grant,
+    // profile, compartment and audit rows; it fails - never skips - without a
+    // database, and runs from 'npm run test:knowledge-source-access' in the CI
+    // full tier.
+    '<rootDir>/src/__tests__/knowledgeSourcesUsableLive.test.ts',
+    // F14 Knowledge pages, slice F14-3c (E497 sections 3.1 and 3.4): the status
+    // panel's recorded figures over stored audit rows of several Accounts and
+    // Connectors; it fails - never skips - without a database, and runs from
+    // 'npm run test:knowledge-statistics' in the CI full tier.
+    '<rootDir>/src/__tests__/knowledgeStatisticsLive.test.ts',
     // Card 502fb19e (the universal change request, E325, migration 158): the
     // change kind is filed, decided and applied on stored approval, grant,
     // compartment, writer-list and audit rows, and the lifecycle exporter's
@@ -544,6 +620,16 @@ module.exports = {
     // PostgreSQL, and runs beside the identity section from
     // 'npm run test:change-request-targets' in the full tier.
     '<rootDir>/src/__tests__/changeRequestObjectTargetsLive.test.ts',
+    // Card 9ce0b0b0 (train T2 slice S6): how a change request ends and who is
+    // told - the date revert sweep, the deletion of expired approval-made grant
+    // rows, the task-bound class at a terminal and the approval.decided notice -
+    // on stored rows. It fails - never skips - without a disposable PostgreSQL,
+    // and runs beside the S4 and S5 sections from
+    // 'npm run test:change-request-targets' in the full tier.
+    '<rootDir>/src/__tests__/changeRequestLifetimesLive.test.ts',
+    // Card a09cc8e7 (E325 T3 S7): the Group-plane targets need migrated PostgreSQL; test:change-request-targets runs it by name.
+    '<rootDir>/src/__tests__/changeRequestGroupTargetsLive.test.ts',
+    '<rootDir>/src/__tests__/changeRequestPluginTargetLive.test.ts',
     // Card ab8f78e9 (owner ruling E91): the per-session MCP action log through
     // the production MCP server and router - one row per admitted call, the
     // closed error code, no argument stored, the retention sweep, and who may
@@ -571,6 +657,19 @@ module.exports = {
     // PostgreSQL, and runs from 'npm run test:subtask-structure' in the full
     // tier.
     '<rootDir>/src/__tests__/subtaskStructureLive.test.ts',
+    // Card c3853d59 (owner ruling E832): the atomic Phase reorder through the
+    // production router, the MCP route and the CLI as a process - parity of
+    // every refusal across the three planes, revisions, feed and audit, the
+    // retry receipt and atomicity under concurrent writes. It fails - never
+    // skips - without a disposable PostgreSQL, and runs from
+    // 'npm run test:phase-reorder' in the full tier.
+    '<rootDir>/src/__tests__/phaseReorderLive.test.ts',
+    // Card 2bc7b303 subtask 2085113 (E960 item 3): the keyed bulk archive
+    // retry and its read-back through the production router, the MCP route
+    // and the CLI as a process, plus migration 203 pinned by name. It fails -
+    // never skips - without a disposable PostgreSQL, and runs from
+    // 'npm run test:bulk-archive-retry' in the full tier.
+    '<rootDir>/src/__tests__/taskBulkArchiveRetryLive.test.ts',
     // Card 742fae98: the Map's Reports display mode - per-task Report counts
     // from GET /tasks/graph as two Accounts read them, anchored on each
     // Account's Report point reads, and the Collapsed | Expanded preference
@@ -578,6 +677,31 @@ module.exports = {
     // a disposable PostgreSQL, and runs from 'npm run test:map-reports' in the
     // full tier.
     '<rootDir>/src/__tests__/mapReportsLive.test.ts',
+    // Card 3b7a58e7 (F2 · MAIN S0): live standard refusal across REST/MCP/CLI
+    // and attributed audit_events rows require a disposable PostgreSQL.
+    '<rootDir>/src/__tests__/s0RefusalAndAuditLive.test.ts',
+    // Card 338ba77d (F2 MAIN S2): live scopesInForce resolver, narrowed_scopes, and reader drills require a disposable PostgreSQL.
+    '<rootDir>/src/__tests__/s2MainResolverLive.test.ts',
+    // Card 9dc211b3 (F2 MAIN S3): live narrowing, revert, rotation, E703, E705, and E697/E717 seed drills require a disposable PostgreSQL.
+    '<rootDir>/src/__tests__/s3MainNarrowingLive.test.ts',
+    // Card 1fa08157 (F2 MAIN S4): live mainAccountRole, worker webhook/mint, appointment, and archive drills require a disposable PostgreSQL.
+    '<rootDir>/src/__tests__/s4MainRoleLive.test.ts',
+    '<rootDir>/src/__tests__/s6MainDisclosureLive.test.ts',
+    // Card 1f091ec8 (F2 MAIN S5): live OAuth Main transition drills (d10-d11, m15-m18) require a disposable PostgreSQL.
+    '<rootDir>/src/__tests__/s5OAuthMainTransitionLive.test.ts',
+    // RF-4 slice B (card 93b9683b): every appointment door seeds the Main keys, live on a disposable PostgreSQL.
+    '<rootDir>/src/__tests__/mainKeySeedingLive.test.ts',
+    // Review brief 3.3: the Verifier's Report read and supersession links are SQL measured on a disposable PostgreSQL.
+    '<rootDir>/src/__tests__/reviewerSupersessionLive.test.ts',
+    // Card f3322b25 (E767): the Task Report link door and migration 191 are measured on a disposable PostgreSQL.
+    '<rootDir>/src/__tests__/taskReportLinkLive.test.ts',
+    '<rootDir>/src/__tests__/taskReportLinkMigrationLive.test.ts',
+    // Card fce79f19 (E950): unified sharing and delegated object role grants + Knowledge export parity require migrated PG16; ci-full runs them via npm run test:object-role-sharing.
+    '<rootDir>/src/__tests__/objectRoleSharingLive.test.ts',
+    '<rootDir>/src/__tests__/knowledgeObjectRoleParityLive.test.ts',
+    // Card cccec258 (Wave 10 F8, E743/E944): live gateway perimeter, 2-link intersection, and 4-surface attribution.
+    '<rootDir>/src/__tests__/gatewayBorderLive.test.ts',
+    '<rootDir>/src/__tests__/gatewayAttributionLive.test.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   // No module mapping for the MCP SDK: `@modelcontextprotocol/server` (v2,

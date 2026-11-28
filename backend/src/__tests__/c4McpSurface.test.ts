@@ -19,6 +19,7 @@ import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
 
 import { MCP_TOOLS, REMOVED_V1_TOOLS, toolByName, toolEffect } from '../mcp/registry';
 import { MCP_PROTOCOL_REVISION, MCP_SERVER_INFO } from '../mcp/server';
+import { requiredScopeFor } from '../utils/scopeMap';
 import {
   budgetText, errorFromRest, pageOf, paginate, remoteFooter, untrusted,
   PAGE_LIMIT_DEFAULT, PAGE_LIMIT_MAX, TEXT_BUDGET,
@@ -27,6 +28,16 @@ import {
 const registrySource = fs.readFileSync(path.join(__dirname, '..', 'mcp', 'registry.ts'), 'utf8');
 const serverSource = fs.readFileSync(path.join(__dirname, '..', 'mcp', 'server.ts'), 'utf8');
 const names = MCP_TOOLS.map((tool) => tool.name);
+
+// Change-request design section 9.1 and T3 S8 (card 066b896c): a plugin capability
+// is asked for through relayhall_access_request. No tool reads, sets or uses plugin
+// access, so a re-add has to be a deliberate act that edits this file.
+describe('plugin access on MCP', () => {
+  it('there is no plugin tool, and the access request names the target', () => {
+    expect(names.filter((name) => /plugin/i.test(name))).toEqual([]);
+    expect(toolByName('relayhall_access_request')!.description).toContain('plugin.capability {capability, expiresAt?}');
+  });
+});
 const schemaOf = (name: string): Record<string, unknown> =>
   (toolByName(name)!.inputSchema.properties ?? {}) as Record<string, unknown>;
 
@@ -276,6 +287,22 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
       // Owner ruling E467 (2026-10-24) names the tool itself,
       // relayhall_action_items_list; the test below limits this noun to it.
       'action',
+      // Owner ruling E492 (2026-10-25) ratified the Budgets design, which
+      // names the tool itself, relayhall_usage_hold_get (section 3.2); the
+      // test below limits this noun to it.
+      'usage',
+      // Owner ruling E888 (2026-11-13) ratified the telemetry second-wave
+      // design, whose section 3.3 names the four tools itself
+      // (relayhall_telemetry_sessions_list, _session_get, _stats_get,
+      // _presence_list); the test below limits this noun to those four reads.
+      'telemetry',
+      // Slice PAK-R1 (card f2437acd, PROJECT-ACCESS-KNOWLEDGE-DESIGN-DRAFT-v3
+      // sections 6 & 8) names the tool itself, relayhall_reports_access_dry_run;
+      // the test below limits this noun to that single read-only preview tool.
+      'reports',
+      // F8 (owner ruling E944, Core/Plugin Border): gateway border control + OBO tools and own chat identity links.
+      'gateway',
+      'identity',
     ]);
     for (const name of names) {
       expect(name).toMatch(/^relayhall_[a-z]+(?:_[a-z]+)+$/);
@@ -291,6 +318,79 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
     }
   });
 
+  it('limits the E944 F8 gateway and identity nouns to their ratified border tools', () => {
+    expect(names.filter((name) => name.startsWith('relayhall_gateway_')).sort()).toEqual([
+      'relayhall_gateway_access_check',
+      'relayhall_gateway_confirm_link',
+      'relayhall_gateway_execute',
+      'relayhall_gateway_verify_identity',
+    ]);
+    expect(names.filter((name) => name.startsWith('relayhall_identity_'))).toEqual([
+      'relayhall_identity_links_list',
+    ]);
+    expect(toolByName('relayhall_gateway_access_check')!.readOnly).toBe(true);
+    expect(toolEffect(toolByName('relayhall_gateway_access_check')!)).toBe('read');
+    expect(toolByName('relayhall_identity_links_list')!.plane).toBe('introspection');
+    expect(toolEffect(toolByName('relayhall_identity_links_list')!)).toBe('read');
+  });
+
+  it('limits the PAK-R1 reports noun to the one read-only access dry-run tool, ONE GET of /reports/access-dry-run', () => {
+    expect(names.filter((name) => name.startsWith('relayhall_reports_'))).toEqual(['relayhall_reports_access_dry_run']);
+    const tool = toolByName('relayhall_reports_access_dry_run')!;
+    expect([tool.plane, tool.scope, tool.readOnly]).toEqual(['introspection', 'reports:read', true]);
+    expect(toolEffect(tool)).toBe('read');
+    expect(tool.description).toMatch(/\bRead-only\b/);
+    expect(Object.keys(schemaOf('relayhall_reports_access_dry_run'))).toEqual(['response_format']);
+    expect((tool.inputSchema as { additionalProperties?: boolean }).additionalProperties).toBe(false);
+    const start = registrySource.indexOf("name: 'relayhall_reports_access_dry_run'");
+    const end = registrySource.indexOf('\n  },\n', start);
+    expect(end).toBeGreaterThan(start);
+    const handler = registrySource.slice(start, end);
+    const calls = handler.split('\n').filter((line) => /(board|callBoard)\(ctx,/.test(line));
+    expect(calls).toHaveLength(1);
+    expect(handler).toMatch(/method:\s*'GET'/);
+    expect(handler).toMatch(/path:\s*'\/reports\/access-dry-run'/);
+    expect(handler).toMatch(/requiredScope:\s*'reports:read'/);
+    expect(handler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+  });
+
+  it('limits the E888 telemetry noun to the four read tools, each ONE GET of its REST read route', () => {
+    // Design E888 section 3.3 (slice S-D2): the reads that existed only on the
+    // dashboard and REST, on the introspection plane under the routes' own
+    // ceiling (services:read). No telemetry write, hold or budget tool exists.
+    const expected: Array<[string, RegExp]> = [
+      ['relayhall_telemetry_presence_list', /path:\s*'\/telemetry\/presence'/],
+      ['relayhall_telemetry_sessions_list', /path:\s*'\/telemetry\/sessions'/],
+      ['relayhall_telemetry_session_get', /path:\s*`\/telemetry\/sessions\/\$\{encodeURIComponent\(sessionRef\)\}`/],
+      ['relayhall_telemetry_stats_get', /path:\s*'\/telemetry\/stats'/],
+    ];
+    expect(names.filter((name) => name.startsWith('relayhall_telemetry_')).sort())
+      .toEqual(expected.map(([name]) => name).sort());
+    for (const [name, path] of expected) {
+      const tool = toolByName(name)!;
+      expect([name, tool.plane, tool.scope, tool.readOnly]).toEqual([name, 'introspection', 'services:read', undefined]);
+      expect(tool.description).toMatch(/\bRead-only\b/);
+      expect(tool.description).toMatch(/untrusted data/);
+      const start = registrySource.indexOf(`name: '${name}'`);
+      const handler = registrySource.slice(start, registrySource.indexOf('\n  },\n', start));
+      const calls = handler.split('\n').filter((line) => /(board|callBoard)\(ctx,/.test(line));
+      expect([name, calls.length]).toEqual([name, 1]);
+      expect(handler).toMatch(/method:\s*'GET'/);
+      expect(handler).toMatch(path);
+      expect(handler).toMatch(/requiredScope:\s*'services:read'/);
+      expect(handler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+    }
+    expect(Object.keys(schemaOf('relayhall_telemetry_session_get'))).toEqual(
+      ['sessionRef', 'connectorId', 'sourceProduct', 'events', 'response_format']);
+    expect((toolByName('relayhall_telemetry_session_get')!.inputSchema as { required?: string[] }).required)
+      .toEqual(['sessionRef', 'connectorId', 'sourceProduct']);
+    expect(Object.keys(schemaOf('relayhall_telemetry_sessions_list'))).toEqual(
+      ['windowDays', 'limit', 'offset', 'includeShort', 'connectorId', 'sourceProduct', 'response_format']);
+    for (const name of ['relayhall_telemetry_presence_list', 'relayhall_telemetry_stats_get']) {
+      expect(Object.keys(schemaOf(name))).toEqual(['windowDays', 'limit', 'response_format']);
+    }
+  });
+
   it('limits the E467 action noun to the one read-only Action Center queue tool', () => {
     expect(names.filter((name) => name.startsWith('relayhall_action_'))).toEqual(['relayhall_action_items_list']);
     const tool = toolByName('relayhall_action_items_list')!;
@@ -303,7 +403,9 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
     expect((tool.inputSchema as { additionalProperties?: boolean }).additionalProperties).toBe(false);
     // Its one composition is a GET of the owner-queue route; the registry composes no other /notifications path.
     const start = registrySource.indexOf("name: 'relayhall_action_items_list'");
-    const end = registrySource.indexOf("name: 'relayhall_task_list'");
+    // To the end of THIS tool's object (slice S-D2 placed the telemetry reads after it).
+    const end = registrySource.indexOf('\n  },\n', start);
+    expect(end).toBeGreaterThan(start);
     const handler = registrySource.slice(start, end);
     const calls = [...handler.matchAll(/board\(ctx,\s*\{[^}]*\}\)/g)].map((match) => match[0]);
     expect(calls).toHaveLength(1);
@@ -314,31 +416,250 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
       .toEqual(['/notifications/actions/owner']);
   });
 
-  it('limits the ratified knowledge_source compound noun to its two read verbs', () => {
+  it('limits the E492 usage noun to the two read-only hold tools (E553: MCP stays read-only; E603 adds the list)', () => {
+    expect(names.filter((name) => name.startsWith('relayhall_usage_'))).toEqual(['relayhall_usage_hold_get', 'relayhall_usage_hold_list']);
+    const tool = toolByName('relayhall_usage_hold_get')!;
+    expect(tool.plane).toBe('introspection');
+    expect(tool.scope).toBe('tasks:read');
+    expect(toolEffect(tool)).toBe('read');
+    expect(Object.keys(tool.inputSchema.properties as Record<string, unknown>)).toEqual(['response_format']);
+    expect((tool.inputSchema as { additionalProperties?: boolean }).additionalProperties).toBe(false);
+    const start = registrySource.indexOf("name: 'relayhall_usage_hold_get'");
+    const middle = registrySource.indexOf("name: 'relayhall_usage_hold_list'");
+    const end = registrySource.indexOf("name: 'relayhall_action_items_list'");
+    expect(start).toBeGreaterThan(0);
+    expect(middle).toBeGreaterThan(start);
+    expect(end).toBeGreaterThan(middle);
+    const handler = registrySource.slice(start, middle);
+    const calls = [...handler.matchAll(/board\(ctx,\s*\{[^}]*\}\)/g)].map((match) => match[0]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(/method:\s*'GET'/);
+    expect(calls[0]).toMatch(/path:\s*'\/connector-holds\/self'/);
+    // Owner ruling E603: the holds list, read only, one GET of the REST list route under the
+    // route's own ceiling, with the route's two filters and nothing else (the route has no paging).
+    const list = toolByName('relayhall_usage_hold_list')!;
+    expect(list.plane).toBe('introspection');
+    expect(list.scope).toBe('services:read');
+    expect(list.scope).toBe(requiredScopeFor('GET', '/connector-holds'));
+    expect(toolEffect(list)).toBe('read');
+    expect(Object.keys(list.inputSchema.properties as Record<string, unknown>)).toEqual(['state', 'connectorId', 'response_format']);
+    expect((list.inputSchema.properties as Record<string, { enum?: unknown }>).state.enum).toEqual(['open', 'all']);
+    expect((list.inputSchema as { additionalProperties?: boolean }).additionalProperties).toBe(false);
+    const listHandler = registrySource.slice(middle, end);
+    const listCalls = [...listHandler.matchAll(/board\(ctx,\s*\{[^}]*\}\)/g)].map((match) => match[0]);
+    expect(listCalls).toHaveLength(1);
+    expect(listCalls[0]).toMatch(/method:\s*'GET'/);
+    expect(listCalls[0]).toMatch(/path:\s*'\/connector-holds'/);
+    expect(listHandler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+    // The registry composes no other /connector-holds path: set, clear and release are human-plane
+    // only, and the hold Connector's holder and Account reads stay off MCP (design 3.3).
+    expect([...registrySource.matchAll(/\/connector-holds[A-Za-z/-]*/g)].map((match) => match[0]))
+      .toEqual(['/connector-holds/self', '/connector-holds']);
+  });
+
+  it('limits the ratified knowledge_source compound noun to its two contents reads and the five administrator reads (E612)', () => {
+    const contents = ['relayhall_knowledge_source_get', 'relayhall_knowledge_source_search'];
+    // Owner ruling E612, names K-C9: the administrator reads, read-only (K-C10: no act verb).
+    const administrator = [
+      'relayhall_knowledge_source_administration_list', 'relayhall_knowledge_source_registration_get',
+      'relayhall_knowledge_source_registration_list', 'relayhall_knowledge_source_return_bundle_get',
+      'relayhall_knowledge_source_status_get',
+    ];
     expect(names.filter(name => name.startsWith('relayhall_knowledge_source_')).sort())
-      .toEqual(['relayhall_knowledge_source_get', 'relayhall_knowledge_source_search']);
-    for (const name of ['relayhall_knowledge_source_get', 'relayhall_knowledge_source_search']) {
+      .toEqual([...administrator, ...contents].sort());
+    for (const name of contents) {
       expect(toolByName(name)!.plane).toBe('work');
       expect(toolByName(name)!.scope).toBe('knowledge-contents:read');
       expect(toolByName(name)!.readOnly).toBe(true);
     }
+    for (const name of administrator) {
+      expect(toolByName(name)!.plane).toBe('work');
+      expect(toolByName(name)!.scope).toBe('services:read');
+      expect(toolByName(name)!.readOnly).toBe(true);
+      expect(toolEffect(toolByName(name)!)).toBe('read');
+    }
   });
 
-  it('limits the ratified knowledge_note compound noun to its three write verbs (RB-11 Governor v0, E97/E1)', () => {
+  it('composes each administrator read as ONE GET of its route, and never the register act (E612, K-C10)', () => {
+    const composed: Record<string, RegExp> = {
+      relayhall_knowledge_source_administration_list: /method:\s*'GET', path:\s*'\/knowledge-source-administration'/,
+      relayhall_knowledge_source_registration_list: /method:\s*'GET', path:\s*'\/knowledge-source-registrations'/,
+      relayhall_knowledge_source_registration_get: /method:\s*'GET', path:\s*`\/knowledge-source-registrations\/\$\{encodeURIComponent\(service\)\}`/,
+      relayhall_knowledge_source_return_bundle_get: /method:\s*'GET', path:\s*`\/knowledge-source-registrations\/\$\{encodeURIComponent\(service\)\}\/return-bundle`/,
+    };
+    for (const [name, pattern] of Object.entries(composed)) {
+      const start = registrySource.indexOf(`name: '${name}'`);
+      const handler = registrySource.slice(start, registrySource.indexOf('\n  },\n', start));
+      const calls = handler.split('\n').filter((line) => /board\(ctx,/.test(line));
+      expect({ name, calls: calls.length }).toEqual({ name, calls: 1 });
+      expect(calls[0]).toMatch(pattern);
+      expect(handler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+    }
+    // The status read is ONE GET of the status route, printed by the statistics tool's own formatter.
+    const start = registrySource.indexOf("name: 'relayhall_knowledge_source_status_get'");
+    const handler = registrySource.slice(start, registrySource.indexOf('\n  },\n', start));
+    const statusCalls = handler.split('\n').filter((line) => /board\(ctx,/.test(line));
+    expect(statusCalls).toHaveLength(1);
+    expect(statusCalls[0]).toMatch(/method:\s*'GET', path:\s*`\/knowledge-source-status\/\$\{encodeURIComponent\(id\)\}`/);
+    expect(handler).toMatch(/return knowledgeSourceStatusText\(args, envelope\);/);
+    expect(handler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+    // No tool composes the register act or any other method of the registration family.
+    expect(registrySource).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)',\s*path:\s*['`]\/knowledge-source-registrations/);
+    expect([...registrySource.matchAll(/\/knowledge-source-(?:administration|registrations)[^'`]*/g)].map((match) => match[0]).sort())
+      .toEqual(['/knowledge-source-administration', '/knowledge-source-registrations',
+        '/knowledge-source-registrations/${encodeURIComponent(service)}',
+        '/knowledge-source-registrations/${encodeURIComponent(service)}/return-bundle'].sort());
+  });
+
+  it('limits the ratified knowledge_note compound noun to its three write verbs (RB-11 Governor v0, E97/E1) and its one read verb (notes design v1.2, E498)', () => {
     // RB-11 Governor v0 C.12, ratified by ruling E97 with answer E1: three door
     // relays to a source's write surface, under the SEPARATE write scope, on
     // the work plane and never read-only. The knowledge noun carries exactly
     // these two compounds and nothing else.
+    // Notes design v1.2 (ratified E498) adds ONE read verb to the compound, by
+    // the name its §4.1, §6 and D-3 row give: `links`, the neighbourhood read,
+    // under knowledge-contents:read, read-only, composing one GET.
     expect(names.filter(name => name.startsWith('relayhall_knowledge_note_')).sort())
-      .toEqual(['relayhall_knowledge_note_commit', 'relayhall_knowledge_note_preview', 'relayhall_knowledge_note_propose']);
+      .toEqual(['relayhall_knowledge_note_commit', 'relayhall_knowledge_note_edges', 'relayhall_knowledge_note_links', 'relayhall_knowledge_note_list', 'relayhall_knowledge_note_preview', 'relayhall_knowledge_note_propose']);
+    // Backlinks and graph design v1 section 3.5 (slice G3) names the third read verb: `edges`, the links among held
+    // notes, under knowledge-contents:read, read-only, composing ONE POST of /knowledge-contents/edges (a read whose
+    // handles are a body, as the search's query is).
+    const edgesTool = toolByName('relayhall_knowledge_note_edges')!;
+    expect([edgesTool.plane, edgesTool.scope, edgesTool.readOnly]).toEqual(['work', 'knowledge-contents:read', true]);
+    expect(Object.keys((edgesTool.inputSchema as { properties: Record<string, unknown> }).properties)).toEqual(['handles']);
+    expect((edgesTool.inputSchema as { properties: Record<string, { maxItems?: unknown }> }).properties.handles.maxItems).toBe(25);
+    const edgesStart = registrySource.indexOf("name: 'relayhall_knowledge_note_edges'");
+    const edgesHandler = registrySource.slice(edgesStart, registrySource.indexOf('\n  },\n', edgesStart));
+    const edgesCalls = edgesHandler.split('\n').filter((line) => /board\(ctx,/.test(line));
+    expect(edgesCalls).toHaveLength(1);
+    expect(edgesCalls[0]).toMatch(/method:\s*'POST', path:\s*'\/knowledge-contents\/edges'/);
+    // Knowledge views design v5 section 2.3 (slice S4) names the second read verb: `list`, the note list, under
+    // knowledge-contents:read, read-only, composing ONE GET of /knowledge-notes.
+    const listTool = toolByName('relayhall_knowledge_note_list')!;
+    expect([listTool.plane, listTool.scope, listTool.readOnly]).toEqual(['work', 'knowledge-contents:read', true]);
+    expect(Object.keys((listTool.inputSchema as { properties: Record<string, unknown> }).properties)).toEqual(['source', 'compartment', 'category', 'type', 'group', 'order', 'after']);
+    expect((listTool.inputSchema as { properties: Record<string, { enum?: unknown }> }).properties.group.enum).toEqual(['compartment', 'category', 'moc']);
+    expect((listTool.inputSchema as { properties: Record<string, { enum?: unknown }> }).properties.order.enum).toEqual(['title', 'path']);
+    const listStart = registrySource.indexOf("name: 'relayhall_knowledge_note_list'");
+    const listHandler = registrySource.slice(listStart, registrySource.indexOf('\n  },\n', listStart));
+    const listCalls = listHandler.split('\n').filter((line) => /board\(ctx,/.test(line));
+    expect(listCalls).toHaveLength(1);
+    expect(listCalls[0]).toMatch(/method:\s*'GET', path:\s*'\/knowledge-notes'/);
     for (const name of ['relayhall_knowledge_note_commit', 'relayhall_knowledge_note_preview', 'relayhall_knowledge_note_propose']) {
       expect(toolByName(name)!.plane).toBe('work');
       expect(toolByName(name)!.scope).toBe('knowledge-contents:write');
       expect(toolByName(name)!.readOnly).toBeUndefined();
     }
+    const links = toolByName('relayhall_knowledge_note_links')!;
+    expect([links.plane, links.scope, links.readOnly]).toEqual(['work', 'knowledge-contents:read', true]);
+    // Knowledge views design v5 section 5 (slice S2) gives the same tool `view: "outgoing"`, which composes the
+    // outgoing links route instead: one GET per view, nothing else.
+    expect(Object.keys((links.inputSchema as { properties: Record<string, unknown> }).properties)).toEqual(['handle', 'view', 'depth', 'after']);
+    // Backlinks and graph design v1 section 3.5 (G3) adds `view: "backlinks"`, composing the backlinks route.
+    expect((links.inputSchema as { properties: Record<string, { enum?: unknown }> }).properties.view.enum).toEqual(['neighbourhood', 'outgoing', 'backlinks']);
+    const linksStart = registrySource.indexOf("name: 'relayhall_knowledge_note_links'");
+    const linksHandler = registrySource.slice(linksStart, registrySource.indexOf('\n  },\n', linksStart));
+    const linksCalls = linksHandler.split('\n').filter((line) => /board\(ctx,/.test(line));
+    expect(linksCalls).toHaveLength(3);
+    expect(linksCalls[0]).toMatch(/method:\s*'GET', path:\s*'\/knowledge-contents\/backlinks'/);
+    expect(linksCalls[1]).toMatch(/method:\s*'GET', path:\s*'\/knowledge-contents\/links'/);
+    expect(linksCalls[2]).toMatch(/method:\s*'GET', path:\s*'\/knowledge-contents\/neighbourhood'/);
+    expect(linksHandler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+    expect(names.filter(name => name.startsWith('relayhall_knowledge_document_')).sort()).toEqual([
+      'relayhall_knowledge_document_commit',
+      'relayhall_knowledge_document_preview',
+      'relayhall_knowledge_document_retire',
+      'relayhall_knowledge_document_status',
+    ]);
     expect(names.filter(name => name.startsWith('relayhall_knowledge_')
       && !name.startsWith('relayhall_knowledge_source_') && !name.startsWith('relayhall_knowledge_note_')
-      && !name.startsWith('relayhall_knowledge_shared_writers_'))).toEqual([]);
+      && !name.startsWith('relayhall_knowledge_document_')
+      && !name.startsWith('relayhall_knowledge_shared_writers_') && !name.startsWith('relayhall_knowledge_access_')
+      && !name.startsWith('relayhall_knowledge_statistics_')
+      && !name.startsWith('relayhall_knowledge_content_statistics_'))).toEqual([]);
+  });
+
+  it('limits the knowledge_content_statistics compound to its one READ verb on the introspection plane (KV-S8)', () => {
+    expect(names.filter(name => name.startsWith('relayhall_knowledge_content_statistics_'))).toEqual(['relayhall_knowledge_content_statistics_get']);
+    const tool = toolByName('relayhall_knowledge_content_statistics_get')!;
+    expect(tool.plane).toBe('introspection');
+    expect(tool.scope).toBe('services:read');
+    expect(Object.keys((tool.inputSchema as { properties: Record<string, unknown> }).properties)).toEqual(['source', 'response_format']);
+    expect((tool.inputSchema as { required?: string[] }).required).toEqual(['source']);
+    const start = registrySource.indexOf("name: 'relayhall_knowledge_content_statistics_get'");
+    const handler = registrySource.slice(start, registrySource.indexOf('\n  },\n', start));
+    const calls = handler.split('\n').filter((line) => /board\(ctx,/.test(line));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(/method:\s*'GET', path:\s*`\/knowledge-source-content-statistics\/\$\{encodeURIComponent\(source\)\}`/);
+    expect(handler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+  });
+
+  it('limits the knowledge_statistics compound to its one READ verb (F14-3c, owner ruling E537)', () => {
+    // E537 carries the status panel's recorded figures to MCP with the same
+    // audience as the dashboard: ONE introspection tool under services:read
+    // composing GET /knowledge-source-statistics, with
+    // no argument that could choose an audience. It is the fifth compound of
+    // the knowledge noun (provisional, for the owner to confirm). No write verb
+    // exists.
+    expect(names.filter(name => name.startsWith('relayhall_knowledge_statistics_'))).toEqual(['relayhall_knowledge_statistics_get']);
+    const tool = toolByName('relayhall_knowledge_statistics_get')!;
+    expect(tool.plane).toBe('introspection');
+    expect(tool.scope).toBe('services:read');
+    // Owner ruling E548 adds ONE argument, `source`, which selects a source (the
+    // Sources tab's status line), never an audience.
+    expect(Object.keys((tool.inputSchema as { properties: Record<string, unknown> }).properties)).toEqual(['source', 'response_format']);
+    const start = registrySource.indexOf("name: 'relayhall_knowledge_statistics_get'");
+    const handler = registrySource.slice(start, registrySource.indexOf('\n  },\n', start));
+    const calls = handler.split('\n').filter((line) => /board\(ctx,/.test(line));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(/method:\s*'GET', path:\s*'\/knowledge-source-statistics'/);
+    expect(handler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+    // With `source` it delegates to ONE helper, whose one composition is a GET of the status route.
+    expect(handler).toMatch(/if \(args\.source !== undefined\) return knowledgeSourceStatus\(args, ctx\);/);
+    const helperStart = registrySource.indexOf('async function knowledgeSourceStatus(');
+    const helper = registrySource.slice(helperStart, registrySource.indexOf('\n}\n', helperStart));
+    const helperCalls = helper.split('\n').filter((line) => /board\(ctx,/.test(line));
+    expect(helperCalls).toHaveLength(1);
+    expect(helperCalls[0]).toMatch(/method:\s*'GET', path:\s*`\/knowledge-source-status\/\$\{encodeURIComponent\(source\)\}`/);
+    expect(helper).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+    // The administrator list and the registration reads have their own tools (owner ruling E612), pinned below.
+  });
+
+  it('limits the knowledge_access compound to its one READ verb (F14-3b, choice C4, owner ruling E548)', () => {
+    // E548 carries the Access read of the Knowledge page to MCP with the same
+    // audience as the dashboard: ONE introspection tool under services:read
+    // composing GET /knowledge-source-access/{id}. It is the fourth compound of
+    // the knowledge noun, kept apart from knowledge_source_ (whose two verbs read
+    // contents). No write verb exists: compartments change through a change
+    // request, the writer list by an administrator's login session.
+    expect(names.filter(name => name.startsWith('relayhall_knowledge_access_'))).toEqual(['relayhall_knowledge_access_get']);
+    const tool = toolByName('relayhall_knowledge_access_get')!;
+    expect(tool.plane).toBe('introspection');
+    expect(tool.scope).toBe('services:read');
+    const start = registrySource.indexOf("name: 'relayhall_knowledge_access_get'");
+    const handler = registrySource.slice(start, registrySource.indexOf('\n  },\n', start));
+    // The path interpolates the id, so the call is matched by its whole line.
+    const calls = handler.split('\n').filter((line) => /board\(ctx,/.test(line));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(/method:\s*'GET'/);
+    expect(calls[0]).toMatch(/path:\s*`\/knowledge-source-access\/\$\{encodeURIComponent\(source\)\}`/);
+    expect(handler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+    // Owner ruling E622 (K-C8 option A): `source` is optional, never an
+    // audience. Without it the handler delegates to ONE helper whose two
+    // compositions are the dashboard's two reads: GET /knowledge-sources (the
+    // caller's own set, with why) and GET /knowledge-source-status/{id} for each
+    // listed source (its own-searches line). No write, no other route.
+    expect(Object.keys((tool.inputSchema as { properties: Record<string, unknown> }).properties)).toEqual(['source', 'response_format']);
+    expect((tool.inputSchema as { required?: string[] }).required).toBeUndefined();
+    expect(handler).toMatch(/if \(args\.source === undefined\) return knowledgeSourcesUsable\(args, ctx\);/);
+    const helperStart = registrySource.indexOf('async function knowledgeSourcesUsable(');
+    expect(helperStart).toBeGreaterThan(-1);
+    const helper = registrySource.slice(helperStart, registrySource.indexOf('\n}\n', helperStart));
+    const helperCalls = helper.split('\n').filter((line) => /(board|callBoard)\(ctx,/.test(line));
+    expect(helperCalls).toHaveLength(2);
+    expect(helperCalls[0]).toMatch(/board\(ctx, \{ method:\s*'GET', path:\s*'\/knowledge-sources'/);
+    expect(helperCalls[1]).toMatch(/callBoard\(ctx, \{ method:\s*'GET', path:\s*`\/knowledge-source-status\/\$\{encodeURIComponent\(id\)\}`/);
+    expect(helper).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
   });
 
   it('limits the ratified knowledge_shared_writers compound to its one READ verb (card 549cc51f, E298 section 4, E310)', () => {
@@ -393,7 +714,10 @@ describe('tool conventions (de73f9f8 §3)', () => {
     for (const tool of MCP_TOOLS) {
       const properties = Object.keys(schemaOf(tool.name));
       if (properties.includes('limit')) {
-        if (tool.name === 'relayhall_task_timeline_get') {
+        if (tool.name === 'relayhall_access_map_neighbours' || tool.name === 'relayhall_access_map_simulate') {
+          expect(properties).toContain('cursor');
+          expect(properties).not.toContain('offset');
+        } else if (tool.name === 'relayhall_task_timeline_get') {
           expect(properties).toContain('before');
           expect(properties).not.toContain('offset');
         } else if (tool.name === 'relayhall_access_preview') {
@@ -402,6 +726,11 @@ describe('tool conventions (de73f9f8 §3)', () => {
           const schema = schemaOf(tool.name);
           expect(schema.after).toMatchObject({ type: 'string', format: 'uuid' });
           expect(schema.limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 50 });
+        } else if (tool.name === 'relayhall_telemetry_presence_list' || tool.name === 'relayhall_telemetry_stats_get') {
+          // Slice S-D2: `limit` is the REST route's narrow-only ROW CAP under the
+          // route's own name; GET /telemetry/presence and /telemetry/stats take
+          // no offset, so the tool offers none (the sessions list does page).
+          expect(properties).not.toContain('offset');
         } else expect(properties).toContain('offset');
       }
     }

@@ -305,6 +305,15 @@ let FIELD_GATE_TASK: string;
 let SUBTASK_CREATE_TASK: string;
 let SUBTASK_ORDER_TASK: string;
 let SUBTASK_ORDER_IDS: string[];
+/** Card f3322b25 (E767, migration 192): the Task Report link door baselines.
+ *  PRIMARY authored both Reports; the unlink pair is linked by PRIMARY first, so
+ *  PRIMARY unlinks it on basis `linker`. */
+let REPORT_LINK_PAIR: { task: string; report: string };
+let REPORT_UNLINK_PAIR: { task: string; report: string };
+/** Card c3853d59 (E832): the Phase reorder baseline's Project, whose Phase
+ *  set never changes, so the same order is always the whole set. */
+let PHASE_ORDER_PROJECT: string;
+let PHASE_ORDER_IDS: string[];
 /**
  * RB-11 Governor v0 (card b796067e): an open proposal at a STUB write source,
  * so the `knowledge.note.commit` baseline commits for real. The stub answers a
@@ -565,7 +574,30 @@ beforeAll(async () => {
       'INSERT INTO subtasks (task_id, index, title, status) VALUES ($1, $2, $3, $4) RETURNING id',
       [SUBTASK_ORDER_TASK, index, title, 'empty'])).rows[0].id));
   }
+  // Card c3853d59 (E832): its own Project, so the phase.create baseline's
+  // new Phases under PROJECT_ID never change the reorder baseline's set.
+  const orderProject = await call('POST', '/projects', {
+    body: { name: `retry-contract-phase-order-${tag()}` }, key: freshKey(),
+  });
+  expect(orderProject.status).toBe(201);
+  PHASE_ORDER_PROJECT = String((orderProject.json.project ?? orderProject.json).id);
+  PHASE_ORDER_IDS = [];
+  for (const [index, name] of ['first', 'second'].entries()) {
+    PHASE_ORDER_IDS.push(String((await pool.query(
+      `INSERT INTO phases (project_id, name, status, position) VALUES ($1, $2, 'todo', $3) RETURNING id`,
+      [PHASE_ORDER_PROJECT, name, index])).rows[0].id));
+  }
   KNOWLEDGE_PROPOSAL = await knowledgeProposalFixture();
+  const linkPair = async (label: string): Promise<{ task: string; report: string }> => {
+    const task = await makeTask(`report ${label} baseline fixture`);
+    const created = await call('POST', '/reports', { body: { title: `retry ${label} ${tag()}`, content: 'x' }, key: freshKey() });
+    expect(created.status).toBe(201);
+    return { task, report: String((created.json.report ?? created.json).id) };
+  };
+  REPORT_LINK_PAIR = await linkPair('link');
+  REPORT_UNLINK_PAIR = await linkPair('unlink');
+  const seeded = await call('POST', `/tasks/${REPORT_UNLINK_PAIR.task}/report-links`, { body: { reportId: REPORT_UNLINK_PAIR.report } });
+  expect(seeded.status).toBe(201);
 });
 
 /**
@@ -1528,6 +1560,25 @@ const BASELINE_FIXTURES: Record<string, BaselineFixture> = {
     as: () => SECOND_CREDENTIAL,
     body: () => ({ text: `base text ${tag()}` }),
   },
+  // ── Card c3853d59 (owner ruling E832): the Phase reorder ───────────────────
+  // Credential-scoped by ruling 3's default. The handler's per-Phase write
+  // check admits the second credential of the SAME principal on both runs: two
+  // 2xx, no cross-credential replay - measured, not assumed. The order is the
+  // whole set of a Project whose Phases never change.
+  'phase.reorder': {
+    method: 'POST', path: () => `/projects/${PHASE_ORDER_PROJECT}/phases/reorder`, as: () => SECOND_CREDENTIAL,
+    body: () => ({ order: [PHASE_ORDER_IDS[1], PHASE_ORDER_IDS[0]] }),
+  },
+  // ── Card 2bc7b303 (E960 item 3): the keyed bulk archive ────────────────────
+  // Credential-scoped by ruling 3's default: the second credential of the SAME
+  // principal resolves to its own scope, so there is no row to replay or to
+  // resume, and the handler (which re-checks every Task) answers it: two 2xx,
+  // no cross-credential replay - measured, not assumed. A Task no one holds
+  // answers a concealed NOT_FOUND row inside the 200.
+  'task.bulk.archive': {
+    method: 'POST', path: () => '/tasks/bulk-archive', as: () => SECOND_CREDENTIAL,
+    body: () => ({ taskIds: [crypto.randomUUID()] }),
+  },
   // ── Card bedf50cc (E380): the five plugin operations (see pluginsFixture) ──
   'plugin.choice.put': {
     method: 'PUT', path: () => `/plugin-host/${RETRY_PLUGIN}/choice`, as: () => PLUGINS.userBearer,
@@ -1550,6 +1601,19 @@ const BASELINE_FIXTURES: Record<string, BaselineFixture> = {
   'plugin.settings.cleanup': {
     method: 'POST', path: () => `/plugin-admin/${RETRY_PLUGIN}/settings/cleanup`, as: () => PLUGINS.adminBearer,
     first: () => PLUGINS.adminLogin, body: () => ({ stepUpToken: PLUGINS.cleanupToken }),
+  },
+  // ── Card f3322b25 (E767, migration 192): the Task Report link door ────────
+  // Credential-scoped. The second credential of the SAME principal is admitted
+  // on both runs and never served the first one's answer: a link run answers
+  // 200 alreadyLinked, an unlink run 404 TASK_REPORT_LINK_NOT_FOUND (the link is
+  // already unlinked) - not an authorization refusal, so no violation either way.
+  'task.report.link': {
+    method: 'POST', path: () => `/tasks/${REPORT_LINK_PAIR.task}/report-links`, as: () => SECOND_CREDENTIAL,
+    body: () => ({ reportId: REPORT_LINK_PAIR.report }),
+  },
+  'task.report.unlink': {
+    method: 'POST', path: () => `/tasks/${REPORT_UNLINK_PAIR.task}/report-links/${REPORT_UNLINK_PAIR.report}/unlink`,
+    as: () => SECOND_CREDENTIAL, body: () => ({ reason: 'retry contract baseline' }),
   },
 };
 
@@ -1668,8 +1732,11 @@ describe('4.1.4 — the replay identity is (scope, operation, key), measured', (
     // eleven with AZ-A12's `project.groupowned.create` (card 311229fd);
     // thirteen with the shared-area writer list's add and remove (card 549cc51f);
     // sixteen with the Subtask structure verbs (card 2bc7b303);
-    // twenty-one with the five plugin operations (card bedf50cc).
-    expect(RETURN_OPERATIONS.length).toBe(21);
+    // twenty-one with the five plugin operations (card bedf50cc);
+    // twenty-three with the Task Report link door (card f3322b25, migration 192);
+    // twenty-four with the Phase reorder (card c3853d59, migration 193);
+    // twenty-five with the keyed bulk archive (card 2bc7b303, migration 203).
+    expect(RETURN_OPERATIONS.length).toBe(25);
     // WHICH refusals count. The violation this measures is an AUTHORIZATION
     // one: a replay served where the handler's own binding would have denied
     // the caller (401/403, or a 404-concealed foreign target). A 409 uniqueness
@@ -2794,12 +2861,16 @@ describe('4.2 — the documented-convergent set, MEASURED over the whole schema'
       relayhall_subtask_create: 'DELEGATED: keyed on the shared retry middleware (task.subtask.create, return); the same-key receipt with the same subtaskId and no second Subtask, and the changed-request refusal, are asserted against a real PostgreSQL through the MCP ingress in subtaskStructureLive, and its cross-credential baseline in 4.1.4 here.',
       relayhall_subtask_reorder: 'DELEGATED: keyed on the shared retry middleware (task.subtask.reorder, return); one record per exact retry is asserted in subtaskStructureLive, and its cross-credential baseline in 4.1.4 here.',
       relayhall_subtask_update_text: 'DELEGATED: keyed on the shared retry middleware (task.subtask.text, return); one record per exact retry is asserted in subtaskStructureLive, and its cross-credential baseline in 4.1.4 here.',
+      relayhall_task_report_link: 'DELEGATED: keyed on the shared retry middleware (task.report.link, return); the same-key replay of the original receipt, the changed-request IDEMPOTENCY_KEY_REUSED and one record per exact retry are asserted in taskReportLinkLive; its cross-credential baseline is the 4.1.4 row above.',
+      relayhall_task_report_unlink: 'DELEGATED: keyed on the shared retry middleware (task.report.unlink, return); the same-key replay of the original receipt, the changed-reason IDEMPOTENCY_KEY_REUSED and one record per exact retry are asserted in taskReportLinkLive; its cross-credential baseline is the 4.1.4 row above.',
+      relayhall_phase_reorder: 'DELEGATED: keyed on the shared retry middleware (phase.reorder, return); the same-key receipt with one record and the changed-request refusal are asserted against a real PostgreSQL through the MCP ingress in phaseReorderLive, and its cross-credential baseline in 4.1.4 here.',
       relayhall_knowledge_note_commit: 'DELEGATED: keyed on the shared retry middleware (knowledge.note.commit, return); its same-key replay with no second dial and its receipt contents are asserted against a real PostgreSQL and a stub source in knowledgeWriteDoorLive, and its cross-credential baseline in 4.1.4 here.',
+      relayhall_knowledge_document_commit: 'DELEGATED: keyed on the shared retry middleware (knowledge.note.commit, return); its same-key replay with no second dial and its receipt contents are asserted against a real PostgreSQL and a stub source in knowledgeWriteDoorLive, and its cross-credential baseline in 4.1.4 here.',
       // P2-B archive parity (ec62cfea). Measured here, both refuse this suite's
       // Connector caller before any write (403, and a NOT_FOUND bulk row):
       // archive is a human or owner/Main act, which this suite does not build.
       relayhall_task_archive: 'DELEGATED: archive needs human or owner/Main archive authority, which this suite\'s Connector caller does not hold (measured: 403). The repeat that answers the current receipt without a second note or disposition change is asserted in archivePolicy ("archiving an already-archived task is an idempotent no-op"), and through this tool against a real PostgreSQL by backend/scripts/test-archive-mcp-live.js, run in the full CI tier as `npm run test:archive-mcp-live`.',
-      relayhall_task_archive_bulk: 'DELEGATED: the same authority precondition (measured: the row answers archived false). The repeat reporting ALREADY_ARCHIVED per Task is asserted in archiveBulkUnarchive ("per-Task results are honest"), and through this tool against a real PostgreSQL by backend/scripts/test-archive-mcp-live.js, run in the full CI tier as `npm run test:archive-mcp-live`.',
+      relayhall_task_archive_bulk: 'DELEGATED: keyed on the shared retry middleware (task.bulk.archive, return, resumable; migration 203). The injected mid-batch failure and the same-key retry that archives only the missing Task, the complete-answer replay, the changed-request refusal and the retry under lost authority are asserted against a real PostgreSQL over REST, MCP and the CLI in taskBulkArchiveRetryLive (npm run test:bulk-archive-retry); the authority precondition through this tool by backend/scripts/test-archive-mcp-live.js (npm run test:archive-mcp-live); its cross-credential baseline in 4.1.4 here.',
     };
     // Every unmeasured entry says WHICH it is. A reason that claims a fixture is
     // impossible when it is merely unbuilt is worse than an admitted gap, so no
@@ -3139,8 +3210,11 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
     // fourteen with `project.groupowned.create` on POST /projects (311229fd);
     // sixteen with the shared-area writer list's two POSTs (549cc51f);
     // nineteen with the Subtask structure verbs on routes/tasks.ts (2bc7b303);
-    // twenty-four with the five plugin operations (bedf50cc).
-    expect(mounted.length).toBe(24);
+    // twenty-four with the five plugin operations (bedf50cc);
+    // twenty-six with the Task Report link door's two POSTs (f3322b25);
+    // twenty-seven with the Phase reorder on routes/projects.ts (c3853d59);
+    // twenty-eight with the keyed bulk archive on routes/tasks.ts (2bc7b303).
+    expect(mounted.length).toBe(28);
     expect(mounted).toContain('phase.create');
     expect(mounted).toContain('knowledge.note.commit');
     expect(mounted).toContain('project.groupowned.create');
@@ -3151,6 +3225,9 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
     expect(mounted).toContain('task.subtask.text');
     for (const operation of ['plugin.settings.account.put', 'plugin.choice.put', 'plugin.policy.put',
       'plugin.settings.deployment.put', 'plugin.settings.cleanup']) expect(mounted).toContain(operation);
+    for (const operation of ['task.report.link', 'task.report.unlink']) expect(mounted).toContain(operation);
+    expect(mounted).toContain('phase.reorder');
+    expect(mounted).toContain('task.bulk.archive');
   });
 
   it('the scope-declaration census: credential-bound keyed handlers declare credential scope', () => {
@@ -3243,12 +3320,18 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
       'relayhall_agent_mint', 'relayhall_project_resource_replace',
       'relayhall_task_arm', 'relayhall_task_park',
       'relayhall_phase_create',
-      // RB-11 Governor v0 (card b796067e).
-      'relayhall_knowledge_note_commit',
+      // RB-11 Governor v0 (card b796067e) and DD-5 (card c69cf981).
+      'relayhall_knowledge_note_commit', 'relayhall_knowledge_document_commit',
       // Card 2bc7b303 (owner ruling E374): the Subtask structure verbs.
       'relayhall_subtask_create', 'relayhall_subtask_reorder', 'relayhall_subtask_update_text',
+      // Card f3322b25 (E767, migration 192): the Task Report link door.
+      'relayhall_task_report_link', 'relayhall_task_report_unlink',
+      // Card c3853d59 (owner ruling E832): the Phase reorder.
+      'relayhall_phase_reorder',
+      // Card 2bc7b303 (E960 item 3, migration 203): the keyed bulk archive.
+      'relayhall_task_archive_bulk',
     ];
-    expect(REQUIRED).toHaveLength(15);
+    expect(REQUIRED).toHaveLength(20);
     for (const name of REQUIRED) {
       const tool = toolByName(name);
       expect({ name, found: Boolean(tool) }).toEqual({ name, found: true });
@@ -3527,10 +3610,15 @@ describe('MCP Phase writers — real credential, database, retry record and revi
     const project = await call('POST', '/projects', { body: { name: `phase-parent-${tag()}` }, key: freshKey() });
     expect(project.status).toBe(201);
     const projectId = String(project.json.project.id);
-    const revision = String(project.json.project.revision);
-    const archived = await call('POST', `/projects/${projectId}/archive`, { headers: { 'If-Match': revision } });
-    expect({ status: archived.status, why: archived.status === 200 ? '' : archived.text.slice(0, 200) })
-      .toEqual({ status: 200, why: '' });
+    // Archiving is setup here, not the act under test. Since unified sharing
+    // (fce79f19) POST /projects/{id}/archive is a stored human login-session
+    // act (OBJECT_SHARE_SESSION_ONLY), which this suite's bearer is not, so the
+    // row is archived as ProjectService's archive statement writes it.
+    const bearerArchive = await call('POST', `/projects/${projectId}/archive`, { headers: { 'If-Match': String(project.json.project.revision) } });
+    expect({ status: bearerArchive.status, code: bearerArchive.json?.code }).toEqual({ status: 403, code: 'OBJECT_SHARE_SESSION_ONLY' });
+    await pool.query(
+      `UPDATE projects SET status = 'archived', revision = gen_random_uuid(), updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [projectId]);
+    expect((await pool.query('SELECT status FROM projects WHERE id = $1', [projectId])).rows[0].status).toBe('archived');
     const key = freshKey();
     const refused = await toolCall('relayhall_phase_create', { idempotencyKey: key, projectId, name: `under archived ${tag()}` });
     expect(refused.isError).toBe(true);
@@ -3896,8 +3984,11 @@ describe('MCP Phase writers — real credential, database, retry record and revi
     expect(notArchived.content).toContain('PHASE_NOT_ARCHIVED');
     expect((await phaseRow(phase.id)).status).toBe('todo');
     // No retry record for any of the revision-bound verbs: they are not keyed.
+    // The two keyed Phase operations are named, so a new keyed one must be
+    // added here by name: phase.create, and the Project-level Phase reorder
+    // (card c3853d59, whose 4.1.4 baseline writes records on this database).
     const keyed = await pool.query(
-      `SELECT count(*)::int AS n FROM operation_idempotency_records WHERE operation <> 'phase.create' AND operation LIKE 'phase.%'`);
+      `SELECT count(*)::int AS n FROM operation_idempotency_records WHERE operation NOT IN ('phase.create', 'phase.reorder') AND operation LIKE 'phase.%'`);
     expect(keyed.rows[0].n).toBe(0);
   }, 120_000);
 

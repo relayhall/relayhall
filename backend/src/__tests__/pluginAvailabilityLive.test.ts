@@ -21,7 +21,8 @@
  *   (E) the plugin backend's effective read and every refusal it owes.
  *   (K) load: same-key installations, a bad schema, an invalid name.
  *   (D) deliver: backend keys absent from the bridge.
- *   (G) the administrator gate; (U) the Account's own session gate.
+ *   (G) the administrator gate; (W) the capability question (W139);
+ *   (U) the Account's own session gate.
  *   (X) isolation through an outside-anchor read; (AU) audit rows without
  *       values; (P) no MCP tool (C9); (CL) the explicit clean-up.
  *
@@ -1088,6 +1089,115 @@ describe('(G) the administrator gate', () => {
   });
 });
 
+// ═════════════════════ (W) the capability question (owner ruling W139) ═════════════════════
+
+/** Every denied audit row whose actor is `principalId`, whatever the action: no layer may write one unseen. */
+async function deniedRowsOf(principalId: string): Promise<Array<{ action: string; resource_id: string | null; refusal: string }>> {
+  return (await pool.query(
+    `SELECT action, resource_id, metadata->>'refusal' AS refusal FROM audit_events
+      WHERE outcome = 'denied' AND actor_principal_id = $1 ORDER BY occurred_at, id`, [principalId])).rows;
+}
+
+/** An Agent bound to a fresh Task, under `connectorId`, holding its own bearer. */
+async function agentUnder(connectorId: string): Promise<Caller> {
+  const task = await call(ADMIN, 'POST', '/tasks', { title: `pa agent task ${tag()}`, status: 'todo' });
+  expect(task.status).toBe(201);
+  const created = await pool.query(
+    `INSERT INTO principals (kind, handle, display_name, status, parent_principal_id, bound_task_id)
+     VALUES ('agent', $1, $1, 'active', $2, $3) RETURNING id`, [`pa-agent-${tag()}`, connectorId, String(task.json.task.id)]);
+  const id = String(created.rows[0].id);
+  const issued = await principalService.issueCredential({ principalId: id, scopes: ['services:read'], label: `pa-${tag()}`, transport: 'any' });
+  return { label: 'agent', principalId: id, headers: { Authorization: `Bearer ${issued.fullKey}` } };
+}
+
+describe('(W) the capability question (owner ruling W139)', () => {
+  it('W1 a member or orchestrator dashboard asking whether it administers plugins is refused as before and writes no denied audit row', async () => {
+    const asked: string[] = [];
+    for (const role of ['editor', 'user', 'viewer', 'orchestrator']) {
+      const who = await person(`w1-${role}`, role);
+      const answer = await call(who, 'GET', '/plugin-admin');
+      asked.push(`${role}: ${answer.status} ${answer.json?.code} ${answer.json?.plugins === undefined}`);
+      expect(await deniedRowsOf(who.principalId)).toEqual([]);
+    }
+    expect(asked).toEqual(['editor', 'user', 'viewer', 'orchestrator'].map((role) =>
+      `${role}: 403 PLUGIN_ADMIN_REQUIRES_ADMINISTRATOR true`));
+  });
+
+  it('W2 the same member refused a real plugin-admin act is still audited as denied, read and write alike', async () => {
+    await reset(ORB);
+    const member = await person('w2-member');
+    expect((await call(member, 'GET', '/plugin-admin')).status).toBe(403);
+    const write = await adminPolicy(member, ORB, { availability: 'disabled' });
+    const read = await call(member, 'GET', `/plugin-admin/${ORB}/settings`);
+    expect([write.status, write.json.code, read.status, read.json.code]).toEqual(
+      [403, 'PLUGIN_ADMIN_REQUIRES_ADMINISTRATOR', 403, 'PLUGIN_ADMIN_REQUIRES_ADMINISTRATOR']);
+    // The acts' rows, exactly as before the ruling (the list read's own row is W1's subject).
+    expect((await deniedRowsOf(member.principalId)).filter((row) => row.resource_id !== null)).toEqual([
+      { action: 'plugin.policy.set', resource_id: ORB, refusal: 'PLUGIN_ADMIN_REQUIRES_ADMINISTRATOR' },
+      { action: 'plugin.admin.read', resource_id: ORB, refusal: 'PLUGIN_ADMIN_REQUIRES_ADMINISTRATOR' },
+    ]);
+    expect(await storedState(ORB)).toEqual({ state: null, version: 0 });
+  });
+
+  it('W3 the capability answer is unchanged for every caller; a bearer asking is still audited; no MCP tool asks it', async () => {
+    const agent = await agentUnder(ALICE_CONNECTOR.principalId);
+    const callers: Array<[string, Caller]> = [
+      ['admin', ADMIN], ['operator', OPERATOR], ['member', await person('w3-member')],
+      ['orchestrator', await person('w3-orchestrator', 'orchestrator')],
+      ['root-bearer', ROOT_BEARER], ['account-bearer', ALICE_BEARER], ['connector', ALICE_CONNECTOR], ['agent', agent],
+    ];
+    const answers: string[] = [];
+    const bearerAudit: string[] = [];
+    for (const [label, who] of callers) {
+      const before = (await deniedRowsOf(who.principalId)).length;
+      const answer = await call(who, 'GET', '/plugin-admin');
+      const audited = (await deniedRowsOf(who.principalId)).slice(before);
+      answers.push(`${label}: ${answer.status} ${answer.status === 200 ? answer.json.plugins.length : answer.json?.code}`);
+      // A session's own refusal is W1's subject; here only the bearers' rows are read.
+      if (!['admin', 'operator', 'member', 'orchestrator'].includes(label)) {
+        bearerAudit.push(`${label}: ${audited.map((row) => `${row.action}/${row.resource_id}/${row.refusal}`).join(',')}`);
+      }
+    }
+    expect(answers).toEqual([
+      'admin: 200 4', 'operator: 200 4',
+      'member: 403 PLUGIN_ADMIN_REQUIRES_ADMINISTRATOR', 'orchestrator: 403 PLUGIN_ADMIN_REQUIRES_ADMINISTRATOR',
+      'root-bearer: 403 PLUGIN_ADMIN_REQUIRES_SESSION', 'account-bearer: 403 PLUGIN_ADMIN_REQUIRES_SESSION',
+      'connector: 403 PLUGIN_ADMIN_REQUIRES_SESSION', 'agent: 403 PLUGIN_ADMIN_REQUIRES_SESSION',
+    ]);
+    expect(bearerAudit).toEqual(['root-bearer', 'account-bearer', 'connector', 'agent'].map((label) =>
+      `${label}: plugin.admin.read/null/PLUGIN_ADMIN_REQUIRES_SESSION`));
+    // The question is not reachable through MCP: no tool names or describes the route.
+    expect(MCP_TOOLS.map((tool: any) => JSON.stringify(tool)).join('\n')).not.toMatch(/plugin-admin/);
+  });
+
+  it('W4 a login session refused for another reason (PRINCIPAL_REQUIRED) asking the question is still audited, once', async () => {
+    // A dashboard JWT whose principal does not resolve is admitted while the
+    // require-principal flag is off (its default); the list read refuses it
+    // PRINCIPAL_REQUIRED. The exemption is for REQUIRES_ADMINISTRATOR only.
+    const saved = process.env.RELAYHALL_AUTH_REQUIRE_PRINCIPAL;
+    delete process.env.RELAYHALL_AUTH_REQUIRE_PRINCIPAL;
+    const rows = async (): Promise<number> => Number((await pool.query(
+      `SELECT count(*)::int AS n FROM audit_events WHERE outcome = 'denied' AND action = 'plugin.admin.read'
+        AND resource_id IS NULL AND metadata->>'refusal' = 'PRINCIPAL_REQUIRED' AND metadata->>'authMethod' = 'dashboard_jwt'`)).rows[0].n);
+    try {
+      const seen: string[] = [];
+      for (const [label, payload] of [
+        ['legacy-payload', { userId: `pa-ghost-${tag()}` }],
+        ['principal-payload', { userId: `pa-ghost-${tag()}`, principalId: crypto.randomUUID() }],
+      ] as Array<[string, Record<string, string>]>) {
+        const token = jwt.sign(payload, String(process.env.JWT_SECRET), { expiresIn: 600 });
+        const before = await rows();
+        const answer = await call({ label, principalId: '', headers: { Authorization: `Bearer ${token}` } }, 'GET', '/plugin-admin');
+        seen.push(`${label}: ${answer.status} ${answer.json?.code} rows+${(await rows()) - before}`);
+      }
+      expect(seen).toEqual(['legacy-payload: 403 PRINCIPAL_REQUIRED rows+1', 'principal-payload: 403 PRINCIPAL_REQUIRED rows+1']);
+    } finally {
+      if (saved === undefined) delete process.env.RELAYHALL_AUTH_REQUIRE_PRINCIPAL;
+      else process.env.RELAYHALL_AUTH_REQUIRE_PRINCIPAL = saved;
+    }
+  });
+});
+
 // ═════════════════════ (U) the Account's own gate ═════════════════════
 
 describe('(U) the Account\'s own session gate', () => {
@@ -1169,7 +1279,7 @@ describe('(AU) audit and (P) MCP', () => {
     expect((await adminSettings(ADMIN, NEWS, { values: { 'generation-endpoint': `https://${MARKER}.invalid/x` } })).status).toBe(200);
     const rows = (await pool.query(
       `SELECT action, outcome, actor_principal_id, resource_type, resource_id, metadata FROM audit_events
-        WHERE resource_type = 'plugin' ORDER BY occurred_at, id`)).rows;
+        WHERE resource_type = 'plugin' AND resource_id = ANY($1::text[]) ORDER BY occurred_at, id`, [[NEWS, ORB, GATED]])).rows;
     expect(rows.length).toBeGreaterThan(10);
     for (const row of rows) expect(JSON.stringify(row).includes(MARKER)).toBe(false);
     const own = rows.filter((row: any) => row.action === 'plugin.settings.account.set' && row.outcome === 'success').pop();

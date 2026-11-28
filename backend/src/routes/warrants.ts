@@ -1,3 +1,4 @@
+import { enrichBearerRefusalBody } from '../utils/humanActs';
 // routes/warrants.ts — the /warrants surface (RH-P3.AZ-S4, card aa48fb12;
 // AUTHZ design 4d961e37 §6.2–6.4, §9.1/§9.2; T3/T23).
 //
@@ -54,10 +55,10 @@ export async function requireSessionViewer(req: AuthRequest, res: Response, surf
       resourceType: 'route', resourceId: null,
       metadata: { refusal: 'SESSION_ONLY', authMethod: req.authMethod ?? 'unknown' },
     }).catch(() => undefined);
-    res.status(403).json({
+    res.status(403).json(enrichBearerRefusalBody(req, 403, {
       error: 'Forbidden', code: 'SESSION_ONLY',
       message: 'This is a board human-surface act (design 4d961e37 §6.1/§6.2): bearer credentials are refused — sign in',
-    });
+    }));
     return null;
   }
   if (!req.principal?.id) {

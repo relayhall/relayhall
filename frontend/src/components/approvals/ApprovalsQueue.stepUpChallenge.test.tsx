@@ -18,6 +18,12 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const useMyPrincipal = vi.fn();
 const usePrincipals = vi.fn();
 vi.mock('../../hooks/usePrincipals', () => ({
@@ -52,7 +58,7 @@ vi.mock('../../utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from '../../pages/AccessManagerPage';
+import { AccessManagerQueueMount } from './__fixtures__/accessManagerQueueMount';
 
 const MINT = {
   id: MINT_ID, kind: 'agent-mint', status: 'pending',
@@ -78,7 +84,7 @@ function decisions(): Array<Record<string, unknown>> {
 }
 
 async function approveWithPassword() {
-  render(<MemoryRouter initialEntries={[`/settings/access-manager?approval=${MINT_ID}`]}><AccessManagerPage /></MemoryRouter>);
+  render(<MemoryRouter initialEntries={[`/settings/access-manager?approval=${MINT_ID}`]}><AccessManagerQueueMount /></MemoryRouter>);
   await screen.findByText('conn-beta');
   await userEvent.click(screen.getByRole('button', { name: 'Approve' }));
   await userEvent.type(await screen.findByLabelText('Password'), 'hunter2');

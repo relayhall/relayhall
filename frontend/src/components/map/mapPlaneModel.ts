@@ -777,13 +777,13 @@ export function layoutHorizontalPlane(
   const laneOfProjectId = new Map<string, string>();
   for (const node of graph.nodes) {
     const phase = node.phaseId ? phaseById.get(node.phaseId) : undefined;
-    if (phase && !laneOfProjectId.has(phase.projectId)) {
+    if (phase && phase.projectId && !laneOfProjectId.has(phase.projectId)) {
       laneOfProjectId.set(phase.projectId, laneKeyOf(node));
     }
   }
   const phasesByLane = new Map<string, MapPhase[]>();
   for (const phase of graph.phases) {
-    const lane = laneOfProjectId.get(phase.projectId);
+    const lane = phase.projectId ? laneOfProjectId.get(phase.projectId) : undefined;
     if (lane === undefined) continue;
     const list = phasesByLane.get(lane);
     if (list) list.push(phase); else phasesByLane.set(lane, [phase]);

@@ -107,6 +107,9 @@ const { MCP_TOOLS } = require('../mcp/registry');
 const mcpRoutes = require('../mcp/httpRoute').default;
 const { MCP_ROUTE_PATH } = require('../mcp/httpRoute');
 const { KnowledgeSearchStubSource } = require('./support/knowledgeSearchStubSource');
+const { generateSelfSignedCertificate } = require('./support/selfSignedCertificate');
+const { REGISTRATION_BUNDLE_MAX_BYTES, REGISTRATION_BUNDLE_SCHEMA_V2 } = require('../services/KnowledgeSourceRegistration');
+const { DESCRIPTOR_MAX_BYTES } = require('../utils/serviceDescriptor');
 
 jest.setTimeout(240_000);
 
@@ -581,12 +584,13 @@ describe('(A) to (L): one registration, end to end', () => {
     expect(after.json.sources.map((source: any) => source.id)).toContain(serviceId);
   });
 
-  it('(L) the change request the dialog would file for the read grant: what an administrator filing answers today', async () => {
+  it('(L) the change request the dialog would file for the read grant: an operator files it, root already holds it', async () => {
     // Exactly the body RequestChangeDialog files for a knowledge Service with no
     // source to read yet: grant.rows, service, exact, read, for the filer's own
-    // Account. The page offers no "Request a change" button while this answers
-    // ALREADY_HELD (a finding for the change-request owner); when it files, the
-    // button can return.
+    // Account. "Already held" asks the knowledge set (grant or selector; root
+    // covers every source), not the point read every Account has on a Service:
+    // an operator without a covering selector files it pending, while an admin
+    // (root) already has the source in her set.
     const body = {
       targetType: 'grant.rows',
       change: { rules: [{ resourceType: 'service', selectorForm: 'exact', selectorIds: [serviceId], verbs: ['read'] }] },
@@ -595,7 +599,9 @@ describe('(A) to (L): one registration, end to end', () => {
     const byOperator = await call(OPERATOR, 'POST', '/approvals/requests', body);
     const byAdmin = await call(ADMIN, 'POST', '/approvals/requests', body);
     expect({ operator: [byOperator.status, byOperator.json?.code], admin: [byAdmin.status, byAdmin.json?.code] })
-      .toEqual({ operator: [409, 'ALREADY_HELD'], admin: [409, 'ALREADY_HELD'] });
+      .toEqual({ operator: [202, undefined], admin: [409, 'ALREADY_HELD'] });
+    const filed = await pool.query('SELECT kind, target_type, status FROM approvals WHERE id = $1', [byOperator.json.approval.id]);
+    expect(filed.rows[0]).toEqual({ kind: 'change', target_type: 'grant.rows', status: 'pending' });
   });
 
   const search = async () => {
@@ -743,5 +749,133 @@ describe('(K) the derived channel-credential reference must be free', () => {
       [`ksr-other-${tag()}`, status, recorded(slug), status === 'retired' ? new Date() : null]);
     const fingerprint = fingerprintOf();
     await expectTaken(bodyFor(fingerprint, { slug }), fingerprint, 'service-reference');
+  });
+});
+
+// ═══════════ (F14 / D-2) registration bundles between 100 KiB and 300 KiB on real PostgreSQL ═══════════
+
+function sizedLiveV2Descriptor(optionCount: number, paramCount: number, helpChars: number) {
+  return {
+    options: Array.from({ length: optionCount }, (_, optIdx) => ({
+      key: `opt_${optIdx}`,
+      type: 'string',
+      label: `Option ${optIdx} configuration surface`,
+      help: 'h'.repeat(helpChars),
+      parameters: Array.from({ length: paramCount }, (__, paramIdx) => ({
+        key: `param_${optIdx}_${paramIdx}`,
+        type: 'string',
+        label: `Parameter ${optIdx}.${paramIdx} control`,
+        help: 'p'.repeat(helpChars),
+      })),
+    })),
+    knowledgeSource: {
+      ...DESCRIPTOR_V2.knowledgeSource,
+      write: { protocol_version: 1, kinds: ['note'] },
+    },
+  };
+}
+
+describe('(F14 / D-2) registration bundles between 100 KiB and 300 KiB under the 1 MiB JSON body ceiling', () => {
+  it('registers an F14 format /2 bundle between 100 KiB and 300 KiB end-to-end and spends its step-up', async () => {
+    const slug = `ksr-f14-${tag()}`;
+    const leaf = generateSelfSignedCertificate({
+      commonName: 'ksr-f14-leaf',
+      ipAddresses: [STUB.host],
+      serverLeaf: true,
+    });
+    const fingerprint = new crypto.X509Certificate(leaf.cert).fingerprint256.replace(/:/g, '').toLowerCase();
+    const descriptor = sizedLiveV2Descriptor(24, 8, 800);
+    const descriptorBytes = Buffer.byteLength(JSON.stringify(descriptor), 'utf8');
+    expect(descriptorBytes).toBeGreaterThan(100 * 1024);
+    expect(descriptorBytes).toBeLessThan(DESCRIPTOR_MAX_BYTES);
+
+    const bundle = {
+      schema: REGISTRATION_BUNDLE_SCHEMA_V2,
+      name: `F14 Bundle ${slug}`,
+      slug,
+      endpoint: STUB.url(`/${slug}/search`),
+      getEndpoint: STUB.url(`/${slug}/get`),
+      writeEndpoint: STUB.url(`/${slug}/write`),
+      descriptor,
+      certificateSha256: fingerprint,
+      certificatePem: leaf.cert,
+    };
+    const bundleBytes = Buffer.byteLength(JSON.stringify(bundle), 'utf8');
+    expect(bundleBytes).toBeGreaterThan(100 * 1024);
+    expect(bundleBytes).toBeLessThan(REGISTRATION_BUNDLE_MAX_BYTES);
+
+    const token = await stepUp(ADMIN.principalId, fingerprint);
+    const before = { services: await serviceCount(), registrations: await registrationCount() };
+    const answer = await call(ADMIN, 'POST', BASE, {
+      bundle,
+      confirmedFingerprint: display(fingerprint),
+      confirmation: 'checked',
+      allowedNetworks: [`${STUB.host}/32`],
+      stepUpToken: token.token,
+    });
+
+    expect(answer.status).toBe(201);
+    expect(answer.json?.success).toBe(true);
+    const serviceId = String(answer.json?.registration?.service?.id ?? '');
+    expect(serviceId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(answer.json?.registration?.trust?.mode).toBe('pinned');
+    expect(answer.json?.registration?.trust?.certificate?.sha256).toBe(fingerprint);
+    expect(await serviceCount()).toBe(before.services + 1);
+    expect(await registrationCount()).toBe(before.registrations + 1);
+    expect(await tokenConsumed(token.tokenId)).toBe(true);
+
+    const storedDescriptor = await pool.query(
+      'SELECT octet_length(descriptor::text) AS bytes FROM service_descriptor_versions WHERE service_id = $1 AND version = 1',
+      [serviceId],
+    );
+    expect(Number(storedDescriptor.rows[0]?.bytes ?? 0)).toBeGreaterThan(100 * 1024);
+
+    const auditRows = await pool.query(
+      `SELECT outcome, resource_id FROM audit_events
+        WHERE action = $1 AND outcome = 'success' AND resource_type = 'service' AND resource_id = $2`,
+      [ACTION, serviceId],
+    );
+    expect(auditRows.rows).toHaveLength(1);
+  });
+
+  it('refuses an oversized F14 bundle between 300 KiB and 1 MiB with 413 REGISTRATION_BUNDLE_TOO_LARGE, audited, step-up unspent', async () => {
+    const slug = `ksr-f14-big-${tag()}`;
+    const leaf = generateSelfSignedCertificate({
+      commonName: 'ksr-f14-big-leaf',
+      ipAddresses: [STUB.host],
+      serverLeaf: true,
+    });
+    const fingerprint = new crypto.X509Certificate(leaf.cert).fingerprint256.replace(/:/g, '').toLowerCase();
+    const oversizedBundle = {
+      schema: REGISTRATION_BUNDLE_SCHEMA_V2,
+      name: `F14 Oversized ${slug}`,
+      slug,
+      endpoint: STUB.url(`/${slug}/search`),
+      descriptor: sizedLiveV2Descriptor(38, 8, 950),
+      certificateSha256: fingerprint,
+      certificatePem: leaf.cert,
+    };
+    const bundleBytes = Buffer.byteLength(JSON.stringify(oversizedBundle), 'utf8');
+    expect(bundleBytes).toBeGreaterThan(REGISTRATION_BUNDLE_MAX_BYTES);
+    expect(bundleBytes).toBeLessThan(1024 * 1024);
+
+    const token = await stepUp(ADMIN.principalId, fingerprint);
+    const before = { services: await serviceCount(), registrations: await registrationCount() };
+    const answer = await call(ADMIN, 'POST', BASE, {
+      bundle: oversizedBundle,
+      confirmedFingerprint: fingerprint,
+      confirmation: 'checked',
+      allowedNetworks: [`${STUB.host}/32`],
+      stepUpToken: token.token,
+    });
+
+    expect({ status: answer.status, code: answer.json?.code, field: answer.json?.field }).toEqual({
+      status: 413,
+      code: 'REGISTRATION_BUNDLE_TOO_LARGE',
+      field: 'bundle',
+    });
+    expect({ services: await serviceCount(), registrations: await registrationCount() }).toEqual(before);
+    expect(await tokenConsumed(token.tokenId)).toBe(false);
+    expect(await deniedAudits(fingerprint, 'REGISTRATION_BUNDLE_TOO_LARGE')).toHaveLength(1);
   });
 });

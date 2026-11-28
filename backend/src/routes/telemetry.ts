@@ -44,8 +44,15 @@ import { logCaughtFailure, logCaughtWarning } from '../utils/secretSafeLog';
 import { actorFromRequest } from '../middleware/sharedAuthorization';
 import {
   telemetryProjectionService,
+  telemetrySessionKeyString,
+  type TelemetrySessionKey,
   type TelemetrySessionListOptions,
 } from '../services/TelemetryProjectionService';
+import { taskAttributionAuthorityService } from '../services/TaskAttributionAuthorityService';
+import { sessionTaskLinkService } from '../services/SessionTaskLinkService';
+import type { TelemetryTier0Record } from '../services/TelemetryPolicyEngine';
+import { filterAuthorizedResources } from '../middleware/sharedAuthorization';
+import { scopesSatisfy } from '../utils/scopeMap';
 import {
   describeTelemetryReadScope,
   telemetryReadScopeFor,
@@ -54,6 +61,7 @@ import {
 import { isTelemetryPseudonym } from '../utils/telemetryPepper';
 import { registerOtlpRoutes } from './telemetryOtlp';
 import {
+  collectorHealthOf,
   telemetryAdapterHealthService,
   TELEMETRY_ADAPTER_SOURCES,
 } from '../services/TelemetryAdapterHealthService';
@@ -235,6 +243,12 @@ router.post('/events', async (req: Request, res: Response): Promise<void> => {
 
     // ---- 2. descriptor enforcement (D3 / §5.2, ratified TS-3) ----------
     if (!product || !productIsDeclared(derived.descriptor, product)) {
+      // Design v3 section 3.3 (TQ4 A): the refusal is RECORDED on adapter
+      // health before the answer, so a Connector that sends only undeclared
+      // products is visibly degraded rather than silently absent.
+      await recordNativeHealth(derived.binding.connectorId, {
+        accepted: 0, duplicates: 0, rejectedBy: { TELEMETRY_PRODUCT_NOT_DECLARED: 1 },
+      });
       res.status(403).json({
         success: false,
         code: 'TELEMETRY_PRODUCT_NOT_DECLARED',
@@ -263,7 +277,13 @@ router.post('/events', async (req: Request, res: Response): Promise<void> => {
     }
 
     // ---- 4. the ONE normalization entry point (candidate A) ------------
-    const outcome = await telemetryEnvelopeStore.store(derived.binding, body);
+    // 1.2: the attribution gate for correlation.task_ids is built from THIS
+    // request's authenticated actor and runs inside the store before policy.
+    const outcome = await telemetryEnvelopeStore.store(derived.binding, body, {
+      resolveAuthorizedTaskIds: taskAttributionAuthorityService.resolverFor(
+        authReq.authorizationActor ?? actorFromRequest(authReq)),
+    });
+    if (outcome.accepted && !outcome.duplicate) await recordCollectorHealth(derived.binding.connectorId, outcome.record);
     await recordNativeHealth(derived.binding.connectorId, {
       accepted: outcome.accepted && !outcome.duplicate ? 1 : 0,
       duplicates: outcome.accepted && outcome.duplicate ? 1 : 0,
@@ -435,6 +455,10 @@ router.post(
       }
 
       // ---- 4. every record on its own merits ------------------------------
+      // 1.2: one attribution gate for the whole batch, bound to THIS request's
+      // authenticated actor; each record's task_ids are cut by it in the store.
+      const attribution = taskAttributionAuthorityService.resolverFor(
+        authReq.authorizationActor ?? actorFromRequest(authReq));
       const results: Array<Record<string, unknown>> = [];
       let accepted = 0;
       let duplicates = 0;
@@ -485,7 +509,10 @@ router.post(
           continue;
         }
 
-        const outcome = await telemetryEnvelopeStore.store(derived.binding, record);
+        const outcome = await telemetryEnvelopeStore.store(derived.binding, record, {
+          resolveAuthorizedTaskIds: attribution,
+        });
+        if (outcome.accepted && !outcome.duplicate) await recordCollectorHealth(derived.binding.connectorId, outcome.record);
         if (!outcome.accepted) {
           refused += 1;
           majorRejected = majorRejected || outcome.code === 'UNSUPPORTED_SCHEMA_MAJOR';
@@ -562,8 +589,38 @@ router.post(
  * per-read audit are TW5 scope, and this card does not claim any of it exists.
  */
 router.get('/presence', async (req: Request, res: Response): Promise<void> => {
-  await serveProjection(req, res, 'presence', (scope) =>
-    telemetryProjectionService.presence(scope, projectionOptions(req)).then((sources) => ({ sources })));
+  await serveProjection(req, res, 'presence', async (scope) => {
+    const sources = await telemetryProjectionService.presence(scope, projectionOptions(req));
+    // Design v3 section 3.3 item 3: each source row carries its Connector's
+    // adapter health, read from session_adapter_health under the SAME
+    // narrowing — never derived from the envelope groups alone. Only the
+    // STATE is carried here (source, status, reason, last refusal): counters
+    // and check times move on every request, a replayed batch included, and
+    // the presence projection is pinned to move on nothing a replay can do.
+    // The full rows are GET /telemetry/adapter-health.
+    const health = sources.length > 0 ? await telemetryAdapterHealthService.healthForConnectors(scope) : [];
+    const byConnector = new Map(health.map((h) => [h.connectorId, h.adapters.map((adapter) => ({
+      source: adapter.source,
+      status: adapter.status,
+      reasonCode: adapter.reasonCode,
+      lastErrorCode: adapter.lastErrorCode,
+    }))]));
+    return { sources: sources.map((source) => ({ ...source, adapterHealth: byConnector.get(source.connectorId) ?? [] })) };
+  });
+});
+
+/**
+ * `GET /telemetry/adapter-health` (design v3 section 3.3 item 3, TQ4 A): every
+ * ACTIVE registry Connector the caller's narrowing reaches, with its adapter and
+ * collector health and any quota snapshot carrying an error — including a
+ * Connector that has never written an envelope. `services:read`, narrowed like
+ * every read on this router.
+ */
+router.get('/adapter-health', async (req: Request, res: Response): Promise<void> => {
+  await serveProjection(req, res, 'adapter-health', async (scope) => ({
+    observedAt: new Date().toISOString(),
+    connectors: await telemetryAdapterHealthService.healthForConnectors(scope, { limit: numericQuery(req.query.limit) }),
+  }));
 });
 
 /**
@@ -596,7 +653,16 @@ router.get('/sessions', async (req: Request, res: Response): Promise<void> => {
     });
     return;
   }
-  await serveProjection(req, res, 'sessions', (scope) => telemetryProjectionService.sessions(scope, options));
+  await serveProjection(req, res, 'sessions', async (scope) => {
+    const page = await telemetryProjectionService.sessions(scope, options);
+    const linked = await linkedTasksFor(req, scope, page.sessions);
+    return {
+      ...page,
+      sessions: page.sessions.map((session) => ({
+        ...session, linkedTasks: linked.get(telemetrySessionKeyString(session)) ?? [],
+      })),
+    };
+  });
 });
 
 /**
@@ -665,7 +731,11 @@ router.get('/sessions/:sessionRef', async (req: Request, res: Response): Promise
       { ...projectionOptions(req), events: numericQuery(req.query.events) },
     );
     if (!detail) return null;
-    return detail;
+    const linked = await linkedTasksFor(req, scope, [detail.session]);
+    return {
+      ...detail,
+      session: { ...detail.session, linkedTasks: linked.get(telemetrySessionKeyString(detail.session)) ?? [] },
+    };
   });
 });
 
@@ -790,6 +860,50 @@ async function recordNativeHealth(
     lastSourceAt: null,
     clockSkewMs: null,
   }).catch((err) => logCaughtWarning('[Telemetry API] adapter health write failed:', err));
+}
+
+/**
+ * Collector health (design v3 section 3.3, TQ4 A): a NEW stored `kind:
+ * 'health'` record updates its Connector's `collector` row for the record's
+ * product — a refusal with its closed code, anything else as a healthy cycle.
+ * Read from the record AS STORED (Tier 0), never from the request body. A
+ * health write that fails is a warning and never changes the answer.
+ */
+async function recordCollectorHealth(connectorId: string, record: TelemetryTier0Record): Promise<void> {
+  const health = collectorHealthOf({
+    kind: record.kind,
+    outcomeStatus: typeof record.outcome?.status === 'string' ? record.outcome.status : null,
+    errorType: typeof record.outcome?.error_type === 'string' ? record.outcome.error_type : null,
+  });
+  if (!health) return;
+  await telemetryAdapterHealthService.recordCollector({
+    connectorId,
+    product: record.source.product,
+    code: health.code,
+    adapterVersion: record.source.adapter_version ?? TELEMETRY_ENVELOPE_SCHEMA_VERSION,
+  }).catch((err) => logCaughtWarning('[Telemetry API] collector health write failed:', err));
+}
+
+/**
+ * The Task ids each listed session is linked to, for `linkedTasks` (design v3
+ * section 4.3 plane 1 item 5). Two gates: the links are read under the
+ * caller's telemetry narrowing, and the Task ids are then cut to the Tasks the
+ * caller may read — none at all without `tasks:read`.
+ */
+async function linkedTasksFor(
+  req: Request, scope: TelemetryReadScope, sessions: TelemetrySessionKey[],
+): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  if (sessions.length === 0) return out;
+  const authReq = req as AuthRequest;
+  if (!scopesSatisfy(authReq.scopes, 'tasks:read')) return out;
+  const links = await sessionTaskLinkService.linksForSessions(scope, sessions);
+  const all = [...new Set([...links.values()].flat())];
+  const readable = new Set(all.length > 0
+    ? await filterAuthorizedResources(authReq, 'read', all, (id) => ({ type: 'task', id }))
+    : []);
+  for (const [key, taskIds] of links) out.set(key, taskIds.filter((id) => readable.has(id)));
+  return out;
 }
 
 // RH-TW1b slice 1 (card dac2ca71): the OTLP/HTTP receivers and the discovery

@@ -1,5 +1,5 @@
 import { generateTaskPrompt } from '../utils/promptTemplate';
-import { BUILT_IN_WORKFLOW_GUIDANCE } from '../utils/workflowGuidance';
+import { BUILT_IN_WORKFLOW_GUIDANCE, WORKER_INFLOW_SENTENCE } from '../utils/workflowGuidance';
 
 it('includes product workflow guidance in a fresh task Brief without project customizations', () => {
   const brief = generateTaskPrompt({
@@ -9,5 +9,6 @@ it('includes product workflow guidance in a fresh task Brief without project cus
     tags: [],
   } as any);
   expect(brief).toContain(BUILT_IN_WORKFLOW_GUIDANCE);
+  expect(brief).toContain(WORKER_INFLOW_SENTENCE);
   expect(brief).toContain('only when your assignment uses the native lifecycle');
 });

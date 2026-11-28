@@ -1,4 +1,5 @@
 import dns from 'dns/promises';
+import { isIP } from 'net';
 /**
  * Per-source exponential backoff for the password login route.
  *
@@ -131,9 +132,9 @@ export async function refreshTrustedProxyAddresses(): Promise<void> {
     try {
       const records = await dns.lookup(host, { all: true });
       for (const record of records) {
-        found.add(record.address);
+        found.add(canonicalAddress(record.address));
         // Node reports IPv4 peers as ::ffff:x.y.z.w over a dual-stack socket.
-        if (record.family === 4) found.add(`::ffff:${record.address}`);
+        if (record.family === 4) found.add(canonicalAddress(`::ffff:${record.address}`));
       }
     } catch {
       // Keep the previous answer rather than widening or emptying the set.
@@ -145,19 +146,78 @@ export async function refreshTrustedProxyAddresses(): Promise<void> {
   }
 }
 
-export function isTrustedPeer(remoteAddress: string | undefined): boolean {
-  if (!remoteAddress) return false;
-  const pinned = (process.env.TRUSTED_PROXY_IPS || '')
+/**
+ * One spelling per address, so an entry and the address it is compared with
+ * are equal however either was typed: IPv6 is lower-cased and compressed by
+ * the WHATWG URL serializer (not a parser of our own); IPv4 is left as written.
+ */
+export function canonicalAddress(address: string): string {
+  if (isIP(address) !== 6) return address;
+  try {
+    return new URL(`http://[${address}]/`).hostname.slice(1, -1);
+  } catch {
+    return address;
+  }
+}
+
+/**
+ * A comma-separated list of proxy addresses from deployment configuration, in
+ * canonical spelling (compare with `canonicalAddress(peer)`). Null when the
+ * list is empty. An IPv4 entry also stands for its IPv4-mapped IPv6 form,
+ * which is how Node reports an IPv4 peer on a dual-stack listener. An entry
+ * that is not an IP address is dropped and only a count is logged, never the
+ * value; with none left the set is empty, so nothing matches.
+ */
+export function configuredProxyAddresses(raw: string | undefined, variable: string): Set<string> | null {
+  const entries = (raw || '')
     .split(',')
     .map(entry => entry.trim())
     .filter(Boolean);
-  if (pinned.length > 0) return pinned.includes(remoteAddress);
+  if (entries.length === 0) return null;
+  const addresses = new Set<string>();
+  let dropped = 0;
+  for (const entry of entries) {
+    const family = isIP(entry);
+    if (family === 0) {
+      dropped += 1;
+      continue;
+    }
+    addresses.add(canonicalAddress(entry));
+    // Node reports IPv4 peers as ::ffff:x.y.z.w over a dual-stack socket.
+    if (family === 4) addresses.add(canonicalAddress(`::ffff:${entry}`));
+  }
+  if (dropped > 0) {
+    console.error(`[trust proxy] ${variable}: ${dropped} entr${dropped === 1 ? 'y is' : 'ies are'} not an IP address and ${dropped === 1 ? 'was' : 'were'} ignored`);
+  }
+  return addresses;
+}
+
+// TRUSTED_PROXY_IPS is read on every call (it may change under tests); parse it
+// once per distinct value so a bad entry is logged once, not on every request.
+let pinnedProxyCache: { raw: string; addresses: Set<string> | null } | null = null;
+
+function pinnedProxyAddresses(): Set<string> | null {
+  const raw = process.env.TRUSTED_PROXY_IPS || '';
+  if (pinnedProxyCache === null || pinnedProxyCache.raw !== raw) {
+    pinnedProxyCache = { raw, addresses: configuredProxyAddresses(raw, 'TRUSTED_PROXY_IPS') };
+  }
+  return pinnedProxyCache.addresses;
+}
+
+export function isTrustedPeer(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) return false;
+  const canonical = canonicalAddress(remoteAddress);
+  // Precedence for hop 0: an address pin (TRUSTED_PROXY_IPS) wins over the
+  // service name (TRUSTED_PROXY_HOSTS) whenever non-empty, even if all entries
+  // are invalid; the service name in turn replaces the default ranges once resolved.
+  const pinned = pinnedProxyAddresses();
+  if (pinned !== null) return pinned.has(canonical);
   // A named proxy is authoritative once resolved: nothing else is trusted, so a
   // sibling container on the same docker network cannot choose its own key.
   if (proxyHostNames().length > 0) {
     return resolvedProxyAddresses.size === 0
       ? DEFAULT_TRUSTED_PEER.test(remoteAddress)
-      : resolvedProxyAddresses.has(remoteAddress);
+      : resolvedProxyAddresses.has(canonical);
   }
   return DEFAULT_TRUSTED_PEER.test(remoteAddress);
 }
@@ -165,7 +225,10 @@ export function isTrustedPeer(remoteAddress: string | undefined): boolean {
 /** Test seam. */
 export function __setResolvedProxyAddressesForTests(addresses: string[]): void {
   resolvedProxyAddresses.clear();
-  for (const address of addresses) resolvedProxyAddresses.add(address);
+  for (const address of addresses) {
+    resolvedProxyAddresses.add(canonicalAddress(address));
+    if (isIP(address) === 4) resolvedProxyAddresses.add(canonicalAddress(`::ffff:${address}`));
+  }
 }
 
 export function loginClientKey(req: {
@@ -175,7 +238,23 @@ export function loginClientKey(req: {
   const peer = req.socket?.remoteAddress;
   // Direct connection: the socket address is the only unspoofable identifier.
   if (!isTrustedPeer(peer)) return peer || 'unknown';
-  return req.ip || peer || 'unknown';
+  // Behind the proxy `req.ip` comes from X-Forwarded-For. Only an IP address
+  // is ever a source key: under a mis-set `trust proxy` a forwarded value such
+  // as `account:<id>` would otherwise land in the bucket `accountThrottleKey`
+  // owns and push that Account into backoff.
+  if (req.ip && isIP(req.ip)) return req.ip;
+  return peer || 'unknown';
+}
+
+/**
+ * The per-Account bucket a step-up proof is counted in (CLI step-up design
+ * §9.1, slice CS-0). Only a caller already holding that Account's login
+ * session reaches it, so nobody else can push an Account into backoff. The
+ * prefix keeps it apart from every source key, which is a socket address or
+ * `unknown`.
+ */
+export function accountThrottleKey(principalId: string): string {
+  return `account:${principalId}`;
 }
 
 export const loginThrottle = new LoginThrottle();

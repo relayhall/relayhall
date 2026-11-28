@@ -1,3 +1,4 @@
+import { delegableScopes, scopesForRole } from '../utils/identityScopes';
 // PrincipalRoleService.ts — THE ROLE-CHANGE SEAM (owner ruling `60307311`
 // §1.2; lifted for the universal change request, design ratified by owner
 // ruling E325, section 3 `identity.role`; card 9ce0b0b0, train T2 slice S4).
@@ -145,6 +146,14 @@ export class PrincipalRoleService {
     input: { actor: AuditActor; seam: string; metadata?: Record<string, unknown> }): Promise<RoleChangeResult> {
     const updated = await principalService.updatePrincipal(prepared.target.id, { role: prepared.role }, client);
     if (!updated) throw new RoleChangeError(404, 'PRINCIPAL_NOT_FOUND', 'Principal not found', prepared.target.id);
+    // Owner rulings E755, E776: a promotion never widens a live credential of an appointed Main; the scopes
+    // the new role adds are narrowed on every such credential, and on a live OAuth Main transition receipt that new tokens
+    // copy, in this transaction (switch on or off). Loaded lazily: the
+    // executor's module graph reaches the change-request service, which imports this seam.
+    const { authorityEditExecutor } = require('./AuthorityEditExecutor') as typeof import('./AuthorityEditExecutor');
+    const narrowedOnPromotion = await authorityEditExecutor.narrowMainKeysOnPromotion(client, {
+      accountId: updated.id, previousRole: prepared.previousRole, role: updated.role ?? null, actor: input.actor,
+    });
     await auditService.record({
       action: 'principal.role.changed', actor: input.actor,
       resourceType: 'principal', resourceId: updated.id,
@@ -152,8 +161,13 @@ export class PrincipalRoleService {
         targetHandle: updated.handle,
         before: prepared.previousRole,
         after: updated.role,
+        scopeSource: 'account-role',
+        beforeDerivedScopes: delegableScopes(scopesForRole(prepared.previousRole)),
+        afterDerivedScopes: delegableScopes(scopesForRole(updated.role)),
         issuerRole: prepared.issuer.issuerRole,
         seam: input.seam,
+        ...(narrowedOnPromotion.keys.length > 0 ? { narrowedOnPromotion: narrowedOnPromotion.keys.map((entry) => entry.credentialId) } : {}),
+        ...(narrowedOnPromotion.receipts.length > 0 ? { narrowedReceiptsOnPromotion: narrowedOnPromotion.receipts } : {}),
         ...(input.metadata ?? {}),
       },
     }, client);

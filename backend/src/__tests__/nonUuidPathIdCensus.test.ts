@@ -49,13 +49,15 @@ const FAMILIES: Record<string, Family> = {
     'PUT /:id/owner/steward',
     // Card 41e24358: the Project's default Verifier and the picker's candidates.
     'PUT /:id/default-verifier', 'GET /:id/default-verifier/candidates',
+    // Card c3853d59 (E832): the atomic Phase reorder of one Project.
+    'POST /:id/phases/reorder',
   ] },
   personalities: { router: personalities, mount: '/personalities', guarded: { id: 'INVALID_PERSONALITY_ID' }, routes: ['PATCH /:id', 'DELETE /:id'], excluded: ['GET /:id'] },
   identityProviders: { router: identityProviders, mount: '/identity-providers', guarded: { id: 'INVALID_IDENTITY_PROVIDER_ID', linkId: 'INVALID_IDENTITY_LINK_ID', groupId: 'INVALID_GROUP_ID' }, routes: [
     'GET /:id', 'PATCH /:id', 'PUT /:id/scim-client', 'DELETE /:id/scim-client', 'DELETE /:id', 'POST /:id/test-connection',
     'GET /:id/invitations', 'POST /:id/invitations', 'GET /:id/links', 'GET /:id/login-groups', 'POST /:id/login-groups', 'DELETE /:id/login-groups/:groupId', 'DELETE /links/:linkId',
   ] },
-  credentials: { router: credentials, mount: '/credentials', guarded: { id: 'INVALID_CREDENTIAL_ID' }, routes: ['POST /:id/reveal', 'POST /:id/revoke', 'POST /:id/rotate'], excluded: ['PATCH /:id'] },
+  credentials: { router: credentials, mount: '/credentials', guarded: { id: 'INVALID_CREDENTIAL_ID' }, routes: ['POST /:id/reveal', 'POST /:id/revoke', 'POST /:id/rotate'], excluded: ['PATCH /:id', 'POST /:id/cli-handoff-requester'] },
   notificationEndpoints: { router: notificationEndpoints, mount: '/notification-endpoints', guarded: { id: 'INVALID_NOTIFICATION_ENDPOINT_ID' }, routes: ['DELETE /:id'] },
   appearance: { router: appearance, mount: '/appearance', guarded: { id: 'INVALID_APPEARANCE_ASSET_ID' }, routes: ['GET /asset-versions/:id'], excluded: ['POST /versions/:versionNo/revert', 'POST /assets/:kind', 'GET /asset-history/:kind'] },
   services: { router: services, mount: '/services', guarded: { version: 'INVALID_QUERY_VALUE' }, routes: ['GET /:id/descriptor/versions/:version', 'POST /:id/descriptor/versions/:version/retire'], excluded: ['GET /:id', 'PATCH /:id', 'PATCH /:id/owner-plane', 'GET /:id/descriptor', 'PUT /:id/descriptor', 'GET /:id/descriptor/versions', 'POST /:id/retire', 'DELETE /:id'] },

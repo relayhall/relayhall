@@ -37,7 +37,22 @@ what the slice builds:
     read as one sweep carried across passes (its start, its wrap at the end,
     the row a pass out of share did not take, the page that failed), and a
     run's output withheld on its isolation verdict whatever its outcome code,
-    with the person told the verdict either way.
+    with the person told the verdict either way;
+  - a run's usage on the board (telemetry design S-A): no run text in the
+    usage envelope, null (never 0) for a count the harness did not print, the
+    run's Agent (never the connector's token) posting before its revoke, Codex's
+    last running total (never a sum of turns, never the first turn's figure;
+    the S-A fix), and the ring's run id (never the harness's own
+    session id) as the session; and the review follow-up: ASCII-only
+    Retry-After digits in the shared board client, a revoke that no board
+    client failure can skip, the Codex model read as a top-level field and
+    refused unless whole, the Retry-After cap, and the failed end envelope of
+    a run that breaks after it started.
+  - one producer per run (E903 Finding 1, owner answer Q-A = A; telemetry
+    design v3 M-SB-1): every OTEL_ variable and the Claude Code switch (any
+    letter case) cleared from a run's environment, and the Claude Code run's
+    telemetry-off settings override; envelope 1.2: the run's canonical Task
+    id, sent only to a board that advertises acceptedMinor 2.
 
 The source tree is never edited: its bytes are fingerprinted before and after.
 
@@ -62,7 +77,8 @@ RING = 'cli/relayhall_connector_ring.py'
 CONNECTOR = 'cli/relayhall_connector.py'
 PROC = 'cli/relayhall_connector_proc.py'
 SUITES = ['test_connector_ring.py', 'test_connector_secret_census.py', 'test_connector_task.py']
-COPIED = ['cli', 'backend/src/__tests__/connectorRunClaimLive.test.ts']
+COPIED = ['cli', 'backend/src/__tests__/connectorRunClaimLive.test.ts',
+          'backend/src/utils/telemetryEnvelopeValidator.ts', 'backend/src/types/TelemetryEnvelope.ts']
 
 R = 'test_connector_ring.py::'
 C = 'test_connector_secret_census.py::'
@@ -151,6 +167,73 @@ CODEX_FAILED = R + 'test_a_failed_codex_run_that_names_no_mcp_servers_still_with
 CLAUDE_FAILED = R + 'test_a_failed_claude_run_that_names_no_mcp_servers_still_withholds_its_output'
 CLAUDE_FAILED_EXIT = CLAUDE_FAILED + '[exit-3]'
 CLAUDE_FAILED_TIMEOUT = CLAUDE_FAILED + '[timeout]'
+# A run's usage on the board (telemetry design S-A).
+USAGE_CLAUDE = R + 'test_a_claude_run_posts_its_usage_under_its_agent_before_the_report_and_the_revoke'
+USAGE_CODEX = R + 'test_a_codex_run_posts_the_last_cumulative_usage_never_a_sum'
+# The S-A fix (1c9bf639): Codex's turn.completed usage is the thread's running total; the last one is the figure.
+USAGE_CODEX_RECORDED = R + 'test_recorded_cumulative_codex_turns_give_the_last_figure_never_the_sum'
+USAGE_CODEX_MALFORMED = {R + f'test_a_malformed_codex_count_is_absent_never_guessed[{case}]' for case in (
+    '-5', '1.5_0', '12a', ' 5', '', '\\u0665', '1.5_1', '-3', 'True', 'None', 'bad10', 'bad11')}
+USAGE_NULL = R + 'test_a_value_the_harness_did_not_print_is_null_never_zero'
+USAGE_NULL_CLAUDE = USAGE_NULL + '[claude-code]'
+USAGE_NULL_CODEX = USAGE_NULL + '[codex]'
+USAGE_FAILED = R + 'test_a_failed_run_still_posts_its_usage_with_its_outcome'
+USAGE_FAILED_EXIT = USAGE_FAILED + '[exit-3]'
+USAGE_FAILED_TIMEOUT = USAGE_FAILED + '[timeout]'
+USAGE_FAILED_START = USAGE_FAILED + '[start-failed]'
+USAGE_HARNESS_ERROR = R + 'test_a_claude_run_the_harness_marks_as_an_error_posts_an_error_outcome'
+USAGE_403 = R + 'test_a_refused_usage_post_is_not_retried_and_the_report_says_so'
+USAGE_429 = R + 'test_a_rate_limited_usage_post_waits_its_retry_after_once'
+USAGE_429_TAKEN = USAGE_429 + '[then-taken]'
+USAGE_429_TWICE = USAGE_429 + '[twice]'
+USAGE_5XX = R + 'test_a_usage_post_that_meets_a_5xx_is_tried_three_times_with_back_off'
+USAGE_5XX_TAKEN = USAGE_5XX + '[then-taken]'
+USAGE_5XX_THREE = USAGE_5XX + '[three-times]'
+USAGE_NEVER_FAILS = R + 'test_telemetry_that_fails_outright_never_fails_the_run'
+# The review follow-up (Report 4b24bcfd).
+FOLLOW_TEL_DIGIT = R + 'test_a_unicode_digit_retry_after_on_a_telemetry_post_is_no_number'
+FOLLOW_CALL_DIGIT = R + 'test_a_unicode_digit_retry_after_on_an_ordinary_board_call_is_a_status'
+FOLLOW_REVOKE_DIGIT = R + 'test_a_unicode_digit_retry_after_on_the_revoke_is_a_failed_revoke_retried'
+FOLLOW_REVOKE_ANY = R + 'test_any_failure_of_the_board_client_during_the_revoke_is_recorded_and_retried'
+FOLLOW_MODEL_TOP = R + 'test_the_codex_model_is_the_top_level_field_never_text_inside_a_quote'
+FOLLOW_MODEL_NULL = R + 'test_a_codex_model_that_is_not_a_model_id_in_full_is_null'
+FOLLOW_CAP = R + 'test_a_retry_after_above_the_cap_waits_only_the_cap'
+FOLLOW_BROKEN_RUN = R + 'test_a_run_that_breaks_after_it_started_still_posts_a_failed_usage_envelope'
+# Reasoning effort, envelope 1.1 (telemetry second wave, slice S-D1).
+EFFORT_READ = R + 'test_the_codex_effort_is_read_only_where_its_session_line_states_it'
+EFFORT_OLD_BOARD = R + 'test_a_board_that_does_not_advertise_1_1_never_gets_the_field'
+EFFORT_NEW_BOARD = R + 'test_a_codex_run_sends_its_stated_effort_to_a_board_that_advertises_1_1'
+EFFORT_FIT = R + 'test_fit_to_board_removes_only_the_1_1_field_and_only_for_an_older_board'
+EFFORT_NO_EFFORT = R + 'test_a_codex_run_that_states_no_effort_sends_none_even_to_a_1_1_board'
+EFFORT_CLAUDE = R + 'test_a_claude_run_never_sends_an_effort'
+EFFORT_FIRST_LINE = R + 'test_only_the_runs_first_session_line_names_its_effort'
+EFFORT_OLD_BOARDS = {EFFORT_OLD_BOARD + f'[{case}]' for case in ('says-no-minor', 'no-discovery', 'minor-as-text',
+                                                                 'minor-as-bool')}
+EFFORT_READS = {EFFORT_READ + f'[{case}]' for case in ('low', 'xhigh', 'quoted', 'absent', 'unlisted', 'case',
+                                                       'inside-a-quote')}
+# The S-D1 tests that drive a whole run and read its posted usage envelope (asserted present first): they go red
+# with any control that stops the run's usage envelope reaching the board under the run's Agent.
+EFFORT_RUNS = {EFFORT_NEW_BOARD, EFFORT_NO_EFFORT, EFFORT_CLAUDE} | EFFORT_OLD_BOARDS
+USAGE_RUNS = {USAGE_CLAUDE, USAGE_CODEX, USAGE_NULL_CLAUDE, USAGE_NULL_CODEX, USAGE_FAILED_EXIT, USAGE_FAILED_TIMEOUT,
+              USAGE_FAILED_START, USAGE_HARNESS_ERROR, USAGE_403, USAGE_429_TAKEN, USAGE_429_TWICE, USAGE_5XX_TAKEN,
+              USAGE_5XX_THREE, USAGE_NEVER_FAILS}
+# The follow-up tests that drive a whole run (they go red with any control that breaks a run's usage or its end).
+FOLLOW_RUNS = {FOLLOW_TEL_DIGIT, FOLLOW_CALL_DIGIT, FOLLOW_REVOKE_DIGIT, FOLLOW_REVOKE_ANY, FOLLOW_CAP,
+               FOLLOW_BROKEN_RUN}
+FOLLOW_CLEANED = {FOLLOW_TEL_DIGIT, FOLLOW_CALL_DIGIT, FOLLOW_REVOKE_DIGIT, FOLLOW_REVOKE_ANY}
+
+# E903 one producer per run, and envelope 1.2's Task (telemetry design v3, card dac2ca71).
+NO_EXPORT_ENV = {R + 'test_a_run_gets_no_export_variable_from_the_daemons_environment[claude-code]',
+                 R + 'test_a_run_gets_no_export_variable_from_the_daemons_environment[codex]',
+                 R + 'test_a_claude_run_started_from_an_exporting_environment_exports_nothing_itself'}
+EXPORT_OVERRIDE = R + 'test_a_claude_run_passes_a_settings_override_that_turns_its_export_off'
+EXPORT_E2E = R + 'test_a_claude_run_started_from_an_exporting_environment_exports_nothing_itself'
+TASK_NEW_BOARD = R + 'test_a_board_that_advertises_1_2_gets_the_runs_task_on_both_envelopes'
+TASK_BELOW = {R + f'test_a_board_below_1_2_never_gets_the_task[{case}]'
+              for case in ('minor-1', 'says-no-minor', 'no-discovery', 'minor-as-text', 'minor-as-bool')}
+TASK_CANONICAL = R + 'test_the_task_rides_only_a_known_canonical_task_id'
+TASK_FIT = R + 'test_fit_to_board_removes_the_task_for_a_board_below_1_2_and_keeps_the_effort_rule'
+TASK_RUNS = TASK_BELOW | {TASK_NEW_BOARD}
 
 # (name, file, anchor, replacement, the exact set of tests that must fail). Read from the drill's first
 # run against this tree and then held: a control whose red set moves fails the drill.
@@ -174,14 +257,16 @@ CONTROLS = [
      'status, answer = board.call("POST", f"/tasks/{task_id}/claim", {"expectedAssignmentEpoch": "1"})',
      {'test_connector_ring.py::test_an_outcome_after_the_socket_closed_goes_by_telemetry', ALREADY, APPROVAL, CAPACITY, CATCH_UP, CENSUS_CLAUDE, CENSUS_CODEX, CHANGED, CLAIM_REFUSED, CODEX, E2E_CLAUDE, E2E_CODEX, FINISHED_NOTE, IMPLEMENT, LOOP, NONZERO, START_FAILED, TIMEOUT,
       CLAUDE_ONE, CLAUDE_LATER, CODEX_SERVERS, CODEX_UNISOLATED, CUSTODY_REPORT, WAITING, UNVERIFIED, REPORT_FAIL,
-      STOP_REVOKE, BEHIND, CODEX_FAILED, CLAUDE_FAILED_EXIT, CLAUDE_FAILED_TIMEOUT}),
+      STOP_REVOKE, BEHIND, CODEX_FAILED, CLAUDE_FAILED_EXIT, CLAUDE_FAILED_TIMEOUT} | USAGE_RUNS | FOLLOW_RUNS
+     | EFFORT_RUNS | TASK_RUNS | {EXPORT_E2E}),
     ('Claude Code runs without --strict-mcp-config', RING,
      '"--strict-mcp-config", "--mcp-config", str(mcp_file),', '"--mcp-config", str(mcp_file),',
      {E2E_CLAUDE, IMPLEMENT}),
     ('Codex runs without --ignore-user-config', RING,
      'argv = [binary, "exec", "--json", "--ignore-user-config", "--skip-git-repo-check",',
      'argv = [binary, "exec", "--json", "--skip-git-repo-check",',
-     {CODEX, E2E_CODEX}),
+     # The override test asserts the Codex argv beside the Claude one (no --settings, --ignore-user-config).
+     {CODEX, E2E_CODEX, EXPORT_OVERRIDE}),
     ('a Codex build that cannot isolate still runs', RING,
      'if self.harness == "codex" and not self.isolation_probe(binary, env):', 'if False:',
      {CODEX_REFUSED}),
@@ -229,14 +314,16 @@ CONTROLS = [
      '        body["via"] = "warrant"', '        pass',
      {NO_WARRANT, VERIFY_RUN, MINT_BODY}),
     ('the run Agent is not revoked', RING,
-     '        finally:\n            self._revoke(board, pack["credentialId"])',
-     '        finally:\n            None',
+     '            try:\n                self._revoke(board, pack["credentialId"])\n            except Exception:',
+     '            try:\n                None\n            except Exception:',
      {CLAIM_REFUSED, E2E_CLAUDE, E2E_CODEX, IMPLEMENT, NONZERO, REVOKE_RETRY, START_FAILED, TIMEOUT,
       CODEX_UNISOLATED, CUSTODY_REPORT, REPORT_FAIL, STOP_REVOKE, CODEX_FAILED, CLAUDE_FAILED_EXIT,
-      CLAUDE_FAILED_TIMEOUT}),
+      CLAUDE_FAILED_TIMEOUT, USAGE_CLAUDE, USAGE_FAILED_EXIT, USAGE_FAILED_START, USAGE_FAILED_TIMEOUT, USAGE_403,
+      USAGE_5XX_TAKEN, USAGE_5XX_THREE, USAGE_NEVER_FAILS, FOLLOW_BROKEN_RUN, FOLLOW_TEL_DIGIT, FOLLOW_REVOKE_DIGIT,
+      FOLLOW_REVOKE_ANY}),
     ('the run folder is left behind', RING,
      'if folder is not None and not remove_run_folder(folder):', 'if folder is not None and False:',
-     {CENSUS_CLAUDE, CENSUS_CODEX, E2E_CLAUDE, E2E_CODEX, IMPLEMENT, START_FAILED}),
+     {CENSUS_CLAUDE, CENSUS_CODEX, E2E_CLAUDE, E2E_CODEX, IMPLEMENT, START_FAILED} | FOLLOW_CLEANED),
     ('a crashed run\'s folder is left behind', RING,
      '            if isinstance(folder, str) and Path(folder).name.startswith(RUN_PREFIX):\n                remove_run_folder(folder)',
      '            if isinstance(folder, str) and Path(folder).name.startswith(RUN_PREFIX):\n                None',
@@ -297,10 +384,10 @@ CONTROLS = [
     ('a timeout is not named', RING,
      '{"RUN_TIMEOUT": "RUN_TIMEOUT", "RUN_OUTPUT_LIMIT": "RUN_OUTPUT_LIMIT"}',
      '{"RUN_TIMEOUT": "RUN_FAILED", "RUN_OUTPUT_LIMIT": "RUN_OUTPUT_LIMIT"}',
-     {TIMEOUT, TREE, CLAUDE_FAILED_TIMEOUT}),
+     {TIMEOUT, TREE, CLAUDE_FAILED_TIMEOUT, USAGE_FAILED_TIMEOUT}),
     ('a non-zero exit is a clean finish', RING,
      'result.code = None if error.exit_code == 0 else "RUN_EXIT_NONZERO"', 'result.code = None',
-     {NONZERO, CODEX_FAILED, CLAUDE_FAILED_EXIT}),
+     {NONZERO, CODEX_FAILED, CLAUDE_FAILED_EXIT, USAGE_FAILED_EXIT}),
     ('two daemons serve one connector', CONNECTOR,
      '        with collector_module.exclusive(state_dir(rt, name) / ring_module.STATE_DIR / "ring.lock"):',
      '        with contextlib_nullcontext():',
@@ -379,7 +466,11 @@ CONTROLS = [
     ('Codex stderr is not read', RING,
      '    if harness != "codex":\n        return\n    line = _ANSI.sub(b"", line)',
      '    if True:\n        return\n    line = _ANSI.sub(b"", line)',
-     {CODEX_SERVERS, CODEX_UNISOLATED, SESSION_LINE, E2E_CODEX, CENSUS_CODEX, CODEX}),
+     {CODEX_SERVERS, CODEX_UNISOLATED, SESSION_LINE, E2E_CODEX, CENSUS_CODEX, CODEX, USAGE_CODEX,
+      FOLLOW_MODEL_TOP + '[quoted]', FOLLOW_MODEL_TOP + '[escaped-quote]', FOLLOW_MODEL_TOP + '[plain]',
+      FOLLOW_MODEL_NULL + '[over-long]', FOLLOW_MODEL_NULL + '[spaced]', FOLLOW_MODEL_NULL + '[non-ascii]'}
+     # S-D1: the effort and the model come from that same session line, so none is read (the model asserted first).
+     | EFFORT_READS | {EFFORT_FIRST_LINE, EFFORT_NEW_BOARD} | EFFORT_OLD_BOARDS),
     ('the stderr sink is never fed', PROC,
      '                    sink(line[:self.max_line])', '                    pass',
      {STDERR_SINK, E2E_CODEX}),
@@ -432,6 +523,119 @@ CONTROLS = [
      '                self.waiting_offset = offset  # the page that failed is read again next pass',
      '                self.waiting_offset = 0',
      {FAILED_PAGE}),
+    # A run's usage on the board (telemetry design S-A): the six mutants the design names.
+    ('usage: the result text rides in the usage envelope', RING,
+     '        "outcome": {"status": status},\n    }',
+     '        "outcome": {"status": status, "error_type": summary.get("resultText")},\n    }',
+     # EFFORT_NEW_BOARD checks the posted bytes carry no run text (assert_nothing_but_numbers_and_ids).
+     {USAGE_CLAUDE, USAGE_CODEX, USAGE_FAILED_EXIT, USAGE_FAILED_TIMEOUT, USAGE_FAILED_START, USAGE_HARNESS_ERROR,
+      CENSUS_CLAUDE, FOLLOW_BROKEN_RUN, EFFORT_NEW_BOARD, TASK_NEW_BOARD}),
+    ('usage: a count the harness did not print is sent as 0', RING,
+     '                  "cached_write_tokens": usage_count(usage.get("cachedWrite")),',
+     '                  "cached_write_tokens": usage_count(usage.get("cachedWrite")) or 0,',
+     {USAGE_CODEX, USAGE_NULL_CLAUDE, USAGE_NULL_CODEX, FOLLOW_BROKEN_RUN}),
+    ('usage: the usage envelope is posted with the connector token', RING,
+     '            undelivered = self._post_usage(agent_board, usage_envelope(self.harness, run_id, result, self.wall),',
+     '            undelivered = self._post_usage(self._board(), usage_envelope(self.harness, run_id, result, self.wall),',
+     # The connector's own posts land in the stub board's events, which the catch-up and custody tests count.
+     USAGE_RUNS - {USAGE_NEVER_FAILS} | {E2E_CLAUDE, E2E_CODEX, CENSUS_CLAUDE, CENSUS_CODEX, CUSTODY_REPORT, WAITING,
+                                         CATCH_UP, R + 'test_an_outcome_after_the_socket_closed_goes_by_telemetry'}
+     | {FOLLOW_CAP, FOLLOW_TEL_DIGIT} | EFFORT_RUNS | TASK_RUNS),
+    ('usage: the usage envelope is posted after the Agent is revoked', RING,
+     '            undelivered = self._post_usage(agent_board, usage_envelope(self.harness, run_id, result, self.wall),',
+     '            self._revoke(board, pack["credentialId"])\n'
+     '            undelivered = self._post_usage(agent_board, usage_envelope(self.harness, run_id, result, self.wall),',
+     # The revoked Agent can no longer save the Report either, and the Agent is revoked twice.
+     USAGE_RUNS | {E2E_CLAUDE, E2E_CODEX, CENSUS_CLAUDE, CENSUS_CODEX, CODEX_SERVERS, CODEX_UNISOLATED, CUSTODY_REPORT,
+                   CLAUDE_FAILED_EXIT, CLAUDE_FAILED_TIMEOUT, CODEX_FAILED, REVOKE_RETRY, FINISHED_NOTE, START_FAILED,
+                   UNVERIFIED, STOP_REVOKE, IMPLEMENT, REPORT_FAIL, NONZERO, TIMEOUT} | (FOLLOW_RUNS - {FOLLOW_BROKEN_RUN})
+     | EFFORT_RUNS | TASK_RUNS),
+    # The S-A fix (1c9bf639): Codex's turn.completed usage is the thread's RUNNING total, so the run's usage is the
+    # LAST one, whole. Two mutants withdraw it (the fix's independent review): the per-turn sum the fix replaced,
+    # restored line for line (every earlier turn counted again, and an earlier turn filling in a count the last one
+    # printed malformed), and the first turn taken instead of the last.
+    ('usage: Codex running totals are summed over the turns (the sum the S-A fix replaced)', RING,
+     '            summary["usage"] = dict(dict.fromkeys(USAGE_KEYS), **_usage_of(harness, event.get("usage")))',
+     '            totals = summary.setdefault("usage", dict.fromkeys(USAGE_KEYS))\n'
+     '            for key, value in _usage_of(harness, event.get("usage")).items():\n'
+     '                if value is not None:\n'
+     '                    totals[key] = value if totals.get(key) is None else totals[key] + value',
+     {USAGE_CODEX, USAGE_CODEX_RECORDED} | USAGE_CODEX_MALFORMED),
+    ('usage: the first Codex turn\'s running total is taken instead of the last', RING,
+     '            summary["usage"] = dict(dict.fromkeys(USAGE_KEYS), **_usage_of(harness, event.get("usage")))',
+     '            if summary.get("usage") is None:\n'
+     '                summary["usage"] = dict(dict.fromkeys(USAGE_KEYS), **_usage_of(harness, event.get("usage")))',
+     {USAGE_CODEX, USAGE_CODEX_RECORDED} | USAGE_CODEX_MALFORMED),
+    ('usage: the harness\'s own session id is sent', RING,
+     '"correlation": {"session_id": run_id},\n        "kind": "usage", "phase": phase,',
+     '"correlation": {"session_id": run_id, "conversation_id": next(iter(re.findall(\n'
+     '            r\'"session_id": "([0-9a-f-]{36})"\', result.tail.decode("utf-8", "replace"))), None)},\n'
+     '        "kind": "usage", "phase": phase,',
+     # The 1.2 tests read the usage envelope's correlation whole.
+     {USAGE_CLAUDE, USAGE_CODEX, TASK_CANONICAL, TASK_FIT} | TASK_RUNS),
+    # The review follow-up (Report 4b24bcfd): the shared board client, the revoke, the Codex model, the caps.
+    ('review: a Retry-After of Unicode digits reaches int()', RING,
+     'retry_after = int(value) if value.isascii() and value.isdigit() and len(value) <= 6 else None',
+     'retry_after = int(value) if value.isdigit() and len(value) <= 6 else None',
+     {FOLLOW_TEL_DIGIT, FOLLOW_CALL_DIGIT, FOLLOW_REVOKE_DIGIT}),
+    ('review: the revoke catches only RingError', RING,
+     '        except Exception as error:  # noqa: BLE001 - any failure of the board client: recorded, retried every reconcile',
+     '        except RingError as error:  # mutant',
+     {FOLLOW_REVOKE_ANY}),
+    ('review: the Codex model is read inside a quoted value', RING,
+     '_CODEX_FIELD = re.compile(', r"_CODEX_FIELD = re.compile(rb'\S+') or re.compile(",
+     {FOLLOW_MODEL_TOP + '[quoted]', FOLLOW_MODEL_TOP + '[escaped-quote]'}),
+    ('review: an over-long Codex model is cut to 80 characters', RING,
+     '                return value.decode("ascii")', '                return value[:80].decode("ascii")',
+     {FOLLOW_MODEL_NULL + '[over-long]'}),
+    ('review: the Retry-After wait has no cap', RING,
+     'pause(min(TELEMETRY_RETRY_AFTER_MAX, 1 if retry_after is None else retry_after))',
+     'pause(1 if retry_after is None else retry_after)',
+     {FOLLOW_CAP}),
+    ('review: a run that breaks after it started posts no end envelope', RING,
+     '                    if not usage_posted:', '                    if False:',
+     {FOLLOW_BROKEN_RUN}),
+    # Reasoning effort (slice S-D1): an unknown effort kept, a 1.1 field sent with the minor not advertised.
+    ('effort: a value off the fixed list is sent', RING,
+     '    return value if isinstance(value, str) and value in REASONING_EFFORTS else None',
+     '    return value if isinstance(value, str) and value else None',
+     {EFFORT_READ + '[unlisted]', EFFORT_READ + '[case]', EFFORT_FIT}),
+    ('effort: a 1.1 field goes to a board that did not advertise it', RING,
+     '    if accepted_minor >= 1 or not isinstance(model, dict) or "reasoning_effort" not in model:',
+     '    if True:',
+     {EFFORT_OLD_BOARD + '[says-no-minor]', EFFORT_OLD_BOARD + '[no-discovery]', EFFORT_OLD_BOARD + '[minor-as-text]',
+      EFFORT_OLD_BOARD + '[minor-as-bool]', EFFORT_FIT}),
+    ('effort: the board\'s advertised minor is never read', RING,
+     '        self.telemetry_minor = self._accepted_minor()', '        self.telemetry_minor = 0',
+     {EFFORT_NEW_BOARD, TASK_NEW_BOARD}),
+    # E903 Finding 1 (owner answer Q-A = A; telemetry design v3 3.1(3), mutant M-SB-1): one producer per run.
+    ('E903: a run keeps the export variables of the daemon', RING,
+     '    env = {key: value for key, value in env.items() if not exports_telemetry(key)}', '    pass',
+     NO_EXPORT_ENV),
+    ('E903: the Claude Code switch alone reaches a run', RING,
+     '    return name == EXPORT_SWITCH or name.startswith(EXPORT_PREFIX)',
+     '    return name.startswith(EXPORT_PREFIX)',
+     NO_EXPORT_ENV),
+    ('E903: a lower-case export name reaches a run', RING,
+     '    name = str(key).upper()', '    name = str(key)',
+     NO_EXPORT_ENV),
+    ('E903: a Claude Code run gets no telemetry-off override', RING,
+     '                "--settings", str(settings_file),\n', '',
+     {EXPORT_OVERRIDE, EXPORT_E2E}),
+    # Envelope 1.2 (telemetry design v3 4.1): the run's Task, only to a board that advertises it, only canonical.
+    ('1.2: the Task goes to a board below 1.2', RING,
+     '    if accepted_minor >= 2 or not isinstance(correlation, dict) or "task_ids" not in correlation:',
+     '    if True:',
+     # Every run test that reads a 1.0/1.1 board's correlation whole now sees the Task as well.
+     TASK_BELOW | {TASK_FIT, USAGE_CLAUDE, USAGE_CODEX, EFFORT_NEW_BOARD, EFFORT_NO_EFFORT, EFFORT_CLAUDE}),
+    ('1.2: the Task is never sent', RING,
+     '        envelope["correlation"]["task_ids"] = [task]', '        pass',
+     # The label still says 1.2 without the field, so the older-board runs read the wrong label too.
+     TASK_BELOW | {TASK_NEW_BOARD, TASK_CANONICAL, TASK_FIT, USAGE_CLAUDE, EFFORT_NEW_BOARD, EFFORT_NO_EFFORT,
+                   EFFORT_CLAUDE}),
+    ('1.2: a Task id that is not canonical is sent', RING,
+     '    return lowered if CANONICAL_TASK_ID.fullmatch(lowered) else None', '    return lowered or None',
+     {TASK_CANONICAL}),
 ]
 # The two-daemon control needs a null context the copy can name.
 PRELUDE = {CONNECTOR: 'import contextlib\ncontextlib_nullcontext = contextlib.nullcontext\n'}

@@ -151,10 +151,24 @@ def test_grant_add_specific_with_expiry(rest):
     assert data["expiresAt"] == "2030-01-01T00:00:00Z"
 
 
-def test_grant_remove(rest):
+def test_grant_remove(rest, monkeypatch):
+    # CLI step-up design 6.3: the revoke goes through a CLI hand-off (test_cli_handoff.py drives the round).
+    asked = []
+
+    class Session:
+        def perform(self, headers=None):
+            return 200, json.dumps({"success": True, "grant": {"id": GRANT_ID}})
+
+    class Client:
+        def obtain(self, act, method=None, route=None, body=None, no_browser=False):
+            asked.append((act, method, route, body))
+            return Session()
+
+    monkeypatch.setattr(cli, "_handoff_client", lambda: Client())
     out, err, code = run_main(["grant", "remove", GRANT_ID])
     assert code in (None, 0), err
-    assert rest[0][0] == "DELETE" and rest[0][1] == f"/grants/{GRANT_ID}"
+    assert asked == [("grant.revoke", "DELETE", f"/grants/{GRANT_ID}", {})]
+    assert rest == []
 
 
 def test_principal_grants(rest):

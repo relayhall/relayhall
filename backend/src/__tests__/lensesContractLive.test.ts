@@ -403,7 +403,6 @@ const ABSENT = '7d1f3c2a-9b4e-4c5d-8e6f-0a1b2c3d4e5f';
 /** The dashboard family FIX-A narrowed, and the Reports list whose count it carries. */
 const DASHBOARD_FAMILY: Probe[] = [
   { method: 'GET', path: () => '/dashboard/summary' },
-  { method: 'GET', path: () => '/dashboard/activity' },
   { method: 'GET', path: () => '/dashboard/active' },
   { method: 'GET', path: () => '/reports?limit=50' },
 ];

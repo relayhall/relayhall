@@ -9,6 +9,11 @@ vi.mock('../contexts/PluginContext',()=>({usePlugins:()=>state}));
 // Card bedf50cc: the two host panels fetch on their own; their suites measure them.
 vi.mock('../components/plugins/MyPluginsPanel',()=>({MyPluginsPanel:()=><section aria-label="My plugins" />}));
 vi.mock('../components/plugins/PluginAdministrationPanel',()=>({PluginAdministrationPanel:()=><section aria-label="Plugin administration" />}));
+// Card 94e78d19 (slice ADM-S4): the page asks the Administration audience where
+// deployment settings render. Here it is a member below the administrator floor,
+// so they render on this page exactly as before; AdminPluginsS4.test.tsx
+// measures the floor, the redirect and the Administration page.
+vi.mock('../hooks/useAdminAudience',()=>({useAdminAudience:()=>({audience:{role:'user',scopes:['tasks:read'],surfaces:null,canManage:false,pluginAdmin:false,deploymentSettings:true},loading:false,failed:false,reload:()=>{}})}));
 vi.mock('../components/PluginFrame',()=>({PluginFrame:({pluginName,proxyPath}:any)=><div data-testid="settings-frame">{pluginName}:{proxyPath}</div>}));
 beforeEach(()=>{state.plugins=[];state.loading=false;state.error=null;});afterEach(cleanup);
 const show=(url='/settings/plugins')=>render(<MemoryRouter initialEntries={[url]}><PluginSettingsPage /></MemoryRouter>);
@@ -92,9 +97,11 @@ test('an entry without the flag keeps the neutral plugin-level statement and no 
 });
 test('a forged or revoked settings deep link never mounts an iframe',()=>{state.plugins=[plugin([])];show('/settings/plugins?plugin=sample&setting=shared');expect(screen.queryByTestId('settings-frame')).not.toBeInTheDocument();expect(screen.getByRole('status')).toHaveTextContent('not available');});
 test('failed registry does not expose stale settings',()=>{state.plugins=[plugin([{id:'mine',label:'Reading',scope:'personal',path:'/reading'}])];state.error=new Error('offline');show();expect(screen.getByRole('alert')).toHaveTextContent('could not be loaded');expect(screen.queryByRole('button',{name:/Reading/})).not.toBeInTheDocument();});
-// Card bedf50cc (E380): the page carries the host panels beside the plugins' own pages.
-test('renders My plugins and the plugin administration panel beside the registered pages',()=>{
+// Card bedf50cc (E380): the page carries My plugins beside the plugins' own pages.
+// Card 94e78d19 (slice ADM-S4): plugin administration moved to Administration ->
+// Plugins, so Settings carries the personal panel only.
+test('renders My plugins beside the registered pages, and no plugin administration',()=>{
  show();
  expect(screen.getByRole('region',{name:'My plugins'})).toBeInTheDocument();
- expect(screen.getByRole('region',{name:'Plugin administration'})).toBeInTheDocument();
+ expect(screen.queryByRole('region',{name:'Plugin administration'})).not.toBeInTheDocument();
 });

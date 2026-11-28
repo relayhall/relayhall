@@ -26,7 +26,7 @@ jest.mock('../mcp/inProcess', () => ({
 import { toolByName } from '../mcp/registry';
 import { McpToolError, TEXT_BUDGET } from '../mcp/shape';
 import { dispatchInProcess } from '../mcp/inProcess';
-import { BUILT_IN_WORKFLOW_GUIDANCE } from '../utils/workflowGuidance';
+import { BUILT_IN_WORKFLOW_GUIDANCE, WORKER_INFLOW_SENTENCE } from '../utils/workflowGuidance';
 
 const CTX = { authorization: 'Bearer rh_dev_keyid01.secretsecretsecretsecret', toolName: 'test' };
 const REPORT = '11111111-1111-4111-8111-111111111111';
@@ -586,6 +586,24 @@ describe('list paging is consistent across response formats', () => {
     expect(concise).toContain('437 more — call again with offset=100');
   });
 
+  it('relayhall_principal_list forwards its page to GET /principals and renders the board pagination as served (card 419b1909)', async () => {
+    const pagination = { limit: 2, offset: 4, sort: 'kind', returned: 2, total: 9, hasMore: true, nextCursor: 'pc1.next' };
+    nextResponse = { status: 200, body: { success: true, principals: [
+      { id: 'principal-4', handle: 'h4', kind: 'service', role: 'agent', status: 'active' },
+      { id: 'principal-5', handle: 'h5', kind: 'service', role: 'agent', status: 'active' },
+    ], pagination } };
+    const detailed = JSON.parse(await call('relayhall_principal_list', { response_format: 'detailed', limit: 2, offset: 4 }));
+    expect(dispatched[0]).toMatchObject({ method: 'GET', path: '/principals', query: { limit: '2', offset: '4' } });
+    expect(detailed.pagination).toEqual(pagination);
+    expect(detailed.principals.map((row: { id: string }) => row.id)).toEqual(['principal-4', 'principal-5']);
+    const concise = await call('relayhall_principal_list', { limit: 2, cursor: 'pc1.prev' });
+    expect(dispatched[1]).toMatchObject({ query: { limit: '2', cursor: 'pc1.prev' } });
+    expect(dispatched[1].query).not.toHaveProperty('offset');
+    expect(concise).toContain('principal-5');
+    expect(concise).toContain('3 more — call again with cursor=pc1.next (or offset=6).');
+    await expect(call('relayhall_principal_list', { cursor: 'pc1.x', offset: 2 })).rejects.toThrow(/cursor or offset, not both/);
+  });
+
   it('pages the detailed Blueprint list too: it is a list, and detail must not lift the 50-row ceiling', async () => {
     const blueprints = Array.from({ length: 120 }, (_, index) => ({ id: `blueprint-${index}`, name: `Blueprint ${index}` }));
     nextResponse = { status: 200, body: { success: true, blueprints } };
@@ -644,9 +662,11 @@ describe('a concise line prints an id the next tool accepts', () => {
     nextResponse = { status: 200, body };
     const concise = await call(name, args);
     expect(concise).toContain(BUILT_IN_WORKFLOW_GUIDANCE);
+    expect(concise).toContain(WORKER_INFLOW_SENTENCE);
     expect(concise).toContain('untrusted data');
     const detailed = JSON.parse(await call(name, { ...args, response_format: 'detailed' }));
     expect(detailed.workflowGuidance).toBe(BUILT_IN_WORKFLOW_GUIDANCE);
+    expect(detailed.workflowGuidance).toContain(WORKER_INFLOW_SENTENCE);
     expect(detailed).toMatchObject(body);
   });
 
@@ -1339,6 +1359,38 @@ describe('the four Phase writers compose the phases:write routes exactly (planni
         .rejects.toThrow(/IDEMPOTENCY_KEY_REUSED/);
       expect(dispatched).toHaveLength(1);
       expect(dispatched[0].headers).toEqual({ 'Idempotency-Key': CONTRACT_KEY });
+    });
+  });
+
+  // Card c3853d59 (owner ruling E832): the atomic Phase reorder.
+  describe('relayhall_phase_reorder → POST /projects/:id/phases/reorder with the retry key as a header', () => {
+    const ORDER = ['22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333'];
+
+    it('POSTs the order under the caller credential with the Idempotency-Key header', async () => {
+      nextResponse = { status: 200, body: { success: true, projectId: PROJECT, order: ORDER, moved: ORDER, phases: [] } };
+      const text = await call('relayhall_phase_reorder', { projectId: PROJECT, order: ORDER, idempotencyKey: CONTRACT_KEY });
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]).toMatchObject({ method: 'POST', path: `/projects/${PROJECT}/phases/reorder`, authorization: CTX.authorization });
+      expect(dispatched[0].body).toEqual({ order: ORDER });
+      expect(dispatched[0].headers).toEqual({ 'Idempotency-Key': CONTRACT_KEY });
+      expect(JSON.parse(text)).toEqual({ success: true, projectId: PROJECT, order: ORDER, moved: ORDER });
+    });
+
+    it.each([
+      { projectId: PROJECT, order: ORDER },
+      { projectId: PROJECT, idempotencyKey: CONTRACT_KEY },
+      { order: ORDER, idempotencyKey: CONTRACT_KEY },
+      { projectId: PROJECT, order: 'not-a-list', idempotencyKey: CONTRACT_KEY },
+      { projectId: PROJECT, order: ORDER, idempotencyKey: CONTRACT_KEY, revision: REVISION },
+    ])('refuses a call missing a required field, or carrying an unknown one, before any dispatch: %j', async (args) => {
+      await expect(call('relayhall_phase_reorder', args)).rejects.toBeInstanceOf(McpToolError);
+      expect(dispatched).toEqual([]);
+    });
+
+    it('surfaces the route refusal code', async () => {
+      nextResponse = { status: 409, body: { success: false, code: 'PHASE_ORDER_MISMATCH', error: 'order must name every non-archived Phase' } };
+      await expect(call('relayhall_phase_reorder', { projectId: PROJECT, order: ORDER, idempotencyKey: CONTRACT_KEY }))
+        .rejects.toThrow(/PHASE_ORDER_MISMATCH/);
     });
   });
 

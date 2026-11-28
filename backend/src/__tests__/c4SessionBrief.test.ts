@@ -100,7 +100,7 @@ jest.mock('../services/ReportManager', () => ({
 }));
 
 import { compileSessionBrief, SESSION_BRIEF_DOCTRINE, SESSION_BRIEF_CONTENT_SCOPES, sessionBriefContentAdmitted } from '../utils/promptTemplate';
-import { BUILT_IN_WORKFLOW_GUIDANCE } from '../utils/workflowGuidance';
+import { BUILT_IN_WORKFLOW_GUIDANCE, WORKER_INFLOW_SENTENCE } from '../utils/workflowGuidance';
 import type { Principal } from '../services/PrincipalService';
 
 const SKILL_GRANTED = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -461,6 +461,7 @@ describe('the session brief carries every part §2.10 names', () => {
   it('gives a fresh unbound session product guidance without Project or Charter text', async () => {
     const brief = await compileSessionBrief(subject(), { actor: ACTOR });
     expect(brief).toContain(BUILT_IN_WORKFLOW_GUIDANCE);
+    expect(brief).toContain(WORKER_INFLOW_SENTENCE);
     expect(brief).not.toContain('Project Charter');
     expect(brief).not.toContain('Mandatory Completion Sequence');
     expect(brief).toMatch(/Worker:[\s\S]*finite Task[\s\S]*evidence Report[\s\S]*independent review[\s\S]*Verifier/);

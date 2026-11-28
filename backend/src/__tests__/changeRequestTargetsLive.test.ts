@@ -374,12 +374,13 @@ describe('(I) identity targets (slice S4)', () => {
     expect([sideways.status, sideways.json?.code]).toEqual([422, 'EDIT_ONLY_NARROWS']);
   });
 
-  it("I5: the target principal's own Account never decides its role (section 5.5 (c)), root not exempt; another root does", async () => {
+  it("I5: the target principal's own Account never changes its own role: root's case (c) is lifted, and the role act refuses SELF_ROLE_CHANGE_REFUSED with the token unused; another root decides", async () => {
     const oc = await connectorOf(OPERATOR.principalId);
     const record = await fileOk(oc, { targetType: 'identity.role', targetId: ROOT2.principalId, change: { role: 'orchestrator' } });
+    expect(await hubItem(ROOT2, record.id)).toMatchObject({ view: 'decider', selfCases: ['c'] });
     const self = await decide(ROOT2, record.id, 'approve');
-    expect([self.status, self.json?.code, self.json?.cases, await tokenConsumed(self.tokenId)]).toEqual([403, 'SELF_DECISION_REFUSED', ['c'], false]);
-    expect(await hubItem(ROOT2, record.id)).toMatchObject({ decidable: false });
+    expect([self.status, self.json?.code, await tokenConsumed(self.tokenId)]).toEqual([403, 'SELF_ROLE_CHANGE_REFUSED', false]);
+    expect([(await approvalRow(record.id)).status, await roleOf(ROOT2.principalId)]).toEqual(['pending', 'admin']);
     const other = await decide(ROOT, record.id, 'deny', { denialReason: 'not needed' });
     expect([other.status, (await approvalRow(record.id)).status, await roleOf(ROOT2.principalId)]).toEqual([200, 'denied', 'admin']);
   });
@@ -490,7 +491,7 @@ describe('(I) identity targets (slice S4)', () => {
     expect((await auditRows('principal.update', target.principalId)).pop().metadata).not.toHaveProperty('sessionsRevoked');
   });
 
-  it("I10: credential.revoke: an administrator revokes another principal's credential by request; the holder's Account never decides it", async () => {
+  it("I10: credential.revoke: an administrator revokes another principal's credential by request; the holder's root Account decides it as a self-approval", async () => {
     const victim = await connectorOf(OTHER.principalId);
     expect((await call(victim, 'GET', '/principals/me')).status).toBe(200);
     const oc = await connectorOf(OPERATOR.principalId);
@@ -505,12 +506,15 @@ describe('(I) identity targets (slice S4)', () => {
     expect((await call(victim, 'GET', '/principals/me')).status).toBe(401);
     const ledger = (await auditRows('credential.revoke', victim.credentialId)).pop();
     expect(ledger.metadata).toMatchObject({ reason: `change request ${record.id}`, approvalId: record.id, targetType: 'credential.revoke' });
-    // Case (c): a credential under ROOT2's Account is never decided by ROOT2.
+    // Case (c): a credential under ROOT2's Account is decided by ROOT2's root session as a self-approval.
     const rootCred = await connectorOf(ROOT2.principalId);
     const rc = await connectorOf(ROOT.principalId);
     const mine = await fileOk(rc, { targetType: 'credential.revoke', targetId: rootCred.credentialId, change: {} });
     const self = await decide(ROOT2, mine.id, 'approve');
-    expect([self.status, self.json?.code, self.json?.cases, await tokenConsumed(self.tokenId)]).toEqual([403, 'SELF_DECISION_REFUSED', ['c'], false]);
+    expect([self.status, (await approvalRow(mine.id)).decider_standing, await tokenConsumed(self.tokenId)]).toEqual([200, 'root', true]);
+    expect((await call(rootCred, 'GET', '/principals/me')).status).toBe(401);
+    expect(parseJson((await pool.query(`SELECT metadata FROM approval_events WHERE approval_id = $1 AND action = 'approval.approved'`, [mine.id])).rows[0].metadata))
+      .toMatchObject({ selfApproved: true, selfCases: ['c'] });
     expect(await refusedCode(rc, { targetType: 'credential.revoke', targetId: victim.credentialId, change: {} })).toEqual([409, 'ALREADY_HELD']);
   });
 });
@@ -561,13 +565,14 @@ describe('(W) warrant targets (slice S4)', () => {
     expect((await auditRows('warrant.create', warrantId)).pop().metadata).toMatchObject({ approvalId: id, targetType: 'warrant.create', deciderStanding: 'root' });
   });
 
-  it("W2: a warrant on a holder under the decider's Account is never decided by it (section 5.5 (d)); a holder outside the filer's subtree is answered as absent", async () => {
+  it("W2: a warrant on a holder under the decider's root Account is decided by it as a self-approval (section 5.5 (d) lifted); a holder outside the filer's subtree is answered as absent", async () => {
     const rootHolder = await connectorOf(ROOT.principalId);
     const oc = await connectorOf(OPERATOR.principalId);
     const record = await fileOk(oc, { targetType: 'warrant.create', targetId: rootHolder.principalId, change: warrantSpec(rootHolder.principalId, PU) });
     const self = await decide(ROOT, record.id, 'approve');
-    expect([self.status, self.json?.code, self.json?.cases, await tokenConsumed(self.tokenId)]).toEqual([403, 'SELF_DECISION_REFUSED', ['d'], false]);
-    expect((await decide(ROOT2, record.id, 'approve')).status).toBe(200);
+    expect([self.status, (await approvalRow(record.id)).decider_standing, await tokenConsumed(self.tokenId)]).toEqual([200, 'root', true]);
+    expect(parseJson((await pool.query(`SELECT metadata FROM approval_events WHERE approval_id = $1 AND action = 'approval.approved'`, [record.id])).rows[0].metadata))
+      .toMatchObject({ selfApproved: true, selfCases: ['d'] });
     const otherConn = await connectorOf(OTHER.principalId);
     const outside = await refusedCode(WRITER, { targetType: 'warrant.create', targetId: otherConn.principalId, change: warrantSpec(otherConn.principalId, PU) });
     const absent = await refusedCode(WRITER, { targetType: 'warrant.create', targetId: crypto.randomUUID(), change: {} });

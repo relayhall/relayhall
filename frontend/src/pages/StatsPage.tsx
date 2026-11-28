@@ -26,6 +26,7 @@
  */
 import React from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
 import { AlertTriangle, BarChart3 } from 'lucide-react';
 import { CoreSurfacePlaceholder } from '../components/CoreSurfacePlaceholder';
 import { formatDateTime } from '../utils/dateFormat';
@@ -33,11 +34,16 @@ import {
   PRESENCE_LABELS,
   SESSION_STATE_HINTS,
   TELEMETRY_POLL_MS,
+  adapterHealthTone,
+  describeAdapterHealth,
   describeShortSession,
+  fetchPresence,
   fetchStats,
   formatAmount,
   formatCount,
   reporterName,
+  statedEffort,
+  useDocumentVisible,
 } from '../utils/telemetryProjection';
 import '../styles/telemetry-projection.css';
 import './StatsPage.css';
@@ -115,10 +121,13 @@ const EMPTY_STATE = (
 );
 
 export const StatsPage: React.FC = () => {
+  const documentVisible = useDocumentVisible();
+  const pollInterval = documentVisible ? TELEMETRY_POLL_MS : false;
   const statsQuery = useQuery({
     queryKey: ['telemetry-stats'],
     queryFn: () => fetchStats(),
-    refetchInterval: TELEMETRY_POLL_MS,
+    refetchInterval: pollInterval,
+    refetchIntervalInBackground: false,
   });
 
   const stats = statsQuery.data;
@@ -137,6 +146,37 @@ export const StatsPage: React.FC = () => {
   const eventsNote = typeof shortEvents === 'number'
     ? `Includes ${formatCount(shortEvents)} event${shortEvents === 1 ? '' : 's'} from short sessions.`
     : null;
+  // Slice S-D3 (owner rulings E888 Q3 = A, E919 Q-D = A): the one derived figure,
+  // keyed on translation and provider, with any unknown-convention part named.
+  const unknownConvention = stats?.totals.allTokensUnknownConvention;
+  const allTokensNote = 'Each token counted once: GenAI and OpenInference input and output; '
+    + 'other Anthropic rows (Claude Code, connector ring) input, cache read, cache write and output; '
+    + 'OpenAI input and output.'
+    + (typeof unknownConvention === 'number' && unknownConvention > 0
+      ? ` ${formatCount(unknownConvention)} from other sources counted as input and output, convention unknown.`
+      : '');
+  // Only values on the closed list are shown; "not stated" is a share, never a guess.
+  const effortMix = (stats?.effortMix ?? []).filter((row) => row.effort === null || statedEffort(row.effort) !== null);
+  // Telemetry design v3 section 4.3 (plane 4): the adapter health of each
+  // covered Connector, from the same presence read the Sessions page makes
+  // (one cache entry). A failed or pending read leaves the column blank-dashed;
+  // it never blocks the figures.
+  const presenceQuery = useQuery({
+    queryKey: ['telemetry-presence'],
+    queryFn: fetchPresence,
+    refetchInterval: pollInterval,
+    refetchIntervalInBackground: false,
+  });
+  const healthByConnector = new Map((presenceQuery.data?.sources ?? [])
+    .map((source) => [source.connectorId, source.adapterHealth ?? []] as const));
+  // All tokens per provider, summed from the model mix the server already sent.
+  const providerTokens = new Map<string, number>();
+  for (const row of stats?.modelMix ?? []) {
+    if (typeof row.allTokens !== 'number') continue;
+    const provider = row.provider ?? 'Not stated';
+    providerTokens.set(provider, (providerTokens.get(provider) ?? 0) + row.allTokens);
+  }
+  const providerRows = [...providerTokens.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 
   return (
     <div className="stats-page">
@@ -145,6 +185,10 @@ export const StatsPage: React.FC = () => {
           <BarChart3 size={24} aria-hidden="true" /> Stats &amp; Analytics
         </h1>
       </div>
+
+      <p className="telemetry-note">
+        Quotas, budgets and per-account usage are on <Link to="/usage-limits">Usage limits</Link>.
+      </p>
 
       <p className="telemetry-status" aria-live="polite">
         {statsQuery.isPending ? 'Loading reported activity…'
@@ -176,12 +220,26 @@ export const StatsPage: React.FC = () => {
               <Stat label="Requests" value={formatCount(stats.totals.requests)} />
               <Stat label="Input tokens" value={formatCount(stats.totals.inputTokens)} />
               <Stat label="Output tokens" value={formatCount(stats.totals.outputTokens)} />
+              {typeof stats.totals.allTokens === 'number' && (
+                <Stat label="All tokens" value={formatCount(stats.totals.allTokens)} note={allTokensNote} />
+              )}
               <Stat label="Cached read tokens" value={formatCount(stats.totals.cachedReadTokens)} />
               <Stat label="Reasoning tokens" value={formatCount(stats.totals.reasoningTokens)} />
               <Stat label="Tool tokens" value={formatCount(stats.totals.toolTokens)} />
               <Stat label="Errors" value={formatCount(stats.totals.errors)} />
             </dl>
           </section>
+
+          {providerRows.length > 0 && (
+            <section className="telemetry-section" aria-labelledby="telemetry-provider-heading">
+              <h2 id="telemetry-provider-heading">All tokens by provider</h2>
+              <dl className="telemetry-stat-grid">
+                {providerRows.map(([provider, tokens]) => (
+                  <Stat key={provider} label={provider} value={formatCount(tokens)} />
+                ))}
+              </dl>
+            </section>
+          )}
 
           <section className="telemetry-section" aria-labelledby="telemetry-model-heading">
             <h2 id="telemetry-model-heading">Model mix</h2>
@@ -217,6 +275,75 @@ export const StatsPage: React.FC = () => {
               </div>
             )}
           </section>
+
+          {stats.modelMixByHarness !== undefined && (
+            <section className="telemetry-section" aria-labelledby="telemetry-model-harness-heading">
+              <h2 id="telemetry-model-harness-heading">Model mix by harness</h2>
+              {stats.modelMixByHarness.length === 0 ? (
+                <p className="telemetry-inline-status">No reported model calls by harness in this window.</p>
+              ) : (
+                <div className="telemetry-table-scroll">
+                  <table className="telemetry-table">
+                    <caption className="sr-only">Reported model usage by harness, busiest first</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Harness</th>
+                        <th scope="col">Provider</th>
+                        <th scope="col">Model</th>
+                        <th scope="col" className="telemetry-numeric">Events</th>
+                        <th scope="col" className="telemetry-numeric">Input</th>
+                        <th scope="col" className="telemetry-numeric">Output</th>
+                        <th scope="col" className="telemetry-numeric">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {stats.modelMixByHarness.map((row) => (
+                        <tr key={`${row.sourceProduct}:${row.provider ?? '?'}:${row.model ?? '?'}`}>
+                          <td>{row.sourceProduct}</td>
+                          <td>{row.provider ?? '—'}</td>
+                          <td>{row.model ?? '—'}</td>
+                          <td className="telemetry-numeric">{formatCount(row.events)}</td>
+                          <td className="telemetry-numeric">{formatCount(row.inputTokens)}</td>
+                          <td className="telemetry-numeric">{formatCount(row.outputTokens)}</td>
+                          <td className="telemetry-numeric">{formatCount(row.totalTokens)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          )}
+
+          {stats.effortMix !== undefined && (
+            <section className="telemetry-section" aria-labelledby="telemetry-effort-heading">
+              <h2 id="telemetry-effort-heading">Reasoning effort</h2>
+              <div className="telemetry-table-scroll">
+                <table className="telemetry-table">
+                  <caption className="sr-only">Sessions by the reasoning effort their reporter stated</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Effort</th>
+                      <th scope="col" className="telemetry-numeric">Sessions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {effortMix.map((row) => (
+                      <tr key={row.effort ?? 'not-stated'}>
+                        <td>{row.effort === null ? 'Not stated' : statedEffort(row.effort)}</td>
+                        <td className="telemetry-numeric">{formatCount(row.sessions)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p className="telemetry-note">
+                An effort is shown only where the reporter stated it. A session
+                that stated two efforts counts under each; <strong>Not stated</strong>{' '}
+                counts the sessions that stated none.
+              </p>
+            </section>
+          )}
 
           <section className="telemetry-section" aria-labelledby="telemetry-cost-heading">
             <h2 id="telemetry-cost-heading">Cost</h2>
@@ -274,6 +401,7 @@ export const StatsPage: React.FC = () => {
                     <th scope="col">Support</th>
                     <th scope="col">Tier</th>
                     <th scope="col">State</th>
+                    <th scope="col">Health</th>
                     <th scope="col">Last seen</th>
                   </tr>
                 </thead>
@@ -296,6 +424,19 @@ export const StatsPage: React.FC = () => {
                         >
                           {PRESENCE_LABELS[source.state]}
                         </span>
+                      </td>
+                      <td>
+                        {(healthByConnector.get(source.connectorId) ?? []).length === 0 ? '—' : (
+                          <ul className="telemetry-health-list">
+                            {(healthByConnector.get(source.connectorId) ?? []).map((health) => (
+                              <li key={health.source}>
+                                <span className={`telemetry-chip telemetry-chip--${adapterHealthTone(health.status)}`}>
+                                  {describeAdapterHealth(health)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
                       </td>
                       <td><Instant value={source.lastSeenAt} /></td>
                     </tr>

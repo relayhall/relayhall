@@ -27,8 +27,19 @@ import {
   ARM_EVALUATION_MAX_AGE_SECONDS,
   type KnowledgeArmEvaluation,
   type KnowledgeWriteArmEvaluation,
+  type KnowledgeWriteKind,
   type KnowledgeWriteOp,
+  type KnowledgeWriteVia,
 } from './KnowledgeArmEvaluator';
+import {
+  isKnowledgeErasureApplyContext, spendKnowledgeErasureApplyContext, type KnowledgeErasureApplyContext,
+} from './KnowledgeErasureApplyContext';
+
+/** The one target type whose apply context the erasure-order signer admits. */
+const KNOWLEDGE_NOTE_ERASE_ORDER_TARGET = 'knowledge.note_erase';
+/** DD-7 (document door section 10): the document erase target signs the same order token. */
+const KNOWLEDGE_DOCUMENT_ERASE_ORDER_TARGET = 'knowledge.document_erase';
+const KNOWLEDGE_ERASURE_ORDER_TARGETS: readonly string[] = [KNOWLEDGE_NOTE_ERASE_ORDER_TARGET, KNOWLEDGE_DOCUMENT_ERASE_ORDER_TARGET];
 
 /** §5.2: TTL default 30s, max 60s, skew budget ±10s. */
 export const ASSERTION_DEFAULT_TTL_SECONDS = 30;
@@ -149,6 +160,7 @@ export interface KnowledgeAssertionClaims {
   nbf: number;
   exp: number;
   jti: string;
+  adm?: boolean;
 }
 
 const base64url = (value: Buffer | string): string =>
@@ -197,6 +209,8 @@ export interface SignAssertionInput {
   /** The caller's groups, before §5.3 minimization. */
   callerGroupIds: readonly string[];
   ttlSeconds?: number;
+  /** DD-5 (§9.3): set true on document status reads when the caller is an administrator. */
+  adm?: boolean;
 }
 
 /**
@@ -252,6 +266,7 @@ export async function signKnowledgeAssertion(input: SignAssertionInput): Promise
     nbf: now - ASSERTION_SKEW_SECONDS,
     exp: now + ttl,
     jti: crypto.randomBytes(18).toString('base64url'),
+    ...(input.adm === true ? { adm: true } : {}),
   };
 
   // `agt` is DROPPED (round 2): it had no source-side consumer and disclosed
@@ -296,6 +311,12 @@ export const WRITE_ASSERTION_TYP = 'rh-knowledge-write-assertion+jwt';
 
 export interface KnowledgeWriteAssertionClaims extends KnowledgeAssertionClaims {
   op: KnowledgeWriteOp;
+  /** NM D-2 §4.4: present towards a source that declares the D-2 door, and on every document act (DD-5 §3.3). */
+  via?: KnowledgeWriteVia;
+  knd?: KnowledgeWriteKind;
+  dsh?: string;
+  dln?: number;
+  rel?: boolean;
   tsk?: string;
   prj?: string;
 }
@@ -306,6 +327,14 @@ export interface SignWriteAssertionInput {
   issuer: string;
   callerGroupIds: readonly string[];
   ttlSeconds?: number;
+  /** DD-5 (§3.3): 'note' | 'document' (defaults to arms.kind when set). */
+  knd?: KnowledgeWriteKind;
+  /** DD-5 (§3.3): declared 64-hex sha256 on streaming document propose. */
+  dsh?: string;
+  /** DD-5 (§3.3): declared positive integer byte length on streaming document propose. */
+  dln?: number;
+  /** DD-5 (§7.5): true for owner account in a login session with fresh step-up on review-release. */
+  rel?: boolean;
 }
 
 export interface SignedKnowledgeWriteAssertion {
@@ -314,6 +343,8 @@ export interface SignedKnowledgeWriteAssertion {
   jti: string;
   claims: KnowledgeWriteAssertionClaims;
 }
+
+const SHA256_HEX_CLAIM = /^[0-9a-f]{64}$/;
 
 /**
  * Sign one WRITE assertion.
@@ -339,6 +370,20 @@ export async function signKnowledgeWriteAssertion(input: SignWriteAssertionInput
     throw new KnowledgeAssertionError('ASSERTION_ARM_EVALUATION_STALE', 'the write arm evaluation is too old to sign against');
   }
 
+  const effectiveKind = input.knd ?? arms.kind;
+  if (effectiveKind !== undefined && effectiveKind !== 'note' && effectiveKind !== 'document') {
+    throw new KnowledgeAssertionError('ASSERTION_INVALID_KIND', 'write assertion knd must be note or document');
+  }
+  if (input.dsh !== undefined && !SHA256_HEX_CLAIM.test(input.dsh)) {
+    throw new KnowledgeAssertionError('ASSERTION_INVALID_DSH', 'write assertion dsh must be 64 lowercase hex characters');
+  }
+  if (input.dln !== undefined && (!Number.isInteger(input.dln) || input.dln < 1 || input.dln > 16_777_216)) {
+    throw new KnowledgeAssertionError('ASSERTION_INVALID_DLN', 'write assertion dln must be an integer in 1..16777216');
+  }
+  if (input.rel === true && arms.via !== 'session') {
+    throw new KnowledgeAssertionError('ASSERTION_REL_REQUIRES_SESSION', 'write assertion rel=true requires via=session (DD-5 §7.5)');
+  }
+
   const ttl = Math.min(input.ttlSeconds ?? ASSERTION_DEFAULT_TTL_SECONDS, ASSERTION_MAX_TTL_SECONDS);
   const { keys, activeKeyId } = keyset();
   const key = keys.get(activeKeyId) as crypto.KeyObject;
@@ -359,6 +404,14 @@ export async function signKnowledgeWriteAssertion(input: SignWriteAssertionInput
     exp: now + ttl,
     jti: crypto.randomBytes(18).toString('base64url'),
     op: arms.op,
+    // A source without the D-2 door gets the pre-D-2 claim set for notes: no
+    // `via`. A document act always carries it (DD-5 §3.3: the document door
+    // is the RB-11 claim set plus `knd`, and `rel` is bound to `via = session`).
+    ...(arms.d2Door || effectiveKind === 'document' ? { via: arms.via } : {}),
+    ...(effectiveKind !== undefined ? { knd: effectiveKind } : {}),
+    ...(input.dsh !== undefined ? { dsh: input.dsh } : {}),
+    ...(input.dln !== undefined ? { dln: input.dln } : {}),
+    ...(input.rel === true ? { rel: true } : {}),
     // C.3: both or neither — the evaluation carries one object or null.
     ...(arms.taskContext ? { tsk: arms.taskContext.taskId, prj: arms.taskContext.projectId } : {}),
   };
@@ -371,4 +424,123 @@ export async function signKnowledgeWriteAssertion(input: SignWriteAssertionInput
   const signingInput = `${base64url(JSON.stringify(header))}.${base64url(JSON.stringify(claims))}`;
   const signature = crypto.sign(null, Buffer.from(signingInput, 'utf8'), key);
   return { token: `${signingInput}.${signature.toString('base64url')}`, jti: claims.jti, claims };
+}
+
+// ═══════════════ Note erase design v1.4 — the signed ERASURE ORDER ═══════════════
+//
+// Owner rulings E785 Q2 = B (orders are signed now) and E794 (an order lives 7
+// days). A THIRD token type on the same knowledge assertion keyset: header
+// `typ` = `rh-knowledge-erasure-order+jwt`. A relying verifier pins the `typ`
+// per use, so a read or write assertion never passes as an order and an order
+// never passes as an assertion. The key, `kid` and issuer are the assertions'
+// own, so the source verifies all three against one pinned set.
+//
+// ONE PRODUCER. The first statement refuses any call that does not carry the
+// decide-issued apply context of a `knowledge.note_erase` approval (the
+// issuance-predicate pattern of the two signers above). There is no mint
+// endpoint. The emitted `jti` is recorded in the same emitted-jti set, ON THE
+// DECIDE TRANSACTION'S CLIENT (never through the pool), so a rolled-back
+// decide leaves no row; a collision is refused; the row expires with the order.
+//
+// The claims are exactly these, and no other: no subject, no owner identity,
+// no title, no reason, no raw ref. `rid` (the approval id) binds the decision,
+// which the decide writes in the same transaction.
+
+export const ERASURE_ORDER_TYP = 'rh-knowledge-erasure-order+jwt';
+/** E794 (new Question 1 = A): a signed order is valid for 7 days after it is signed. */
+export const ERASURE_ORDER_LIFETIME_SECONDS = 7 * 24 * 60 * 60;
+/** The order's claim set, in the order the token carries it. */
+export const ERASURE_ORDER_CLAIMS = ['iss', 'act', 'aud', 'rid', 'src', 'rsh', 'iat', 'nbf', 'exp', 'jti'] as const;
+
+export interface KnowledgeErasureOrderClaims {
+  iss: string;
+  act: 'relayhall-core';
+  aud: string;
+  rid: string;
+  src: string;
+  rsh: string;
+  iat: number;
+  nbf: number;
+  exp: number;
+  jti: string;
+}
+
+export interface SignedKnowledgeErasureOrder {
+  token: string;
+  kid: string;
+  jti: string;
+  claims: KnowledgeErasureOrderClaims;
+}
+
+export interface SignErasureOrderInput {
+  /** The ONLY way in: the apply context the decide path issued for this approval. */
+  applyContext: KnowledgeErasureApplyContext;
+  /** The deployment identity that issues assertions (the same `iss` the assertions carry). */
+  issuer: string;
+  /** The knowledge source (Service) id: the order's audience and `src`. */
+  sourceId: string;
+  /** The note ref's sha256, 64 lower-case hex. */
+  refSha256: string;
+}
+
+const ORDER_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const ORDER_SHA256 = /^[0-9a-f]{64}$/;
+/** The key id an order header carries: what a relying verifier can pin as a file name and compare as text. */
+export const ERASURE_ORDER_KID = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * Sign one erasure order, inside the decide transaction.
+ *
+ * THE ISSUANCE PREDICATE IS THE FIRST STATEMENT: everything below is
+ * unreachable without an apply context the decide path minted for a
+ * `knowledge.note_erase` approval. The context is spent here, so one decision
+ * signs at most one order.
+ */
+export async function signKnowledgeErasureOrder(input: SignErasureOrderInput): Promise<SignedKnowledgeErasureOrder> {
+  if (!isKnowledgeErasureApplyContext(input.applyContext) || !KNOWLEDGE_ERASURE_ORDER_TARGETS.includes(input.applyContext.targetType)) {
+    throw new KnowledgeAssertionError(
+      'ERASURE_ORDER_WITHOUT_APPLY_CONTEXT',
+      'the erasure-order signer refuses any call not carrying the decide-issued apply context of a knowledge.note_erase or knowledge.document_erase approval',
+    );
+  }
+  const context = input.applyContext;
+  spendKnowledgeErasureApplyContext(context);
+  const sourceId = String(input.sourceId ?? '').toLowerCase();
+  const refSha256 = String(input.refSha256 ?? '');
+  if (typeof input.issuer !== 'string' || input.issuer.length === 0 || !ORDER_UUID.test(sourceId)
+    || !ORDER_SHA256.test(refSha256) || !ORDER_UUID.test(context.approvalId)) {
+    throw new KnowledgeAssertionError('ERASURE_ORDER_INVALID', 'an erasure order names an issuer, a source id, a ref sha256 and its approval id');
+  }
+  // The keyset first: with it unset the decide is refused before anything is written.
+  const { keys, activeKeyId } = keyset();
+  if (!ERASURE_ORDER_KID.test(activeKeyId)) {
+    throw new KnowledgeAssertionError('ERASURE_ORDER_KID_INVALID',
+      'the active knowledge assertion key id is not 1-64 characters of A-Z, a-z, 0-9, dot, underscore or hyphen; no erasure order is signed');
+  }
+  const key = keys.get(activeKeyId) as crypto.KeyObject;
+  const now = Math.floor(Date.now() / 1000);
+  const claims: KnowledgeErasureOrderClaims = {
+    iss: input.issuer,
+    act: 'relayhall-core',
+    aud: sourceId,
+    rid: context.approvalId,
+    src: sourceId,
+    rsh: refSha256,
+    iat: now,
+    nbf: now - ASSERTION_SKEW_SECONDS,
+    exp: now + ERASURE_ORDER_LIFETIME_SECONDS,
+    jti: crypto.randomBytes(18).toString('base64url'),
+  };
+  const header = { alg: 'EdDSA', typ: ERASURE_ORDER_TYP, kid: activeKeyId };
+  const recorded = await context.client.query(
+    `INSERT INTO knowledge_assertion_jti (jti, expires_at, source_id)
+     VALUES ($1, $2, $3) ON CONFLICT (jti) DO NOTHING RETURNING jti`,
+    [claims.jti, new Date(claims.exp * 1000).toISOString(), sourceId],
+  );
+  if (recorded.rows.length !== 1) {
+    throw new KnowledgeAssertionError('ASSERTION_JTI_COLLISION', 'refusing to emit a colliding erasure-order jti');
+  }
+  const signingInput = `${base64url(JSON.stringify(header))}.${base64url(JSON.stringify(claims))}`;
+  const signature = crypto.sign(null, Buffer.from(signingInput, 'utf8'), key);
+  return { token: `${signingInput}.${signature.toString('base64url')}`, kid: activeKeyId, jti: claims.jti, claims };
 }

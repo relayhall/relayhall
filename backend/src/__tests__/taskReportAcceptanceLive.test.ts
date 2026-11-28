@@ -166,9 +166,11 @@ async function makeTask(owner: string, status = 'todo'): Promise<string> {
  * writer produces on demand: a historical row with no canonical author, and a
  * row already carried by a Task. */
 async function insertReport(actorId: string | null, principalId: string | null, taskIds: string[]): Promise<string> {
+  // Migration 206 (amendment E1006, Part 2) stores a no-Project `default` Report as
+  // `private`; `shared` is the label that keeps it open to every signed-in caller.
   const result = await pool.query(
     `INSERT INTO reports (title, content, author, author_actor_id, author_principal_id, visibility, task_ids)
-     VALUES ($1, 'report link body', 'report-link-suite', $2, $3, 'default', $4::uuid[]) RETURNING id`,
+     VALUES ($1, 'report link body', 'report-link-suite', $2, $3, 'shared', $4::uuid[]) RETURNING id`,
     [`report link ${tag()}`, actorId, principalId, taskIds],
   );
   return String(result.rows[0].id);
@@ -560,11 +562,17 @@ test('PG linkage failure rolls back Report and logical mapping together',async()
 
 test('PG session revoked while save waits for Task lock refuses without Report or mapping',async()=>{
  const fresh=await sessionCallerFor('blocked-author',{id:AUTHOR.principalId,handle:AUTHOR.handle});const task=await makeTask(AUTHOR.principalId,'in-progress');const lock=await pool.connect();
- await lock.query('BEGIN');await lock.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE',[task]);
- const answer=keyed(fresh,task,{title:'blocked',content:'blocked'},`blocked-${tag()}`);await new Promise(resolve=>setTimeout(resolve,100));
- await pool.query('UPDATE auth_sessions SET revoked_at=clock_timestamp() WHERE principal_id=$1',[AUTHOR.principalId]);await lock.query('COMMIT');lock.release();
- expect((await answer).status).toBe(403);expect((await pool.query('SELECT count(*)::int n FROM reports WHERE source_task_id=$1',[task])).rows[0].n).toBe(0);
- AUTHOR=await sessionCallerFor('author',{id:AUTHOR.principalId,handle:AUTHOR.handle});
+ await lock.query('BEGIN');await lock.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE',[task]);const pid=(await lock.query('SELECT pg_backend_pid() pid')).rows[0].pid;
+ const answer=keyed(fresh,task,{title:'blocked',content:'blocked'},`blocked-${tag()}`);
+ try{
+  let blocked=false;for(let i=0;i<500;i++){if((await pool.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[pid])).rows.length){blocked=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}
+  expect(blocked).toBe(true);
+  await pool.query('UPDATE auth_sessions SET revoked_at=clock_timestamp() WHERE principal_id=$1',[AUTHOR.principalId]);await lock.query('COMMIT');
+  expect((await answer).status).toBe(403);expect((await pool.query('SELECT count(*)::int n FROM reports WHERE source_task_id=$1',[task])).rows[0].n).toBe(0);
+ }finally{
+  await lock.query('ROLLBACK').catch(()=>{});lock.release();await answer.catch(()=>{});
+  AUTHOR=await sessionCallerFor('author',{id:AUTHOR.principalId,handle:AUTHOR.handle});
+ }
 });
 test('PG save and finish serialize on the same Task lock',async()=>{
  const task=await makeTask(AUTHOR.principalId,'in-progress');const first=await keyed(AUTHOR,task,{title:'racing',content:'before'},`before-${tag()}`);expect(first.status).toBe(201);
@@ -627,7 +635,7 @@ test('PG explicit objects exclusion during actual Task lock wait blocks save and
  const f=await delegatedReportFixture(),key=`original-${tag()}`;const saved=await keyed(f.caller,f.task,{title:'before',content:'before'},key);expect(saved.status).toBe(201);
  const lock=await pool.connect();await lock.query('BEGIN');await lock.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE',[f.task]);const pid=(await lock.query('SELECT pg_backend_pid() pid')).rows[0].pid;
  const pending=keyed(f.caller,f.task,{title:'after',content:'after'},`blocked-${tag()}`);
- let blocked=false;for(let i=0;i<100;i++){if((await pool.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[pid])).rows.length){blocked=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}
+ let blocked=false;for(let i=0;i<500;i++){if((await pool.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[pid])).rows.length){blocked=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}
  expect(blocked).toBe(true);await ownCaps(f.id,[]);await lock.query('COMMIT');lock.release();expect((await pending).status).toBe(403);
  expect((await pool.query('SELECT count(*)::int n FROM reports WHERE source_task_id=$1',[f.task])).rows[0].n).toBe(1);
  expect((await pool.query('SELECT count(*)::int n FROM task_report_operations WHERE task_id=$1',[f.task])).rows[0].n).toBe(1);
@@ -652,7 +660,7 @@ test.each(['objects','credential-scopes','natural-expiry'])('PG exact-key read r
  }
  const lock=await pool.connect();await lock.query('BEGIN');await lock.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE',[f.task]);const pid=(await lock.query('SELECT pg_backend_pid() pid')).rows[0].pid;
  const pending=call(f.caller,'GET',`/tasks/${f.task}/report-operations/${key}?requestHash=${saved.json.operation.requestHash}`);
- let blocked=false;for(let i=0;i<100;i++){if((await pool.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[pid])).rows.length){blocked=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}expect(blocked).toBe(true);
+ let blocked=false;for(let i=0;i<500;i++){if((await pool.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[pid])).rows.length){blocked=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}expect(blocked).toBe(true);
  if(mode==='objects')await ownCaps(f.id,[]);
  if(mode==='credential-scopes')await pool.query("UPDATE principal_credentials SET scopes='[\"tasks:write\"]'::jsonb WHERE id=$1",[f.issued.credentialId]);
  if(mode==='natural-expiry')await new Promise(resolve=>setTimeout(resolve,1000));
@@ -672,7 +680,7 @@ test.each(['objects','credential-scopes','credential-revoked'])('NEW mapped Task
  const before=await snapshot(),lock=await pool.connect();await lock.query('BEGIN');await lock.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE',[f.task]);const pid=(await lock.query('SELECT pg_backend_pid() pid')).rows[0].pid;
  const pending=call(f.caller,'POST',`/tasks/${f.task}/finish`,{reportId:saved.json.report.id,handover:'current mapped output handoff'});
  try{
-  let blocked=false;for(let i=0;i<100;i++){if((await pool.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[pid])).rows.length){blocked=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}expect(blocked).toBe(true);
+  let blocked=false;for(let i=0;i<500;i++){if((await pool.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[pid])).rows.length){blocked=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}expect(blocked).toBe(true);
   if(mode==='objects')await ownCaps(f.id,[{resourceType:'task',selectorForm:'exact',selectorIds:[f.task],verbs:['read']}]);
   if(mode==='credential-scopes')await pool.query("UPDATE principal_credentials SET scopes='[\"tasks:read\"]'::jsonb WHERE id=$1",[f.issued.credentialId]);
   if(mode==='credential-revoked')await pool.query('UPDATE principal_credentials SET revoked_at=clock_timestamp() WHERE id=$1',[f.issued.credentialId]);
@@ -752,7 +760,7 @@ test.each([['save','expires_at'],['save','grace_until'],['finish','expires_at'],
  const snapshot=async()=>({task:(await pool.query('SELECT * FROM tasks WHERE id=$1',[f.task])).rows,report:(await pool.query('SELECT * FROM reports WHERE source_task_id=$1 ORDER BY id',[f.task])).rows,operations:(await pool.query('SELECT * FROM task_report_operations WHERE task_id=$1 ORDER BY operation_key',[f.task])).rows,stream:(await pool.query('SELECT * FROM task_stream_entries WHERE task_id=$1 ORDER BY stream_offset',[f.task])).rows,references:(await pool.query('SELECT * FROM task_references WHERE task_id=$1 ORDER BY id',[f.task])).rows});
  const before=await snapshot(),lock=await pool.connect();await lock.query('BEGIN');await lock.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE',[f.task]);const pid=(await lock.query('SELECT pg_backend_pid() pid')).rows[0].pid;
  const pending=action==='save'?keyed(f.caller,f.task,{title:'later output',content:'later'},`agent-blocked-${tag()}`):call(f.caller,'POST',`/tasks/${f.task}/finish`,{reportId:first.json.report.id,handover:'Agent handoff'});
- try{let blocked=false;for(let i=0;i<100;i++){if((await pool.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[pid])).rowCount){blocked=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}expect(blocked).toBe(true);
+ try{let blocked=false;for(let i=0;i<500;i++){if((await pool.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[pid])).rowCount){blocked=true;break;}await new Promise(resolve=>setTimeout(resolve,20));}expect(blocked).toBe(true);
   await pool.query(`UPDATE principal_credentials SET ${column}=clock_timestamp()+interval '150 milliseconds' WHERE id=$1`,[cred]);await new Promise(resolve=>setTimeout(resolve,200));
   await lock.query('COMMIT');expect((await pending).status).toBe(403);expect(await snapshot()).toEqual(before);
  }finally{await lock.query('ROLLBACK');lock.release();await pending;}

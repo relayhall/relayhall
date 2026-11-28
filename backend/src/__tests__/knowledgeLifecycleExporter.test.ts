@@ -54,7 +54,7 @@ test('inactive and absent references disappear from policy, not the complete ros
  r.accounts.push({...r.accounts[0],id:peer,status:'disabled'});
  p=createLifecyclePayload(c,r,2,115);expect(p.accounts[1].active).toBe(false);expect(p.projects[0].grants).toHaveLength(1);
  r.accounts[1].status='active';expect(createLifecyclePayload(c,r,3,130).personal_consents).toHaveLength(1);
- r.projects[0].status='archived';expect(createLifecyclePayload(c,r,4,145).projects[0].grants).toEqual([]);
+ r.projects[0].status='archived';const archived=createLifecyclePayload(c,r,4,145);expect(archived.projects[0].active).toBe(true);expect(archived.projects[0].grants).toEqual([{subject_type:'user',subject_id:account,operation:'read',consent_ref:'grant-1'}]);
 });
 test('combined dynamic roster overflow refuses the whole snapshot',()=>{
  const c=dynamic(),r=rows();
@@ -106,8 +106,80 @@ describe('shared_writers (card 549cc51f)', () => {
   r.sharedWriters.push('99999999-9999-4999-8999-999999999999');
   expect(()=>createLifecyclePayload(c,r,2,115)).toThrow('LIFECYCLE_EXPORT_REFUSED');
  });
- test('the schema version is unchanged: the element is additive under schema_version 1',()=>{
-  expect(createLifecyclePayload(config(),{...rows(),sharedWriters:[account]},1,100).schema_version).toBe(1);
+ test('the schema version is 2 with group_spaces emitted and filtered to active exported human accounts',()=>{
+  const basePayload = createLifecyclePayload(config(),{...rows(),sharedWriters:[account]},1,100);
+  expect(basePayload.schema_version).toBe(2);
+  expect(basePayload.group_spaces).toEqual([]);
+
+  const groupA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const groupInactive = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const c = dynamic();
+  const r: LifecycleRows = {
+   ...rows(),
+   accounts: [
+    ...rows().accounts,
+    { ...rows().accounts[0], id: peer, handle: 'peer', display_name: 'Peer', status: 'active' },
+    { ...rows().accounts[0], id: outsider, handle: 'disabled', display_name: 'Disabled', status: 'disabled' },
+   ],
+   groupSpaces: [
+    {
+     id: groupA,
+     label: 'Engineering',
+     active: true,
+     grants: [
+      { subject_type: 'user', subject_id: account, operation: 'read', consent_ref: `group-member:${groupA}` },
+      { subject_type: 'user', subject_id: account, operation: 'write', consent_ref: `group-steward:${groupA}` },
+      { subject_type: 'user', subject_id: peer, operation: 'read', consent_ref: `group-member:${groupA}` },
+      { subject_type: 'user', subject_id: peer, operation: 'write', consent_ref: `group-writer:${groupA}` },
+      { subject_type: 'user', subject_id: outsider, operation: 'read', consent_ref: `group-member:${groupA}` },
+      { subject_type: 'group', subject_id: groupA, operation: 'read', consent_ref: 'ignored-group-subject' },
+     ],
+    },
+    {
+     id: groupInactive,
+     label: 'Inactive Group',
+     active: false,
+     grants: [
+      { subject_type: 'user', subject_id: account, operation: 'read', consent_ref: `group-member:${groupInactive}` },
+     ],
+    },
+   ],
+  };
+  const withGroups = createLifecyclePayload(c, r, 2, 115);
+  expect(withGroups.schema_version).toBe(2);
+  expect(withGroups.group_spaces).toEqual([
+   {
+    id: groupA,
+    label: 'Engineering',
+    active: true,
+    grants: [
+     { subject_type: 'user', subject_id: account, operation: 'read', consent_ref: `group-member:${groupA}` },
+     { subject_type: 'user', subject_id: account, operation: 'write', consent_ref: `group-steward:${groupA}` },
+     { subject_type: 'user', subject_id: peer, operation: 'read', consent_ref: `group-member:${groupA}` },
+     { subject_type: 'user', subject_id: peer, operation: 'write', consent_ref: `group-writer:${groupA}` },
+    ],
+   },
+   {
+    id: groupInactive,
+    label: 'Inactive Group',
+    active: false,
+    grants: [],
+   },
+  ]);
+
+  // Combined 10,000 entity cap includes group_spaces
+  const capRows: LifecycleRows = {
+   ...rows(),
+   accounts: Array.from({ length: 9999 }, (_, i) => ({
+    ...rows().accounts[0],
+    id: '55555555-5555-4555-8555-' + String(i).padStart(12, '0'),
+   })),
+   groupSpaces: [
+    { id: groupA, label: 'G1', active: true, grants: [] },
+    { id: groupInactive, label: 'G2', active: true, grants: [] },
+   ],
+  };
+  expect(() => createLifecyclePayload(c, capRows, 3, 130)).toThrow('LIFECYCLE_EXPORT_REFUSED');
  });
 });
 

@@ -17,6 +17,7 @@
  */
 import crypto from 'crypto';
 import {
+  TELEMETRY_CORRELATION_MAX_TASK_IDS,
   TELEMETRY_ENVELOPE_ACCEPTED_MAJORS,
   TELEMETRY_ENVELOPE_KINDS,
   TELEMETRY_ENVELOPE_MAX_BYTES,
@@ -25,6 +26,7 @@ import {
   TELEMETRY_INGESTIBLE_COST_BASES,
   TELEMETRY_MODEL_OPERATIONS,
   TELEMETRY_OUTCOME_STATUSES,
+  TELEMETRY_REASONING_EFFORTS,
   TELEMETRY_SOURCE_MECHANISMS,
   TELEMETRY_SUPPORT_LEVELS,
   type TelemetryEnvelope,
@@ -155,13 +157,26 @@ const SOURCE_FIELDS = new Set([
   'mechanism', 'support_level', 'last_verified', 'raw_ref',
 ]);
 const IDENTITY_FIELDS = new Set(['tenant_id', 'user_id', 'project_id', 'workspace_id']);
+/**
+ * `task_ids` and `parent_session_id` are the 1.2 additions (telemetry design v3
+ * section 4.1, E961); accepted under any 1.x, as 1.1's `reasoning_effort` is.
+ */
 const CORRELATION_FIELDS = new Set([
   'trace_id', 'span_id', 'parent_span_id', 'conversation_id',
   'session_id', 'attempt_id', 'request_id', 'tool_call_id',
+  'task_ids', 'parent_session_id',
 ]);
+/** The one correlation field that is a list rather than a string. */
+const CORRELATION_LIST_FIELDS: ReadonlySet<string> = new Set(['task_ids']);
+/**
+ * A Task id as 1.2 accepts it: a CANONICAL lower-case UUID and nothing else, so
+ * no prose and no case variant can ride the list.
+ */
+export const CANONICAL_TASK_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** W3C trace-context fields, which are hex by specification. */
 const TRACE_FIELDS: ReadonlySet<string> = new Set(['trace_id', 'span_id', 'parent_span_id']);
-const MODEL_FIELDS = new Set(['provider', 'requested', 'resolved', 'operation']);
+/** `reasoning_effort` is the 1.1 addition (slice S-D1); accepted under any 1.x. */
+const MODEL_FIELDS = new Set(['provider', 'requested', 'resolved', 'operation', 'reasoning_effort']);
 const USAGE_FIELDS = new Set([
   'input_tokens', 'output_tokens', 'cached_read_tokens', 'cached_write_tokens',
   'reasoning_tokens', 'tool_tokens', 'requests', 'cost',
@@ -185,7 +200,7 @@ export const TELEMETRY_ACCEPTED_OUTCOME_FIELDS: readonly string[] =
  * one place, exactly what is not honoured.
  */
 export const TELEMETRY_REFUSED_OUTCOME_FIELDS: Readonly<Record<string, string>> = {
-  error_fingerprint: 'outcome.error_fingerprint is not stored at TW1a: the error fingerprint is a DECLARED NARROWING of design 7d5c0cdc §6.1 (owner ruling 2026-09-03), because no fingerprint derived from reporter-chosen input can satisfy "containing no message-derived bytes". It returns in TW2 with a trusted first-party capture path.',
+  error_fingerprint: 'outcome.error_fingerprint is not stored at TW1a: the error fingerprint is a DECLARED NARROWING of design 7d5c0cdc §6.1 (owner ruling 2026-09-03), because no fingerprint derived from reporter-chosen input can satisfy "containing no message-derived bytes". Under owner ruling TEL-A1 (E943 Q4 Option A), it is permanently withdrawn on the board.',
   error_frames: 'outcome.error_frames is not accepted at TW1a: it existed only to let the receiver compute a fingerprint, and that mechanism is withdrawn (see outcome.error_fingerprint).',
 };
 
@@ -217,7 +232,8 @@ export const TELEMETRY_REPORTER_STRING_FIELDS: readonly string[] = [
   'correlation.trace_id', 'correlation.span_id', 'correlation.parent_span_id',
   'correlation.conversation_id', 'correlation.session_id', 'correlation.attempt_id',
   'correlation.request_id', 'correlation.tool_call_id',
-  'model.provider', 'model.requested', 'model.resolved', 'model.operation',
+  'correlation.task_ids', 'correlation.parent_session_id',
+  'model.provider', 'model.requested', 'model.resolved', 'model.operation', 'model.reasoning_effort',
   'usage.cost.amount', 'usage.cost.currency', 'usage.cost.basis',
   'outcome.status', 'outcome.error_type', 'outcome.error_fingerprint', 'outcome.error_frames',
   'outcome.finish_reasons',
@@ -425,9 +441,24 @@ export function validateTelemetryEnvelope(
     const closed = checkClosedObject(input.correlation, CORRELATION_FIELDS, 'correlation');
     if (closed) return closed;
     for (const field of CORRELATION_FIELDS) {
+      if (CORRELATION_LIST_FIELDS.has(field)) continue;
       const re = TRACE_FIELDS.has(field) ? TRACE_ID_RE : CORRELATION_ID_RE;
       const err = checkString((input.correlation as Record<string, unknown>)[field], `correlation.${field}`, re, false);
       if (err) return err;
+    }
+    // 1.2: a bounded list of canonical Task UUIDs. A CLAIM, never authority:
+    // the store keeps only the ids the attribution gate admits for the writer.
+    const taskIds = (input.correlation as Record<string, unknown>).task_ids;
+    if (taskIds !== undefined && taskIds !== null) {
+      if (!Array.isArray(taskIds) || taskIds.length > TELEMETRY_CORRELATION_MAX_TASK_IDS) {
+        return fail('INVALID_ENVELOPE', 'correlation.task_ids',
+          `correlation.task_ids must be an array of at most ${TELEMETRY_CORRELATION_MAX_TASK_IDS} Task ids`);
+      }
+      for (const id of taskIds) {
+        if (typeof id !== 'string' || !CANONICAL_TASK_ID_RE.test(id)) {
+          return fail('INVALID_ENVELOPE', 'correlation.task_ids[]', 'each correlation.task_ids entry must be a canonical lower-case UUID');
+        }
+      }
     }
   }
 
@@ -442,6 +473,10 @@ export function validateTelemetryEnvelope(
     }
     const opErr = checkEnum(model.operation, 'model.operation', TELEMETRY_MODEL_OPERATIONS);
     if (opErr) return opErr;
+    // 1.1: a closed list. A value outside it refuses the whole envelope, so
+    // nothing of it is stored; a free word here would be a free-text channel.
+    const effortErr = checkEnum(model.reasoning_effort, 'model.reasoning_effort', TELEMETRY_REASONING_EFFORTS);
+    if (effortErr) return effortErr;
   }
 
   // ---- usage -------------------------------------------------------------

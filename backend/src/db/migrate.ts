@@ -12,12 +12,16 @@
 //   - Only files in neither manifest are executed.
 import { readFileSync, readdirSync, existsSync } from 'fs';
 import path from 'path';
+import type { PoolClient } from 'pg';
 import { pool } from './connection';
 import { logCaughtFailure, logCaughtWarning } from '../utils/secretSafeLog';
 
 const MIGRATIONS_DIR = path.join(__dirname, '../migrations');
 const BASELINE_MANIFEST = path.join(MIGRATIONS_DIR, 'BASELINE');
 const RETIRED_MANIFEST = path.join(MIGRATIONS_DIR, 'RETIRED');
+
+/** Session-level PostgreSQL advisory lock key serializing concurrent migration runs. */
+export const MIGRATIONS_ADVISORY_LOCK_KEY = 'relayhall.schema_migrations';
 
 /** Tables that must exist on any correctly initialised RelayHall database. */
 const CRITICAL_TABLES = ['schema_migrations', 'tasks', 'sessions', 'task_timeline_events'];
@@ -26,6 +30,19 @@ interface MigrationRecord {
   id: number;
   name: string;
   executed_at: Date;
+}
+
+export interface MigrationQueryable {
+  query<R = any>(text: string, params?: unknown[]): Promise<{ rows: R[] }>;
+}
+
+export interface MigrationPoolLike extends MigrationQueryable {
+  connect(): Promise<PoolClient>;
+  end(): Promise<void>;
+}
+
+export interface AdvisoryLockPoolLike {
+  connect(): Promise<PoolClient>;
 }
 
 /** Read a migration manifest: one filename per line, '#' comments allowed. */
@@ -100,8 +117,8 @@ CREATE INDEX IF NOT EXISTS idx_task_execution_leases_expiry
   return '';
 }
 
-async function ensureMigrationsTable(): Promise<void> {
-  await pool.query(`
+async function ensureMigrationsTable(db: MigrationQueryable): Promise<void> {
+  await db.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       id SERIAL PRIMARY KEY,
       name VARCHAR(255) NOT NULL UNIQUE,
@@ -109,27 +126,27 @@ async function ensureMigrationsTable(): Promise<void> {
     )
   `);
   // Pre-baseline prod tables were created without UNIQUE(name); ON CONFLICT needs the arbiter index
-  await pool.query(
+  await db.query(
     `CREATE UNIQUE INDEX IF NOT EXISTS schema_migrations_name_key ON schema_migrations (name)`
   );
 }
 
-async function getExecutedMigrations(): Promise<string[]> {
-  const result = await pool.query<MigrationRecord>(
+async function getExecutedMigrations(db: MigrationQueryable): Promise<string[]> {
+  const result = await db.query<MigrationRecord>(
     'SELECT name FROM schema_migrations ORDER BY id'
   );
   return result.rows.map(r => r.name);
 }
 
-async function recordMigration(name: string): Promise<void> {
-  await pool.query(
+async function recordMigration(db: MigrationQueryable, name: string): Promise<void> {
+  await db.query(
     'INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT (name) DO NOTHING',
     [name]
   );
 }
 
-async function tableExists(name: string): Promise<boolean> {
-  const result = await pool.query(
+async function tableExists(db: MigrationQueryable, name: string): Promise<boolean> {
+  const result = await db.query(
     'SELECT to_regclass($1) IS NOT NULL AS exists',
     [`public.${name}`]
   );
@@ -137,96 +154,176 @@ async function tableExists(name: string): Promise<boolean> {
 }
 
 /**
- * Core migration logic. Does NOT close the pool — safe to call from server startup.
- * @param closePoolWhenDone Pass true when running as a standalone CLI script.
+ * Execute `fn` only if this pod acquires a non-blocking transaction-scoped
+ * PostgreSQL advisory lock (`pg_try_advisory_xact_lock`). Prevents duplicate
+ * concurrent runs of periodic sweepers across multi-replica pods.
  */
-export async function runMigrations(closePoolWhenDone = false): Promise<void> {
+export async function withPgAdvisoryLock<T>(
+  lockName: string,
+  fn: (client: PoolClient) => Promise<T>,
+  targetPool: AdvisoryLockPoolLike = pool,
+): Promise<{ acquired: true; result: T } | { acquired: false }> {
+  const client = await targetPool.connect();
+  let inTx = false;
+  let releaseWithError = false;
+  try {
+    await client.query('BEGIN');
+    inTx = true;
+    const lockRes = await client.query<{ acquired: boolean }>(
+      'SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired',
+      [lockName],
+    );
+    if (lockRes.rows[0]?.acquired !== true) {
+      await client.query('ROLLBACK');
+      inTx = false;
+      return { acquired: false };
+    }
+    const result = await fn(client);
+    await client.query('COMMIT');
+    inTx = false;
+    return { acquired: true, result };
+  } catch (err) {
+    if (inTx) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        releaseWithError = true;
+      }
+    }
+    throw err;
+  } finally {
+    client.release(releaseWithError);
+  }
+}
+
+/**
+ * Core migration logic, serialized across concurrent runners/pods via a session
+ * PostgreSQL advisory lock (`pg_advisory_lock(hashtextextended('relayhall.schema_migrations', 0))`).
+ * Does NOT close the pool unless `closePoolWhenDone` is true.
+ */
+export async function runMigrations(
+  closePoolWhenDone = false,
+  targetPool: MigrationPoolLike = pool as unknown as MigrationPoolLike,
+): Promise<void> {
   console.log('🔄 Starting database migrations...\n');
 
   try {
-    await ensureMigrationsTable();
-    const executed = await getExecutedMigrations();
-    const baseline = readBaselineManifest();
-    const retired = readRetiredManifest();
-    const files = listMigrationFiles();
-
-    // Immutable history is part of the contract: every manifest entry must
-    // still exist byte-for-byte on disk.
-    const baselineMissingOnDisk = baseline.filter(b => !files.includes(b));
-    if (baselineMissingOnDisk.length > 0) {
-      throw new Error(
-        'BASELINE manifest entries have no immutable migration file on disk: ' +
-        baselineMissingOnDisk.join(', ')
+    const lockClient = await targetPool.connect();
+    let locked = false;
+    let releaseWithError = false;
+    try {
+      await lockClient.query('SET statement_timeout = 0');
+      await lockClient.query("SET lock_timeout = '30s'");
+      await lockClient.query(
+        'SELECT pg_advisory_lock(hashtextextended($1, 0))',
+        [MIGRATIONS_ADVISORY_LOCK_KEY],
       );
-    }
+      locked = true;
 
-    const retiredMissingOnDisk = retired.filter(name => !files.includes(name));
-    if (retiredMissingOnDisk.length > 0) {
-      throw new Error(
-        'RETIRED manifest entries have no immutable migration file on disk: ' +
-        retiredMissingOnDisk.join(', ')
-      );
-    }
+      await ensureMigrationsTable(lockClient);
+      const executed = await getExecutedMigrations(lockClient);
+      const baseline = readBaselineManifest();
+      const retired = readRetiredManifest();
+      const files = listMigrationFiles();
 
-    const manifestOverlap = baseline.filter(name => retired.includes(name));
-    if (manifestOverlap.length > 0) {
-      throw new Error(`Migration manifest overlap: ${manifestOverlap.join(', ')}`);
-    }
-
-    // ── Phase 1: stamp inert migrations ───────────────────────────────────
-    // BASELINE is already reflected by init.sql or historical production
-    // state. RETIRED is superseded by a later forward migration. Both remain
-    // immutable and are recorded WITHOUT execution.
-    const toStamp = [...baseline, ...retired].filter(name => !executed.includes(name));
-    if (toStamp.length > 0) {
-      // Refuse to stamp into a database that never got the base schema —
-      // stamping there would silently produce an empty-but-"migrated" DB.
-      if (!(await tableExists('tasks'))) {
+      // Immutable history is part of the contract: every manifest entry must
+      // still exist byte-for-byte on disk.
+      const baselineMissingOnDisk = baseline.filter(b => !files.includes(b));
+      if (baselineMissingOnDisk.length > 0) {
         throw new Error(
-          'Baseline stamping refused: table "tasks" does not exist. ' +
-          'This database has not been initialized — apply database/init.sql first, ' +
-          'then re-run migrations.'
+          'BASELINE manifest entries have no immutable migration file on disk: ' +
+          baselineMissingOnDisk.join(', ')
         );
       }
-      console.log(`🏷️  Stamping ${toStamp.length} inert migration(s) as applied (not executed):`);
-      for (const name of toStamp) {
-        await recordMigration(name);
-        console.log(`   🏷️  ${name}`);
-      }
-      console.log('');
-    }
 
-    // ── Phase 2: execute active forward migrations ────────────────────────
-    let migratedCount = 0;
-    for (const file of files) {
-      if (baseline.includes(file) || retired.includes(file)) continue; // stamped above
-      if (executed.includes(file)) {
-        console.log(`⏭️  Skipping (already executed): ${file}`);
-        continue;
+      const retiredMissingOnDisk = retired.filter(name => !files.includes(name));
+      if (retiredMissingOnDisk.length > 0) {
+        throw new Error(
+          'RETIRED manifest entries have no immutable migration file on disk: ' +
+          retiredMissingOnDisk.join(', ')
+        );
       }
 
-      console.log(`▶️  Running: ${file}`);
-      const filePath = path.join(MIGRATIONS_DIR, file);
-      const sql = migrationCompatibilityPrefix(file) + readFileSync(filePath, 'utf8');
-
-      try {
-        await pool.query(sql);
-        await recordMigration(file);
-        console.log(`✅ Completed: ${file}\n`);
-        migratedCount++;
-      } catch (err) {
-        console.error(`❌ Failed: ${file}`);
-        logCaughtFailure('[Migrations] migration file failed', err);
-        throw err;
+      const manifestOverlap = baseline.filter(name => retired.includes(name));
+      if (manifestOverlap.length > 0) {
+        throw new Error(`Migration manifest overlap: ${manifestOverlap.join(', ')}`);
       }
-    }
 
-    if (toStamp.length === 0 && migratedCount === 0) {
-      console.log('\n✨ Database is up to date. No migrations to run.');
-    } else {
-      console.log(
-        `\n✅ Migration run complete: ${toStamp.length} stamped, ${migratedCount} executed.`
-      );
+      // ── Phase 1: stamp inert migrations ───────────────────────────────────
+      // BASELINE is already reflected by init.sql or historical production
+      // state. RETIRED is superseded by a later forward migration. Both remain
+      // immutable and are recorded WITHOUT execution.
+      const toStamp = [...baseline, ...retired].filter(name => !executed.includes(name));
+      if (toStamp.length > 0) {
+        // Refuse to stamp into a database that never got the base schema —
+        // stamping there would silently produce an empty-but-"migrated" DB.
+        if (!(await tableExists(lockClient, 'tasks'))) {
+          throw new Error(
+            'Baseline stamping refused: table "tasks" does not exist. ' +
+            'This database has not been initialized — apply database/init.sql first, ' +
+            'then re-run migrations.'
+          );
+        }
+        console.log(`🏷️  Stamping ${toStamp.length} inert migration(s) as applied (not executed):`);
+        for (const name of toStamp) {
+          await recordMigration(lockClient, name);
+          console.log(`   🏷️  ${name}`);
+        }
+        console.log('');
+      }
+
+      // ── Phase 2: execute active forward migrations ────────────────────────
+      let migratedCount = 0;
+      for (const file of files) {
+        if (baseline.includes(file) || retired.includes(file)) continue; // stamped above
+        if (executed.includes(file)) {
+          console.log(`⏭️  Skipping (already executed): ${file}`);
+          continue;
+        }
+
+        console.log(`▶️  Running: ${file}`);
+        const filePath = path.join(MIGRATIONS_DIR, file);
+        const sql = migrationCompatibilityPrefix(file) + readFileSync(filePath, 'utf8');
+
+        try {
+          await lockClient.query(sql);
+          await recordMigration(lockClient, file);
+          console.log(`✅ Completed: ${file}\n`);
+          migratedCount++;
+        } catch (err) {
+          console.error(`❌ Failed: ${file}`);
+          logCaughtFailure('[Migrations] migration file failed', err);
+          throw err;
+        }
+      }
+
+      if (toStamp.length === 0 && migratedCount === 0) {
+        console.log('\n✨ Database is up to date. No migrations to run.');
+      } else {
+        console.log(
+          `\n✅ Migration run complete: ${toStamp.length} stamped, ${migratedCount} executed.`
+        );
+      }
+    } finally {
+      if (locked) {
+        try {
+          await lockClient.query(
+            'SELECT pg_advisory_unlock(hashtextextended($1, 0))',
+            [MIGRATIONS_ADVISORY_LOCK_KEY],
+          );
+        } catch (unlockErr) {
+          releaseWithError = true;
+          logCaughtWarning('[Migrations] failed to release schema migration advisory lock', unlockErr);
+        }
+      }
+      if (!releaseWithError) {
+        try {
+          await lockClient.query('RESET statement_timeout; RESET lock_timeout;');
+        } catch {
+          releaseWithError = true;
+        }
+      }
+      lockClient.release(releaseWithError);
     }
   } catch (err) {
     if (closePoolWhenDone) {
@@ -237,7 +334,7 @@ export async function runMigrations(closePoolWhenDone = false): Promise<void> {
   }
 
   if (closePoolWhenDone) {
-    await pool.end();
+    await targetPool.end();
   }
 }
 
@@ -245,11 +342,11 @@ export async function runMigrations(closePoolWhenDone = false): Promise<void> {
  * Schema/ledger consistency check. Returns a list of human-readable problems
  * (empty = healthy). Never throws for "drift" — only for connection failures.
  */
-export async function checkSchemaConsistency(): Promise<string[]> {
+export async function checkSchemaConsistency(db: MigrationQueryable = pool): Promise<string[]> {
   const problems: string[] = [];
 
   for (const table of CRITICAL_TABLES) {
-    if (!(await tableExists(table))) {
+    if (!(await tableExists(db, table))) {
       problems.push(`critical table missing: "${table}"`);
     }
   }
@@ -259,7 +356,7 @@ export async function checkSchemaConsistency(): Promise<string[]> {
     return problems;
   }
 
-  const executed = await getExecutedMigrations();
+  const executed = await getExecutedMigrations(db);
   const files = listMigrationFiles();
   const baseline = readBaselineManifest();
   const retired = readRetiredManifest();
@@ -291,7 +388,7 @@ export async function runStartupChecks(): Promise<void> {
   try {
     const problems = await checkSchemaConsistency();
     if (problems.length === 0) {
-      const executed = await getExecutedMigrations();
+      const executed = await getExecutedMigrations(pool);
       console.log(
         `✅ Schema consistency check passed (${executed.length} ledger entries, ` +
         'directory and critical tables OK)'
@@ -311,14 +408,15 @@ export async function runStartupChecks(): Promise<void> {
 }
 
 /**
- * Run pending migrations on server startup when AUTO_MIGRATE=true.
+ * Run pending migrations on server startup when AUTO_MIGRATE=true, unless
+ * `RELAYHALL_MIGRATE_ON_BOOT=false` is set (Kubernetes pre-upgrade Job mode).
  * Safe to import from server.ts — does not close the pool.
- *
- * Usage in server.ts:
- *   import { runMigrationsOnStartup } from './db/migrate';
- *   await runMigrationsOnStartup();
  */
 export async function runMigrationsOnStartup(): Promise<void> {
+  if (process.env.RELAYHALL_MIGRATE_ON_BOOT === 'false') {
+    console.log('⏭️  RELAYHALL_MIGRATE_ON_BOOT=false — skipping startup migrations');
+    return;
+  }
   if (process.env.AUTO_MIGRATE !== 'true') return;
   console.log('🔄 AUTO_MIGRATE=true — running pending migrations on startup...');
   await runMigrations(false); // keep pool alive

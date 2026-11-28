@@ -153,5 +153,39 @@ describe('TaskAccessService — the attributed writer', () => {
     const commitAt = client.statements.indexOf('COMMIT');
     expect(emitAt).toBeGreaterThan(-1);
     expect(commitAt).toBeGreaterThan(emitAt);
+    expect(params[3]).toBe(ACTOR);
+    expect(params[4]).toBeNull();
+  });
+
+  it('records non-null actor_handle on task.acl_changed from actorHandle or audit.handle, never unknown', async () => {
+    const c1 = fakeClient(row());
+    useClient(c1);
+    await taskAccessService.setRestrictedAccess(TASK, {
+      restricted: true, reason: 'explicit handle', actorPrincipalId: ACTOR, actorHandle: 'alice',
+    });
+    const p1 = c1.query.mock.calls.find((call) => String(call[0]).includes('INSERT INTO feed_events'))![1] ?? [];
+    expect(p1[0]).toBe('task.acl_changed');
+    expect(p1[3]).toBe(ACTOR);
+    expect(p1[4]).toBe('alice');
+
+    jest.restoreAllMocks();
+    const c2 = fakeClient(row());
+    useClient(c2);
+    await taskAccessService.setRestrictedAccess(TASK, {
+      restricted: true, reason: 'audit handle fallback', actorPrincipalId: ACTOR,
+      audit: { principalId: ACTOR, handle: 'bob', authMethod: 'session', credentialId: null },
+    });
+    const p2 = c2.query.mock.calls.find((call) => String(call[0]).includes('INSERT INTO feed_events'))![1] ?? [];
+    expect(p2[4]).toBe('bob');
+
+    jest.restoreAllMocks();
+    const c3 = fakeClient(row());
+    useClient(c3);
+    await taskAccessService.setRestrictedAccess(TASK, {
+      restricted: true, reason: 'unknown audit handle stays null', actorPrincipalId: ACTOR,
+      audit: { principalId: ACTOR, handle: 'unknown', authMethod: 'unknown', credentialId: null },
+    });
+    const p3 = c3.query.mock.calls.find((call) => String(call[0]).includes('INSERT INTO feed_events'))![1] ?? [];
+    expect(p3[4]).toBeNull();
   });
 });

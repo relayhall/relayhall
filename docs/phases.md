@@ -70,7 +70,21 @@ POST   /api/phases/{id}/unarchive       { revision }
 DELETE /api/phases/{id}
 POST   /api/phases/{id}/brief
 GET    /api/projects/{id}/phases        (the same rows, reached through the project)
+POST   /api/projects/{id}/phases/reorder { order: [every non-archived phase id, first to last] }
 ```
+
+**Reordering** (card c3853d59, owner ruling E832) is one atomic act per project, so a drag on
+the dashboard never becomes one write per phase. `order` must name every non-archived phase of
+the project exactly once; anything else is refused whole with `409 PHASE_ORDER_MISMATCH` and
+nothing moves. Archived phases are not part of the order and keep their position. Positions
+become 0, 1, 2 … in the given order, and every phase whose position changed gets a new
+revision. The authority is the phase update's on every phase of the project (`phases:write` and
+write on each phase, else `403 PHASE_REORDER_FORBIDDEN`); a project the caller cannot read is
+concealed. It takes an optional `Idempotency-Key` (operation `phase.reorder`). A reorder that
+moves something writes one `project.updated` feed event and one `phase.reorder` audit row. The
+same act is `relayhall phase reorder` on the CLI and `relayhall_phase_reorder` on MCP; on the
+dashboard the Project's Phases view offers drag handles and Move up / Move down buttons to a
+principal the server says may reorder.
 
 `revision` is the If-Match guard: a stale value answers `409 REVISION_MISMATCH`. Absence and
 denial are the same concealed `404 PHASE_NOT_FOUND`.
@@ -106,6 +120,7 @@ relayhall phase update <phase-uuid> --clear-goal
 relayhall phase brief <phase-uuid>
 relayhall phase archive <phase-uuid>
 relayhall phase unarchive <phase-uuid>
+relayhall phase reorder <project> <phase-uuid>
 relayhall phase delete <phase-uuid>
 relayhall phase set-default-verifier <phase-uuid> none
 ```
@@ -152,8 +167,10 @@ relayhall project update <project> --revision <revision> --goal "One permissione
 
 ## MCP
 
-`relayhall_phase_list` and `relayhall_phase_get` are read-only: phase mutation stays on the CLI and
-REST behind `phases:write` and `phases:admin`.
+`relayhall_phase_list` and `relayhall_phase_get` are read-only. `relayhall_phase_create`,
+`relayhall_phase_update`, `relayhall_phase_archive`, `relayhall_phase_restore` and
+`relayhall_phase_reorder` write under `phases:write`; the restricted-access policy and hard
+delete stay on the CLI and REST behind `phases:admin`. See [MCP](mcp.md).
 
 Task membership moves through `relayhall_task_update` (`phaseId: null` returns the Task to the
 backlog); `relayhall_task_create` also accepts an optional `phaseId`. The Phase-3 MCP re-scope

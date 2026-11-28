@@ -55,6 +55,7 @@ import { taskManagerDB } from '../services/TaskManagerDB';
 import { actorFromRequest, filterAuthorizedResources } from '../middleware/sharedAuthorization';
 import type { MintedAgentPack } from '../services/AgentMintService';
 import { isBearerCredentialKind, isLoginSessionKind } from '../utils/administratorSession';
+import { withRequesterFulfilment } from './knowledge';
 
 const router = Router();
 
@@ -559,11 +560,11 @@ router.get('/access-requests', async (req: AuthRequest, res: Response): Promise<
     const caller = await requireAgentPlane(req, res, 'approval.read');
     if (!caller) return;
     const status = typeof req.query.status === 'string'
-      && ['pending', 'approved', 'denied', 'collected', 'lapsed'].includes(req.query.status) ? req.query.status : undefined;
+      && ['pending', 'approved', 'denied', 'collected', 'lapsed', 'fulfilled'].includes(req.query.status) ? req.query.status : undefined;
     const kind = typeof req.query.kind === 'string'
       && (APPROVAL_KINDS as readonly string[]).includes(req.query.kind) ? req.query.kind as ApprovalKind : undefined;
     const approvals = await approvalService.listAccessRequestsForRequester(caller.principalId, status, kind);
-    res.json({ success: true, approvals: await Promise.all(approvals.map((approval) => approvalService.requesterView(approval))) });
+    res.json({ success: true, approvals: await Promise.all(approvals.map(async (approval) => withRequesterFulfilment(req, await approvalService.requesterView(approval)))) });
   } catch (e) {
     if (sendAccessRequestError(res, e)) return;
     const errorId = logCaughtFailure('[Delegation API] access request list failed:', e);
@@ -605,7 +606,7 @@ router.get('/access-requests/:approvalId', async (req: AuthRequest, res: Respons
     const caller = await requireAgentPlane(req, res, 'approval.read');
     if (!caller) return;
     const approval = await approvalService.getAccessRequestForRequester(req.params.approvalId, caller.principalId);
-    res.json({ success: true, approval: await approvalService.requesterView(approval) });
+    res.json({ success: true, approval: await withRequesterFulfilment(req, await approvalService.requesterView(approval)) });
   } catch (e) {
     if (sendAccessRequestError(res, e)) return;
     const errorId = logCaughtFailure('[Delegation API] access request read failed:', e);

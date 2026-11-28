@@ -118,7 +118,7 @@ it('re-evaluates current delegated scope narrowing', async () => {
 it('binds the credential decision to the presented credential and acting principal', async () => {
   actor.credentialId = 'credential';
   await manager.updateTask(id, { status: 'todo' }, actor);
-  expect(query.mock.calls.find(([sql]) => String(sql).startsWith('SELECT id, scopes FROM principal_credentials'))?.[1])
+  expect(query.mock.calls.find(([sql]) => String(sql).startsWith('SELECT id, scopes, narrowed_scopes, metadata FROM principal_credentials'))?.[1])
     .toEqual(['credential', pid]);
 });
 it('rolls back on authorization substrate failure without performing the update', async () => {

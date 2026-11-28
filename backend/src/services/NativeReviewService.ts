@@ -18,6 +18,7 @@ import { activeTelemetryPepperId, telemetrySessionReference } from '../utils/tel
 import { telemetryEventExpiry } from '../utils/telemetryRetention';
 import { feedEventService, feedActorFields } from './FeedEventService';
 import { ConflictFault, ForbiddenFault, InvalidRequestFault, NotFoundFault } from '../utils/httpErrors';
+import { TASK_REFERENCE_PUBLIC_COLUMNS } from '../utils/taskReferenceColumns';
 import { exactFields, NATIVE_REVIEW_INPUT_REPORTS_SQL, NATIVE_REVIEW_LEASE_SECONDS, nativeReviewScope, reviewDigest, validateNativeVerdict } from '../utils/nativeReview';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -67,7 +68,10 @@ export class NativeReviewService {
     if (!locked.rows[0]?.acquired) throw new ConflictFault('Task review evidence is busy');
     }
     const subtasks = (await client.query('SELECT * FROM subtasks WHERE task_id=$1 ORDER BY index' + (lock ? ' FOR UPDATE' : ''), [task.id])).rows;
-    const references = (await client.query('SELECT * FROM task_references WHERE task_id=$1 ORDER BY id' + (lock ? ' FOR UPDATE' : ''), [task.id])).rows;
+    // Card f3322b25 (E767, design sections 3 and 4): live rows only, and the
+    // fixed pre-unlink column list, so the digest of an unchanged Reference set
+    // reads the same bytes it read before the unlink columns existed.
+    const references = (await client.query(`SELECT ${TASK_REFERENCE_PUBLIC_COLUMNS} FROM task_references WHERE task_id=$1 AND unlinked_at IS NULL ORDER BY id` + (lock ? ' FOR UPDATE' : ''), [task.id])).rows;
     const dependencies = lock ? await this.lockedDependencies(client, task.id)
       : (await client.query(DEPENDENCY_EVIDENCE_SQL, [task.id])).rows;
     if (dependencies.some(row => row.status !== 'completed' && !row.archived_at)) throw new ConflictFault('Task dependencies are not satisfied');

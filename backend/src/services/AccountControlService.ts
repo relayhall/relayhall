@@ -1,4 +1,4 @@
-import { scopesForRole } from '../utils/identityScopes';
+import { delegableScopes, scopesForRole } from '../utils/identityScopes';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import { isStoredLoginSessionKind } from '../utils/administratorSession';
 import type { PoolClient } from 'pg';
@@ -28,6 +28,7 @@ export function controllerAccount(links: ChainLink[]): string | null {
 export async function resourceAccountControl(client: PoolClient, type: 'task' | 'project' | 'phase' | 'report',
   taskId: string, actor?: TaskActor): Promise<string | null> {
   const writeScope = ({task:'tasks:write',project:'projects:write',phase:'phases:write',report:'reports:write'} as const)[type];
+  if (actor?.authMethod === 'gateway_obo') return null;
   if (!actor?.principalId || !actor.authorization?.authenticated
     || actor.authorization.principalId !== actor.principalId) return null;
   const chain = await delegationService.resolveChain(actor.principalId, client);
@@ -49,12 +50,13 @@ export async function resourceAccountControl(client: PoolClient, type: 'task' | 
   } else {
     if (!actor.credentialId) return null;
     const credential = await client.query(
-      `SELECT scopes FROM principal_credentials WHERE id=$1 AND principal_id=$2
+      `SELECT scopes, narrowed_scopes, metadata FROM principal_credentials WHERE id=$1 AND principal_id=$2
        AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > clock_timestamp())
        AND (grace_until IS NULL OR grace_until > clock_timestamp())`,
       [actor.credentialId, actor.principalId]);
-    const scopes = credential.rows[0]?.scopes;
-    if (!Array.isArray(scopes) || !scopes.includes(writeScope)) return null;
+    if (credential.rows.length !== 1 || !Array.isArray(credential.rows[0]?.scopes)) return null;
+    const scopes = delegationService.scopesInForce(chain, credential.rows[0], chain.links[chain.links.length - 1].role).scopes;
+    if (!scopes.includes(writeScope)) return null;
   }
   const snapshots = await taskAuthoritySnapshot(client, actor, taskId, writeScope);
   if (!snapshots) return null;
@@ -74,13 +76,36 @@ export async function resourceAccountControl(client: PoolClient, type: 'task' | 
 
 export async function recordAccountTaskDisposition(client: PoolClient, taskId: string,
   actor: TaskActor, accountId: string, disposition: string, subtaskId?: string): Promise<void> {
+  const actorScopes = Array.isArray(actor.authorization?.scopes)
+    ? actor.authorization.scopes.filter((s) => s !== 'root')
+    : delegableScopes(scopesForRole('user'));
+  // Review 4.7: a session acts with its Account role; a bearer's source is
+  // what the one resolver says of THIS key (an untransitioned OAuth Main or a
+  // holds:write key stays 'credential' with the switch on), never the switch.
+  let scopeSource: 'account-role' | 'credential' = 'account-role';
+  if (actor.credentialId && actor.principalId) {
+    const credential = await client.query(
+      `SELECT scopes, narrowed_scopes, metadata FROM principal_credentials WHERE id=$1 AND principal_id=$2`,
+      [actor.credentialId, actor.principalId]);
+    const chain = await delegationService.resolveChain(actor.principalId, client);
+    scopeSource = credential.rows[0]
+      ? delegationService.scopesInForce(chain, credential.rows[0], chain.links[chain.links.length - 1].role).source
+      : 'credential';
+  }
   await auditService.record({
     action: 'task.account_disposition',
     actor: { principalId: actor.principalId, handle: actor.handle,
       authMethod: actor.authMethod ?? 'unknown', credentialId: actor.credentialId ?? null },
     resourceType: 'task', resourceId: taskId,
-    metadata: { accountPrincipalId: accountId, disposition, subtaskId: subtaskId ?? null,
-      basis: 'account-owner-control', independentVerification: false },
+    metadata: {
+      accountPrincipalId: accountId,
+      disposition,
+      subtaskId: subtaskId ?? null,
+      basis: 'account-owner-control',
+      independentVerification: false,
+      scopeSource,
+      derivedScopes: actorScopes,
+    },
   }, client);
 }
 

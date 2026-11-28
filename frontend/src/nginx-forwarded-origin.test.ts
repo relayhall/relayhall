@@ -30,7 +30,14 @@
  *      sends `Host $host` or `X-Forwarded-Host` (an outer proxy's own
  *      `X-Forwarded-Host` passes through untouched and still wins);
  *  (d) EVERY proxied location sends `X-Forwarded-Proto
- *      $relayhall_forwarded_proto`, and none sends `$scheme`.
+ *      $relayhall_forwarded_proto`, and none sends `$scheme`;
+ *  (e) EVERY proxied location appends the address it saw to
+ *      `X-Forwarded-For` (`$proxy_add_x_forwarded_for`) and sends `X-Real-IP
+ *      $remote_addr` (W140 (d), card a4ee4a62). The backend trusts the edge
+ *      proxy by address (`TRUSTED_EDGE_PROXY_IPS`): that holds only when this
+ *      nginx's own entry is the last one. A location that passes the caller's
+ *      header through unchanged (`= /api/events/ws` did) lets a caller that
+ *      reaches this port directly choose its rate-limit key.
  */
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -67,7 +74,7 @@ function topLevelBlocks(source: string): Array<{ head: string; body: string }> {
 
 /** Every `location` that proxies, with its directive body. */
 function proxiedLocations(source: string): Array<{ match: string; body: string }> {
-  const re = /location\s+([^{]+?)\s*\{([^{}]*)\}/g;
+  const re = /location\s+([^{]+?)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g;
   const out: Array<{ match: string; body: string }> = [];
   let m = re.exec(source);
   while (m !== null) {
@@ -114,8 +121,14 @@ describe('the forwarded host (b)', () => {
 describe('every proxied location (c, d)', () => {
   const locations = proxiedLocations(SOURCE);
 
-  it('the census finds the API and both WebSocket routes', () => {
-    expect(locations.map((l) => l.match).sort()).toEqual(['/api/', '= /api/events/ws', '= /api/ws', '= /ws'].sort());
+  it('the census finds the API, streaming document propose, and both WebSocket routes', () => {
+    expect(locations.map((l) => l.match).sort()).toEqual([
+      '/api/',
+      '= /api/events/ws',
+      '= /api/knowledge-writes/documents/propose',
+      '= /api/ws',
+      '= /ws',
+    ].sort());
   });
 
   it.each(locations.map((l) => [l.match, l.body]))('%s sends Host with its port and the forwarded scheme', (_match, body) => {
@@ -124,6 +137,22 @@ describe('every proxied location (c, d)', () => {
     expect(named('Host')).toEqual(['proxy_set_header Host $relayhall_forwarded_host;']);
     expect(named('X-Forwarded-Proto')).toEqual(['proxy_set_header X-Forwarded-Proto $relayhall_forwarded_proto;']);
     expect(named('X-Forwarded-Host')).toEqual([]);
+  });
+
+  it.each(locations.map((l) => [l.match, l.body]))('%s appends the address it saw to X-Forwarded-For (e)', (_match, body) => {
+    const headers = (body as string).match(/proxy_set_header\s+\S+\s+[^;]+;/g) ?? [];
+    const named = (name: string) => headers.filter((h) => new RegExp(`^proxy_set_header\\s+${name}\\s`, 'i').test(h));
+    expect(named('X-Forwarded-For')).toEqual(['proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;']);
+    expect(named('X-Real-IP')).toEqual(['proxy_set_header X-Real-IP $remote_addr;']);
+  });
+
+  it('raw count, independent of the location census: one appended X-Forwarded-For per proxy_pass (e)', () => {
+    const count = (re: RegExp) => (SOURCE.match(re) ?? []).length;
+    const passes = count(/^\s*proxy_pass\s/gm);
+    expect(passes).toBe(5);
+    expect(count(/^\s*proxy_set_header\s+X-Forwarded-For\s+\$proxy_add_x_forwarded_for;\s*$/gm)).toBe(passes);
+    expect(count(/^\s*proxy_set_header\s+X-Real-IP\s+\$remote_addr;\s*$/gm)).toBe(passes);
+    expect(count(/X-Forwarded-For/gi)).toBe(passes);
   });
 
   it('no line anywhere forwards the port-less $host or this nginx scheme', () => {

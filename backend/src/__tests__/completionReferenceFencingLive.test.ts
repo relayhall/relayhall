@@ -23,6 +23,9 @@ export {};
  *     already holds its Task) instead of refusing, while a bare reference writer
  *     under the same lock refuses (the control that the lock is real).
  */
+// The owned fixture's endpoint rule, asserted in this file as well as in the guarded entry and its Jest config:
+// a direct run without the fixture's variables refuses here, before the pool exists, never reaching a default.
+require('../../scripts/completion-reference-endpoint').assertCompletionReferenceEndpoint(process.env);
 const {pool}=require('../db/connection');
 const {accessVehicleService:v}=require('../services/AccessVehicleService');
 const {taskManagerDB}=require('../services/TaskManagerDB');

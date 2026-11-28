@@ -7,6 +7,7 @@ import { BlueprintData, BlueprintPlan, BlueprintReferences } from './BlueprintPl
 import { BlueprintParameters } from './BlueprintParameters';
 import { BlueprintSetup } from './BlueprintSetup';
 import { parameterError } from './parameterValidation';
+import { projectPath } from '../../utils/projectRoutes';
 
 const STEPS = ['Discover', 'Describe', 'Collect', 'Preview', 'Confirm', 'Instantiate', 'Report'];
 export function BlueprintSteps({ step }: { step: number }) {
@@ -98,7 +99,7 @@ export function BlueprintWizard({ blueprint, projectId, onClose }: { blueprint: 
         {!error?.uncertain && <Button variant="secondary" onClick={edit} disabled={pending}>Edit answers and preview again</Button>}</div>
     </>}
     {step === 7 && result && <><p role="status">The work was created. All tasks remain parked.</p>
-      <p>Project: <Link to={`/projects?open=${encodeURIComponent(result.projectId)}`}>{result.projectId}</Link></p>
+      <p>Project: <Link to={projectPath(result.projectId)}>{result.projectId}</Link></p>
       <p>Instantiation: <Link to={`/blueprints?blueprint=${encodeURIComponent(result.blueprint.key)}&instantiation=${encodeURIComponent(result.instantiationId)}`}>{result.instantiationId}</Link></p>
       <h3>Created objects</h3><BlueprintData value={{ phases: result.phases, tasks: result.tasks, reports: result.reports }} />
       <h3>Warnings</h3>{result.warnings.length ? <BlueprintReferences references={result.warnings} /> : <p>No reference warnings.</p>}

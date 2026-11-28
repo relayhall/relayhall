@@ -1,3 +1,4 @@
+import { taskReportLinkService } from './TaskReportLinkService';
 import { validateConnectorProfile } from '../utils/executionProfile';
 import type { AuthorizedProjectTarget } from '../middleware/sharedAuthorization';
 import type { PoolClient } from 'pg';
@@ -71,6 +72,12 @@ export class BlueprintInstantiationService {
     requireBlueprintScope(caller, 'blueprints:use'); this.validateInput(input);
     if (!caller.actor.principalId || caller.taskActor.principalId !== caller.actor.principalId || caller.audit.principalId !== caller.actor.principalId) throw new BlueprintError(403, 'PRINCIPAL_REQUIRED', 'A single resolved caller is required');
     let admittedBlueprintId: string | undefined;
+    // READ COMMITTED (owner ruling E679): the creator act takes FOR SHARE on the caller's
+    // principal chain and re-reads it under those locks. Under a REPEATABLE READ snapshot
+    // an asynchronous last-seen write to one of those rows is a 40001 refusal, and the
+    // re-read would be stale. Every canonical writer here already runs this way when
+    // called alone. The graph lock, the Blueprint row lock and the target row lock
+    // serialize what the plan depends on; atomicity is the transaction's, not the snapshot's.
     return runCreationTransaction(pool, caller.taskActor, async transaction => {
       const client = transaction.client;
       const target = input.target.mode === 'existing-project' ? await this.target(input.target.project!, caller, client, true) : null;
@@ -148,6 +155,14 @@ export class BlueprintInstantiationService {
         created.reports[report.key] = (await reportManager.create({ title: report.title, summary: report.summary, content: report.content,
           tags: report.tags ?? [], project_id: created.projectId, task_ids: report.tasks.map((key: string) => created.tasks[key]),
           author: caller.actor.handle, author_actor_id: caller.actor.handle, author_principal_id: caller.actor.principalId }, transaction)).id;
+        // Card f3322b25 (E767, design section 2.1 W7): a Report this call
+        // created, on Tasks this call created, is exempt from the door's
+        // standing checks (the caller is their author) but still writes the
+        // live row I2 requires.
+        for (const taskKey of new Set<string>(report.tasks)) {
+          await taskReportLinkService.writeLink(transaction.client, { id: created.tasks[taskKey], project_id: created.projectId, owner_principal_id: null },
+            created.reports[report.key], { principalId: caller.actor.principalId!, handle: caller.actor.handle, authorization: caller.actor }, 'blueprint', false);
+        }
       }
       const instantiationId = uuidv4();
       await blueprintProvenanceService.stamp(transaction, { key: parent.key, version: version.version,
@@ -169,7 +184,7 @@ export class BlueprintInstantiationService {
       await auditService.record({ action: 'blueprint.instantiate', actor: caller.audit, resourceType: 'blueprint', resourceId: parent.id,
         metadata: { version: version.version, instantiationId, counts: plan.counts } }, client);
       return response;
-    }, 'blueprint', { dependencyGraphWrite: true }).catch(async error => {
+    }, 'blueprint', { dependencyGraphWrite: true, isolation: 'read-committed' }).catch(async error => {
       // This diagnostic survives the rolled-back creation transaction. It
       // carries no supplied values, partial object IDs or elevated identity.
       if (admittedBlueprintId && error instanceof BlueprintError && error.code === 'BLUEPRINT_AUTHORITY_REQUIRED') {

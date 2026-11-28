@@ -231,9 +231,11 @@ async function makeTask(owner: string, status = 'todo'): Promise<string> {
  * writer produces on demand: a historical row with no canonical author, and a
  * row already carried by a Task. */
 async function insertReport(actorId: string | null, principalId: string | null, taskIds: string[]): Promise<string> {
+  // Migration 206 (amendment E1006, Part 2) stores a no-Project `default` Report as
+  // `private`; `shared` is the label that keeps it open to every signed-in caller.
   const result = await pool.query(
     `INSERT INTO reports (title, content, author, author_actor_id, author_principal_id, visibility, task_ids)
-     VALUES ($1, 'report link body', 'report-link-suite', $2, $3, 'default', $4::uuid[]) RETURNING id`,
+     VALUES ($1, 'report link body', 'report-link-suite', $2, $3, 'shared', $4::uuid[]) RETURNING id`,
     [`report link ${tag()}`, actorId, principalId, taskIds],
   );
   return String(result.rows[0].id);

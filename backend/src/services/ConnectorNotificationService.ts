@@ -71,9 +71,12 @@ export class ConnectorNotificationService {
   }
 
   /** Fresh request per check: expired delegation/scopes can never survive on a cached actor. */
-  private async authorize(authorization: string): Promise<SocketIdentity | null> {
+  private async authorize(authorization: string, refusal?: { status: number }): Promise<SocketIdentity | null> {
     const request = { method: 'GET', headers: { authorization } } as AuthRequest;
     const outcome = await acceptPrincipalKey(request, authorization, '/events', REST_TRANSPORT_STAMP);
+    // R2 (review B1): a gateway Service key is refused by acceptPrincipalKey itself; the upgrade answers
+    // with the same 403 the REST feed gives (a socket refusal carries no body).
+    if (refusal && outcome.kind === 'denied' && outcome.body.code === 'GATEWAY_OBO_CREDENTIAL_REQUIRED') refusal.status = 403;
     if (outcome.kind !== 'ok' || !request.principal) return null;
     const actor = actorFromRequest(request);
     if (!authorizationService.authorizeRoute(actor, requiredScopeFor('GET', '/events')).allowed) return null;
@@ -113,9 +116,10 @@ export class ConnectorNotificationService {
     const deadline = setTimeout(() => socket.destroy(), 10000);
     deadline.unref();
     try {
-      const identity = await this.authorize(authorization);
+      const refusal = { status: 401 };
+      const identity = await this.authorize(authorization, refusal);
       if (socket.destroyed) return;
-      if (!identity) { this.refuse(socket, 401); return; }
+      if (!identity) { this.refuse(socket, refusal.status); return; }
       if (this.stopped || [...this.connections.values()].filter(id => id === identity.principalId).length >= 4) {
         this.refuse(socket, 503); return;
       }

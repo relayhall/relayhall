@@ -20,6 +20,12 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Principal } from '../../types/task';
 import { formatDateTime } from '../../utils/dateFormat';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const GROUP = '0b7a5ff6-3c1d-4c21-9a4f-1f1f1f1f1f1f';
 const ADA = '7c0e4a3e-1f2b-4c3d-8e9f-0a1b2c3d4e5f';
 const BO = '11111111-2222-4333-8444-555555555555';

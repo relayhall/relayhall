@@ -48,6 +48,10 @@ export interface KnowledgeSourceSummary {
   protocol_version?: 2;
   compartment_mode?: string;
   categories?: string[];
+  /** The archive categories the source declares (descriptor knowledgeSource.archiveCategories), when any. */
+  archiveCategories?: string[];
+  /** Notes design v1.2 §6 (N9) and F14 §3.6 (N10): the notes capability flag the Notes tab reads. */
+  notes?: { protocol_version: 1; neighbourhood?: true; links?: true; list?: true; backlinks?: true; edges?: true };
 }
 
 interface CandidateRow {
@@ -110,7 +114,27 @@ export class KnowledgeSourceService {
         subjectMode: row.knowledge_subject_mode,
         classes: block?.classes ?? [],
         compartments: block?.compartments ?? [],
-        ...(block?.protocol_version === 2 ? { protocol_version: 2 as const, compartment_mode: block.compartment_mode, categories: block.categories } : {}),
+        ...(block?.protocol_version === 2 ? {
+          protocol_version: 2 as const,
+          compartment_mode: block.compartment_mode,
+          categories: block.categories,
+          // E869: the archive categories the source declares (a subset of `categories`), so the Browse view
+          // offers only current areas; the archive takes the search's opt-in and the note list refuses it.
+          ...(block.archiveCategories?.length ? { archiveCategories: [...block.archiveCategories] } : {}),
+          ...(block.notes?.protocol_version === 1
+            && (block.notes.neighbourhood === true || block.notes.links === true || block.notes.list === true
+              || block.notes.backlinks === true || block.notes.edges === true)
+            ? { notes: {
+              protocol_version: 1 as const,
+              ...(block.notes.neighbourhood === true ? { neighbourhood: true as const } : {}),
+              ...(block.notes.links === true ? { links: true as const } : {}),
+              ...(block.notes.list === true ? { list: true as const } : {}),
+              // Backlinks and graph design v1 section 3.4 (G3): the dashboard shows a panel only for its own flag.
+              ...(block.notes.backlinks === true ? { backlinks: true as const } : {}),
+              ...(block.notes.edges === true ? { edges: true as const } : {}),
+            } }
+            : {}),
+        } : {}),
       });
     }
     return sources;

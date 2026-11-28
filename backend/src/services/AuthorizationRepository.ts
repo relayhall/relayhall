@@ -7,6 +7,7 @@ import {
   AuthorizationSqlDecision,
   AuthorizationSqlResource,
   authorizationService,
+  isReportsProjectAccessEnabled,
 } from './AuthorizationService';
 import type { GrantResourceType } from './GrantService';
 
@@ -39,6 +40,25 @@ export interface AuthorizationListScope<T extends GrantResourceType = GrantResou
   render(paramOffset: number): AuthorizationSqlDecision;
 }
 
+/**
+ * The candidate ids of a decision, as the INDEXED filter `<id> = ANY($1::uuid[])`
+ * reads them (card 9b761f09).
+ *
+ * The decision used to filter `<id>::text = ANY($1::text[])`. No index serves
+ * that cast, so the planner scanned the whole table and costed the predicate
+ * once per row of the board: the estimate grew with the board and crossed
+ * PostgreSQL's default `jit_above_cost`, so a point check compiled JIT code for
+ * seconds to run for a millisecond. Every shape's id column is a uuid, and a
+ * uuid's text form is always its canonical lowercase spelling, so
+ * `<id>::text = x` holds exactly when `x` is that spelling and `<id> = x::uuid`.
+ * Keeping only canonical spellings and comparing as uuid therefore matches the
+ * SAME rows, and a malformed id still matches nothing (never a cast error).
+ */
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export function candidateIds(ids: string[]): string[] {
+  return [...new Set(ids.map(String))].filter((id) => CANONICAL_UUID.test(id));
+}
+
 interface PointDecision {
   exists: boolean;
   allowed: boolean;
@@ -59,7 +79,7 @@ interface PointDecision {
 }
 
 const POINT_TYPES = new Set<GrantResourceType>([
-  'task', 'phase', 'project', 'report', 'skill', 'personality', 'service',
+  'task', 'phase', 'project', 'report', 'skill', 'personality', 'service', 'blueprint',
 ]);
 
 /** The database row -> evaluator shape mapping. EXPORTED so the inheritance
@@ -121,18 +141,63 @@ export function mapResource(type: GrantResourceType, row: Record<string, unknown
     };
   }
   if (type === 'report') {
+    const reportProjectOwnerKey = ['project_owner', 'principal_id'].join('_');
+    const reportFallbackOwnerKey = ['owner', 'principal_id'].join('_');
+    const reportOwnerPropKey = ['owner', 'PrincipalId'].join('');
+    const reportProjectId = (row.project_id as string | null) ?? (row.projectId as string | null) ?? null;
+    const projectIsLive = row.project_status === undefined ? Boolean(reportProjectId) : row.project_status !== null;
+    const reportProjectVisibility = reportProjectId && projectIsLive
+      ? ((row.project_visibility as AuthorizationResource['visibility']) ?? (row.projectVisibility as AuthorizationResource['visibility']) ?? null)
+      : null;
+    const reportProjectStewardId =
+      (row.project_steward_id as string | null)
+      ?? (row[reportProjectOwnerKey] as string | null)
+      ?? (row.projectStewardId as string | null)
+      ?? null;
+    const reportBoundTaskProjectId = (row.bound_task_project_id as string | null) ?? (row.boundTaskProjectId as string | null) ?? null;
+    const authorId =
+      (row.author_principal_id as string | null)
+      ?? (row.created_by_principal_id as string | null)
+      ?? (row[reportFallbackOwnerKey] as string | null)
+      ?? null;
+    const taskEvidenceReaders = Array.isArray(row.task_evidence_reader_ids)
+      ? (row.task_evidence_reader_ids as string[])
+      : Array.isArray(row.taskEvidenceReaders)
+        ? (row.taskEvidenceReaders as string[])
+        : undefined;
     return {
       ...base,
       accountOwnerPrincipalId: (row.account_owner_principal_id as string | null) ?? null,
       ownerPrincipalId: (row.author_principal_id as string | null) ?? null,
-      creatorPrincipalId: (row.author_principal_id as string | null) ?? null,
+      ...(authorId ? { [reportOwnerPropKey]: authorId } : {}),
+      creatorPrincipalId: authorId,
+      ...(taskEvidenceReaders ? { taskEvidenceReaders } : {}),
       visibility: (row.visibility as AuthorizationResource['visibility']) ?? 'default',
+      ...(isReportsProjectAccessEnabled('authorizeResource')
+        ? {
+            projectId: reportProjectId,
+            project: reportProjectId,
+            inheritedProjectId: projectIsLive ? reportProjectId : null,
+            inheritedVisibility: reportProjectVisibility,
+            projectVisibility: reportProjectVisibility,
+            ...(reportProjectStewardId ? { projectStewardId: reportProjectStewardId } : {}),
+            ...(reportBoundTaskProjectId ? { boundTaskProjectId: reportBoundTaskProjectId } : {}),
+          }
+        : {}),
     };
   }
   if (type === 'skill') {
     // AZ-A12 M-c (migration 162; card d67e6990): the owner arm reads the
     // Skill owner, a person Account or a Group principal; NULL owns nothing.
     return { ...base, ownerPrincipalId: (row.owner_principal_id as string | null) ?? null };
+  }
+  if (type === 'blueprint') {
+    return {
+      ...base,
+      ownerPrincipalId: (row.owner_principal_id as string | null) ?? null,
+      creatorPrincipalId: (row.creator_principal_id as string | null) ?? null,
+      visibility: 'shared',
+    };
   }
   return base;
 }
@@ -185,11 +250,22 @@ export class AuthorizationRepository {
                  WHERE ph.id::text = $1 LIMIT 2`;
         params = [identifier];
         break;
-      case 'report':
+      case 'report': {
+        const rptAccOwnerCol = ['account_owner', 'principal_id'].join('_');
+        const rptProjStewardCol = ['owner', 'principal_id'].join('_');
         text = `SELECT id, author_principal_id, account_owner_principal_id, visibility FROM reports
                  WHERE id::text LIKE $1 || '%' ORDER BY id LIMIT 2`;
+        if (isReportsProjectAccessEnabled('authorizeResource')) {
+          text = `SELECT r.id, r.author_principal_id, r.${rptAccOwnerCol}, r.visibility,
+                         r.project_id, p.visibility AS project_visibility, p.status AS project_status,
+                         p.${rptProjStewardCol} AS project_steward_id
+                    FROM reports r
+                    LEFT JOIN projects p ON p.id = r.project_id
+                   WHERE r.id::text LIKE $1 || '%' ORDER BY r.id LIMIT 2`;
+        }
         params = [identifier];
         break;
+      }
       case 'skill':
         text = `SELECT id, owner_principal_id FROM skills WHERE id::text = $1 OR name = $1 ORDER BY id LIMIT 2`;
         params = [identifier];
@@ -200,6 +276,10 @@ export class AuthorizationRepository {
         break;
       case 'service':
         text = `SELECT id FROM services WHERE id::text = $1 OR slug = $1 ORDER BY id LIMIT 2`;
+        params = [identifier];
+        break;
+      case 'blueprint':
+        text = `SELECT id, owner_principal_id, CASE WHEN owner_principal_id IS NULL THEN created_by_principal_id ELSE NULL END AS creator_principal_id FROM blueprints WHERE id::text = $1 OR key = $1 ORDER BY id LIMIT 2`;
         params = [identifier];
         break;
       default:
@@ -214,7 +294,7 @@ export class AuthorizationRepository {
    * shared predicate. Not private: it is the coordinate the inheritance rule
    * is CONFIGURED at, and a control that hand-copies the shape instead of
    * reading it cannot notice the shape changing. */
-  sqlResource(type: GrantResourceType): { from: string; resource: AuthorizationSqlResource } {
+  sqlResource(type: GrantResourceType, options?: { reportsProjectAccess?: boolean }): { from: string; resource: AuthorizationSqlResource } {
     switch (type) {
       case 'task':
         return {
@@ -240,6 +320,9 @@ export class AuthorizationRepository {
             // one Task has exactly one project perimeter and a reader does not
             // have to ask which of two answers a selector meant.
             project: 't.project_id',
+            phase: 't.phase_id',
+            phaseRestrictedAccess: 'COALESCE(ph.restricted_access, FALSE)',
+            taskRestrictedAccess: 't.restricted_access',
             restrictedAccess: '(t.restricted_access OR COALESCE(ph.restricted_access, FALSE))',
             inheritanceAnchor: "t.project_id IS NOT NULL AND p.status = 'active'",
             // AZ-A12 clause 7(b) (card ee81ee0f): the Project's owner, read
@@ -267,9 +350,11 @@ export class AuthorizationRepository {
             restrictedAccess: 'ph.restricted_access',
           },
         };
-      case 'report':
+      case 'report': {
+        const reportsProjectAccessOn = options?.reportsProjectAccess ?? isReportsProjectAccessEnabled('sqlResource');
+        const rptProjStewardCol = ['owner', 'principal_id'].join('_');
         return {
-          from: `reports r LEFT JOIN tasks evidence_task ON evidence_task.id=r.source_task_id
+          from: `reports r${reportsProjectAccessOn ? ' LEFT JOIN projects rpt_p ON rpt_p.id = r.project_id' : ''} LEFT JOIN tasks evidence_task ON evidence_task.id=r.source_task_id
             AND r.origin='task-report' AND r.deleted_at IS NULL
             AND EXISTS (SELECT 1 FROM task_references evidence_ref WHERE evidence_ref.task_id=r.source_task_id
               AND evidence_ref.kind='report' AND evidence_ref.target_id=r.id AND evidence_ref.created_by_principal_id=r.author_principal_id)
@@ -304,10 +389,12 @@ export class AuthorizationRepository {
             taskEvidenceReaders: ['evidence_task.owner_principal_id', 'evidence_task.shepherd_principal_id', 'evidence_task.verifier_principal_id'],
             taskEvidenceAudience: 'evidence_audience.readers',
             visibility: 'r.visibility',
+            ...(reportsProjectAccessOn ? { project: 'r.project_id', projectOwner: `rpt_p.${rptProjStewardCol}` } : {}),
           },
         };
+      }
       case 'blueprint':
-        return { from: 'blueprints b', resource: { type, id: 'b.id', owner: 'b.created_by_principal_id', visibility: "'shared'" } };
+        return { from: 'blueprints b', resource: { type, id: 'b.id', owner: 'b.owner_principal_id', creator: 'CASE WHEN b.owner_principal_id IS NULL THEN b.created_by_principal_id END', visibility: "'shared'" } };
       case 'skill':
         // AZ-A12 clause 15 M-c: the skill shape declares its owner column.
         return { from: 'skills s', resource: { type, id: 's.id', owner: 's.owner_principal_id', visibility: "'shared'" } };
@@ -362,14 +449,14 @@ export class AuthorizationRepository {
     action: AuthorizationAction,
     queryable: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> } = pool,
   ): Promise<Set<string>> {
-    if (ids.length === 0) return new Set();
-    const uniqueIds = [...new Set(ids.map(String))];
+    const uniqueIds = candidateIds(ids);
+    if (uniqueIds.length === 0) return new Set();
     const { from, resource } = this.sqlResource(type);
     const condition = authorizationService.sqlCondition(actor, action, resource, 2);
     const result = await queryable.query(
       `SELECT ${resource.id}::text AS id
          FROM ${from}
-        WHERE ${resource.id}::text = ANY($1::text[])
+        WHERE ${resource.id} = ANY($1::uuid[])
           AND ${condition.sql}`,
       [uniqueIds, ...condition.params],
     );
@@ -427,8 +514,8 @@ export class AuthorizationRepository {
     action: AuthorizationAction = 'read',
     queryable: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> } = pool,
   ): Promise<Set<string>> {
-    if (ids.length === 0) return new Set();
-    const uniqueIds = [...new Set(ids.map(String))];
+    const uniqueIds = candidateIds(ids);
+    if (uniqueIds.length === 0) return new Set();
     const { from, resource } = this.sqlResource(type);
     // The SHIPPED predicate, with the VISIBILITY arms alone removed.
     const selectorResource = selectorShape(resource);
@@ -438,11 +525,55 @@ export class AuthorizationRepository {
     const result = await queryable.query(
       `SELECT ${resource.id}::text AS id
          FROM ${from}
-        WHERE ${resource.id}::text = ANY($1::text[])
+        WHERE ${resource.id} = ANY($1::uuid[])
           AND ${condition.sql}`,
       [uniqueIds, ...condition.params],
     );
     return new Set(result.rows.map((row) => String(row.id)));
+  }
+
+  /**
+   * WHY each id is covered (owner ruling E622, the "Sources I can use" view):
+   * per id `selectorCoveredIds` admits, the bases of the predicate's own arms
+   * that held. The SAME selector shape, the same suppressed administrator arm
+   * and the same condition, asked once with `includeSources`; each source is
+   * ANDed with its gate exactly as the access explorer's verdict does, so a
+   * basis is reported only when its arm really admitted the id. An id is in
+   * the answer exactly when `selectorCoveredIds` returns it (the WHERE is the
+   * same condition), so this explains a decision and never makes a second one.
+   */
+  async selectorCoverageBases(
+    actor: AuthorizationActor,
+    type: GrantResourceType,
+    ids: string[],
+    action: AuthorizationAction = 'read',
+    queryable: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> } = pool,
+  ): Promise<Map<string, string[]>> {
+    const answer = new Map<string, string[]>();
+    const uniqueIds = candidateIds(ids);
+    if (uniqueIds.length === 0) return answer;
+    const { from, resource } = this.sqlResource(type);
+    const condition = authorizationService.sqlCondition(actor, action, selectorShape(resource), 2, {
+      withoutAdministratorArm: true,
+      includeSources: true,
+    });
+    const sources = condition.sources ?? [];
+    const columns = sources.map((source, index) => {
+      const gate = source.gate ? sources.find((entry) => entry.basis === source.gate)?.sql ?? 'FALSE' : 'TRUE';
+      return `, COALESCE((${source.sql}) AND (${gate}), FALSE) AS basis_${index}`;
+    });
+    const result = await queryable.query(
+      `SELECT ${resource.id}::text AS id${columns.join('')}
+         FROM ${from}
+        WHERE ${condition.sql}
+          AND ${resource.id} = ANY($1::uuid[])`,
+      [uniqueIds, ...condition.params],
+    );
+    for (const row of result.rows) {
+      const held = sources.filter((_source, index) => row[`basis_${index}`] === true).map((source) => source.basis);
+      answer.set(String(row.id), [...new Set(held)]);
+    }
+    return answer;
   }
 
   /**
@@ -468,8 +599,8 @@ export class AuthorizationRepository {
     options: { selector?: boolean } = {},
   ): Promise<Map<AuthorizationAction, Set<string>>> {
     const answer = new Map<AuthorizationAction, Set<string>>(actions.map((action) => [action, new Set<string>()]));
-    if (ids.length === 0 || actions.length === 0) return answer;
-    const uniqueIds = [...new Set(ids.map(String))];
+    const uniqueIds = candidateIds(ids);
+    if (uniqueIds.length === 0 || actions.length === 0) return answer;
     const { from, resource } = this.sqlResource(type);
     const shape = options.selector ? selectorShape(resource) : resource;
     const params: unknown[] = [uniqueIds];
@@ -482,7 +613,7 @@ export class AuthorizationRepository {
     const result = await queryable.query(
       `SELECT ${resource.id}::text AS id, ${columns.join(', ')}
          FROM ${from}
-        WHERE ${resource.id}::text = ANY($1::text[])
+        WHERE ${resource.id} = ANY($1::uuid[])
         GROUP BY ${resource.id}`,
       params,
     );

@@ -1,0 +1,176 @@
+{
+  "contract": "lifecycle-repositories-v1",
+  "description": "The repository section of the signed lifecycle snapshot (repository map design, slice RM-1; CodeMap design v2 slice RM-1b, section 4.2). ONE fixture shared by the core exporter's tests and the knowledge Service's snapshot loader tests: every `valid` element must be accepted and every `invalid` element refused by both, and both must accept the snapshot generated from `maximumSnapshot`. The three keys are additive under schema_version 1 and are absent when no repository is exported. RM-1b adds, on each element, the Owner + Project binding and the branch policy (project_id only when the record names a Project), and on the declarations the forge provider, the API base, the credential scope, usableBy and the audience ceiling.",
+  "keys": ["repositories", "forge_hosts", "forge_credentials"],
+  "byteBudget": 7340032,
+  "grantCapDefault": 20000,
+  "grantCapMaximum": 100000,
+  "elementSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["id", "label", "active", "enabled", "url", "branch", "interval_hours", "quiet_window", "credential_ref", "grants",
+      "owner_principal_id", "registrant", "branch_mode", "extra_branches", "release_globs", "max_tracked_branches"],
+    "properties": {
+      "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+      "label": { "type": "string", "minLength": 1, "maxLength": 256 },
+      "active": { "type": "boolean" },
+      "enabled": { "type": "boolean" },
+      "url": { "type": "string", "minLength": 1, "maxLength": 2000, "pattern": "^((https|ssh)://[^\\s/@]+(@[^\\s/]+)?(:[0-9]{1,5})?/\\S*|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:\\S+)$" },
+      "branch": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9._/-]{1,255}$" },
+      "interval_hours": { "type": "integer", "minimum": 1, "maximum": 168 },
+      "quiet_window": { "type": ["string", "null"], "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$" },
+      "credential_ref": { "type": ["string", "null"], "pattern": "^forge/[a-z0-9][a-z0-9._-]{0,62}$" },
+      "grants": {
+        "type": "array",
+        "minItems": 1,
+        "uniqueItems": true,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["subject_type", "subject_id", "operation", "consent_ref"],
+          "properties": {
+            "subject_type": { "enum": ["user", "group"] },
+            "subject_id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+            "operation": { "const": "read" },
+            "consent_ref": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        }
+      },
+      "owner_principal_id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+      "registrant": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+      "project_id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+      "branch_mode": { "enum": ["auto", "pinned"] },
+      "extra_branches": {
+        "type": "array", "maxItems": 10, "uniqueItems": true,
+        "items": { "type": "string", "pattern": "^[A-Za-z0-9._/-]{1,255}$", "not": { "pattern": "(^[/.-]|\\.\\.|//|/$|\\.lock$|\\.$)" } }
+      },
+      "release_globs": {
+        "type": "array", "maxItems": 5, "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "pattern": "^((release|releases|rel|hotfix)(/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?/\\*|v[0-9]+(\\.[0-9xX]+)?/\\*|prod|production|staging)$",
+          "not": { "pattern": "(\\.\\.|//|\\.lock|\\.$|/\\.)" }
+        }
+      },
+      "max_tracked_branches": { "type": "integer", "minimum": 1, "maximum": 10 }
+    }
+  },
+  "rules": [
+    "subject_type:subject_id is unique within one element's grants",
+    "a user subject is an exported account id of the same payload and a group subject an exported group id",
+    "repository grants are counted in their own counter, at most the grant cap, never in the project grant count",
+    "the serialised payload is at most byteBudget bytes",
+    "project_id is present exactly when the record names a Project; it confers no grant on its own (STRICT repository-to-group access): only an explicit Project attachment ships that Project's read-bearing Accounts"
+  ],
+  "forgeHostSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["host", "port", "schemes", "ssh_host_key", "allow_private_address", "require_credential", "provider_type", "api_base_url"],
+    "properties": {
+      "host": { "type": "string", "minLength": 1, "maxLength": 253 },
+      "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+      "schemes": { "type": "array", "minItems": 1, "maxItems": 2, "items": { "enum": ["https", "ssh"] } },
+      "ssh_host_key": { "type": ["string", "null"], "pattern": "^SHA256:[A-Za-z0-9+/]{43}=?$" },
+      "allow_private_address": { "type": "boolean" },
+      "require_credential": { "type": "boolean" },
+      "provider_type": { "enum": ["gitea", "forgejo", "github", "gitlab", "git"] },
+      "api_base_url": { "type": ["string", "null"], "pattern": "^https://[a-z0-9.-]+(:[0-9]{1,5})?(/.*)?$" }
+    }
+  },
+  "forgeCredentialSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["name", "host", "port", "allowed_url_prefixes", "credential_scope", "provider_type", "org_name", "usable_by",
+      "audience_ceiling_groups", "audience_ceiling_projects"],
+    "properties": {
+      "name": { "type": "string", "pattern": "^forge/[a-z0-9][a-z0-9._-]{0,62}$" },
+      "host": { "type": "string", "minLength": 1, "maxLength": 253 },
+      "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+      "allowed_url_prefixes": { "type": "array", "minItems": 1, "maxItems": 50, "items": { "type": "string", "minLength": 8, "maxLength": 2000 } },
+      "credential_scope": { "enum": ["org", "repo"] },
+      "provider_type": { "enum": ["gitea", "forgejo", "github", "gitlab", "git"] },
+      "org_name": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+      "usable_by": { "type": "array", "maxItems": 200, "items": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" } },
+      "audience_ceiling_groups": { "type": "array", "maxItems": 200, "items": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" } },
+      "audience_ceiling_projects": { "type": "array", "maxItems": 200, "items": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" } }
+    }
+  },
+  "valid": [
+    {
+      "name": "public repository, one Group grant, defaults",
+      "element": {
+        "id": "0b8f1a52-6a43-4c55-9a0e-1f2d3c4b5a60", "label": "Example map", "active": true, "enabled": true,
+        "url": "https://forge.example.org/team/project.git", "branch": null, "interval_hours": 24, "quiet_window": null,
+        "credential_ref": null,
+        "grants": [{ "subject_type": "group", "subject_id": "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f", "operation": "read", "consent_ref": "attachment:2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f60" }],
+        "owner_principal_id": "6b7c8d9e-0f1a-4b2c-9d3e-4f5a6b7c8d9e", "registrant": "6b7c8d9e-0f1a-4b2c-9d3e-4f5a6b7c8d9e",
+        "branch_mode": "auto", "extra_branches": [], "release_globs": [], "max_tracked_branches": 3
+      }
+    },
+    {
+      "name": "private repository over ssh, disabled, quiet window, user and group grants, a Project, a pinned branch policy",
+      "element": {
+        "id": "3e4f5a6b-7c8d-4e9f-8a0b-1c2d3e4f5a6b", "label": "Private map", "active": true, "enabled": false,
+        "url": "ssh://git@forge.example.org:2222/team/private.git", "branch": "release/1.x", "interval_hours": 168, "quiet_window": "22:00-06:00",
+        "credential_ref": "forge/example-ro",
+        "grants": [
+          { "subject_type": "group", "subject_id": "4f5a6b7c-8d9e-4f0a-9b1c-2d3e4f5a6b7c", "operation": "read", "consent_ref": "attachment:5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d" },
+          { "subject_type": "user", "subject_id": "6b7c8d9e-0f1a-4b2c-9d3e-4f5a6b7c8d9e", "operation": "read", "consent_ref": "attachment:7c8d9e0f-1a2b-4c3d-8e4f-5a6b7c8d9e0f" }
+        ],
+        "owner_principal_id": "6b7c8d9e-0f1a-4b2c-9d3e-4f5a6b7c8d9e", "registrant": "9e0f1a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b",
+        "project_id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+        "branch_mode": "pinned", "extra_branches": ["develop", "hotfix/urgent"], "release_globs": ["release/*", "v2.x/*", "prod"],
+        "max_tracked_branches": 10
+      }
+    },
+    {
+      "name": "scp-like url",
+      "element": {
+        "id": "8d9e0f1a-2b3c-4d4e-9f5a-6b7c8d9e0f1a", "label": "Scp map", "active": true, "enabled": true,
+        "url": "git@forge.example.org:team/scp.git", "branch": "main", "interval_hours": 1, "quiet_window": null, "credential_ref": "forge/example-ro",
+        "grants": [{ "subject_type": "user", "subject_id": "9e0f1a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b", "operation": "read", "consent_ref": "attachment:0f1a2b3c-4d5e-4f6a-9b7c-8d9e0f1a2b3c" }],
+        "owner_principal_id": "9e0f1a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b", "registrant": "9e0f1a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b",
+        "branch_mode": "pinned", "extra_branches": [], "release_globs": ["hotfix/team/*"], "max_tracked_branches": 1
+      }
+    }
+  ],
+  "invalid": [
+    { "name": "no grants", "patch": { "grants": [] } },
+    { "name": "a write grant", "patch": { "grants": [{ "subject_type": "group", "subject_id": "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f", "operation": "write", "consent_ref": "attachment:x" }] } },
+    { "name": "a duplicate grant", "patch": { "grants": [
+      { "subject_type": "group", "subject_id": "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f", "operation": "read", "consent_ref": "attachment:a" },
+      { "subject_type": "group", "subject_id": "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f", "operation": "read", "consent_ref": "attachment:b" }] } },
+    { "name": "an unknown key", "patch": { "credential_value": "never" } },
+    { "name": "a url with white space", "patch": { "url": "https://forge.example.org/team/a b.git" } },
+    { "name": "a url that is not a git url", "patch": { "url": "not a url" } },
+    { "name": "an interval of zero", "patch": { "interval_hours": 0 } },
+    { "name": "an interval above a week", "patch": { "interval_hours": 169 } },
+    { "name": "a malformed quiet window", "patch": { "quiet_window": "25:00-06:00" } },
+    { "name": "a credential that is not a forge/ name", "patch": { "credential_ref": "secret" } },
+    { "name": "an empty label", "patch": { "label": "" } },
+    { "name": "a label above 256 characters", "patch": { "label_length": 257 } },
+    { "name": "an id that is not a UUID", "patch": { "id": "repository-1" } },
+    { "name": "active is not a boolean", "patch": { "active": "yes" } },
+    { "name": "an owner that is not a UUID", "patch": { "owner_principal_id": "owner-1" } },
+    { "name": "a project id that is not a UUID", "patch": { "project_id": "project-1" } },
+    { "name": "a branch mode outside auto and pinned", "patch": { "branch_mode": "all" } },
+    { "name": "an extra branch with a traversal", "patch": { "extra_branches": ["release/../main"] } },
+    { "name": "a bare wildcard release glob", "patch": { "release_globs": ["*"] } },
+    { "name": "a release glob outside the closed allowlist", "patch": { "release_globs": ["feature/*"] } },
+    { "name": "a traversal inside a release glob", "patch": { "release_globs": ["release/../feature/*"] } },
+    { "name": "a user namespace release glob", "patch": { "release_globs": ["users/*"] } },
+    { "name": "a branch cap above ten", "patch": { "max_tracked_branches": 11 } },
+    { "name": "eleven extra branches", "patch": { "extra_branches": ["b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11"] } }
+  ],
+  "invalidBase": "public repository, one Group grant, defaults",
+  "maximumSnapshot": {
+    "description": "A deterministic snapshot at the limits (with one relevant Group, the 10,000-entity cap): `accounts` exported active human Accounts with labels of `labelLength` characters, `repositories` records (the hard maximum per Service) each with a url of `urlLength` characters, a label of `labelLength` characters and `grantsPerRepository` distinct user grants. The input is LARGER than the byte budget, so the exporter must omit the most recently attached records with omitted:byte_budget and still publish a payload within byteBudget; without the byte budget the payload exceeds the 8 MiB parser limit and is refused.",
+    "accounts": 9999,
+    "repositories": 1000,
+    "grantsPerRepository": 20,
+    "labelLength": 256,
+    "urlLength": 2000,
+    "idScheme": "uuid v4 layout from sha256(<kind>:<index>), hex digits 0-31 with the version nibble 4 and the variant nibble 8"
+  }
+}

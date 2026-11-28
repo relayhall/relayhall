@@ -14,18 +14,31 @@
  * against the pinned version and answers stale-descriptor errors when a
  * newer version published mid-edit.
  */
-import { useEffect } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { Select } from '../ui/Select';
 import { TaskExecutionProfile } from '../../types/task';
 import {
   useConnectors,
   useConnectorDescriptor,
+  ConnectorDescriptor,
+  ConnectorSummary,
   DescriptorField,
 } from '../../hooks/useConnectorOptions';
 
-interface Props {
+export interface ExecutionProfileEditorProps {
   value: TaskExecutionProfile | null;
   onChange: (profile: TaskExecutionProfile | null) => void;
+  /** Props-only mode (BP-FORM): when `connectors` is provided, zero network fetches run here. */
+  connectors?: ConnectorSummary[];
+  connectorsLoading?: boolean;
+  connectorsError?: string | null;
+  descriptor?: ConnectorDescriptor | null;
+  descriptorLoading?: boolean;
+  descriptorError?: string | null;
+  /** Blueprint mode renders Implementer in the People section instead of repeating the Service select here. */
+  hideServiceSelect?: boolean;
+  disabled?: boolean;
+  renderOptionAdornment?: (optionKey: string, paramKey?: string) => ReactNode;
 }
 
 type Scalar = string | number | boolean;
@@ -45,20 +58,26 @@ function coerce(field: DescriptorField, raw: string): Scalar {
   return raw;
 }
 
+const BLUEPRINT_PLACEHOLDER_RE = /^\{\{[a-z][a-z0-9_]*\}\}$/;
+
 function FieldControl({
   field,
   raw,
   onSet,
   idPrefix,
+  disabled = false,
 }: {
   field: DescriptorField;
   raw: Scalar | undefined;
   onSet: (value: Scalar | undefined) => void;
   idPrefix: string;
+  disabled?: boolean;
 }) {
   const inputId = `${idPrefix}-${field.key}`;
   const label = field.label || field.key;
   const current = fieldValue(field, raw);
+  const isParameterized = typeof raw === 'string' && BLUEPRINT_PLACEHOLDER_RE.test(raw);
+  const controlDisabled = disabled || isParameterized;
 
   return (
     <div className="task-detail-ai-field execution-profile-field">
@@ -70,6 +89,7 @@ function FieldControl({
         <Select
           id={inputId}
           value={String(current)}
+          disabled={controlDisabled}
           onChange={(e) => onSet(e.target.value === '' ? undefined : e.target.value)}
         >
           <option value="">{field.required ? 'Select…' : '(unset)'}</option>
@@ -86,6 +106,7 @@ function FieldControl({
           id={inputId}
           type="checkbox"
           checked={current === true}
+          disabled={controlDisabled}
           onChange={(e) => onSet(e.target.checked)}
         />
       ) : (
@@ -93,6 +114,7 @@ function FieldControl({
           id={inputId}
           type={field.type === 'number' ? 'number' : 'text'}
           value={String(current)}
+          disabled={controlDisabled}
           onChange={(e) => onSet(e.target.value === '' ? undefined : coerce(field, e.target.value))}
         />
       )}
@@ -101,10 +123,20 @@ function FieldControl({
   );
 }
 
-export default function ExecutionProfileEditor({ value, onChange }: Props) {
-  const { connectors, loading: connectorsLoading, error: connectorsError } = useConnectors();
+export function ExecutionProfileEditorView({
+  value,
+  onChange,
+  connectors = [],
+  connectorsLoading = false,
+  connectorsError = null,
+  descriptor = null,
+  descriptorLoading = false,
+  descriptorError = null,
+  hideServiceSelect = false,
+  disabled = false,
+  renderOptionAdornment,
+}: ExecutionProfileEditorProps) {
   const serviceId = value?.serviceId ?? null;
-  const { descriptor, loading: descriptorLoading, error: descriptorError } = useConnectorDescriptor(serviceId);
 
   // Materialize declared defaults into the ACTUAL profile payload (review
   // 66c78a1d F3): what the form shows selected must be what submits, or a
@@ -203,26 +235,29 @@ export default function ExecutionProfileEditor({ value, onChange }: Props) {
 
   return (
     <div className="execution-profile-editor">
-      <div className="task-detail-ai-field execution-profile-field">
-        <label htmlFor="execution-profile-service">Service</label>
-        <Select
-          id="execution-profile-service"
-          value={serviceId ?? ''}
-          onChange={(e) => selectService(e.target.value)}
-        >
-          <option value="">Basic (no Connector)</option>
-          {connectors.map((connector) => (
-            <option key={connector.id} value={connector.id}>{connector.name}</option>
-          ))}
-        </Select>
-        {connectorsLoading ? <p className="task-detail-hint">Loading the Service registry…</p> : null}
-        {connectorsError ? (
-          <p className="task-detail-hint execution-profile-error">Service registry unavailable — basic profile only ({connectorsError})</p>
-        ) : null}
-        {!connectorsLoading && !connectorsError && connectors.length === 0 ? (
-          <p className="task-detail-hint">No published Connectors are registered yet — basic profile only.</p>
-        ) : null}
-      </div>
+      {!hideServiceSelect && (
+        <div className="task-detail-ai-field execution-profile-field">
+          <label htmlFor="execution-profile-service">Service</label>
+          <Select
+            id="execution-profile-service"
+            value={serviceId ?? ''}
+            disabled={disabled}
+            onChange={(e) => selectService(e.target.value)}
+          >
+            <option value="">Basic (no Connector)</option>
+            {connectors.map((connector) => (
+              <option key={connector.id} value={connector.id}>{connector.name}</option>
+            ))}
+          </Select>
+          {connectorsLoading ? <p className="task-detail-hint">Loading the Service registry…</p> : null}
+          {connectorsError ? (
+            <p className="task-detail-hint execution-profile-error">Service registry unavailable — basic profile only ({connectorsError})</p>
+          ) : null}
+          {!connectorsLoading && !connectorsError && connectors.length === 0 ? (
+            <p className="task-detail-hint">No published Connectors are registered yet — basic profile only.</p>
+          ) : null}
+        </div>
+      )}
 
       {serviceId && descriptorLoading ? <p className="task-detail-hint">Loading the capability descriptor…</p> : null}
       {serviceId && descriptorError ? (
@@ -243,16 +278,21 @@ export default function ExecutionProfileEditor({ value, onChange }: Props) {
                 raw={value?.options?.[field.key]}
                 onSet={(next) => setOption(field, next)}
                 idPrefix="execution-option"
+                disabled={disabled}
               />
+              {renderOptionAdornment?.(field.key)}
               {field.parameters && value?.options?.[field.key] !== undefined
                 ? field.parameters.map((param) => (
-                    <FieldControl
-                      key={param.key}
-                      field={param}
-                      raw={value?.parameters?.[field.key]?.[param.key]}
-                      onSet={(next) => setParameter(field.key, param, next)}
-                      idPrefix={`execution-param-${field.key}`}
-                    />
+                    <div key={param.key}>
+                      <FieldControl
+                        field={param}
+                        raw={value?.parameters?.[field.key]?.[param.key]}
+                        onSet={(next) => setParameter(field.key, param, next)}
+                        idPrefix={`execution-param-${field.key}`}
+                        disabled={disabled}
+                      />
+                      {renderOptionAdornment?.(field.key, param.key)}
+                    </div>
                   ))
                 : null}
             </div>
@@ -264,4 +304,28 @@ export default function ExecutionProfileEditor({ value, onChange }: Props) {
       ) : null}
     </div>
   );
+}
+
+function ConnectedExecutionProfileEditor(props: ExecutionProfileEditorProps) {
+  const { connectors, loading: connectorsLoading, error: connectorsError } = useConnectors();
+  const serviceId = props.value?.serviceId ?? null;
+  const { descriptor, loading: descriptorLoading, error: descriptorError } = useConnectorDescriptor(serviceId);
+  return (
+    <ExecutionProfileEditorView
+      {...props}
+      connectors={connectors}
+      connectorsLoading={connectorsLoading}
+      connectorsError={connectorsError}
+      descriptor={descriptor}
+      descriptorLoading={descriptorLoading}
+      descriptorError={descriptorError}
+    />
+  );
+}
+
+export default function ExecutionProfileEditor(props: ExecutionProfileEditorProps) {
+  if (props.connectors !== undefined) {
+    return <ExecutionProfileEditorView {...props} />;
+  }
+  return <ConnectedExecutionProfileEditor {...props} />;
 }

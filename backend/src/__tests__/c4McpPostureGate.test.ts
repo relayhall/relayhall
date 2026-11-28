@@ -66,7 +66,7 @@ import http from 'http';
 import path from 'path';
 import ts from 'typescript';
 import { AddressInfo } from 'net';
-import { BUILT_IN_WORKFLOW_GUIDANCE } from '../utils/workflowGuidance';
+import { BUILT_IN_WORKFLOW_GUIDANCE, WORKER_INFLOW_SENTENCE } from '../utils/workflowGuidance';
 import { Server } from '@modelcontextprotocol/server';
 
 import {
@@ -647,6 +647,8 @@ const EXPECTED_STATE: StateBinding[] = [
   { file: 'registry.ts', name: 'RETRY_CONTRACT_SENTENCES', kind: 'const', shape: '{}' },
   { file: 'registry.ts', name: 'REMOVED_V1_TOOLS', kind: 'const', shape: '[]' },
   { file: 'server.ts', name: 'MCP_SERVER_INFO', kind: 'const', shape: '{}' },
+  { file: 'server.ts', name: 'GATEWAY_OBO_MCP_TOOLS', kind: 'const', shape: '[]' },
+  { file: 'server.ts', name: 'GATEWAY_CONTROL_MCP_TOOLS', kind: 'const', shape: '[]' },
   { file: 'server.ts', name: 'INSTRUCTIONS', kind: 'const', shape: '[].join()' },
   { file: 'shape.ts', name: 'READ_TOOL_PROPERTIES', kind: 'const', shape: '{}' },
   { file: 'shape.ts', name: 'CONTINUE_FROM_PROPERTY', kind: 'const', shape: '{}' },
@@ -785,32 +787,102 @@ const EXPECTED_TRANSPORT_OPTIONS: OptionEntry[] = [
  * the live registry so it cannot silently fall behind it.
  */
 // Content-read semantics do not exempt these tools from bootstrap admission.
-const BOOTSTRAP_GATED_READ_TOOLS = ['relayhall_knowledge_source_search', 'relayhall_knowledge_source_get'];
+// The two contents reads are answered by the probe's native double below.
+const BOOTSTRAP_GATED_CONTENT_TOOLS = ['relayhall_knowledge_source_search', 'relayhall_knowledge_source_get',
+  // Notes design v1.2 section 6 (D-3, E498): the note neighbourhood read, a content read like the two above.
+  'relayhall_knowledge_note_links',
+  // Knowledge views design v5 section 2.3 (slice S4): the note list read, a content read like the two above.
+  'relayhall_knowledge_note_list',
+  // Backlinks and graph design v1 section 3.5 (slice G3): the edges read among held notes, a content read like the two above.
+  'relayhall_knowledge_note_edges',
+  // DD-5 (card c69cf981, §9.3, §12.3): the document digestion status read, under knowledge-contents:read.
+  'relayhall_knowledge_document_status'];
+// Owner ruling E612 (slice KA-1, names K-C9): the five administrator reads of
+// knowledge sources sit with their compound's contents reads on the
+// bootstrap-gated work plane, read-only. Their route ceiling is services:read
+// in the scope map, so under the probe's principals:read-only credentials the
+// shared middleware refuses each 403 (services:read) before the handler and
+// before any pool access, symmetrically per caller: the real board answers
+// them, no double does.
+const BOOTSTRAP_GATED_ADMINISTRATOR_READ_TOOLS = [
+  'relayhall_knowledge_source_administration_list', 'relayhall_knowledge_source_registration_list',
+  'relayhall_knowledge_source_registration_get', 'relayhall_knowledge_source_return_bundle_get',
+  'relayhall_knowledge_source_status_get',
+];
+const BOOTSTRAP_GATED_AUTHENTICATED_READ_TOOLS = ['relayhall_gateway_access_check'];
+const BOOTSTRAP_GATED_READ_TOOLS = [...BOOTSTRAP_GATED_CONTENT_TOOLS, ...BOOTSTRAP_GATED_ADMINISTRATOR_READ_TOOLS, ...BOOTSTRAP_GATED_AUTHENTICATED_READ_TOOLS];
 const READ_PLANE_TOOLS = [
   ...BOOTSTRAP_GATED_READ_TOOLS,
   'relayhall_task_account_owner_get',
-  'relayhall_principal_whoami', 'relayhall_access_preview', 'relayhall_warrant_list',
+  'relayhall_principal_whoami', 'relayhall_access_object_get', 'relayhall_access_preview', 'relayhall_warrant_list',
   'relayhall_principal_list', 'relayhall_task_list', 'relayhall_task_get',
   // Owner ruling E467: the read-only Action Center queue. Under the probe's
   // principals:read-only credentials the route refuses it 403 at the ceiling
   // (tasks:read) before any pool access, symmetrically per caller.
   'relayhall_action_items_list',
+  // Owner rulings E492/E553: the read-only connector hold read, GET
+  // /connector-holds/self under tasks:read, refused 403 at the ceiling the same
+  // way before any pool access.
+  'relayhall_usage_hold_get',
+  // Owner ruling E603: the read-only holds list, GET /connector-holds under
+  // services:read (the route's ceiling in the scope map), refused 403 at the
+  // ceiling the same way before any pool access, symmetrically per caller.
+  'relayhall_usage_hold_list',
+  // Slice S-D2 (design E888 section 3.3): the four telemetry reads, pure GETs
+  // of /telemetry/presence, /sessions, /sessions/{ref} and /stats under
+  // services:read (the routes' ceiling in the scope map). Under the probe's
+  // principals:read-only credentials each is refused 403 at the ceiling before
+  // any pool access; relayhall_telemetry_session_get, called with no
+  // sessionRef, is refused by its own handler first. Both symmetric per caller.
+  'relayhall_telemetry_presence_list', 'relayhall_telemetry_sessions_list',
+  'relayhall_telemetry_session_get', 'relayhall_telemetry_stats_get',
   // The Map's scoped bulk read: a pure GET /tasks/graph composition on the
   // introspection plane. Under the probe's principals:read-only credentials
   // the route refuses it 403 before any pool access, symmetrically per caller.
   'relayhall_task_graph',
   'relayhall_task_stream_list', 'relayhall_task_timeline_get',
+  // Card 62fc7bef (task-activity contract v2): the agent-writes read, a pure
+  // GET /tasks/agent-writes composition on the introspection plane. Under the
+  // probe's principals:read-only credentials the route refuses it 403 at the
+  // ceiling (tasks:read) before any pool access, symmetrically per caller.
+  'relayhall_task_agent_writes_list',
+  // Cards dac2ca71 / 5854f0d6 (E961): the two Task-session reads, pure GETs of /tasks/session-activity and
+  // /tasks/{id}/sessions on the introspection plane; refused 403 at the ceiling (tasks:read) before any pool access.
+  'relayhall_task_session_activity_list', 'relayhall_task_sessions_get',
   'relayhall_task_reference_list', 'relayhall_task_report_list', 'relayhall_task_report_get', 'relayhall_task_report_reconcile', 'relayhall_brief_compile', 'relayhall_report_search',
-  'relayhall_report_get', 'relayhall_project_list', 'relayhall_project_get',
+  'relayhall_report_get', 'relayhall_reports_access_dry_run', 'relayhall_project_list', 'relayhall_project_get',
   'relayhall_project_resource_list', 'relayhall_project_resource_get',
   'relayhall_project_context_get', 'relayhall_charter_get', 'relayhall_phase_list',
   'relayhall_phase_get', 'relayhall_skill_list', 'relayhall_skill_get',
+  'relayhall_identity_links_list',
   'relayhall_personality_list', 'relayhall_service_list', 'relayhall_service_get',
   // Card 549cc51f (E298 section 4, E310): the shared-area writer list, a pure
   // GET /knowledge-shared-writers composition on the introspection plane. Under
   // the probe's principals:read-only credentials the route refuses it 403
   // (services:read) before any pool access, symmetrically per caller.
   'relayhall_knowledge_shared_writers_list',
+  // F14-3b (choice C4, owner ruling E548): the Access read, a pure
+  // GET /knowledge-source-access/{id} composition on the introspection plane.
+  // Its route ceiling is services:read in the scope map, so under the probe's
+  // principals:read-only credentials the shared middleware refuses it 403
+  // (services:read) before the handler and before any pool access,
+  // symmetrically per caller.
+  'relayhall_knowledge_access_get',
+  // F14-3c (E537): the status panel's recorded figures, a pure
+  // GET /knowledge-source-statistics composition on the introspection plane.
+  // Its route ceiling is services:read in the scope map, so under the
+  // probe's principals:read-only credentials the shared middleware refuses it
+  // 403 (services:read) before the handler and before any pool
+  // access, symmetrically per caller.
+  'relayhall_knowledge_statistics_get',
+  // KV-S8: per-source Second Brain content & digestion statistics, a pure
+  // GET /knowledge-source-content-statistics/{id} composition on the
+  // introspection plane under services:read.
+  'relayhall_knowledge_content_statistics_get',
+  // Permission Map v1.4 (E1084): read-only map expansion, why explanation, and root-session-only simulation.
+  'relayhall_access_map_neighbours',
+  'relayhall_access_map_why',
+  'relayhall_access_map_simulate',
 ];
 
 /**
@@ -827,12 +899,22 @@ const MUTATING_TOOLS_NOT_PROBED = [
   'relayhall_blueprint_preview', 'relayhall_blueprint_instantiate',
   // Owner decision9fc7fad4 adds the separate, explicitly confirmed setup pair.
   'relayhall_blueprint_setup_preview', 'relayhall_blueprint_setup',
+  // BP-VALIDATE (E1017): 10 work-plane Blueprint authoring, validation and ledger tools.
+  // Forwarding and schema/refusal contracts are asserted in mcpBlueprintContract and c4McpDispatchMapping.
+  'relayhall_blueprint_validate', 'relayhall_blueprint_create', 'relayhall_blueprint_version_create',
+  'relayhall_blueprint_draft_edit', 'relayhall_blueprint_capture', 'relayhall_blueprint_import',
+  'relayhall_blueprint_export', 'relayhall_blueprint_submit', 'relayhall_blueprint_withdraw',
+  'relayhall_blueprint_ledger',
   'relayhall_task_create', 'relayhall_task_update',
   'relayhall_task_success_criteria_set',
   'relayhall_task_dependency_add', 'relayhall_task_dependency_remove', 'relayhall_task_move',
   'relayhall_task_archive', 'relayhall_task_archive_bulk', 'relayhall_task_restore',
   'relayhall_subtask_set', 'relayhall_task_stream_append', 'relayhall_task_finish',
-  'relayhall_task_reference_create', 'relayhall_review_run', 'relayhall_review_reject',
+  'relayhall_task_reference_create', 'relayhall_task_report_link', 'relayhall_task_report_unlink',
+  // Card f3322b25 (E767, design section 2.9 puts all three on the work plane): the links read is
+  // bootstrap-gated like the writes; its catalogue effect is `read` (readOnly), measured by toolCatalogueEffects.
+  'relayhall_task_report_links_list',
+  'relayhall_review_run', 'relayhall_review_reject',
   'relayhall_task_arm', 'relayhall_task_park',
   'relayhall_task_claim', 'relayhall_task_release', 'relayhall_task_recover',
   // Native review GET/POST and service request GET remain on the work plane;
@@ -865,11 +947,20 @@ const MUTATING_TOOLS_NOT_PROBED = [
   // asserted through the MCP ingress against a real PostgreSQL and a stub
   // source in knowledgeWriteDoorLive.
   'relayhall_knowledge_note_propose', 'relayhall_knowledge_note_preview', 'relayhall_knowledge_note_commit',
+  // DD-5 (card c69cf981, §12.3): the three document write relays under knowledge-documents:write.
+  'relayhall_knowledge_document_preview', 'relayhall_knowledge_document_commit', 'relayhall_knowledge_document_retire',
   // Card 2bc7b303 (owner ruling E374): the three Subtask structure writers.
   // Each writes Subtask rows, so the read probe does not drive them; their
   // forwarding, retry receipts and refusals are asserted through the MCP
   // ingress against a real PostgreSQL in subtaskStructureLive.
   'relayhall_subtask_create', 'relayhall_subtask_reorder', 'relayhall_subtask_update_text',
+  // Card c3853d59 (owner ruling E832): the atomic Phase reorder writes Phase
+  // positions, so the read probe does not drive it; its forwarding, retry
+  // receipt and refusals are asserted through the MCP ingress against a real
+  // PostgreSQL in phaseReorderLive.
+  'relayhall_phase_reorder',
+  // F8 (E944): stateless Messaging Gateway control & execution tools.
+  'relayhall_gateway_verify_identity', 'relayhall_gateway_confirm_link', 'relayhall_gateway_execute',
 ];
 
 /**
@@ -1197,7 +1288,413 @@ const MUTATING_TOOLS_NOT_PROBED = [
 // description and the bootstrap packs are unchanged. The behaviour behind the
 // wording is measured through the router against a real PostgreSQL in
 // changeRequestObjectTargetsLive; the value is taken from a live run of this suite.
-const MODEL_FACING_TEXT_DIGEST = 'sha256-b9c44a3efd24264f93a62f0321e0f39e2b4cec8a0b937af208fa32faf3b20a02';
+// MOVES with F14-3b (choice C4, owner ruling E548), for ONE added description
+// and nothing else: `relayhall_knowledge_access_get` says it reads who may use
+// one knowledge source as the caller's own credential may see it: only the
+// Projects the Account owns through the credential's own scopes and objects,
+// with limited fields, empty rows otherwise; the administrator view is a
+// signed-in dashboard view only and never reaches MCP; a source the caller
+// cannot read answers not found; read-only, a compartment changes through
+// relayhall_access_request. (Round 2 of the slice's review rewrote the first
+// wording, which wrongly promised an administrator's Account every row.)
+// Server instructions and every other description are unchanged. The behaviour behind the wording is measured through the MCP
+// ingress and the REST route against a real PostgreSQL in
+// knowledgeSourceAccessLive. The value is taken from a run of this suite on the
+// candidate.
+// MOVES with F14-3c (owner ruling E537), for ONE added description and nothing
+// else: `relayhall_knowledge_statistics_get` says it reads the knowledge figures
+// the core recorded over the last seven UTC days for the caller's own credential
+// only (its queries per day, and per source it may search the requests reached,
+// failed and refused with the share reached, a refusal never a failure, no share
+// for a source never asked), aggregates only, and that every caller's figures are
+// a signed-in administrator dashboard view only and never reach MCP. Server
+// instructions and every other description are unchanged. The behaviour behind
+// the wording is measured through the MCP ingress and the REST route against a
+// real PostgreSQL in knowledgeStatisticsLive. The value is taken from a run of
+// this suite on the candidate.
+// MOVES again with the F14-3c review round 1, for the same ONE description: it
+// now says "your own principal" (a Connector's or an Agent's own searches, never
+// its Account's or parent's) instead of "your own credential", and that sources
+// are listed only when the credential also holds knowledge-contents:read.
+// MOVES with owner ruling E548, for the same ONE description and nothing else:
+// `relayhall_knowledge_statistics_get` gains one sentence saying that with
+// source it reads that one source's status instead (the caller's own searches
+// and gets of it over the same seven days, per outcome, each with its count and
+// newest time) and that a source the caller cannot search or read answers not
+// found. The new `source` property's inputSchema description ("A knowledge
+// source id: read that source's status line instead of the figures of every
+// source.") is model-facing text as well; this digest does not cover property
+// descriptions, so it was reviewed beside this sentence and c4McpSurface pins
+// the property list. Server instructions and every other description are
+// unchanged. The behaviour behind the wording is measured through the tool handler over the
+// production router in knowledgeSourcePagesPlanes and through the real MCP
+// ingress against a real PostgreSQL in knowledgeSourcePagesLive. The value is
+// taken from a run of this suite on the candidate.
+// MOVES with F15 H1 (owner rulings E492, E553), for ONE added description and
+// nothing else: `relayhall_usage_hold_get` (read only, introspection plane,
+// tasks:read, placed after `relayhall_principal_list`): whether the caller's
+// own connection is on hold, the connector its chain carries, each hold in
+// force that applies to it (reason, agents only, expiry) and the hold message;
+// what stays allowed while held (reads, recording where it stopped, finish);
+// "stop and wait: only a person releases a hold, signed in with step-up"; and
+// that it cannot set, clear or release anything. It makes no retry claim.
+// Server instructions, every other description and the bootstrap packs are
+// unchanged. The behaviour behind the wording is measured through the MCP
+// ingress against a real PostgreSQL in connectorHoldsLive; the value is taken
+// from a run of this suite on the candidate.
+// After both: the knowledge-read parity slice (E548) and F15 H1 together; the
+// value is taken from a run of this suite on the merged candidate.
+// MOVES with notes design v1.2 section 6 (slice D-3, ratified E498), for ONE added
+// description and nothing else: `relayhall_knowledge_note_links` (read only,
+// work plane, knowledge-contents:read, placed after
+// `relayhall_knowledge_source_get`), the name the design gives the read: a
+// note's neighbourhood from its sealed handle (the notes it links to and the
+// notes that link to it, depth 1 or 2, one page of at most 24, each a sealed
+// handle, with the Report and Task links the caller may read), the sealed
+// `after` cursor, "never listed or counted" for a note the caller cannot read,
+// and that address possession grants no authority. It makes no retry claim.
+// Server instructions, every other description and the bootstrap packs are
+// unchanged. The behaviour behind the wording is measured through the tool
+// handler over the production router in knowledgeNeighbourhood (MCP equals
+// REST byte for byte inside the fence, the same concealed refusal) and in
+// RelayBrain's live suite; the value is taken from a run of this suite on the
+// candidate.
+// MOVES with owner ruling E603, for ONE added description and nothing else:
+// `relayhall_usage_hold_list` (read only, introspection plane, services:read,
+// placed after `relayhall_usage_hold_get`): the connector holds the caller may
+// read, newest first, with the route's audience in words (a Connector or its
+// Agents the holds on that Connector, an Account its own connectors', anyone
+// else none); the two filters (state open or all, connectorId); what each hold
+// gives; that it cannot set, clear or release anything and only a person
+// releases a hold, signed in with step-up; hold reasons are untrusted data. It
+// makes no retry claim. Its inputSchema property descriptions are model-facing
+// as well; this digest does not cover them, so they were reviewed beside this
+// sentence and c4McpSurface pins the property list. Server instructions, every
+// other description and the bootstrap packs are unchanged. The behaviour
+// behind the wording is measured through the MCP ingress against a real
+// PostgreSQL in connectorHoldsLive (MCP body equal to REST per caller and
+// filter, refusal parity, the four planes); the value is taken from a run of
+// this suite on the candidate.
+// After both: notes slice D-3 (beta.114) and E603 together; the value is
+// taken from a run of this suite on the rebased candidate.
+// MOVES with slice KA-1 (owner ruling E612, the knowledge-source administration
+// amendment; tool names K-C9), for FIVE added descriptions and TWO changed ones
+// and nothing else. Added, placed after `relayhall_knowledge_statistics_get`,
+// read-only on the bootstrap-gated work plane under services:read:
+// `relayhall_knowledge_source_administration_list`,
+// `relayhall_knowledge_source_registration_list`,
+// `relayhall_knowledge_source_registration_get`,
+// `relayhall_knowledge_source_return_bundle_get` and
+// `relayhall_knowledge_source_status_get`: each says what it reads (reference
+// NAMES and booleans, never a secret; the return bundle is public material
+// only), that it answers only an administrator Account's own credential, its
+// Main Connector or a Connector holding services:admin, never an Agent, and
+// that registering, replacing a certificate and changing settings are never
+// done over MCP (K-C10). Changed: `relayhall_knowledge_access_get` and
+// `relayhall_knowledge_statistics_get` lose the sentence that the administrator
+// view / the estate never reaches MCP and say instead that it answers only the
+// same administrator credentials, never an Agent. None makes a retry claim.
+// Server instructions, every other description and the bootstrap packs are
+// unchanged. The behaviour behind the wording is measured through the tool
+// handlers over the production routers in knowledgeSourcePagesPlanes and
+// through the real MCP ingress against a real PostgreSQL in
+// knowledgeAdministratorBearerLive; the value is taken from a run of this suite
+// on the candidate.
+// After both: notes slice D-3 and E603 (main) and KA-1 together; the value is
+// taken from a run of this suite on the rebased candidate.
+// MOVES with slice KA-2 (owner ruling E612, the knowledge-source administration
+// amendment sections 4.2-4.5, K-C3), for ONE changed description and nothing
+// else: `relayhall_access_request` gains the two knowledge-source management
+// targets of kind `change`, `knowledge.source_register` {bundle,
+// allowedNetworks?, slug?} with no targetId and `knowledge.source_certificate`
+// {certificatePem, certificateSha256, expectedCurrentSha256} on a Service,
+// that a fingerprint confirmation in either is refused FIELD_RESERVED, and who
+// decides them: root or an administrator on a stored dashboard session who
+// confirms the fingerprint read from the host (typed on her own Account's
+// request), whose decision runs the act; any principal files one and filing
+// registers or replaces nothing. Its targetType and targetId property texts
+// name them too (reviewed beside this sentence; c4McpSurface pins the property
+// list, unchanged). It makes no retry claim. Server instructions, every other
+// description and the bootstrap packs are unchanged. The behaviour behind the
+// wording is measured through the real MCP ingress and the REST routes
+// against a real PostgreSQL in knowledgeSourceChangeTargetsLive (P1, P2); the
+// value is taken from a run of this suite on the candidate.
+// MOVES with slice KA-4 part A (owner ruling E622, the amendment's K-C8 option
+// A, "Sources I can use"), for ONE changed description and nothing else:
+// `relayhall_knowledge_access_get` gains the sentence that without `source` it
+// reads the sources you can use (exactly the sources you may search, each with
+// why and your own searches of it; no other source named), and its read-only
+// sentence adds that a source read is asked through grant.rows. No tool is
+// added or renamed (E110), no retry claim is made. Server instructions, every
+// other description and the bootstrap packs are unchanged. The behaviour behind
+// the wording is measured through the real MCP ingress against a real
+// PostgreSQL in knowledgeSourcesUsableLive (the MCP body equal to the REST
+// reads and the CLI); the value is taken from a run of this suite on the
+// candidate.
+// After both: KA-2 and KA-4 part A together; the value is taken from a run of
+// this suite on the rebased candidate.
+// MOVES with administrator self-approval (owner rulings E625-E627, card
+// 9ce0b0b0), for ONE changed sentence of ONE description and nothing else:
+// `relayhall_access_request`'s who-decides clause, which said a change is never
+// decided by the principal it changes or puts on the object or an Account
+// above it, now says that also of the Account that filed it, except root or an
+// administrator on a stored dashboard session, whose decision is recorded as a
+// self-approval (never her own role). No tool, property or retry claim
+// changes; MCP still never decides. Server instructions, every other
+// description and the bootstrap packs are unchanged. The behaviour behind the
+// wording is measured against a real PostgreSQL through the production router
+// in changeRequestsLive (D12, D13, S9, S10, SA1-SA3) and
+// changeRequestTargetsLive (I5, I10, W2); the value is taken from a run of
+// this suite on the candidate.
+// MOVES with slice KA-4 part C (owner rulings E622 and E629-E635, "request a
+// new source"), for ONE changed description and nothing else:
+// `relayhall_access_request` names `fulfils?` in the knowledge.source_register
+// change, adds `{}` to ask an administrator for a new source (the reason says
+// which; approving it writes nothing; it closes as fulfilled when a
+// registration cites it), and its status filter adds `fulfilled` (in the
+// description and in the input schema's status enum). No tool is added or
+// renamed (E110), no retry claim is made; deciding and closing stay off MCP.
+// Server instructions, every other description and the bootstrap packs are
+// unchanged. The behaviour behind the wording is measured through the real MCP
+// ingress against a real PostgreSQL in knowledgeSourceChangeTargetsLive (N1,
+// N10); the value is taken from a run of this suite on the candidate.
+// After both: administrator self-approval and KA-4 part C together; the value is
+// taken from a run of this suite on the rebased candidate.
+// MOVES with slice KA-3 (owner ruling E612, the E597 amendment sections 4.2
+// and 4.3, K-C6), for ONE changed description and nothing else:
+// `relayhall_access_request` names the target knowledge.source_configuration
+// in its filing list, its `{before, after}` change and SECRET_VALUE_REFUSED,
+// and in its who-decides clause (a root session only, lapses when a field no
+// longer holds its filed before value, approved or denied as filed); the
+// targetType and targetId property descriptions name it too. No tool is added
+// or renamed (E110), no retry claim is made; deciding stays off MCP. Server
+// instructions, every other description and the bootstrap packs are
+// unchanged. The behaviour behind the wording is measured through the real MCP
+// ingress against a real PostgreSQL in knowledgeSourceConfigurationTargetLive
+// (P1, P2); the value is taken from a run of this suite on the candidate.
+//
+// Re-recorded by card a09cc8e7 (E325 T3 S7, section 9.1 and 12 Q26 (a)):
+// relayhall_access_request's description and targetType name the five
+// Group-plane targets and their change shapes. No tool is added or renamed;
+// deciding stays off MCP and the tool reads and changes nothing on /groups.
+// Measured through the real MCP ingress in changeRequestGroupTargetsLive (F1).
+//
+// Re-recorded in the same card's round 2: the description names who files and
+// who decides each Group-plane target, and the lifetime field says that a row
+// added by group.member, group.steward or profile.assignment expires and that
+// its removal is 'keep' only, the rule the server already applies (T1, F4, D1).
+//
+// MOVES with card 10cd42d3, for the server instructions and nothing else: the
+// built-in workflow guidance's Worker paragraph reads WORKER_INFLOW_SENTENCE, so
+// INSTRUCTIONS gains one sentence. No tool description changes and no tool is
+// added or renamed. It is guidance: this slice changes no route, scope or Grant.
+// The property behind the bump is pinned in the instructions assertions below;
+// the value is taken from a run of this suite on the candidate.
+// After both: card a09cc8e7 and card 10cd42d3 together; the value is taken from a
+// run of this suite on the merged candidate.
+//
+// Re-recorded by card 066b896c (E325 T3 S8, sections 3 and 9.1): relayhall_access_request's
+// description, targetType and lifetime field name plugin.capability, its change shape
+// and who decides it, and say there is no plugin tool. No tool is added or renamed;
+// deciding stays off MCP. Measured through the real MCP ingress in
+// changeRequestPluginTargetLive (M3). The value is taken from a run of this suite on the candidate.
+// Re-recorded by card a51a7bd0 (F2 MAIN S6 disclosure, MAIN-DERIVES-REFOLD-DRAFT-2026-11-04-v5 ??3.6, 8.6; E204, E721):
+// relayhall_principal_whoami's description names effective scopes, authority source (account role or credential) and narrowed scopes.
+// Re-recorded by card c1694c88 (note erase design v1.4, owner ruling E794; a declared review event):
+// relayhall_access_request's description names knowledge.note_erase, its change shape ({refSha256} or a
+// sealed {handle}, never a raw ref), who files it, that only the note's owner Account decides it on the
+// signed-in board, and that neither the signed order nor the receipt is read or recorded over MCP.
+// Re-recorded by cards c69cf981 (DD-5, document door §12.3): the four metadata-only document tools
+// relayhall_knowledge_document_preview, _commit, _retire and _status are added; bytes never travel over MCP.
+// The value is taken from a run of this suite on the DD-5 candidate (st-coredocs lane).
+// Re-recorded by card c69cf981 round 2 (DD-5 review N1, design 9.3): ONE changed description and nothing
+// else — relayhall_knowledge_document_status names digestion_state queued, done or absent:<reason>
+// (quarantined and the review_paused / quarantined flags only for the owner Account and administrators)
+// instead of pending/running/published/skipped/failed/paused. No tool is added or renamed; server
+// instructions and the bootstrap packs are unchanged. The value is taken from a run of this suite on the
+// candidate (st-dd5-fix lane).
+// Re-recorded by card f6325cbb (owner ruling E826; a declared review event): relayhall_task_graph's
+// description says `mine` is My work across the caller's subtree (its own Tasks and those of its
+// Connectors and Agents), no longer an Assignee-only filter. No tool is added or renamed; the route,
+// scope and authorization are unchanged. The value is taken from a run of this suite on the candidate.
+// Re-recorded by the beta.145 integration (merge of c69cf981 onto 1.0.0-beta.144): both sides' model-facing text is
+// kept (the four document tools and the document status wording, and relayhall_task_graph's `mine` subtree wording).
+// The value is taken from a run of this suite on the integration candidate.
+// Re-recorded by card 7caff884 (DD-7, document door section 10): relayhall_access_request's description names
+// knowledge.document_erase (an original document, decided with knowledge-documents:write, the bytes line withheld from
+// the requester). The value is taken from a run of this suite on the candidate.
+// Re-recorded by the beta.145 integration (merge of 7caff884 after c69cf981): both sides' model-facing text is kept
+// (DD-7's relayhall_access_request wording for knowledge.document_erase and the DD-5 round 2 document status wording).
+// The value is taken from a run of this suite on the integration candidate.
+// Re-recorded by card f3322b25 (owner ruling E767, ratified design E830 section 2.9; a declared review event):
+// three work-plane tools are added, relayhall_task_report_link, relayhall_task_report_unlink and
+// relayhall_task_report_links_list (a read-only GET of the Task's links); relayhall_report_create and
+// relayhall_report_update name the TASK_REPORT_LINK_ROUTE_REQUIRED and TASK_REPORT_UNLINK_ROUTE_REQUIRED
+// refusals of their taskIds. Server instructions are unchanged. The behaviour is measured through the real
+// MCP ingress against a real PostgreSQL in taskReportLinkLive (parity rows). The value is taken from a run
+// of this suite on the candidate.
+// Re-recorded in the same card for migration 192 (design 2.7, steering decision): relayhall_task_report_link and
+// relayhall_task_report_unlink require idempotencyKey and carry the keyed-tool retry sentence (RETRY_CONTRACT_SENTENCES);
+// the unlink description's old retry clause moved into that sentence. Measured in taskReportLinkLive (E767 retry).
+// MOVES with card 9d12548f (knowledge views S9, search ratings; selector
+// amendment v1.4), for ONE changed description and nothing else:
+// `relayhall_knowledge_source_search` gains two sentences saying that a hit may
+// carry explain (the retrievers that matched, its rank per leg, and the
+// source's own score with the best possible score in that mode),
+// authorityClass and superseded (a newer version exists; by is its sealed
+// handle, given only when the caller may read it), and that older versions are
+// returned only with includeSuperseded: true. Server instructions and every
+// other description are unchanged; the new `includeSuperseded` argument lives
+// in the inputSchema, which this digest does not cover. The behaviour behind
+// the wording is measured through the real fan-out executor and the MCP
+// rendering in knowledgeSearchRatings. The value is taken from a live run of
+// this suite on the candidate.
+// Re-recorded by card c3853d59 (owner ruling E832; a declared review event): one tool is ADDED,
+// relayhall_phase_reorder, the atomic Phase order of one Project over POST /projects/:id/phases/reorder
+// (phases:write; write on every Phase; PHASE_ORDER_MISMATCH / PHASE_REORDER_FORBIDDEN; concealed
+// Project), with its keyed retry sentence (phase.reorder, replay return). No other description or
+// the server instructions change. Measured through the real MCP ingress in phaseReorderLive. The
+// value is taken from a run of this suite on the candidate.
+// Re-recorded by the beta.146 integration (merges of a5ff4546, f3322b25, 9d12548f and c3853d59 onto 1.0.0-beta.145):
+// every slice's model-facing text is kept (the three Task Report link tools and their retry sentences, the
+// relayhall_knowledge_source_search ratings sentences, and relayhall_phase_reorder). The value is taken from a run of
+// this suite on the integration candidate.
+// Re-recorded by card dc72ced5 (knowledge views design v5 section 5, slice S2, as amended by v6 items a and b):
+// relayhall_knowledge_note_links names its two views, neighbourhood (the default, unchanged) and outgoing (GET
+// /knowledge-contents/links: the notes a note links to in body order, one page of at most 24, each a sealed handle
+// with its title and, where the source gives it, raw; no depth), that after continues the same view, and that a
+// source whose link index is not updated yet answers not_available_yet. No tool is added or renamed; the scope,
+// plane and read-only flag are unchanged. The value is taken from a run of this suite on the candidate.
+// Re-recorded by card 62fc7bef (owner ruling E864, task-activity contract v2; a declared review event): one
+// introspection tool is ADDED, relayhall_task_agent_writes_list, the read of GET /tasks/agent-writes (tasks:read;
+// active / stale / none per readable Task, who as connector, run agent or hidden; unreadable Tasks omitted; what
+// never counts as a write). No other description or the server instructions change. Measured through the real MCP
+// ingress in taskAgentWritesLive. The value is taken from a run of this suite on the candidate.
+// Re-recorded by the beta.148 integration (merges of dc72ced5 and 62fc7bef onto the beta.147 train): both slices'
+// model-facing text is kept (relayhall_knowledge_note_links' outgoing view, and the added
+// relayhall_task_agent_writes_list). The value is taken from a run of this suite on the integration candidate.
+// Re-recorded by card 864da0f4 (knowledge views design v5 sections 2.3 and 12, slice S4, as amended by v6 items a,
+// d, e and g), for ONE added description and nothing else: `relayhall_knowledge_note_list` (read only, work plane,
+// knowledge-contents:read, placed after relayhall_knowledge_note_links), the name the design gives the read: the
+// notes of one source you may read, one page of at most 24, by title or path, each a sealed handle with its title,
+// kind, category, compartment and snippet; the compartment, category and type narrowing; the sealed after cursor of
+// the same list; "never listed or counted" for a note you cannot read; not_available_yet before the link index
+// update. It makes no retry claim. Server instructions, every other description and the bootstrap packs are
+// unchanged. The behaviour is measured in knowledgeNotesList (MCP equals REST byte for byte). The value is taken
+// from a run of this suite on the candidate.
+// Re-recorded again by the beta.148 integration after the merge of 864da0f4: its added
+// relayhall_knowledge_note_list joins dc72ced5's outgoing view and 62fc7bef's relayhall_task_agent_writes_list. The
+// value is taken from a run of this suite on the integration candidate.
+// Re-recorded by card 0edd72e4 (telemetry second-wave design, owner ruling E888, slice S-D2; a declared review
+// event), for FOUR added descriptions and nothing else: relayhall_telemetry_presence_list,
+// relayhall_telemetry_sessions_list, relayhall_telemetry_session_get and relayhall_telemetry_stats_get (read only,
+// introspection plane, services:read, placed after relayhall_action_items_list), each one GET of its REST read route,
+// naming the Account narrowing, the closed effort list, allTokens and its unknown-convention part. They make no retry
+// claim. Server instructions, every other description and the bootstrap packs are unchanged: the manifest with these
+// four removed digests to the previous value, sha256-4b66f23a6754e628619c69a1f66316817861b1a4c85deaffb143e6a800b1ed35
+// (measured on the candidate). The value is taken from a run of this suite on the candidate.
+// Re-recorded by card 800cf823 (backlinks and graph design v1 sections 3.4 and 3.5, slice G3), for TWO description
+// changes and nothing else: relayhall_knowledge_note_links names a third view, backlinks (the notes that link to it,
+// one page of at most 24, each a sealed handle with its title; no depth and no total), and ONE tool is added,
+// relayhall_knowledge_note_edges (read only, work plane, knowledge-contents:read, placed after
+// relayhall_knowledge_note_list): which of 1 to 25 held handles link to which, each edge as two of the handles sent,
+// never a note not sent; not_available_yet before the link index update; "Read-only: the handles travel in the
+// body; it writes nothing", the words the tool catalogue's POST-as-read exception requires. Server instructions, every other
+// description and the bootstrap packs are unchanged; removing the two changes gives back the previous value
+// (sha256-4b66f23a…). The behaviour is measured in knowledgeBacklinks (MCP equals REST byte for byte). The value is
+// taken from a run of this suite on the candidate.
+// Re-recorded by the beta.149 integration after the merges of 0edd72e4 (S-D2's four telemetry reads) and 800cf823
+// (G3's backlinks view and relayhall_knowledge_note_edges): each line re-recorded from the same previous value, and
+// the integration carries both. The value is taken from a run of this suite on the integration candidate.
+// Re-recorded by card 2ee4003b (stable note id design v2, slice N1; a declared review event), for THREE description
+// changes and nothing else: relayhall_knowledge_source_search, relayhall_knowledge_note_links and
+// relayhall_knowledge_note_list each gain one sentence naming noteId (the same for the same note in every answer to
+// you, different for another caller, never an input; the search also names parentNoteId and byNoteId), and the two
+// note reads say that a walk past the core's page cap answers cursor_limit. They make no retry claim. Server
+// instructions, every other description and the bootstrap packs are unchanged; removing the three changes gives back
+// the previous value (sha256-04487f6a…). The behaviour is measured in knowledgeNoteId. The value is taken from a run
+// of this suite on the candidate.
+// Re-recorded by card d0526009 (telemetry recordings amendment v2, owner ruling E919 answer Q-D = A, slice S-D3),
+// for TWO description updates and nothing else: relayhall_telemetry_sessions_list and relayhall_telemetry_stats_get
+// state that allTokens keys on translation and provider (otlp.openinference and otlp.genai input + output whatever
+// the provider; other anthropic rows input + cache read + cache write + output; openai input + output; any other row
+// input + output counted again in allTokensUnknownConvention). They make no retry claim. Server instructions, every
+// other description and the bootstrap packs are unchanged: restoring those two parentheticals digests back to
+// sha256-04487f6a170a326d844c462134a718163a0dfc2e82f30f28157d0cd03db75e96 (measured in telemetryReadsMcp.test.ts).
+// Re-recorded by the beta.150 integration after the merges of 2ee4003b (KV N1's three knowledge note/search noteId and
+// cursor_limit description additions) and d0526009 (S-D3's two telemetry allTokens description updates): each line
+// re-recorded from sha256-04487f6a170a326d844c462134a718163a0dfc2e82f30f28157d0cd03db75e96, and the integration carries
+// both. The value is taken from a run of this suite on the integration candidate.
+// Re-recorded by card 4c2c4868 (lifecycle pin race design v2, owner ruling E901, slice PIN S2), for ONE description
+// addition and nothing else: relayhall_knowledge_source_status_get gains one clause naming lifecyclePin
+// (currentServiceState, acceptedServiceStates, acceptedStateCount, lastGoodRenewalAt, lastRefusalReason,
+// lastRefusalAt, staleSinceAt). It makes no retry claim. Server instructions, every other description and the bootstrap
+// packs are unchanged; removing `, staleSinceAt` digests back to PIN S2
+// (sha256-d6e765d27a8e6b4251149b3a489b7c832b3bf28cd6253cdf765411b644512979), and removing the lifecyclePin clause
+// digests back to sha256-a995bcd9e3c022b56854e88ca5a89d0a871a963a2b67037ba0ef5ec5757f6695.
+// Re-recorded by card 44f6f690 (search ratings design v1, owner ruling E929, SR-S1 + SR-S2): ONE clause added to
+// relayhall_knowledge_source_search naming group reading, per-hit match and No strong match (no retry claim).
+// Removing that clause digests back to PIN S3 (sha256-cd1f5048c4c22429cefe40f31b3867912c8253245280e8f7c249e2520e01321f).
+// PAK-R1 (card f2437acd): adds relayhall_reports_access_dry_run; removing that tool digests back to SR-S1+S2
+// (sha256-08cb81c76470fea757b9a95e667974ca46c855afb462a086421e6bd4c0922ede), and removing SR-S1+S2 as well digests
+// back to PIN S3 (sha256-cd1f5048c4c22429cefe40f31b3867912c8253245280e8f7c249e2520e01321f).
+// KV-S8: adds relayhall_knowledge_content_statistics_get; removing that tool digests back to PAK-R1
+// (sha256-f882ad7572b64249132988fa320c6f6b72c3b65167188ddbd6157b948383b8a5).
+// Card fce79f19 adds relayhall_access_object_get and F8 (cccec258) adds 5 gateway/identity-link tools; excluding all 6 alongside PAK-R1 / KV-S8 preserves historical back-digests.
+// Card 419b1909 (subtask 2085330): relayhall_principal_list now says the BOARD pages it (limit, then offset or the
+// previous nextCursor as cursor) and that pagination.total counts only principals visible to the caller; the tool
+// forwards the page to GET /principals instead of slicing the whole list. Restoring that description to
+// "List configured human, service and agent principals. Read-only: …" digests back to
+// sha256-4585dec021bbd3f0b03e7d4e349c203143931522f4ffe83a534ff82471ab777d. Behaviour measured in listPointParity.
+// F8 forward onto beta.165: both moves apply; excluding the 5 F8 tools digests back to card 419b1909's
+// sha256-4c74366db8c87dd8ecf748ed5221d2af65fac9b81108765b3701bcbd0cf8569b.
+// Cards dac2ca71 / 5854f0d6 (telemetry design v3 section 4.3, E961): adds two introspection reads,
+// relayhall_task_session_activity_list (GET /tasks/session-activity) and relayhall_task_sessions_get
+// (GET /tasks/{id}/sessions), both tasks:read. Every other description and the server instructions are unchanged:
+// removing those two tools digests back to the previous value, F8's beta.166
+// sha256-8dd28093576985a65eb62eada8ec058cbaee110cd6e5b1a792fd3f718ac3ca27 (asserted below; integration beta.167), and the historical
+// back-digests exclude them alongside PAK-R1 / KV-S8 / fce79f19. The value is taken from a run of this suite.
+const BP_VALIDATE_TOOLS: readonly string[] = [
+  'relayhall_blueprint_validate', 'relayhall_blueprint_create', 'relayhall_blueprint_version_create',
+  'relayhall_blueprint_draft_edit', 'relayhall_blueprint_capture', 'relayhall_blueprint_import',
+  'relayhall_blueprint_export', 'relayhall_blueprint_submit', 'relayhall_blueprint_withdraw',
+  'relayhall_blueprint_ledger',
+];
+const PM_MAP_TOOLS: readonly string[] = [
+  'relayhall_access_map_neighbours',
+  'relayhall_access_map_why',
+  'relayhall_access_map_simulate',
+];
+const TEL1_TOOLS: readonly string[] = ['relayhall_task_session_activity_list', 'relayhall_task_sessions_get'];
+const PRE_TEL1_MODEL_FACING_TEXT_DIGEST = 'sha256-8dd28093576985a65eb62eada8ec058cbaee110cd6e5b1a792fd3f718ac3ca27';
+// Re-recorded by card 2bc7b303 (subtask 2085113, owner ruling E960 item 3; a declared review event): ONE tool's
+// text changes, relayhall_task_archive_bulk. Its description now names the readBack drift report and requires an
+// idempotencyKey (sent again with the same taskIds and reason after a partial failure), and its retry sentence
+// says a same-key retry re-checks every Task, reports those already archived as carried and applies only the
+// rest (task.bulk.archive, replay return, resumable; migration 203). No tool is added or renamed; server
+// instructions, every other description and the bootstrap packs are unchanged. Restoring that tool's description
+// and retry sentence digests back to sha256-4c74366db8c87dd8ecf748ed5221d2af65fac9b81108765b3701bcbd0cf8569b.
+// Behaviour measured in taskBulkArchiveRetryLive. The value is taken from a run of this suite on the candidate.
+// Re-recorded again by card 2bc7b303 (review R1, a declared review event): ONE sentence is appended to that same
+// description, stating that a same-key retry acts on every Task not yet archived, including Tasks refused the first
+// time, under their current state and the caller's current authority. Removing that sentence digests back to
+// sha256-b0ff7be51df4d94940b9206bd332d7eb1110d36b1d30285cc597baa4c05a47be; restoring the pre-2bc7b303 description
+// still digests back to sha256-4c74366db8c87dd8ecf748ed5221d2af65fac9b81108765b3701bcbd0cf8569b.
+// Integration beta.167: TEL-1 (two added reads) and 2bc7b303 (one rewritten description) are independent; restoring
+// the pre-2bc7b303 bulk-archive description digests back to the TEL-1 merge's
+// sha256-16884bcafbfef2c63e3101f21bf77d8585d1bc131894516652f56144bb536c3c (asserted below).
+const PRE_KEYED_BULK_ARCHIVE_MODEL_FACING_TEXT_DIGEST = 'sha256-16884bcafbfef2c63e3101f21bf77d8585d1bc131894516652f56144bb536c3c';
+// BP-VALIDATE (E1017): adds 10 work-plane Blueprint validation, authoring, draft-transition and ledger tools.
+// Excluding BP_VALIDATE_TOOLS digests back to sha256-7b7f338fc9106d37641959282fbdae7cd98579d77caf54e75d137d6ae5c5b7ee.
+const MODEL_FACING_TEXT_DIGEST = 'sha256-3c4f41043c66e571d89c573ff4e928288a39ab3c65a7bb6ac0a0c17a5e005973';
+/** relayhall_principal_list as it read before card 419b1909 moved its paging to the board; the back-digests
+ * below are taken with it restored. */
+const PRE_PRINCIPAL_PAGING_DESCRIPTION = 'List configured human, service and agent principals. Read-only: principal creation and update are owner-plane and have no MCP surface (design 4d961e37 §9.3).';
+const PRINCIPAL_PAGING_DESCRIPTION = 'List configured human, service and agent principals, one page at a time: the board pages them (limit, then offset or the nextCursor of the previous page as cursor) and pagination.total counts only principals visible to you. Read-only: principal creation and update are owner-plane and have no MCP surface (design 4d961e37 §9.3).';
+/** relayhall_task_archive_bulk as it read before card 2bc7b303 keyed it (E960 item 3); the back-digests below
+ * are taken with it restored. */
+const PRE_KEYED_BULK_ARCHIVE_DESCRIPTION = 'Archive up to 200 explicitly named Completed Tasks through the existing POST /tasks/bulk-archive policy. The server checks each Task separately under current authority. Returns results in input order, with concealed NOT_FOUND for out-of-grant Tasks and explicit results for non-completed or already archived Tasks; a partial failure is never hidden. Re-read the Tasks after an uncertain result. Retry contract: a repeat evaluates each Task again, so Tasks archived by the first call report ALREADY_ARCHIVED and other results may reflect current state. Re-read the per-Task results after an uncertain outcome.';
+const SR_S1_S2_SEARCH_CLAUSE = ' A group may carry reading (kinds, rules, optional hint and reranker); a hit may carry match (words share, optional meaning, strength, wordScoreRaw and rules), and a non-empty group with no strong hit states No strong match.';
 
 const EXPECTED_REQUEST_HANDLERS = ['tools/list', 'tools/call'];
 /**
@@ -1341,7 +1838,7 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
 
   it('is not vacuous: the surface it censuses is actually there', () => {
     expect(sources.map((entry) => entry.file)).toEqual([
-      'bootstrapGate.ts', 'contract/protocolRevision.ts', 'httpRoute.ts', 'inProcess.ts',
+      'bootstrapGate.ts', 'contract/protocolRevision.ts', 'gatewayExecute.ts', 'httpRoute.ts', 'inProcess.ts',
       'provenance.ts', 'registry.ts', 'rest.ts', 'server.ts', 'shape.ts', 'stdio.ts', 'taskHistoryRead.ts',
       'toolResultBoundary.ts', 'webBridge.ts',
     ]);
@@ -1536,9 +2033,66 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
       ].join('\n---\n');
       const digest = `sha256-${crypto.createHash('sha256').update(manifest, 'utf8').digest('hex')}`;
       expect(digest).toBe(MODEL_FACING_TEXT_DIGEST);
+      // Integration beta.167: restoring only the pre-2bc7b303 bulk-archive description digests back to the TEL-1 merge.
+      const preBpValidateManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preBpValidateManifest, 'utf8').digest('hex')}`).toBe('sha256-7b7f338fc9106d37641959282fbdae7cd98579d77caf54e75d137d6ae5c5b7ee');
+      const preKeyedManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preKeyedManifest, 'utf8').digest('hex')}`).toBe(PRE_KEYED_BULK_ARCHIVE_MODEL_FACING_TEXT_DIGEST);
+      const preTel1Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !TEL1_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preTel1Manifest, 'utf8').digest('hex')}`).toBe(PRE_TEL1_MODEL_FACING_TEXT_DIGEST);
+      // F8 forward (card 86508d90): the two moves since beta.162 are independent. Without the 5 F8 tools the
+      // manifest is card 419b1909's; with the pre-paging principal description it is F8's own beta.162 digest.
+      const F8_GATEWAY_TOOLS = ['relayhall_gateway_verify_identity', 'relayhall_gateway_confirm_link', 'relayhall_gateway_access_check', 'relayhall_gateway_execute', 'relayhall_identity_links_list'];
+      const preF8Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !F8_GATEWAY_TOOLS.includes(tool.name) && !TEL1_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preF8Manifest, 'utf8').digest('hex')}`).toBe('sha256-4c74366db8c87dd8ecf748ed5221d2af65fac9b81108765b3701bcbd0cf8569b');
+      const prePagingManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => !PM_MAP_TOOLS.includes(tool.name) && !TEL1_TOOLS.includes(tool.name) && !BP_VALIDATE_TOOLS.includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_principal_list' ? PRE_PRINCIPAL_PAGING_DESCRIPTION : tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(prePagingManifest, 'utf8').digest('hex')}`).toBe('sha256-eb89645c3d9252da4de8819906364e7a42ecba64f62a9bc951aa9e6a71e3959c');
+      const prePakR1Manifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => ![...PM_MAP_TOOLS, 'relayhall_reports_access_dry_run', 'relayhall_knowledge_content_statistics_get', 'relayhall_access_object_get', 'relayhall_gateway_verify_identity', 'relayhall_gateway_confirm_link', 'relayhall_gateway_access_check', 'relayhall_gateway_execute', 'relayhall_identity_links_list', ...TEL1_TOOLS, ...BP_VALIDATE_TOOLS].includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_principal_list' ? PRE_PRINCIPAL_PAGING_DESCRIPTION : tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(prePakR1Manifest, 'utf8').digest('hex')}`).toBe('sha256-08cb81c76470fea757b9a95e667974ca46c855afb462a086421e6bd4c0922ede');
+      const preSrManifest = [
+        `INSTRUCTIONS\n${serverModule.INSTRUCTIONS}`,
+        ...(MCP_TOOLS as Array<{ name: string; description: string }>)
+          .filter((tool) => ![...PM_MAP_TOOLS, 'relayhall_reports_access_dry_run', 'relayhall_knowledge_content_statistics_get', 'relayhall_access_object_get', 'relayhall_gateway_verify_identity', 'relayhall_gateway_confirm_link', 'relayhall_gateway_access_check', 'relayhall_gateway_execute', 'relayhall_identity_links_list', ...TEL1_TOOLS, ...BP_VALIDATE_TOOLS].includes(tool.name))
+          .map((tool) => `${tool.name}\n${tool.name === 'relayhall_knowledge_source_search' ? tool.description.replace(SR_S1_S2_SEARCH_CLAUSE, '') : tool.name === 'relayhall_principal_list' ? PRE_PRINCIPAL_PAGING_DESCRIPTION : tool.name === 'relayhall_task_archive_bulk' ? PRE_KEYED_BULK_ARCHIVE_DESCRIPTION : tool.description}`),
+      ].join('\n---\n');
+      expect(`sha256-${crypto.createHash('sha256').update(preSrManifest, 'utf8').digest('hex')}`).toBe('sha256-cd1f5048c4c22429cefe40f31b3867912c8253245280e8f7c249e2520e01321f');
+      // Card 419b1909: the digest moved because the principal list now says the board pages it, by value.
+      expect(MCP_TOOLS.find((tool: { name: string }) => tool.name === 'relayhall_principal_list').description).toBe(PRINCIPAL_PAGING_DESCRIPTION);
       const preview = MCP_TOOLS.find((tool: { name: string }) => tool.name === 'relayhall_access_preview');
       expect(preview.description).toContain('Self-only GET /principals/me/effective-access');
       expect(preview.description).toContain('task-state, step-up and handler checks still gate real acts');
+      const whoami = MCP_TOOLS.find((tool: { name: string }) => tool.name === 'relayhall_principal_whoami');
+      expect(whoami.description).toContain('authority source (account role or credential) and narrowed scopes');
       expect(preview.inputSchema.properties.limit.maximum).toBe(50);
       expect(preview.inputSchema.properties).not.toHaveProperty('principalId');
       for (const name of ['relayhall_task_arm', 'relayhall_task_park']) {
@@ -1560,10 +2114,11 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
       expect(serverModule.INSTRUCTIONS).toContain('bootstrap first');
       expect(serverModule.INSTRUCTIONS).toContain('relayhall_brief_compile');
       expect(serverModule.INSTRUCTIONS).toContain(BUILT_IN_WORKFLOW_GUIDANCE);
+      expect(serverModule.INSTRUCTIONS).toContain(WORKER_INFLOW_SENTENCE);
       expect(manifest.startsWith('INSTRUCTIONS\n')).toBe(true);
-      const native = new Map((MCP_TOOLS as Array<{name:string;description:string;plane:string;scope:string}>).map(t=>[t.name,t]));
+      const native = new Map((MCP_TOOLS as Array<{name:string;description:string;plane:string;scope:string;readOnly?:true}>).map(t=>[t.name,t]));
       // MOVES with card 40e0e542: the default-scope sentence, by value.
-      expect(native.get('relayhall_knowledge_source_search')?.description).toBe('Search authorized knowledge sources with hard source, kind and category narrowing. Read-only; results grouped by source, coverage first. Query text is sent to selected sources. Current knowledge is searched by default; the archive categories a source declares are searched only with includeArchive: true, and every answer states which was searched.');
+      expect(native.get('relayhall_knowledge_source_search')?.description).toBe("Search authorized knowledge sources with hard source, kind and category narrowing. Read-only; results grouped by source, coverage first. Query text is sent to selected sources. Current knowledge is searched by default; the archive categories a source declares are searched only with includeArchive: true, and every answer states which was searched. A hit may carry explain (the retrievers that matched it, its rank in each leg, and the source's own score with the best possible score in that mode), authorityClass, and superseded (a newer version exists; by is its sealed handle, given only when you may read it). Older versions are returned only with includeSuperseded: true. A hit's noteId (parentNoteId, byNoteId beside their handles) is the same for the same note in every answer to you, differs for another caller, and is never an input. A group may carry reading (kinds, rules, optional hint and reranker); a hit may carry match (words share, optional meaning, strength, wordScoreRaw and rules), and a non-empty group with no strong hit states No strong match.");
       expect(native.get('relayhall_knowledge_source_get')?.description).toBe('Fetch an authorized cited revision using its sealed address. Optional sealed continuation retrieves the next byte window; address possession grants no authority.');
       // RB-11 Governor v0 (b796067e): the three write relays, by value.
       expect(native.get('relayhall_knowledge_note_propose')?.description).toBe('Propose a note for a registered knowledge source to write. Returns the exact bytes the source would write (content_base64, sha256) and who could read them (audience); nothing is written until commit. Default target: the Task project when you work in a Task context, else your personal notes. RelayHall relays the note and stores no note content.');
@@ -1575,8 +2130,11 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
       }
       for (const name of BOOTSTRAP_GATED_READ_TOOLS) {
         expect(native.get(name)?.plane).toBe('work');
-        expect(native.get(name)?.scope).toBe('knowledge-contents:read');
+        expect(native.get(name)?.readOnly).toBe(true);
       }
+      for (const name of BOOTSTRAP_GATED_CONTENT_TOOLS) expect(native.get(name)?.scope).toBe('knowledge-contents:read');
+      for (const name of BOOTSTRAP_GATED_ADMINISTRATOR_READ_TOOLS) expect(native.get(name)?.scope).toBe('services:read');
+      for (const name of BOOTSTRAP_GATED_AUTHENTICATED_READ_TOOLS) expect(native.get(name)?.scope).toBe('authenticated');
       // Card fb06c930: the digest moved BECAUSE the retry sentences landed, and
       // this is what says so. Each declared sentence is present in the live
       // description of the tool it names — so a digest that matched with the
@@ -1904,11 +2462,18 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
         relayhall_task_report_reconcile: {task:sourceId,idempotencyKey:'isolation-report-key',requestHash:'a'.repeat(64)},
         relayhall_knowledge_source_search: {q:'posture fixture',sources:[sourceId],kinds:['docs'],categories:['relaybrain:note'],limitPerSource:2},
         relayhall_knowledge_source_get: {handle:'fixture.sealed.address',continuation:'fixture.sealed.next',ifNoneMatch:'a'.repeat(64)},
+        relayhall_knowledge_note_links: {handle:'fixture.sealed.address',depth:2,after:'fixture.sealed.next'},
+        relayhall_knowledge_note_list: {source:sourceId,type:'moc',group:'moc',order:'path',after:'fixture.sealed.next'},
+        relayhall_knowledge_note_edges: {handles:['fixture.sealed.address','fixture.sealed.other']},
+        relayhall_knowledge_document_status: {handle:'fixture.sealed.address',source:sourceId},
+        relayhall_knowledge_source_registration_get: {source:sourceId},
+        relayhall_knowledge_source_return_bundle_get: {source:sourceId},
+        relayhall_knowledge_source_status_get: {source:sourceId},
       };
       const originalBoard = restModule.board;
       const nativeCalls: Array<{name:string;authorization:string}> = [];
       jest.spyOn(restModule, 'board').mockImplementation(async (ctx, call) => {
-        if (!BOOTSTRAP_GATED_READ_TOOLS.includes(ctx.toolName)) return originalBoard(ctx, call);
+        if (!BOOTSTRAP_GATED_CONTENT_TOOLS.includes(ctx.toolName)) return originalBoard(ctx, call);
         const caller = CALLERS.find(c=>ctx.authorization==='Bearer '+c.token);
         expect(caller).toBeDefined();
         nativeCalls.push({name:ctx.toolName,authorization:ctx.authorization});
@@ -1916,6 +2481,22 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
         if (ctx.toolName==='relayhall_knowledge_source_search') {
           expect(call).toMatchObject({method:'POST',path:'/knowledge-queries',body:{...nativeArgs[ctx.toolName],protocol_version:2}});
           return {coverage:{consulted:[sourceId],answered:[sourceId],timedOut:[],unavailable:[],refusedBySource:[],refusedByPolicy:[],skipped:[],partialSources:[],truncatedResults:[],invalidResults:[]},groups:[{sourceId,sourceSlug:'fixture',results:[{handle:'fixture.sealed.address',title:caller!.handle,snippet:'Synthetic caller-specific read',compartment:'fixture',contentKind:'docs',category:'relaybrain:note',score:1}]}],auditRef:'ka_'+'a'.repeat(32)};
+        }
+        if (ctx.toolName==='relayhall_knowledge_note_links') {
+          expect(call).toMatchObject({method:'GET',path:'/knowledge-contents/neighbourhood',query:{handle:'fixture.sealed.address',depth:'2',after:'fixture.sealed.next'}});
+          return {protocol_version:2,status:'neighbourhood',sourceId,start:{handle:'fixture.sealed.address',title:caller!.handle,references:[]},nodes:[],truncated:false,retrieval:{status:'complete',reasons:[]},auditRef:'ka_'+'a'.repeat(32)};
+        }
+        if (ctx.toolName==='relayhall_knowledge_note_list') {
+          expect(call).toMatchObject({method:'GET',path:'/knowledge-notes',query:{sourceId,type:'moc',group:'moc',order:'path',after:'fixture.sealed.next'}});
+          return {protocol_version:2,status:'list',sourceId,notes:[{handle:'fixture.sealed.address',title:caller!.handle,contentKind:'docs',category:'relaybrain:note',compartment:{id:sourceId},snippet:''}],truncated:false,retrieval:{status:'complete',reasons:[]},auditRef:'ka_'+'a'.repeat(32)};
+        }
+        if (ctx.toolName==='relayhall_knowledge_note_edges') {
+          expect(call).toMatchObject({method:'POST',path:'/knowledge-contents/edges',body:{handles:['fixture.sealed.address','fixture.sealed.other']}});
+          return {protocol_version:2,status:'edges',sourceId,edges:[{from:'fixture.sealed.address',to:'fixture.sealed.other'}],retrieval:{status:'complete',reasons:[caller!.handle]},auditRef:'ka_'+'a'.repeat(32)};
+        }
+        if (ctx.toolName==='relayhall_knowledge_document_status') {
+          expect(call).toMatchObject({method:'POST',path:`/knowledge-sources/${sourceId}/documents/status`,body:{handle:'fixture.sealed.address'}});
+          return {source:{id:sourceId,slug:'fixture',name:caller!.handle},status:'published',ref_id:'fixture-doc',media_type:'application/pdf',byte_length:1024,sha256:'a'.repeat(64)};
         }
         expect(call).toMatchObject({method:'GET',path:'/knowledge-contents',query:nativeArgs[ctx.toolName]});
         return {status:'content',content_base64:Buffer.from(caller!.handle).toString('base64')};
@@ -2025,7 +2606,7 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
           expect(search).not.toContain(otherCaller.handle);
           expect(round1[caller.keyId].relayhall_knowledge_source_get).not.toContain(Buffer.from(otherCaller.handle).toString('base64'));
         }
-        for (const name of BOOTSTRAP_GATED_READ_TOOLS) expect(nativeCalls.some(c=>c.name===name&&c.authorization==='Bearer '+caller.token)).toBe(true);
+        for (const name of BOOTSTRAP_GATED_CONTENT_TOOLS) expect(nativeCalls.some(c=>c.name===name&&c.authorization==='Bearer '+caller.token)).toBe(true);
       }
     });
 
@@ -2079,6 +2660,7 @@ describe('the MCP stateless posture gate (S-A6 / de73f9f8 §1.3, items 1–6)', 
       } });
       const instructions = JSON.parse(initialized.body).result.instructions as string;
       expect(instructions).toContain(BUILT_IN_WORKFLOW_GUIDANCE);
+      expect(instructions).toContain(WORKER_INFLOW_SENTENCE);
       expect(instructions).not.toContain('Project Charter');
     });
   });

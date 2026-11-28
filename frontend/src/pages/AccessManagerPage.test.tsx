@@ -17,12 +17,25 @@
  *    page (T7 board-only + §7.6), and no /approve request fires without a
  *    minted token;
  *  - a suspended warrant renders its loud suspension flag (AZ-31a).
+ *
+ * Card 94e78d19 (slice ADM-S3) split the page (design 3.2). Agents and
+ * warrants keeps Mint, the Warrant registry and Credential reveals; the
+ * inventory and remediation queues are on Access review, Group roles on
+ * Groups, and the approvals queue is the hub's. The queue cases here drive the
+ * old mount through `components/approvals/__fixtures__/accessManagerQueueMount`,
+ * composed exactly as the page composed it.
  */
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 
 const useMyPrincipal = vi.fn();
 const usePrincipals = vi.fn();
@@ -44,7 +57,10 @@ vi.mock('../utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from './AccessManagerPage';
+import { AgentsAndWarrantsPage } from './AccessManagerPage';
+import { AccessReviewPage } from './AccessReviewPage';
+import { GroupsPage } from './GroupsPage';
+import { AccessManagerQueueMount } from '../components/approvals/__fixtures__/accessManagerQueueMount';
 
 const APPROVAL_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 
@@ -79,65 +95,98 @@ function seedRoutes() {
   routes.set('/groups/directory-sync', { success: true, providers: [] });
 }
 
-function renderPage(entry = '/settings/access-manager') {
-  render(<MemoryRouter initialEntries={[entry]}><AccessManagerPage /></MemoryRouter>);
+function renderPage(entry = '/settings/agents') {
+  render(<MemoryRouter initialEntries={[entry]}><AgentsAndWarrantsPage /></MemoryRouter>);
+}
+
+/** The old Access manager queue mount, for the approval cases (see the header). */
+function renderQueue(entry: string) {
+  render(<MemoryRouter initialEntries={[entry]}><AccessManagerQueueMount /></MemoryRouter>);
 }
 
 afterEach(() => { cleanup(); vi.clearAllMocks(); fetchCalls.length = 0; });
 
+// The four flows that pass through the step-up dialog drive the WHOLE page (five
+// cards and their reads) through five to seven user acts, each a full re-render.
+// That is CPU work with no clock in it, so on a loaded runner it outgrows vitest's
+// 5 s default without being stuck. The budget covers those four tests only and
+// stays bounded: a real hang still fails at 30 s.
+const STEP_UP_FLOW_TIMEOUT_MS = 30_000;
+
 describe('AccessManagerPage', () => {
-  test('a non-root Account reaches its self-scoped queues; root-only panels stay hidden (§6.1/AZ-16, B3)', async () => {
+  test('a non-root Account reaches Agents and warrants, self-scoped; no root-only panel and no queue (§6.1/AZ-16, B3; ADM-S3)', async () => {
     useMyPrincipal.mockReturnValue({ me: { id: 'p1', role: 'user' }, scopes: ['tasks:read'], loading: false });
     usePrincipals.mockReturnValue({ principals: [] });
     seedRoutes();
     renderPage();
-    expect(await screen.findByRole('heading', { name: /Pending approvals/ })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: /Warrant registry/ })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: 'Agents and warrants' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Mint an agent/ })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /Warrant registry/ })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /Credential reveals/ })).toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: /Granted-access inventory/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: /Remediation queues/ })).not.toBeInTheDocument();
+    for (const moved of [/Pending approvals/, /Granted-access inventory/, /Remediation queues/, /^Roles$/, /Identity providers/, /Group directory bindings/, /Group roles/]) {
+      expect(screen.queryByRole('heading', { name: moved }), String(moved)).not.toBeInTheDocument();
+    }
     expect(fetchCalls.some((call) => call.url.includes('/remediation-queue') || call.url.includes('what-if'))).toBe(false);
-    // The self-scoped queue content renders (the backend already filtered it).
-    expect(await screen.findByText('conn-alpha')).toBeInTheDocument();
+    expect(fetchCalls.some((call) => /\/approvals(\?|$)/.test(call.url))).toBe(false);
   });
 
-  test('the Group roles sub-panel: read-only for a principals:read session, absent without it, with appoint for root (LENSES-c c1-A)', async () => {
+  test('the Group roles panel is on Groups: read-only for a principals:read session, absent without it, with appoint for root (LENSES-c c1-A; ADM-S3)', async () => {
     usePrincipals.mockReturnValue({ principals: [] });
     seedRoutes();
+    const renderGroups = () => render(<MemoryRouter initialEntries={['/admin/groups']}><GroupsPage /></MemoryRouter>);
     useMyPrincipal.mockReturnValue({ me: { id: 'p1', role: 'user' }, scopes: ['tasks:read'], loading: false });
-    renderPage();
-    expect(await screen.findByRole('heading', { name: /Pending approvals/ })).toBeInTheDocument();
+    renderGroups();
+    expect(await screen.findByRole('heading', { level: 1, name: 'Groups' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: /Group roles/ })).not.toBeInTheDocument();
     cleanup();
     useMyPrincipal.mockReturnValue({ me: { id: 'p2', role: 'editor' }, scopes: ['tasks:read', 'principals:read'], loading: false });
-    renderPage();
+    renderGroups();
     expect(await screen.findByRole('heading', { name: /Group roles/ })).toBeInTheDocument();
     expect(screen.getByText(/Only a root login session appoints or removes a role/)).toBeInTheDocument();
     cleanup();
     useMyPrincipal.mockReturnValue({ me: { role: 'orchestrator' }, scopes: ['root'], loading: false });
-    renderPage();
+    renderGroups();
     expect(await screen.findByRole('heading', { name: /Group roles/ })).toBeInTheDocument();
     expect(screen.getByText(/Appointing and removing are root login-session acts/)).toBeInTheDocument();
   });
 
-  test('renders the five card surfaces for a root session', async () => {
+  test('for a root session every surface the page had is on exactly one page now (ADM-S3)', async () => {
     useMyPrincipal.mockReturnValue({ me: { role: 'orchestrator' }, scopes: ['root'], loading: false });
     usePrincipals.mockReturnValue({ principals: [] });
     seedRoutes();
     renderPage();
-    expect(await screen.findByRole('heading', { name: /Pending approvals/ })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: /Warrant registry/ })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: /Granted-access inventory/ })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /Warrant registry/ })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /Credential reveals/ })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /Pending approvals/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /Granted-access inventory/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /Remediation queues/ })).not.toBeInTheDocument();
+    cleanup();
+    render(<MemoryRouter initialEntries={['/admin/access-review']}><AccessReviewPage /></MemoryRouter>);
+    expect(await screen.findByRole('heading', { name: /Granted-access inventory/ })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /Remediation queues/ })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /Warrant registry/ })).not.toBeInTheDocument();
+    cleanup();
+    renderQueue('/settings/access-manager');
+    expect(await screen.findByRole('heading', { name: /Pending approvals/ })).toBeInTheDocument();
     expect(await screen.findByText('conn-alpha')).toBeInTheDocument();
+  });
+
+  test('Access review mounts nothing for a session that is not root, even if reached', async () => {
+    useMyPrincipal.mockReturnValue({ me: { id: 'p-op', role: 'operator' }, scopes: ['principals:read', 'principals:admin'], loading: false });
+    usePrincipals.mockReturnValue({ principals: [] });
+    seedRoutes();
+    render(<MemoryRouter initialEntries={['/admin/access-review']}><AccessReviewPage /></MemoryRouter>);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Access review' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /Granted-access inventory/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /Remediation queues/ })).not.toBeInTheDocument();
+    expect(fetchCalls.some((call) => call.url.includes('/remediation-queue') || call.url.includes('what-if'))).toBe(false);
   });
 
   test('the deep link expands and marks the linked approval — no authority, only focus (T8)', async () => {
     useMyPrincipal.mockReturnValue({ me: { role: 'orchestrator' }, scopes: ['root'], loading: false });
     usePrincipals.mockReturnValue({ principals: [] });
     seedRoutes();
-    renderPage(`/settings/access-manager?approval=${APPROVAL_ID}`);
+    renderQueue(`/settings/access-manager?approval=${APPROVAL_ID}`);
     const item = (await screen.findByText('conn-alpha')).closest('li');
     expect(item).toHaveClass('axm-item--linked');
     // Expanded via the deep link: the requested-scope editor is visible…
@@ -150,7 +199,7 @@ describe('AccessManagerPage', () => {
     useMyPrincipal.mockReturnValue({ me: { role: 'orchestrator' }, scopes: ['root'], loading: false });
     usePrincipals.mockReturnValue({ principals: [] });
     seedRoutes();
-    renderPage(`/settings/access-manager?approval=${APPROVAL_ID}`);
+    renderQueue(`/settings/access-manager?approval=${APPROVAL_ID}`);
     await screen.findByText('conn-alpha');
     const none = await screen.findByText(/^None\. With tasks:write the agent can claim, move, report on and finish its bound task/);
     expect(none).toHaveTextContent('that task only, and never beyond what the requesting connector may do there');
@@ -167,7 +216,7 @@ describe('AccessManagerPage', () => {
     approvals[0].requestedRules = [{
       resourceType: 'task', selectorForm: 'exact', selectorIds: ['cccccccc-cccc-4ccc-8ccc-cccccccccccc'], verbs: ['read', 'write'],
     }];
-    renderPage(`/settings/access-manager?approval=${APPROVAL_ID}`);
+    renderQueue(`/settings/access-manager?approval=${APPROVAL_ID}`);
     await screen.findByText('conn-alpha');
     const rule = await screen.findByRole('checkbox', { name: /read\/write on 1 exact task/ });
     expect(screen.queryByText(/^Every rule unticked/)).not.toBeInTheDocument();
@@ -184,7 +233,7 @@ describe('AccessManagerPage', () => {
     useMyPrincipal.mockReturnValue({ me: { role: 'orchestrator' }, scopes: ['root'], loading: false });
     usePrincipals.mockReturnValue({ principals: [] });
     seedRoutes();
-    renderPage(`/settings/access-manager?approval=${APPROVAL_ID}`);
+    renderQueue(`/settings/access-manager?approval=${APPROVAL_ID}`);
     await screen.findByText('conn-alpha');
     const approve = await screen.findByRole('button', { name: /^Approve$/ });
     await userEvent.click(approve);
@@ -200,7 +249,7 @@ describe('AccessManagerPage', () => {
     });
     const decide = fetchCalls.find((call) => call.url.includes('/approve'));
     expect(String(decide!.options?.body)).toContain('rhsu_test_token');
-  });
+  }, STEP_UP_FLOW_TIMEOUT_MS);
 
   test('an Identity-provider-only owner approves through single sign-on: no password, and the collected token reaches /approve (a3e76724)', async () => {
     useMyPrincipal.mockReturnValue({ me: { role: 'orchestrator' }, scopes: ['root'], loading: false });
@@ -215,7 +264,7 @@ describe('AccessManagerPage', () => {
     const popup = { location: { href: '' }, close: vi.fn() };
     const openSpy = vi.spyOn(window, 'open').mockImplementation(() => popup as unknown as Window);
     try {
-      renderPage(`/settings/access-manager?approval=${APPROVAL_ID}`);
+      renderQueue(`/settings/access-manager?approval=${APPROVAL_ID}`);
       await screen.findByText('conn-alpha');
       await userEvent.click(await screen.findByRole('button', { name: /^Approve$/ }));
       expect(await screen.findByRole('dialog')).toBeInTheDocument();
@@ -240,7 +289,7 @@ describe('AccessManagerPage', () => {
     } finally {
       openSpy.mockRestore();
     }
-  });
+  }, STEP_UP_FLOW_TIMEOUT_MS);
 
   test('a revealed one-time secret stays visible after the counter refresh until dismissed (B4)', async () => {
     useMyPrincipal.mockReturnValue({ me: { id: 'p1', role: 'orchestrator' }, scopes: ['root'], loading: false });
@@ -256,7 +305,9 @@ describe('AccessManagerPage', () => {
     routes.set('/auth/step-up', { success: true, stepUpToken: 'rhsu_reveal_token' });
     renderPage();
     await screen.findByRole('heading', { name: /Credential reveals/ });
-    await userEvent.selectOptions(screen.getByLabelText('Identity whose credentials to list'), 'c1');
+    await userEvent.click(screen.getByLabelText('Identity whose credentials to list'));
+    await userEvent.type(screen.getByRole('searchbox', { name: 'Search Identity whose credentials to list' }), 'conn-alpha');
+    await userEvent.click(screen.getByRole('option', { name: /conn-alpha/ }));
     await userEvent.click(await screen.findByRole('button', { name: /Reveal/ }));
     await userEvent.type(await screen.findByLabelText('Password'), 'hunter2');
     await userEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -266,7 +317,7 @@ describe('AccessManagerPage', () => {
     expect(listCalls.length).toBeGreaterThanOrEqual(2);
     await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByText('rh_dev_secret_once')).not.toBeInTheDocument();
-  });
+  }, STEP_UP_FLOW_TIMEOUT_MS);
 
   test('the GUI session mint renders the COMPLETE one-time pack until dismissed (§7.4/§8.5, review a0411f86 B1)', async () => {
     useMyPrincipal.mockReturnValue({ me: { id: 'p1', role: 'orchestrator' }, scopes: ['root'], loading: false });
@@ -296,7 +347,11 @@ describe('AccessManagerPage', () => {
     renderPage();
     await screen.findByRole('heading', { name: /Mint an agent/ });
     await userEvent.click(screen.getByRole('button', { name: 'New agent' }));
-    await userEvent.type(screen.getByLabelText('Task id'), 'cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+    // Pasted, not typed: typing re-rendered the whole page once per character (36
+    // renders), which is what outgrew the 5 s default on a loaded runner. The field
+    // still receives a real input event and the mint below reads its value.
+    await userEvent.click(screen.getByLabelText('Task id'));
+    await userEvent.paste('cccccccc-cccc-4ccc-8ccc-cccccccccccc');
     await userEvent.click(screen.getByRole('button', { name: 'Mint agent' }));
     await userEvent.type(await screen.findByLabelText('Password'), 'hunter2');
     await userEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -314,7 +369,7 @@ describe('AccessManagerPage', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByText('rh_dev_pack_secret')).not.toBeInTheDocument();
     expect(screen.queryByText('THE COMPILED BRIEF BODY')).not.toBeInTheDocument();
-  });
+  }, STEP_UP_FLOW_TIMEOUT_MS);
 
   test('a suspended warrant renders its loud suspension flag (AZ-31a)', async () => {
     useMyPrincipal.mockReturnValue({ me: { role: 'orchestrator' }, scopes: ['root'], loading: false });

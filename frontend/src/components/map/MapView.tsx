@@ -1,15 +1,17 @@
 import { MapConnection } from './MapConnection';
 import { MapViewportCard, containerCardInViewport, boundedHeaderStyle } from './MapViewportCard';
 import { useArchiveVisibility } from './useArchiveVisibility';
-import { recordMapMeasurements, type MapMeasurements } from './mapMeasurements';
 import { ArchiveMotionPlane } from './ArchiveMotionPlane';
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { FileText, LayoutGrid, List, Maximize2, Minus, PanelBottom, Plus } from 'lucide-react';
+import { FileText, Info, LayoutGrid, List, Maximize2, Minus, PanelBottom, Plus } from 'lucide-react';
 
 import { Button } from '../Button';
 import { IconButton } from '../ui/IconButton';
 import { SegmentedControl, type SegmentedOption } from '../ui/SegmentedControl';
 import { TaskCard } from '../tasks/TaskCard';
+import { useMyPrincipal } from '../../hooks/usePrincipals';
+import { useTaskAgentWrites } from '../../hooks/useTaskAgentWrites';
+import { sessionActivityApplies, useTaskSessionActivity } from '../../hooks/useTaskSessionActivity';
 import type { Task } from '../../types/task';
 import type { MapGraphQuery } from './mapGraphApi';
 import type { MapPlaneJob } from './mapPlaneWorkerClient';
@@ -23,7 +25,8 @@ import {
   detailBandFor,
   useMapData,
 } from './useMapData';
-import { useMapInteractions } from './useMapInteractions';
+import { useMapMeasurements } from './useMapMeasurements';
+import { useMapCanvasControls } from './useMapCanvasControls';
 import { clampScale, planeFitScale, PLANE_SCALE_MIN, SCALE_MIN, useMapViewState } from './useMapViewState';
 import {
   buildTreeModel,
@@ -85,7 +88,12 @@ import {
   type PlaneLayoutResult,
   type PlaneTier,
 } from './mapPlaneModel';
-import { MapCardTitle } from './MapCardTitle';
+import { MapCardTitle, MapPageLink, type MapCardOpen } from './MapCardTitle';
+import { aggregatePagePath, mapPageIndex, type MapProjectDirectoryEntry } from './mapPageLinks';
+import { useNavigate } from 'react-router-dom';
+import { openInPlace, useRouteHref } from '../../utils/openInPlace';
+import { MapLegend } from './MapLegend';
+import { REGION_STATE_CLASS, edgeStateOfUpstream } from './mapLegend';
 import { MapAggregateCard, type MapAggregateCardFacts } from './MapAggregateCard';
 import {
   REPORT_PREVIEW_LIMIT,
@@ -120,6 +128,14 @@ export interface MapViewProps {
    * for a Task, so the Map asks rather than navigating on its own.
    */
   onOpenReport?: (reportId: string) => void;
+  /**
+   * The Project directory the page already reads (E796). It names the Project
+   * of a lane whose Tasks carry no Phase, so that Project's tile can open its
+   * page; without it such a tile keeps its selection control only.
+   */
+  projects?: readonly MapProjectDirectoryEntry[] | null;
+  /** Opens a router path in place: a Project's or a Phase's page (E796). */
+  onOpenPath?: (path: string) => void;
 }
 
 const ORGANIZATION_LABELS: Record<MapOrganization, string> = {
@@ -181,10 +197,10 @@ const ORGANIZATION_OPTIONS: Array<SegmentedOption<MapOrganization>> = (
  * work.
  */
 export const planeStateClass = (facts: AggregateFacts): string => {
-  if (facts.stuck > 0) return ' map-container--stuck';
+  if (facts.stuck > 0) return ` ${REGION_STATE_CLASS.stuck}`;
   const active = facts.taskCount - facts.archived;
-  if (facts.taskCount > 0 && active === 0) return ' map-container--archived';
-  if (active > 0 && facts.completed >= active) return ' map-container--complete';
+  if (facts.taskCount > 0 && active === 0) return ` ${REGION_STATE_CLASS.archived}`;
+  if (active > 0 && facts.completed >= active) return ` ${REGION_STATE_CLASS.complete}`;
   return '';
 };
 
@@ -240,8 +256,41 @@ export const CONTINUOUS_PLANE_ORGANIZATIONS: readonly MapOrganization[] = ['hori
 const EMPTY_GRAPH = { nodes: [], edges: [], phases: [], reports: [] };
 const EMPTY_LAYOUT: PlaneLayoutResult = { elements: [], width: 0, height: 0, anchors: EMPTY_PLANE_ANCHORS };
 
-export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenReport }) => {
+export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenReport, projects, onOpenPath }) => {
   const { graph: loadedGraph, authorityEpoch, authorityReady, isLoading, error, pulsed, refetch } = useMapData(query);
+  // One agent-writes read (contract v2) for the Map's In Progress Tasks: the
+  // id set is every In Progress node the read returned, not the ones in view,
+  // so panning and zooming never restart the loop.
+  const { me } = useMyPrincipal();
+  const agentWriteIds = useMemo(() => loadedGraph.nodes.filter(node => node.status === 'in-progress').map(node => node.id),
+    [loadedGraph]);
+  const agentWrites = useTaskAgentWrites(agentWriteIds, me?.id ?? null);
+  // Telemetry design v3 section 4.3: one session-activity read for the Map's
+  // In Progress, Review and Stuck Tasks, on the same terms (every such node
+  // the read returned, so panning and zooming never restart the loop).
+  const sessionActivityIds = useMemo(() => loadedGraph.nodes.filter(node => sessionActivityApplies(node)).map(node => node.id),
+    [loadedGraph]);
+  const sessionActivity = useTaskSessionActivity(sessionActivityIds, me?.id ?? null);
+  // ---- tiles that open pages (E795/E796/E797) -----------------------------
+  // Every opener is a real link to its page, so the browser's new-tab gestures
+  // work; a plain click opens in place, through the page's router.
+  const routeHref = useRouteHref();
+  const navigate = useNavigate();
+  const openPath = useCallback((path: string) => (onOpenPath ? onOpenPath(path) : navigate(path)),
+    [onOpenPath, navigate]);
+  const pageIndex = useMemo(() => mapPageIndex(loadedGraph, projects),
+    [loadedGraph, projects]);
+  const pageOpenOf = useCallback((aggregateId: string, facts: MapAggregateCardFacts): MapCardOpen | null => {
+    const path = aggregatePagePath(aggregateId, pageIndex);
+    if (!path) return null;
+    return {
+      href: routeHref(path),
+      accessibleName: facts.kind === 'project'
+        ? `Open project ${facts.label}`
+        : `Open phase ${facts.label} of project ${facts.laneLabel}`,
+      onOpen: () => openPath(path),
+    };
+  }, [pageIndex, routeHref, openPath]);
   // ---- the Reports display mode (card 742fae98) ----------------------------
   // The stored choice is the principal's preference; the local copy answers
   // the click at once and survives a save the server refuses, for this visit.
@@ -250,6 +299,8 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
   const [reportsMode, setReportsMode] = useState<MapReportsMode>(storedReportsMode);
   useEffect(() => { setReportsMode(storedReportsMode); }, [storedReportsMode]);
   const [reportsModeStatus, setReportsModeStatus] = useState<string | null>(null);
+  const [legendOpen, setLegendOpen] = useState(false);
+  const closeLegend = useCallback(() => setLegendOpen(false), []);
   const chooseReportsMode = useCallback((next: MapReportsMode) => {
     setReportsMode(next);
     setReportsModeStatus(null);
@@ -290,53 +341,19 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
   useEffect(() => {
     if (!rectangular) applyView(previous => ({ ...previous, organization: 'horizontal' }));
   }, [rectangular, applyView]);
-  /** §4: which tile the reader is pointing at, or has focused. Collapsed
-   *  cross-lane edges are disclosed through this, so it must be state — those
-   *  edges are not in the DOM for a stylesheet to reveal. */
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
-
   // ---- measurement: the SizeMap is the layout's only source of geometry ----
   // Tiles report their real box; the layout re-runs with measured values.
   // Nothing here guesses a height (diagnosis 7fa7e605 P3).
-  const [measurements, setMeasurements] = useState<MapMeasurements>({ sizes: {}, planeSizes: {} });
-  const { sizes, planeSizes } = measurements;
-  // Ref callbacks run among DOM mutations. Defer dimension reads until all
-  // refs for this commit have attached, rather than forcing layout per ref.
-  const pendingMeasurements = useRef(new Map<string, { element: HTMLElement; planeGeometry: boolean }>());
-  const measure = useCallback((id: string, element: HTMLElement | null, planeGeometry = false) => {
-    if (element) pendingMeasurements.current.set(id, { element, planeGeometry });
-    else pendingMeasurements.current.delete(id);
-  }, []);
-  useLayoutEffect(() => {
-    if (!pendingMeasurements.current.size) return;
-    // offsetWidth/Height remain untransformed layout dimensions, in plane
-    // units. Read every attached element before publishing any state change.
-    const batch = [...pendingMeasurements.current].map(([id, { element, planeGeometry }]) => ({
-      id, w: element.offsetWidth, h: element.offsetHeight, planeGeometry,
-    }));
-    pendingMeasurements.current.clear();
-    setMeasurements(previous => recordMapMeasurements(previous, batch));
-  });
-
+  const { sizes, planeSizes, measure } = useMapMeasurements();
 
   /** Reader navigation takes ownership from any earlier arrival/explicit Fit. */
   const correctiveFitRef = useRef<CorrectiveFitState>(INITIAL_CORRECTIVE_FIT);
-  const onZoom = useCallback((factor: number, anchor: { x: number; y: number }) => {
+  const resetCorrectiveFit = useCallback(() => {
     correctiveFitRef.current = INITIAL_CORRECTIVE_FIT;
-    zoomBy(factor, anchor);
-  }, [zoomBy]);
-  const viewportRef = useRef({ width: 0, height: 0 });
-  const onZoomCentre = useCallback((factor: number) => {
-    correctiveFitRef.current = INITIAL_CORRECTIVE_FIT;
-    const { width, height } = viewportRef.current;
-    zoomBy(factor, { x: width / 2, y: height / 2 });
-  }, [zoomBy]);
-  const onPan = useCallback((dx: number, dy: number) => {
-    correctiveFitRef.current = INITIAL_CORRECTIVE_FIT;
-    panBy(dx, dy);
-  }, [panBy]);
-  const { canvasRef, viewport, isPanning } = useMapInteractions({ onZoom, onPan: onPan, onZoomCentre });
-  viewportRef.current = viewport;
+  }, []);
+  const {
+    hoveredId, setHoveredId, canvasRef, viewport, isPanning, onZoomCentre,
+  } = useMapCanvasControls({ zoomBy, panBy, onUserNavigate: resetCorrectiveFit });
 
   // The aggregate grid is built for the shape it will actually be read in, so
   // the layout depends on the viewport's aspect as well as on the data.
@@ -734,15 +751,13 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
 
 
   /** Chain state colours the edge (§4): red dammed, blue in flight, green satisfied. */
-  const edgeState = useCallback((toId: string) => {
-    const upstream = tileById.get(toId)?.node.status;
-    // "dammed" is the design's own word for a stuck upstream — the ratified
-    // vocabulary (b94dd86e) for this state is `stuck`/`dammed`.
-    if (upstream === 'stuck') return 'dammed';
-    if (upstream === 'completed') return 'satisfied';
-    if (upstream === 'in-progress' || upstream === 'review') return 'active';
-    return 'neutral';
-  }, [tileById]);
+  // "dammed" is the design's own word for a stuck upstream — the ratified
+  // vocabulary (b94dd86e) for this state is `stuck`/`dammed`. The mapping is
+  // the legend's table, so the legend's words cannot differ from it.
+  const edgeState = useCallback(
+    (toId: string) => edgeStateOfUpstream(tileById.get(toId)?.node.status),
+    [tileById],
+  );
 
   // §6's alternative is built from the GRAPH, so it is the same scope at every
   // altitude. Building it from the layout made it EMPTY at the aggregate
@@ -1310,7 +1325,8 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
   }, [authorityReady, error, continuous, isTaskAltitude, visibleEdges, tileById, taskAlpha,
     visibleAggregateEdges, aggregateById, aggregateReports, planeEdges, planeAggregateBox,
     detail.reports, visiblePills, edgeObstacles, routeEnvelope, view.organization, routeScale]);
-  const routing = useMapRoutes(routeInput, authorityScope, sourceGraph);
+  // E804: a live update re-routes only what moved; drawn paths stay drawn.
+  const routing = useMapRoutes(routeInput, authorityScope);
   const pendingRouteTitle = routing.error ? 'Connection calculation failed; retry connections' : 'Calculating connection…';
 
   // ---- the one-shot fit, consumed ONLY once measurement has CONVERGED ----
@@ -1661,7 +1677,7 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
         </div>
         {continuous ? (
           <>
-            {/* E466: on a phone this button and the two below are icon-only
+            {/* E466: on a phone this button and the three below are icon-only
                 squares (MapView.css hides the words visually, never from the
                 accessible name); the title is the tooltip. The desktop toolbar
                 is unchanged. */}
@@ -1720,6 +1736,16 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
           }}>
           Map and list
         </Button>
+        <Button variant="secondary" size="compact"
+          className="map-toolbar-iconbtn"
+          labelTip
+          title="Legend"
+          icon={<Info size={16} />}
+          ariaHaspopup="dialog"
+          ariaExpanded={legendOpen}
+          onClick={() => setLegendOpen(true)}>
+          Legend
+        </Button>
         <span className="map-scope-count">
           {graph.nodes.length} task{graph.nodes.length === 1 ? '' : 's'} in view
         </span>
@@ -1731,6 +1757,7 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
       </div>
 
       {labelTip}
+      {legendOpen ? <MapLegend onClose={closeLegend} /> : null}
 
       {/* The canvas is mounted unconditionally; status is an overlay. */}
       {/* The canvas is a focusable region: without a tab stop the whole
@@ -2208,8 +2235,15 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
             const chipAlpha = own
               ? (tierOf(own.id, own.laneId) === 'task' ? 1 : 0)
               : 1;
+            // E796: the Phase's name opens its page while the chip is the ink
+            // in charge; a hidden chip offers no link.
+            const chipOpen = own && chipAlpha >= 0.5
+              ? pageOpenOf(phaseKeyOfBand(own), { kind: 'phase', label: own.label,
+                laneLabel: own.laneLabel ?? own.laneId } as MapAggregateCardFacts)
+              : null;
             return (
             <span key={chip.id} className="map-band-chip"
+              data-stuck={own?.facts && own.facts.stuck > 0 ? 'true' : undefined}
               // The chip is held inside the band it labels: its cell comes
               // from the layout, which took it from the band's own width.
               // Left free, the chip's MEASURED width set the band's — and a
@@ -2227,8 +2261,11 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
                 <MapAggregateCard facts={{ ...own.facts, kind: 'phase', label: own.label,
                   laneLabel: own.laneLabel ?? own.laneId }}
                   internal={{ dependency: 0, knowledge: 0 }} selected={false}
-                  onSelect={() => {}} passive nameClass="map-band-name" goal={own.goal} showGoal={detail.goalLine} />
-              ) : <><span className="map-band-name">{(chip as any).label}</span>
+                  onSelect={() => {}} passive nameClass="map-band-name" goal={own.goal} showGoal={detail.goalLine}
+                  open={chipOpen} />
+              ) : <>{chipOpen
+                ? <MapPageLink open={chipOpen} className="map-band-name">{(chip as any).label}</MapPageLink>
+                : <span className="map-band-name">{(chip as any).label}</span>}
                 {(chip as any).goal ? <span className={`map-band-goal${detail.goalLine ? '' : ' map-contracted'}`}>{(chip as any).goal}</span> : null}</>}
             </span>
             );
@@ -2247,6 +2284,7 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
             const territory = planeLayout?.elements.find(element => element.kind === 'container' && element.laneId === laneKey);
             return (
             <div key={lane.id} className="map-lane-header"
+              data-stuck={((territory as any)?.facts?.stuck ?? lane.stuck) > 0 ? 'true' : undefined}
               style={{ left: lane.x, top: lane.y,
                 maxInlineSize: continuous && territory ? 220 : undefined,
                 opacity: headerAlpha * furnitureScale(`project:${laneKey}`),
@@ -2258,7 +2296,13 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
                   element.kind === 'container' && element.laneId === laneKey) as any)?.facts ?? lane),
                   kind: 'project', label: (lane as any).label, laneLabel: (lane as any).label }}
                 internal={{ dependency: 0, knowledge: 0 }} selected={false}
-                onSelect={() => {}} passive nameClass="map-lane-name" />
+                onSelect={() => {}} passive nameClass="map-lane-name"
+                // E796: the Project's name opens its page while the header is
+                // the ink in charge; a hidden header offers no link.
+                open={headerAlpha >= 0.5
+                  ? pageOpenOf(`project:${laneKey}`, { kind: 'project', label: (lane as any).label,
+                    laneLabel: (lane as any).label } as MapAggregateCardFacts)
+                  : null} />
             </div>
             );
           })}
@@ -2283,16 +2327,18 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
             // composition-jump hazard b74ba787 B1 identified, one tier up.
             if (tierOf(tile.bandId, tile.laneId) !== 'task' || band === 'far') {
               return (
-                <div
+                // E795: a real link to the Task's page (new-tab gestures work);
+                // not draggable, so a native link drag cannot steal the pan.
+                <a
                   key={tile.id}
-                  role="button"
-                  tabIndex={0}
+                  href={routeHref(`/tasks/${encodeURIComponent(tile.id)}`)}
+                  draggable={false}
                   aria-label={`Open task: ${tile.node.title}`}
                   onPointerEnter={() => { if (!isPanning) setHoveredId(tile.id); }}
                   onPointerLeave={() => setHoveredId(current => current === tile.id ? null : current)}
                   onFocus={() => setHoveredId(tile.id)}
                   onBlur={() => setHoveredId(current => current === tile.id ? null : current)}
-                  onClick={() => { if (!isPanning) onOpenTask(tile.id); }}
+                  onClick={event => openInPlace(event, () => { if (!isPanning) onOpenTask(tile.id); })}
                   onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onOpenTask(tile.id); } }}
                   className={`map-tile map-tile--shape${view.organization === 'organic' && tile.node.status === 'archived' ? ' map-archive-motion' : ''}${paintedTaskChain ? (paintedTaskChain.has(tile.id) ? ' map-tile--lit' : ' map-tile--dimmed') : ''}`}
                   data-status={tile.node.status}
@@ -2306,7 +2352,7 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
                   {tile.node.agent ? (
                     <span className="map-tile-shape-agent" title={tile.node.agent} />
                   ) : null}
-                </div>
+                </a>
               );
             }
             return (
@@ -2340,7 +2386,8 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
               <TaskCard
                 task={asTask(tile.node)}
                 density={detail.meta ? 'map-detail' : 'map-tile'}
-                mapAgent={tile.node.agent ?? null}
+                mapAgent={agentWrites.get(tile.id.toLowerCase()) ?? null}
+                mapSessions={sessionActivity.get(tile.id.toLowerCase()) ?? null}
                 mapProgress={tile.node.progress ?? null}
                 mapDetail={detail}
                 onOpen={() => onOpenTask(tile.id)}
@@ -2393,10 +2440,12 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
                   <MapCardTitle label={entry.facts.label}
                     accessibleName={`Select ${entry.tier} ${entry.facts.label}${entry.tier === 'phase' ? ` of project ${entry.facts.laneLabel}` : ''}`}
                     selected={selectedId === entry.id}
-                    onSelect={() => setSelectedId(selectedId === entry.id ? null : entry.id)} />
+                    onSelect={() => setSelectedId(selectedId === entry.id ? null : entry.id)}
+                    open={pageOpenOf(entry.id, entry.facts)} />
                 </div>
               </> : <MapViewportCard
                 key={`${authorityScope}:${view.organization}:${entry.id}`}
+                tier={entry.tier}
                 admitted={containerCardInViewport(entry, view, viewport, CULL_MARGIN)}
                 style={{ width: Math.min(cardBox.w, entry.w * view.scale),
                   maxHeight: entry.h * view.scale, overflow: 'hidden',
@@ -2409,6 +2458,7 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
                   selected={selectedId === entry.id}
                   onSelect={() => setSelectedId(
                     selectedId === entry.id ? null : entry.id)}
+                  open={pageOpenOf(entry.id, entry.facts)}
                 />
               </MapViewportCard>}
             </div>
@@ -2452,6 +2502,7 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
                   selected={selectedId === aggregate.id}
                   onSelect={() => setSelectedId(
                     selectedId === aggregate.id ? null : aggregate.id)}
+                  open={pageOpenOf(aggregate.id, facts)}
                 />
               </div>
             );

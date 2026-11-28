@@ -58,65 +58,123 @@
   opacity: 1;
 }
 
-/* Color Variants */
+/* Color Variants — coherent 7-status lifecycle palette (E938) */
+.stats-card-cyan {
+  border-top: 3px solid var(--status-ideas);
+}
+.stats-card-cyan:hover {
+  border-color: var(--status-ideas);
+  box-shadow: 0 8px 32px var(--status-ideas-soft);
+}
+.stats-card-cyan::before {
+  background: linear-gradient(135deg, var(--status-ideas), var(--status-ideas));
+  color: var(--text-on-fill);
+}
+.stats-card-cyan .stats-card-icon {
+  color: var(--status-ideas);
+}
+
+.stats-card-blue {
+  border-top: 3px solid var(--status-todo);
+}
 .stats-card-blue:hover {
-  box-shadow: var(--glow-info);
+  border-color: var(--status-todo);
+  box-shadow: 0 8px 32px var(--status-todo-soft);
 }
-
 .stats-card-blue::before {
-  background: linear-gradient(135deg, var(--status-info), var(--status-info));
+  background: linear-gradient(135deg, var(--status-todo), var(--status-todo));
   color: var(--text-on-fill);
 }
+.stats-card-blue .stats-card-icon {
+  color: var(--status-todo);
+}
 
+.stats-card-yellow {
+  border-top: 3px solid var(--status-in-progress);
+}
+.stats-card-yellow:hover {
+  border-color: var(--status-in-progress);
+  box-shadow: 0 8px 32px var(--status-in-progress-soft);
+}
+.stats-card-yellow::before {
+  background: linear-gradient(135deg, var(--status-in-progress), var(--status-in-progress));
+  color: var(--text-on-fill);
+}
+.stats-card-yellow .stats-card-icon {
+  color: var(--status-in-progress);
+}
+
+.stats-card-orange {
+  border-top: 3px solid var(--status-review);
+}
 .stats-card-orange:hover {
-  box-shadow: var(--glow-accent);
+  border-color: var(--status-review);
+  box-shadow: 0 8px 32px var(--status-review-soft);
 }
-
 .stats-card-orange::before {
-  background: linear-gradient(135deg, var(--accent-color), var(--accent-active));
+  background: linear-gradient(135deg, var(--status-review), var(--status-review));
   color: var(--text-on-fill);
 }
+.stats-card-orange .stats-card-icon {
+  color: var(--status-review);
+}
 
+.stats-card-red {
+  border-top: 3px solid var(--status-danger);
+}
+.stats-card-red:hover {
+  border-color: var(--status-danger);
+  box-shadow: 0 8px 32px var(--status-danger-soft);
+}
+.stats-card-red::before {
+  background: linear-gradient(135deg, var(--status-danger), var(--status-danger));
+  color: var(--text-on-fill);
+}
+.stats-card-red .stats-card-icon {
+  color: var(--status-danger);
+}
+
+.stats-card-green {
+  border-top: 3px solid var(--status-success);
+}
 .stats-card-green:hover {
+  border-color: var(--status-success);
   box-shadow: 0 8px 32px var(--status-success-soft);
 }
-
 .stats-card-green::before {
-  background: linear-gradient(135deg, var(--status-success-strong), var(--status-success-strong));
+  background: linear-gradient(135deg, var(--status-success), var(--status-success));
   color: var(--text-on-fill);
+}
+.stats-card-green .stats-card-icon {
+  color: var(--status-success);
+}
+
+.stats-card-emerald {
+  border-top: 3px solid var(--status-archived);
+}
+.stats-card-emerald:hover {
+  border-color: var(--status-archived);
+  box-shadow: 0 8px 32px var(--status-archived-soft);
+}
+.stats-card-emerald::before {
+  background: linear-gradient(135deg, var(--status-archived), var(--status-archived));
+  color: var(--text-on-fill);
+}
+.stats-card-emerald .stats-card-icon {
+  color: var(--status-archived);
 }
 
 .stats-card-purple:hover {
   box-shadow: var(--glow-accent);
 }
-
 .stats-card-purple::before {
   background: linear-gradient(135deg, var(--accent-color), var(--accent-active));
-  color: var(--text-on-fill);
-}
-
-.stats-card-yellow:hover {
-  box-shadow: var(--glow-warning);
-}
-
-.stats-card-yellow::before {
-  background: linear-gradient(135deg, var(--status-warning), var(--status-warning-strong));
-  color: var(--text-on-fill);
-}
-
-.stats-card-red:hover {
-  box-shadow: 0 8px 32px var(--status-danger-soft);
-}
-
-.stats-card-red::before {
-  background: linear-gradient(135deg, var(--danger-color), var(--danger-color));
   color: var(--text-on-fill);
 }
 
 .stats-card-gray:hover {
   box-shadow: 0 8px 32px var(--overlay-medium);
 }
-
 .stats-card-gray::before {
   background: linear-gradient(135deg, var(--overlay-strong), var(--overlay-strong));
 }
@@ -190,28 +248,36 @@
 }
 
 /* Color-specific value colors */
+.stats-card-cyan .stats-card-value {
+  color: var(--status-ideas);
+}
+
 .stats-card-blue .stats-card-value {
-  color: var(--text-info);
+  color: var(--status-todo);
+}
+
+.stats-card-yellow .stats-card-value {
+  color: var(--status-in-progress);
 }
 
 .stats-card-orange .stats-card-value {
-  color: var(--text-accent);
+  color: var(--status-review);
+}
+
+.stats-card-red .stats-card-value {
+  color: var(--status-danger);
 }
 
 .stats-card-green .stats-card-value {
   color: var(--status-success);
 }
 
+.stats-card-emerald .stats-card-value {
+  color: var(--status-archived);
+}
+
 .stats-card-purple .stats-card-value {
   color: var(--text-accent);
-}
-
-.stats-card-yellow .stats-card-value {
-  color: var(--text-warning);
-}
-
-.stats-card-red .stats-card-value {
-  color: var(--text-error);
 }
 
 .stats-card-gray .stats-card-value {

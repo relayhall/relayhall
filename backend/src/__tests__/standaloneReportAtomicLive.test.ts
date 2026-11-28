@@ -50,36 +50,40 @@ beforeAll(async()=>{
 });
 afterAll(async()=>{if(server)await new Promise<void>(resolve=>server.close(()=>resolve()));await pool.end();});
 
-test('actual canonical creation gives four exact grants; creator/sponsor maintain and unrelated human is denied',async()=>{
+test('actual canonical creation gives exact sponsor grants (E744); creator/sponsor maintain and unrelated human is denied',async()=>{
  const f=await fixture(),foreign=await human(),key=crypto.randomUUID();
  const result=await call(f.creator,'POST','/reports',{title:tag(),content:'synthetic private evidence',visibility:'private'},key);
  expect(result.status).toBe(201);const id=result.body.report.id,rows=await grants(id);
- expect(rows).toHaveLength(4);expect(rows.every((r:any)=>r.resource_id===id&&r.resource_type==='report'&&r.provenance===null)).toBe(true);
- expect(rows.map((r:any)=>r.grantee_id).sort()).toEqual([f.creator.id,f.creator.id,f.parent.id,f.parent.id].sort());
+ expect(rows).toHaveLength(2);expect(rows.every((r:any)=>r.resource_id===id&&r.resource_type==='report'&&r.provenance===null)).toBe(true);
+ expect(rows.map((r:any)=>[r.grantee_id,r.verb])).toEqual([[f.parent.id,'read'],[f.parent.id,'write']]);
  expect((await call(f.creator,'PATCH',`/reports/${id}`,{summary:'creator update'})).status).toBe(200);
  expect((await call(f.parent,'PATCH',`/reports/${id}`,{summary:'sponsor update'})).status).toBe(200);
  expect((await call(foreign,'GET',`/reports/${id}`)).status).toBe(404);
  expect((await call(foreign,'PATCH',`/reports/${id}`,{summary:'forbidden'})).status).toBe(404);
  const receipt=(await pool.query("SELECT response_body,state FROM operation_idempotency_records WHERE operation='report.create' AND idempotency_key=$1",[key])).rows;
  expect(receipt).toEqual([{response_body:result.text,state:'completed'}]);
- expect((await pool.query("SELECT action FROM audit_events WHERE resource_type='report' AND resource_id=$1 AND action IN ('report.creator_access','report.sponsor_access')",[id])).rowCount).toBe(4);
+ expect((await pool.query("SELECT action FROM audit_events WHERE resource_type='report' AND resource_id=$1 AND action IN ('report.creator_access','report.sponsor_access') ORDER BY id",[id])).rows.map((r:any)=>r.action)).toEqual(['report.sponsor_access','report.sponsor_access']);
 });
 
 test.each(['audit','receipt'])('real PostgreSQL %s error rolls back Report, feed, grants, audit and successful receipt',async phase=>{
- const f=await fixture(),title=tag(),key=crypto.randomUUID();
+ const f=await fixture(),title=tag(),key=crypto.randomUUID(),humanTitle=tag(),humanKey=crypto.randomUUID();
  const table=phase==='audit'?'audit_events':'operation_idempotency_records';
- const condition=phase==='audit'?"NEW.action='report.creator_access'":"NEW.operation='report.create' AND NEW.state='completed'";
+ const condition=phase==='audit'?"NEW.action IN ('report.creator_access','report.sponsor_access')":"NEW.operation='report.create' AND NEW.state='completed'";
  await pool.query(`CREATE FUNCTION a799_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF ${condition} THEN RAISE EXCEPTION 'controlled a799 rollback'; END IF; RETURN NEW; END $$`);
  await pool.query(`CREATE TRIGGER a799_refuse BEFORE ${phase==='audit'?'INSERT':'UPDATE'} ON ${table} FOR EACH ROW EXECUTE FUNCTION a799_refuse()`);
- try{expect((await call(f.creator,'POST','/reports',{title,content:'rollback fixture'},key)).status).toBe(500);}
+ try{
+  expect((await call(f.creator,'POST','/reports',{title,content:'rollback fixture'},key)).status).toBe(500);
+  if(phase==='audit') expect((await call(f.parent,'POST','/reports',{title:humanTitle,content:'human rollback fixture'},humanKey)).status).toBe(500);
+ }
  finally{await pool.query(`DROP TRIGGER a799_refuse ON ${table}`);await pool.query('DROP FUNCTION a799_refuse()');}
  await noCreation(title,f.creator.id,key);
+ if(phase==='audit') await noCreation(humanTitle,f.parent.id,humanKey);
 });
 
 test('concurrent same key while first transaction is blocked creates once, then replays the exact committed response',async()=>{
  const f=await fixture(),key=crypto.randomUUID(),title=tag(),body={title,content:'concurrent fixture'};
  const blocker=await pool.connect();await blocker.query('SELECT pg_advisory_lock(79920261005::bigint)');
- await pool.query("CREATE FUNCTION a799_block() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action='report.creator_access' THEN PERFORM pg_advisory_xact_lock(79920261005::bigint); END IF; RETURN NEW; END $$");
+ await pool.query("CREATE FUNCTION a799_block() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action IN ('report.creator_access','report.sponsor_access') THEN PERFORM pg_advisory_xact_lock(79920261005::bigint); END IF; RETURN NEW; END $$");
  await pool.query('CREATE TRIGGER a799_block BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION a799_block()');
  let first:ReturnType<typeof call>|undefined;
  try{
@@ -92,7 +96,7 @@ test('concurrent same key while first transaction is blocked creates once, then 
   await blocker.query('SELECT pg_advisory_unlock(79920261005::bigint)');
   const committed=await first;expect(committed.status).toBe(201);
   const replay=await call(f.creator,'POST','/reports',body,key);expect(replay.status).toBe(201);expect(replay.replay).toBe('true');expect(replay.text).toBe(committed.text);
-  expect((await pool.query('SELECT id FROM reports WHERE title=$1',[title])).rowCount).toBe(1);expect(await grants(committed.body.report.id)).toHaveLength(4);
+  expect((await pool.query('SELECT id FROM reports WHERE title=$1',[title])).rowCount).toBe(1);expect(await grants(committed.body.report.id)).toHaveLength(2);
  }finally{await blocker.query('SELECT pg_advisory_unlock_all()');blocker.release();if(first)await first;await pool.query('DROP TRIGGER a799_block ON audit_events');await pool.query('DROP FUNCTION a799_block()');}
 });
 
@@ -101,7 +105,7 @@ test('keyed replay does not recreate grants; durable owner access stays bounded 
  const first=await call(f.creator,'POST','/reports',body,key);expect(first.status).toBe(201);const id=first.body.report.id;
  await pool.query("DELETE FROM grants WHERE resource_type='report' AND resource_id=$1 AND verb='write'",[id]);
  const replay=await call(f.creator,'POST','/reports',body,key);expect(replay.status).toBe(201);expect(replay.text).toBe(first.text);expect(replay.replay).toBe('true');
- expect((await grants(id)).map((r:any)=>r.verb)).toEqual(['read','read']);
+ expect((await grants(id)).map((r:any)=>[r.grantee_id,r.verb])).toEqual([[f.parent.id,'read']]);
  // Durable account ownership now survives individual grant removal. The
  // connector still intersects the actual credential and delegation caps.
  expect((await call(f.parent,'PATCH',`/reports/${id}`,{summary:'owner retains control'})).status).toBe(200);

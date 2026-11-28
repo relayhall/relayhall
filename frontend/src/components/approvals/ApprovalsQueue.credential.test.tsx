@@ -25,6 +25,12 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const useMyPrincipal = vi.fn();
 const usePrincipals = vi.fn();
 vi.mock('../../hooks/usePrincipals', () => ({
@@ -45,7 +51,7 @@ vi.mock('../../utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from '../../pages/AccessManagerPage';
+import { AccessManagerQueueMount } from './__fixtures__/accessManagerQueueMount';
 import { ApprovalsPage } from '../../pages/ApprovalsPage';
 
 const CRED_ID = '99999999-9999-4999-8999-999999999992';
@@ -109,7 +115,7 @@ function seed(approvals: unknown[], options: { viewer?: unknown; decision?: unkn
 function renderAt(entry: string, page: 'access-manager' | 'hub') {
   return render(
     <MemoryRouter initialEntries={[entry]}>
-      {page === 'hub' ? <ApprovalsPage /> : <AccessManagerPage />}
+      {page === 'hub' ? <ApprovalsPage /> : <AccessManagerQueueMount />}
     </MemoryRouter>,
   );
 }
@@ -223,6 +229,33 @@ describe('a credential request in the Access manager queue', () => {
     const grant = itemOf('agent-0a1b2c');
     expect(within(grant).queryByRole('button', { name: /Approve/ })).toBeNull();
     expect(within(grant).getByText('Only root or an administrator decides a grant request.')).toBeInTheDocument();
+  });
+
+  test('E703 / d15: states in plain words the real resulting scope set and transport pin for an appointed Main credential request', async () => {
+    seed([
+      {
+        ...CREDENTIAL,
+        requestedScopes: ['tasks:read'],
+        accessRequest: { ...CREDENTIAL.accessRequest, requestedTransport: 'api' },
+      },
+    ], {
+      decision: {
+        ...DECISION,
+        credential: {
+          ...DECISION.credential,
+          requestedScopes: [{ scope: 'tasks:read', heldByRequestingCredential: true, heldByAnyLiveCredential: true }],
+          newScopes: [],
+          requestedTransport: 'api',
+          effectiveTransport: 'api',
+          scopeSource: 'account-role',
+          effectiveAfterIssue: ['tasks:read'],
+          inertScopes: [],
+        },
+      },
+    });
+    const row = await openDetail();
+    expect(within(row).getByRole('heading', { name: 'What the new credential will hold' })).toBeInTheDocument();
+    expect(within(row).getByText(/Real scope set in force when issued: tasks:read; transport pin: api/)).toBeInTheDocument();
   });
 });
 

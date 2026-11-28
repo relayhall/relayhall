@@ -56,6 +56,9 @@ export interface GroupClaimReading {
 /** OIDC Core §5.6.2: the claim was moved out of the token. */
 const AGGREGATED_CLAIM_NAMES = '_claim_names';
 
+/** Maximum UTF-8 octet length of one opaque group reference in the store (1 KiB). */
+export const MAX_GROUP_CLAIM_VALUE_OCTETS = 1024;
+
 /**
  * Walk a DOTTED PATH, so a claim nested under a container is expressible as
  * configuration rather than as code (shape class 2). Returns `undefined` when
@@ -112,10 +115,12 @@ export function readGroupClaim(
   // shape. Anything else is a claim we cannot read, and an unreadable claim is
   // "claims unavailable", never "member of nothing".
   if (typeof raw === 'string') {
-    return raw.length === 0 ? { verdict: 'unparseable', values: [] } : { verdict: 'claim_present', values: [raw] };
+    return raw.length === 0 || Buffer.byteLength(raw, 'utf8') > MAX_GROUP_CLAIM_VALUE_OCTETS
+      ? { verdict: 'unparseable', values: [] }
+      : { verdict: 'claim_present', values: [raw] };
   }
   if (!Array.isArray(raw)) return { verdict: 'unparseable', values: [] };
-  if (raw.some((entry) => typeof entry !== 'string' || entry.length === 0)) {
+  if (raw.some((entry) => typeof entry !== 'string' || entry.length === 0 || Buffer.byteLength(entry, 'utf8') > MAX_GROUP_CLAIM_VALUE_OCTETS)) {
     return { verdict: 'unparseable', values: [] };
   }
   // ── THE BOARD'S OWN OVERAGE BOUND (RH-LENSES-a, obligation B-L8) ──────

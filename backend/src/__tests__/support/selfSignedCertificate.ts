@@ -93,6 +93,8 @@ const OID_COMMON_NAME = '2.5.4.3';
 const OID_BASIC_CONSTRAINTS = '2.5.29.19';
 const OID_KEY_USAGE = '2.5.29.15';
 const OID_SUBJECT_ALT_NAME = '2.5.29.17';
+const OID_EXT_KEY_USAGE = '2.5.29.37';
+const OID_SERVER_AUTH = '1.3.6.1.5.5.7.3.1';
 
 export interface SelfSignedCertificate {
   /** PEM certificate, usable as both the server cert and the trust anchor. */
@@ -114,27 +116,51 @@ function generalNames(dnsNames: string[], ipAddresses: string[]): Buffer {
  * Mint a self-signed Ed25519 certificate valid from an hour ago for a day.
  * `CA:TRUE` and `keyCertSign` are set so the same certificate can be handed
  * to the dial client as a trust anchor — that IS the D7 seam being exercised.
+ *
+ * D1-d (the pinned trust dial) needs three variants, all optional: `issuer`
+ * signs the certificate with ANOTHER certificate's key and names that
+ * certificate as its issuer (a leaf, `CA:FALSE`, that the issuer's anchor
+ * verifies: the "different certificate with the same name" a fingerprint pin
+ * must still refuse); `validFrom`/`validTo` set the validity dates (an expired
+ * pin).
  */
 export function generateSelfSignedCertificate(options: {
   commonName: string;
   dnsNames?: string[];
   ipAddresses?: string[];
+  issuer?: { commonName: string; key: string };
+  validFrom?: Date;
+  validTo?: Date;
+  /**
+   * A standard self-signed SERVER LEAF (owner ruling E617): CA:FALSE, keyUsage
+   * digitalSignature and keyEncipherment (no keyCertSign), extended key usage
+   * serverAuth. What an installer's gateway certificate usually looks like.
+   */
+  serverLeaf?: boolean;
 }): SelfSignedCertificate {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
   const spki = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
 
   const algorithm = seq(oid(OID_ED25519));
   const name = seq(set(seq(oid(OID_COMMON_NAME), utf8(options.commonName))));
+  const issuerName = options.issuer
+    ? seq(set(seq(oid(OID_COMMON_NAME), utf8(options.issuer.commonName))))
+    : name;
+  const signingKey = options.issuer ? crypto.createPrivateKey(options.issuer.key) : privateKey;
   const now = Date.now();
   const validity = seq(
-    utcTime(new Date(now - 3600_000)),
-    utcTime(new Date(now + 86_400_000)),
+    utcTime(options.validFrom ?? new Date(now - 3600_000)),
+    utcTime(options.validTo ?? new Date(now + 86_400_000)),
   );
 
   const extensions = explicitTag(3, seq(
-    seq(oid(OID_BASIC_CONSTRAINTS), bool(true), octets(seq(bool(true)))),
-    // digitalSignature (bit 0) + keyCertSign (bit 5) => 0b10000100, 2 unused.
-    seq(oid(OID_KEY_USAGE), bool(true), octets(bitString(Buffer.from([0x84]), 2))),
+    seq(oid(OID_BASIC_CONSTRAINTS), bool(true), octets(options.issuer || options.serverLeaf ? seq() : seq(bool(true)))),
+    // digitalSignature (bit 0) + keyCertSign (bit 5) => 0b10000100, 2 unused;
+    // a server leaf: digitalSignature (bit 0) + keyEncipherment (bit 2) => 0b10100000, 5 unused.
+    options.serverLeaf
+      ? seq(oid(OID_KEY_USAGE), bool(true), octets(bitString(Buffer.from([0xa0]), 5)))
+      : seq(oid(OID_KEY_USAGE), bool(true), octets(bitString(Buffer.from([0x84]), 2))),
+    ...(options.serverLeaf ? [seq(oid(OID_EXT_KEY_USAGE), octets(seq(oid(OID_SERVER_AUTH))))] : []),
     seq(
       oid(OID_SUBJECT_ALT_NAME),
       octets(generalNames(options.dnsNames ?? [], options.ipAddresses ?? [])),
@@ -145,14 +171,14 @@ export function generateSelfSignedCertificate(options: {
     explicitTag(0, integer(Buffer.from([0x02]))), // v3
     integer(crypto.randomBytes(8)),
     algorithm,
-    name,
+    issuerName,
     validity,
     name,
     spki,
     extensions,
   );
 
-  const signature = crypto.sign(null, tbs, privateKey);
+  const signature = crypto.sign(null, tbs, signingKey);
   const certificate = seq(tbs, algorithm, bitString(signature));
 
   const pem = (label: string, der: Buffer) =>

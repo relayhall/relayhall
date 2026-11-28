@@ -35,14 +35,19 @@ import { BreakGlassBanner } from './components/BreakGlassBanner';
 import { AboutPage } from './pages/AboutPage';
 import { loadApiInfo, loadReleaseManifest } from './utils/releaseInfo';
 import { PreferencesPage } from './pages/PreferencesPage';
+import { BlueprintsPage } from './pages/BlueprintsPage';
 import { Sidebar } from './components/Sidebar';
 import { Button } from './components/Button';
 import { TaskColumn } from './components/tasks/TaskColumn';
 import { TaskActivityBadge } from './components/tasks/TaskActivityBadge';
+import type { TaskAgentWrite } from './hooks/useTaskAgentWrites';
 import { FilterBar, type TaskFilters } from './components/tasks/FilterBar';
 import { ReportsCard } from './components/dashboard/ReportsCard';
 import { SystemStatus } from './components/dashboard/SystemStatus';
+import { MasonryGrid } from './components/dashboard/MasonryGrid';
 import { TaskDetailPage } from './pages/TaskDetailPage';
+import { TaskDependenciesField, TaskDependentsList } from './components/tasks/TaskDependenciesField';
+import { TaskReportLinksField } from './components/tasks/TaskReportLinksField';
 import { MyConnectionsPage } from './pages/MyConnectionsPage';
 import { BootstrapPane } from './components/connections/BootstrapPane';
 import { AuditPage } from './pages/AuditPage';
@@ -56,10 +61,21 @@ import { PrincipalsPage } from './pages/PrincipalsPage';
 import roleCatalogueFixture from './components/access/roleCatalogue.generated.json';
 import { SessionsPage } from './pages/SessionsPage';
 import { KnowledgePage } from './pages/KnowledgePage';
+import { KnowledgeAccess } from './components/knowledge/KnowledgeAccess';
+import { CliHandoffPage } from './pages/CliHandoffPage';
+import { PhasesPage } from './pages/PhasesPage';
+import { KnowledgeGraphPage } from './pages/KnowledgeGraphPage';
+import { computeKnowledgeGraphLayout } from './components/knowledge/knowledgeGraphLayout';
 import type { CeilingRuleRow } from './components/access/ceilingRules';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { RelayHallConfigProvider } from './contexts/RelayHallConfigContext';
 import type { Task } from './types/task';
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 
 vi.mock('./utils/auth', () => ({
   auth: {
@@ -71,6 +87,16 @@ vi.mock('./utils/auth', () => ({
   },
   authenticatedFetch: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    // Card a5ff4546 (E766): the Dependency picker's search and a refused add, armed by its own case only.
+    // Card f3322b25 (E767): the Report link list, the Report search and a refused link, armed by its own case only.
+    if (reportLinksArmed && url.includes('/report-links?include=unlinked')) return new Response(JSON.stringify({ success: true, taskId: task.id, links: [
+      { reportId: '55555555-5555-4555-8555-555555555555', title: 'Evidence one', status: 'active', linkedAt: '2026-11-10T09:00:00.000Z', linkedByPrincipalId: 'p-1', linkedByHandle: 'builder', handover: false, serverOwned: false },
+      { reportId: '66666666-6666-4666-8666-666666666666', title: 'Native verdict', status: 'active', linkedAt: '2026-11-10T10:00:00.000Z', linkedByPrincipalId: null, linkedByHandle: null, handover: false, serverOwned: true },
+    ], unlinkedCount: 1, unlinked: [{ referenceId: 'ref-1', reportId: '77777777-7777-4777-8777-777777777777', title: 'Old evidence', linkedAt: '2026-11-01T09:00:00.000Z', unlinkedAt: '2026-11-02T09:00:00.000Z', unlinkedByPrincipalId: 'p-2', unlinkedByHandle: 'shepherd-one', basis: 'shepherd', reason: 'Wrong Task' }] }), { status: 200 });
+    if (reportLinksArmed && url.includes('/reports?q=')) return new Response(JSON.stringify({ success: true, reports: [{ id: '88888888-8888-4888-8888-888888888888', title: 'Fresh evidence' }] }), { status: 200 });
+    if (reportLinksArmed && url.endsWith('/report-links') && init?.method === 'POST') return new Response(JSON.stringify({ success: false, code: 'TASK_ARCHIVED', error: 'archived' }), { status: 409 });
+    if (dependencyPickerArmed && url.includes('/tasks?q=')) return new Response(JSON.stringify({ success: true, tasks: [{ id: '33333333-3333-4333-8333-333333333333', title: 'Open the door' }] }), { status: 200 });
+    if (dependencyPickerArmed && url.endsWith('/dependencies') && init?.method === 'POST') return new Response(JSON.stringify({ success: false, code: 'CIRCULAR_DEPENDENCY', error: 'Circular dependency detected' }), { status: 400 });
     if (url.endsWith(`/tasks/${task.id}`)) return new Response(JSON.stringify({ success: true, task }), { status: 200 });
     if (url.endsWith(`/tasks/activity?ids=${task.id}`)) return new Response(JSON.stringify({ success: true, observedAt: new Date().toISOString(), staleAfterMs: 540000, activity: [{ taskId: task.id, state: 'active', kind: 'heartbeat', receivedAt: new Date(Date.now() - 1000).toISOString() }] }), { status: 200 });
     if (url.includes('/timeline')) return new Response(JSON.stringify({
@@ -152,7 +178,7 @@ vi.mock('./utils/auth', () => ({
     if (grantsFixture && url.endsWith('/principals/roles')) return new Response(JSON.stringify({
       success: true, roles: roleCatalogueFixture.roles,
     }), { status: 200 });
-    if (grantsFixture && url.endsWith('/principals')) return new Response(JSON.stringify({
+    if (grantsFixture && /\/principals(\?[^/]*)?$/.test(url)) return new Response(JSON.stringify({
       success: true, principals: grantsFixture.principals,
     }), { status: 200 });
     if (grantsFixture && url.endsWith('/grants') && init?.method === 'POST') return new Response(JSON.stringify({
@@ -193,6 +219,21 @@ vi.mock('./utils/auth', () => ({
     // Card 1fd5de08, line 1 - the Knowledge search console, answered only while its
     // case arms the fixture: a source list, a partial answer with results, and
     // a cited revision for the reader.
+    if (knowledgeFixture && url.includes('/knowledge-source-administration')) {
+      return knowledgeFixture.administration
+        ? new Response(JSON.stringify({ success: true, sources: knowledgeFixture.administration }), { status: 200 })
+        : new Response(JSON.stringify({ success: false }), { status: 403 });
+    }
+    // F14-3b: the Access tab read, answered only while its case arms the fixture.
+    if (knowledgeAccessFixture && url.includes('/knowledge-source-access/')) {
+      return new Response(JSON.stringify(knowledgeAccessFixture), { status: 200 });
+    }
+    if (knowledgeFixture?.statistics && url.includes('/knowledge-source-statistics')) {
+      return new Response(JSON.stringify(knowledgeFixture.statistics), { status: 200 });
+    }
+    if (knowledgeFixture && url.includes('/knowledge-source-status/')) {
+      return new Response(JSON.stringify({ success: true, ...knowledgeFixture.status }), { status: 200 });
+    }
     if (knowledgeFixture && url.includes('/knowledge-sources')) {
       return new Response(JSON.stringify({ success: true, sources: knowledgeFixture.sources }), { status: 200 });
     }
@@ -275,7 +316,7 @@ async function auditOf(container: HTMLElement): Promise<axe.Result[]> {
 
 /** Card 30d198df (4): the stylesheets a board card ships, in import order. */
 const CARD_SHEETS = ['index.css', 'components/tasks/TaskColumn.css', 'components/tasks/TaskCard.css',
-  'components/tasks/TaskActivityBadge.css'];
+  'components/tasks/TaskActivityBadge.css', 'components/tasks/TaskAgentWriteLine.css'];
 
 /** A media query list evaluated at one viewport width. Only the conditions the
  * card's sheets use are modelled; anything else throws, so a new condition
@@ -320,19 +361,19 @@ function cardStylesAt(width: number, sheets: readonly string[] = CARD_SHEETS): s
  * the badge's words (white-space inherits, so the card's own ancestors
  * count), or an observation time that cannot break. Visually hidden text is
  * exempt. */
-function narrowWrapProblems(root: HTMLElement, width: number): string[] {
+function narrowWrapProblems(root: HTMLElement, width: number, selector = '.task-activity'): string[] {
   const problems: string[] = [];
-  for (const badge of Array.from(root.querySelectorAll<HTMLElement>('.task-activity'))) {
+  for (const badge of Array.from(root.querySelectorAll<HTMLElement>(selector))) {
     const own = getComputedStyle(badge);
-    if (own.display !== 'flex') problems.push(`.task-activity display is ${own.display}`);
-    if (own.flexWrap !== 'wrap') problems.push(`.task-activity flex-wrap is ${own.flexWrap}`);
-    if (!['0', '0px'].includes(own.minWidth)) problems.push(`.task-activity min-width is ${own.minWidth || 'unset'}`);
+    if (own.display !== 'flex') problems.push(`${selector} display is ${own.display}`);
+    if (own.flexWrap !== 'wrap') problems.push(`${selector} flex-wrap is ${own.flexWrap}`);
+    if (!['0', '0px'].includes(own.minWidth)) problems.push(`${selector} min-width is ${own.minWidth || 'unset'}`);
     const path: HTMLElement[] = [];
     for (let node = badge.parentElement; node && root.contains(node); node = node.parentElement) path.unshift(node);
     const words = Array.from(badge.querySelectorAll<HTMLElement>('*')).filter(node => !node.closest('.sr-only'));
     for (const node of [...path, badge, ...words]) {
       const style = getComputedStyle(node);
-      const name = node === badge ? '.task-activity' : node.tagName.toLowerCase();
+      const name = node === badge ? selector : node.tagName.toLowerCase();
       if (node !== badge) {
         for (const prop of ['minWidth', 'width'] as const) {
           const px = /^(\d+(?:\.\d+)?)px$/.exec(style[prop]);
@@ -379,6 +420,11 @@ const auditLedgerFixture = [
   },
 ];
 
+/** An agent write (contract v2) as the hook hands it to a board card. */
+const writeOf = (state: 'active' | 'stale' | 'none'): TaskAgentWrite => (state === 'none'
+  ? { state, at: null, by: null }
+  : { state, at: '2026-10-06T12:00:00Z', by: { kind: 'connector', label: 'Relay' },
+    ageAtRead: state === 'active' ? 60_000 : 7_200_000, readAt: performance.now() });
 const task: Task = {
   id: '2c1c5a3e-1111-4a11-8111-111111111111',
   title: 'Wire the theme engine',
@@ -509,8 +555,20 @@ let grantsFixture: {
 } | null = null;
 // Card 549cc51f: the shared-area writer list answer, armed by its own case only.
 let sharedWritersFixture: Record<string, unknown> | null = null;
+/** Card a5ff4546 (E766): the Dependency picker's answers, armed by its own case only. */
+let dependencyPickerArmed = false;
+/** Card f3322b25 (E767): the Report link field's answers, armed by its own case only. */
+let reportLinksArmed = false;
+/** F14-3b: the Access tab's answer for one source, armed by its own case only. */
+let knowledgeAccessFixture: Record<string, unknown> | null = null;
 /** Card 1fd5de08, line 1: the Knowledge console's three reads, armed by its case only. */
-let knowledgeFixture: { sources: unknown[]; answer: Record<string, unknown>; content: Record<string, unknown> } | null = null;
+let knowledgeFixture: {
+  sources: unknown[]; answer: Record<string, unknown>; content: Record<string, unknown>;
+  /** F14 line 3: the Sources tab's administrator list and one status answer, armed by its own case only. */
+  administration?: unknown[]; status?: Record<string, unknown>;
+  /** F14-3c: the status panel's recorded figures, armed by its own case only. */
+  statistics?: Record<string, unknown>;
+} | null = null;
 
 const grantsHolder = {
   id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', handle: 'tester', displayName: 'Focused Tester',
@@ -519,8 +577,11 @@ const grantsHolder = {
 
 beforeEach(() => {
   approvalsFixture = null;
+  dependencyPickerArmed = false;
+  reportLinksArmed = false;
   grantsFixture = null;
   knowledgeFixture = null;
+  knowledgeAccessFixture = null;
   connectorsFixture = [connection];
   sidebarPluginsFixture = [];
   document.documentElement.removeAttribute('data-theme');
@@ -850,26 +911,29 @@ describe('accessibility smoke set', () => {
     expect(document.activeElement).toBe(handle);
   });
 
-  test('every task activity state on a board column is named, adds no tab stop and is axe-clean (b595b3b0)', async () => {
-    const states = ['active', 'idle', 'stale', 'unknown', 'unavailable'] as const;
+  // Owner answer Q2 A: the board card shows the agent-write line (contract v2).
+  test('every agent-write state on a board column is named, adds no tab stop and is axe-clean', async () => {
+    const states = ['active', 'stale', 'none'] as const;
     const tasks = states.map((state, index) => ({ ...task, id: `0000000${index}-0000-4000-8000-000000000000`, title: `Activity ${state}`, status: 'in-progress' as const }));
-    const taskActivity = new Map(states.map((state, index) => [tasks[index].id, {
-      state, receivedAt: state === 'unknown' || state === 'unavailable' ? null : '2026-10-06T12:00:00Z' }]));
+    const agentWrites = new Map(states.map((state, index) => [tasks[index].id, writeOf(state)]));
     const { container } = render(
       <MemoryRouter>
         <main>
           <h1>Tasks</h1>
-          <TaskColumn status="in-progress" title="In progress" tasks={tasks} total={tasks.length} taskActivity={taskActivity}
+          <TaskColumn status="in-progress" title="In progress" tasks={tasks} total={tasks.length} agentWrites={agentWrites}
             onDragStart={vi.fn()} onDragEnd={vi.fn()} onDrop={vi.fn()} onUpdateTask={vi.fn()} onSubtaskTransition={vi.fn()} onDeleteTask={vi.fn()} />
         </main>
       </MemoryRouter>
     );
-    for (const label of ['Active', 'Idle', 'Stale', 'Unknown', 'Unavailable']) {
-      const badge = screen.getByText(`Task activity: ${label}`).closest('.task-activity') as HTMLElement;
-      expect(badge.querySelectorAll('a[href],button,input,select,textarea,[tabindex]')).toHaveLength(0);
-      expect(badge.hasAttribute('aria-label')).toBe(false);
+    const lines = [...container.querySelectorAll<HTMLElement>('.task-agent-write')];
+    expect(lines.map(line => line.dataset.state)).toEqual(['active', 'stale', 'none']);
+    for (const line of lines) {
+      expect(line.querySelectorAll('a[href],button,input,select,textarea,[tabindex]')).toHaveLength(0);
+      expect([line, ...line.querySelectorAll('*')].filter(node => node.hasAttribute('aria-label') && !node.hasAttribute('role'))).toEqual([]);
     }
-    expect(container.querySelectorAll('.task-activity time')).toHaveLength(3);
+    expect(lines.map(line => line.querySelector('.task-agent-write-text')?.textContent))
+      .toEqual(['Agent wrote 1 min ago · Relay', 'No agent write for 2 h', 'No agent write recorded']);
+    expect(container.querySelectorAll('.task-agent-write time')).toHaveLength(2);
     const violations = await auditOf(container);
     expect(describeViolations(violations)).toBe('');
   });
@@ -881,7 +945,7 @@ describe('accessibility smoke set', () => {
   // through getComputedStyle on the real rendered column. What it proves is
   // that nothing in the cascade at that width stops the badge from wrapping;
   // pixel overflow itself needs a browser.
-  test.each([320, 375])('the task activity badge can wrap on a %ipx board column and stays axe-clean', async (width) => {
+  test.each([320, 375])('the agent-write line can wrap on a %ipx board column and stays axe-clean', async (width) => {
     const restoreWidth = window.innerWidth;
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
     vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
@@ -892,24 +956,24 @@ describe('accessibility smoke set', () => {
     style.textContent = cardStylesAt(width);
     document.head.appendChild(style);
     try {
-      const states = ['active', 'idle', 'stale', 'unknown', 'unavailable'] as const;
+      const states = ['active', 'stale', 'none'] as const;
       const tasks = states.map((state, index) => ({ ...task, id: `1000000${index}-0000-4000-8000-000000000000`,
         title: `A long In Progress title that has to wrap at ${width} pixels: ${state}`, status: 'in-progress' as const }));
-      const taskActivity = new Map(states.map((state, index) => [tasks[index].id, {
-        state, receivedAt: state === 'unknown' || state === 'unavailable' ? null : '2026-10-06T12:00:00Z' }]));
+      const long = { kind: 'agent' as const, label: 'A connector with a long display name that has to wrap run agent' };
+      const agentWrites = new Map(states.map((state, index) => [tasks[index].id, { ...writeOf(state), ...(state === 'none' ? {} : { by: long }) }]));
       const { container } = render(
         <MemoryRouter>
           <main style={{ width: `${width}px` }}>
             <h1>Tasks</h1>
-            <TaskColumn status="in-progress" title="In progress" tasks={tasks} total={tasks.length} taskActivity={taskActivity}
+            <TaskColumn status="in-progress" title="In progress" tasks={tasks} total={tasks.length} agentWrites={agentWrites}
               onDragStart={vi.fn()} onDragEnd={vi.fn()} onDrop={vi.fn()} onUpdateTask={vi.fn()} onSubtaskTransition={vi.fn()} onDeleteTask={vi.fn()} />
           </main>
         </MemoryRouter>
       );
-      // The check measured the five badges it claims to, not an empty tree.
-      expect(container.querySelectorAll('.task-activity')).toHaveLength(5);
-      expect(container.querySelectorAll('.task-activity time')).toHaveLength(3);
-      expect(narrowWrapProblems(container, width)).toEqual([]);
+      // The check measured the three lines it claims to, not an empty tree.
+      expect(container.querySelectorAll('.task-agent-write')).toHaveLength(3);
+      expect(container.querySelectorAll('.task-agent-write time')).toHaveLength(2);
+      expect(narrowWrapProblems(container, width, '.task-agent-write')).toEqual([]);
       expect(describeViolations(await auditOf(container))).toBe('');
     } finally {
       style.remove();
@@ -991,6 +1055,53 @@ describe('accessibility smoke set', () => {
     expect(container.querySelector('.system-status-header h3')).toBeNull();
     const violations = await auditOf(container);
     expect(describeViolations(violations)).toBe('');
+  });
+
+  // Owner ruling E825: the home cards pack as masonry. The layout spans rows
+  // and never reorders, so the cards' own markup is what a reader meets, in
+  // source order: axe-clean once the grid is marked, and Tab walks every
+  // control in DOM order. (ResizeObserver is a stand-in: jsdom has none, and
+  // without it the grid is left unmarked.)
+  test('dashboard cards in the masonry grid stay axe-clean and Tab follows the DOM order (E825)', async () => {
+    // Like the browser: observing queues a first notification, delivered after the current task.
+    class Observer {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe() { queueMicrotask(() => this.callback([], this as unknown as ResizeObserver)); }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', Observer);
+    try {
+      const user = userEvent.setup();
+      const { container } = render(
+        <MemoryRouter>
+          <main>
+            <h1>Dashboard</h1>
+            <MasonryGrid
+              className="dashboard-page-section-grid"
+              itemClassName="dashboard-page-section-item"
+              items={[{ id: 'reports', content: <ReportsCard /> }, { id: 'system-status', content: <SystemStatus /> }]}
+              columnMap={{ 2: { reports: 1, 'system-status': 0 } }}
+            />
+          </main>
+        </MemoryRouter>
+      );
+      expect(await screen.findByRole('heading', { level: 2, name: /Reports/ })).toBeTruthy();
+      expect(await screen.findByRole('heading', { level: 2, name: /System Status/ })).toBeTruthy();
+      const grid = container.querySelector('.dashboard-page-section-grid')!;
+      expect(grid.getAttribute('data-masonry')).toBe('on');
+      const controls = [...grid.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+      expect(controls.length).toBeGreaterThan(0);
+      const visited: Element[] = [];
+      for (let i = 0; i < controls.length; i++) {
+        await user.tab();
+        visited.push(document.activeElement!);
+      }
+      expect(visited).toEqual(controls);
+      expect(describeViolations(await auditOf(container))).toBe('');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   test('routed Task details timeline is axe-clean inside the production shell when populated and expanded', async () => {
@@ -1293,6 +1404,68 @@ describe('accessibility smoke set', () => {
     }
   });
 
+  test('the Relations Dependencies field is axe-clean with links, the picker open and a refusal shown (a5ff4546, E766)', async () => {
+    dependencyPickerArmed = true;
+    const user = userEvent.setup();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const allowed = { allowed: true, reason: null };
+    const { container } = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <main>
+            <h1>Task</h1>
+            <dl>
+              <div><dt>Dependencies</dt><dd><TaskDependenciesField taskId={task.id} access={{ add: allowed, remove: allowed }}
+                dependencies={[{ id: '22222222-2222-4222-8222-222222222222', title: 'Ship the door', status: 'stuck' }]} loading={false} failed={false} /></dd></div>
+              <div><dt>Dependents</dt><dd><TaskDependentsList dependents={[{ id: '44444444-4444-4444-8444-444444444444', title: 'Waits on this' }]} /></dd></div>
+            </dl>
+          </main>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole('link', { name: 'Ship the door' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Remove dependency on Ship the door' })).toBeTruthy();
+    expect(describeViolations(await auditOf(container))).toBe('');
+    await user.click(screen.getByRole('button', { name: 'Add Dependency' }));
+    await user.type(screen.getByLabelText('Find a Task to depend on'), 'door');
+    const results = await screen.findByRole('list', { name: 'Matching Tasks' });
+    await user.click(within(results).getByRole('button', { name: 'Add dependency on Open the door' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('That would make a cycle');
+    expect(describeViolations(await auditOf(container))).toBe('');
+  });
+
+  test('the Report link field is axe-clean with rows, the picker, the unlink reason form and a refusal (f3322b25, E767)', async () => {
+    reportLinksArmed = true;
+    const user = userEvent.setup();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { container } = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <main>
+            <h1>Task</h1>
+            <section aria-labelledby="reports-heading"><h2 id="reports-heading">Reports &amp; handovers</h2>
+              <TaskReportLinksField taskId={task.id} access={{ link: true, unlink: { '55555555-5555-4555-8555-555555555555': true } }} />
+            </section>
+          </main>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByRole('button', { name: 'Unlink Evidence one…' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Unlink Native verdict…' })).toBeNull();
+    expect(describeViolations(await auditOf(container))).toBe('');
+    await user.click(screen.getByRole('button', { name: 'Unlink Evidence one…' }));
+    expect(screen.getByLabelText('Reason for unlinking Evidence one')).toBeTruthy();
+    expect(describeViolations(await auditOf(container))).toBe('');
+    await user.click(screen.getByRole('button', { name: 'Cancel unlink' }));
+    await user.click(screen.getByRole('button', { name: 'Link a Report' }));
+    await user.type(screen.getByLabelText('Find a Report to link'), 'fresh');
+    const results = await screen.findByRole('list', { name: 'Matching Reports' });
+    await user.click(within(results).getByRole('button', { name: 'Link Fresh evidence' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('This Task is archived');
+    await user.click(screen.getByText('Unlinked (1)'));
+    expect(describeViolations(await auditOf(container))).toBe('');
+  });
+
   test('the warrant ceiling-rules field is axe-clean with rows, a paste refusal and a submit refusal (785e1eed P2-F)', async () => {
     // Composed as the warrant form composes it: inside a labelled form under
     // an h1, controlled by a parent that owns the rows. Audited in the states
@@ -1521,7 +1694,7 @@ describe('accessibility smoke set', () => {
       if (url.endsWith('/principals/me')) {
         return respond({ success: true, principal: { id: 'p-owner', handle: 'owner', kind: 'human', status: 'active', role: 'admin' }, scopes: ['root'] });
       }
-      if (url.endsWith('/principals')) return respond({ success: true, principals: [] });
+      if (/\/principals(\?[^/]*)?$/.test(url)) return respond({ success: true, principals: [] });
       if (url.endsWith(`/approvals/${id}`)) {
         return respond({ success: true, approval: items[0], events: [
           { id: 1, occurredAt: '2026-10-10T08:00:00.000Z', approvalId: id, action: 'approval.requested',
@@ -1854,8 +2027,9 @@ describe('accessibility smoke set', () => {
     const user = userEvent.setup();
     try {
       const { container } = render(<MemoryRouter initialEntries={['/knowledge']}><KnowledgePage /></MemoryRouter>);
-      await screen.findByText(/This query will be sent/);
-      await user.click(screen.getAllByLabelText('All authorized')[0]);
+      await screen.findByText(/^Searching /);
+      await user.click(screen.getByRole('button', { name: /^Sources:/ }));
+      await user.click(screen.getByLabelText('All authorized'));
       expect(screen.getByText('Compartments: design')).toBeTruthy();
       await user.click(screen.getByLabelText('Team notes'));
       await user.click(screen.getByLabelText('Design files'));
@@ -1863,7 +2037,7 @@ describe('accessibility smoke set', () => {
       await user.click(screen.getByRole('button', { name: 'Search' }));
       const coverage = await screen.findByLabelText('Search coverage');
       expect(coverage.textContent).toContain('Design files: unavailable (transport');
-      expect(screen.getAllByText('Score: 0.82')).toHaveLength(1);
+      expect(screen.getAllByText('Rank 1')).toHaveLength(1);
       await user.click(screen.getByRole('button', { name: 'Why this matched: Release gate decision' }));
       expect(screen.getByText(/Found in the title or snippet/)).toBeTruthy();
       expect(describeViolations(await auditOf(container))).toBe('');
@@ -1873,6 +2047,240 @@ describe('accessibility smoke set', () => {
       expect(describeViolations(await auditOf(container))).toBe('');
     } finally {
       style.remove();
+      vi.unstubAllGlobals();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: restoreWidth });
+    }
+  });
+  // E583: the compact Search tab - one search row, the filter chips, a chip popover
+  // open with its Request a change footer, the info tip shown and Source status
+  // opened - axe-clean at desktop width and at 375 px.
+  test.each([1280, 375])('the compact Knowledge Search tab with a chip popover, the info tip and Source status open is axe-clean at %ipx (E583)', async (width) => {
+    const restoreWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+    vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
+      matches: mediaMatches(query, width), media: query, onchange: null,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+    })));
+    const style = document.createElement('style');
+    style.textContent = cardStylesAt(width, ['index.css', 'pages/KnowledgePage.css', 'components/ui/ChipPopover.css', 'components/knowledge/KnowledgeStatus.css']);
+    document.head.appendChild(style);
+    const notes = 'a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1';
+    const files = 'b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2';
+    knowledgeFixture = {
+      sources: [
+        { id: notes, name: 'Team notes with a long name that has to wrap at a narrow width', slug: 'team-notes', claimsMode: 'asserted', protocol_version: 2, compartment_mode: 'dynamic-opaque', categories: ['relaybrain:note'] },
+        { id: files, name: 'Design files', slug: 'design-files', claimsMode: 'asserted', compartments: ['design'] },
+      ],
+      answer: {}, content: {},
+    };
+    const user = userEvent.setup();
+    try {
+      const { container } = render(<MemoryRouter initialEntries={['/knowledge']}><KnowledgePage /></MemoryRouter>);
+      await screen.findByText(/^Searching /);
+      expect(describeViolations(await auditOf(container))).toBe('');
+      await user.click(screen.getByRole('button', { name: 'Include archive' }));
+      await user.click(screen.getByRole('button', { name: 'Source status' }));
+      await user.click(screen.getByRole('button', { name: 'Where this query goes' }));
+      expect(screen.getByRole('tooltip').hidden).toBe(false);
+      await user.click(screen.getByRole('button', { name: /^Sources:/ }));
+      await user.click(screen.getByLabelText('All authorized'));
+      expect(screen.getByRole('dialog', { name: 'Sources' })).toBeTruthy();
+      expect(describeViolations(await auditOf(container))).toBe('');
+    } finally {
+      style.remove();
+      vi.unstubAllGlobals();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: restoreWidth });
+    }
+  });
+  // F14 line 3 (E497, slice F14-3a): the Knowledge Sources tab as an administrator
+  // meets it - a source registered by hand and one registered through Services,
+  // the settings the core holds as names, the registration state with its
+  // fingerprint caveat, reachability in words and the plugin line - axe-clean at
+  // desktop width and at 375 px, and the same tab as an ordinary person meets it.
+  test.each([[1280, true], [375, true], [1280, false], [375, false]])('the Knowledge Sources tab at %ipx (administrator: %s) is axe-clean (F14 line 3)', async (width, administrator) => {
+    const restoreWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+    vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
+      matches: mediaMatches(query, width), media: query, onchange: null,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+    })));
+    const style = document.createElement('style');
+    style.textContent = cardStylesAt(width, ['index.css', 'pages/KnowledgePage.css', 'components/knowledge/KnowledgeSources.css']);
+    document.head.appendChild(style);
+    const hand = 'a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1';
+    const registered = 'b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2';
+    const owner = (slug: string) => ({
+      queryEndpoint: `https://${slug}.example.org/knowledge/search`, getEndpoint: `https://${slug}.example.org/knowledge/get`, writeEndpoint: null,
+      credentialReference: `knowledge-source/${slug}`, credentialResolves: slug === 'team-notes', claimsMode: 'asserted', subjectMode: 'pairwise',
+      relevantGroups: [], allowedNetworks: ['100.64.0.0/24'],
+    });
+    knowledgeFixture = {
+      sources: [
+        { id: hand, name: 'Team notes with a long name that has to wrap at a narrow width', slug: 'team-notes', description: 'Notes kept by the team.', claimsMode: 'asserted', protocol_version: 2, compartment_mode: 'dynamic-opaque', categories: ['relaybrain:note'] },
+      ],
+      administration: administrator ? [
+        { id: hand, slug: 'team-notes', name: 'Team notes with a long name that has to wrap at a narrow width', description: 'Notes kept by the team.', inProcess: false,
+          registrationOrigin: 'by-hand', protocolVersion: 2, compartmentMode: 'dynamic-opaque', categories: ['relaybrain:note'], classes: [], compartments: [],
+          ownerPlane: owner('team-notes'), registration: null },
+        { id: registered, slug: 'design-files', name: 'Design files', description: '', inProcess: false,
+          registrationOrigin: 'services', protocolVersion: 2, compartmentMode: 'dynamic-opaque', categories: ['relaybrain:note'], classes: [], compartments: [],
+          ownerPlane: owner('design-files'),
+          registration: {
+            fingerprint: { display: 'AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89', confirmation: 'typed', confirmedAt: '2026-10-20T08:00:00.000Z' },
+            channel: { resolves: false }, operatorSteps: [{ id: 'place-channel-bearer', done: false, text: 'x' }],
+            lifecycleExport: { configured: true, keyRecorded: false },
+          } },
+      ] : undefined,
+      answer: {}, content: {},
+      status: {
+        schemaVersion: 'rh.knowledge-source.status/1', sourceId: hand, audience: administrator ? 'estate' : 'own', windowDays: 7,
+        windowStart: '2026-10-18T00:00:00.000Z', recordedBy: 'As recorded by the core; a search whose audit write failed is not counted.',
+        reached: { searches: 5, gets: 2, lastAt: '2026-10-24T10:00:00.000Z' }, sourceFailure: { searches: 1, gets: 0, lastAt: '2026-10-23T09:00:00.000Z' },
+        refusedForCaller: { searches: 2, gets: 0, lastAt: null },
+      },
+    };
+    const user = userEvent.setup();
+    try {
+      const { container } = render(<MemoryRouter initialEntries={['/knowledge']}><KnowledgePage /></MemoryRouter>);
+      await screen.findByText(/^Searching /);
+      await user.click(screen.getByRole('tab', { name: 'Sources' }));
+      // Owner ruling E622: a person who is not an administrator reads "Sources I can use", with why and Request access.
+      expect(await screen.findByRole('heading', { name: administrator ? 'Sources' : 'Sources I can use' })).toBeTruthy();
+      expect((await screen.findAllByText('5 searches and 2 reads')).length).toBeGreaterThan(0);
+      if (!administrator) expect(screen.getAllByRole('button', { name: /^Request access to / }).length).toBeGreaterThan(0);
+      if (administrator) {
+        expect(screen.getByText('Registered by hand')).toBeTruthy();
+        expect(screen.getByText(/Checked by a person at registration, not at each connection/)).toBeTruthy();
+      }
+      expect(describeViolations(await auditOf(container))).toBe('');
+    } finally {
+      style.remove();
+      vi.unstubAllGlobals();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: restoreWidth });
+    }
+  });
+  // F14 line 3 (E497, slice F14-3c): the status panel's recorded figures, opened,
+  // as an administrator (every caller's searches) and as anybody else (their
+  // own) meets them - the seven-day table, a source with a share and a refusal,
+  // a source nobody asked and a long name - axe-clean at desktop width and at
+  // 375 px.
+  test.each([[1280, 'estate'], [375, 'estate'], [1280, 'own'], [375, 'own']])('the Knowledge recorded figures at %ipx (audience: %s) are axe-clean (F14 line 3)', async (width, audience) => {
+    const restoreWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+    vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
+      matches: mediaMatches(query, width), media: query, onchange: null,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+    })));
+    const style = document.createElement('style');
+    style.textContent = cardStylesAt(width, ['index.css', 'pages/KnowledgePage.css', 'components/knowledge/KnowledgeStatus.css']);
+    document.head.appendChild(style);
+    const notes = 'a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1';
+    const files = 'b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2';
+    const long = 'Team notes with a long name that has to wrap at a narrow width';
+    const zero = { searches: 0, gets: 0 };
+    knowledgeFixture = {
+      sources: [
+        { id: notes, name: long, slug: 'team-notes', claimsMode: 'asserted', protocol_version: 2, compartment_mode: 'dynamic-opaque', categories: ['relaybrain:note'] },
+        { id: files, name: 'Design files', slug: 'design-files', claimsMode: 'asserted', compartments: ['design'] },
+      ],
+      answer: {}, content: {},
+      statistics: {
+        success: true, schemaVersion: 'rh.knowledge.statistics/1', audience, windowDays: 7, timeZone: 'UTC',
+        windowStart: '2026-10-21T00:00:00.000Z', recordedBy: 'As recorded by the core; a search whose audit write failed is not counted.',
+        days: ['2026-10-21', '2026-10-22', '2026-10-23', '2026-10-24', '2026-10-25', '2026-10-26', '2026-10-27']
+          .map((date, i) => ({ date, queries: [0, 3, 12, 0, 1, 140, 7][i] })),
+        sources: [
+          { sourceId: notes, name: long, inProcess: false, reached: { searches: 120, gets: 30 }, sourceFailure: { searches: 9, gets: 1 },
+            refusedForCaller: { searches: 4, gets: 0 }, shareReached: 0.9375 },
+          { sourceId: files, name: 'Design files', inProcess: false, reached: zero, sourceFailure: zero, refusedForCaller: zero, shareReached: null },
+        ],
+      },
+    };
+    try {
+      const { container } = render(<MemoryRouter initialEntries={['/knowledge']}><KnowledgePage /></MemoryRouter>);
+      await screen.findByText(/^Searching /);
+      fireEvent.click(await screen.findByRole('button', { name: 'Source status' }));
+      const panel = await screen.findByRole('region', { name: 'Source status' });
+      fireEvent.click(within(panel).getByRole('button', { name: 'Show recorded figures' }));
+      expect(await within(panel).findByRole('table')).toBeTruthy();
+      expect(within(panel).getByText('Queries per day: 163 in 7 days')).toBeTruthy();
+      expect(within(panel).getByText('Not asked in 7 days.')).toBeTruthy();
+      expect(describeViolations(await auditOf(container))).toBe('');
+    } finally {
+      style.remove();
+      vi.unstubAllGlobals();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: restoreWidth });
+    }
+  });
+  // F14 line 3 (E497, slice F14-3b): the Knowledge Access tab as an administrator
+  // meets it - two sources to choose from, a stale snapshot, a delivered and an
+  // undelivered grant, a Project outside the export, the consent count and the
+  // shared-writer panel - and as a Project owner meets it, axe-clean at desktop
+  // width and at 375 px.
+  test.each([[1280, true], [375, true], [1280, false], [375, false]])('the Knowledge Access tab at %ipx (administrator: %s) is axe-clean (F14 line 3)', async (width, administrator) => {
+    const restoreWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+    vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
+      matches: mediaMatches(query, width), media: query, onchange: null,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+    })));
+    const style = document.createElement('style');
+    style.textContent = cardStylesAt(width, ['index.css', 'pages/KnowledgePage.css', 'components/knowledge/KnowledgeSources.css', 'components/knowledge/KnowledgeAccess.css']);
+    document.head.appendChild(style);
+    const notes = 'a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1';
+    const design = 'b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2';
+    const long = 'Team notes with a long name that has to wrap at a narrow width';
+    knowledgeFixture = {
+      sources: [], answer: {}, content: {},
+      administration: [
+        { id: notes, slug: 'team-notes', name: long, inProcess: false, registrationOrigin: 'by-hand', ownerPlane: null, registration: null },
+        { id: design, slug: 'design-files', name: 'Design files', inProcess: false, registrationOrigin: 'services', ownerPlane: null, registration: null },
+      ],
+    };
+    sharedWritersFixture = {
+      success: true, source: { id: notes, slug: 'team-notes', name: long }, scope: 'organisation', youCanWrite: false,
+      writers: [{ accountId: 'p-grace', label: 'Grace Hopper', active: true, addedBy: { id: 'me', label: 'Ada' }, addedAt: '2026-10-16T09:00:00.000Z',
+        reason: 'Maintains the organisation runbooks.', expiresAt: null, approvalId: null, origin: 'direct' }],
+    };
+    const grant = (label: string, delivered: boolean) => (administrator
+      ? { subject: { type: 'account', id: `id-${label}`, label }, operation: 'read', addedBy: { kind: 'person', id: 'me', label: 'Ada' },
+        addedAt: '2026-10-20T10:00:00.000Z', expiresAt: '2026-12-20T10:00:00.000Z',
+        approval: { id: 'c3c3c3c3-c3c3-4c3c-8c3c-c3c3c3c3c3c3', export: delivered ? 'applied' : 'stalled', generation: delivered ? 7 : null },
+        delivered, notDeliveredReason: delivered ? null : 'subject-not-exported' }
+      : { subject: { type: 'account', label }, operation: 'read', addedBy: 'person', expiresAt: null, approvalId: 'c3c3c3c3-c3c3-4c3c-8c3c-c3c3c3c3c3c3' });
+    knowledgeAccessFixture = {
+      success: true, schemaVersion: 'rh.knowledge-source.access/1', sourceId: notes, viewer: administrator ? 'administrator' : 'owner',
+      export: { live: true, recordedAt: '2026-10-26T10:00:00.000Z', stale: true, staleAfterSeconds: 60, projectSelection: 'explicit',
+        ...(administrator ? { accountSelection: { mode: 'explicit', count: 3 } } : {}) },
+      projects: [
+        { id: 'd4d4d4d4-d4d4-4d4d-8d4d-d4d4d4d4d4d4', name: 'Launch plan for the autumn release, a long Project name', active: true, exported: true,
+          grants: [grant('Grace Hopper', true), grant('Alan Turing', false)] },
+        { id: 'e5e5e5e5-e5e5-4e5e-8e5e-e5e5e5e5e5e5', name: 'Archive', active: false, exported: false, grants: [] },
+      ],
+      truncated: false,
+      ...(administrator ? { personalConsents: { count: 2 } } : {}),
+      sharedWriters: { scope: 'organisation', writers: [{ accountId: 'p-grace', label: 'Grace Hopper' }] },
+    };
+    try {
+      const { container } = render(
+        <MemoryRouter initialEntries={['/knowledge']}>
+          <main className="knowledge-page">
+            <h1>Knowledge</h1>
+            <KnowledgeAccess viewer={administrator ? 'administrator' : 'owner'} sources={[{ id: notes, name: long }, { id: design, name: 'Design files' }]} />
+          </main>
+        </MemoryRouter>,
+      );
+      expect(await screen.findByRole('heading', { name: 'Launch plan for the autumn release, a long Project name' })).toBeTruthy();
+      if (administrator) {
+        expect(screen.getByText('Delivered: no, the Account is not exported')).toBeTruthy();
+        expect(await screen.findByRole('list', { name: 'Accounts that can write the shared area' })).toBeTruthy();
+      } else {
+        expect(screen.getByRole('region', { name: 'Shared-area writers' })).toBeTruthy();
+      }
+      expect(describeViolations(await auditOf(container))).toBe('');
+    } finally {
+      style.remove();
+      sharedWritersFixture = null;
       vi.unstubAllGlobals();
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: restoreWidth });
     }
@@ -1917,10 +2325,11 @@ describe('accessibility smoke set', () => {
     };
     try {
       const { container } = render(<MemoryRouter initialEntries={['/knowledge']}><KnowledgePage /></MemoryRouter>);
-      await screen.findByText(/This query will be sent/);
+      await screen.findByText(/^Searching /);
       fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: 'release gate' } });
       fireEvent.click(screen.getByRole('button', { name: 'Search' }));
       await screen.findByLabelText('Search coverage');
+      fireEvent.click(screen.getByRole('button', { name: 'Source status' }));
       const panel = screen.getByRole('region', { name: 'Source status' });
       expect(within(panel).getByText('Unavailable (transport).')).toBeTruthy();
       expect(within(panel).getByText('Not shown here')).toBeTruthy();
@@ -1929,6 +2338,224 @@ describe('accessibility smoke set', () => {
       style.remove();
       vi.unstubAllGlobals();
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: restoreWidth });
+    }
+  });
+});
+
+describe('the CLI hand-off confirmation page (CLI step-up design section 4.2, slice CS-3)', () => {
+  const id = '7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d';
+  const grantId = '8b9c0d1e-2f3a-4b4c-9d5e-6f7a8b9c0d1e';
+  const handoff = {
+    id, kind: 'act', act: 'grant.revoke', method: 'DELETE', route: `/grants/${grantId}`, state: 'pending',
+    expiresAt: '2026-11-02T10:05:00.000Z', request: {}, bodyDigest: '0123456789abcdef',
+    stepUp: { action: 'grant.revoke', targetId: grantId }, pairingPhrase: 'amber falcon river', typedBack: true,
+    requestedBy: {
+      principalId: 'c0ffee00-0000-4000-8000-000000000001', handle: 'conn-terminal', displayName: null,
+      credentialId: 'c0ffee00-0000-4000-8000-000000000002', credentialLabel: 'laptop key', requesterFlagSince: null,
+      sourceIp: '203.0.113.9', clientVersion: '1.0.0', clientLabelAsDescribed: null,
+    },
+    requesterIsFiler: false,
+  };
+  const target = { status: 'found', renderer: 'grant-revoke', view: { results: [
+    { id: grantId, verdict: 'effective', reason: 'gives access', grant: { granteeId: 'c0ffee00-0000-4000-8000-000000000003', resourceType: 'task', resourceId: null, verb: 'read' } },
+  ], idSetHash: 'grant-ids-v1:00' } };
+
+  test('pending, with the step-up dialog open', async () => {
+    const mocked = vi.mocked(authenticatedFetch);
+    const original = mocked.getMockImplementation();
+    mocked.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(`/auth/cli-handoffs/${id}`)) return new Response(JSON.stringify({ success: true, handoff, target }), { status: 200 });
+      if (url.endsWith('/auth/step-up/methods')) return new Response(JSON.stringify({ methods: ['password'] }), { status: 200 });
+      return new Response('{}', { status: 404 });
+    });
+    try {
+      const { container } = render(
+        <MemoryRouter initialEntries={[`/cli-handoff/${id}`]}>
+          <Routes><Route path="/cli-handoff/:id" element={<CliHandoffPage />} /></Routes>
+        </MemoryRouter>,
+      );
+      await screen.findByRole('heading', { name: 'Confirm a request from your terminal' });
+      expect(describeViolations(await auditOf(container))).toBe('');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      await screen.findByLabelText('Password');
+      expect(describeViolations(await auditOf(container))).toBe('');
+    } finally {
+      if (original) mocked.mockImplementation(original);
+    }
+  });
+});
+
+// Card c3853d59 (owner ruling E832): the Phases list with its reorder controls.
+describe('the Phases list with reorder controls (c3853d59)', () => {
+  test('is axe-clean with the drag handles and Move up / Move down shown, and after a keyboard move', async () => {
+    const mocked = vi.mocked(authenticatedFetch);
+    const original = mocked.getMockImplementation();
+    const phases = ['Substrate', 'Gate', 'Release'].map((name, index) => ({
+      id: `c3853d59-0000-4000-8000-00000000000${index}`, projectId: 'p1', name, goal: index === 0 ? 'One predicate' : null,
+      status: 'todo', position: index, revision: `rev-${index}`, createdAt: '2026-11-11T00:00:00Z', updatedAt: '2026-11-11T00:00:00Z',
+    }));
+    mocked.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/projects/p1/phases/reorder')) {
+        const order: string[] = JSON.parse(String(init?.body)).order;
+        return new Response(JSON.stringify({ success: true, projectId: 'p1', order, moved: order,
+          phases: order.map((id, index) => ({ ...phases.find(phase => phase.id === id)!, position: index })) }), { status: 200 });
+      }
+      if (url.includes('/projects/p1/phases')) return new Response(JSON.stringify({ success: true, phases, viewer: { canReorder: true } }), { status: 200 });
+      if (url.endsWith('/projects/p1')) return new Response(JSON.stringify({ success: true, project: { id: 'p1', name: 'Fixture' } }), { status: 200 });
+      return new Response('{}', { status: 404 });
+    });
+    try {
+      const { container } = render(
+        <MemoryRouter initialEntries={['/projects/p1/phases']}>
+          <Routes><Route path="/projects/:id/phases" element={<PhasesPage />} /></Routes>
+        </MemoryRouter>,
+      );
+      await screen.findByRole('button', { name: 'Move Substrate down' });
+      expect(describeViolations(await auditOf(container))).toBe('');
+      fireEvent.click(screen.getByRole('button', { name: 'Move Substrate down' }));
+      await waitFor(() => expect((screen.getByRole('button', { name: 'Move Substrate down' }) as HTMLButtonElement).disabled).toBe(false));
+      expect(container.querySelector('[aria-live="polite"][aria-atomic="true"]')?.textContent).toBe('Moved Substrate to position 2 of 3.');
+      expect(describeViolations(await auditOf(container))).toBe('');
+    } finally {
+      if (original) mocked.mockImplementation(original);
+    }
+  });
+});
+
+
+describe('the local knowledge graph page (slice G5, backlinks and graph design v1 section 3.7)', () => {
+  test('is axe-clean in both the SVG canvas view and the one-tab accessible list view', async () => {
+    const mocked = vi.mocked(authenticatedFetch);
+    const original = mocked.getMockImplementation();
+    const srcId = '00000000-0000-4000-8000-00000000a119';
+    const shared = { id: '44444444-4444-4444-8444-444444444444', label: 'Shared' };
+    mocked.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/knowledge-sources')) {
+        return new Response(JSON.stringify({
+          sources: [{ id: srcId, name: 'Vault', claimsMode: 'asserted', notes: { protocol_version: 1, neighbourhood: true, edges: true } }],
+        }), { status: 200 });
+      }
+      if (url.includes('/knowledge-contents/neighbourhood')) {
+        return new Response(JSON.stringify({
+          sourceId: srcId,
+          start: { handle: 'kh.seed', noteId: 'nid-seed', title: 'Seed Hub', contentKind: 'docs', category: 'relaybrain:note-moc', compartment: shared },
+          nodes: [
+            { handle: 'kh.peer', noteId: 'nid-peer', title: 'Linked Decision', contentKind: 'docs', category: 'relaybrain:note-decision', compartment: shared, depth: 1, linked: true, backlinked: false },
+          ],
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        }), { status: 200 });
+      }
+      if (url.includes('/knowledge-contents/edges')) {
+        return new Response(JSON.stringify({
+          sourceId: srcId,
+          edges: [{ from: 'kh.seed', to: 'kh.peer' }],
+          retrieval: { status: 'complete', reasons: [] },
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const createWorker = () => {
+      const w = {
+        onmessage: null as ((event: MessageEvent<unknown>) => void) | null,
+        onerror: null as ((event: ErrorEvent) => void) | null,
+        postMessage(msg: { seq: number; input: Parameters<typeof computeKnowledgeGraphLayout>[0] }) {
+          queueMicrotask(() => {
+            w.onmessage?.({ data: { seq: msg.seq, ok: true, result: computeKnowledgeGraphLayout(msg.input) } } as MessageEvent);
+          });
+        },
+        terminate() {},
+      };
+      return w;
+    };
+
+    try {
+      const { container } = render(
+        <MemoryRouter initialEntries={[`/knowledge/graph?s=${srcId}&h=kh.seed`]}>
+          <Routes>
+            <Route path="/knowledge/graph" element={<KnowledgeGraphPage createWorker={createWorker} />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+      await screen.findByText('2 notes · 1 link shown');
+      expect(describeViolations(await auditOf(container))).toBe('');
+      fireEvent.click(screen.getByRole('radio', { name: 'List view' }));
+      await screen.findByLabelText('Accessible graph list view');
+      expect(describeViolations(await auditOf(container))).toBe('');
+    } finally {
+      if (original) mocked.mockImplementation(original);
+    }
+  });
+});
+
+
+describe('Blueprint delete confirmation dialog (E1026)', () => {
+  test('is axe-clean on BlueprintsPage and with the delete dialog open', async () => {
+    const mocked = vi.mocked(authenticatedFetch);
+    const original = mocked.getMockImplementation();
+    const draftBp = {
+      id: '00000000-0000-4000-8000-00000000b100',
+      key: 'unused-draft',
+      version: 1,
+      name: 'Unused Draft',
+      summary: 'Draft summary',
+      tags: ['draft'],
+      status: 'draft',
+      canDelete: true,
+      deleteBlockedReason: null,
+      instantiationCount: 0,
+      parameters: [],
+      references: [],
+      target: { mode: 'new-project', project: { name: 'Draft Project' } },
+      counts: { phases: 0, tasks: 1, humanGates: 0 },
+      projection: 'read',
+      availableActions: ['edit', 'submit', 'delete'],
+      document: {
+        schemaVersion: 'rh.blueprint/1.0',
+        blueprint: { key: 'unused-draft', version: 1, name: 'Unused Draft', summary: 'Draft summary', tags: ['draft'], provenance: 'human-authored' },
+        target: { mode: 'new-project', project: { name: 'Draft Project' } },
+        parameters: [],
+        references: [],
+        phases: [],
+        tasks: [{ key: 't1', title: 'Task 1', status: 'ideas', priority: 'normal', roles: {} }],
+        humanGates: [],
+        reports: [],
+        dependencies: [],
+      },
+    };
+    mocked.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/blueprints')) {
+        return new Response(JSON.stringify({ success: true, blueprints: [draftBp] }), { status: 200 });
+      }
+      if (url.includes(`/blueprints/${draftBp.id}`)) {
+        return new Response(JSON.stringify({ success: true, blueprint: draftBp }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      const { container } = render(
+        <MemoryRouter initialEntries={['/blueprints']}>
+          <Routes>
+            <Route path="/blueprints" element={<BlueprintsPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+      const deleteBtn = await screen.findByRole('button', { name: 'Delete Unused Draft' });
+      expect(describeViolations(await auditOf(container))).toBe('');
+      fireEvent.click(deleteBtn);
+      const dialog = screen.getByRole('dialog');
+      expect(dialog.getAttribute('aria-modal')).toBe('true');
+      expect(describeViolations(await auditOf(document.body))).toBe('');
+      fireEvent.keyDown(dialog, { key: 'Escape' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+    } finally {
+      if (original) mocked.mockImplementation(original);
     }
   });
 });

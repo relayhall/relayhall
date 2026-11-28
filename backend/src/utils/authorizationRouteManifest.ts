@@ -5,6 +5,7 @@
 export const PUBLIC_ROUTE_MOUNTS = [
   '/',
   '/health',
+  '/livez',
   // RH-P3.C8 ops floor: a monitor must never be told 401 about the thing it
   // watches. Both shipped with C8 and were absent from this list until the C4
   // mount census made the omission visible — nothing had ever censused
@@ -74,10 +75,17 @@ export const PROTECTED_ROUTE_MOUNTS = [
   // their own list scopes.
   '/notifications',
   '/telemetry',
+  // Connector holds (owner ruling E492): the caller's own hold read under
+  // tasks:read, the narrowed list and point reads under services:read, and
+  // the login-session set, clear and release (`authenticated` in the scope
+  // map, decided in the handler). Not ROW_AUTHORIZED: it owns no grantable rows.
+  '/connector-holds',
   // E208 metrics is a read-only task/project projection. Its service composes
   // the same live object predicates, not a separately grantable metrics row.
   '/metrics',
   '/notification-endpoints',
+  '/gateway',
+  '/identity-links',
   // RH-P5.SSO.W2: the Identity provider owner-plane surface — root in the
   // scope map, audited by its service, and never returning a client secret.
   '/identity-providers',
@@ -102,6 +110,10 @@ export const PROTECTED_ROUTE_MOUNTS = [
   // this family addresses `service` rows exactly as `/knowledge-sources`
   // does and is likewise not a ROW_AUTHORIZED family of its own.
   '/knowledge-contents',
+  // Knowledge views slice S4: a source's note list. Same ceiling and the same
+  // shared predicate as its siblings; it addresses `service` rows by the
+  // source id the caller names and owns no rows, so it is not ROW_AUTHORIZED.
+  '/knowledge-notes',
   // RH-KW1 candidate C: §7's search. Same ceiling, same shared predicate, and
   // the same reason it is not a ROW_AUTHORIZED family — the rows it returns
   // are `service` projections plus, for the board pseudo-source, rows the
@@ -124,6 +136,40 @@ export const PROTECTED_ROUTE_MOUNTS = [
   // login-session gate in the handler and a step-up on the act. Not
   // ROW_AUTHORIZED: its rows are a property of a `service` row it creates.
   '/knowledge-source-registrations',
+  // F14-3a (E497): the Knowledge page's Sources tab reads. PROTECTED,
+  // `authenticated` in the scope map with the login-session gate in the
+  // handler (root or an administrator for the list; the status read narrows a
+  // non-administrator session to its own rows). Not ROW_AUTHORIZED: they own no
+  // rows, and the source set is the `service` projection of its siblings.
+  '/knowledge-source-administration',
+  '/knowledge-source-status',
+  // F14-3b (E497, choice C4): the Access tab read. PROTECTED, `authenticated`
+  // in the scope map with the session-or-bearer gate and the viewer decision in
+  // the handler (administrator, change-request owner tier, or empty rows). Not
+  // ROW_AUTHORIZED: its rows are projections of grant, Project and writer rows
+  // the handler narrows itself.
+  '/knowledge-source-access',
+  // F14-3c (E497 sections 3.1 and 3.4): the status panel's recorded figures.
+  // PROTECTED, services:read in the scope map, the audience decided
+  // in the handler (the estate for an administrator login session, its own
+  // rows for every other caller). Not ROW_AUTHORIZED: its rows are aggregates
+  // over the caller's own source list, which the handler reads itself.
+  '/knowledge-source-statistics',
+  // KV-S8: Second Brain content and digestion statistics per source. PROTECTED,
+  // services:read in the scope map; audience and source concealment enforced in the handler.
+  '/knowledge-source-content-statistics',
+  // Repository map, slice RM-1 (repository map design, E538, section 3.2): the
+  // knowledge repository records, their attachments and the forge host and
+  // credential declarations. PROTECTED, `knowledge-repositories:read|write|admin`
+  // in the scope map; the handler adds the record and target authority, the
+  // login-session and step-up rules and the 404 concealment. Not ROW_AUTHORIZED:
+  // a record is not a grant object; its readers are its attachments.
+  '/knowledge-repositories',
+  // CodeMap v2, slice RM-1b (E961(b), sections 4.3 and 5.6): the CodeMap reads
+  // of one repository record. PROTECTED, `knowledge-repositories:read`; the
+  // handler applies the record family's 404 concealment first. Not
+  // ROW_AUTHORIZED, for the same reason as the records.
+  '/code-map',
   '/tasks',
   '/webhooks',
   '/openapi.json',
@@ -144,6 +190,8 @@ export const PROTECTED_ROUTE_MOUNTS = [
   // principals:read, what-if/events root, per the scope map.
   '/access-profiles',
   '/access-explorer',
+  '/access-map',
+  '/object-access',
   // RH-P3.AZ-S4: Warrants + Approvals — session-only human surfaces with
   // the §6.1 self-scope step-up arm in the handlers; /delegation carries
   // the one mint route dispatched by authentication kind (§9.2).

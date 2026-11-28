@@ -104,6 +104,48 @@ def test_principals_lists_every_row(api):
     assert "never" in out  # null lastSeenAt renders as 'never', not 'None'
 
 
+def test_principals_bare_reads_the_unpaged_list(api):
+    api.responses[("GET", "/principals")] = PRINCIPALS
+    run(cli.cmd_principals, Args(limit=None, offset=None, cursor=None, json=False))
+    assert api.calls == [("GET", "/principals", None)]
+
+
+def test_principals_limit_reads_one_page_and_prints_total_and_cursor(api):
+    page = dict(PRINCIPALS, pagination={"limit": 2, "offset": 0, "sort": "kind", "returned": 2,
+                                        "total": 5, "hasMore": True, "nextCursor": "pc1.next"})
+    api.responses[("GET", "/principals")] = page
+    out, _, _ = run(cli.cmd_principals, Args(limit=2, offset=None, cursor=None, json=False))
+    assert api.calls == [("GET", "/principals?limit=2", None)]
+    assert "1-2 of 5" in out
+    assert "more: --cursor pc1.next" in out
+
+
+def test_principals_cursor_is_passed_back_exactly(api):
+    page = dict(PRINCIPALS, pagination={"limit": 2, "offset": 2, "sort": "kind", "returned": 2,
+                                        "total": 4, "hasMore": False, "nextCursor": None})
+    api.responses[("GET", "/principals")] = page
+    out, _, _ = run(cli.cmd_principals, Args(limit=2, offset=None, cursor="pc1.abc_-", json=False))
+    assert api.calls == [("GET", "/principals?limit=2&cursor=pc1.abc_-", None)]
+    assert "3-4 of 4" in out
+    assert "more:" not in out
+
+
+def test_principals_refuses_offset_with_cursor(api):
+    _, err, code = run(cli.cmd_principals, Args(limit=None, offset=3, cursor="pc1.x", json=False))
+    assert code == 2
+    assert "not both" in err
+    assert api.calls == []
+
+
+def test_principals_help_names_the_paging_flags():
+    result = subprocess.run(
+        [sys.executable, str(CLI_PATH), "principals", "--help"],
+        text=True, capture_output=True, check=True,
+    )
+    for flag in ("--limit", "--offset", "--cursor", "--json"):
+        assert flag in result.stdout
+
+
 def test_relayhall_entry_point_owns_its_help_surface():
     result = subprocess.run(
         [sys.executable, str(Path(__file__).parent / "relayhall"), "--help"],

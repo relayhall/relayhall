@@ -41,7 +41,8 @@ CONTROLS = [
     ('per-link-prefix-highlight', SIDEBAR, "className={`sidebar-nav-link ${active ? 'sidebar-nav-link--active' : ''}`}", "className={`sidebar-nav-link ${(to !== '/' && useLocation().pathname.startsWith(to)) || active ? 'sidebar-nav-link--active' : ''}`}", 'marks exactly one entry as the current page, by whole path segments and the longest match'),
     ('skills-retained-results', SKILLS, '{displayedSkills.map(skill => (', '{(loading ? [] : displayedSkills).map(skill => (', LATEST),
     ('skills-latest-response', SKILLS, 'if (request !== requestSequence.current) return;', '/* mutation: stale response admitted */', LATEST),
-    ('skills-keyboard-activation', SKILLS, "onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelectedSkill(skill); } }}", 'onKeyDown={event => { void event.key; }}', LATEST),
+    # Design SK-S2: a card opens the Skill's own page (re-anchored on the navigating handler).
+    ('skills-keyboard-activation', SKILLS, "onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openSkill(skill); } }}", 'onKeyDown={event => { void event.key; }}', LATEST),
     ('reports-failed-request', REPORTS, "if (!response.ok) throw new Error('Reports could not be loaded.');", 'if (!response.ok) return;', REPORT),
     ('reports-native-destination', REPORTS, 'className="reports-card-row" to={`/reports/${report.id}`}', 'className="reports-card-row" to="/reports"', REPORT),
     # Owner ruling E395 (board filters): the Selected group drawn after the

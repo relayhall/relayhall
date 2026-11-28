@@ -24,6 +24,12 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const useMyPrincipal = vi.fn();
 const usePrincipals = vi.fn();
 vi.mock('../../hooks/usePrincipals', () => ({
@@ -44,7 +50,7 @@ vi.mock('../../utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {} },
 }));
 
-import { AccessManagerPage } from '../../pages/AccessManagerPage';
+import { AccessManagerQueueMount } from './__fixtures__/accessManagerQueueMount';
 import { ApprovalsPage } from '../../pages/ApprovalsPage';
 
 const GRANT_ID = '99999999-9999-4999-8999-999999999991';
@@ -113,7 +119,7 @@ function seed(approvals: unknown[]) {
 function renderAt(entry: string, page: 'access-manager' | 'hub') {
   return render(
     <MemoryRouter initialEntries={[entry]}>
-      {page === 'hub' ? <ApprovalsPage /> : <AccessManagerPage />}
+      {page === 'hub' ? <ApprovalsPage /> : <AccessManagerQueueMount />}
     </MemoryRouter>,
   );
 }

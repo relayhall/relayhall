@@ -29,3 +29,22 @@ export const blueprintJson = (body: unknown, method = 'POST'): RequestInit => ({
 export function blueprintError(error: unknown): BlueprintRequestError {
   return error instanceof BlueprintRequestError ? error : new BlueprintRequestError('The operation could not be completed.', 'OPERATION_REFUSED');
 }
+
+export async function deleteBlueprint(id: string): Promise<{ success: true; deleted: { id: string; key: string } }> {
+  return blueprintRequest<{ success: true; deleted: { id: string; key: string } }>(
+    `/blueprints/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+  );
+}
+export function blueprintDeleteBlockedMessage(
+  reason: 'published' | 'instantiated' | null | undefined,
+  instantiationCount?: number,
+): string | null {
+  if (reason === 'published') return 'Retire published versions before deleting.';
+  if (reason === 'instantiated') {
+    return instantiationCount && instantiationCount > 0
+      ? `Cannot delete: ${instantiationCount} instantiation${instantiationCount === 1 ? '' : 's'} exist.`
+      : 'Cannot delete while instantiations exist.';
+  }
+  return null;
+}

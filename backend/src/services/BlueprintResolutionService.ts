@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
 import { authorizationRepository } from './AuthorizationRepository';
 import { authorizationService } from './AuthorizationService';
+import { grantService } from './GrantService';
 import { BlueprintCreationCaller } from './BlueprintInstantiationService';
 import { BlueprintPlanContext, BlueprintResolution, BlueprintAuthorityRequirement } from './BlueprintPlanService';
 import { requiredScopeFor, type RequiredScope } from '../utils/scopeMap';
@@ -87,18 +88,26 @@ export class BlueprintResolutionService {
         if (target.mode === 'existing-project') return (await authorizationRepository.authorizedIds(caller.actor,'project',[target.projectId],'read',queryable)).has(target.projectId);
         const shape = authorizationRepository.sqlResource('project');
         if (!caller.actor.principalId || !route('projects:write')) return false;
-        const condition = authorizationService.sqlCondition(caller.actor, 'read', shape.resource, 3);
+        const condition = authorizationService.sqlCondition(caller.actor, 'read', shape.resource, 4);
         // Evaluate the SAME canonical predicate against the exact prospective
-        // Project and the two approved creator Grants. The CTE shadows only
-        // this query's grant relation; it writes nothing, invents no owner and
-        // leaves delegation/own()/Agent caps in the canonical SQL unchanged.
+        // Project: the two approved creator Grants and the owner the creating
+        // transaction records (owner ruling E679). The CTE shadows only this
+        // query's grant relation; it writes nothing and leaves delegation/own()/
+        // Agent caps in the canonical SQL unchanged.
+        const owner = await grantService.prospectiveCreationAccount(caller.actor, queryable);
+        const isParentedNonLegacy = Boolean(
+          caller.actor.delegation?.links && caller.actor.delegation.links.length > 1 && !caller.actor.delegation.links[0].legacyIdentity,
+        );
+        const prospectiveGrantee = isParentedNonLegacy ? owner : caller.actor.principalId;
         const result = await queryable.query(`WITH grants AS (
           SELECT id,provenance,grantee_type,grantee_id,resource_type,resource_id,verb,expires_at FROM grants
           UNION ALL SELECT NULL::uuid,NULL::text,'principal'::text,$2::uuid,'project'::text,$1::uuid,verb,NULL::timestamptz
-          FROM unnest(ARRAY['read','write']::text[]) AS verb
-        ) SELECT p.id FROM (SELECT $1::uuid AS id,NULL::uuid AS owner_principal_id,'private'::text AS visibility) p WHERE ${condition.sql}`, [target.projectId,caller.actor.principalId,...condition.params]);
+          FROM unnest(ARRAY['read','write']::text[]) AS verb WHERE $2::uuid IS NOT NULL
+        ) SELECT p.id FROM (SELECT $1::uuid AS id,$3::uuid AS owner_principal_id,'private'::text AS visibility) p WHERE ${condition.sql}`, [target.projectId,prospectiveGrantee,owner,...condition.params]);
         return result.rows.length === 1;
       }
+      // The creator act refuses a dead or legacy chain; the preview says so first.
+      if (requirement.operation === 'project.create') return grantService.projectCreatorChainUsable(caller.actor, queryable);
       if (requirement.operation === 'skill.use' || requirement.operation === 'personality.use') {
         const kind=requirement.operation === 'skill.use' ? 'skill' : 'personality';
         return !!requirement.resourceId && (await authorizationRepository.authorizedIds(caller.actor,kind,[requirement.resourceId],'use',queryable)).has(requirement.resourceId);

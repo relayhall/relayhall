@@ -2,11 +2,14 @@ import { ContextPreview, ContextPreviewTrigger, ContextPreviewPanel } from '../c
 import { useMyPrincipal } from '../hooks/usePrincipals';
 import { BlueprintCapture } from '../components/blueprints/BlueprintCapture';
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { useParams, Link } from 'react-router-dom';
-import { ArrowLeft, Compass, Plus, Pencil, Archive, ArchiveRestore, Copy, Trash2 } from 'lucide-react';
+import { Link, useParams } from 'react-router-dom';
+import { Compass, Plus, Pencil, Archive, ArchiveRestore, Copy, Trash2, GripVertical, ChevronUp, ChevronDown } from 'lucide-react';
 import { authenticatedFetch } from '../utils/auth';
 import { useWebSocket } from '../hooks/useWebSocket';
-import { DefaultVerifierField, canSetDefaultVerifier } from '../components/projects/DefaultVerifierField';
+import { PhaseForm, PHASE_STATUS_LABEL } from '../components/projects/PhaseForm';
+import { phasePath } from '../utils/projectRoutes';
+import { makeIdempotencyKey } from '../utils/resources';
+import { IconButton } from '../components/ui/IconButton';
 import './PhasesPage.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -38,28 +41,20 @@ export interface Phase {
   updatedAt: string;
 }
 
-const SETTABLE_STATUSES: PhaseStatus[] = ['todo', 'in-progress', 'completed'];
+const STATUS_LABEL = PHASE_STATUS_LABEL;
 
-const STATUS_LABEL: Record<PhaseStatus, string> = {
-  'todo': 'To do',
-  'in-progress': 'In progress',
-  'completed': 'Completed',
-  'archived': 'Archived',
-};
-
-interface DraftState {
-  name: string;
-  goal: string;
-  status: PhaseStatus;
-  position: string;
+/** Move the Phase at `from` to `to` in a copy of the list (card c3853d59). */
+export function movePhase<T>(list: T[], from: number, to: number): T[] {
+  const next = list.slice();
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved);
+  return next;
 }
-
-const EMPTY_DRAFT: DraftState = { name: '', goal: '', status: 'todo', position: '0' };
 
 export function PhasesPage() {
   const { id } = useParams<{ id: string }>();
   const { subscribe, connected } = useWebSocket();
-  const { me, scopes } = useMyPrincipal();
+  const { scopes } = useMyPrincipal();
   // Card 41e24358: who owns the Project decides who may set a Phase default.
   const [projectOwnerPrincipalId, setProjectOwnerPrincipalId] = useState<string | null>(null);
   const canCapture = scopes?.some(scope => ['root','*','blueprints:write'].includes(scope));
@@ -73,12 +68,23 @@ export function PhasesPage() {
 
   const [editing, setEditing] = useState<Phase | null>(null);
   const [creating, setCreating] = useState(false);
-  const [draft, setDraft] = useState<DraftState>(EMPTY_DRAFT);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Phase | null>(null);
   const [deleting, setDeleting] = useState(false);
+  // Card c3853d59 (owner ruling E832): reordering. `canReorder` is the
+  // server's hint from GET /projects/:id/phases (viewer.canReorder); the
+  // controls never decide authority themselves, and the act re-decides it.
+  const [canReorder, setCanReorder] = useState(false);
+  const [reordering, setReordering] = useState(false);
+  const [announcement, setAnnouncement] = useState('');
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropId, setDropId] = useState<string | null>(null);
+  const moveButtons = useRef(new Map<string, HTMLButtonElement | null>());
+  // Where keyboard focus goes once a Move up / Move down has SETTLED: the
+  // buttons are disabled while the request runs, so focus can only land after
+  // it, on the moved Phase's control in the order the page then shows.
+  const pendingFocus = useRef<{ phaseId: string; direction: 'up' | 'down' } | null>(null);
+  const phaseList = useRef<HTMLUListElement | null>(null);
 
   const load = useCallback(() => {
     if (!id) return;
@@ -96,11 +102,12 @@ export function PhasesPage() {
         if (!projectRes.ok || !projectData?.success) throw new Error('Project access could not be verified');
         if (generation !== loadGeneration.current) return;
         setPhases(data?.phases ?? []);
+        setCanReorder(data?.viewer?.canReorder === true);
         setProjectName(projectData.project?.name ?? '');
         setProjectOwnerPrincipalId(projectData.project?.ownerPrincipalId ?? null);
       } catch (err) {
         if (generation !== loadGeneration.current) return;
-        setPhases([]); setProjectName('');
+        setPhases([]); setProjectName(''); setCanReorder(false);
         setEditing(null); setCreating(false); setConfirmDelete(null); setCapturePhase(null);
         setError(err instanceof Error ? err.message : 'Failed to load phases');
       } finally {
@@ -119,77 +126,20 @@ export function PhasesPage() {
   }, [subscribe, load]);
   useEffect(() => { if (connected) load(); }, [connected, load]);
 
-  // Defaults are materialised into the draft when the form OPENS and when the
-  // edited phase changes — never shown-but-not-submitted (review 66c78a1d F3).
+  // The form itself (components/projects/PhaseForm) is shared with each
+  // Phase's own page (E797): same fields, same validation, same routes.
+  const nextPosition = phases.length > 0 ? Math.max(...phases.map(p => p.position)) + 1 : 0;
   const openCreate = () => {
-    const nextPosition = phases.length > 0 ? Math.max(...phases.map(p => p.position)) + 1 : 0;
-    setDraft({ ...EMPTY_DRAFT, position: String(nextPosition) });
-    setSaveError(null);
     setEditing(null);
     setCreating(true);
   };
 
   const openEdit = (phase: Phase) => {
-    setDraft({
-      name: phase.name,
-      goal: phase.goal ?? '',
-      status: phase.status === 'archived' ? 'todo' : phase.status,
-      position: String(phase.position),
-    });
-    setSaveError(null);
     setCreating(false);
     setEditing(phase);
   };
 
-  const closeForm = () => { setCreating(false); setEditing(null); setSaveError(null); };
-
-  const handleSave = async () => {
-    if (!id) return;
-    setSaving(true);
-    setSaveError(null);
-    try {
-      const positionValue = Number(draft.position);
-      if (!Number.isInteger(positionValue) || positionValue < 0) {
-        throw new Error('Position must be a whole number of 0 or more.');
-      }
-      const body: Record<string, unknown> = {
-        name: draft.name.trim(),
-        goal: draft.goal.trim() === '' ? null : draft.goal,
-        status: draft.status,
-        position: positionValue,
-      };
-      let res: Response;
-      if (editing) {
-        res = await authenticatedFetch(`${API_BASE_URL}/phases/${editing.id}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...body, revision: editing.revision }),
-        });
-      } else {
-        res = await authenticatedFetch(`${API_BASE_URL}/phases`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...body, projectId: id }),
-        });
-      }
-      const data = await res.json().catch(() => null);
-      if (!res.ok) {
-        if (res.status === 409 && data?.code === 'REVISION_MISMATCH') {
-          throw new Error('The phase changed since it was loaded — close, reload and retry.');
-        }
-        if (res.status === 403) {
-          throw new Error('This credential cannot write phases (phases:write is required).');
-        }
-        throw new Error(data?.message || data?.error || `HTTP ${res.status}`);
-      }
-      closeForm();
-      load();
-    } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Failed to save the phase');
-    } finally {
-      setSaving(false);
-    }
-  };
+  const closeForm = () => { setCreating(false); setEditing(null); };
 
   const toggleArchive = async (phase: Phase) => {
     const verb = phase.status === 'archived' ? 'unarchive' : 'archive';
@@ -259,13 +209,91 @@ export function PhasesPage() {
     }
   };
 
+  // Reorder is offered on the active Phases only: archived Phases are not
+  // part of the order the server accepts, so the controls stay hidden while
+  // "Show archived" is on.
+  const reorderable = canReorder && !includeArchived && phases.length > 1;
+
+  const reorder = async (from: number, to: number, focus?: 'up' | 'down') => {
+    if (!id || reordering || from === to || to < 0 || to >= phases.length) return;
+    const previous = phases;
+    const moved = previous[from];
+    const next = movePhase(previous, from, to).map((phase, index) => ({ ...phase, position: index }));
+    setError(null);
+    setNotice(null);
+    setPhases(next);
+    setReordering(true);
+    setAnnouncement(`Moved ${moved.name} to position ${to + 1} of ${next.length}.`);
+    if (focus) pendingFocus.current = { phaseId: moved.id, direction: focus };
+    try {
+      const res = await authenticatedFetch(`${API_BASE_URL}/projects/${id}/phases/reorder`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': makeIdempotencyKey() },
+        body: JSON.stringify({ order: next.map(phase => phase.id) }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        const message = res.status === 409 && data?.code === 'PHASE_ORDER_MISMATCH'
+          ? 'The phases changed since this page loaded; the list has been refreshed. Try the move again.'
+          : res.status === 403
+            ? 'You may not reorder the phases of this project.'
+            : (data?.message || data?.error || `HTTP ${res.status}`);
+        throw Object.assign(new Error(message), { refresh: res.status === 409 || res.status === 403 });
+      }
+      if (Array.isArray(data.phases)) setPhases(data.phases);
+    } catch (err) {
+      // Roll back to the order the server still holds.
+      setPhases(previous);
+      // A stale set or a lost authority re-reads the list (and the hint) first;
+      // the reload clears the error line, so the reason is set after it.
+      if ((err as { refresh?: boolean })?.refresh) load();
+      setError(err instanceof Error ? err.message : 'Failed to reorder the phases');
+      setAnnouncement(`Could not move ${moved.name}. The previous order is restored.`);
+    } finally {
+      setReordering(false);
+    }
+  };
+
+  // Restore keyboard focus after a keyboard move settles (review B1): on
+  // success and on a rolled-back failure alike, once the request is over and
+  // any reload has finished. The moved Phase keeps the direction the user
+  // pressed; at the first or last position that direction's button is
+  // legitimately disabled, so the other one takes focus. If the controls are
+  // gone after a reload (the hint turned false), the Phase's own link does.
+  // Focus the user has since put somewhere else on the page is left alone.
+  useEffect(() => {
+    const pending = pendingFocus.current;
+    if (!pending || reordering || loading) return;
+    pendingFocus.current = null;
+    const active = typeof document === 'undefined' ? null : document.activeElement;
+    if (active && active !== document.body && !phaseList.current?.contains(active)) return;
+    const index = phases.findIndex(phase => phase.id === pending.phaseId);
+    if (index < 0) return;
+    const blocked = pending.direction === 'up' ? index === 0 : index === phases.length - 1;
+    const direction = blocked ? (pending.direction === 'up' ? 'down' : 'up') : pending.direction;
+    const button = moveButtons.current.get(`${pending.phaseId}:${direction}`);
+    const target: HTMLElement | null | undefined = button && !button.disabled
+      ? button
+      : phaseList.current?.querySelector<HTMLElement>(`li[data-phase-id="${pending.phaseId}"] .phases-name-link`);
+    target?.focus();
+  }, [reordering, loading, phases]);
+
+  const onDrop = (targetId: string) => {
+    const from = phases.findIndex(phase => phase.id === dragId);
+    const to = phases.findIndex(phase => phase.id === targetId);
+    setDragId(null);
+    setDropId(null);
+    if (from >= 0 && to >= 0) void reorder(from, to);
+  };
+
   const formOpen = creating || editing !== null;
 
   return (
     <div className="phases-page">
       <div className="phases-header">
-        <Link to="/projects" className="phases-back"><ArrowLeft size={16} /> Projects</Link>
-        <h1><Compass size={20} aria-hidden="true" /> Phases{projectName ? ` — ${projectName}` : ''}</h1>
+        {/* A sub-view of the Project page (E792): the page carries the
+            Project's name, the way back and the section navigation. */}
+        <h2><Compass size={20} aria-hidden="true" /> Phases</h2>
         <div className="phases-actions">
           <label className="phases-toggle">
             <input
@@ -289,80 +317,26 @@ export function PhasesPage() {
       </p>
 
       {error && <div className="phases-error">{error}</div>}
+      {/* Card c3853d59: where a reorder lands, said once for screen readers. */}
+      <p className="sr-only" aria-live="polite" aria-atomic="true" data-testid="phases-reorder-status">{announcement}</p>
       {notice && <div className="phases-notice">{notice}</div>}
 
-      {formOpen && (
-        <div className="phases-form">
-          <h3>{editing ? 'Edit phase' : 'New phase'}</h3>
-          <div className="form-group">
-            <label htmlFor="phase-name">Name</label>
-            <input
-              id="phase-name"
-              className="form-input"
-              value={draft.name}
-              onChange={e => setDraft({ ...draft, name: e.target.value })}
-            />
-          </div>
-          <div className="form-group">
-            <label htmlFor="phase-goal">Phase goal</label>
-            <textarea
-              id="phase-goal"
-              className="form-textarea"
-              value={draft.goal}
-              placeholder="The outcome this group of tasks serves"
-              onChange={e => setDraft({ ...draft, goal: e.target.value })}
-            />
-          </div>
-          <div className="form-row">
-            <div className="form-group">
-              <label htmlFor="phase-status">Status</label>
-              <select
-                id="phase-status"
-                className="form-select"
-                value={draft.status}
-                onChange={e => setDraft({ ...draft, status: e.target.value as PhaseStatus })}
-              >
-                {SETTABLE_STATUSES.map(s => (
-                  <option key={s} value={s}>{STATUS_LABEL[s]}</option>
-                ))}
-              </select>
-            </div>
-            <div className="form-group">
-              <label htmlFor="phase-position">Position</label>
-              <input
-                id="phase-position"
-                className="form-input"
-                value={draft.position}
-                onChange={e => setDraft({ ...draft, position: e.target.value })}
-              />
-            </div>
-          </div>
-          {editing && id && (
-            <DefaultVerifierField
-              target="phases"
-              objectId={editing.id}
-              projectId={id}
-              revision={editing.revision}
-              value={editing.defaultVerifierPrincipalId}
-              canEdit={editing.status !== 'archived' && canSetDefaultVerifier(me, scopes, projectOwnerPrincipalId)}
-              emptyLabel={`Inherit from Project (${projectName || 'its default'})`}
-              onSaved={saved => {
-                const next = { ...editing, revision: saved.revision, defaultVerifierPrincipalId: saved.defaultVerifierPrincipalId };
-                setEditing(next);
-                setPhases(current => current.map(phase => (phase.id === next.id ? next : phase)));
-              }}
-              onConflict={() => setSaveError('The phase changed since it was loaded; reload and retry')}
-              onMessage={setNotice}
-            />
-          )}
-          {saveError && <div className="phases-error">{saveError}</div>}
-          <div className="form-actions">
-            <button type="button" className="phases-action-btn" onClick={closeForm} disabled={saving}>Cancel</button>
-            <button type="button" className="phases-action-btn phases-primary" onClick={handleSave} disabled={saving}>
-              {saving ? 'Saving…' : 'Save'}
-            </button>
-          </div>
-        </div>
+      {formOpen && id && (
+        <PhaseForm
+          key={editing ? editing.id : 'new'}
+          projectId={id}
+          projectName={projectName}
+          projectOwnerPrincipalId={projectOwnerPrincipalId}
+          editing={editing}
+          nextPosition={nextPosition}
+          onSaved={() => { closeForm(); load(); }}
+          onCancel={closeForm}
+          onPhaseChanged={next => {
+            setEditing(next);
+            setPhases(current => current.map(phase => (phase.id === next.id ? next : phase)));
+          }}
+          onMessage={setNotice}
+        />
       )}
 
       {loading && <div className="phases-loading">Loading phases…</div>}
@@ -380,18 +354,59 @@ export function PhasesPage() {
       )}
 
       {!loading && phases.length > 0 && (
-        <ul className="phases-list">
-          {phases.map(phase => (
+        <ul className="phases-list" ref={phaseList}>
+          {phases.map((phase, index) => (
             <ContextPreview key={phase.id} kind="phase" elementId={phase.id} elementName={phase.name}>
-            <li className={`phases-row phases-row-${phase.status}`}>
+            <li
+              className={`phases-row phases-row-${phase.status}${dragId === phase.id ? ' phases-row-dragging' : ''}${dropId === phase.id && dragId !== phase.id ? ' phases-row-drop-target' : ''}`}
+              data-phase-id={phase.id}
+              onDragOver={reorderable && dragId ? (e => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; if (dropId !== phase.id) setDropId(phase.id); }) : undefined}
+              onDrop={reorderable && dragId ? (e => { e.preventDefault(); onDrop(phase.id); }) : undefined}
+            >
               <div className="phases-row-main">
+                {reorderable && (
+                  <span
+                    className="phases-drag-handle"
+                    draggable={!reordering}
+                    aria-hidden="true"
+                    title="Drag to reorder (or use Move up and Move down)"
+                    data-testid={`phases-drag-${phase.id}`}
+                    onDragStart={e => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', phase.id); setDragId(phase.id); }}
+                    onDragEnd={() => { setDragId(null); setDropId(null); }}
+                  >
+                    <GripVertical size={16} />
+                  </span>
+                )}
                 <span className="phases-position">#{phase.position}</span>
-                <span className="phases-name">{phase.name}</span>
+                {/* Each Phase has its own page inside the Project page (E797). */}
+                <Link className="phases-name phases-name-link" to={phasePath(id!, phase.id)}>{phase.name}</Link>
                 <span className="phases-status">{STATUS_LABEL[phase.status]}</span>
               </div>
               {phase.goal && <p className="phases-goal">{phase.goal}</p>}
               <div className="phases-row-actions">
                 <ContextPreviewTrigger className="phases-action-btn" />
+                {reorderable && (
+                  <>
+                    <IconButton
+                      ref={element => { moveButtons.current.set(`${phase.id}:up`, element); }}
+                      className="phases-move-btn"
+                      ariaLabel={`Move ${phase.name} up`}
+                      title="Move up"
+                      icon={<ChevronUp size={16} />}
+                      disabled={reordering || index === 0}
+                      onClick={() => void reorder(index, index - 1, 'up')}
+                    />
+                    <IconButton
+                      ref={element => { moveButtons.current.set(`${phase.id}:down`, element); }}
+                      className="phases-move-btn"
+                      ariaLabel={`Move ${phase.name} down`}
+                      title="Move down"
+                      icon={<ChevronDown size={16} />}
+                      disabled={reordering || index === phases.length - 1}
+                      onClick={() => void reorder(index, index + 1, 'down')}
+                    />
+                  </>
+                )}
                 {canCapture && <button type="button" className="phases-action-btn" onClick={() => setCapturePhase(phase)}>Save as Blueprint</button>}
                 <button type="button" className="phases-action-btn" onClick={() => openEdit(phase)}>
                   <Pencil size={16} /> Edit

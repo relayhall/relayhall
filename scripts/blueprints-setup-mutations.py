@@ -25,15 +25,18 @@ def main():
     os.umask(0o077);out.mkdir(parents=True,exist_ok=False)
     env={k:v for k,v in os.environ.items() if not k.startswith(('DB_','PG')) and k not in ['DATABASE_URL','RELAYHALL_TEST_DB_URL']}
     env.update(NODE_ENV='test',DB_HOST='127.0.0.1',DB_PORT='59999',DB_NAME='none',FORCE_COLOR='0')
-    creator='src/services/GrantService.ts';setup='src/services/BlueprintSetupService.ts'
+    creator='src/services/GrantService.ts';setup='src/services/BlueprintSetupService.ts';project='src/services/ProjectService.ts'
     tests=['src/__tests__/projectCreatorAccess.test.ts','src/__tests__/blueprintWorkflowSetup.test.ts']
+    channel='Blueprint outer transaction owns both creator Grants on its client, without the home-group act or a nested commit/release'
     controls=[
+      ('blueprint-channel-skips-creator-pair',project,"if (caller?.principalId) {\n        if (!caller.authorization","if (transaction?.source !== 'blueprint' && caller?.principalId) {\n        if (!caller.authorization",channel),
+      ('blueprint-channel-applies-home-group',project,"if (transaction?.source !== 'blueprint') await this.applyCreationDefault(client, id, actor);","await this.applyCreationDefault(client, id, actor);",channel),
       ('creator-read-omitted',creator,"for (const verb of ['read','write'] as const)","for (const verb of ['write'] as const)",'ordinary Project bootstrap grants exactly creator read/write with same-client audit/feed and no owner or vehicle marker'),
       # Owner ruling E407 item 2: the creator row is now written through createUnlessHeld, whose one
       # write callback is where the creating client is passed; the control drops it there.
       ('creator-client-omitted',creator,'() => this.create(tuple, audit, client));','() => this.create(tuple, audit));','ordinary Project bootstrap grants exactly creator read/write with same-client audit/feed and no owner or vehicle marker'),
       # E407 item 2 moved the Project creator call to createUnlessHeld(client, { granteeId, ... }); same identity substitution.
-      ('creator-identity-substituted',creator,"createUnlessHeld(client, { granteeId: actor.principalId,\n        resourceType: 'project'","createUnlessHeld(client, { granteeId: projectId,\n        resourceType: 'project'",'ordinary Project bootstrap grants exactly creator read/write with same-client audit/feed and no owner or vehicle marker'),
+      ('creator-identity-substituted',creator,"createUnlessHeld(client, { granteeId,\n          resourceType: 'project'","createUnlessHeld(client, { granteeId: projectId,\n          resourceType: 'project'",'ordinary Project bootstrap grants exactly creator read/write with same-client audit/feed and no owner or vehicle marker'),
       ('creator-liveness-omitted',creator,"if (locked.rows.length !== ids.length || locked.rows.some(row => row.status !== 'active' || row.legacy_identity)) {\n      throw err(409, 'PROJECT_CREATOR_UNAVAILABLE'","if (locked.rows.length < 0) {\n      throw err(409, 'PROJECT_CREATOR_UNAVAILABLE'",'inactive creator disabled cannot receive bootstrap Grants'),
       ('setup-client-omitted',setup,'caller.taskActor, undefined, transaction);','caller.taskActor, undefined);','confirmed setup passes only canonical assignment fields and exact existing Warrant into one outer transaction'),
       ('setup-activation-added',setup,'executionWarrantId: warrantId } as any','executionWarrantId: warrantId, autoStart: true } as any','confirmed setup passes only canonical assignment fields and exact existing Warrant into one outer transaction'),

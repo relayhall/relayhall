@@ -172,7 +172,7 @@ async function instantiate(doc:Row,id:string,name:string,overrides:Row={}){
 async function imported(document:Row,rename?:string){
  const payload={document,...(rename?{rename}:{})};const value=ok(await call(author,'POST','/blueprints/import',payload),201).blueprint;
  expect(value).toMatchObject({status:'draft',version:document.blueprint.version});
- const expected={...document,blueprint:{...document.blueprint,...(rename?{key:rename}:{})}};
+ const expected={...document,blueprint:{...document.blueprint,provenance:'imported',...(rename?{key:rename}:{})}};
  const view=ok(await call(author,'GET',`/blueprints/${value.id}?version=${document.blueprint.version}`)).blueprint;
  expect(canonical(view.document)).toBe(canonical(expected));expect(view.contentSha256).toBe(digests(expected).content);expect(view.identitySha256).toBe(digests(expected).identity);
  expect((await call(user,'POST',`/blueprints/${value.id}/instantiations`,await parameters(document.parameters.some((p:Row)=>p.key==='incident_number')?'incident-investigation':document.blueprint.key),tag())).body.code).toBe('BLUEPRINT_NOT_PUBLISHED');
@@ -195,13 +195,13 @@ describe('three-installation actual Blueprint example round trips',()=>{
    // A second instance in B needs a distinct ordinary Project name. The
    // unchanged-name A/B case above already compares every stored text field.
    const result=await instantiate(item.doc,item.id,'incident-investigation',{incident_number:'INC-43'});
-   for(const field of ['counts','edges','gates'] as const)expect(result.shape[field]).toEqual(original.shape[field]);expect(item.view.contentSha256).not.toBe(original.digests.content);expect(item.view.identitySha256).toBe(original.digests.identity);write('b-renamed',{digests:digests(item.doc),...result});
+   for(const field of ['counts','edges','gates'] as const)expect(result.shape[field]).toEqual(original.shape[field]);expect(item.view.contentSha256).not.toBe(original.digests.content);expect(item.view.identitySha256).toBe(read('b-incident-investigation').digests.identity);write('b-renamed',{digests:digests(item.doc),...result});
   });
  }
  if(stage==='c'){
   test('incident second clean rename has its own integrity, shared identity and C provenance',async()=>{
    const original=read('origin-incident-investigation');const b=read('b-renamed');const item=await imported(original.document,'inc-sop');const result=await instantiate(item.doc,item.id,'incident-investigation');
-   expect(result.shape).toEqual(original.shape);expect(item.view.contentSha256).not.toBe(original.digests.content);expect(item.view.contentSha256).not.toBe(b.digests.content);expect(item.view.identitySha256).toBe(original.digests.identity);write('c-renamed',{digests:digests(item.doc),...result});
+   expect(result.shape).toEqual(original.shape);expect(item.view.contentSha256).not.toBe(original.digests.content);expect(item.view.contentSha256).not.toBe(b.digests.content);expect(item.view.identitySha256).toBe(b.digests.identity);write('c-renamed',{digests:digests(item.doc),...result});
   });
   test('a task title change alters both independently recomputed digests; external claimed hashes are not accepted',async()=>{
    const original=read('origin-incident-investigation');const changed=JSON.parse(JSON.stringify(original.document));changed.tasks[0].title='Changed triage {{incident_number}}';

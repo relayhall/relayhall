@@ -1163,7 +1163,7 @@ describe('7 · A-L23 and R-7 · the closures in SQL', () => {
     )).rejects.toThrow(/grants_origin_shape/);
   });
 
-  it("'steward' is REPRESENTABLE and has no writer — declared dormant, not laundered", async () => {
+  it("'steward' is REPRESENTABLE and has ONE registered writer, the c2 steward arm — never laundered", async () => {
     // A project of its own: the unique key on `grants` carries no `origin`
     // column, so probing on a project that already holds the creation
     // default's `read` row would collide with it and prove nothing about the
@@ -1191,8 +1191,12 @@ describe('7 · A-L23 and R-7 · the closures in SQL', () => {
     };
     // A grep for the literal is not a writer census: `GrantService` carries
     // it in the `origin` TYPE UNION, which is a declaration and not an act.
-    // So enumerate the LINES that carry it and require none of them to be a
-    // write — the property [N3] states is that the value ships DORMANT.
+    // So enumerate the LINES that carry it and require every write among them
+    // to be REGISTERED. [N3] shipped the value dormant; LENSES-c c2 (AZ-A8,
+    // ratified E483; F2 subtask 2085756) gave it its first and only writer,
+    // `GrantService.create` behind the steward context that only
+    // `StewardGrantService` passes, so the dormant assertion becomes this
+    // register's first entry (the AZ-A8 packet, K-18).
     const carrying: string[] = [];
     const writing: string[] = [];
     for (const file of walk(src)) {
@@ -1238,11 +1242,17 @@ describe('7 · A-L23 and R-7 · the closures in SQL', () => {
     ]) {
       expect(writesStewardOrigin(planted)).toBe(true);
     }
-    expect(writing).toEqual([]);
-    // ...and nothing in the database carries it either, after a whole drill.
-    const live = await pool.query(
-      "SELECT count(*)::int AS n FROM grants WHERE origin = 'steward'");
-    expect(live.rows[0].n).toBe(0);
+    expect(writing.map((entry) => entry.replace(/:\d+ /, ' '))).toEqual([
+      "services/GrantService.ts VALUES ($1, $2, $3, $4, $5, $6, $7, 'steward')",
+    ]);
+    // ...and nothing in the database carries it that the registered act did
+    // not write: every such row has the act's own grant.create audit row.
+    const unregistered = await pool.query(
+      `SELECT count(*)::int AS n FROM grants g WHERE g.origin = 'steward'
+          AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.action = 'grant.create' AND a.outcome = 'success'
+                             AND a.resource_id = g.id::text AND a.metadata->>'origin' = 'steward'
+                             AND a.metadata->>'deciderStanding' IN ('group-owner', 'group-manager'))`);
+    expect(unregistered.rows[0].n).toBe(0);
   });
 
   it('R-7: the provenance CHECK admits EXACTLY the two ratified values', async () => {

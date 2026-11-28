@@ -165,7 +165,7 @@ export class FirstRunService {
         throw new FirstRunError(
           409, 'FIRST_RUN_CLOSED',
           'This deployment already has an administrator Account; the first-run step is closed. '
-          + 'An administrator changes roles from the Access manager or with `relayhall principal role`.',
+          + 'An administrator changes roles from Identities in Administration or with `relayhall principal role`.',
         );
       }
 

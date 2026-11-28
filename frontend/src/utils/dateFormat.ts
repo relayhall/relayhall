@@ -196,6 +196,20 @@ export function formatRelativeDue(value: DateInput, now: DateInput = Date.now(),
 }
 
 /**
+ * `3 min` / `2 h` / `4 d` — a span of time already measured, said the same way
+ * a deadline's distance is (the same steps, always truncating). The caller
+ * owns the clock: the agent-write line measures age on a monotonic clock, so
+ * this takes the span itself rather than two instants. Under a minute is
+ * `0 min`; a caller with something better to say there says it.
+ */
+export function formatElapsed(ms: number): string {
+  const magnitude = Math.max(0, ms);
+  if (magnitude < HOUR_MS) return `${Math.floor(magnitude / MINUTE_MS)} min`;
+  if (magnitude < DAY_MS) return `${Math.floor(magnitude / HOUR_MS)} h`;
+  return `${Math.floor(magnitude / DAY_MS)} d`;
+}
+
+/**
  * The same instant, as a STATE rather than as text.
  *
  * Not a formatter — it renders nothing. It is here so that the chip on a board

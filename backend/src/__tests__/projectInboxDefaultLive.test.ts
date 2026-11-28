@@ -38,6 +38,7 @@
 import http from 'http';
 import crypto from 'crypto';
 import path from 'path';
+import { WORKER_INFLOW_SENTENCE } from '../utils/workflowGuidance';
 import { spawn } from 'child_process';
 
 const TEST_DB_URL = process.env.RELAYHALL_TEST_DB_URL;
@@ -601,6 +602,10 @@ describe('C4 the compiled Brief\'s Project Context names the inbox phase', () =>
     expect(brief.indexOf('## Project Context')).toBeGreaterThanOrEqual(0);
     expect(context).toContain('### Inbox phase');
     expect(context).toContain('lands in its inbox phase, with status Ideas');
+    // One reader, one Brief: the Worker's sentence and the inbox section agree on who files.
+    expect(brief).toContain(WORKER_INFLOW_SENTENCE);
+    expect(context).toContain('An explicit phaseId or status in the request wins (follow-ups and release blockers of authorised work, filed by the human or Orchestrator coordinating the board, go straight to To-Do in their active Phase).');
+    expect(brief).not.toContain('authorised follow-ups');
     expect(context).toContain(`"id": "${INBOX}"`);
     expect(context).toContain('"name": "15 · Inbox — to be sorted"');
     expect(context).toContain('"defaultStatus": "ideas"');

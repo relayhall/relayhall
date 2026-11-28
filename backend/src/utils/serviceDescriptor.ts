@@ -153,12 +153,97 @@ export interface DescriptorKnowledgeSource {
    * an opaque compartment id the source resolves.
    */
   write?: DescriptorKnowledgeWrite;
+  /**
+   * Notes design v1.2 §6 (slice D-3): the source DECLARES that it answers the
+   * note neighbourhood read. Strict and minimal, like `write`: exactly
+   * {protocol_version: 1, neighbourhood: true}, v2 dynamic-opaque blocks only.
+   * The core relays `GET /knowledge-contents/neighbourhood` to a source only
+   * while its CURRENT descriptor declares it; the F14 Notes tab reads it too.
+   */
+  notes?: DescriptorKnowledgeNotes;
+  /**
+   * Note erase design v1.4 section 6: the source DECLARES that it erases a
+   * note natively (its host runs a signed erasure order). Strict and minimal,
+   * like `write`: exactly {protocol_version: 1, kinds: ['note']} or, with
+   * DD-7 (document door section 10), {protocol_version: 1, kinds: ['note',
+   * 'document']}; v2 dynamic-opaque blocks only. A knowledge.note_erase
+   * request is fileable only while the source's CURRENT descriptor declares
+   * 'note', a knowledge.document_erase request only while it declares
+   * 'document'. The core accepts 'document' before any source announces it.
+   */
+  erasure?: DescriptorKnowledgeErasure;
 }
 
-/** RB-11 Governor v0: the declared write surface of a knowledge source. */
+/** Note erase design v1.4 section 6: the declared native erasure of a knowledge source. */
+export interface DescriptorKnowledgeErasure {
+  protocol_version: 1;
+  kinds: ['note'] | ['note', 'document'];
+}
+
+/** Notes design v1.2 §6: the declared note reads of a knowledge source. */
+export interface DescriptorKnowledgeNotes {
+  protocol_version: 1;
+  /** Notes design v1.2 section 6: the note neighbourhood read. */
+  neighbourhood?: true;
+  /** Knowledge views design v5 section 2.3 (slice V1): the outgoing links read. */
+  links?: true;
+  /** Knowledge views design v5 section 2.3 (slice V1): the note list read. */
+  list?: true;
+  /** Backlinks and graph design v1 section 3.4 (slice G3): the backlinks read. */
+  backlinks?: true;
+  /** Backlinks and graph design v1 section 3.4 (slice G3): the edges read among notes the caller already holds. */
+  edges?: true;
+}
+
+/** DD-5 (§8.2, §12.1): the closed allowlist of document media types a knowledge source may declare. */
+export const DESCRIPTOR_DOCUMENT_MEDIA_TYPES = [
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'text/markdown',
+  'text/plain',
+] as const;
+
+export type DescriptorDocumentMediaType = (typeof DESCRIPTOR_DOCUMENT_MEDIA_TYPES)[number];
+
+export const DESCRIPTOR_DOCUMENT_MIN_BYTES = 1_048_576;
+export const DESCRIPTOR_DOCUMENT_MAX_BYTES = 16_777_216;
+export const DESCRIPTOR_DOCUMENT_LAYOUTS = ['docling', 'text'] as const;
+export type DescriptorDocumentLayout = (typeof DESCRIPTOR_DOCUMENT_LAYOUTS)[number];
+
+export interface DescriptorKnowledgeWriteDocument {
+  maxBytes: number;
+  mediaTypes: DescriptorDocumentMediaType[];
+  digestion: {
+    ocr: boolean;
+    captions: boolean;
+    layout: DescriptorDocumentLayout;
+  };
+}
+
+/**
+ * The read flags a notes block may declare, in their normalised order. The
+ * backlinks and graph design v1 section 3.4 (slice G3) adds `backlinks` and
+ * `edges`: the core ships them first, and a source may declare them only after.
+ */
+export const DESCRIPTOR_NOTES_FLAGS = ['neighbourhood', 'links', 'list', 'backlinks', 'edges'] as const;
+
+/** RB-11 Governor v0 + DD-5 (§12.1): the declared write surface of a knowledge source. */
 export interface DescriptorKnowledgeWrite {
   protocol_version: 1;
-  kinds: ['note'];
+  kinds: ['note'] | ['note', 'document'];
+  document?: DescriptorKnowledgeWriteDocument;
+  /**
+   * NM D-2 (notes design v1.2 §4.1, E499 (2)): the source declares the D-2
+   * write door — a 256 KiB note body, the `via` claim, `retire`, `nonce` and
+   * governed `links`. Absent: the source gets the pre-D-2 door (32 KiB body,
+   * none of those fields, no `via`), so a core deployed before its source never
+   * sends what that source or its gateway cannot take. Exactly 2 when present.
+   */
+  door_revision?: 2;
 }
 
 export interface ServiceDescriptor {
@@ -587,7 +672,7 @@ export function validateDescriptor(input: unknown): ServiceDescriptor {
       fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'knowledgeSource' must be an object {classes, compartments}", 'descriptor.knowledgeSource');
     }
     const block = obj.knowledgeSource as Record<string, unknown>;
-    rejectUnknownKeys(block, ['classes', 'compartments', 'protocol_version', 'compartment_mode', 'categories', 'archiveCategories', 'write'], 'descriptor.knowledgeSource');
+    rejectUnknownKeys(block, ['classes', 'compartments', 'protocol_version', 'compartment_mode', 'categories', 'archiveCategories', 'write', 'notes', 'erasure'], 'descriptor.knowledgeSource');
 
     if (!Array.isArray(block.classes) || block.classes.length < 1 || block.classes.length > DESCRIPTOR_MAX_KNOWLEDGE_CLASSES) {
       fail(
@@ -645,25 +730,135 @@ export function validateDescriptor(input: unknown): ServiceDescriptor {
         }
         descriptor.knowledgeSource.archiveCategories = [...(archive as string[])];
       }
-      // RB-11 Governor v0: the optional write block, refused unless it is
-      // EXACTLY {protocol_version: 1, kinds: ['note']}. A malformed block is a
+      // RB-11 Governor v0 (+ NM D-2 door_revision, DD-5 document block): the
+      // optional write block, refused unless it is EXACTLY {protocol_version: 1,
+      // kinds: ['note'] | ['note', 'document'], door_revision?: 2, document?}
+      // with `document` present iff 'document' is declared. A malformed block is a
       // refused descriptor, never a silently ignored one (the telemetry-block
       // precedent above): a source that believes it declared writes and did
       // not would have every write refused with nothing the owner could read.
       if (block.write !== undefined) {
         if (!isPlainObject(block.write)) {
-          fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'write' must be an object {protocol_version: 1, kinds: ['note']}", 'descriptor.knowledgeSource.write');
+          fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'write' must be an object {protocol_version: 1, kinds: ['note'] | ['note', 'document'], document?}", 'descriptor.knowledgeSource.write');
         }
         const write = block.write as Record<string, unknown>;
-        rejectUnknownKeys(write, ['protocol_version', 'kinds'], 'descriptor.knowledgeSource.write');
-        if (write.protocol_version !== 1 || !Array.isArray(write.kinds) || write.kinds.length !== 1 || write.kinds[0] !== 'note') {
-          fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'write' must be exactly {protocol_version: 1, kinds: ['note']} (RB-11 Governor v0 writes notes only)", 'descriptor.knowledgeSource.write');
+        rejectUnknownKeys(write, ['protocol_version', 'kinds', 'door_revision', 'document'], 'descriptor.knowledgeSource.write');
+        const kindsArr = Array.isArray(write.kinds) ? write.kinds : null;
+        const isNoteOnly = kindsArr !== null && kindsArr.length === 1 && kindsArr[0] === 'note';
+        const isNoteAndDoc = kindsArr !== null && kindsArr.length === 2 && kindsArr[0] === 'note' && kindsArr[1] === 'document';
+        if (write.protocol_version !== 1 || (!isNoteOnly && !isNoteAndDoc)) {
+          fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'write' must have protocol_version: 1 and kinds: ['note'] or ['note', 'document']", 'descriptor.knowledgeSource.write');
         }
-        descriptor.knowledgeSource.write = { protocol_version: 1, kinds: ['note'] };
+        if (write.door_revision !== undefined && write.door_revision !== 2) {
+          fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'write.door_revision' is absent or exactly 2 (the NM D-2 write door)", 'descriptor.knowledgeSource.write.door_revision');
+        }
+        const doorRevision = write.door_revision === 2 ? { door_revision: 2 as const } : {};
+        if (isNoteOnly) {
+          if (write.document !== undefined) {
+            fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'write.document' requires 'document' in 'write.kinds'", 'descriptor.knowledgeSource.write.document');
+          }
+          descriptor.knowledgeSource.write = { protocol_version: 1, kinds: ['note'], ...doorRevision };
+        } else {
+          if (!isPlainObject(write.document)) {
+            fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'write.document' is required when 'write.kinds' includes 'document'", 'descriptor.knowledgeSource.write.document');
+          }
+          const doc = write.document as Record<string, unknown>;
+          rejectUnknownKeys(doc, ['maxBytes', 'mediaTypes', 'digestion'], 'descriptor.knowledgeSource.write.document');
+          if (typeof doc.maxBytes !== 'number' || !Number.isInteger(doc.maxBytes) || doc.maxBytes < DESCRIPTOR_DOCUMENT_MIN_BYTES || doc.maxBytes > DESCRIPTOR_DOCUMENT_MAX_BYTES) {
+            fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', `'maxBytes' must be an integer in ${DESCRIPTOR_DOCUMENT_MIN_BYTES}..${DESCRIPTOR_DOCUMENT_MAX_BYTES}`, 'descriptor.knowledgeSource.write.document.maxBytes');
+          }
+          if (!Array.isArray(doc.mediaTypes) || doc.mediaTypes.length < 1 || doc.mediaTypes.length > DESCRIPTOR_DOCUMENT_MEDIA_TYPES.length) {
+            fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'mediaTypes' must be a non-empty subset of the allowed document media types", 'descriptor.knowledgeSource.write.document.mediaTypes');
+          }
+          const seenMediaTypes = new Set<string>();
+          const mediaTypes: DescriptorDocumentMediaType[] = (doc.mediaTypes as unknown[]).map((entry, idx) => {
+            const mtField = `descriptor.knowledgeSource.write.document.mediaTypes[${idx}]`;
+            if (typeof entry !== 'string' || !(DESCRIPTOR_DOCUMENT_MEDIA_TYPES as readonly string[]).includes(entry)) {
+              fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', `unsupported document mediaType '${String(entry)}'`, mtField);
+            }
+            if (seenMediaTypes.has(entry as string)) {
+              fail('DESCRIPTOR_DUPLICATE_KEY', `duplicate document mediaType '${entry as string}'`, mtField);
+            }
+            seenMediaTypes.add(entry as string);
+            return entry as DescriptorDocumentMediaType;
+          });
+          if (!isPlainObject(doc.digestion)) {
+            fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'digestion' must be an object {ocr: boolean, captions: boolean, layout: 'docling' | 'text'}", 'descriptor.knowledgeSource.write.document.digestion');
+          }
+          const digestion = doc.digestion as Record<string, unknown>;
+          rejectUnknownKeys(digestion, ['ocr', 'captions', 'layout'], 'descriptor.knowledgeSource.write.document.digestion');
+          if (typeof digestion.ocr !== 'boolean') {
+            fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'digestion.ocr' must be a boolean", 'descriptor.knowledgeSource.write.document.digestion.ocr');
+          }
+          if (typeof digestion.captions !== 'boolean') {
+            fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'digestion.captions' must be a boolean", 'descriptor.knowledgeSource.write.document.digestion.captions');
+          }
+          if (digestion.layout !== 'docling' && digestion.layout !== 'text') {
+            fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'digestion.layout' must be 'docling' or 'text'", 'descriptor.knowledgeSource.write.document.digestion.layout');
+          }
+          descriptor.knowledgeSource.write = {
+            protocol_version: 1,
+            kinds: ['note', 'document'],
+            ...doorRevision,
+            document: {
+              maxBytes: doc.maxBytes as number,
+              mediaTypes,
+              digestion: {
+                ocr: digestion.ocr as boolean,
+                captions: digestion.captions as boolean,
+                layout: digestion.layout as DescriptorDocumentLayout,
+              },
+            },
+          };
+        }
+      }
+      // Notes design v1.2 §6 (D-3) and knowledge views design v5 §2.3 (V1):
+      // the optional notes block, {protocol_version: 1} plus at least one read
+      // flag (neighbourhood, links, list; backlinks and edges since the
+      // backlinks and graph design v1 section 3.4), each exactly `true` when
+      // present. Each flag is optional: the core shows a panel only when its
+      // flag is set.
+      if (block.notes !== undefined) {
+        if (!isPlainObject(block.notes)) {
+          fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'notes' must be an object {protocol_version: 1, neighbourhood?: true, links?: true, list?: true, backlinks?: true, edges?: true}", 'descriptor.knowledgeSource.notes');
+        }
+        const notes = block.notes as Record<string, unknown>;
+        rejectUnknownKeys(notes, ['protocol_version', ...DESCRIPTOR_NOTES_FLAGS], 'descriptor.knowledgeSource.notes');
+        const declared = DESCRIPTOR_NOTES_FLAGS.filter((flag) => notes[flag] !== undefined);
+        if (notes.protocol_version !== 1 || declared.length === 0 || declared.some((flag) => notes[flag] !== true)) {
+          fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'notes' must be {protocol_version: 1} with at least one of neighbourhood, links, list, backlinks, edges set to true", 'descriptor.knowledgeSource.notes');
+        }
+        const normalised: DescriptorKnowledgeNotes = { protocol_version: 1 };
+        for (const flag of declared) normalised[flag] = true;
+        descriptor.knowledgeSource.notes = normalised;
+      }
+      // Note erase design v1.4 section 6: the optional erasure block, refused
+      // unless it is EXACTLY {protocol_version: 1, kinds: ['note']} or (DD-7,
+      // document door section 10) {protocol_version: 1, kinds: ['note',
+      // 'document']}, as `write` is. Declaring it is what makes a note (and a
+      // document) of this source fileable as a knowledge.note_erase (and
+      // knowledge.document_erase) request; it grants nothing and erases nothing.
+      if (block.erasure !== undefined) {
+        if (!isPlainObject(block.erasure)) {
+          fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'erasure' must be an object {protocol_version: 1, kinds: ['note'] | ['note', 'document']}", 'descriptor.knowledgeSource.erasure');
+        }
+        const erasure = block.erasure as Record<string, unknown>;
+        rejectUnknownKeys(erasure, ['protocol_version', 'kinds'], 'descriptor.knowledgeSource.erasure');
+        const erasureKinds = Array.isArray(erasure.kinds) ? erasure.kinds : null;
+        const erasesNotes = erasureKinds !== null && erasureKinds.length === 1 && erasureKinds[0] === 'note';
+        const erasesDocuments = erasureKinds !== null && erasureKinds.length === 2 && erasureKinds[0] === 'note' && erasureKinds[1] === 'document';
+        if (erasure.protocol_version !== 1 || (!erasesNotes && !erasesDocuments)) {
+          fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'erasure' must be exactly {protocol_version: 1, kinds: ['note']} (native note erasure) or {protocol_version: 1, kinds: ['note', 'document']} (native note and document erasure)", 'descriptor.knowledgeSource.erasure');
+        }
+        descriptor.knowledgeSource.erasure = erasesDocuments
+          ? { protocol_version: 1, kinds: ['note', 'document'] }
+          : { protocol_version: 1, kinds: ['note'] };
       }
     } else {
     if (block.compartment_mode !== undefined || block.categories !== undefined || block.archiveCategories !== undefined) fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', 'V2 fields require protocol_version 2', 'descriptor.knowledgeSource');
     if (block.write !== undefined) fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'write' requires a protocol_version 2 dynamic-opaque block (RB-11 Governor v0)", 'descriptor.knowledgeSource.write');
+    if (block.notes !== undefined) fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'notes' requires a protocol_version 2 dynamic-opaque block (notes design v1.2 §6)", 'descriptor.knowledgeSource.notes');
+    if (block.erasure !== undefined) fail('DESCRIPTOR_INVALID_KNOWLEDGE_SOURCE', "'erasure' requires a protocol_version 2 dynamic-opaque block (note erase design v1.4 section 6)", 'descriptor.knowledgeSource.erasure');
     // REQUIRED NON-EMPTY (review R1-3) — see DescriptorKnowledgeSource.
     if (!Array.isArray(block.compartments) || block.compartments.length < 1 || block.compartments.length > DESCRIPTOR_MAX_KNOWLEDGE_COMPARTMENTS) {
       fail(

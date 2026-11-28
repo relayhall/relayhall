@@ -13,10 +13,18 @@ import ts from 'typescript';
 import {
   TELEMETRY_ACCEPTED_OUTCOME_FIELDS,
   TELEMETRY_REFUSED_OUTCOME_FIELDS,
+  TELEMETRY_VALIDATOR_FIELD_SETS,
+  validateTelemetryEnvelope,
 } from '../utils/telemetryEnvelopeValidator';
+import { applyTelemetryPolicy, TELEMETRY_REASONING_EFFORTS_TIER0 } from '../services/TelemetryPolicyEngine';
 import {
+  TELEMETRY_CORRELATION_MAX_TASK_IDS,
+  TELEMETRY_ENVELOPE_SCHEMA_VERSION_1_2,
   SESSION_EVENT_KINDS_055,
   TELEMETRY_ENVELOPE_ACCEPTED_MAJORS,
+  TELEMETRY_ENVELOPE_ACCEPTED_MINOR,
+  TELEMETRY_ENVELOPE_SCHEMA_VERSION_1_1,
+  TELEMETRY_REASONING_EFFORTS,
   TELEMETRY_ENVELOPE_KINDS,
   TELEMETRY_ENVELOPE_KIND_TO_EVENT_KIND,
   TELEMETRY_ENVELOPE_SCHEMA_VERSION,
@@ -54,6 +62,104 @@ describe('rh.ai.telemetry/1.0 freeze', () => {
       'agent_step', 'audit', 'error', 'feedback', 'health', 'metric',
       'model_call', 'session', 'tool_call', 'turn', 'usage',
     ]);
+  });
+});
+
+describe('rh.ai.telemetry/1.1 — the one additive field (slice S-D1)', () => {
+  it('1.0 stays the frozen label; 1.1 is the first minor (the receiver now advertises 1.2, below)', () => {
+    expect(TELEMETRY_ENVELOPE_SCHEMA_VERSION_1_1).toBe('rh.ai.telemetry/1.1');
+    expect(TELEMETRY_ENVELOPE_ACCEPTED_MINOR).toBeGreaterThanOrEqual(1);
+  });
+
+  it('the effort list is exactly the owner\'s fixed list (Q4 = A), in order', () => {
+    expect([...TELEMETRY_REASONING_EFFORTS]).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+  });
+
+  it('Tier 0 keeps exactly the list the validator accepts (no drift between the two copies)', () => {
+    expect([...TELEMETRY_REASONING_EFFORTS_TIER0]).toEqual([...TELEMETRY_REASONING_EFFORTS]);
+  });
+
+  it('the model block admits the field, and the frozen interface declares it', () => {
+    expect([...TELEMETRY_VALIDATOR_FIELD_SETS.model()].sort())
+      .toEqual(['operation', 'provider', 'reasoning_effort', 'requested', 'resolved']);
+    const declared = interfaceMembers(fs.readFileSync(ENVELOPE_TYPES_PATH, 'utf8'), 'TelemetryEnvelopeModel');
+    expect(declared.sort()).toEqual(['operation', 'provider', 'reasoning_effort', 'requested', 'resolved']);
+  });
+});
+
+describe('rh.ai.telemetry/1.2 — task_ids and parent_session_id (telemetry design v3 section 4.1, E961)', () => {
+  const TASK = '0a1b2c3d-0000-4000-8000-00000000000a';
+  let prevPeppers: string | undefined;
+  let prevActive: string | undefined;
+  beforeAll(() => {
+    prevPeppers = process.env.RELAYHALL_TELEMETRY_PEPPERS;
+    prevActive = process.env.RELAYHALL_TELEMETRY_ACTIVE_PEPPER;
+    process.env.RELAYHALL_TELEMETRY_PEPPERS = JSON.stringify({ t: Buffer.alloc(32, 7).toString('base64') });
+    process.env.RELAYHALL_TELEMETRY_ACTIVE_PEPPER = 't';
+  });
+  afterAll(() => {
+    if (prevPeppers === undefined) delete process.env.RELAYHALL_TELEMETRY_PEPPERS;
+    else process.env.RELAYHALL_TELEMETRY_PEPPERS = prevPeppers;
+    if (prevActive === undefined) delete process.env.RELAYHALL_TELEMETRY_ACTIVE_PEPPER;
+    else process.env.RELAYHALL_TELEMETRY_ACTIVE_PEPPER = prevActive;
+  });
+  const base = (correlation: Record<string, unknown>, schema = 'rh.ai.telemetry/1.2') => ({
+    schema_version: schema, event_id: 'e-1', kind: 'model_call',
+    source: { product: 'antigravity', adapter: 'antigravity-transcript' }, correlation,
+  });
+
+  it('the receiver advertises minor 2, and 1.2 is its label', () => {
+    expect(TELEMETRY_ENVELOPE_ACCEPTED_MINOR).toBe(2);
+    expect(TELEMETRY_ENVELOPE_SCHEMA_VERSION_1_2).toBe('rh.ai.telemetry/1.2');
+    expect(TELEMETRY_CORRELATION_MAX_TASK_IDS).toBe(16);
+  });
+
+  it('the correlation block admits exactly the 1.0 fields plus the two 1.2 fields, and the frozen interface declares them', () => {
+    const expected = ['attempt_id', 'conversation_id', 'parent_session_id', 'parent_span_id', 'request_id',
+      'session_id', 'span_id', 'task_ids', 'tool_call_id', 'trace_id'];
+    expect([...TELEMETRY_VALIDATOR_FIELD_SETS.correlation()].sort()).toEqual(expected);
+    const declared = interfaceMembers(fs.readFileSync(ENVELOPE_TYPES_PATH, 'utf8'), 'TelemetryEnvelopeCorrelation');
+    expect(declared.sort()).toEqual(expected);
+  });
+
+  it('accepts canonical Task ids under any 1.x label, and refuses every other shape', () => {
+    expect(validateTelemetryEnvelope(base({ task_ids: [TASK] })).ok).toBe(true);
+    expect(validateTelemetryEnvelope(base({ task_ids: [TASK] }, 'rh.ai.telemetry/1.0')).ok).toBe(true);
+    expect(validateTelemetryEnvelope(base({ parent_session_id: 'conv-parent-1' })).ok).toBe(true);
+    const refused = [
+      { task_ids: [TASK.toUpperCase()] },
+      { task_ids: ['not-a-uuid'] },
+      { task_ids: 'a-string' },
+      { task_ids: [42] },
+      { task_ids: Array.from({ length: 17 }, (_, i) => `0a1b2c3d-0000-4000-8000-${String(i).padStart(12, '0')}`) },
+      { parent_session_id: 'has a space' },
+    ];
+    for (const correlation of refused) {
+      const result = validateTelemetryEnvelope(base(correlation));
+      expect({ correlation, ok: result.ok }).toEqual({ correlation, ok: false });
+    }
+  });
+
+  it('a 1.3 field is still refused: the correlation block stays closed', () => {
+    const result = validateTelemetryEnvelope(base({ future_correlation_field: 'x' }, 'rh.ai.telemetry/1.3'));
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.field).toBe('correlation');
+  });
+
+  it('Tier 0 keeps the Task ids raw and de-duplicated, and stores the parent id only as a session pseudonym', () => {
+    const validation = validateTelemetryEnvelope(base({ task_ids: [TASK, TASK], parent_session_id: 'conv-parent-1' }));
+    expect(validation.ok).toBe(true);
+    if (!validation.ok) return;
+    const { record } = applyTelemetryPolicy(0, validation.envelope, { observedAt: new Date('2026-11-21T00:00:00Z') });
+    expect(record.correlation.task_ids).toEqual([TASK]);
+    expect(record.correlation.parent_session_id).toMatch(/^rhp_/);
+    expect(JSON.stringify(record)).not.toContain('conv-parent-1');
+    // It IS the parent's own session_ref: the same domain over the same seed.
+    const parent = validateTelemetryEnvelope({ ...base({ session_id: 'conv-parent-1' }), event_id: 'e-2' });
+    expect(parent.ok).toBe(true);
+    if (!parent.ok) return;
+    expect(applyTelemetryPolicy(0, parent.envelope, { observedAt: new Date('2026-11-21T00:00:00Z') }).sessionRef)
+      .toBe(record.correlation.parent_session_id);
   });
 });
 
@@ -216,7 +322,9 @@ describe('R3-F4 — the wire contract and the frozen type cannot drift apart', (
     const engine = fs.readFileSync(
       path.resolve(__dirname, '../services/TelemetryPolicyEngine.ts'), 'utf8');
     expect(engine).toContain('DECLARED NARROWING');
-    expect(engine).toContain('TW2');
+    expect(engine).toContain('TEL-A1');
+    expect(engine).toContain('permanently withdrawn');
+    expect(engine).not.toContain('TW2');
     expect(engine).not.toContain('telemetryErrorFingerprint');
   });
 });

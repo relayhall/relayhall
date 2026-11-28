@@ -1,0 +1,67 @@
+.blueprint-tile-thumbnail {
+  width: 100%;
+  height: 96px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-app);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-1);
+  box-sizing: border-box;
+}
+
+.blueprint-tile-thumbnail--empty {
+  border-style: dashed;
+}
+
+.blueprint-tile-thumbnail-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.blueprint-tile-thumb-band {
+  fill: var(--bg-surface);
+  stroke: var(--border-subtle);
+  stroke-width: 2;
+}
+
+.blueprint-tile-thumb-edge {
+  stroke: var(--status-info);
+  stroke-width: 4;
+  stroke-linecap: round;
+}
+
+.blueprint-tile-thumb-edge--implicit {
+  stroke: var(--text-secondary);
+  stroke-width: 3;
+}
+
+.blueprint-tile-thumb-node {
+  fill: var(--bg-app);
+  stroke: var(--border-default);
+  stroke-width: 4;
+}
+
+.blueprint-tile-thumb-node--gate {
+  stroke: var(--status-review);
+}
+
+.blueprint-tile-owner {
+  color: var(--text-secondary);
+}
+.blueprint-tile-delete {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.blueprint-delete-blocked-reason {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}

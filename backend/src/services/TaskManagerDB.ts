@@ -1,5 +1,6 @@
 import { taskAccountControl, recordAccountTaskDisposition } from './AccountControlService';
 import { assertHumanTaskArchiveAuthority } from './TaskArchiveAuthority';
+import { isBearerCredentialKind } from '../utils/administratorSession';
 // Unforgeable, server-only operation marker: never copied from a request body.
 const RESTORE_ARCHIVE = Symbol('restore-archive');
 const ARCHIVE_COMPLETED = Symbol('archive-completed');
@@ -17,13 +18,19 @@ import { NotFoundFault, ForbiddenFault, ConflictFault, InvalidRequestFault, Proj
 // TaskManagerDB.ts - PostgreSQL-backed task management (replacement for JSON file)
 import { EventEmitter } from 'events';
 import { isDeepStrictEqual } from 'util';
+
+/** Bulk archive read-back shapes (card 2bc7b303, subtask 2085113). */
+export interface BulkArchiveSnapshotRow { status: string; phaseId: string | null }
+export interface BulkArchiveDrift { id: string; field: 'status' | 'phaseId' | 'updatedAt' | 'history'; expected: string | null; actual: string | null }
+export interface BulkArchiveReadBack { checked: number; clean: boolean; drift: BulkArchiveDrift[] }
 import { Pool, PoolClient } from 'pg';
 import { pool as defaultPool } from '../db/connection';
 import { isLegacyExecutionProfile } from '../utils/executionProfile';
 import { buildDiscordThreadUrl, resolveTaskDiscordThreadId } from '../utils/discordLinks';
 import { taskHistoryService, TaskActor } from './TaskHistoryService';
 import type { TaskAutomationRole } from '../utils/taskAutomationRole';
-import { auditService, type AuditActor } from './AuditService';
+import { auditService, type AuditActor, type AuditAuthMethod } from './AuditService';
+import { currentGatewayOboContext, gatewayViaSummary } from '../utils/gatewayOboContext';
 import { lifecyclePolicyService } from './LifecyclePolicyService';
 import { feedEventService, type FeedActorRef } from './FeedEventService';
 import { accessVehicleService, AssignmentAccessError, SYSTEM_AUTHORIZATION_ACTOR } from './AccessVehicleService';
@@ -35,7 +42,7 @@ import type { AuthorizationListScope } from './AuthorizationRepository';
 // (card 9c177e6a), so this layer never builds an authorization actor of its own.
 import type { AuthorizedProjectTarget } from '../middleware/sharedAuthorization';
 import { syncTaskReadiness, syncDependentsReadiness } from '../utils/taskReadiness';
-import { reapAccessRequestsAtTerminal } from '../utils/accessRequestTerminal';
+import { lockRelatedApprovalsAtTerminal, reapAccessRequestsAtTerminal } from '../utils/accessRequestTerminal';
 import { runTaskTerminalEffects } from './TaskTerminalEffects';
 import { verificationModeOf, verificationNoneSetterBasis, recordVerificationNone, recordVerificationNoneCleared, VerificationModeError, type DisplacedVerifier, type VerificationMode } from './VerificationModes';
 import { assigningActExpiry, ROLE_GRANT_EXPIRY_FIELD, type RoleGrantExpiryRequest } from '../utils/roleGrantExpiry';
@@ -43,7 +50,9 @@ import { isPlanningTaskStatusPatch, isTaskCompletionPatch, isTaskArchivePatch } 
 import { assertTaskPlanningAuthority } from './TaskPlanningAuthority';
 import { assertTaskCompletionAuthority, assertCompletedTaskWriteAuthority } from './TaskCompletionAuthority';
 import { readInboxPhase, resolveCreatePlacement, statusAbsent } from './ProjectInboxPhase';
+import { myWorkTaskIdsSql } from './NotificationHistoryService';
 import { usableVerifierPrincipalIds, verifierUnusableSql, verifierUsabilityOf, VERIFIER_ARM_REASONS, type DefaultVerifierWarning } from './VerifierUsability';
+import { legacyReportLinkKey, TaskReportLinkRouteRequiredError } from '../utils/taskReportLinks';
 
 /** Card 41e24358 (migration 155): the vocabulary of tasks.verifier_source. */
 export type VerifierSource = 'explicit' | 'inherited-phase' | 'inherited-project' | 'assigned';
@@ -428,6 +437,22 @@ export interface ReviewWorkspaceEvidence {
   commandEvidence?: string[];
 }
 
+export type ReviewEvidenceDisposition =
+  | 'current_pass'
+  | 'current_failure'
+  | 'resolved_historical'
+  | 'conflicting'
+  | 'inaccessible'
+  | 'informational';
+
+export interface ReviewEvidenceReportSummary {
+  id: string;
+  title: string;
+  summary?: string | null;
+  disposition?: ReviewEvidenceDisposition;
+  dispositionReason?: string | null;
+}
+
 export interface ReviewHistoryEntry {
   id: string;
   decision: ReviewDecision;
@@ -440,17 +465,22 @@ export interface ReviewHistoryEntry {
   findings: ReviewFinding[];
   evidence: {
     successCriteria: string[];
-    reports: Array<{ id: string; title: string; summary?: string | null }>;
+    reports: ReviewEvidenceReportSummary[];
     sessionRefs: string[];
     completedBy?: { name?: string; sessionKey?: string; harness?: TaskExecutionHarness } | null;
     workspace?: ReviewWorkspaceEvidence;
     testSignals?: string[];
+    resolvedTestSignals?: string[];
   };
 }
 
 export interface Task extends BlueprintProvenanceFields {
   /** Caller-scoped GET projection, not persisted and never mutation authority. */
   reportMaintenanceAccess?: { allowed: boolean; reason: string | null };
+  /** GET /tasks/{id}: may the caller record a review-evidence supersession link (E762)? Display hint only. */
+  supersessionLinkAccess?: { allowed: boolean };
+  /** GET /tasks/{id} (card a5ff4546, E766): may the caller add or remove a Dependency? Display hint only. */
+  dependencyAccess?: { add: { allowed: boolean; reason: string | null }; remove: { allowed: boolean; reason: string | null } };
   // Core fields
   id: string;
   title: string;
@@ -581,8 +611,13 @@ export interface TaskFilters {
   includeArchived?: boolean;
   /** owner=<handle> — tasks whose Assignee is the principal with this exact handle. */
   ownerHandle?: string;
-  /** mine=true — resolved to the caller's principal id by the route. */
+  /** Tasks whose Assignee is exactly this principal id. */
   ownerPrincipalId?: string;
+  /** mine=true (owner ruling E826) — the CALLER's principal id, resolved by the
+   *  route from the authenticated principal, never from the request: Tasks that
+   *  are My work for that principal and every principal under it
+   *  (NotificationHistoryService.myWorkTaskIdsSql). */
+  minePrincipalId?: string;
   /** unassigned=true — tasks with no Assignee. */
   unassigned?: boolean;
   /** Card 41e24358: verifierUnusable=true - cards without a usable Verifier
@@ -702,10 +737,24 @@ export function appliedFieldNames(updates: object): string[] {
 
 export class TaskManagerDB extends EventEmitter {
   private pool: Pool;
+  private preDeleteReadersResolver: ((taskId: string, client: PoolClient) => Promise<ReadonlyArray<string>>) | null = null;
 
   constructor(pool?: Pool) {
     super();
     this.pool = pool || defaultPool;
+  }
+
+  /**
+   * Register the pre-delete reader snapshot callback for WebSocket `task.deleted`
+   * actor isolation. Evaluated inside `deleteTaskWithin` on the deleting
+   * transaction's `PoolClient` BEFORE execution-vehicle detachment and `DELETE`,
+   * so post-commit `task.deleted` frames reach ONLY principals authorized to read
+   * the task prior to deletion.
+   */
+  public setPreDeleteReadersResolver(
+    resolver: ((taskId: string, client: PoolClient) => Promise<ReadonlyArray<string>>) | null,
+  ): void {
+    this.preDeleteReadersResolver = resolver;
   }
 
   /**
@@ -1197,7 +1246,7 @@ export class TaskManagerDB extends EventEmitter {
     // Assignee filters (Phase 1, spec b48bb799 §3.3). These predicates read
     // migration-063 columns, so on a pre-migration DB a request that uses
     // them gets a typed failure the route maps to 503 — never a 500.
-    if (filters.ownerHandle || filters.ownerPrincipalId || filters.unassigned) {
+    if (filters.ownerHandle || filters.ownerPrincipalId || filters.unassigned || filters.minePrincipalId) {
       if (!(await this.ownerPrincipalColumnExists())) {
         const err = new Error('Task Assignee columns are not migrated yet');
         (err as Error & { code: string }).code = 'OWNER_FILTER_UNAVAILABLE';
@@ -1205,6 +1254,12 @@ export class TaskManagerDB extends EventEmitter {
       }
       if (filters.unassigned) {
         conditions.push('t.owner_principal_id IS NULL');
+      }
+      // E826: "Mine" is the viewer's My work across its whole subtree (an
+      // Account's Connectors and Agents), one uncorrelated recursive read.
+      if (filters.minePrincipalId) {
+        conditions.push(`t.id IN (${myWorkTaskIdsSql(`$${paramIndex++}`)})`);
+        params.push(filters.minePrincipalId);
       }
       if (filters.ownerPrincipalId) {
         conditions.push(`t.owner_principal_id = $${paramIndex++}`);
@@ -1661,7 +1716,7 @@ export class TaskManagerDB extends EventEmitter {
                        WHERE linked.task_id::uuid = $1)
               OR EXISTS (SELECT 1 FROM task_references tr
                           WHERE tr.task_id = $1 AND tr.kind = 'report'
-                            AND tr.target_id = r.id)
+                            AND tr.target_id = r.id AND tr.unlinked_at IS NULL)
             )
           ORDER BY GREATEST(r.created_at, COALESCE(r.updated_at, r.created_at)) DESC, r.id DESC
           LIMIT 1`,
@@ -2165,35 +2220,45 @@ export class TaskManagerDB extends EventEmitter {
    * current Verifier is cleared in the same transaction and audited as
    * displaced. Clearing needs only the roles authority the route admitted.
    */
+  async setTaskVerificationNoneWithin(
+    client: PoolClient,
+    taskId: string,
+    value: boolean,
+    actor: TaskActor,
+    ledger?: Record<string, unknown>,
+  ): Promise<void> {
+    const current = (await client.query(
+      'SELECT verifier_principal_id, verifier_source, verification_none FROM tasks WHERE id = $1 FOR UPDATE', [taskId])).rows[0];
+    if (!current) throw new NotFoundFault('Task not found', 'TASK_NOT_FOUND');
+    if (value) {
+      const basis = await verificationNoneSetterBasis(client, taskId, actor);
+      let displaced: DisplacedVerifier | null = null;
+      if (current.verifier_principal_id) {
+        displaced = { principalId: String(current.verifier_principal_id), source: current.verifier_source ?? null };
+        const roleTransaction: CreationTransaction = { client, source: 'ordinary', actor, afterCommit: () => undefined };
+        const outcome = await this.assignTaskRoles(taskId, { verifierPrincipalId: null }, taskAuditActor(actor),
+          roleTransaction, actor.authorization, undefined, ledger);
+        if (outcome !== 'updated') throw new VerificationModeError(409, 'VERIFICATION_NONE_UNAVAILABLE', 'The current Verifier could not be cleared');
+      }
+      await recordVerificationNone(client, taskId, actor, basis, displaced, false, ledger);
+    } else if (current.verification_none === true) {
+      await client.query(
+        `UPDATE tasks SET verification_none = FALSE, verification_none_cleared_at = clock_timestamp(), updated_at = NOW()
+          WHERE id = $1`, [taskId]);
+      await recordVerificationNoneCleared(client, taskId, taskAuditActor(actor), null, ledger);
+    }
+    await feedEventService.emit(client, {
+      name: 'task.updated', objectType: 'task', objectId: taskId,
+      actorPrincipalId: actor.principalId ?? null, actorHandle: actor.handle ?? null,
+      payload: { fields: ['verificationNone'] },
+    });
+  }
+
   async setTaskVerificationNone(taskId: string, value: boolean, actor: TaskActor): Promise<void> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const current = (await client.query(
-        'SELECT verifier_principal_id, verifier_source, verification_none FROM tasks WHERE id = $1 FOR UPDATE', [taskId])).rows[0];
-      if (!current) throw new NotFoundFault('Task not found', 'TASK_NOT_FOUND');
-      if (value) {
-        const basis = await verificationNoneSetterBasis(client, taskId, actor);
-        let displaced: DisplacedVerifier | null = null;
-        if (current.verifier_principal_id) {
-          displaced = { principalId: String(current.verifier_principal_id), source: current.verifier_source ?? null };
-          const roleTransaction: CreationTransaction = { client, source: 'ordinary', actor, afterCommit: () => undefined };
-          const outcome = await this.assignTaskRoles(taskId, { verifierPrincipalId: null }, taskAuditActor(actor),
-            roleTransaction, actor.authorization);
-          if (outcome !== 'updated') throw new VerificationModeError(409, 'VERIFICATION_NONE_UNAVAILABLE', 'The current Verifier could not be cleared');
-        }
-        await recordVerificationNone(client, taskId, actor, basis, displaced, false);
-      } else if (current.verification_none === true) {
-        await client.query(
-          `UPDATE tasks SET verification_none = FALSE, verification_none_cleared_at = clock_timestamp(), updated_at = NOW()
-            WHERE id = $1`, [taskId]);
-        await recordVerificationNoneCleared(client, taskId, taskAuditActor(actor), null);
-      }
-      await feedEventService.emit(client, {
-        name: 'task.updated', objectType: 'task', objectId: taskId,
-        actorPrincipalId: actor.principalId ?? null, actorHandle: actor.handle ?? null,
-        payload: { fields: ['verificationNone'] },
-      });
+      await this.setTaskVerificationNoneWithin(client, taskId, value, actor);
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
@@ -2775,8 +2840,11 @@ export class TaskManagerDB extends EventEmitter {
         }
       }
 
-      // Insert links
+      // Insert links. Card f3322b25 (E767, design section 2.6, W5): a report
+      // entry is refused; Report links go through the link door after the
+      // Task exists, so the 086 mirror never writes an unattributed report row.
       if (data.links && data.links.length > 0) {
+        if (data.links.some((link) => legacyReportLinkKey(link) !== null)) throw new TaskReportLinkRouteRequiredError();
         for (const link of data.links) {
           await client.query(
             `INSERT INTO task_links (task_id, type, title, url)
@@ -2937,6 +3005,14 @@ export class TaskManagerDB extends EventEmitter {
     const completedOnlyArchive = archiveOperation === ARCHIVE_COMPLETED;
     const humanArchive = actor?.role === 'agent' && isTaskArchivePatch(updates)
       && (originalPatch === undefined || isTaskArchivePatch(originalPatch));
+    const bearerArchive = isBearerCredentialKind(actor?.authMethod) && updates.status === 'archived';
+    // Card RF-5 (E757): the restore direction of the same rule. A bearer's
+    // status move OUT of Archived is a restore whichever door sent it (the
+    // generic edit, `relayhall_task_move`, the CLI's move, the batch edit), so
+    // it meets the check `POST /tasks/:id/unarchive` meets, under the row lock.
+    // Whether the row is archived is read under that lock, below.
+    const bearerStatusMove = isBearerCredentialKind(actor?.authMethod) && !restoring
+      && updates.status !== undefined && updates.status !== 'archived';
     const reviewerAuthorized = actor?.role === 'qa' || actor?.role === 'reviewer';
     const internalReviewer = reviewerAuthorized && actor?.authMethod === 'system'
       && actor.principalId === null && !actor.authorization;
@@ -2963,7 +3039,7 @@ export class TaskManagerDB extends EventEmitter {
       const planningAttempt = actor?.role === 'agent' && isPlanningTaskStatusPatch(updates)
         && (originalPatch === undefined || isPlanningTaskStatusPatch(originalPatch));
       const currentRes = await client.query(
-        'SELECT * FROM tasks WHERE id = $1' + (restoring || completedOnlyArchive || humanArchive || planningAttempt || updates.status === 'completed' || updates.subtasks !== undefined ? ' FOR UPDATE' : ''), [id]);
+        'SELECT * FROM tasks WHERE id = $1' + (restoring || completedOnlyArchive || humanArchive || bearerArchive || bearerStatusMove || planningAttempt || updates.status === 'completed' || updates.subtasks !== undefined ? ' FOR UPDATE' : ''), [id]);
       if (currentRes.rows.length === 0) {
         throw new NotFoundFault(`Task not found: ${id}`, 'TASK_NOT_FOUND');
       }
@@ -2971,7 +3047,8 @@ export class TaskManagerDB extends EventEmitter {
       const current = currentRes.rows[0];
       const accountControl = actor && !completionRequest && (updates.status !== undefined || updates.subtasks !== undefined)
         ? await taskAccountControl(client, id, actor) : null;
-      if (humanArchive || restoring) await assertHumanTaskArchiveAuthority(client, id, actor);
+      const bearerRestore = bearerStatusMove && current.status === 'archived';
+      if (humanArchive || bearerArchive || restoring || bearerRestore) await assertHumanTaskArchiveAuthority(client, id, actor);
       if (completedOnlyArchive && current.status !== 'completed') {
         throw new ConflictFault('Task is no longer Completed', 'NOT_COMPLETED');
       }
@@ -3178,6 +3255,14 @@ export class TaskManagerDB extends EventEmitter {
           params
         );
       }
+      // Feed lock last (card 5752ccb0): a move INTO a terminal status reaps
+      // the Task's related requests, so it locks them now, under the Task row
+      // it holds, before any write below can emit a feed event. Every other
+      // move is told apart here and takes no extra statement.
+      if (updates.status !== undefined && ['completed', 'archived'].includes(String(updates.status))
+        && !['completed', 'archived'].includes(String(current.status))) {
+        await lockRelatedApprovalsAtTerminal(client, { type: 'task', id });
+      }
 
       // Update subtasks if provided
       if (updates.subtasks !== undefined) {
@@ -3276,9 +3361,20 @@ export class TaskManagerDB extends EventEmitter {
       }
 
       // Update links if provided
+      // Card f3322b25 (E767, design section 2.6, W3, refined option B): the
+      // report entries are compared by the Report UUID the 086 mirror extracts.
+      // An unchanged set leaves every report row and its mirrored Reference
+      // untouched and rewrites only the other links; a changed set is refused
+      // and nothing is written. Report links go through the link door.
       if (updates.links !== undefined) {
-        await client.query('DELETE FROM task_links WHERE task_id = $1', [id]);
+        const stored = (await client.query(
+          `SELECT type, url FROM task_links WHERE task_id = $1 AND type = 'report'`, [id])).rows;
+        const before = new Set(stored.map((link: any) => legacyReportLinkKey(link)!));
+        const after = new Set(updates.links.map((link) => legacyReportLinkKey(link)).filter((key): key is string => key !== null));
+        if (before.size !== after.size || [...after].some((key) => !before.has(key))) throw new TaskReportLinkRouteRequiredError();
+        await client.query(`DELETE FROM task_links WHERE task_id = $1 AND type IS DISTINCT FROM 'report'`, [id]);
         for (const link of updates.links) {
+          if (legacyReportLinkKey(link) !== null) continue;
           await client.query(
             `INSERT INTO task_links (task_id, type, title, url) VALUES ($1, $2, $3, $4)`,
             [id, link.type, link.title, link.url]
@@ -3535,48 +3631,88 @@ export class TaskManagerDB extends EventEmitter {
    * transaction, under the same created_by_vehicle rule as every other
    * reap (owner default D4).
    */
-  async deleteTask(id: string): Promise<{ success: boolean }> {
+  async deleteTaskWithin(
+    client: PoolClient,
+    id: string,
+    actor?: TaskActor,
+    ledger?: Record<string, unknown>,
+  ): Promise<{ projectId: string | null; previousStatus: string; afterCommit: () => void }> {
+    await lockDependencyGraph(client);
+    const current = await client.query(
+      'SELECT id, status, updated_at, project_id, owner_principal_id FROM tasks WHERE id = $1 FOR UPDATE',
+      [id],
+    );
+    if (!current.rows[0]) {
+      throw new NotFoundFault(`Task not found: ${id}`, 'TASK_NOT_FOUND');
+    }
+    // Feed lock last (card 5752ccb0): the related requests, before the feed row below.
+    await lockRelatedApprovalsAtTerminal(client, { type: 'task', id });
+    const projectId = current.rows[0].project_id ?? null;
+    const previousStatus = String(current.rows[0].status);
+    await lifecyclePolicyService.evaluate(client, {
+      action: 'task.delete',
+      subject: { kind: 'task', id, revision: current.rows[0].updated_at ?? null },
+      current: { status: previousStatus },
+      proposed: null,
+    });
+    await feedEventService.emit(client, {
+      name: 'task.deleted',
+      objectType: 'task',
+      objectId: id,
+      projectId,
+      ownerPrincipalId: current.rows[0].owner_principal_id ?? null,
+      payload: {},
+    });
+    let authorizedPrincipalIds: string[] | undefined;
+    if (this.preDeleteReadersResolver) {
+      try {
+        authorizedPrincipalIds = [...new Set(await this.preDeleteReadersResolver(id, client))];
+      } catch (err) {
+        logCaughtFailure('[TaskManagerDB] pre-delete WebSocket reader resolution failed:', err);
+        authorizedPrincipalIds = [];
+      }
+    }
+    await accessVehicleService.detach(client, id, { handle: 'system', authMethod: 'system' },
+      'AZ-S7: the assigned task was deleted');
+    await reapAccessRequestsAtTerminal(client, { type: 'task', id, to: 'deleted', via: 'deleteTask' },
+      { handle: 'system', authMethod: 'system' });
+    await client.query('DELETE FROM tasks WHERE id = $1', [id]);
+    await auditService.record(
+      {
+        action: 'task.delete',
+        actor: {
+          principalId: actor?.principalId ?? null,
+          handle: actor?.handle || 'unknown',
+          authMethod: (actor?.authMethod as AuditAuthMethod | undefined) ?? 'unknown',
+          credentialId: actor?.credentialId ?? null,
+        },
+        resourceType: 'task',
+        resourceId: id,
+        metadata: {
+          projectId,
+          status: previousStatus,
+          ...(ledger ?? {}),
+        },
+      },
+      client,
+    );
+    return {
+      projectId,
+      previousStatus,
+      afterCommit: () => {
+        this.emit('task.deleted', id, authorizedPrincipalIds, projectId);
+        console.log('[TaskManagerDB] Deleted task:', id);
+      },
+    };
+  }
+
+  async deleteTask(id: string, actor?: TaskActor): Promise<{ success: boolean }> {
     const client = await this.pool.connect();
+    let afterCommit: (() => void) | undefined;
     try {
       await client.query('BEGIN');
-      await lockDependencyGraph(client);
-      const current = await client.query(
-        'SELECT id, status, updated_at, project_id, owner_principal_id FROM tasks WHERE id = $1 FOR UPDATE',
-        [id],
-      );
-      if (!current.rows[0]) {
-        throw new NotFoundFault(`Task not found: ${id}`, 'TASK_NOT_FOUND');
-      }
-      await lifecyclePolicyService.evaluate(client, {
-        action: 'task.delete',
-        subject: { kind: 'task', id, revision: current.rows[0].updated_at ?? null },
-        current: { status: current.rows[0].status },
-        proposed: null,
-      });
-      // RH-P3.C1: the content-free deletion tombstone, emitted in the same
-      // transaction as the delete. The event row keeps the emission-time
-      // ownership metadata precisely because the object row is about to be
-      // gone — that metadata is what authorizes tombstone delivery later.
-      await feedEventService.emit(client, {
-        name: 'task.deleted',
-        objectType: 'task',
-        objectId: id,
-        projectId: current.rows[0].project_id ?? null,
-        ownerPrincipalId: current.rows[0].owner_principal_id ?? null,
-        payload: {},
-      });
-      // RH-P3.AZ-S7: reap the access vehicle BEFORE the cascade takes its
-      // link rows, or the grants those links owned survive as orphans.
-      await accessVehicleService.detach(client, id, { handle: 'system', authMethod: 'system' },
-        'AZ-S7: the assigned task was deleted');
-      // AZ-A9 clause 12a: a deleted task is terminal for its grant requests
-      // too, and this runs BEFORE the delete — approvals.related_task_id is
-      // ON DELETE SET NULL, which would otherwise detach the request from the
-      // rows it wrote.
-      await reapAccessRequestsAtTerminal(client, { type: 'task', id, to: 'deleted', via: 'deleteTask' },
-        { handle: 'system', authMethod: 'system' });
-      // CASCADE in schema handles subtasks, tags, deps, links.
-      await client.query('DELETE FROM tasks WHERE id = $1', [id]);
+      const out = await this.deleteTaskWithin(client, id, actor);
+      afterCommit = out.afterCommit;
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
@@ -3584,10 +3720,7 @@ export class TaskManagerDB extends EventEmitter {
     } finally {
       client.release();
     }
-
-    this.emit('task.deleted', id);
-
-    console.log('[TaskManagerDB] Deleted task:', id);
+    afterCommit?.();
     return { success: true };
   }
 
@@ -3668,7 +3801,7 @@ export class TaskManagerDB extends EventEmitter {
     // Bulk archive emits the board refresh ONCE at the end instead of per
     // Task (design 986be411 §4); every other side effect stays per-Task.
     if (!options.suppressBoardEmit) {
-      this.emit('tasks.updated', await this.getAllTasks());
+      this.emit('tasks.updated', { taskIds: [id] });
     }
 
     console.log('[TaskManagerDB] Archived task:', id, `(disposition: ${disposition})`);
@@ -3714,6 +3847,100 @@ export class TaskManagerDB extends EventEmitter {
    * which clears the archive disposition and records history, so unarchive
    * carries the same audit trail as any status change.
    */
+  async archiveTaskWithin(
+    client: PoolClient,
+    id: string,
+    reason: string | undefined,
+    actor: TaskActor,
+    ledger?: Record<string, unknown>,
+  ): Promise<{ task: Task; previousStatus: string; disposition: ArchiveDisposition; afterCommit: () => void }> {
+    const current = (await client.query('SELECT status FROM tasks WHERE id = $1 FOR UPDATE', [id])).rows[0];
+    if (!current) throw new NotFoundFault(`Task not found: ${id}`, 'TASK_NOT_FOUND');
+    const previousStatus = String(current.status);
+    if (previousStatus === 'archived') {
+      throw new ConflictFault('Task is already archived', 'ALREADY_ARCHIVED');
+    }
+    const callbacks: Array<() => Promise<void> | void> = [];
+    const tx: CreationTransaction = {
+      client,
+      source: 'ordinary',
+      actor,
+      afterCommit: (fn) => { callbacks.push(fn); },
+    };
+    const updated = await this.updateTask(
+      id,
+      { status: 'archived' as TaskStatus, archiveReason: reason },
+      actor,
+      undefined,
+      tx,
+    );
+    const disposition = (updated.archiveDisposition ?? 'abandoned') as ArchiveDisposition;
+    await auditService.record({
+      action: 'task.archive',
+      actor: taskAuditActor(actor),
+      resourceType: 'task',
+      resourceId: id,
+      metadata: {
+        previousStatus,
+        status: 'archived',
+        disposition,
+        ...(reason ? { reason } : {}),
+        ...(ledger ?? {}),
+      },
+    }, client);
+    return {
+      task: updated,
+      previousStatus,
+      disposition,
+      afterCommit: () => {
+        for (const fn of callbacks) void fn();
+        this.emit('task.archived', id);
+      },
+    };
+  }
+
+  async unarchiveTaskWithin(
+    client: PoolClient,
+    id: string,
+    actor: TaskActor,
+    ledger?: Record<string, unknown>,
+  ): Promise<{ task: Task; restoredTo: TaskStatus; afterCommit: () => void }> {
+    const callbacks: Array<() => Promise<void> | void> = [];
+    const tx: CreationTransaction = {
+      client,
+      source: 'ordinary',
+      actor,
+      afterCommit: (fn) => { callbacks.push(fn); },
+    };
+    const updated = await this.updateTask(
+      id,
+      {},
+      actor,
+      undefined,
+      tx,
+      undefined,
+      RESTORE_ARCHIVE,
+    );
+    await auditService.record({
+      action: 'task.unarchive',
+      actor: taskAuditActor(actor),
+      resourceType: 'task',
+      resourceId: id,
+      metadata: {
+        previousStatus: 'archived',
+        status: updated.status,
+        ...(ledger ?? {}),
+      },
+    }, client);
+    return {
+      task: updated,
+      restoredTo: updated.status,
+      afterCommit: () => {
+        for (const fn of callbacks) void fn();
+      },
+    };
+  }
+
   async unarchiveTask(
     id: string,
     actor?: TaskActor
@@ -3785,9 +4012,75 @@ export class TaskManagerDB extends EventEmitter {
         results.push({ id, archived: false, ...failure, ...(failure.code === 'NOT_FOUND' ? {} : { errorId }) });
       }
     }
-    this.emit('tasks.updated', await this.getAllTasks());
+    const archivedIds = results.filter(r => r.code === 'ARCHIVED').map(r => r.id);
+    this.emit('tasks.updated', { taskIds: archivedIds });
     const archivedCount = results.filter(r => r.archived).length;
     return { results, archivedCount, failedCount: results.length - archivedCount };
+  }
+
+  /**
+   * The bulk archive's BEFORE picture (card 2bc7b303, subtask 2085113): status
+   * and Phase of each Task the caller may write, read before any act, so the
+   * read-back can compare expected against actual. Ids the caller may not
+   * write are never passed here and never read.
+   */
+  async bulkArchiveSnapshot(ids: string[]): Promise<Map<string, BulkArchiveSnapshotRow>> {
+    const out = new Map<string, BulkArchiveSnapshotRow>();
+    if (ids.length === 0) return out;
+    const rows = await this.pool.query<{ id: string; status: string; phase_id: string | null }>(
+      'SELECT id, status, phase_id FROM tasks WHERE id = ANY($1::uuid[])', [[...new Set(ids)]]);
+    for (const row of rows.rows) out.set(String(row.id), { status: String(row.status), phaseId: row.phase_id ?? null });
+    return out;
+  }
+
+  /**
+   * The bulk archive's READ-BACK (card 2bc7b303, subtask 2085113; E537): after
+   * the act, read each answered Task again and compare what the answer says
+   * against what the database holds. An archived result (fresh or carried from
+   * an earlier same-key attempt) expects status archived and, for ARCHIVED, the
+   * newest status history row to be the archive; a Task archived by THIS call
+   * also expects updated_at at or after the act began. A result that did not
+   * archive expects the status it had before. Every Task expects the Phase it
+   * had before. NOT_FOUND results are never read back (concealment).
+   */
+  async bulkArchiveReadBack(
+    results: Array<{ id: string; archived: boolean; code: string; carried?: boolean }>,
+    before: Map<string, BulkArchiveSnapshotRow>,
+    startedAt: Date,
+  ): Promise<BulkArchiveReadBack> {
+    const checkedIds = [...new Set(results.filter(r => r.code !== 'NOT_FOUND' && before.has(r.id)).map(r => r.id))];
+    const drift: BulkArchiveDrift[] = [];
+    if (checkedIds.length === 0) return { checked: 0, clean: true, drift };
+    const rows = await this.pool.query<{ id: string; status: string; phase_id: string | null; updated_at: Date | null }>(
+      'SELECT id, status, phase_id, updated_at FROM tasks WHERE id = ANY($1::uuid[])', [checkedIds]);
+    const now = new Map(rows.rows.map(row => [String(row.id), row]));
+    const seen = new Set<string>();
+    for (const result of results) {
+      if (!checkedIds.includes(result.id) || seen.has(result.id)) continue;
+      seen.add(result.id);
+      const prior = before.get(result.id)!;
+      const actual = now.get(result.id);
+      if (!actual) {
+        drift.push({ id: result.id, field: 'status', expected: result.archived ? 'archived' : prior.status, actual: 'missing' });
+        continue;
+      }
+      const expectedStatus = result.archived ? 'archived' : prior.status;
+      if (String(actual.status) !== expectedStatus) {
+        drift.push({ id: result.id, field: 'status', expected: expectedStatus, actual: String(actual.status) });
+      }
+      if ((actual.phase_id ?? null) !== prior.phaseId) {
+        drift.push({ id: result.id, field: 'phaseId', expected: prior.phaseId, actual: actual.phase_id ?? null });
+      }
+      if (result.code === 'ARCHIVED' && !result.carried && actual.updated_at
+        && new Date(actual.updated_at).getTime() < startedAt.getTime()) {
+        drift.push({ id: result.id, field: 'updatedAt', expected: `>= ${startedAt.toISOString()}`,
+          actual: new Date(actual.updated_at).toISOString() });
+      }
+      if (result.code === 'ARCHIVED' && (await taskHistoryService.priorStatusBeforeArchive(result.id)) === null) {
+        drift.push({ id: result.id, field: 'history', expected: 'status archived', actual: 'no archive history row' });
+      }
+    }
+    return { checked: checkedIds.length, clean: drift.length === 0, drift };
   }
 
   /**
@@ -3868,23 +4161,35 @@ export class TaskManagerDB extends EventEmitter {
    * Subtask progress WITHIN an id set — one grouped query (card 5152e2ab,
    * design 77950a97 §3: the map tile is the board card, and the board card
    * shows progress). Bounded like the edge reads; short-circuits on empty.
+   *
+   * byStatus counts the Subtasks in each state, so the map card can draw the
+   * same segmented bar as Task detail (E795). It is grouped by the stored
+   * state, so every state the subtasks CHECK admits is counted without a list
+   * here to keep in step; done stays completed or skipped.
    */
-  async queryTaskProgress(ids: string[]): Promise<Array<{ taskId: string; done: number; total: number }>> {
+  async queryTaskProgress(ids: string[]): Promise<Array<{
+    taskId: string; done: number; total: number; byStatus: Record<string, number>;
+  }>> {
     if (ids.length === 0) return [];
     const result = await this.pool.query(
-      `SELECT task_id,
-              COUNT(*)::int AS total,
-              COUNT(*) FILTER (WHERE status IN ('completed', 'skipped'))::int AS done
+      `SELECT task_id, status, COUNT(*)::int AS n
        FROM subtasks
        WHERE task_id = ANY($1::uuid[])
-       GROUP BY task_id`,
+       GROUP BY task_id, status`,
       [ids]
     );
-    return result.rows.map((row: any) => ({
-      taskId: String(row.task_id),
-      done: Number(row.done ?? 0),
-      total: Number(row.total ?? 0),
-    }));
+    const byTask = new Map<string, { taskId: string; done: number; total: number; byStatus: Record<string, number> }>();
+    for (const row of result.rows as Array<{ task_id: unknown; status: unknown; n: unknown }>) {
+      const taskId = String(row.task_id);
+      const status = String(row.status ?? 'empty');
+      const count = Number(row.n ?? 0);
+      const entry = byTask.get(taskId) ?? { taskId, done: 0, total: 0, byStatus: {} };
+      entry.total += count;
+      if (status === 'completed' || status === 'skipped') entry.done += count;
+      entry.byStatus[status] = (entry.byStatus[status] ?? 0) + count;
+      byTask.set(taskId, entry);
+    }
+    return [...byTask.values()];
   }
 
   /**
@@ -3934,7 +4239,7 @@ export class TaskManagerDB extends EventEmitter {
          UNION
          SELECT tr.task_id
          FROM task_references tr
-         WHERE tr.kind = 'report' AND tr.target_id = r.id
+         WHERE tr.kind = 'report' AND tr.target_id = r.id AND tr.unlinked_at IS NULL
        ) AS link ON TRUE
        WHERE link.task_id = ANY($1::uuid[])
          AND r.deleted_at IS NULL
@@ -4184,6 +4489,33 @@ export class TaskManagerDB extends EventEmitter {
         // Card 5854f0d6: the field NAME this write changed, never its value.
         ownerPrincipalId: bumped.rows[0]?.owner_principal_id ?? null, payload: { fields: ['subtasks'] },
       });
+      const effectiveIdxActor = actor ?? (feedActor as TaskActor | undefined);
+      if (
+        newStatus === 'skipped' ||
+        (newStatus === 'empty' && (currentStatus !== 'empty' || reviewNote?.startsWith('REJECTED:') || (!actor && feedActor !== undefined)))
+      ) {
+        await auditService.record(
+          {
+            action: newStatus === 'skipped' ? 'task.subtask.skip' : 'task.subtask.reject',
+            actor: {
+              principalId: effectiveIdxActor?.principalId ?? null,
+              handle: effectiveIdxActor?.handle || 'unknown',
+              authMethod: (effectiveIdxActor?.authMethod as AuditAuthMethod | undefined) ?? 'unknown',
+              credentialId: effectiveIdxActor?.credentialId ?? null,
+            },
+            resourceType: 'subtask',
+            resourceId: `${taskId}:${subtaskIndex}`,
+            metadata: {
+              taskId,
+              subtaskIndex,
+              previousStatus: currentStatus,
+              status: newStatus,
+              reviewNote: reviewNote ?? null,
+            },
+          },
+          client,
+        );
+      }
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
@@ -4283,6 +4615,55 @@ export class TaskManagerDB extends EventEmitter {
         // Card 5854f0d6: the field NAME this write changed, never its value.
         ownerPrincipalId: bumped.rows[0]?.owner_principal_id ?? null, payload: { fields: ['subtasks'] },
       });
+      const effectiveSubActor = actor ?? (feedActor as TaskActor | undefined);
+      if (
+        newStatus === 'skipped' ||
+        (newStatus === 'empty' && (currentStatus !== 'empty' || reviewNote?.startsWith('REJECTED:') || (!actor && feedActor !== undefined)))
+      ) {
+        await auditService.record(
+          {
+            action: newStatus === 'skipped' ? 'task.subtask.skip' : 'task.subtask.reject',
+            actor: {
+              principalId: effectiveSubActor?.principalId ?? null,
+              handle: effectiveSubActor?.handle || 'unknown',
+              authMethod: (effectiveSubActor?.authMethod as AuditAuthMethod | undefined) ?? 'unknown',
+              credentialId: effectiveSubActor?.credentialId ?? null,
+            },
+            resourceType: 'subtask',
+            resourceId: subtaskId,
+            metadata: {
+              taskId,
+              subtaskId,
+              previousStatus: currentStatus,
+              status: newStatus,
+              reviewNote: reviewNote ?? null,
+            },
+          },
+          client,
+        );
+      } else if (currentGatewayOboContext() && effectiveSubActor) {
+        await auditService.record(
+          {
+            action: 'task.subtask.status',
+            actor: {
+              principalId: effectiveSubActor.principalId ?? null,
+              handle: effectiveSubActor.handle || 'unknown',
+              authMethod: (effectiveSubActor.authMethod as AuditAuthMethod | undefined) ?? 'unknown',
+              credentialId: effectiveSubActor.credentialId ?? null,
+            },
+            resourceType: 'subtask',
+            resourceId: subtaskId,
+            metadata: {
+              taskId,
+              subtaskId,
+              previousStatus: currentStatus,
+              status: newStatus,
+              viaGateway: gatewayViaSummary(),
+            },
+          },
+          client,
+        );
+      }
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
@@ -4296,6 +4677,181 @@ export class TaskManagerDB extends EventEmitter {
     this.emit('task.updated', updatedTask);
     console.log(`[TaskManagerDB] Subtask ${subtaskId} (display index ${displayIndex}) of task ${taskId} changed from '${currentStatus}' to '${newStatus}' by ${role}`);
     return updatedTask;
+  }
+
+  async completeSubtaskByOwnerWithin(
+    client: PoolClient,
+    taskId: string,
+    subtaskId: string,
+    reviewNote: string | undefined,
+    actor: TaskActor,
+    ledger?: Record<string, unknown>,
+  ): Promise<{ previousStatus: SubtaskStatus; status: SubtaskStatus; afterCommit: () => void }> {
+    if (!isValidSubtaskId(subtaskId)) throw new InvalidRequestFault(SUBTASK_ID_ERROR, 'INVALID_SUBTASK_ID');
+    const parent = await client.query(
+      `SELECT t.status, t.project_id, t.owner_principal_id,
+              COALESCE(t.account_owner_principal_id, p.owner_principal_id) AS account_owner
+         FROM tasks t
+         LEFT JOIN projects p ON p.id = t.project_id
+        WHERE t.id = $1
+        FOR UPDATE OF t`,
+      [taskId],
+    );
+    if (!parent.rows.length) throw new NotFoundFault(`Task not found: ${taskId}`, 'TASK_NOT_FOUND');
+    const rowResult = await client.query(
+      `SELECT s.id, s.index, s.status, s.note
+         FROM subtasks s
+        WHERE s.task_id = $1 AND s.id = $2
+        FOR UPDATE OF s`,
+      [taskId, subtaskId],
+    );
+    if (rowResult.rows.length === 0) {
+      throw new NotFoundFault(`Subtask not found: ${subtaskId}`, 'SUBTASK_NOT_FOUND');
+    }
+    const subtask = rowResult.rows[0];
+    const currentStatus = subtask.status as SubtaskStatus;
+    assertTerminalTaskChildren(parent.rows[0].status, ['completed']);
+    // Section 8.3: the direct door (PATCH .../subtasks/by-id/:id/status with
+    // owner completion) admits only actual account control of the Task, so the
+    // approval runs that same test on its decider and records THAT Account.
+    const controllingAccount = await taskAccountControl(client, taskId, actor);
+    if (!controllingAccount) {
+      throw new ForbiddenFault('Owner completion requires actual account-owner or appointed Main authority', 'ACCOUNT_CONTROL_REQUIRED');
+    }
+    const now = new Date().toISOString();
+    await client.query(
+      `UPDATE subtasks
+          SET status = 'completed', note = $1, blocked_reason = NULL,
+              completed_at = $2, updated_at = $2
+        WHERE task_id = $3 AND id = $4`,
+      [reviewNote || subtask.note || null, now, taskId, subtaskId],
+    );
+    await client.query('UPDATE tasks SET updated_at = $1 WHERE id = $2', [now, taskId]);
+    await feedEventService.emit(client, {
+      name: 'task.updated',
+      objectType: 'task',
+      objectId: taskId,
+      actorPrincipalId: actor.principalId ?? null,
+      actorHandle: actor.handle ?? null,
+      projectId: parent.rows[0].project_id ?? null,
+      ownerPrincipalId: parent.rows[0].owner_principal_id ?? null,
+      payload: { fields: ['subtasks'] },
+    });
+    await auditService.record({
+      action: 'task.account_disposition',
+      actor: taskAuditActor(actor),
+      resourceType: 'task',
+      resourceId: taskId,
+      metadata: {
+        accountPrincipalId: controllingAccount,
+        disposition: 'completed',
+        subtaskId,
+        basis: 'account-owner-control',
+        independentVerification: false,
+        ...(ledger ?? {}),
+      },
+    }, client);
+    return {
+      previousStatus: currentStatus,
+      status: 'completed',
+      afterCommit: () => {
+        void this.getTask(taskId).then((t) => { if (t) this.emit('task.updated', t); });
+      },
+    };
+  }
+
+  async completeTaskByOwnerWithin(
+    client: PoolClient,
+    taskId: string,
+    actor: TaskActor,
+    ledger?: Record<string, unknown>,
+  ): Promise<{ previousStatus: TaskStatus; status: TaskStatus; afterCommit: () => void }> {
+    const parent = await client.query(
+      `SELECT t.id, t.title, t.status, t.archived_at, t.project_id, t.owner_principal_id, t.verifier_principal_id, t.execution_service_id,
+              COALESCE(t.account_owner_principal_id, p.owner_principal_id) AS account_owner
+         FROM tasks t
+         LEFT JOIN projects p ON p.id = t.project_id
+        WHERE t.id = $1
+        FOR UPDATE OF t`,
+      [taskId],
+    );
+    if (!parent.rows.length) throw new NotFoundFault(`Task not found: ${taskId}`, 'TASK_NOT_FOUND');
+    const current = parent.rows[0];
+    if (current.status === 'archived') throw new ConflictFault('The Task is archived and read-only', 'TASK_ARCHIVED');
+    if (current.status === 'completed') throw new ConflictFault('Task is already completed', 'ALREADY_HELD');
+    // Feed lock last (card 5752ccb0): the related requests, under the Task row, before the terminal effects emit.
+    await lockRelatedApprovalsAtTerminal(client, { type: 'task', id: taskId });
+    // Section 8.3: the direct whole-Task completion admits account control of
+    // the Task, or its current independent Verifier in review
+    // (assertTaskCompletionAuthority); the approval runs that same test on its
+    // decider, and the audit names the Account that actually controls the Task.
+    const controllingAccount = await taskAccountControl(client, taskId, actor);
+    if (!controllingAccount) {
+      await assertTaskCompletionAuthority(client, {
+        id: String(current.id), status: String(current.status), archived_at: current.archived_at,
+        verifier_principal_id: current.verifier_principal_id ?? null, owner_principal_id: current.owner_principal_id ?? null,
+      }, actor);
+    }
+    const previousStatus = String(current.status) as TaskStatus;
+    const now = new Date().toISOString();
+    await client.query(
+      `UPDATE subtasks SET status = 'completed', completed_at = COALESCE(completed_at, $1), updated_at = $1
+        WHERE task_id = $2 AND status NOT IN ('completed', 'skipped')`,
+      [now, taskId],
+    );
+    await client.query(
+      `UPDATE tasks SET status = 'completed', completed_at = $1, updated_at = $1 WHERE id = $2`,
+      [now, taskId],
+    );
+    await runTaskTerminalEffects(client, {
+      taskId,
+      to: 'completed',
+      via: 'updateTask',
+      actor: taskAuditActor(actor),
+      detachVehicle: Boolean(current.execution_service_id),
+    });
+    await syncDependentsReadiness(client, taskId);
+    await taskHistoryService.recordChange(
+      taskId,
+      String(current.title ?? ''),
+      'status',
+      previousStatus,
+      'completed',
+      actor.handle || 'user',
+      actor.principalId ?? null,
+      client,
+    );
+    await feedEventService.emit(client, {
+      name: 'task.updated',
+      objectType: 'task',
+      objectId: taskId,
+      actorPrincipalId: actor.principalId ?? null,
+      actorHandle: actor.handle ?? null,
+      projectId: current.project_id ?? null,
+      ownerPrincipalId: current.owner_principal_id ?? null,
+      payload: { fields: ['status'] },
+    });
+    await auditService.record({
+      action: 'task.account_disposition',
+      actor: taskAuditActor(actor),
+      resourceType: 'task',
+      resourceId: taskId,
+      metadata: {
+        accountPrincipalId: controllingAccount,
+        disposition: 'completed',
+        subtaskId: null,
+        basis: controllingAccount ? 'account-owner-control' : 'independent-verifier',
+        independentVerification: !controllingAccount,
+        ...(ledger ?? {}),
+      },
+    }, client);
+    return {
+      previousStatus,
+      status: 'completed',
+      afterCommit: () => {
+        void this.getTask(taskId).then((t) => { if (t) this.emit('task.updated', t); });
+      },
+    };
   }
 
   /*
@@ -4467,6 +5023,22 @@ export class TaskManagerDB extends EventEmitter {
         'UPDATE subtasks SET title = $3, updated_at = $4 WHERE task_id = $1 AND id = $2',
         [taskId, subtaskId, text, new Date().toISOString()]);
       if (account && actor) await recordAccountTaskDisposition(client, taskId, actor, account, 'explicit-subtask-update', subtaskId);
+      if (currentGatewayOboContext() && actor) {
+        await auditService.record(
+          {
+            action: 'task.subtask.text',
+            actor: taskAuditActor(actor),
+            resourceType: 'subtask',
+            resourceId: subtaskId,
+            metadata: {
+              taskId,
+              subtaskId,
+              viaGateway: gatewayViaSummary(),
+            },
+          },
+          client,
+        );
+      }
       return null;
     }, actor);
     return task;

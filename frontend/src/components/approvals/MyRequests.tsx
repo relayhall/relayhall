@@ -31,14 +31,25 @@ export const RequestRoleChange: React.FC<{ principalId: string; onFiled: () => v
   const idBase = useId();
   const [role, setRole] = useState(SELF_REQUESTABLE_ROLES[0]);
   const [reason, setReason] = useState('');
+  // Design section 7.4 (slice S6): keep (the natural choice for an Account's
+  // role), or until a date, after which the previous role comes back unless it
+  // was changed since. The server admits a date for a higher role only.
+  const [lifetime, setLifetime] = useState<'keep' | 'until-date'>('keep');
+  const [revertInput, setRevertInput] = useState('');
   const [state, setState] = useState<{ status: 'idle' | 'sending' } | { status: 'filed' } | { status: 'refused'; text: string }>({ status: 'idle' });
   const length = [...reason.trim()].length;
+  const revertAt = lifetime === 'until-date' && revertInput && Number.isFinite(Date.parse(`${revertInput}Z`)) && Date.parse(`${revertInput}Z`) > Date.now()
+    ? new Date(Date.parse(`${revertInput}Z`)).toISOString() : null;
+  const lifetimeOk = lifetime === 'keep' || revertAt !== null;
   const file = async () => {
     setState({ status: 'sending' });
     try {
       const response = await authenticatedFetch(`${API_BASE}/approvals/requests`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targetType: 'identity.role', targetId: principalId, change: { role }, reason: reason.trim() }),
+        body: JSON.stringify({
+          targetType: 'identity.role', targetId: principalId, change: { role }, reason: reason.trim(),
+          ...(lifetime === 'until-date' && revertAt ? { lifetime: { choice: 'until-date', revertAt } } : {}),
+        }),
       });
       const body = await response.json().catch(() => null);
       if (response.status === 202) {
@@ -64,6 +75,19 @@ export const RequestRoleChange: React.FC<{ principalId: string; onFiled: () => v
         </Select>
       </div>
       <div className="form-group">
+        <label htmlFor={`${idBase}-lifetime`}>For how long</label>
+        <Select id={`${idBase}-lifetime`} value={lifetime} onChange={(event) => setLifetime(event.target.value as 'keep' | 'until-date')}>
+          <option value="keep">Keep (until reversed)</option>
+          <option value="until-date">Until a date (a higher role only)</option>
+        </Select>
+        {lifetime === 'until-date' && (
+          <>
+            <label htmlFor={`${idBase}-revert`}>Back to my current role at (UTC)</label>
+            <input id={`${idBase}-revert`} className="form-input" type="datetime-local" value={revertInput} onChange={(event) => setRevertInput(event.target.value)} />
+          </>
+        )}
+      </div>
+      <div className="form-group">
         <label htmlFor={`${idBase}-reason`}>Reason <span className="change-request-muted">{REASON_MIN}-{REASON_MAX} characters</span></label>
         <textarea id={`${idBase}-reason`} className="form-input" value={reason} onChange={(event) => setReason(event.target.value)} />
       </div>
@@ -71,7 +95,7 @@ export const RequestRoleChange: React.FC<{ principalId: string; onFiled: () => v
       {state.status === 'refused' && <p role="alert">{state.text}</p>}
       <div className="change-request-actions">
         <Button variant="primary" size="compact" icon={<Send size={16} />}
-          disabled={state.status === 'sending' || length < REASON_MIN || length > REASON_MAX}
+          disabled={state.status === 'sending' || length < REASON_MIN || length > REASON_MAX || !lifetimeOk}
           onClick={() => { void file(); }}>
           {state.status === 'sending' ? 'Working…' : 'Ask for this role'}
         </Button>

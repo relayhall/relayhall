@@ -89,6 +89,33 @@ Three properties are worth knowing before writing a reporter:
    merges events across connectors.
 3. **The schema major is advertised.** An unknown *major* is rejected with the
    accepted-majors advertisement; v1.x additions are additive-only.
+4. **So is the minor.** `GET /api/telemetry/discovery` says `acceptedMinor`,
+   the highest 1.x minor this board understands. Every block is closed, so a
+   board that predates a minor refuses the field it added: send a 1.x field
+   only to a board whose `acceptedMinor` is at least x (a board that does not
+   say is a 1.0 board). This board accepts the 1.1 and 1.2 fields under any
+   1.x label, and advertises `acceptedMinor: 2`.
+
+**1.2 — `correlation.task_ids` and `correlation.parent_session_id`.**
+`task_ids` is a list of at most 16 RelayHall Task ids, each a canonical
+lower-case UUID; any other entry refuses the envelope. It is a CLAIM, not
+authority: before the Tier-0 policy runs, the board keeps only the ids the
+authenticated writer may attribute and drops the rest silently (no per-id
+answer). A Connector keeps the Tasks its own grants and Account cover — never
+another Account's Task merely because it is public or shared; an Agent keeps
+only the one Task it is bound to. The stored record, its hashes and its raw
+blob cover the kept ids only, and each kept id links the session to the Task
+(see "Sessions on a Task" below). `parent_session_id` is the parent session's
+source-side id (an Antigravity `/swarm` coordinator); Tier 0 stores it only as
+a session pseudonym, equal to the parent session's own reference.
+
+**1.1 — `model.reasoning_effort`.** The reasoning effort the harness states it
+ran with, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Any
+other value refuses the whole envelope (`INVALID_ENVELOPE`,
+`field: model.reasoning_effort`) and no event is stored. Send it only where the
+harness itself states it: never derive it from a flag you passed, a planned
+setting or a default, and leave it out when unknown (it is never stored as
+`unknown`). A level a vendor adds later arrives as a later 1.x addition.
 
 ### Policy tiers, and what Tier 0 stores
 
@@ -152,16 +179,16 @@ digest; re-key it under the pepper; compute it receiver-side from reporter-suppl
 each shown to carry reporter-chosen message bytes into the stored value. Syntax cannot establish
 provenance — no grammar can prove a string is a real function name rather than message text.
 
-The fingerprint returns in **TW2**, where the first-party OpenClaw/Hermes runtime can supply
-exception structure the reporter did not choose. Nothing in TW1a's acceptance depends on it: the
+The fingerprint is permanently withdrawn on the board (owner ruling TEL-A1). Nothing in TW1a's
+acceptance depends on it: the
 chip, the timeline, the rollups and the coverage view never read one.
 
 ### What shape can and cannot close
 
 Tier 0 rebuilds the stored record from an allowlist, and every field with a
 shape is held to it: versions must be versions, dates dates, currencies ISO
-codes, and phase, status, mechanism, support level, model operation and finish
-reason are closed vocabularies.
+codes, and phase, status, mechanism, support level, model operation, reasoning
+effort and finish reason are closed vocabularies.
 
 Three things stay free-form because their contract makes them so, and no
 pattern can tell an opaque identifier from content that merely looks like one:
@@ -283,10 +310,10 @@ OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <the Connector's rh_ credential>
 For Claude Code, also set `CLAUDE_CODE_ENABLE_TELEMETRY=1` and
 `OTEL_LOGS_EXPORTER=otlp`. The credential needs `telemetry:write`, and its
 Connector's descriptor must declare the producer's `service.name` as a product
-(`claude-code` for Claude Code): a record whose product is not declared is
-refused, and counted.
+(`claude-code` for Claude Code, `codex` for Codex): a record whose product is
+not declared is refused, and counted.
 
-**What is translated.** Three translations, chosen per record, most specific
+**What is translated.** Four translations, chosen per record, most specific
 first; each is `experimental` on the certification ladder:
 
 | translation | applies to | becomes |
@@ -294,14 +321,38 @@ first; each is `experimental` on the certification ladder:
 | `otlp.claude-code` | Claude Code's log events (`service.name = claude-code`) | `api_request` → `model_call` with tokens, cost and duration; `tool_result` → `tool_call`; `api_error` → `error`; `user_prompt`, `assistant_response` → `turn`; `tool_decision` → `audit`; `mcp_server_connection` → `health` |
 | `otlp.openinference` | spans with `openinference.span.kind` | `LLM`, `EMBEDDING`, `RERANKER` → `model_call`; `TOOL` → `tool_call`; `AGENT`, `CHAIN`, `RETRIEVER`, `GUARDRAIL`, `EVALUATOR` → `agent_step` |
 | `otlp.genai` | spans with GenAI semantic-convention attributes (`gen_ai.*`), and the DELTA `gen_ai.client.token.usage` histogram | `chat` and friends → `model_call`; `execute_tool` → `tool_call`; `invoke_agent` → `agent_step`; token-usage points → `usage` |
+| `otlp.codex` | Codex's log events (product `codex`; `codex exec` sends `service.name = codex_exec`, stored as `codex`). Proven against Codex 0.167.0-alpha.3.2 (the CLI bundled with the Codex desktop app), `exec` and `exec resume` | `codex.conversation_starts` → `session` started, provider `openai`, model, reasoning effort; `codex.user_prompt` → `turn` (never the prompt); each counted `codex.sse_event` `response.completed` → `model_call` with input, output, cached, cache-write and reasoning tokens and `requests: 1` |
+
+**Codex specifics.** The alias list is closed and holds one entry, `codex_exec`
+→ `codex`; it is applied where the product is first read, so the
+descriptor declares `codex`, and the stored product, the dedupe key and every
+read say `codex`, the same key the connector ring's own Codex usage uses.
+`codex.api_request` is a lookup of the model list (`/models`) in every
+recording, not a model call, and is refused by name; so are the websocket,
+start-up and time-to-first-token records, the tool events and every failure
+shape, until a recording shows them. Each `codex exec` process first sends one
+start-up warm-up `response.completed` (output 0, with neither
+`model_reasoning_effort` nor `ttft_ms`); Codex's own thread total leaves it
+out, so it is refused under `OTLP_CODEX_PREWARM` and counted. About one such
+refusal per Codex run is normal; none, or many more, means the Codex build
+changed the shape. `tool_token_count` is that response's input plus output and
+is never stored. Counts arrive as text or as integers, field by field; both are
+read exactly. Codex sends no event time (`timeUnixNano` is 0), so the record's
+observed time is its event time. Most of a Codex export is start-up and
+connection records, so adapter health shows many refused records per Codex
+export (on the recorded run, 3 of 20 records are translated). A Codex
+OpenTelemetry export reaches this translation only when a person points a
+Codex run's own exporter at the board; ring runs ignore the user's Codex
+configuration and keep reporting through the connector ring.
 
 Claude Code reports each model request three times — as a log event, as an
 `llm_request` span and inside its token and cost metric points. Only the log
 event is translated; its spans and metric points are refused by name
 (`OTLP_CHANNEL_NOT_TRANSLATED`), because storing all three would triple every
 token and cost the Stats rollups sum. Anything with no translation is refused
-by name (`OTLP_NO_TRANSLATION`, `OTLP_METRIC_NOT_TRANSLATED`, ...), never
-silently dropped.
+by name (`OTLP_NO_TRANSLATION`, `OTLP_METRIC_NOT_TRANSLATED`,
+`OTLP_EVENT_NOT_TRANSLATED`, `OTLP_CODEX_PREWARM`, ...), never silently
+dropped.
 
 **What is never stored.** Span names, status messages, log bodies, prompts,
 responses, tool arguments, exception messages, addresses and organization ids
@@ -333,7 +384,7 @@ itself is unavailable — the whole export is refused then, so the producer
 retries it intact; records stored before the fault deduplicate on the retry.
 
 **Bounds.** Protobuf bodies up to 4 MiB after decompression; OTLP/JSON bodies
-are held to the deployment's JSON body ceiling (100 KiB), so prefer
+are held to the deployment's JSON body ceiling (1 MiB), so prefer
 `http/protobuf` for busy producers. One accepted export per signal per second
 per principal (`otlp_traces`, `otlp_logs`, `otlp_metrics` are separate
 surfaces, added by migration 163), so a producer exporting logs and metrics on
@@ -433,6 +484,14 @@ the same `otlp_logs` surface a gRPC export would.
 row, beside its `otlp-http` row, with the same counters — including an unknown
 OTLP version (`…logs.v9.LogsService/Export`), counted as `unsupported.version`.
 
+### Outbound OTLP/HTTP JSON export — `RELAYHALL_TELEMETRY_EXPORT_ENABLED` (RH-TW1d)
+
+Deployments that forward Tier-0 metadata into an external collector (such as Grafana Loki, an OpenTelemetry Collector, or Tempo) can enable RelayHall's **env-only** outbound OTLP/HTTP JSON (`POST .../v1/logs`) exporter. It is **OFF by default** and exposes no dashboard, HTTP, MCP, CLI, or database configuration toggles.
+
+- **Environment variables:** set `RELAYHALL_TELEMETRY_EXPORT_ENABLED=true` and `RELAYHALL_TELEMETRY_EXPORT_URL` (absolute `https://` URL by default, without userinfo or fragments). Optional tuning: `RELAYHALL_TELEMETRY_EXPORT_HEADERS` (JSON object of custom HTTP headers, redacted in inspection output; reserved hop/framing headers are refused), `RELAYHALL_TELEMETRY_EXPORT_ALLOW_PRIVATE_ADDRESS=true` (also permits `http:` and private/loopback/RFC-6598 targets while keeping link-local `169.254.0.0/16` / `fe80::/10`, multicast, and unspecified ranges unconditionally blocked), `RELAYHALL_TELEMETRY_EXPORT_QUEUE_MAX` (`10000`), `RELAYHALL_TELEMETRY_EXPORT_BATCH_SIZE` (`100`), `RELAYHALL_TELEMETRY_EXPORT_INTERVAL_MS` (`5000`), `RELAYHALL_TELEMETRY_EXPORT_TIMEOUT_MS` (`5000`), `RELAYHALL_TELEMETRY_EXPORT_MAX_AGE_MS` (`300000`), and `RELAYHALL_TELEMETRY_EXPORT_MAX_ATTEMPTS` (`3`). Invalid values fail startup before traffic is served.
+- **Closed 73-coordinate Tier-0 allowlist:** only persisted Tier-0 envelopes (`policy.tier === 0` and `content.policy_tier === 0`) are queued after PostgreSQL insert succeeds. Payloads use OTLP/HTTP JSON with `LogRecord.body` omitted, `telemetry_raw_blobs` excluded, model identifiers checked by `isExportSafeModelId` (at most one `/` separating non-dot-leading segments and no Windows drive prefix), and `rh.cert.*` locked to `tool.name`, `agent.name`, and pseudonymized `advisory.identity.user_id`.
+- **Zero ingest backpressure:** events land in a synchronous O(1) bounded FIFO ring buffer (`enqueue` drops oldest on overflow; `flush` evicts expired items, pins validated DNS IPs, refuses HTTP `3xx` redirects, caps responses at 64 KiB, and never blocks or fails callers).
+
 ### The governed raw store
 
 Raw payloads pass the source's policy tier **before** content-addressing. Every
@@ -511,6 +570,7 @@ no audit argument, with a positive control that the audit happened at all.
 | governed raw blobs | the same bound, applied at write | *(follows the above)* |
 | quarantine rows | **7 days** | `RELAYHALL_TELEMETRY_QUARANTINE_RETENTION_DAYS` |
 | the MCP action log (`mcp_action_log`) | the event bound, **90 days** | *(follows the event bound)* |
+| quota observations (`usage_quota_observations`, the Budgets history) | **40 days** | `RELAYHALL_USAGE_QUOTA_RETENTION_DAYS` |
 
 Both are whole numbers of days, plain digits, between 1 and 3650. **A value the
 server cannot honour stops the boot** rather than falling back to the default:
@@ -561,6 +621,35 @@ replays the whole spool through the production route, and compares.
 | `GET /telemetry/sessions?includeShort=&connectorId=&sourceProduct=&limit=&offset=&windowDays=` | one page of sessions, Tier-0 metadata only; short sessions hidden and counted unless `includeShort=true` (see [Short sessions, filters and paging](#short-sessions-filters-and-paging)) |
 | `GET /telemetry/sessions/:sessionRef?connectorId=&sourceProduct=` | that session plus its bounded timeline |
 | `GET /telemetry/stats` | usage / model / cost rollups and adapter coverage |
+
+**On every plane (slice S-D2, owner rule E537).** The four routes are listed in
+OpenAPI, read by the MCP tools `relayhall_telemetry_presence_list`,
+`relayhall_telemetry_sessions_list`, `relayhall_telemetry_session_get` and
+`relayhall_telemetry_stats_get` (introspection plane, each one in-process `GET`
+of its route), and by the CLI verbs `relayhall telemetry presence | sessions |
+session REF --connector ID --product P | stats`. All three ride these routes, so
+the ceiling, the narrowing and the concealment below are the same on every
+plane: the same credential gets the same rows and the same refusals.
+
+**Reasoning effort and All tokens in the reads (slices S-D2 and S-D3).**
+Sessions rows carry `efforts` (the distinct `model.reasoning_effort` values the
+session's rows stated, closed 1.1 list, `[]` when none), session events carry
+`reasoningEffort` (null when the row stated none), and Stats carries
+`effortMix`: sessions per stated effort in the closed-list order, then
+`effort: null` for the sessions that stated none (always present; a session
+that stated two efforts counts under each). A value is shown only from the
+closed list; nothing is guessed. Every token block also carries `allTokens`,
+a derived figure that counts each token once by the row's `source.adapter` and
+`model.provider` (owner answers Q3 = A and Q-D = A): rows from
+`otlp.openinference` and `otlp.genai` count input + output whatever the
+provider (cache reads sit inside input by those conventions); other `anthropic`
+rows (`otlp.claude-code`, the connector ring, native envelopes) count input +
+cache read + cache write + output (the cache figures are in addition to input
+there); `openai` rows count input + output (cached input is already inside
+input); any other row counts input + output, the same amount also counted in
+`allTokensUnknownConvention`, which marks the part whose convention the board
+does not know. The reported fields and `totalTokens` (input + output) keep
+their meaning, and the Budgets rollup is unchanged.
 
 **Scope ceiling.** They ride `services:read`, an existing read scope. The
 telemetry design (§5.3) is explicit that "Tier 0/1 events and rollups ride
@@ -1008,6 +1097,57 @@ Agent sessions page an `mcp` session's expanded timeline lists them under
 
 **Retention.** Swept hourly as class `mcp_action_log`, with a receipt, at the
 event bound (`RELAYHALL_TELEMETRY_RETENTION_DAYS`, 90 days by default).
+
+## Sessions on a Task (telemetry design v3, migration 201)
+
+The table `session_task_links` records which pseudonymous session worked on
+which Task. It has exactly two writers, both on the board:
+
+- **MCP** — an admitted, successful `tools/call` whose allowlisted target is a
+  Task (the action log's own target, for example `relayhall_task_get`, a
+  `taskId` brief, `relayhall_task_stream_list`) links the MCP session as
+  `mcp_read`; a call that made a real board write links it as `mcp_write`. A
+  refused or concealed Task links nothing. The "bound Agent: its own Task
+  only" rule belongs to the envelope door alone: the MCP door links any Task
+  the session successfully read or wrote, a bound Agent's included, and the
+  link is always recorded under the writer's own Account.
+- **Envelopes** — the `correlation.task_ids` of a 1.2 envelope that the
+  attribution gate kept for its writer (see 1.2 above) link that session as
+  `envelope_correlation`.
+
+A link is keyed by Task, the write-time Account, Connector, product and
+session reference, so a Connector that moves to another Account keeps the old
+Account's history there and starts new rows under the new one. The link only
+ever upgrades (`mcp_read` < `envelope_correlation` < `mcp_write`). Links are
+swept hourly as class `session_task_links`, with a receipt, at the event bound.
+
+| Route | Answers |
+| --- | --- |
+| `GET /tasks/session-activity?ids=` | per readable Task (at most 100): active, idle, stale and finished session counts, a state, `needsAttention`, five recent sessions and totals |
+| `GET /tasks/:id/sessions?includeFinished=&limit=&offset=` | one Task's linked sessions, a page at a time, with the same counts and totals |
+| `GET /telemetry/adapter-health` | adapter and collector health for every active registry Connector the caller may read, including one that has written nothing |
+
+**Two gates.** Both Task routes ride `tasks:read` and the shared Task read
+predicate: a Task the caller cannot read is omitted, or the same 404 as a
+missing one. Every link is then narrowed to the caller's own Account (root
+reads all), whether or not the caller holds `services:read`: another Account's
+sessions on a Task shared with it are not counted, not timed and not hidden —
+they are absent. Within the caller's own Account, `services:read` decides only
+what is disclosed: without it a session shows its product, state and times,
+with `by.kind: hidden` and no connector, session reference, models or tokens.
+`GET /telemetry/sessions` and its point route add `linkedTasks` (the linked
+Tasks the caller may read; none without `tasks:read`). The MCP tools are
+`relayhall_task_session_activity_list` and `relayhall_task_sessions_get`.
+
+**Honest health (TQ4 A).** A legacy C7 frame is shown on a presence row only
+for a frame-only source: an active source, or one whose envelopes are newer
+than the frame by more than the stale window, shows none. A collector's
+`kind: 'health'` envelope (`outcome.error_type`
+`connector.collector.refused.<CODE>`) degrades its Connector's `collector` row
+for that product only, so a clean cycle of one product never hides another's
+refusal; an undeclared product (`TELEMETRY_PRODUCT_NOT_DECLARED`) or a refused
+schema major degrades the native row even beside accepted records, and the last
+refusal stays named for 24 hours after a recovery.
 
 ## What was removed, and why the pages are empty
 

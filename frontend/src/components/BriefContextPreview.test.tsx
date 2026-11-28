@@ -190,12 +190,26 @@ test('hiding the panel for editing resets the disclosure and its payload', async
 });
 
 test('saved skill context sits in its header actions and is absent while creating', async () => {
-  const { SkillDetailModal } = await import('./skills/SkillDetailModal');
-  fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true, versions: [] }) } as Response);
-  const skill = { id: 's1', name: 'Example skill', current_version: null } as import('../types/skill').Skill;
-  const callbacks = { onClose: vi.fn(), onSaved: vi.fn(), onDeleted: vi.fn() };
-  const { rerender } = render(<SkillDetailModal skill={skill} {...callbacks} />);
-  expect(screen.getByRole('button', { name: 'View context' }).closest('.skill-detail-actions')).not.toBeNull();
-  rerender(<SkillDetailModal skill={null} {...callbacks} />);
+  // Design SK-S2: the Skill page's shell header carries View context; /skills/new has none.
+  const { MemoryRouter, Route, Routes } = await import('react-router-dom');
+  const { skillDetailRoute } = await import('../pages/SkillDetailPage');
+  const { SkillCreatePage } = await import('../pages/SkillCreatePage');
+  const id = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
+  const skill = { id, name: 'Example skill', is_global: false, current_version: null, published_version: null, tags: [] };
+  fetchMock.mockImplementation(async (input) => {
+    const url = String(input);
+    if (url.endsWith(`/skills/${id}`)) return new Response(JSON.stringify({ success: true, skill }), { status: 200 });
+    return new Response(JSON.stringify({ success: false }), { status: 404 });
+  });
+  const at = (entry: string) => render(
+    <MemoryRouter initialEntries={[entry]}>
+      <Routes><Route path="/skills/new" element={<SkillCreatePage />} />{skillDetailRoute()}</Routes>
+    </MemoryRouter>,
+  );
+  at(`/skills/${id}`);
+  expect((await screen.findByRole('button', { name: 'View context' })).closest('.object-page-actions')).not.toBeNull();
+  cleanup();
+  at('/skills/new');
+  expect(await screen.findByRole('heading', { level: 1, name: 'New Skill' })).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'View context' })).not.toBeInTheDocument();
 });

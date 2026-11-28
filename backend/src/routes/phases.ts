@@ -1,3 +1,4 @@
+import { auditActorFromRequest } from '../utils/auditActor';
 // phases.ts — the Phase object surface (RH-P2.4, task 8be358d2).
 //
 // Scopes come from the route family map: reads at phases:read, content
@@ -25,12 +26,18 @@ import { phaseService, PhaseError, PHASE_STATUSES } from '../services/PhaseServi
 import { charterService } from '../services/CharterService';
 import { lifecyclePolicyDenialEnvelope } from '../services/LifecyclePolicyService';
 import { setDefaultVerifier } from './defaultVerifierRoute';
+import { objectRoleService } from '../services/ObjectRoleService';
 import type { FeedActorRef } from '../services/FeedEventService';
 
 /** The acting principal a Phase write's feed row records (card 5854f0d6). */
-function phaseActor(req: Request): FeedActorRef {
+function phaseActor(req: Request): FeedActorRef & { authMethod?: string; credentialId?: string | null } {
   const auth = req as AuthRequest;
-  return { principalId: auth.principal?.id ?? null, handle: auth.principal?.handle ?? auth.userId ?? null };
+  return {
+    principalId: auth.principal?.id ?? null,
+    handle: auth.principal?.handle ?? auth.userId ?? null,
+    authMethod: auth.authMethod ?? 'unknown',
+    credentialId: auth.credentialId ?? null,
+  };
 }
 
 const router = Router();
@@ -264,8 +271,21 @@ router.patch('/:id/access', async (req: Request, res: Response): Promise<void> =
       sendApiError(res, 403, 'PRINCIPAL_REQUIRED', 'A resolved Principal is required for Phase access-policy changes');
       return;
     }
+    const policyGate = await objectRoleService.requireAccessPolicyStanding(req as AuthRequest, 'phase', req.params.id);
+    if (!policyGate.allowed) {
+      sendApiError(res, policyGate.status, policyGate.code, policyGate.message);
+      return;
+    }
+    const authReq = req as AuthRequest;
+    const actorHandle = authReq.principal?.handle ?? authReq.userId ?? null;
+    const body = (req.body ?? {}) as Record<string, unknown>;
     const phase = await phaseService.setRestrictedAccess(req.params.id, {
-      ...(req.body ?? {}), actorPrincipalId,
+      revision: body.revision,
+      restricted: body.restricted,
+      reason: body.reason,
+      actorPrincipalId,
+      ...(actorHandle ? { actorHandle } : {}),
+      ...(authReq.authMethod ? { audit: auditActorFromRequest(authReq) } : {}),
     });
     res.json({ success: true, phase });
   } catch (e) {
@@ -307,7 +327,7 @@ router.post('/:id/unarchive', async (req: Request, res: Response): Promise<void>
 router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
   try {
     if (!checkQueryKeys(req, res, [])) return;
-    const phase = await phaseService.remove(req.params.id);
+    const phase = await phaseService.remove(req.params.id, phaseActor(req));
     res.json({ success: true, phase });
   } catch (e) {
     if (sendPhaseError(res, e)) return;

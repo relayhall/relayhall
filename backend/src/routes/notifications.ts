@@ -13,9 +13,8 @@
  *   POST /notifications/timeline/seen   the caller's OWN last-seen feed cursor
  *
  * The dashboard shows this family as the Action Center (owner ruling E453).
- * Nothing here reads or writes the old history's per-item read state; the old
- * `GET /tasks/notifications*` routes and `GET /dashboard/activity` stay until
- * one release after Slice B (choices C3, C11). The one MCP tool that composes
+ * Nothing here reads or writes the retired history's per-item read state
+ * (retired in card 48095ad2, E394 section 5). The one MCP tool that composes
  * this family is the read-only `relayhall_action_items_list` over
  * `GET /notifications/actions/owner` (owner ruling E467, which supersedes
  * design section 6's "no MCP tool" for that one route); the Timeline and the
@@ -132,6 +131,7 @@ export function ownerQueueCaller(req: AuthRequest): ActionsViewer | null {
  * hub and the task predicates are the ones the Account's own page runs.
  */
 export async function owningAccountViewer(req: AuthRequest): Promise<ActionsViewer | null> {
+  if (req.authMethod === 'gateway_obo') return null;
   const links = req.delegationLinks;
   if (!links || links.length < 2 || links.some((link) => link.legacyIdentity)) return null;
   const top = links[links.length - 1];

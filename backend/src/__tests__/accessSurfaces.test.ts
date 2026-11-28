@@ -163,6 +163,31 @@ describe('route families are derived from the routers, not from a hand list', ()
       expect(entry.reason.trim().length).toBeGreaterThan(40);
     }
   });
+
+  it('resolves every /object-access/ route family to its declared route ceiling rather than ROOT_SCOPE', () => {
+    const objectAccessFamilies = enumerateProtectedRouteFamilies()
+      .filter((f) => f.path.startsWith('/object-access/'));
+    expect(objectAccessFamilies.length).toBe(6);
+    for (const family of objectAccessFamilies) {
+      expect(family.requirement).not.toBe(ROOT_SCOPE);
+    }
+    const byKey = new Map(objectAccessFamilies.map((f) => [f.key, f.requirement]));
+    expect(byKey.get('GET /object-access/shareable-targets')).toBe('principals:read');
+    const expectedAuthenticated = [
+      'GET /object-access/:objectType/:objectId',
+      'POST /object-access/:objectType/:objectId/preview',
+      'POST /object-access/:objectType/:objectId/grants',
+      'PATCH /object-access/:objectType/:objectId/grants/:grantId',
+      'DELETE /object-access/:objectType/:objectId/grants/:grantId',
+    ];
+    for (const key of expectedAuthenticated) {
+      expect(byKey.get(key)).toBe('authenticated');
+    }
+    expect(objectAccessFamilies.map((f) => f.key).sort()).toEqual([
+      'GET /object-access/shareable-targets',
+      ...expectedAuthenticated,
+    ].sort());
+  });
 });
 
 describe('the boot census (annex D2 (i)(ii)(iii)(v)(vi)(vii)) and D15', () => {

@@ -5,6 +5,7 @@ import {
   type OwnPluginSettings, type PluginChoice,
 } from '../../utils/pluginSettingsApi';
 import { PluginSettingsForm } from './PluginSettingsForm';
+import { RequestPluginCapabilityButton } from '../approvals/RequestPluginCapabilityDialog';
 import './PluginSettingsPanels.css';
 
 const STATE_SENTENCES: Record<PluginChoice['state'], string> = {
@@ -91,6 +92,8 @@ export const MyPluginsPanel: React.FC<{ onChanged?: () => void }> = ({ onChanged
           onClick={() => (open === choice.name ? setOpen(null) : void openSettings(choice.name))}>
           {open === choice.name ? 'Hide settings' : 'Settings'}
         </Button>}
+        {/* Change-request design section 9.4 (T3 S8): ask for more than view; root or an administrator decides. */}
+        <RequestPluginCapabilityButton pluginName={choice.name} pluginLabel={choice.label} />
       </div>
       {open === choice.name && settings && settings.name === choice.name && <div className="plugin-host-settings-detail">
         {settings.stale.length > 0 && <p className="plugin-host-settings-note">Some of your saved values no longer fit this plugin and are ignored: {settings.stale.join(', ')}. Saving replaces them.</p>}

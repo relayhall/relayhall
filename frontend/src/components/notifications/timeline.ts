@@ -1,5 +1,7 @@
 import { authenticatedFetch } from '../../utils/auth';
 import { approvalKindLabel } from '../approvals/approvals';
+import { projectPath } from '../../utils/projectRoutes';
+import { skillPath } from '../../utils/skillRoutes';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -25,7 +27,7 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
  */
 export type TimelineType =
   | 'task' | 'status' | 'update' | 'stuck' | 'review' | 'report' | 'phase' | 'project' | 'skill'
-  | 'skill-version' | 'approval' | 'access';
+  | 'skill-version' | 'approval' | 'hold' | 'access';
 
 /**
  * The type filter's choices: the design's labels (section 4.1). Access
@@ -44,6 +46,7 @@ export const TIMELINE_TYPE_OPTIONS: ReadonlyArray<{ value: Exclude<TimelineType,
   { value: 'skill', label: 'Skill' },
   { value: 'skill-version', label: 'Skill version decided' },
   { value: 'approval', label: 'Approval' },
+  { value: 'hold', label: 'Connector hold' },
 ];
 
 /** Every URL parameter the Timeline owns (the hub owns its own; the sets are disjoint). */
@@ -352,9 +355,10 @@ export function timelineLink(item: TimelineItem): string | null {
   switch (item.object.type) {
     case 'task': return `/tasks/${id}`;
     case 'report': return `/reports/${id}`;
-    case 'phase': return item.project ? `/projects/${encodeURIComponent(item.project.id)}/phases` : null;
-    case 'project': return `/projects?open=${id}`;
-    case 'skill': return `/skills?skill=${id}`;
+    case 'phase': return item.project ? projectPath(item.project.id, 'phases') : null;
+    case 'project': return projectPath(item.object.id);
+    // The row has only the Skill's id, so it opens the Skill page (design section 3.3); `skillPath` encodes it.
+    case 'skill': return skillPath(item.object.id);
     case 'approval': return `/action-center?tab=approvals&approval=${id}`;
     default: return null;
   }
@@ -369,6 +373,7 @@ export function timelineSubject(item: TimelineItem): string {
     case 'phase': return 'A Phase';
     case 'project': return 'A Project';
     case 'skill': return 'A Skill';
+    case 'connector': return 'A connector';
     default: return 'A Task';
   }
 }
@@ -383,6 +388,7 @@ const APPROVAL_ACTIONS: Record<string, string> = {
   'approval.applied': 'applied',
   'approval.export_stalled': 'export stalled',
   'approval.reverted': 'reverted',
+  'approval.fulfilled': 'fulfilled',
 };
 
 const STUCK_REASONS: Record<string, string> = {
@@ -418,6 +424,12 @@ export function timelineWhat(item: TimelineItem): string {
       parts.push(`${version} ${str(d.decision) ?? str(d.to) ?? 'decided'}`);
       break;
     }
+    case 'hold': {
+      // The connector-hold arm (owner ruling E492): set, cleared, released or expired, with the holder's code.
+      const event = str(d.event) ?? '';
+      parts.push(`${HOLD_EVENTS[event] ?? 'Hold changed'}${str(d.reasonCode) ? ` (${str(d.reasonCode)})` : ''}`);
+      break;
+    }
     case 'access':
       parts.push('Access changed');
       break;
@@ -432,6 +444,14 @@ export function timelineWhat(item: TimelineItem): string {
   if (parts.length === 0) parts.push(item.label);
   return parts.join(' · ');
 }
+
+/** The connector-hold arm's events in words (owner ruling E492, Budgets design 3.2). */
+const HOLD_EVENTS: Record<string, string> = {
+  set: 'Hold set',
+  cleared: 'Hold cleared by its holder',
+  released: 'Hold released',
+  expired: 'Hold expired',
+};
 
 /**
  * Who did it. A feed row with no actor was written by the board itself (the

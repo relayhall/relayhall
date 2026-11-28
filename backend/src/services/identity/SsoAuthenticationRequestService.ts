@@ -104,7 +104,11 @@ export interface CreatePendingRequestInput {
  * collect it. Every arm except `collected` is a refusal the route types.
  */
 export type StepUpCollection =
-  | { status: 'collected'; binding: StepUpBinding; identityProviderId: string; requestId: string }
+  | {
+    status: 'collected'; binding: StepUpBinding; identityProviderId: string; requestId: string;
+    /** W95 G4: the sign-in instant, `least(auth_time, proof instant)` as PostgreSQL text; null without an `auth_time`. */
+    authenticatedAt?: string | null;
+  }
   | { status: 'unknown' | 'pending' | 'refused' | 'already_collected' | 'expired' };
 
 /**
@@ -114,6 +118,9 @@ export type StepUpCollection =
  * short because the token minted from it lives another five minutes.
  */
 export const STEP_UP_PROOF_WINDOW_SECONDS = 120;
+
+/** W95: how a step-up row names the stored login session that started it. */
+const STEP_UP_SESSION_REF_PREFIX = 'session:';
 
 const PENDING_COLUMNS = `id, identity_provider_id, nonce_hash, redirect_uri, return_ref,
                  max_age_requested, requested_at, expires_at,
@@ -203,15 +210,43 @@ export class SsoAuthenticationRequestService {
    * Account. Written once: the row is already consumed by this callback, and
    * the predicate refuses a second proof of the same row.
    */
-  async markStepUpProven(id: string, principalId: string): Promise<boolean> {
+  async markStepUpProven(id: string, principalId: string, authTime?: number | null): Promise<boolean> {
+    // W95 G4: the ID token's `auth_time`, capped by this statement's clock so
+    // a fast provider clock cannot lengthen a grace window. NULL without one.
     const result = await pool.query(
       `UPDATE sso_authentication_requests
-          SET step_up_proven_at = now(), consumed_outcome = 'step_up_proven'
+          SET step_up_proven_at = now(), consumed_outcome = 'step_up_proven',
+              step_up_auth_time = CASE WHEN $3::double precision IS NULL THEN NULL
+                                       ELSE least(to_timestamp($3::double precision), now()) END
         WHERE id = $1 AND step_up_principal_id = $2 AND step_up_proven_at IS NULL
           AND consumed_at IS NOT NULL`,
-      [id, principalId],
+      [id, principalId, typeof authTime === 'number' && Number.isFinite(authTime) ? authTime : null],
     );
     return (result.rowCount ?? 0) === 1;
+  }
+
+  /**
+   * W95 (design section 3.3 item 1, v1.1 section 3.2.A items 2-3): bind a
+   * pending step-up to the stored login session that started it, in the
+   * step-up row's `return_ref` (a step-up never reads it as a return target).
+   */
+  async bindStepUpSession(id: string, principalId: string, sessionId: string): Promise<void> {
+    await pool.query(
+      `UPDATE sso_authentication_requests SET return_ref = $3
+        WHERE id = $1 AND step_up_principal_id = $2 AND consumed_at IS NULL`,
+      [id, principalId, `${STEP_UP_SESSION_REF_PREFIX}${sessionId}`],
+    );
+  }
+
+  /** W95: true when the step-up was started in a different stored session than the collecting one. */
+  async isStepUpBoundToOtherSession(id: string, principalId: string, sessionId: string | null): Promise<boolean> {
+    const result = await pool.query(
+      'SELECT return_ref FROM sso_authentication_requests WHERE id = $1 AND step_up_principal_id = $2',
+      [id, principalId],
+    );
+    const ref = result.rows[0]?.return_ref;
+    if (typeof ref !== 'string' || !ref.startsWith(STEP_UP_SESSION_REF_PREFIX)) return false;
+    return !sessionId || ref !== `${STEP_UP_SESSION_REF_PREFIX}${sessionId}`;
   }
 
   /**
@@ -229,7 +264,9 @@ export class SsoAuthenticationRequestService {
         WHERE id = $1 AND step_up_principal_id = $2
           AND step_up_proven_at IS NOT NULL AND step_up_collected_at IS NULL
           AND step_up_proven_at > now() - make_interval(secs => $3)
-        RETURNING id, identity_provider_id, step_up_principal_id, step_up_action, step_up_target_id`,
+        RETURNING id, identity_provider_id, step_up_principal_id, step_up_action, step_up_target_id,
+                  (CASE WHEN step_up_auth_time IS NULL THEN NULL
+                        ELSE least(step_up_auth_time, step_up_proven_at) END)::text AS authenticated_at`,
       [id, principalId, STEP_UP_PROOF_WINDOW_SECONDS],
     );
     const won = result.rows[0];
@@ -238,6 +275,7 @@ export class SsoAuthenticationRequestService {
         status: 'collected',
         requestId: String(won.id),
         identityProviderId: String(won.identity_provider_id),
+        authenticatedAt: won.authenticated_at ? String(won.authenticated_at) : null,
         binding: {
           principalId: String(won.step_up_principal_id),
           action: String(won.step_up_action),

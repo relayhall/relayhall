@@ -27,6 +27,8 @@ export interface PhaseOption {
   position: number;
   /** Explicit exceptional restriction (owner ruling 44ee41f2). */
   restrictedAccess?: boolean;
+  /** Card 41e24358: default Verifier for Tasks landing in this Phase. */
+  defaultVerifierPrincipalId?: string | null;
 }
 
 /**
@@ -35,7 +37,7 @@ export interface PhaseOption {
  * restricted - exactly when the server files a Task created without a phase
  * there. Otherwise null, and a create surface preselects nothing.
  */
-export function inboxPhaseInForce(phases: PhaseOption[], inboxPhaseId: string | null | undefined): string | null {
+export function inboxPhaseInForce(phases: ReadonlyArray<PhaseOption>, inboxPhaseId: string | null | undefined): string | null {
   if (!inboxPhaseId) return null;
   const phase = phases.find(p => p.id === inboxPhaseId);
   return phase && phase.status !== 'archived' && !phase.restrictedAccess ? phase.id : null;
@@ -58,6 +60,7 @@ export function usePhaseOptions(projectId: string | null | undefined): PhaseOpti
           setPhases(data.phases.map((p: any) => ({
             id: p.id, name: p.name, status: p.status, position: p.position,
             restrictedAccess: Boolean(p.restrictedAccess),
+            defaultVerifierPrincipalId: p.defaultVerifierPrincipalId ?? null,
           })));
         } else {
           setPhases([]);
@@ -70,7 +73,7 @@ export function usePhaseOptions(projectId: string | null | undefined): PhaseOpti
   return phases;
 }
 
-interface PhaseSelectProps {
+export interface PhaseSelectProps {
   /** The resolved project UUID, or null when no project is chosen. */
   projectId: string | null | undefined;
   /** Current phase id, or '' for the backlog. */
@@ -81,13 +84,28 @@ interface PhaseSelectProps {
   disabled?: boolean;
   /** Phase the task is already in, so an archived membership stays visible. */
   currentPhase?: { id: string; name: string } | null;
+  /** Props-only options (BP-FORM): when provided, PhaseSelect performs zero network fetches. */
+  options?: ReadonlyArray<PhaseOption>;
+  /** Allow selecting a Phase even without a Project UUID (e.g. Blueprint mode). */
+  allowNoProject?: boolean;
+  /** Custom label for the empty option (defaults to "No phase (backlog)"). */
+  emptyLabel?: string;
 }
 
-export function PhaseSelect({
-  projectId, value, onChange, className, id, disabled, currentPhase,
-}: PhaseSelectProps) {
-  const phases = usePhaseOptions(projectId);
+export function PhaseSelectView({
+  phases,
+  projectId,
+  value,
+  onChange,
+  className,
+  id,
+  disabled,
+  currentPhase,
+  allowNoProject = false,
+  emptyLabel,
+}: Omit<PhaseSelectProps, 'options'> & { phases: ReadonlyArray<PhaseOption> }) {
   const known = phases.some(p => p.id === value);
+  const hasScope = allowNoProject || Boolean(projectId);
 
   return (
     <Select
@@ -95,10 +113,10 @@ export function PhaseSelect({
       aria-label="Phase"
       className={className}
       value={value}
-      disabled={disabled || !projectId}
+      disabled={disabled || !hasScope}
       onChange={(e) => onChange(e.target.value)}
     >
-      <option value="">{projectId ? 'No phase (backlog)' : 'Select a project first'}</option>
+      <option value="">{hasScope ? (emptyLabel ?? 'No phase (backlog)') : 'Select a project first'}</option>
       {phases.map(p => (
         <option key={p.id} value={p.id}>
           #{p.position} {p.name}{p.status === 'archived' ? ' (archived)' : ''}
@@ -112,6 +130,18 @@ export function PhaseSelect({
       )}
     </Select>
   );
+}
+
+function ConnectedPhaseSelect(props: PhaseSelectProps) {
+  const phases = usePhaseOptions(props.projectId);
+  return <PhaseSelectView {...props} phases={phases} />;
+}
+
+export function PhaseSelect({ options, ...rest }: PhaseSelectProps) {
+  if (options !== undefined) {
+    return <PhaseSelectView {...rest} phases={options} />;
+  }
+  return <ConnectedPhaseSelect {...rest} />;
 }
 
 /**

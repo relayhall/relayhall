@@ -69,6 +69,12 @@
 .telemetry-chip--stale { color: var(--text-warning); }
 .telemetry-chip--finished { color: var(--text-tertiary); }
 
+/* Adapter and collector health (telemetry design v3 section 3.3, TQ4 A): the
+   word says the state, the colour repeats it. */
+.telemetry-chip--healthy { color: var(--text-success); }
+.telemetry-chip--degraded { color: var(--text-warning); }
+.telemetry-chip--unknown { color: var(--text-tertiary); }
+
 /* ── the presence cards ─────────────────────────────────────────────────── */
 
 .telemetry-source-list {
@@ -285,6 +291,39 @@
   display: flex;
   justify-content: center;
   margin-block-start: var(--space-3);
+}
+
+/* ── the stale-session nudge (telemetry design v3 section 4.3) ─────────── */
+
+/* An In Progress Task with no active linked session and a stale one. The
+   icon and the words carry the state; the border repeats it in colour. */
+.telemetry-nudge {
+  display: flex;
+  gap: var(--space-3);
+  align-items: flex-start;
+  padding: var(--space-3) var(--space-4);
+  margin-block-end: var(--space-3);
+  border: 1px solid var(--border-default);
+  border-inline-start: 3px solid var(--text-warning);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.telemetry-nudge p {
+  margin: var(--space-0);
+  font-size: var(--text-sm);
+}
+
+/* The adapter health list beside a reporting source (Sessions) and in the
+   coverage table (Stats). */
+.telemetry-health-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: var(--space-2) var(--space-0) var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
 }
 
 /* ── inline notes ───────────────────────────────────────────────────────── */

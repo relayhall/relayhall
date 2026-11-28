@@ -1,86 +1,50 @@
 /**
  * PER-LENS NAVIGATION, as data (RH-LENSES-d, card 4e159741; design 96f0bd3d
- * s8.4). The sidebar's sections are offered by the caller's lenses, and an
- * entry that IS a Settings page is offered only when the Settings shell would
- * show it as well: a lens is necessary, never sufficient.
+ * s8.4). The sidebar's sections are offered by the caller's lenses: the
+ * manager lens offers My team, and a member's sections are everyone's.
+ *
+ * Card 94e78d19 (slice ADM-S4; design "One Administration area" v3, sections
+ * 3.1, 5.1 rules 3, 4 and 6, and 9): the admin lens's Administration GROUP is
+ * gone. The administrator pages are in the Administration area, which the
+ * Sidebar offers by ONE link above Settings, decided by the area's own rule
+ * from the board's answers (`Sidebar.lenses.test.tsx` pins that link). The
+ * lens API stays; it no longer drives the menu.
  */
 import { describe, expect, test } from 'vitest';
 import {
   MEMBER_AUDIENCE,
   getHeroNavItems,
   getSidebarGroups,
-  navItemOffered,
+  navGroups,
   navigationItems,
   type NavAudience,
 } from './navigation';
 import { readLensesBody, MEMBER_ONLY } from '../types/lenses';
-import { settingsNavEntries } from './settingsNavigation';
 
 const ADMIN_LENSES = { lenses: ['member', 'admin'], admin: true } as const;
-const everySurfaceVisible = settingsNavEntries
-  .filter((entry) => entry.surfaceKey !== null)
-  .map((entry) => ({ key: entry.surfaceKey as string, visible: true }));
 
-const admin = (surfaces = everySurfaceVisible): NavAudience => ({
+const admin = (): NavAudience => ({
   lenses: { lenses: [...ADMIN_LENSES.lenses], admin: true },
-  settings: { surfaces, canManage: true },
 });
 
 const groupIds = (audience?: NavAudience) => getSidebarGroups(audience).map(({ group }) => group.id);
 const itemIds = (audience?: NavAudience) => getSidebarGroups(audience).flatMap(({ items }) => items.map((item) => item.id));
 
-describe('the admin lens offers the Administration sections', () => {
-  test('a member is offered no Administration group at all - absent, not empty', () => {
+describe('the sidebar has no Administration group (slice ADM-S4)', () => {
+  test('no group and no entry is administration, for any lens', () => {
+    expect(navGroups.map((group) => group.id)).toEqual(['main', 'workspace']);
     expect(groupIds(MEMBER_AUDIENCE)).not.toContain('administration');
-    expect(groupIds()).not.toContain('administration');
+    expect(groupIds(admin())).not.toContain('administration');
+    for (const item of navigationItems) {
+      expect({ id: item.id, path: item.path.startsWith('/admin') || item.path.startsWith('/settings') })
+        .toEqual({ id: item.id, path: false });
+    }
   });
 
-  test('the admin lens is offered Directory, Groups, People, Access and Advanced, in that order', () => {
-    const section = getSidebarGroups(admin()).find(({ group }) => group.id === 'administration');
-    expect(section?.items.map((item) => item.label)).toEqual(['Directory', 'Groups', 'People', 'Access', 'Advanced']);
-  });
-
-  test('every member section is offered to both lenses, unchanged', () => {
+  test('the admin lens offers exactly the member sections: it adds nothing to the menu', () => {
     const memberItems = itemIds(MEMBER_AUDIENCE);
     expect(memberItems.length).toBeGreaterThan(5);
-    for (const id of memberItems) expect(itemIds(admin())).toContain(id);
-  });
-
-  test('the union is shown: the admin lens ADDS sections and removes none', () => {
-    const adminOnly = itemIds(admin()).filter((id) => !itemIds(MEMBER_AUDIENCE).includes(id));
-    expect(adminOnly.sort()).toEqual(['admin-access', 'admin-advanced', 'admin-directory', 'admin-groups', 'admin-people']);
-  });
-});
-
-describe('a lens is necessary, never sufficient', () => {
-  test('a Settings page the Access-surface arm conceals is not offered, even to the admin lens', () => {
-    const concealIdentities = everySurfaceVisible.map((surface) =>
-      surface.key === 'settings.identities' ? { ...surface, visible: false } : surface);
-    const offered = itemIds(admin(concealIdentities));
-    expect(offered).not.toContain('admin-people');
-    expect(offered).toContain('admin-access');
-    expect(offered).toContain('admin-directory');
-  });
-
-  test('Settings visibility alone never offers an admin section to a member', () => {
-    const memberWithEverySurface: NavAudience = {
-      lenses: MEMBER_ONLY,
-      settings: { surfaces: everySurfaceVisible, canManage: true },
-    };
-    for (const item of navigationItems.filter((candidate) => candidate.lens === 'admin')) {
-      expect({ id: item.id, offered: navItemOffered(item, memberWithEverySurface) }).toEqual({ id: item.id, offered: false });
-    }
-  });
-
-  test('every admin entry that is a Settings page names a real Settings entry', () => {
-    for (const item of navigationItems.filter((candidate) => candidate.settingsEntry)) {
-      const entry = settingsNavEntries.find((candidate) => candidate.id === item.settingsEntry);
-      expect({ id: item.id, path: entry?.path }).toEqual({ id: item.id, path: item.path });
-    }
-  });
-
-  test('the dashboard hero never offers an admin section', () => {
-    expect(getHeroNavItems().some((item) => item.lens === 'admin')).toBe(false);
+    expect(itemIds(admin())).toEqual(memberItems);
   });
 });
 
@@ -88,7 +52,6 @@ describe('the manager lens offers My team (LENSES-c c1-B, card b5c83682)', () =>
   const MANAGED = { id: 'g-1', name: 'Platform', memberCount: 4, featured: true, role: 'owner' as const };
   const manager = (admin = false): NavAudience => ({
     lenses: { lenses: admin ? ['member', 'manager', 'admin'] : ['member', 'manager'], admin, manager: { stewardedGroups: [MANAGED] } },
-    settings: { surfaces: everySurfaceVisible, canManage: admin },
   });
 
   test('a holder of a live Group role is offered My team in the main group; a member and an admin without one are not', () => {

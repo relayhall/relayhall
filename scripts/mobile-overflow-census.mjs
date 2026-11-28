@@ -107,6 +107,27 @@ const task = id => ({
   status: 'in_progress', priority: 'medium', created_at: iso(864e5), updated_at: iso(3600e3), subtasks: [], references: [],
   tags: ['frontend'], assignee: null, project: 'RelayHall',
 });
+// Design SK-S2: one Skill with a published Version 1, so its page, sections and Version page draw content.
+const SKILL_ID = '00000000-0000-4000-8000-0000000000b1';
+const skillVersion = { id: '00000000-0000-4000-8000-0000000000b2', skill_id: SKILL_ID, version: 1, content_sha256: 'a'.repeat(64),
+  description: 'Reviews infrastructure plans before they are applied, with a long enough description to wrap', category: 'workflow',
+  tags: ['review'], config: {}, provenance: 'human-authored', source_uri: null, created_by_principal_id: LONG_ID,
+  created_at: iso(864e5), status: 'published', status_note: null, status_changed_at: iso(864e5) };
+const skillFixture = { id: SKILL_ID, name: 'terraform-review-with-a-name-long-enough-to-wrap', is_global: true,
+  current_published_version_id: skillVersion.id, revision: '00000000-0000-4000-8000-0000000000b3', created_at: iso(864e5),
+  updated_at: iso(864e5), current_version: skillVersion, published_version: skillVersion, version: 1, status: 'published',
+  category: 'workflow', description: skillVersion.description, tags: ['review'], config: {}, provenance: 'human-authored',
+  content_sha256: skillVersion.content_sha256, owner_principal_id: null, owner_kind: null, owner_display_name: null };
+const SKILL_ID_2 = '00000000-0000-4000-8000-0000000000b4';
+const skillVersion2 = { id: '00000000-0000-4000-8000-0000000000b5', skill_id: SKILL_ID_2, version: 2, content_sha256: 'b'.repeat(64),
+  description: 'Coordinates multi-lane release readiness checks across environments and verifies rollout receipts without skipping gates',
+  category: 'release-engineering', tags: ['release', 'verification', 'mobile-layout'], config: {}, provenance: 'agent-drafted',
+  source_uri: null, created_by_principal_id: PRINCIPAL.id, created_at: iso(432e5), status: 'draft', status_note: null, status_changed_at: iso(432e5) };
+const skillFixtureOwned = { id: SKILL_ID_2, name: 'release-readiness-verification-checklist-with-unbroken-identifier-segment', is_global: false,
+  current_published_version_id: null, revision: '00000000-0000-4000-8000-0000000000b6', created_at: iso(432e5),
+  updated_at: iso(3600e3), current_version: skillVersion2, published_version: null, version: 2, status: 'draft',
+  category: 'release-engineering', description: skillVersion2.description, tags: skillVersion2.tags, config: {}, provenance: 'agent-drafted',
+  content_sha256: skillVersion2.content_sha256, owner_principal_id: PRINCIPAL.id, owner_kind: 'human', owner_display_name: PRINCIPAL.displayName };
 // The Map view's graph read: the recorded fixture the Map's own tests use (14 tasks, 6 edges, 3 phases).
 const GRAPH = JSON.parse(fs.readFileSync(new URL('../frontend/src/components/map/__fixtures__/graph.task.json', import.meta.url), 'utf8'));
 const emptyLists = { items: [], tasks: [], reports: [], projects: [], phases: [], skills: [], personalities: [], principals: [],
@@ -130,6 +151,11 @@ function api(method, p) {
       shortSession: { maxEvents: 3, minDurationMs: 120000 } });
   }
   if (p.startsWith('/api/telemetry/sessions/')) return ok({ session: sessions[0], events: [], truncated: false, actions: [] });
+  if (p === '/api/skills') return ok({ skills: [skillFixture, skillFixtureOwned], viewer: { administrator: true } });
+  if (p === `/api/skills/${SKILL_ID}`) return ok({ skill: skillFixture });
+  if (p === `/api/skills/${SKILL_ID}/versions`) return ok({ versions: [skillVersion] });
+  if (p === `/api/skills/${SKILL_ID}/versions/1`) return ok({ version: skillVersion });
+  if (p === `/api/skills/${SKILL_ID}/versions/1/content`) return ok({ version: { ...skillVersion, skill_md: '---\nname: terraform-review\n---\n\n' + 'Review the plan. '.repeat(40) } });
   if (p === '/api/tasks') return ok({ tasks: [task(TASK_ID)], total: 1 });
   if (p === '/api/tasks/graph') return { status: 200, body: { ...GRAPH, generatedAt: new Date(now).toISOString() }, stubbed: false };
   if (p.startsWith('/api/tasks/')) return ok({ task: task(TASK_ID), ...task(TASK_ID) });
@@ -186,24 +212,34 @@ const CENSUS = [
   { id: 'knowledge', path: '/knowledge' },
   { id: 'reports', path: '/reports' },
   { id: 'report-detail', path: '/reports/r1' },
-  { id: 'skills', path: '/skills' },
+  { id: 'skills', path: '/skills', ready: '.skill-card' },
+  { id: 'skill-detail', path: `/skills/${SKILL_ID}`, ready: '.object-page-header' },
+  { id: 'skill-versions', path: `/skills/${SKILL_ID}/versions`, ready: '.skill-page-versions' },
+  { id: 'skill-version', path: `/skills/${SKILL_ID}/versions/1`, ready: '.skill-page-instructions' },
+  { id: 'skill-access', path: `/skills/${SKILL_ID}/access`, ready: '.object-page-header' },
+  { id: 'skill-new', path: '/skills/new', ready: '.object-page-header' },
   { id: 'blueprints', path: '/blueprints' },
   { id: 'tools', path: '/tools' },
   { id: 'personalities', path: '/personalities' },
   { id: 'personality-detail', path: '/personalities/p1' },
   { id: 'stats', path: '/stats' },
   { id: 'about', path: '/about' },
-  { id: 'directory', path: '/directory' },
-  { id: 'groups', path: '/groups' },
   { id: 'team', path: '/team' },
+  // Card 94e78d19 (design "One Administration area" v3, slices ADM-S1..S4): the old paths are aliases
+  // now, so the census reads each page where it lives (an alias would measure a redirect).
   { id: 'settings-preferences', path: '/settings/preferences' },
   { id: 'settings-plugins', path: '/settings/plugins' },
   { id: 'settings-connections', path: '/settings/connections' },
-  { id: 'settings-access-manager', path: '/settings/access-manager' },
-  { id: 'settings-access', path: '/settings/access' },
-  { id: 'settings-principals', path: '/settings/principals' },
-  { id: 'settings-appearance', path: '/settings/appearance' },
-  { id: 'settings-services', path: '/settings/services' },
+  { id: 'settings-agents', path: '/settings/agents' },
+  { id: 'admin', path: '/admin' },
+  { id: 'admin-identities', path: '/admin/identities' },
+  { id: 'admin-groups', path: '/admin/groups' },
+  { id: 'admin-directory', path: '/admin/directory' },
+  { id: 'admin-access', path: '/admin/access' },
+  { id: 'admin-access-review', path: '/admin/access-review' },
+  { id: 'admin-services', path: '/admin/services' },
+  { id: 'admin-plugins', path: '/admin/plugins' },
+  { id: 'admin-appearance', path: '/admin/appearance' },
 ].filter(r => only.size === 0 || only.has(r.id));
 const VIEWPORTS = [{ label: '375', width: 375, height: 812 }, { label: '320', width: 320, height: 640 }];
 // E466: routes with `phone` checks are also read at 768 px, the top of the phone range, for the touch floor only.

@@ -1,5 +1,5 @@
 import { it, expect } from 'vitest';
-import { describeBulkArchiveFailures as describe, bulkArchiveOutcome, bulkArchiveOutcomeLabel, copyBulkArchiveOutcomes } from './bulkArchiveFailure';
+import { describeBulkArchiveFailures as describe, bulkArchiveOutcome, bulkArchiveOutcomeLabel, copyBulkArchiveOutcomes, bulkArchiveShouldRetry, bulkArchiveDriftLines, bulkArchiveRetryKey } from './bulkArchiveFailure';
 const ids = Array.from({ length: 8 }, (_, i) => `aaaaaaaa-aaaa-4aaa-8aaa-${String(i).padStart(12, '0')}`);
 it('eight references do not repeat the reason or enter the toast', () => {
  const text = describe(ids.map(errorId => ({ code: 'FORBIDDEN', errorId })));
@@ -43,4 +43,24 @@ it('uncertain duplicate outcome retains every safe diagnostic reference', () => 
  expect(row.references).toEqual([ids[1], ids[2]]);
  expect(bulkArchiveOutcomeLabel(row)).toBe('Outcome not confirmed');
  const text = copyBulkArchiveOutcomes([row]); expect(text).toContain(ids[1]); expect(text).toContain(ids[2]); expect(text).not.toContain('SECRET');
+});
+
+it('card 2bc7b303: only a passing per-Task failure earns a same-key retry', () => {
+ expect(bulkArchiveShouldRetry({ results: [{ archived: true }, { archived: false, code: 'ERROR' }] })).toBe(true);
+ expect(bulkArchiveShouldRetry({ results: [{ archived: false, code: 'TASK_REVIEW_EVIDENCE_BUSY' }] })).toBe(true);
+ expect(bulkArchiveShouldRetry({ results: [{ archived: false, code: 'FORBIDDEN' }, { archived: false, code: 'NOT_FOUND' }] })).toBe(false);
+ expect(bulkArchiveShouldRetry({ results: [{ archived: true, code: 'ERROR' }] })).toBe(false);
+ expect(bulkArchiveShouldRetry(null)).toBe(false);
+});
+it('card 2bc7b303: read-back drift becomes fixed display lines, hostile values never pass through', () => {
+ const id = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000001';
+ expect(bulkArchiveDriftLines({ readBack: { drift: [{ id, field: 'phaseId', expected: null, actual: 'b' }] } }))
+  .toEqual([`${id} phaseId: expected none, found b`]);
+ expect(bulkArchiveDriftLines({ readBack: { drift: [{ id: 'SECRET', field: '<img>', expected: { x: 1 }, actual: 2 }] } }))
+  .toEqual(['unknown task field: expected ?, found ?']);
+ expect(bulkArchiveDriftLines({ readBack: { unavailable: true, drift: [] } })).toEqual(['Read-back unavailable: re-read these tasks']);
+ expect(bulkArchiveDriftLines({ readBack: { clean: true, drift: [] } })).toEqual([]);
+ expect(bulkArchiveDriftLines({})).toEqual([]);
+ expect(bulkArchiveRetryKey()).toMatch(/^dashboard-bulk-archive-.{16,}/);
+ expect(bulkArchiveRetryKey().length).toBeLessThanOrEqual(128);
 });

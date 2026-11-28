@@ -14,6 +14,12 @@ import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-li
 import { vi, test, expect, afterEach, beforeEach, describe } from 'vitest';
 import { KnowledgePage } from './KnowledgePage';
 import { authenticatedFetch } from '../utils/auth';
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 
 const NOTES = 'a1111111-1111-4111-8111-111111111111';
@@ -35,6 +41,14 @@ const ANSWER = {
   auditRef: 'ka_' + 'a'.repeat(32),
 };
 
+// F14-3c: the recorded figures' answer, with the key lists the backend suite pins.
+const STATISTICS: Reply = { status: 200, body: {
+  success: true, schemaVersion: 'rh.knowledge.statistics/1', audience: 'own', windowDays: 7, timeZone: 'UTC',
+  windowStart: '2026-10-21T00:00:00.000Z', recordedBy: 'As recorded by the core; a search whose audit write failed is not counted.',
+  days: ['2026-10-21', '2026-10-22', '2026-10-23', '2026-10-24', '2026-10-25', '2026-10-26', '2026-10-27'].map((date) => ({ date, queries: 1 })),
+  sources: [{ sourceId: NOTES, name: 'Team notes', inProcess: false, reached: { searches: 1, gets: 0 }, sourceFailure: { searches: 0, gets: 0 },
+    refusedForCaller: { searches: 0, gets: 0 }, shareReached: 1 }],
+} };
 type Reply = { status: number; body: unknown };
 let sourcesReply: Reply;
 let queryReplies: Reply[];
@@ -50,14 +64,20 @@ beforeEach(() => {
     if (url.endsWith('/principals/me')) return json({ status: 200, body: { principal: { id: 'p-1', kind: 'human', handle: 'reader', status: 'active' } } });
     if (url.includes('/knowledge-sources')) return json(sourcesReply);
     if (url.includes('/knowledge-queries')) return json(queryReplies.shift() ?? { status: 200, body: ANSWER });
+    if (url.endsWith('/knowledge-source-statistics')) return json(STATISTICS);
     throw new Error('unexpected read ' + url);
   });
 });
 afterEach(() => { cleanup(); vi.mocked(authenticatedFetch).mockReset(); });
 
+/** Source status is collapsed by default (E583): open it on first use, then read it. */
+const statusRegion = () => {
+  if (!screen.queryByRole('region', { name: 'Source status' })) fireEvent.click(screen.getByRole('button', { name: 'Source status' }));
+  return screen.getByRole('region', { name: 'Source status' });
+};
 const knowledgeCalls = () => vi.mocked(authenticatedFetch).mock.calls.map(([url]) => String(url)).filter((url) => url.includes('/knowledge'));
 async function ready() {
-  await screen.findByText(/This query will be sent/);
+  await screen.findByText(/^Searching /);
   await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).not.toBeDisabled());
 }
 async function search(text: string) {
@@ -65,8 +85,8 @@ async function search(text: string) {
   fireEvent.click(screen.getByRole('button', { name: 'Search' }));
   await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).not.toBeDisabled());
 }
-const total = (name: string) => within(screen.getByRole('region', { name: 'Source status' })).getByText(name).nextElementSibling?.textContent;
-const card = (name: string) => within(screen.getByRole('region', { name: 'Source status' })).getByRole('heading', { level: 3, name }).closest('li')!;
+const total = (name: string) => within(statusRegion()).getByText(name).nextElementSibling?.textContent;
+const card = (name: string) => within(statusRegion()).getByRole('heading', { level: 3, name }).closest('li')!;
 
 describe('the status panel on the Knowledge page', () => {
   test('it is fed by the list and the searches the caller ran, and makes no request of its own', async () => {
@@ -101,6 +121,7 @@ describe('the status panel on the Knowledge page', () => {
   test('a choice the page refuses before asking the core is not a search and is not counted', async () => {
     render(<KnowledgePage />);
     await ready();
+    fireEvent.click(screen.getByRole('button', { name: /^Kinds:/ }));
     fireEvent.click(screen.getByLabelText('docs'));
     fireEvent.click(screen.getByLabelText('code'));
     fireEvent.click(screen.getByLabelText('data'));
@@ -116,11 +137,40 @@ describe('the status panel on the Knowledge page', () => {
     render(<KnowledgePage />);
     await ready();
     await search('release gate');
-    const panel = screen.getByRole('region', { name: 'Source status' });
-    expect(within(panel).getAllByRole('heading', { level: 3 }).map((h) => h.textContent)).toEqual(['Team notes', 'Not shown here']);
+    const panel = statusRegion();
+    expect(within(panel).getAllByRole('heading', { level: 3 }).map((h) => h.textContent))
+      .toEqual(['Team notes', 'Last 7 days, as recorded by the core', 'Not shown here']);
     expect(panel.textContent).not.toContain('Design files');
     expect(panel.textContent).not.toContain(FILES);
     expect(total('Sources you can search')).toBe('1');
+  });
+
+  test('the recorded figures (F14-3c) are read only when opened, once, and sit inside the panel', async () => {
+    render(<KnowledgePage />);
+    await ready();
+    await search('release gate');
+    expect(knowledgeCalls().some((url) => url.includes('/knowledge-source-statistics'))).toBe(false);
+    const panel = statusRegion();
+    fireEvent.click(within(panel).getByRole('button', { name: 'Show recorded figures' }));
+    expect(await within(panel).findByRole('table')).toBeTruthy();
+    expect(knowledgeCalls().map((url) => url.replace(/^.*\/api/, '')))
+      .toEqual(['/knowledge-sources', '/knowledge-queries', '/knowledge-source-statistics']);
+    expect(within(panel).getByText('Reached 100% of the time: 1 of 1 request answered, 0 failed.')).toBeTruthy();
+    // The page's own figures are unchanged by the recorded ones.
+    expect(total('Searches on this page')).toBe('1');
+  });
+
+  test('collapsing Source status keeps its state: the recorded figures stay and are not read again (E583)', async () => {
+    render(<KnowledgePage />);
+    await ready();
+    const panel = statusRegion();
+    fireEvent.click(within(panel).getByRole('button', { name: 'Show recorded figures' }));
+    expect(await within(panel).findByRole('table')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Source status' }));
+    expect(screen.queryByRole('region', { name: 'Source status' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Source status' }));
+    expect(within(screen.getByRole('region', { name: 'Source status' })).getByRole('table')).toBeTruthy();
+    expect(knowledgeCalls().filter((url) => url.includes('/knowledge-source-statistics'))).toHaveLength(1);
   });
 
   test('no panel when the source list failed to load or is empty: never a panel of zeros', async () => {
@@ -128,10 +178,12 @@ describe('the status panel on the Knowledge page', () => {
     const first = render(<KnowledgePage />);
     await screen.findByRole('alert');
     expect(screen.queryByRole('region', { name: 'Source status' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Source status' })).toBeNull();
     first.unmount();
     sourcesReply = { status: 200, body: { success: true, sources: [] } };
     render(<KnowledgePage />);
     await screen.findByText('No knowledge sources available');
     expect(screen.queryByRole('region', { name: 'Source status' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Source status' })).toBeNull();
   });
 });

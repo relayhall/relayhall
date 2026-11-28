@@ -66,7 +66,7 @@ vi.mock('../../utils/auth', () => ({
           href: `/notifications?tab=approvals&approval=${entry.id}`, detail: { approvalKind: entry.kind, requesterHandle: entry.requesterHandle } })),
         ...skills.map((entry) => ({ key: `skill:${entry.id}`, kind: 'skill', reasons: ['skill-publish'], since: entry.requestedAt,
           object: { type: 'skill', id: entry.skill.id, title: entry.skill.name }, project: null,
-          href: `/skills?skill=${entry.skill.id}`, detail: { version: entry.skill.version } })),
+          href: `/skills/${entry.skill.id}/versions/${entry.skill.version}`, detail: { version: entry.skill.version } })),
       ];
       return ok({ success: true, items,
         counts: { decision: decisions.length, verify: 0, stuck: 0, skill: skills.length, total: items.length },
@@ -80,7 +80,7 @@ vi.mock('../../utils/auth', () => ({
 }));
 
 import { ApprovalsPage } from '../../pages/ApprovalsPage';
-import { AccessManagerPage } from '../../pages/AccessManagerPage';
+import { AccessManagerQueueMount } from './__fixtures__/accessManagerQueueMount';
 import { ActionCenterAlias, NotificationsPage } from '../../pages/NotificationsPage';
 import { DecisionNotice } from './DecisionNotice';
 import { NotificationBell } from '../notifications/NotificationBell';
@@ -255,7 +255,7 @@ describe('T10: who asked, what, when, about what, who decides', () => {
     expect(within(row).getByText(/Publishing takes no step-up/)).toBeInTheDocument();
     await userEvent.click(within(row).getByRole('button', { name: 'Review' }));
     expect(within(row).getByText('Reviews Terraform plans.')).toBeInTheDocument();
-    expect(within(row).getByRole('link', { name: /Open terraform-review to publish or return it/ })).toHaveAttribute('href', '/skills?skill=sk-1');
+    expect(within(row).getByRole('link', { name: /Open terraform-review to publish or return it/ })).toHaveAttribute('href', '/skills/sk-1/versions/3');
     expect(within(row).queryByRole('button', { name: /Approve|Deny/ })).not.toBeInTheDocument();
   });
 });
@@ -492,7 +492,7 @@ describe('links inside an item: the dashboard token link (card 6dc53ea0)', () =>
     plainItems = [plain];
     render(
       <MemoryRouter initialEntries={[mount === 'hub' ? '/approvals' : '/settings/access-manager']}>
-        {mount === 'hub' ? <ApprovalsPage /> : <AccessManagerPage />}
+        {mount === 'hub' ? <ApprovalsPage /> : <AccessManagerQueueMount />}
       </MemoryRouter>,
     );
     const row = (await screen.findByText('conn-grant1')).closest('li')!;
@@ -561,12 +561,22 @@ describe('a change request is decided only where the server says so (card 502fb1
     await userEvent.click(within(row).getByRole('button', { name: 'Review' }));
     expect(within(row).getByRole('table', { name: 'Relationships' })).toBeInTheDocument();
     expect(within(row).getByRole('button', { name: 'Approve as requested' })).toBeInTheDocument();
+    expect(within(row).queryByText('You, or your Connector/Agent, filed this: approving records a self-approval.')).not.toBeInTheDocument();
+  });
+
+  test('an administrator\'s own filing: the server lifted case (a), so the drawer decides it and says it records a self-approval', async () => {
+    hubItems = [changeItem('self1', { view: 'decider', decidable: true, decisionRefusal: null, selfCases: ['a'] })];
+    renderHub();
+    const row = (await screen.findByText('conn-self1')).closest('li')!;
+    await userEvent.click(within(row).getByRole('button', { name: 'Review' }));
+    expect(within(row).getByText('You, or your Connector/Agent, filed this: approving records a self-approval.')).toBeInTheDocument();
+    expect(within(row).getByRole('button', { name: 'Approve as requested' })).toBeInTheDocument();
   });
 
   test('the Access manager\'s plain row carries no decidable flag: it offers no decision and points to the hub', async () => {
     const { refs: _r, ownership: _o, deciders: _d, decidable: _c, decideVia: _v, relationships: _rel, fieldDiff: _f, ...plain } = changeItem('plain1') as Record<string, unknown>;
     plainItems = [plain];
-    render(<MemoryRouter initialEntries={['/settings/access-manager']}><AccessManagerPage /></MemoryRouter>);
+    render(<MemoryRouter initialEntries={['/settings/access-manager']}><AccessManagerQueueMount /></MemoryRouter>);
     const row = (await screen.findByText('conn-plain1')).closest('li')!;
     await userEvent.click(within(row).getByRole('button', { name: 'Review' }));
     expect(within(row).getByText(/decided on the approvals hub/)).toBeInTheDocument();

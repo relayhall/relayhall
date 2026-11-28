@@ -171,6 +171,11 @@ U_ADMIN = 'an admin caller gets exactly { lenses: [member, admin], admin: true }
 U_NO_ROOT = 'a login session without root is a member and nothing more'
 U_KIND = ('the arm does not depend on the session kind or on root: a bearer holding rows gets it, an admin session '
           'holding none does not')
+# c1-B review leftovers (a) and (c), card 2fabebec subtask 2085328: the denied rows' audit fields
+A_AUDIT_ROLE = ("a refused manager appointment's denied row names the role the route appoints, manager, whatever "
+                "the body says; the answer is unchanged (c1-B leftover (a))")
+O_AUDIT_OWNER = ("a refused steward transfer's denied row names the requested owner only as a principal UUID: a "
+                 "non-UUID string is null, a UUID lowercase; the answer is unchanged (c1-B leftover (c))")
 
 MANAGERS_POST = "  { pattern: /^\\/groups\\/[^/]+\\/managers$/, methods: ['POST'], scope: 'authenticated' },\n"
 GROUPS_ROOT = "  { pattern: /^\\/groups(\\/|$)/, scope: 'root' },\n"
@@ -179,7 +184,7 @@ TASKS_WRITE = "  { pattern: /^\\/tasks(\\/|$)/, scope: 'tasks:write' },\n"
 PROJECT_RULE = "  { pattern: /^\\/projects\\/[^/]+\\/owner\\/steward$/, methods: ['PUT'], scope: 'projects:write' },\n"
 APPOINT_CONSUME = (
     "      try {\n"
-    "        const evidence = await stepUpService.consume(client, {\n"
+    "        const evidence = within ? await decisionEvidenceToken(client, within.evidence) : await stepUpService.consume(client, {\n"
     "          token: stepUpToken,\n"
     "          principalId: ownerId,\n"
     "          action: GROUP_MANAGER_APPOINT_ACT,\n"
@@ -199,14 +204,15 @@ CONTROLS = [
     ('R1', 'LC-C3', 'the managers POST rule is moved after the /groups rules, so the root rule answers the owner first',
      [(SCOPES, MANAGERS_POST, ''), (SCOPES, GROUPS_ROOT, GROUPS_ROOT + MANAGERS_POST)],
      {R_POST_CEILING, R_MANAGERS_ORDER, A_OK, A_BEARER, A_NOT_OWNER, A_INERT, A_NONMEMBER, A_ALREADY, A_INELIGIBLE,
-      A_ROLE_KEY, A_TOKENS, A_SURVIVES, A_ORDER, A_UPPER, W_OWNER, PROMOTE, A_RACE}),
+      A_ROLE_KEY, A_TOKENS, A_SURVIVES, A_ORDER, A_UPPER, W_OWNER, PROMOTE, A_RACE, A_AUDIT_ROLE}),
     ('R2', 'LC-C3', 'the task steward rule is moved after the /tasks family rules (CC-8: it is then never the rule that answers)',
      [(SCOPES, TASK_RULE, ''), (SCOPES, TASKS_WRITE, TASKS_WRITE + TASK_RULE)],
      {R_TASK_ORDER}),
     ('R3', 'C.7', "the project steward route's ceiling is widened to projects:admin: the gate goes through the admin verb",
      [(SCOPES, PROJECT_RULE, PROJECT_RULE.replace("scope: 'projects:write'", "scope: 'projects:admin'"))],
      {R_PROJECT_CEILING, R_PROJECT_ORDER, O_PROJECT, O_NONMEMBER, O_NOT_OWNER, O_SHAPES, O_BEARER, O_TOKENS,
-      O_REVISION, O_ADMIN_ROUTE, O_NOT_ADMIN, I_PROJECT, I_NOT_CURRENT, I_MANAGER, I_DISABLED, O_AUDIT_PROJECT}),
+      O_REVISION, O_ADMIN_ROUTE, O_NOT_ADMIN, I_PROJECT, I_NOT_CURRENT, I_MANAGER, I_DISABLED, O_AUDIT_PROJECT,
+      O_AUDIT_OWNER}),
     # ── C.4: gate (iii) ──
     ('A1', 'C.4', 'the step-up is consumed before the appointee check (step 5 before step 4)',
      [(STEWARDS, APPOINTEE_CHECK + APPOINT_CONSUME, APPOINT_CONSUME + APPOINTEE_CHECK)],
@@ -308,7 +314,7 @@ CONTROLS = [
     ('T9', 'C.6', "the project act's catch no longer audits its refusals: only the route's own are recorded",
      [(PROJECT_ACT, "      if (!committed) await auditStewardTransferRefusal(refusal, error);\n",
        "      if (!committed && refusal.objectId.length < 0) await auditStewardTransferRefusal(refusal, error);\n")],
-     {O_AUDIT_PROJECT, O_NONMEMBER, O_NOT_OWNER, O_BEARER}),
+     {O_AUDIT_PROJECT, O_NONMEMBER, O_NOT_OWNER, O_BEARER, O_AUDIT_OWNER}),
     ('T10', 'C.6', "the task act's catch no longer audits its refusals (the person-target and state checks go unrecorded)",
      [(TASK_ACT, "      await auditStewardTransferRefusal(refusal, error);\n      throw error;\n    } finally { client.release(); }",
        "      if (refusal.objectId.length < 0) await auditStewardTransferRefusal(refusal, error);\n      throw error;\n    } finally { client.release(); }")],
@@ -316,7 +322,7 @@ CONTROLS = [
     ('T11', 'C.6', "the project route's query and body refusals are answered but never recorded",
      [(PROJECT_ROUTES, "    await recordStewardTransferRefusal({\n      objectType: 'project',",
        "    if (req.params.id.length < 0) await recordStewardTransferRefusal({\n      objectType: 'project',")],
-     {O_AUDIT_PROJECT}),
+     {O_AUDIT_PROJECT, O_AUDIT_OWNER}),
     # ── C.8: the manager lens ──
     ('L1', 'C.8', 'the lens reads raw steward rows, not the live fragment: an inert row gives the arm',
      [(STEWARDS, "         FROM (${liveStewardRows({ group: null, account: '$1', roles: \"ARRAY['owner', 'manager']::text[]\" })}) live\n",

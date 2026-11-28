@@ -1,5 +1,7 @@
-import { describeBulkArchiveFailures, bulkArchiveOutcome, bulkArchiveReason, bulkArchiveOutcomeLabel, copyBulkArchiveOutcomes, type BulkArchiveOutcome } from '../utils/bulkArchiveFailure';
-import { activityApplies, useTaskActivity } from '../hooks/useTaskActivity';
+import { describeBulkArchiveFailures, bulkArchiveOutcome, bulkArchiveReason, bulkArchiveOutcomeLabel, copyBulkArchiveOutcomes, bulkArchiveRetryKey, bulkArchiveShouldRetry, bulkArchiveDriftLines, type BulkArchiveOutcome } from '../utils/bulkArchiveFailure';
+import { activityApplies } from '../hooks/useTaskActivity';
+import { useTaskAgentWrites } from '../hooks/useTaskAgentWrites';
+import { sessionActivityApplies, useTaskSessionActivity } from '../hooks/useTaskSessionActivity';
 import { authenticatedFetch } from '../utils/auth';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
@@ -127,14 +129,25 @@ const loadFiltersFromStorage = (urlTag?: string | null): TaskFilters => {
   try {
     const stored = localStorage.getItem(FILTERS_STORAGE_KEY);
     if (stored) {
-      // Assignee filters are stripped on READ as well as on write. The write
-      // side alone is not enough: entries left by an earlier build still carry
-      // them, and this key is shared across environments, so a stale mine/owner
-      // would apply to whoever signs in next — the unexplained empty board this
-      // is meant to prevent. Restoring them is never right; they are scoped to
-      // a session's identity, not to the board.
-      const { mine, owner, unassigned, ...persisted } = JSON.parse(stored) || {};
-      return { ...EMPTY_FILTERS, ...persisted };
+      // Card 20242a20: the Assignee choice ("Mine", a handle, "Unassigned")
+      // and "Without a usable Verifier" are kept in this browser exactly like
+      // Project and the search text. They are read back only in their own
+      // shapes, and as the one choice the bar offers (the three Assignee
+      // filters are mutually exclusive server-side). Whether a restored
+      // choice can still apply (a handle still in the directory, a "Mine"
+      // with a signed-in principal) is decided once identity has loaded: see
+      // the restored-Assignee effect in TasksPage.
+      const { mine, owner, unassigned, verifierUnusable, ...persisted } = JSON.parse(stored) || {};
+      const restoredMine = mine === true;
+      const restoredOwner = !restoredMine && typeof owner === 'string' && owner ? owner : null;
+      return {
+        ...EMPTY_FILTERS,
+        ...persisted,
+        mine: restoredMine,
+        owner: restoredOwner,
+        unassigned: !restoredMine && !restoredOwner && unassigned === true,
+        verifierUnusable: verifierUnusable === true,
+      };
     }
   } catch (error) {
     console.error('Failed to load filters from localStorage:', error);
@@ -267,14 +280,46 @@ export const TasksPage: React.FC = () => {
 
   // Identity/attribution (card 60558599). Both degrade to empty: the board
   // must render exactly as it did pre-identity when the substrate is absent.
-  const { byId: principalsById, principals } = usePrincipals();
-  const { me: myPrincipal } = useMyPrincipal();
+  const {
+    byId: principalsById, principals, loading: principalsLoading,
+    unavailable: principalsUnavailable, failed: principalsFailed,
+  } = usePrincipals();
+  const { me: myPrincipal, loading: myPrincipalLoading, failed: myPrincipalFailed } = useMyPrincipal();
   // Only humans and services can meaningfully be Assignees; per-spawn agent
   // principals are one-per-task and would swamp the picker.
   const ownerHandles = useMemo(
     () => principals.filter(p => p.kind !== 'agent').map(p => p.handle).sort(),
     [principals]
   );
+
+  // Card 20242a20: an Assignee choice restored from this browser's storage
+  // (never one a link states) is checked once, when identity has answered.
+  // A handle no longer in the directory falls back to "Any assignee"; a
+  // "Mine" with no signed-in principal falls back to off, since the bar then
+  // offers no "Mine" toggle to see or clear. A failed lookup decides nothing:
+  // the choice stays, visible in the filter count and cleared by Clear All.
+  const [restoredAssignee] = useState(() => {
+    if (parseFiltersFromParams(searchParams).hasAny || searchParams.get('tag')) return null;
+    const stored = loadFiltersFromStorage(null);
+    return stored.mine || stored.owner ? { mine: Boolean(stored.mine), owner: stored.owner ?? null } : null;
+  });
+  const restoredAssigneeChecked = useRef(false);
+  useEffect(() => {
+    if (!restoredAssignee || restoredAssigneeChecked.current) return;
+    const { owner, mine } = restoredAssignee;
+    if (owner !== null) {
+      if (principalsLoading !== false || principalsFailed) return;
+      restoredAssigneeChecked.current = true;
+      if (principalsUnavailable || !ownerHandles.includes(owner)) {
+        setFilters(prev => (prev.owner === owner ? { ...prev, owner: null } : prev));
+      }
+    } else if (mine) {
+      if (myPrincipalLoading !== false || myPrincipalFailed) return;
+      restoredAssigneeChecked.current = true;
+      if (!myPrincipal) setFilters(prev => (prev.mine ? { ...prev, mine: false } : prev));
+    }
+  }, [restoredAssignee, principalsLoading, principalsFailed, principalsUnavailable, ownerHandles,
+      myPrincipalLoading, myPrincipalFailed, myPrincipal]);
   const boardInnerRef = useRef<HTMLDivElement>(null);
   const scrollPositionRef = useRef<number>(0);
   const touchStartX = useRef<number>(0);
@@ -609,7 +654,7 @@ export const TasksPage: React.FC = () => {
     if (filters.projects.length && !filters.projects.includes(task.project ?? '')) return false;
     if (filters.phases.length && !filters.phases.includes((task.phaseId ?? 'null') as string)) return false;
     if (filters.statuses.length && !filters.statuses.includes(task.status as typeof filters.statuses[number])) return false;
-    if (filters.mine && task.ownerPrincipalId !== myPrincipal?.id) return false;
+    // "Mine" (E826) is decided by the server, not here: see applyTaskPatch.
     if (filters.owner) {
       const ownerPrincipal = principals.find(principal => principal.handle === filters.owner);
       if (!ownerPrincipal || task.ownerPrincipalId !== ownerPrincipal.id) return false;
@@ -619,7 +664,7 @@ export const TasksPage: React.FC = () => {
     // usable leaves, anything else stays until the next server read.
     if (filters.verifierUnusable && task.verifierUsability?.usable === true) return false;
     return true;
-  }, [filters, myPrincipal, principals]);
+  }, [filters, principals]);
 
   // Totals adjust ONLY with certain knowledge (review 3bb32ead B2): a
   // creation grows the scope total; a move between LOADED columns transfers
@@ -629,6 +674,15 @@ export const TasksPage: React.FC = () => {
   const applyTaskPatch = useCallback((task: Task, source: 'created' | 'updated') => {
     lastSyncRef.current = new Date().toISOString();
     const matches = matchesActiveFilters(task);
+    // E826: "Mine" is the server's My-work rule over the viewer's whole
+    // subtree (its Connectors and their Agents, in every role they hold), which
+    // one WS row cannot settle here. A row the viewer is plainly the Assignee of
+    // patches in place; any other row that passes the remaining filters goes to
+    // the bounded reconcile, which asks the server - never dropped, never guessed.
+    if (matches && filters.mine && (!myPrincipal || task.ownerPrincipalId !== myPrincipal.id)) {
+      scheduleBoardRefresh();
+      return;
+    }
     let outcome: 'patched' | 'reconcile' | 'ignored' = 'ignored';
     // The decision and the write both come from the write-through snapshot
     // ref: the outcome is knowable SYNCHRONOUSLY (an updater closure only
@@ -700,7 +754,7 @@ export const TasksPage: React.FC = () => {
     // Assigned inside patchFromSnapshot, invisible to TS flow analysis.
     if ((outcome as string) === 'reconcile') scheduleBoardRefresh();
     else if ((outcome as string) === 'patched') pulseTask(task.id);
-  }, [commitBoard, matchesActiveFilters, pulseTask, scheduleBoardRefresh]);
+  }, [commitBoard, matchesActiveFilters, pulseTask, scheduleBoardRefresh, filters.mine, myPrincipal]);
 
   const handleTaskCreated = useCallback((msg: { task: Task }) => {
     if (msg?.task?.id) applyTaskPatch(msg.task, 'created');
@@ -766,14 +820,13 @@ export const TasksPage: React.FC = () => {
 
   useEffect(() => {
     try {
-      // Assignee filters are deliberately NOT persisted. "Mine" and
-      // owner=<handle> are scoped to whoever is signed in, and this key is
-      // shared across environments — a restored Assignee filter could refer
-      // to a different identity, or a handle that does not exist here, and
-      // present as an unexplained empty board. Tags/projects/priorities are
-      // stable across identities, so they keep persisting.
-      const { mine: _mine, owner: _owner, unassigned: _unassigned, ...persistable } = filters;
-      localStorage.setItem(FILTERS_STORAGE_KEY, JSON.stringify(persistable));
+      // The whole filter state is kept, the Assignee and Verifier filters
+      // included (card 20242a20): one key, the same per-browser scope as
+      // Project and the search text. "Mine" means whoever is signed in; a
+      // restored handle that has left the directory falls back to "Any
+      // assignee" once the directory has loaded, so a stale choice never
+      // presents as an unexplained empty board.
+      localStorage.setItem(FILTERS_STORAGE_KEY, JSON.stringify(filters));
     } catch (error) {
       console.error('Failed to save filters to localStorage:', error);
     }
@@ -1284,7 +1337,7 @@ export const TasksPage: React.FC = () => {
     if (filters.priorities.length) parts.push(`priorities ${filters.priorities.join(', ')}`);
     if (filters.phases.length) parts.push(`${filters.phases.length} phase filter${filters.phases.length === 1 ? '' : 's'}`);
     if (filters.statuses.length) parts.push(`states ${filters.statuses.join(', ')}`);
-    if (filters.mine) parts.push('assigned to me');
+    if (filters.mine) parts.push('mine (you, your Connectors and Agents)');
     if (filters.owner) parts.push(`assignee ${filters.owner}`);
     if (filters.unassigned) parts.push('unassigned');
     if (filters.verifierUnusable) parts.push('without a usable Verifier');
@@ -1332,7 +1385,7 @@ export const TasksPage: React.FC = () => {
 
   // Batches above the server cap are the client's job; per-Task failures are
   // surfaced honestly (the old console-only catch retires).
-  const [archiveResults, setArchiveResults] = useState<{ sequence: number; scope: string; outcomes: BulkArchiveOutcome[] } | null>(null);
+  const [archiveResults, setArchiveResults] = useState<{ sequence: number; scope: string; outcomes: BulkArchiveOutcome[]; drift: string[] } | null>(null);
   const archiveResultSequence = useRef(0);
   const [archiveCopyStatus, setArchiveCopyStatus] = useState('');
   const copyArchiveResults = async () => {
@@ -1350,18 +1403,36 @@ export const TasksPage: React.FC = () => {
     const scope = bulkArchive;
     if (!scope || scope.generation !== boardScopeRef.current.generation || boardScopePending || boardError) return;
     const outcomes: BulkArchiveOutcome[] = [];
+    const drift: string[] = [];
     let archived = 0;
     const failures: Array<{ id: string; code: string; error?: string; errorId?: string }> = [];
     for (let index = 0; index < scope.ids.length; index += BULK_ARCHIVE_BATCH) {
       const batch = scope.ids.slice(index, index + BULK_ARCHIVE_BATCH);
       setBulkProgress(`Archiving ${Math.min(index + batch.length, scope.ids.length)} of ${scope.ids.length}…`);
       try {
-        const response = await authenticatedFetch(`${API_BASE_URL}/tasks/bulk-archive`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ taskIds: batch }),
-        });
-        const data = await response.json().catch(() => ({}));
+        // One key per batch, and one same-key retry when the call did not
+        // answer, failed on the server, or left a Task on a passing failure:
+        // the board then archives only the Tasks not yet archived.
+        const key = bulkArchiveRetryKey();
+        const send = async () => {
+          const reply = await authenticatedFetch(`${API_BASE_URL}/tasks/bulk-archive`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+            body: JSON.stringify({ taskIds: batch }),
+          });
+          return { response: reply, data: await reply.json().catch(() => ({})) };
+        };
+        let answer: { response: Response; data: any };
+        try {
+          answer = await send();
+          if (answer.response.status >= 500 || (answer.response.ok && answer.data.success && bulkArchiveShouldRetry(answer.data))) {
+            answer = await send();
+          }
+        } catch {
+          answer = await send();
+        }
+        const { response, data } = answer;
+        drift.push(...bulkArchiveDriftLines(data));
         if (!response.ok || !data.success) {
           batch.forEach(id => { const row = bulkArchiveOutcome(id, { code: data.code ?? 'REQUEST_FAILED', errorId: data.errorId }); outcomes.push(row); failures.push({ id, code: row.code, errorId: row.references[0] }); });
           continue;
@@ -1382,7 +1453,7 @@ export const TasksPage: React.FC = () => {
     setBulkProgress(null);
     setBulkArchive(null);
     setArchiveCopyStatus('');
-    setArchiveResults({ sequence: ++archiveResultSequence.current, scope: scope.scope, outcomes });
+    setArchiveResults({ sequence: ++archiveResultSequence.current, scope: scope.scope, outcomes, drift });
     if (archived > 0) success(`Archived ${archived} completed task${archived === 1 ? '' : 's'}`);
     if (failures.length > 0) {
       const codes = describeBulkArchiveFailures(failures);
@@ -1390,6 +1461,9 @@ export const TasksPage: React.FC = () => {
       const unknown = outcomes.filter(row => !row.confirmed).length;
       const counts = [denied ? `${denied} task${denied === 1 ? ' was' : 's were'} not archived` : '', unknown ? `${unknown} task outcome${unknown === 1 ? ' is' : 's are'} unconfirmed` : ''].filter(Boolean).join('; ');
       warning(`${counts} (${codes}). View archive results for details.`, 10000);
+    }
+    if (drift.length > 0) {
+      warning(`The read-back found ${drift.length} difference${drift.length === 1 ? '' : 's'} between the answer and the board. View archive results for details.`, 10000);
     }
     revealArchivedColumn();
     await refreshBoard();
@@ -1400,7 +1474,16 @@ export const TasksPage: React.FC = () => {
     ? (isMobile ? [mobileActiveTab] : visibleColumns).filter(column => !isColumnCollapsed(column))
       .flatMap(column => boardData[column].items).filter(activityApplies)
     : [];
-  const taskActivity = useTaskActivity(activityTasks, myPrincipal?.id ?? null);
+  // One agent-writes read for the board's visible In Progress cards (contract v2).
+  const agentWrites = useTaskAgentWrites(activityTasks.map(task => task.id), myPrincipal?.id ?? null);
+  // Telemetry design v3 section 4.3: one session-activity read for the board's
+  // visible In Progress, Review and Stuck cards (Review and Stuck show a line
+  // only while a linked session is still active).
+  const sessionActivityTasks = selectedView === 'board'
+    ? (isMobile ? [mobileActiveTab] : visibleColumns).filter(column => !isColumnCollapsed(column))
+      .flatMap(column => boardData[column].items).filter(sessionActivityApplies)
+    : [];
+  const sessionActivity = useTaskSessionActivity(sessionActivityTasks.map(task => task.id), myPrincipal?.id ?? null);
 
   if (initialLoading) {
     return (
@@ -1421,6 +1504,9 @@ export const TasksPage: React.FC = () => {
             <summary>View archive results ({archiveResults.outcomes.length} task{archiveResults.outcomes.length === 1 ? '' : 's'})</summary>
             <div className="archive-results-body">
             <p>{archiveResults.scope}</p>
+            {archiveResults.drift.length > 0 && (
+              <ul aria-label="Read-back differences">{archiveResults.drift.map(line => <li key={line}>{line}</li>)}</ul>
+            )}
             <Button onClick={copyArchiveResults}>Copy archive results</Button>
             <p role="status" aria-live="polite">{archiveCopyStatus}</p>
             <div className="archive-results-scroll" tabIndex={0}>
@@ -1682,6 +1768,10 @@ export const TasksPage: React.FC = () => {
               navigate(`/tasks/${taskId}`);
             }}
             onOpenReport={reportId => navigate(`/reports/${reportId}`)}
+            // E796: a Project or Phase tile opens its page; the directory this
+            // page already reads names a lane's Project when no Phase does.
+            projects={phaseCatalog.projects}
+            onOpenPath={path => navigate(path)}
           />
         ) : (
         <div
@@ -1697,7 +1787,8 @@ export const TasksPage: React.FC = () => {
                 status={column as any}
                 title={COLUMN_LABELS[column]}
                 tasks={boardData[column].items}
-                taskActivity={taskActivity}
+                agentWrites={agentWrites}
+                sessionActivity={sessionActivity}
                 total={boardData[column].total}
                 hasMore={boardData[column].hasMore}
                 loadingMore={boardData[column].loading}

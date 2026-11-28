@@ -28,11 +28,15 @@
  *    (`MCP_ACTION_ERROR_CODES`) derived from the error's CLASS and the board's
  *    HTTP status — never from its message.
  *  - `duration_ms` of the handler, and `observed_at`.
+ *  - `board_write` (migration 194, card 62fc7bef): one boolean, TRUE when
+ *    the tool is a change tool and the call made a real board write
+ *    (`mcpActionIsBoardWrite`). Rows written before 194 hold NULL.
  *
  * NOTHING ELSE. No argument value, no argument name, no free text, no error
  * message and no tool result is ever handed to the row builder — the builder
- * takes the target it is given and the code, and the INSERT names its eleven
- * columns. That is why no redaction is needed: there is nothing to redact.
+ * takes the target it is given, the code and the write flag, and the INSERT
+ * names its twelve columns. That is why no redaction is needed: there is
+ * nothing to redact.
  *
  * ── NEVER IN THE TOOL'S WAY ──
  *
@@ -131,6 +135,9 @@ export const MCP_ACTION_TARGET_ARGUMENTS: Readonly<Record<string, ReadonlyArray<
     relayhall_task_finish: [['task', 'task']],
     relayhall_task_reference_list: [['task', 'task']],
     relayhall_task_reference_create: [['task', 'task']],
+    relayhall_task_report_link: [['task', 'task']],
+    relayhall_task_report_unlink: [['task', 'task']],
+    relayhall_task_report_links_list: [['task', 'task']],
     relayhall_task_success_criteria_set: [['task', 'task']],
     relayhall_task_arm: [['task', 'task']],
     relayhall_task_park: [['task', 'task']],
@@ -158,6 +165,7 @@ export const MCP_ACTION_TARGET_ARGUMENTS: Readonly<Record<string, ReadonlyArray<
     // Project (a Phase is created under its Project; a Resource is read or
     // written on its Project, and the Resource id itself is not recorded)
     relayhall_phase_create: [['projectId', 'project']],
+    relayhall_phase_reorder: [['projectId', 'project']],
     relayhall_project_get: [['projectId', 'project']],
     relayhall_project_update: [['projectId', 'project']],
     relayhall_project_archive: [['projectId', 'project']],
@@ -174,6 +182,43 @@ export const MCP_ACTION_TARGET_ARGUMENTS: Readonly<Record<string, ReadonlyArray<
     // Skill
     relayhall_skill_get: [['skillId', 'skill']],
   });
+
+/**
+ * THE HOUSEKEEPING EXCLUSION (card 62fc7bef, task-activity contract v2 §3.1):
+ * change tools with a Task target whose writes are housekeeping, not work on
+ * the Task. Their rows still record `board_write` as measured; the agent-writes
+ * read (`TaskAgentWritesService`) leaves them out BY NAME at read time, so
+ * this list can change without rewriting a row.
+ */
+export const TASK_AGENT_WRITE_EXCLUDED_TOOLS: ReadonlyArray<string> = Object.freeze([
+  'relayhall_task_archive',
+  'relayhall_task_restore',
+  'relayhall_task_account_owner_change',
+  'relayhall_task_dependency_add',
+  'relayhall_task_dependency_remove',
+]);
+
+/**
+ * THE NO-CHANGE ANSWERS (card 62fc7bef, round 1 B1): body fields a board
+ * route already returns, on a 2xx, to say that it changed nothing. An answer
+ * carrying one is not a board write (`mcp/rest.answerChangedNothing`, which
+ * also treats the retry middleware's `Retry-Replayed: true` as no write).
+ * Each entry is a field path and the exact value that means "no change":
+ *
+ *  - `dryRun: true` — the reviewer run answers its own dry run so;
+ *  - `alreadyLinked: true` — POST /tasks/:id/report-links on a live link;
+ *  - `claim.outcome: 'already_assignee'` — the current Assignee claiming again;
+ *  - `recovery.outcome: 'replayed'` — a recovery that was already applied.
+ *
+ * Only signals routes already give are listed; a route that answers a no-op
+ * 2xx without one is a leftover for its own card, never a guess here.
+ */
+export const BOARD_NO_CHANGE_ANSWERS: ReadonlyArray<readonly [ReadonlyArray<string>, unknown]> = Object.freeze([
+  [['dryRun'], true],
+  [['alreadyLinked'], true],
+  [['claim', 'outcome'], 'already_assignee'],
+  [['recovery', 'outcome'], 'replayed'],
+] as const);
 
 /** A complete UUID, any version, either case — the shape `target_id UUID` stores. */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -218,7 +263,7 @@ export function mcpActionErrorCode(error: unknown): McpActionErrorCode {
   return 'rejected';
 }
 
-/** The row as it is inserted — eleven columns, each named. */
+/** The row as it is inserted — twelve columns, each named. */
 export interface McpActionRow {
   session_ref: string;
   connector_id: string;
@@ -231,6 +276,8 @@ export interface McpActionRow {
   error_code: McpActionErrorCode | null;
   duration_ms: number;
   observed_at: Date;
+  /** Migration 194: the call is a change tool that made a real board write. */
+  board_write: boolean;
 }
 
 export interface McpActionRowInput {
@@ -244,6 +291,8 @@ export interface McpActionRowInput {
   errorCode: McpActionErrorCode | null;
   durationMs: number;
   observedAt: Date;
+  /** Whether the call wrote to the board (`mcpActionIsBoardWrite`); absent means it did not. */
+  boardWrite?: boolean;
 }
 
 /** The registry's tool names — read lazily, so importing this module does not load the router. */
@@ -255,6 +304,35 @@ function registryToolNames(): ReadonlySet<string> {
     registeredNames = new Set(MCP_TOOLS.map((tool) => tool.name));
   }
   return registeredNames;
+}
+
+/** The registry's change tools (`toolEffect(tool) === 'change'`) — read lazily, like the names. */
+let changeToolNames: ReadonlySet<string> | null = null;
+function registryChangeTools(): ReadonlySet<string> {
+  if (!changeToolNames) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { MCP_TOOLS, toolEffect } = require('../mcp/registry') as {
+      MCP_TOOLS: Array<{ name: string; plane: 'bootstrap' | 'introspection' | 'work'; readOnly?: true }>;
+      toolEffect: (tool: { plane: 'bootstrap' | 'introspection' | 'work'; readOnly?: true }) => string;
+    };
+    changeToolNames = new Set(MCP_TOOLS.filter((tool) => toolEffect(tool) === 'change').map((tool) => tool.name));
+  }
+  return changeToolNames;
+}
+
+/**
+ * Did this call write to the board (card 62fc7bef, contract v2 §3.5)? Only
+ * when its tool is a change tool — the class `toolEffect` already pins to
+ * every handler — AND `callBoard` counted at least one 2xx non-GET board
+ * request that was not a dry run. A read, the bootstrap verb, a dry run and a
+ * refused write are all FALSE.
+ */
+export function mcpActionIsBoardWrite(
+  toolName: string,
+  boardWrites: number,
+  changeTools: ReadonlySet<string> = registryChangeTools(),
+): boolean {
+  return changeTools.has(toolName) && Number.isFinite(boardWrites) && boardWrites > 0;
 }
 
 /**
@@ -284,6 +362,7 @@ export function buildMcpActionRow(
     error_code: input.errorCode,
     duration_ms: Math.min(Math.max(duration, 0), MCP_ACTION_MAX_DURATION_MS),
     observed_at: input.observedAt,
+    board_write: input.boardWrite === true,
   };
 }
 
@@ -294,8 +373,8 @@ export const MCP_ACTION_LOG_WRITE_TIMEOUT_MS = 2_000;
 
 export const MCP_ACTION_LOG_INSERT_SQL = `INSERT INTO mcp_action_log
   (session_ref, connector_id, account_id, agent_id, tool_name, target_type, target_id,
-   outcome, error_code, duration_ms, observed_at)
-  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`;
+   outcome, error_code, duration_ms, observed_at, board_write)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`;
 
 interface Insertable {
   query(config: { text: string; values: unknown[]; query_timeout?: number }): Promise<unknown>;
@@ -329,6 +408,7 @@ export class McpActionLog {
         values: [
           row.session_ref, row.connector_id, row.account_id, row.agent_id, row.tool_name,
           row.target_type, row.target_id, row.outcome, row.error_code, row.duration_ms, row.observed_at,
+          row.board_write,
         ],
         query_timeout: MCP_ACTION_LOG_WRITE_TIMEOUT_MS,
       });

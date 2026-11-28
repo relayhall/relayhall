@@ -183,10 +183,13 @@ CONTROLS = [
      "DROP TRIGGER IF EXISTS trg_tasks_unassignable_group_principal ON tasks;\nCREATE TRIGGER trg_tasks_unassignable_group_principal\n",
      "DROP TRIGGER IF EXISTS trg_tasks_unassignable_group_principal ON tasks;\nDROP TRIGGER IF EXISTS trg_tasks_a_unassignable_group_principal ON tasks;\nCREATE TRIGGER trg_tasks_a_unassignable_group_principal\n",
      {ORDER}, 'DROP TRIGGER IF EXISTS trg_tasks_a_unassignable_group_principal ON tasks'),
+    # T14 also reddens LINK since migration 199 (F8, card 86508d90): 199 attaches this same backstop to
+    # identity_links (trg_identity_links_revoked_by_not_group), a table with no updated_at, so the written
+    # NEW.updated_at fails the admitted person row there too. REASONS pins that it fails for that reason.
     ('T14', 'the backstop WRITES (assigns NEW) instead of only reading it', MIGRATION,
      "  candidate jsonb := to_jsonb(NEW);\n  column_name text;\n  referenced uuid;\nBEGIN\n",
      "  candidate jsonb := to_jsonb(NEW);\n  column_name text;\n  referenced uuid;\nBEGIN\n  NEW.updated_at := NEW.updated_at;\n",
-     {NO_WRITE}, None),
+     {NO_WRITE, LINK}, None),
     # ── migration 146: the two CHECKs, the backfill and its checks ──
     ('T15', 'principals_group_handle is dropped: the group: prefix is no longer reserved', MIGRATION,
      "ALTER TABLE principals ADD CONSTRAINT principals_group_handle\n  CHECK ((kind = 'group') = (handle LIKE 'group:%'));\n",
@@ -217,12 +220,12 @@ CONTROLS = [
      "      if (changed.name !== undefined && sets.length < 0) {\n        // AZ-A12 clause 2 (R69)",
      {RENAME}, None),
     ('W4', 'create maps every duplicate key to GROUP_NAME_EXISTS again', GROUPS,
-     "      await client.query('ROLLBACK');\n      if (isUniqueViolationOn(e, 'ux_groups_name_ci')) {",
-     "      await client.query('ROLLBACK');\n      if (e instanceof Error && e.message.includes('duplicate key')) {",
+     "      if (!within) await client.query('ROLLBACK');\n      if (isUniqueViolationOn(e, 'ux_groups_name_ci')) {",
+     "      if (!within) await client.query('ROLLBACK');\n      if (e instanceof Error && e.message.includes('duplicate key')) {",
      {MOCK_DUPLICATE}, None),
     ('W5', 'create matches the wrong index name, so a real name collision escapes as a 500', GROUPS,
-     "      await client.query('ROLLBACK');\n      if (isUniqueViolationOn(e, 'ux_groups_name_ci')) {",
-     "      await client.query('ROLLBACK');\n      if (isUniqueViolationOn(e, 'ux_groups_name_cx')) {",
+     "      if (!within) await client.query('ROLLBACK');\n      if (isUniqueViolationOn(e, 'ux_groups_name_ci')) {",
+     "      if (!within) await client.query('ROLLBACK');\n      if (isUniqueViolationOn(e, 'ux_groups_name_cx')) {",
      {NAME, MOCK_DUPLICATE}, None),
     ('W6', 'the Group read model stops carrying ownershipStatus', GROUPS,
      "    ownershipStatus: (row.ownership_status as GroupOwnershipStatus | null | undefined) ?? null,",
@@ -259,8 +262,10 @@ CONTROLS = [
      "      // AZ-A12 clause 3(a): the handle path refuses a Group principal too.\n      if (principal && principal.kind === 'group') {\n        res.status(401).json({ error: 'Unauthorized', message: 'Invalid token' });\n        return;\n      }",
      "      // AZ-A12 clause 3(a): the handle path refuses a Group principal too.\n      if (principal && principal.kind === 'group') {\n        void res;\n      }",
      {JWT_HANDLE}, None),
-    ('S11', 'the directory lists Group principals by default (listPrincipals loses its exclusion)', PRINCIPALS,
-     "      conditions.push(EXCLUDE_GROUP_PRINCIPALS);", "      void EXCLUDE_GROUP_PRINCIPALS;", {LIST, MCP}, None),
+    # The exclusion lives in directoryConditions since card 419b1909, the one filter the
+    # unpaged list, the page and its count share; the anchor moved with it.
+    ('S11', 'the directory lists Group principals by default (directoryConditions loses its exclusion)', PRINCIPALS,
+     "    conditions.push(EXCLUDE_GROUP_PRINCIPALS);", "    void EXCLUDE_GROUP_PRINCIPALS;", {LIST, MCP}, None),
     ('S12', 'a new kind comparison lands without a classification', PROFILES,
      "        throw err(422, 'GROUP_PRINCIPAL_NOT_A_GRANTEE', GROUP_ASSIGNEE_MESSAGE, 'assigneeId');\n      }\n",
      "        throw err(422, 'GROUP_PRINCIPAL_NOT_A_GRANTEE', GROUP_ASSIGNEE_MESSAGE, 'assigneeId');\n      }\n      if (row.kind !== 'agent') void row;\n",
@@ -291,8 +296,8 @@ CONTROLS = [
      {PRECEDENCE}, None),
     # ── drill 12: the ownership-status act ──
     ('E1', 'the step-up is never consumed', GROUPS,
-     "        const evidence = await stepUpService.consume(client, {\n          token: stepUp.token,\n          principalId: stepUp.principalId,\n          action: GROUP_OWNERSHIP_STATUS_ACT,\n          targetId: groupId,\n        });",
-     "        const evidence = { tokenId: `${stepUp.token.length}`, method: 'none' };\n        void stepUpService;",
+     "        const evidence = within ? await decisionEvidenceToken(client, within.evidence) : await stepUpService.consume(client, {\n          token: stepUp.token,\n          principalId: stepUp.principalId,\n          action: GROUP_OWNERSHIP_STATUS_ACT,\n          targetId: groupId,\n        });",
+     "        const evidence = { tokenId: `${stepUp.token.length}`, method: 'none' };\n        void stepUpService; void decisionEvidenceToken;",
      {STEP_UP, DISABLE, ENABLE, UPPER, REG_CANON}, None),
     ('E2', 'the login-session test is skipped: a bearer holding root performs the act', GROUP_ROUTES,
      "    const session = classifyLoginSession(req.authMethod, \"Enabling or disabling a Group's ownership\");\n    if (!session.ok) {",

@@ -218,3 +218,236 @@ describe('PhasesPage', () => {
     expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
   });
 });
+
+// Card c3853d59 (owner ruling E832): reorder by drag and by keyboard.
+describe('PhasesPage reorder', () => {
+  const THREE = [
+    { ...PHASES[0], position: 0 },
+    { ...PHASES[1], position: 1 },
+    { id: 'ph-3', projectId: 'p1', name: 'Release', goal: null, status: 'todo', position: 2, revision: 'rev-3',
+      createdAt: '2026-08-03T00:00:00Z', updatedAt: '2026-08-03T00:00:00Z' },
+  ];
+  type Call = { url: string; init?: RequestInit };
+
+  function reorderFetch(canReorder: boolean, answer: (order: string[]) => Response | Promise<Response>) {
+    const calls: Call[] = [];
+    mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      const path = String(url);
+      calls.push({ url: path, init });
+      if (path.endsWith('/projects/p1/phases/reorder')) {
+        return answer(JSON.parse(String(init?.body)).order);
+      }
+      if (path.includes('/projects/p1/phases')) return jsonResponse({ success: true, phases: THREE, viewer: { canReorder } });
+      if (path.endsWith('/projects/p1')) return jsonResponse({ success: true, project: { id: 'p1', name: 'Fixture' } });
+      throw new Error(`unexpected fetch: ${path}`);
+    });
+    return calls;
+  }
+
+  const ok = (order: string[]) => jsonResponse({
+    success: true, projectId: 'p1', order, moved: order,
+    phases: order.map((phaseId, index) => ({ ...THREE.find(phase => phase.id === phaseId)!, position: index })),
+  });
+  const rowNames = () => Array.from(document.querySelectorAll('li[data-phase-id]'))
+    .map(row => row.getAttribute('data-phase-id'));
+
+  test('no reorder control is rendered when the server hint says no', async () => {
+    reorderFetch(false, ok);
+    renderPage();
+    await screen.findByText('Release');
+    expect(screen.queryByRole('button', { name: /Move .* up/ })).toBeNull();
+    expect(screen.queryByTestId('phases-drag-ph-1')).toBeNull();
+  });
+
+  test('the hint is absent on an older answer and nothing is offered', async () => {
+    routeFetch();
+    renderPage();
+    await screen.findByText('Substrate');
+    expect(screen.queryByRole('button', { name: /Move .* down/ })).toBeNull();
+  });
+
+  test('Move down sends the whole order with a retry key, updates at once and announces the new position', async () => {
+    const calls = reorderFetch(true, ok);
+    renderPage();
+    await screen.findByText('Release');
+    expect(screen.getByRole('button', { name: 'Move Substrate up' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Move Release down' })).toBeDisabled();
+    await userEvent.click(screen.getByRole('button', { name: 'Move Substrate down' }));
+    expect(rowNames()).toEqual(['ph-2', 'ph-1', 'ph-3']);
+    expect(screen.getByTestId('phases-reorder-status')).toHaveTextContent('Moved Substrate to position 2 of 3.');
+    const post = calls.find(call => call.url.endsWith('/phases/reorder'))!;
+    expect(post.init?.method).toBe('POST');
+    expect(JSON.parse(String(post.init?.body))).toEqual({ order: ['ph-2', 'ph-1', 'ph-3'] });
+    const key = (post.init?.headers as Record<string, string>)['Idempotency-Key'];
+    expect(key.length).toBeGreaterThanOrEqual(16);
+    expect(key.length).toBeLessThanOrEqual(128);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Move Substrate down' })).not.toBeDisabled());
+  });
+
+  test('a refusal rolls the optimistic order back, says why and announces the restore', async () => {
+    reorderFetch(true, () => jsonResponse({ success: false, code: 'PHASE_REORDER_FORBIDDEN', message: 'no' }, false, 403));
+    renderPage();
+    await screen.findByText('Release');
+    await userEvent.click(screen.getByRole('button', { name: 'Move Release up' }));
+    expect(await screen.findByText('You may not reorder the phases of this project.')).toBeInTheDocument();
+    await waitFor(() => expect(rowNames()).toEqual(['ph-1', 'ph-2', 'ph-3']));
+    expect(screen.getByTestId('phases-reorder-status')).toHaveTextContent('Could not move Release. The previous order is restored.');
+  });
+
+  test('a mismatch refusal rolls back and reloads the list', async () => {
+    const calls = reorderFetch(true, () => jsonResponse({ success: false, code: 'PHASE_ORDER_MISMATCH', message: 'set' }, false, 409));
+    renderPage();
+    await screen.findByText('Release');
+    const listReads = () => calls.filter(call => call.url.includes('/projects/p1/phases') && !call.url.endsWith('/reorder')).length;
+    const before = listReads();
+    await userEvent.click(screen.getByRole('button', { name: 'Move Substrate down' }));
+    expect(await screen.findByText(/changed since this page loaded/)).toBeInTheDocument();
+    await waitFor(() => expect(listReads()).toBeGreaterThan(before));
+    expect(rowNames()).toEqual(['ph-1', 'ph-2', 'ph-3']);
+  });
+
+  test('dragging a row by its handle onto another row sends that order', async () => {
+    const calls = reorderFetch(true, ok);
+    renderPage();
+    await screen.findByText('Release');
+    const handle = screen.getByTestId('phases-drag-ph-3');
+    const target = document.querySelector('li[data-phase-id="ph-1"]')!;
+    const dataTransfer = { setData: vi.fn(), effectAllowed: '', dropEffect: '' };
+    fireEvent.dragStart(handle, { dataTransfer });
+    fireEvent.dragOver(target, { dataTransfer });
+    expect(target.className).toContain('phases-row-drop-target');
+    fireEvent.drop(target, { dataTransfer });
+    await waitFor(() => expect(calls.some(call => call.url.endsWith('/phases/reorder'))).toBe(true));
+    const post = calls.find(call => call.url.endsWith('/phases/reorder'))!;
+    expect(JSON.parse(String(post.init?.body))).toEqual({ order: ['ph-3', 'ph-1', 'ph-2'] });
+    expect(rowNames()).toEqual(['ph-3', 'ph-1', 'ph-2']);
+    expect(screen.getByTestId('phases-reorder-status')).toHaveTextContent('Moved Release to position 1 of 3.');
+  });
+
+  // Review B1: the move buttons are disabled while the request runs, so focus
+  // must land on the moved Phase's control AFTER it settles, or a keyboard
+  // user is dropped to the top of the page after every step.
+  const button = (name: string) => screen.getByRole('button', { name });
+  // Browsers run the focus fixup rule when the focused control becomes
+  // disabled: focus drops to <body> (what the review measured in Chrome).
+  // jsdom keeps focus on a disabled button (and its blur() refuses a disabled
+  // element), so this block emulates the rule through jsdom's own removal
+  // fixup: focus a throwaway control and remove it, leaving focus on body.
+  // Without it a test could not tell a restored focus from one never lost.
+  let focusFixup: MutationObserver | null = null;
+  beforeEach(() => {
+    focusFixup = new MutationObserver(() => {
+      const active = document.activeElement as HTMLButtonElement | null;
+      if (!active || active === document.body || !active.disabled) return;
+      const sink = document.createElement('button');
+      document.body.appendChild(sink);
+      sink.focus();
+      sink.remove();
+    });
+    focusFixup.observe(document.body, { attributes: true, attributeFilter: ['disabled'], subtree: true });
+  });
+  afterEach(() => { focusFixup?.disconnect(); focusFixup = null; });
+
+  test('after Move down by keyboard, focus is back on the same control and a second Enter moves again', async () => {
+    let release: () => void = () => undefined;
+    let held: Promise<void> = new Promise<void>(resolve => { release = resolve; });
+    const calls = reorderFetch(true, async order => { await held; return ok(order); });
+    renderPage();
+    await screen.findByText('Release');
+    button('Move Substrate down').focus();
+    await userEvent.keyboard('{Enter}');
+    // In flight: every move button is disabled and focus has fallen to body.
+    await waitFor(() => expect(button('Move Substrate down')).toBeDisabled());
+    await waitFor(() => expect(document.activeElement).toBe(document.body));
+    held = Promise.resolve();
+    await act(async () => { release(); });
+    await waitFor(() => expect(document.activeElement).toBe(button('Move Substrate down')));
+    expect(button('Move Substrate down')).not.toBeDisabled();
+    expect(rowNames()).toEqual(['ph-2', 'ph-1', 'ph-3']);
+    // The second Enter acts on the focused control: Substrate reaches the
+    // last position, where Move down is disabled, so Move up takes focus.
+    await userEvent.keyboard('{Enter}');
+    await waitFor(() => expect(rowNames()).toEqual(['ph-2', 'ph-3', 'ph-1']));
+    await waitFor(() => expect(document.activeElement).toBe(button('Move Substrate up')));
+    expect(button('Move Substrate down')).toBeDisabled();
+    expect(calls.filter(call => call.url.endsWith('/phases/reorder'))).toHaveLength(2);
+  });
+
+  test('a move to the first position puts focus on the other direction\'s button', async () => {
+    reorderFetch(true, ok);
+    renderPage();
+    await screen.findByText('Release');
+    button('Move Falsification gate up').focus();
+    await userEvent.keyboard('{Enter}');
+    await waitFor(() => expect(rowNames()).toEqual(['ph-2', 'ph-1', 'ph-3']));
+    await waitFor(() => expect(document.activeElement).toBe(button('Move Falsification gate down')));
+    expect(button('Move Falsification gate up')).toBeDisabled();
+  });
+
+  test('a held Connector (423) rolls the order back without a reload and focus returns to the control pressed', async () => {
+    // The answer is held back so the in-flight state is observable: the
+    // buttons are disabled and (as in a browser) focus has left them.
+    let release: () => void = () => undefined;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const calls = reorderFetch(true, async () => {
+      await held;
+      return jsonResponse({ success: false, code: 'USAGE_HOLD', message: 'This connector is on hold.' }, false, 423);
+    });
+    renderPage();
+    await screen.findByText('Release');
+    const listReads = () => calls.filter(call => call.url.includes('/projects/p1/phases') && !call.url.endsWith('/reorder')).length;
+    const before = listReads();
+    button('Move Release up').focus();
+    await userEvent.keyboard('{Enter}');
+    await waitFor(() => expect(button('Move Release down')).toBeDisabled());
+    await waitFor(() => expect(document.activeElement).toBe(document.body));
+    await act(async () => { release(); });
+    expect(await screen.findByText('This connector is on hold.')).toBeInTheDocument();
+    await waitFor(() => expect(rowNames()).toEqual(['ph-1', 'ph-2', 'ph-3']));
+    expect(listReads()).toBe(before);
+    expect(screen.getByTestId('phases-reorder-status')).toHaveTextContent('Could not move Release. The previous order is restored.');
+    await waitFor(() => expect(document.activeElement).toBe(button('Move Release up')));
+    expect(button('Move Release up')).not.toBeDisabled();
+  });
+
+  test('a refusal that reloads the list restores focus after the reload, on the Phase link when the controls are withdrawn', async () => {
+    let refused = false;
+    mockFetch.mockImplementation(async (url: string) => {
+      const path = String(url);
+      if (path.endsWith('/projects/p1/phases/reorder')) {
+        refused = true;
+        return jsonResponse({ success: false, code: 'PHASE_REORDER_FORBIDDEN', message: 'no' }, false, 403);
+      }
+      if (path.includes('/projects/p1/phases')) return jsonResponse({ success: true, phases: THREE, viewer: { canReorder: !refused } });
+      if (path.endsWith('/projects/p1')) return jsonResponse({ success: true, project: { id: 'p1', name: 'Fixture' } });
+      throw new Error(`unexpected fetch: ${path}`);
+    });
+    renderPage();
+    await screen.findByText('Release');
+    button('Move Substrate down').focus();
+    await userEvent.keyboard('{Enter}');
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Move Substrate down' })).toBeNull());
+    expect(rowNames()).toEqual(['ph-1', 'ph-2', 'ph-3']);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Substrate' })));
+  });
+
+  test('a mismatch refusal reloads and focus lands on the moved Phase\'s control after the reload', async () => {
+    reorderFetch(true, () => jsonResponse({ success: false, code: 'PHASE_ORDER_MISMATCH', message: 'set' }, false, 409));
+    renderPage();
+    await screen.findByText('Release');
+    button('Move Substrate down').focus();
+    await userEvent.keyboard('{Enter}');
+    expect(await screen.findByText(/changed since this page loaded/)).toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(button('Move Substrate down')));
+    expect(rowNames()).toEqual(['ph-1', 'ph-2', 'ph-3']);
+  });
+
+  test('while "Show archived" is on the reorder controls are withdrawn', async () => {
+    reorderFetch(true, ok);
+    renderPage();
+    await screen.findByText('Release');
+    expect(screen.getByRole('button', { name: 'Move Substrate down' })).toBeInTheDocument();
+    await userEvent.click(screen.getByLabelText('Show archived'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Move Substrate down' })).toBeNull());
+  });
+});

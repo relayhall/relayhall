@@ -18,7 +18,5 @@
  */
 export const JSON_BODY_TYPES = ['application/json', 'application/scim+json'] as const;
 
-/** The `express.json()` options the server and every drill mount with. */
-// Explicitly preserve Express's shipped100 KiB limit so Blueprint size
-// validation derives from the same options object passed to express.json.
-export const jsonBodyOptions = { type: [...JSON_BODY_TYPES], limit: 102400 };
+/** The `express.json()` options the server and every drill mount with (1 MiB for 256 KiB note writes, E499 (2)). */
+export const jsonBodyOptions = { type: [...JSON_BODY_TYPES], limit: 1048576 };

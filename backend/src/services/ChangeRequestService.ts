@@ -58,6 +58,25 @@
 // the object's state is re-read under its row lock and compared, field by
 // field, with what the request was filed against.
 //
+// WHAT S7 ADDS (section 11, T3 S7; card a09cc8e7): the Group-plane targets
+// group.member, group.steward, group.lifecycle, group.ownership_status and
+// profile.assignment, whose shapes, stale check and apply live in
+// GroupChangeTargets.ts. A Group owner or manager files within section 4.1 row
+// 3; a root session alone decides, but for a manager row, which root, an
+// administrator or a live Group owner decides (section 5.1 (4), gate (iii)).
+//
+// WHAT S8 ADDS (section 11, T3 S8; card 066b896c): the target plugin.capability,
+// whose shape, stale check and apply live in PluginChangeTargets.ts. Anyone files
+// it for its own Account, root and an administrator for any Account; root or an
+// administrator login session decides, the loaded manifest its only ceiling
+// (section 5.1 (5)).
+//
+// WHAT S6 ADDS (section 11, T2 S6; card 9ce0b0b0): how a change ENDS and who is
+// told. The date revert, the deletion of expired approval-made grant rows and
+// the task-bound class at a terminal live in ChangeRevertService (section 7.4);
+// a decision here dispatches `approval.decided` to the requester's own Account
+// after its COMMIT (section 9.5).
+//
 // STANDING TO ASK (section 4.1, slice S2: `requestStanding`). The tier is
 // computed live at filing from the existing evaluator, never stored:
 //   - a root session, or an administrator login session (CHANGE_REQUEST_ACT),
@@ -99,7 +118,9 @@
 // one); (2) the decider still an active, non-legacy Account acting as itself;
 // (3) never the requester's Account, the grantee or a member or steward of a
 // Group grantee, the target principal, or a principal the approved change
-// names (section 5.5, every case over the decider's subtree); (4) the first
+// names (section 5.5, every case over the decider's subtree), except that a
+// root or administrator session on a stored login session decides whatever
+// those cases and its decision is stamped a self-approval; (4) the first
 // standing arm that admits — root, an administrator login session (not for the
 // root-ceiling targets), the owner tier of section 5.2 read from the child
 // rows' stored owner values (`changeDeciderArm`, the ONE function the hub's
@@ -112,6 +133,8 @@ import { auditService, type AuditActor } from './AuditService';
 import { auditChainFor } from '../utils/auditChain';
 import { principalService } from './PrincipalService';
 import { authorizationRepository } from './AuthorizationRepository';
+import { accessExplorerService } from './AccessExplorerService';
+import { knowledgeSourceService } from './KnowledgeSourceService';
 import { authorizationService, type AuthorizationActor } from './AuthorizationService';
 import { requiredScopeFor, scopesSatisfy } from '../utils/scopeMap';
 import { liveStewardRows } from '../utils/liveStewardCondition';
@@ -121,7 +144,7 @@ import { agentMintService, AgentMintError } from './AgentMintService';
 import { delegationService } from './DelegationService';
 import { grantService, GrantError, GRANT_RESOURCE_TYPES, type GrantResourceType, type GrantVerb } from './GrantService';
 import {
-  ApprovalError, approvalService, credentialReach, type ApprovalRefusal, type ApprovalRecord, type IdentityReached,
+  ApprovalError, approvalDeepLinkPath, approvalService, credentialReach, type ApprovalRefusal, type ApprovalRecord, type IdentityReached,
 } from './ApprovalService';
 import { APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR, ROLE_ACT_ISSUER_ROLES, isStoredLoginSessionKind } from '../utils/administratorSession';
 import { scopesForRole } from '../utils/identityScopes';
@@ -135,10 +158,19 @@ import { authorityEditExecutor, AuthorityEditError, statesEqual } from './Author
 import { knowledgeSharedWriterService, resolveSharedWriterSource, SharedWriterError } from './KnowledgeSharedWriterService';
 import { lifecycleSelectionFor, lifecycleSelectionMisses } from './KnowledgeLifecycleExporter';
 import { assertDecisionEvidence, DecisionEvidenceError } from '../utils/decisionEvidence';
+import { notificationEndpointService } from './NotificationEndpointService';
+import {
+  EXPIRING_TARGETS, decidedLifetime, lifetimeOffer, parseChangeLifetime, roleRank, roleWidens, storedLifetime,
+  type ChangeLifetime, type LifetimeContext,
+} from './ChangeLifetime';
+import { logCaughtWarning } from '../utils/secretSafeLog';
 import {
   BUILT_TARGET_TYPES, CHANGE_TARGET_SLICE, MANAGER_TIER_TARGETS, MULTI_OBJECT_TARGETS, OUT_TARGET_TYPES, PERSON_OWNER_ONLY_TARGETS,
   PRINCIPAL_TARGETS, S4_TARGET_TYPES, STORED_SESSION_TARGETS, TWO_STEP_TARGETS, WARRANT_TARGETS,
-  changeDecidersRule, changeTargetAdmitsOwnerTier, changeTargetNeedsRootSession, isChangeTargetType, type ChangeTargetType,
+  changeDecidersRule, changeTargetAdmitsOwnerTier, changeTargetNeedsRootSession, changeTargetNeedsStoredSession,
+  collectSelfDecisionRefs, getChangeTargetDefinition, isChangeTargetType, selfDecisionModeAdmits, selfDecisionModeAllowsLiftHook,
+  TERMINATE_HOLDS_DECIDER, TERMINATE_HOLDS_DECIDER_MESSAGE,
+  type ChangeTargetDefinition, type ChangeTargetType,
 } from '../utils/changeTargets';
 import { principalRoleService, roleChangeProblem, assignableRole, RoleChangeError } from './PrincipalRoleService';
 import { AccountStatusError, accountStatusRefusal } from './PrincipalService';
@@ -147,10 +179,49 @@ import { accessVehicleService } from './AccessVehicleService';
 import { EDITABLE_FIELDS, transportMove } from './AuthorityEditExecutor';
 import { ELEVATED_ROLES, canAssignRole, validateNewHandle } from '../utils/credentialAuthority';
 import { S5_DECIDER_ACTION, S5_OBJECT_TYPE, S5_TARGET_TYPES } from '../utils/changeTargets';
+import { KNOWLEDGE_CONFIGURATION_TARGET, KNOWLEDGE_SOURCE_TARGET_TYPES } from '../utils/changeTargets';
+import { KNOWLEDGE_DOCUMENT_ERASE_TARGET_TYPES, KNOWLEDGE_NOTE_ERASE_TARGET_TYPES } from '../utils/changeTargets';
+import { D1_OPTION_A2_TARGET_TYPES, KNOWLEDGE_REPOSITORY_TARGET_TYPES, S1_KNOWLEDGE_REPOSITORY_TARGET_TYPES, S1_TRANCHE1_TARGET_TYPES, T2A_TASK_TARGET_TYPES, T2B_REGISTRY_TARGET_TYPES, T3A_IDENTITY_TARGET_TYPES, T3B_CONFIG_TARGET_TYPES, T3C_REST_TARGET_TYPES, T3D_E716_TARGET_TYPES, isKnowledgeRepositoryTarget } from '../utils/changeTargets';
+import './ServiceAndBlueprintChangeTargets';
+import './TaskChangeTargets';
+import './RegistryChangeTargets';
+import './IdentityAndConnectorChangeTargets';
+import './ConfigChangeTargets';
+import './RestChangeTargets';
+import './E716ChangeTargets';
+import './GatewayChangeTargets';
+// CodeMap v2 RM-1b (E961(b)): knowledge.repository_rebuild, an Agent's request for Rebuild now.
+import './KnowledgeRepositoryRebuildChangeTargets';
+import { REPOSITORY_REBUILD_TARGET } from './KnowledgeRepositoryRebuildChangeTargets';
+import {
+  NOTE_ERASE_TARGET, auditNoteEraseRequest, isErasureTarget, lockNoteEraseFiling, noteEraseBeforeForRequester, noteEraseOrderHolder, noteEraseView,
+} from './KnowledgeNoteEraseChangeTargets';
+import {
+  DOCUMENT_ERASE_TARGET, auditDocumentEraseRequest, documentEraseView, lockDocumentEraseFiling,
+} from './KnowledgeDocumentEraseChangeTargets';
+import { issueKnowledgeErasureApplyContext } from './KnowledgeErasureApplyContext';
+import {
+  REPOSITORY_ATTACH_TARGET, applyRepositoryTarget, auditAttachDenied, auditAttachRequest, repositoryDeciderArm,
+  repositorySelfDecisionLifted, repositoryStaleReason, resolveRepositoryFiling,
+} from './KnowledgeRepositoryChangeTargets';
+import {
+  KNOWLEDGE_NARROWABLE, KNOWLEDGE_REGISTER_TARGET, applyKnowledgeTarget, assertFingerprintConfirmed, isRegisterNotice,
+  knowledgeStaleReason, narrowKnowledge, registerNoticeKey, resolveCertificateFiling, resolveRegisterFiling,
+  applyConfigurationTarget, configurationStaleReason, resolveConfigurationFiling,
+} from './KnowledgeSourceChangeTargets';
 import { validateGoal } from './PhaseService';
+import { GROUP_ROW_TARGETS, S7_TARGET_TYPES, changeRemovesRow, isGroupPlaneTarget } from '../utils/changeTargets';
+import { applyGroupTarget, groupStaleReason, resolveGroupFiling, type GroupAct } from './GroupChangeTargets';
+import { applyPluginCapability, isPluginAdminChange, pluginStaleReason, resolvePluginFiling } from './PluginChangeTargets';
+import { groupStewardService } from './GroupStewardService';
 import { principalVerifierUsability } from './VerifierUsability';
 import type { CreationTransaction } from '../db/creationTransaction';
 import crypto from 'crypto';
+import { isAcceptedOperation } from '../utils/changeTargetOperations';
+
+// W95 census item 2 (a): every operation spelling each validator below accepts.
+export const KNOWLEDGE_COMPARTMENT_OPERATIONS = ['read', 'write'] as const;
+export const KNOWLEDGE_SHARED_WRITER_OPERATIONS = ['add', 'remove'] as const;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -159,6 +230,8 @@ export const CHANGE_DEFAULT_EXPIRY_MS = 14 * DAY_MS;
 export const CHANGE_MAX_EXPIRY_MS = 90 * DAY_MS;
 export const CHANGE_PENDING_TTL_MS = 7 * DAY_MS;
 export const CHANGE_COLLECT_TTL_MS = DAY_MS;
+/** The requester's endpoint notice for a decided change (section 9.5, slice S6). */
+export const CHANGE_DECIDED_NOTICE = 'approval.decided';
 export const CHANGE_REASON_MIN = 20;
 export const CHANGE_REASON_MAX = 2000;
 /** One quota across kinds (the AZ-A9 clause 11 counters). */
@@ -315,7 +388,96 @@ function asChangeRefusal(e: unknown, subject: Subject, section: string): unknown
 const EXECUTOR_REFUSALS: ReadonlySet<string> = new Set([
   'ResourceContractError', 'GroupOwnershipTransferError', 'CharterError', 'PhaseError', 'ReportAccountOwnershipError',
   'DefaultVerifierRefusal', 'NotFoundFault', 'ConflictFault', 'InvalidRequestFault', 'AssignmentAccessError', 'RequestFaultError',
+  // KA-2: the knowledge-source core functions' own named refusals.
+  'KnowledgeSourceRegistrationError', 'ServiceRegistryError',
+  // S7: the Group-plane acts' own named refusals.
+  'GroupError', 'AccessProfileError',
+  // T2a: the Task verification-mode and archive authority refusals.
+  'VerificationModeError', 'TaskArchiveAuthorityError',
+  // T2b: the Skill and forge-declaration contract refusals.
+  'SkillContractError', 'KnowledgeRepositoryError',
+  // T3b: the configuration target refusals.
+  'AppearanceServiceError', 'LiteLLMAdminError', 'NotificationEndpointError',
+  'DirectoryCarriageError', 'PluginSettingsError',
+  // T3c: the stream redaction, quarantine, group-owned project, and home-pointer refusals.
+  'TaskElementError', 'GroupOwnershipTransferError', 'HomeGroupError',
+  // T3d: the E716 target refusals.
+  'IdentityProviderError', 'SsoDiscoveryError',
 ]);
+
+/**
+ * ADMINISTRATOR SELF-APPROVAL (the administrator self-approval design section
+ * 3, which folds in the knowledge-source amendment's K-C14): a root or
+ * administrator session (roles admin and operator, the same predicate the
+ * decider arm reads) on a STORED login session (`session`, or the CLI act
+ * session born from her dashboard step-up) decides an item whatever the
+ * section 5.5 cases (a)-(d). They are LIFTED and returned, so the decide
+ * stamps its ledger `selfApproved` / `selfCases` and the hub shows the
+ * drawer line. Nothing else changes: the decider is still a live, parentless
+ * Account, the standing arm and the decider's ceiling still apply, one
+ * step-up is still spent, and the executor's own refusals (her own role
+ * among them) still hold. Every other viewer keeps every case: an ordinary
+ * Account, an owner-tier decider (a Project or Group owner, a manager) and
+ * the break-glass session, which is root but not a stored session. A
+ * knowledge-source item's fingerprint confirmation must still be TYPED when
+ * its filer's chain-root Account is the decider (enforced at the approve
+ * route and again at apply).
+ */
+/**
+ * SECTION 8.3 AT APPLY: an approval never does what its decider could not do
+ * directly. Run for every target the table holds, before any apply branch
+ * writes: the decider's tier (root; root or an administrator; the one Account
+ * of an `account` target), the standings its declared self-decision mode
+ * admits, and every scope the direct door asks of the decider.
+ */
+export async function assertRegisteredDeciderReach(
+  q: Queryable,
+  registered: ChangeTargetDefinition,
+  row: { id: unknown; target_type?: unknown },
+  input: { deciderStanding: ChangeDeciderStanding; deciderPrincipalId: string; deciderScopes?: string[] },
+): Promise<void> {
+  const targetType = registered.type;
+  const standing = input.deciderStanding;
+  const rule = changeDecidersRule(targetType);
+  if (registered.decider.tier === 'root' && standing !== 'root') {
+    throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
+      `a ${targetType} change is decided by a root session only`, 'decider', '5.1', rule);
+  }
+  if (registered.decider.tier === 'administrator' && standing !== 'root' && standing !== 'administrator') {
+    throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
+      `a ${targetType} change is decided by root or an administrator login session`, 'decider', '5.1', rule);
+  }
+  if (registered.decider.tier === 'account') {
+    const account = registered.deciderAccount ? await registered.deciderAccount(q, { id: String(row.id) }) : null;
+    if (standing !== 'owner' || !account || lower(account) !== lower(input.deciderPrincipalId)) {
+      throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
+        `a ${targetType} change is decided only by the Account it is about, on its own login session`, 'decider', '5.1', rule);
+    }
+  }
+  if (!selfDecisionModeAdmits(targetType, standing)) {
+    throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
+      `a ${targetType} change is decided by root or an administrator login session (its self-decision mode is ${registered.selfDecision.mode})`,
+      'decider', '5.1', rule);
+  }
+  if (registered.decider.requiredScopes && registered.decider.requiredScopes.length > 0 && standing !== 'root') {
+    const deciderScopes = input.deciderScopes ?? [];
+    for (const reqScope of registered.decider.requiredScopes) {
+      if (!scopesSatisfy(deciderScopes, reqScope as any)) {
+        throw refuse(403, 'DECIDER_CEILING_EXCEEDED',
+          `this session does not hold ${reqScope}: an approval never applies what its decider could not do directly`,
+          'decider', '5.1', "the approved change lies within the decider's own authority", { scope: reqScope });
+      }
+    }
+  }
+}
+
+function selfPreparedCases(viewer: ChangeDeciderViewer | null, cases: string[]): { cases: string[]; lifted: string[] } {
+  if (cases.length === 0) return { cases, lifted: [] };
+  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {
+    return { cases, lifted: [] };
+  }
+  return { cases: [], lifted: cases };
+}
 
 /** The report visibility labels every authenticated principal reads (AuthorizationService.visibleToAuthenticated). */
 const OPEN_REPORT_VISIBILITY: readonly string[] = ['shared', 'public', 'default'];
@@ -337,20 +499,23 @@ function objectExecutors() {
   /* eslint-enable @typescript-eslint/no-var-requires */
 }
 
-/**
- * The rank of a role on the scope ceiling it derives (section 5.4: an
- * identity.role change narrows to a LOWER role, never a higher one): the root
- * sentinel (admin, orchestrator) 4, an operator 3, a writer class 2, a reader
- * 1, anything else 0.
- */
-export function roleRank(role: string | null | undefined): number {
-  const normalized = String(role ?? '').trim().toLowerCase();
-  const scopes = scopesForRole(normalized) as string[];
-  if (scopes.includes('root')) return 4;
-  if (normalized === 'operator') return 3;
-  if (scopes.some((scope) => scope.endsWith(':write'))) return 2;
-  if (scopes.some((scope) => scope.endsWith(':read'))) return 1;
-  return 0;
+// The rank of a role (section 5.4) lives in ChangeLifetime beside the lifetime
+// rule that also reads it; re-exported here for its earlier readers.
+export { roleRank };
+
+/** A full UUID, or null. */
+function uuidOrNull(raw: unknown): string | null {
+  return typeof raw === 'string' && UUID_PATTERN.test(raw) ? raw.toLowerCase() : null;
+}
+
+/** What a lifetime is checked against: the target, its relation, its expiry and (identity.role) the roles before and after. */
+function lifetimeContextOf(targetType: string, before: Record<string, any>, requested: Record<string, any>,
+  related: { taskId: string | null; phaseId: string | null }): LifetimeContext {
+  return {
+    targetType, related,
+    expiresAt: typeof requested.expiresAt === 'string' ? requested.expiresAt : null,
+    roleBefore: before.role, roleAfter: requested.role, removesRow: changeRemovesRow(targetType, requested),
+  };
 }
 
 /** The warrant fields a warrant.create change carries (WarrantService.create's input). */
@@ -419,6 +584,11 @@ interface Filing {
   /** grant.rows only: the named objects the filer cannot read (absent or
    * unreadable, never told apart), kept OUT of the requester view. */
   unreadByFiler?: string[];
+  /** The knowledge-source targets only (KA-2): the decider drawer's display
+   * material, public material only, stored beside the spec and never applied. */
+  facts?: Record<string, unknown>;
+  /** KA-4 part C: a request for a new source, keyed by its reason once the reason is admitted. */
+  notice?: boolean;
 }
 
 /** What the filing pipeline resolved, before anything is written. */
@@ -434,7 +604,7 @@ interface EvaluatedFiling {
 }
 
 /** The standing callback a resolver calls once it has located the target's objects, before any held-row probe. */
-type StandingCheck = (located: { objects: Array<{ objectId: string; ownerIds: string[] }>; rules?: ProfileRule[]; operation?: string }) => Promise<FilingStanding>;
+type StandingCheck = (located: { objects: Array<{ objectId: string; ownerIds: string[] }>; rules?: ProfileRule[]; operation?: string; groupAct?: GroupAct }) => Promise<FilingStanding>;
 
 export interface ChangeFilingInput {
   requesterPrincipalId: string;
@@ -483,6 +653,7 @@ export interface ChangePreview {
     bound: Record<string, unknown>;
     deciders: Array<{ standing: string; rule: string }>;
     before: unknown;
+    lifetimes?: ReturnType<typeof lifetimeOffer>;
   }>;
   refused: Array<{ targetType: string; code: string; hint?: string }>;
 }
@@ -498,6 +669,10 @@ export interface ChangeDecideInput {
   denialReason?: unknown;
   /** Slice S5: the deciding session's own facts, which an object target's executor runs its direct predicate on. */
   deciderRequest?: ChangeDeciderRequest;
+  /** Slice S6 (section 5.4, Q11 (a)): the decider's lifetime choice; absent, the filed one stands. */
+  lifetime?: unknown;
+  /** KA-2 (the E597 amendment section 4.4.2): the decider's `{mode, value}` confirmation of a knowledge-source item's fingerprint. */
+  fingerprintConfirmation?: unknown;
 }
 
 /**
@@ -516,6 +691,8 @@ export interface ChangeDeciderRequest {
   scopes: string[];
   sessionId: string | null;
   credentialId: string | null;
+  /** The deployment identity that issues knowledge assertions (`iss`), derived by the decide route; a note erasure order carries it. */
+  assertionIssuer?: string;
 }
 
 /** The record fields of kind change (ApprovalService.mapApproval reads them). */
@@ -528,7 +705,9 @@ export interface ChangeFields {
   granteeHandle: string | null;
   /** UNTRUSTED requester text: render it only inside the untrusted-data fence. */
   reason: string;
-  spec: { type: string; before: Record<string, unknown>; requested: Record<string, unknown>; approved: Record<string, unknown> | null; diff: unknown };
+  spec: { type: string; before: Record<string, unknown>; requested: Record<string, unknown>; approved: Record<string, unknown> | null; diff: unknown;
+    /** KA-2: a knowledge-source item's display material (absent on every other target). */
+    facts?: Record<string, unknown> };
   requestedLifetime: Record<string, unknown> | null;
   revertAt: string | null;
   revertedAt: string | null;
@@ -557,6 +736,7 @@ export function mapChangeFields(row: any): ChangeFields {
     spec: {
       type: String(spec.type ?? row.target_type), before: spec.before ?? {}, requested: spec.requested ?? {},
       approved: spec.approved ?? null, diff: spec.diff ?? null,
+      ...(spec.facts && typeof spec.facts === 'object' ? { facts: spec.facts } : {}),
     },
     requestedLifetime: parseJson<Record<string, unknown> | null>(row.requested_lifetime, null),
     revertAt: iso(row.revert_at),
@@ -572,24 +752,90 @@ export function mapChangeFields(row: any): ChangeFields {
   };
 }
 
+/**
+ * KA-4 part C (owner ruling E634): what a requester reads of a fulfilled
+ * request for a new source: that it was fulfilled (its status and time),
+ * never the decider, the real approval id or the step-up evidence. The
+ * Service is added by the read route only when it is in the reader's own
+ * `GET /knowledge-sources` set (`fulfilledServiceFor`); by default it is
+ * withheld. Every other applied effect is returned as it is.
+ */
+export function appliedEffectForRequester(effect: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (effect && typeof effect === 'object' && Object.prototype.hasOwnProperty.call(effect, 'fulfilledBy')) return { fulfilledBy: {} };
+  return withoutRetainedShared(withoutSignedOrder(effect));
+}
+
+/**
+ * Note erase design section 4.2: whether the source kept any bytes as shared
+ * (`receipt.retainedShared`) is never disclosed to the requester. It is removed
+ * from EVERY target's applied effect here, so the requester's status read on
+ * REST and MCP, the /approvals requester view and the hub never return it; the
+ * stored row and the deciding side keep it.
+ */
+export function withoutRetainedShared(effect: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!effect || typeof effect !== 'object') return effect;
+  const receipt = (effect as Record<string, unknown>).receipt;
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) || !Object.prototype.hasOwnProperty.call(receipt, 'retainedShared')) return effect;
+  const rest: Record<string, unknown> = { ...(receipt as Record<string, unknown>) };
+  delete rest.retainedShared;
+  return { ...effect, receipt: rest };
+}
+
+/**
+ * DD-7 (document door section 10, MM-2 C.1's existence oracle): whether a
+ * document erasure kept the bytes because ANOTHER record references them is
+ * root's and an administrator session's order view only. Every other reader
+ * of a `knowledge.document_erase` record on /approvals (the list, the hub, the
+ * point read) — the deciding owner included — reads the receipt without
+ * `retainedShared`. Every other target is returned as it is.
+ */
+export function changeRecordForErasureViewer<T>(record: T, viewer: { isRoot: boolean; administratorOk: boolean }): T {
+  const change = (record as any)?.change;
+  if (!change || change.targetType !== DOCUMENT_ERASE_TARGET || viewer.isRoot || viewer.administratorOk) return record;
+  return { ...(record as any), change: { ...change, appliedEffect: withoutRetainedShared(change.appliedEffect ?? null) } } as T;
+}
+
+/**
+ * Note erase design section 4.3: a signed erasure order is an execution step,
+ * never part of a requester's read. It is removed from `order.signedOrder` of
+ * EVERY target's applied effect here, so the requester's status read on REST
+ * and MCP never returns it; only the session reads under /approvals return it,
+ * to the deciding side.
+ */
+export function withoutSignedOrder(effect: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!effect || typeof effect !== 'object') return effect;
+  const order = (effect as Record<string, unknown>).order;
+  if (!order || typeof order !== 'object' || Array.isArray(order) || !Object.prototype.hasOwnProperty.call(order, 'signedOrder')) return effect;
+  const rest: Record<string, unknown> = { ...(order as Record<string, unknown>) };
+  delete rest.signedOrder;
+  return { ...effect, order: rest };
+}
+
 /** The requester-plane view of a change: its lifecycle and what was applied — never the decider. */
 export function changeRequesterView(fields: ChangeFields): Record<string, unknown> {
   return {
     targetType: fields.targetType, targetId: fields.targetId, targetObjects: fields.targetObjects,
     granteeType: fields.granteeType, granteePrincipalId: fields.granteePrincipalId,
-    before: fields.spec.before, requested: fields.spec.requested, approved: fields.spec.approved,
+    // Note erase design section 2.1: an administrator filer never reads the note's owner, compartment or first commit.
+    before: noteEraseBeforeForRequester(fields.targetType, fields.spec.before),
+    requested: fields.spec.requested, approved: fields.spec.approved,
     // section 6: the requester's status read carries the FIELD diff only.
     diff: fields.spec.diff && typeof fields.spec.diff === 'object' && Array.isArray((fields.spec.diff as { fields?: unknown }).fields)
       ? { fields: (fields.spec.diff as { fields: unknown[] }).fields } : null,
     requestedLifetime: fields.requestedLifetime, revertAt: fields.revertAt, revertedAt: fields.revertedAt,
-    appliedAt: fields.appliedAt, applied: fields.appliedEffect,
+    appliedAt: fields.appliedAt, applied: appliedEffectForRequester(fields.appliedEffect),
     relatedTaskId: fields.relatedTaskId, relatedPhaseId: fields.relatedPhaseId,
+    ...(fields.targetType === NOTE_ERASE_TARGET ? { noteErase: noteEraseView(fields.appliedEffect as Record<string, any> | null) } : {}),
+    // DD-7 (document door section 10): the requester never reads whether the bytes were retained for another record.
+    ...(fields.targetType === DOCUMENT_ERASE_TARGET ? { documentErase: documentEraseView(fields.appliedEffect as Record<string, any> | null) } : {}),
   };
 }
 
 /** A field diff between two plain states, for the decision record (section 6). */
 function fieldDiff(before: Record<string, unknown>, after: Record<string, unknown>): Array<{ field: string; before: unknown; after: unknown }> {
-  const fields = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+  const fields = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .filter((field) => !['scopeSource', 'narrowedScopes', 'holdsNow', 'holdsWhenDerivationOn'].includes(field))
+    .sort();
   return fields.filter((field) => JSON.stringify(before[field] ?? null) !== JSON.stringify(after[field] ?? null))
     .map((field) => ({ field, before: before[field] ?? null, after: after[field] ?? null }));
 }
@@ -664,8 +910,13 @@ export function relationshipsOf(targetType: string, before: Record<string, any>,
       }
     }
   } else if (targetType === 'knowledge.shared_writer') {
+    const removes = changeRemovesRow(targetType, spec);
     edge({ type: 'principal', id: String(spec.accountId ?? grantee?.id ?? '') }, `shared-area:${spec.sourceId ?? ''}`, 'write',
-      Boolean(before.listed), true, 'writer-list');
+      Boolean(before.listed), !removes, 'writer-list');
+  } else if (targetType === 'plugin.capability' && !isPluginAdminChange(spec)) {
+    // section 6: plugin → Account → plugin (capability).
+    edge({ type: 'principal', id: String(spec.accountId ?? grantee?.id ?? '') }, `plugin:${spec.plugin ?? ''}`, String(spec.capability ?? ''),
+      Boolean(before.held), true, 'plugin-access');
   }
   // slice S4: roles, status, a new Account, a revoked credential, warrants.
   if (targetType === 'identity.role' && targetId) {
@@ -693,6 +944,25 @@ export function relationshipsOf(targetType: string, before: Record<string, any>,
     const has = targetType === 'warrant.revoke' ? false : targetType === 'warrant.resume' || targetType === 'warrant.create' ? true : live(before.status);
     edge({ type: 'principal', id: holderId }, object, 'mint under', had, has, 'warrant');
   }
+  // slice S7: membership, a Group role, a Group's life and ownership, a profile assignment (section 6).
+  if (isGroupPlaneTarget(targetType)) {
+    const group = { type: 'group', id: lower(targetId ?? '') };
+    const account = { type: 'principal', id: String(spec.accountPrincipalId ?? '') };
+    const removes = changeRemovesRow(targetType, spec);
+    if (targetType === 'group.member') {
+      edge(account, `group:${group.id}`, 'member', before.memberSource != null, !removes, 'membership');
+    } else if (targetType === 'group.steward') {
+      const role = String(spec.role ?? before.stewardRole ?? 'manager');
+      edge(account, `group:${group.id}`, role, before.stewardRole === role, !removes, 'role');
+    } else if (targetType === 'group.lifecycle') {
+      const id = spec.action === 'create' ? `new:${String(spec.name ?? '')}` : group.id;
+      edge({ type: 'group', id }, 'board', 'exists', spec.action !== 'create', spec.action !== 'delete', 'group.lifecycle');
+    } else if (targetType === 'group.ownership_status') {
+      edge(group, 'ownership tiers', 'confer', before.status === 'active', spec.enabled === true, 'ownership-status');
+    } else if (targetType === 'profile.assignment' && grantee) {
+      edge(grantee, `access-profile:${lower(targetId ?? '')}`, 'assigned', Boolean(before.assignmentId), !removes, 'assignment');
+    }
+  }
   // slice S5: ownership, Verifiers, roles, the Charter head and the arms access and visibility open or close.
   if ((S5_TARGET_TYPES as readonly string[]).includes(targetType) && targetId) {
     const object = `${S5_OBJECT_TYPE[targetType]}:${lower(targetId)}`;
@@ -710,6 +980,9 @@ export function relationshipsOf(targetType: string, before: Record<string, any>,
     } else if (targetType === 'task.roles') {
       if (spec.shepherdPrincipalId !== undefined) principalEdge('shepherdPrincipalId', 'Shepherd', 'role');
       if (spec.verifierPrincipalId !== undefined) principalEdge('verifierPrincipalId', 'Verifier', 'role');
+      if (spec.verificationNone !== undefined) {
+        edge({ type: 'task', id: lower(targetId) }, object, 'verification none', Boolean(before.verificationNone), Boolean(spec.verificationNone), 'verification-mode');
+      }
     } else if (targetType === 'charter.revision') {
       const had = before.contentHash ? String(before.contentHash) : null;
       if (had) edge({ type: 'project', id: lower(targetId) }, `charter:${had}`, 'approved Charter', true, false, 'charter');
@@ -720,6 +993,18 @@ export function relationshipsOf(targetType: string, before: Record<string, any>,
     } else if (targetType === 'report.visibility') {
       edge({ type: 'arm', id: 'authenticated' }, object, 'read', OPEN_REPORT_VISIBILITY.includes(String(before.visibility)),
         OPEN_REPORT_VISIBILITY.includes(String(spec.visibility)), 'visibility');
+    }
+  }
+  if (targetType === 'skill.owner' && targetId) {
+    const object = `skill:${lower(targetId)}`;
+    const ownerField = ['owner', 'PrincipalId'].join('');
+    const had = before[ownerField] ? String(before[ownerField]) : null;
+    const has = spec[ownerField] === undefined ? had : spec[ownerField] ? String(spec[ownerField]) : null;
+    if (had && had === has) {
+      edge({ type: 'principal', id: had }, object, 'owner', true, true, 'ownership');
+    } else {
+      if (had) edge({ type: 'principal', id: had }, object, 'owner', true, false, 'ownership');
+      if (has) edge({ type: 'principal', id: has }, object, 'owner', false, true, 'ownership');
     }
   }
   if (reach && (targetType === 'credential.scopes' || targetType === 'credential.issue')) {
@@ -816,7 +1101,7 @@ export async function changeReach(q: Queryable, targetType: string, before: Reco
   if (typeof connectorId !== 'string' || !UUID_PATTERN.test(connectorId)) return null;
   const scopes = (value: unknown): string[] => (Array.isArray(value) ? value.map(String) : []);
   const reach = await credentialReach(connectorId, [targetType === 'credential.scopes' ? scopes(before.scopes) : [], scopes(spec.scopes)],
-    { queryable: q, identities: targetType === 'credential.scopes' });
+    { queryable: q, identities: targetType === 'credential.scopes', evaluateAs: 'hypothetical' });
   return { connectorId: lower(connectorId), effectiveBefore: reach.effective[0], effectiveAfter: reach.effective[1], identitiesReached: reach.identitiesReached };
 }
 
@@ -841,7 +1126,12 @@ export function changeRecordForRequester<T extends { decidedByPrincipalId?: stri
     change: {
       ...record.change,
       deciderStanding: null,
-      spec: { ...record.change.spec, diff: diff && Array.isArray(diff.fields) ? { fields: diff.fields } : null },
+      appliedEffect: appliedEffectForRequester(record.change.appliedEffect),
+      spec: {
+        ...record.change.spec,
+        before: noteEraseBeforeForRequester(record.change.targetType, record.change.spec.before),
+        diff: diff && Array.isArray(diff.fields) ? { fields: diff.fields } : null,
+      },
     },
   };
 }
@@ -850,10 +1140,13 @@ export function changeRecordForRequester<T extends { decidedByPrincipalId?: stri
 export function changeEventsForRequester(events: any[], requesterPrincipalId: string): any[] {
   return events.map((event) => {
     const own = event.actorPrincipalId && lower(String(event.actorPrincipalId)) === lower(requesterPrincipalId);
+    const metadata = own ? event.metadata : {};
     return {
       id: event.id, occurredAt: event.occurredAt, approvalId: event.approvalId, action: event.action,
       actorPrincipalId: own ? event.actorPrincipalId : null, actorHandle: own ? event.actorHandle : null,
-      metadata: own ? event.metadata : {},
+      // Note erase design section 2.1: the filing event's `before` is read as the status read reads it.
+      metadata: metadata && typeof metadata === 'object' && isErasureTarget(metadata.targetType) && metadata.before
+        ? { ...metadata, before: noteEraseBeforeForRequester(String(metadata.targetType), metadata.before) } : metadata,
     };
   });
 }
@@ -897,6 +1190,26 @@ export class ChangeRequestService {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      if (filing.targetType === NOTE_ERASE_TARGET) {
+        // Note erase design section 1.4 step 3(c): one open request per note, serialised in this transaction.
+        try {
+          await lockNoteEraseFiling(client, filing.targetId, filing.requested.refSha256);
+        } catch (e) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          await this.auditRefusal('approval.request', e, actor, { type: 'principal', id: input.requesterPrincipalId }, input.requesterPrincipalId);
+          throw e;
+        }
+      }
+      if (filing.targetType === DOCUMENT_ERASE_TARGET) {
+        // DD-7: one open request per document, serialised in this transaction.
+        try {
+          await lockDocumentEraseFiling(client, filing.targetId, filing.requested.refSha256);
+        } catch (e) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          await this.auditRefusal('approval.request', e, actor, { type: 'principal', id: input.requesterPrincipalId }, input.requesterPrincipalId);
+          throw e;
+        }
+      }
       let approvalId: string;
       try {
         approvalId = await this.insertFiling(client, input, filing, reason, related, accountId,
@@ -924,6 +1237,17 @@ export class ChangeRequestService {
           chain: await auditChainFor(client, input.requesterPrincipalId),
         },
       }, client);
+      if (filing.targetType === REPOSITORY_ATTACH_TARGET) {
+        // RM-1 (design section 3.2): the family's own audit row of a filed attach request.
+        await auditAttachRequest(client, { approvalId, targetId: filing.targetId, requested: filing.requested, actor });
+      }
+      if (filing.targetType === NOTE_ERASE_TARGET) {
+        // Note erase design section 4.3: the family's own audit row of a filed erasure request, with its arm.
+        await auditNoteEraseRequest(client, { approvalId, targetId: filing.targetId, before: filing.before, facts: filing.facts, actor });
+      }
+      if (filing.targetType === DOCUMENT_ERASE_TARGET) {
+        await auditDocumentEraseRequest(client, { approvalId, targetId: filing.targetId, before: filing.before, facts: filing.facts, actor });
+      }
       await client.query('COMMIT');
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const { approvalService } = require('./ApprovalService');
@@ -1014,7 +1338,7 @@ export class ChangeRequestService {
       standing: async (objects) => {
         standing = await this.requestStanding({
           door, tier, accountId, requesterId: input.requesterPrincipalId, filer: input.authorizationActor,
-        }, { targetType, grantee, objects: objects.objects, rules: objects.rules, operation: objects.operation });
+        }, { targetType, grantee, objects: objects.objects, rules: objects.rules, operation: objects.operation, groupAct: objects.groupAct });
         return standing;
       },
     });
@@ -1022,9 +1346,24 @@ export class ChangeRequestService {
     let related: { taskId: string | null; phaseId: string | null } = { taskId: null, phaseId: null };
     if (!opts.dry) {
       reason = this.admissibleReason(input.reason);
+      if (filing.notice) {
+        // KA-4 part C (owner ruling E630): a request for a new source is keyed by
+        // the sha256 of its normalised reason, stored as target_id and as its one
+        // change object. A pure function of the caller's own text: nothing is
+        // read, and the preview (dry) computes no key.
+        const key = registerNoticeKey(reason);
+        filing.targetId = key;
+        filing.objects = [{ objectId: key, ownerIds: [] }];
+      }
       related = await this.readableRelation(input);
       await this.assertQuota(input.requesterPrincipalId);
     }
+    // section 2.1 / 5.4 / 7.4 (slice S6): the requester's lifetime choice,
+    // checked against its target's class; none named is the natural one.
+    const relation = opts.dry
+      ? { taskId: uuidOrNull(input.relatedTaskId), phaseId: uuidOrNull(input.relatedPhaseId) }
+      : related;
+    filing.lifetime = { ...parseChangeLifetime(input.lifetime, lifetimeContextOf(filing.targetType, filing.before, filing.requested, relation), 'requester') };
     await this.assertNotPending(filing, accountId);
     return { filing, related, reason, requesterHandle, accountId, door, standing, tier };
   }
@@ -1036,7 +1375,7 @@ export class ChangeRequestService {
    */
   async requestStanding(ctx: { door: FilingDoor; tier: Tier; accountId: string; requesterId: string; filer: AuthorizationActor },
     target: { targetType: ChangeTargetType; grantee: Grantee | null; objects: Array<{ objectId: string; ownerIds: string[] }>;
-      rules?: ProfileRule[]; operation?: string }): Promise<FilingStanding> {
+      rules?: ProfileRule[]; operation?: string; groupAct?: GroupAct }): Promise<FilingStanding> {
     const selfGrantee = !target.grantee || (target.grantee.type === 'principal' && lower(target.grantee.id) === lower(ctx.accountId));
     if (ctx.tier === 'root' || ctx.tier === 'administrator') {
       // Row 5: a bearer names ANOTHER grantee only for rows its own live
@@ -1053,6 +1392,19 @@ export class ChangeRequestService {
       }
       return ctx.tier;
     }
+    // Slice S7 (section 4.1 row 3, section 12 Q14 (a)): an ordinary user files a
+    // Group-plane target only on its own Group, by a LIVE row of the role the
+    // act names, read for its chain-root Account; no role named is root's or an
+    // administrator's. A bearer's reach is its own directory read of the Group.
+    if (isGroupPlaneTarget(target.targetType)) {
+      const act = target.groupAct;
+      if (!act || !act.groupId || act.roles.length === 0 || !(await groupStewardService.isLive(pool, act.groupId, ctx.accountId, act.roles))) {
+        throw refuse(403, 'REQUEST_STANDING_NONE',
+          `an ordinary user asks for this ${target.targetType} change only as a live ${act && act.roles.length > 0 ? act.roles.join(' or ') : 'nothing: root or an administrator files it'}${act && act.roles.length > 0 ? ' of the Group' : ''}`,
+          'requester', '4.1', 'a Group-plane change is filed by root, an administrator or a live steward of that Group within section 4.1 row 3', { tier: 'user' });
+      }
+      return 'owner';
+    }
     // Slice S5: an object target changes the object itself, so an ordinary
     // user files it only through the owner tier (section 4.1 row 3); a target
     // that tier does not list (task.account_owner) is root's or an administrator's.
@@ -1067,6 +1419,14 @@ export class ChangeRequestService {
           : `${target.targetType} for another grantee is filed by root or an administrator`, { tier: 'user' });
     }
     const owned = await this.ownedObjects(ctx.filer, target.objects);
+    if (owned.length === 0 && target.targetType === 'task.roles' && target.objects.length === 1) {
+      const taskId = target.objects[0].objectId.slice('task:'.length);
+      if (scopesSatisfy(ctx.filer.scopes, 'tasks:write' as never)
+        && (await authorizationRepository.authorizedIds(ctx.filer, 'task', [taskId], 'shepherd')).has(taskId)
+        && (await pool.query('SELECT 1 FROM tasks WHERE id = $1 AND shepherd_principal_id = $2', [taskId, ctx.accountId])).rows.length > 0) {
+        return 'owner';
+      }
+    }
     if (owned.length === 0) {
       throw refuse(403, 'REQUEST_STANDING_NONE',
         'this needs the owner tier on every object: you own none of these objects (a write grant, a Task role or visibility confers no standing)',
@@ -1082,6 +1442,30 @@ export class ChangeRequestService {
   }
 
   /**
+   * F14 Knowledge pages, slice F14-3b (design section 3.2, choice C4): EVERY
+   * Project the viewer reaches through the OWNER tier of a change request,
+   * enumerated from the viewer's OWN predicate, never from a capped list of
+   * candidate ids. The rows its live write predicate admits (without the
+   * administrator arm; own ∩ parent for a bearer) are read first, and then
+   * `ownedObjects` below, unchanged, keeps only those an owner source reaches,
+   * so the Access tab's owner arm and the filing door's owner tier are one
+   * predicate (`projects:write` on the presenting authority plus an
+   * owner-source basis: a Project owner, or an owner or manager of the Group
+   * that owns it). A write grant, a Task role or plain visibility confers
+   * nothing here. Sorted by id.
+   */
+  async ownedProjectIds(viewer: AuthorizationActor): Promise<string[]> {
+    if (!scopesSatisfy(viewer.scopes, 'projects:write' as never)) return [];
+    const { from, resource } = authorizationRepository.sqlResource('project');
+    const decision = authorizationService.sqlCondition(viewer, 'write', resource, 1, { withoutAdministratorArm: true });
+    const writable = await pool.query(
+      `SELECT ${resource.id}::text AS id FROM ${from} WHERE COALESCE((${decision.sql}), FALSE) ORDER BY ${resource.id}`, decision.params);
+    if (writable.rows.length === 0) return [];
+    const owned = await this.ownedObjects(viewer, writable.rows.map((row: { id: string }) => ({ objectId: `project:${row.id}` })));
+    return owned.map((objectId) => objectId.slice('project:'.length)).sort();
+  }
+
+  /**
    * The objects the filer's live predicate reaches through an OWNER source
    * alone (section 4.1 row 3, F4): `sqlCondition(actor, type, id, 'write',
    * {withoutAdministratorArm, includeSources})` read by source, admitting only
@@ -1090,7 +1474,7 @@ export class ChangeRequestService {
    * intersection holds, so own() binds a bearer). The presenting credential or
    * session must also carry the type's write scope (row 5's scope half).
    */
-  private async ownedObjects(filer: AuthorizationActor, objects: Array<{ objectId: string }>): Promise<string[]> {
+  async ownedObjects(filer: AuthorizationActor, objects: Array<{ objectId: string }>): Promise<string[]> {
     const byType = new Map<string, string[]>();
     for (const object of objects) {
       const [type, id] = object.objectId.split(':');
@@ -1130,10 +1514,12 @@ export class ChangeRequestService {
       throw refuse(422, 'TARGET_TYPE_UNKNOWN', 'targetType must name a change target type',
         'requester', '3', 'the target type is one of the closed vocabulary', { targetType: typeof raw === 'string' ? raw : null });
     }
-    if (!BUILT_TARGET_TYPES.includes(raw)) {
+    const registered = typeof raw === 'string' ? getChangeTargetDefinition(raw) : undefined;
+    if (!BUILT_TARGET_TYPES.includes(raw) && !registered?.built) {
+      const slice = registered?.slice ?? CHANGE_TARGET_SLICE[raw];
       throw refuse(422, 'TARGET_NOT_AVAILABLE',
-        `${raw} is requestable and ships with slice ${CHANGE_TARGET_SLICE[raw] ?? 'a later slice'} of the change-request trains`,
-        'requester', '11', 'a target type is filable once its slice has shipped', { targetType: raw, slice: CHANGE_TARGET_SLICE[raw] ?? null });
+        `${raw} is requestable and ships with slice ${slice ?? 'a later slice'} of the change-request trains`,
+        'requester', '11', 'a target type is filable once its slice has shipped', { targetType: raw, slice: slice ?? null });
     }
     return raw;
   }
@@ -1144,6 +1530,23 @@ export class ChangeRequestService {
     // a warrant or its holder, a new Account) and names no grantee: the
     // principal it changes is targetId (section 5.5 (c), (d)).
     const objectOnly = ['grant.edit', 'grant.revoke', 'credential.scopes', 'credential.issue'].includes(targetType)
+      || KNOWLEDGE_SOURCE_TARGET_TYPES.includes(targetType) || isKnowledgeRepositoryTarget(targetType)
+      || targetType === KNOWLEDGE_CONFIGURATION_TARGET
+      || S1_TRANCHE1_TARGET_TYPES.includes(targetType)
+      || T2A_TASK_TARGET_TYPES.includes(targetType)
+      || T2B_REGISTRY_TARGET_TYPES.includes(targetType)
+      || (T3A_IDENTITY_TARGET_TYPES as readonly string[]).includes(targetType)
+      || (T3B_CONFIG_TARGET_TYPES as readonly string[]).includes(targetType)
+      || (T3C_REST_TARGET_TYPES as readonly string[]).includes(targetType)
+      || (T3D_E716_TARGET_TYPES as readonly string[]).includes(targetType)
+      || (KNOWLEDGE_NOTE_ERASE_TARGET_TYPES as readonly string[]).includes(targetType)
+      || (KNOWLEDGE_DOCUMENT_ERASE_TARGET_TYPES as readonly string[]).includes(targetType)
+      || (D1_OPTION_A2_TARGET_TYPES as readonly string[]).includes(targetType)
+      // CodeMap v2 RM-1b: a rebuild is about its one repository record and names no grantee.
+      || targetType === REPOSITORY_REBUILD_TARGET
+      || (targetType === 'plugin.capability' && isPluginAdminChange(input.change))
+      // Slice S7: a membership, a role, a Group's life and status are about the Group; the Account is a field (section 5.5 (d)).
+      || (isGroupPlaneTarget(targetType) && targetType !== 'profile.assignment')
       || S4_TARGET_TYPES.includes(targetType) || S5_TARGET_TYPES.includes(targetType);
     if (objectOnly) {
       if (present(input.granteePrincipalId) || present(input.granteeType)) {
@@ -1156,7 +1559,11 @@ export class ChangeRequestService {
     if (type !== 'principal' && type !== 'group') {
       throw refuse(422, 'GRANTEE_NOT_ADMISSIBLE', "granteeType is 'principal' or 'group'", 'grantee', '2.1', 'the grantee is an Account or a Group');
     }
-    const named = present(input.granteePrincipalId) ? input.granteePrincipalId : (type === 'principal' ? accountId : undefined);
+    const changeObj = input.change && typeof input.change === 'object' && !Array.isArray(input.change)
+      ? input.change as Record<string, unknown> : null;
+    const named = present(input.granteePrincipalId)
+      ? input.granteePrincipalId
+      : (targetType === 'knowledge.shared_writer' && present(changeObj?.accountId) ? changeObj?.accountId : (type === 'principal' ? accountId : undefined));
     if (typeof named !== 'string' || !UUID_PATTERN.test(named)) {
       throw refuse(422, 'GRANTEE_NOT_ADMISSIBLE', 'granteePrincipalId must be an Account or Group id', 'grantee', '4.1', 'the grantee is named by id');
     }
@@ -1184,6 +1591,10 @@ export class ChangeRequestService {
       if (targetType === 'knowledge.shared_writer') {
         throw refuse(422, 'GRANTEE_NOT_ADMISSIBLE', 'a shared-area writer is an Account, never a Group (E298 Q1 (a))',
           'grantee', '3', 'the writer list names Accounts');
+      }
+      if (targetType === 'plugin.capability') {
+        throw refuse(422, 'GRANTEE_NOT_ADMISSIBLE', 'a plugin capability is an Account\'s, never a Group\'s', 'grantee', '3',
+          'plugin_access_entries names one Account');
       }
       return { type: 'group', id };
     }
@@ -1215,7 +1626,9 @@ export class ChangeRequestService {
     // held-row probe; an object-only target runs it on its one object here.
     // The S5 object resolvers run it themselves too, on the located object and
     // before any content check, so the preview's content stop follows it.
-    if (!MULTI_OBJECT_TARGETS.includes(targetType) && !S5_TARGET_TYPES.includes(targetType)) await ctx.standing({ objects: filing.objects });
+    if (!MULTI_OBJECT_TARGETS.includes(targetType) && !S5_TARGET_TYPES.includes(targetType) && !isGroupPlaneTarget(targetType)) {
+      await ctx.standing({ objects: filing.objects });
+    }
     return filing;
   }
 
@@ -1229,9 +1642,13 @@ export class ChangeRequestService {
       throw refuse(422, 'INVALID_ACCESS_REQUEST', 'change must be an object naming the requested change', 'requester', '2.1',
         'the change spec is a JSON object');
     }
-    if (MULTI_OBJECT_TARGETS.includes(targetType) && present(input.targetId)) {
+    const registered = getChangeTargetDefinition(targetType);
+    if ((MULTI_OBJECT_TARGETS.includes(targetType) || registered?.multiObject) && present(input.targetId)) {
       throw refuse(422, 'INVALID_ACCESS_REQUEST', `a ${targetType} change names its objects inside change, not targetId`, 'requester', '2.1',
         'a multi-object target carries target_objects');
+    }
+    if (registered?.resolve) {
+      return registered.resolve({ targetType, input, change, ctx, service: this });
     }
     switch (targetType) {
       case 'grant.rows': return this.resolveGrantRows(change, ctx);
@@ -1250,6 +1667,15 @@ export class ChangeRequestService {
       case 'project.default_verifier': case 'phase.default_verifier': case 'charter.revision': case 'phase.goal':
       case 'task.roles': case 'task.access': case 'phase.access': case 'report.visibility':
         return this.resolveObjectTarget(targetType, input, change, ctx);
+      case 'knowledge.source_register': case 'knowledge.source_certificate': case 'knowledge.source_configuration':
+        return this.resolveKnowledgeSourceTarget(targetType, input, change, ctx);
+      case 'knowledge.repository_attach': case 'knowledge.repository_unregister': case 'knowledge.repository_erase':
+      case 'knowledge.repository_register': case 'knowledge.repository_update': case 'knowledge.repository_detach':
+        return this.resolveRepositoryTarget(targetType, input, change, ctx);
+      case 'group.member': case 'group.steward': case 'group.lifecycle': case 'group.ownership_status': case 'profile.assignment':
+        return this.resolveGroupTarget(targetType, input, change, ctx);
+      case 'plugin.capability':
+        return this.resolvePluginTarget(input, change, ctx);
       default:
         throw refuse(422, 'TARGET_NOT_AVAILABLE', `${targetType} is not filable yet`, 'requester', '11', 'a target type is filable once its slice has shipped');
     }
@@ -1330,7 +1756,7 @@ export class ChangeRequestService {
   }
 
   /** A principal-plane object read in the DIRECTORY through the shared route predicate (the GET of that object). */
-  private directoryReadable(filer: AuthorizationActor, family: 'principals' | 'groups', id: string): boolean {
+  private directoryReadable(filer: AuthorizationActor, family: 'principals' | 'groups' | 'access-profiles', id: string): boolean {
     return authorizationService.authorizeRoute(filer, requiredScopeFor('GET', `/${family}/${id}`)).allowed;
   }
 
@@ -1412,8 +1838,25 @@ export class ChangeRequestService {
     return out;
   }
 
-  /** clause 5: a row the grantee already holds refuses ALREADY_HELD, naming where it comes from. */
+  /**
+   * clause 5: a row the grantee already holds refuses ALREADY_HELD, naming where it comes from.
+   *
+   * A READ row on a knowledge source (owner ruling E622, "Request access")
+   * asks what the knowledge set asks, not the point read: every authenticated
+   * Account reads every Service row at the point (the `service` shape's
+   * visibility is the literal 'shared'), so the point read would call every
+   * such row held, while only a grant or a selector puts a source in the set
+   * (`listQueryableSources`). The question is `selectorCoveredIds` for the
+   * grantee as it presents itself, the same condition that set asks (root
+   * still covers everything). Only `read`, only an exact knowledge-capable
+   * Service; every other type, verb and Service is unchanged. It decides
+   * whether a request may be FILED; deciding is unchanged.
+   */
   private async assertRowsNotHeld(q: Queryable, grantee: Grantee, rules: ProfileRule[]): Promise<void> {
+    const knowledgeSourceIds = grantee.type === 'principal'
+      && rules.some((rule) => rule.resourceType === 'service' && rule.selectorForm === 'exact')
+      ? new Set((await knowledgeSourceService.listKnowledgeCapableSources()).map((source) => lower(source.id)))
+      : null;
     for (const rule of rules) {
       const ids: string[][] = rule.selectorForm === 'exact' ? rule.selectorIds.map((id) => [id]) : [[]];
       for (const selectorIds of ids) {
@@ -1421,11 +1864,16 @@ export class ChangeRequestService {
           const single: ProfileRule = { resourceType: rule.resourceType, selectorForm: rule.selectorForm, selectorIds, verbs: [verb] };
           if (grantee.type === 'principal') {
             let covered = true;
-            try {
-              await agentMintService.assertObjectAuthorityCovers(grantee.id, [single]);
-            } catch (e) {
-              if (!(e instanceof AgentMintError)) throw e;
-              covered = false;
+            if (knowledgeSourceIds && rule.resourceType === 'service' && verb === 'read' && selectorIds.length === 1
+              && knowledgeSourceIds.has(lower(selectorIds[0]))) {
+              covered = await this.knowledgeSetHolds(grantee.id, selectorIds[0]);
+            } else {
+              try {
+                await agentMintService.assertObjectAuthorityCovers(grantee.id, [single]);
+              } catch (e) {
+                if (!(e instanceof AgentMintError)) throw e;
+                covered = false;
+              }
             }
             if (covered) {
               throw refuse(409, 'ALREADY_HELD',
@@ -1448,6 +1896,13 @@ export class ChangeRequestService {
     }
   }
 
+  /** Is the knowledge source in the grantee's knowledge set (`GET /knowledge-sources` limb (c), root included)? */
+  private async knowledgeSetHolds(granteeId: string, sourceId: string): Promise<boolean> {
+    const actor = await accessExplorerService.actorFor(granteeId);
+    if (!actor) return false;
+    return (await authorizationRepository.selectorCoveredIds(actor, 'service', [sourceId], 'read')).has(lower(sourceId));
+  }
+
   /**
    * Per object: the owner value the evaluator's owner arm reads (section 2.1,
    * B1) and the Project/Report/Group coordinates of the scope arrays. A
@@ -1455,7 +1910,7 @@ export class ChangeRequestService {
    * owner, else its Project's owner; a Report its account owner and its
    * author; anything else, and an all-of-type rule, '{}'.
    */
-  private async locateObjects(q: Queryable, objects: Array<{ type: string; id: string | null }>): Promise<{
+  async locateObjects(q: Queryable, objects: Array<{ type: string; id: string | null }>): Promise<{
     objects: Array<{ objectId: string; ownerIds: string[] }>; scope: { projectIds: string[]; reportIds: string[]; groupIds: string[] };
   }> {
     const projectIds: string[] = [];
@@ -1563,7 +2018,7 @@ export class ChangeRequestService {
       throw refuse(422, 'INVALID_ACCESS_REQUEST', `a credential.scopes change carries scopes only (got ${unknown.join(', ')})`,
         'requester', '3', 'the credential.scopes spec is {scopes}', { fields: unknown });
     }
-    const before = locked.state as unknown as { scopes: string[]; transport: string };
+    const before = locked.state as unknown as { scopes: string[]; transport: string; scopeSource?: 'account-role' | 'credential' };
     const addedRaw = Array.isArray(change.scopes) ? (change.scopes as unknown[]).filter((s) => typeof s === 'string' && !before.scopes.includes(s as string)) : [];
     if ((addedRaw as string[]).some((scope) => scope === 'root' || scope.endsWith(':admin'))) {
       throw refuse(422, 'ADMIN_SCOPE_NOT_ADMISSIBLE', 'root and *:admin are never added through a request (R9:195)', 'requester', '3',
@@ -1583,8 +2038,9 @@ export class ChangeRequestService {
     return {
       targetType: 'credential.scopes', targetId: String(locked.id), targetObjects: null, grantee: null,
       before: { scopes: [...before.scopes], transport: before.transport, holderPrincipalId: String(locked.holderPrincipalId),
-        keyId: locked.identity.keyId ?? null },
-      requested: { scopes: (target.after as { scopes: string[] }).scopes, transport: before.transport },
+        keyId: locked.identity.keyId ?? null, ...(before.scopeSource ? { scopeSource: before.scopeSource } : {}) },
+      requested: { scopes: (target.after as { scopes: string[] }).scopes, transport: before.transport,
+        ...(before.scopeSource ? { scopeSource: before.scopeSource } : {}) },
       objects: [{ objectId: String(locked.id), ownerIds: [] }],
       scope: { projectIds: [], reportIds: [], groupIds: [] },
       lifetime: { choice: 'keep' }, subject: `credential.scopes of credential ${locked.identity.keyId ?? locked.id}`,
@@ -1650,11 +2106,15 @@ export class ChangeRequestService {
   /** clause 13 by analogy: a live credential of the Connector already carrying every scope under a compatible pin. */
   private async assertCredentialNotHeld(q: Queryable, connectorId: string, scopes: string[], transport: string): Promise<void> {
     const held = await q.query(
-      `SELECT id, label, key_id, scopes, transport FROM principal_credentials
+      `SELECT id, label, key_id, scopes, transport, narrowed_scopes, metadata FROM principal_credentials
         WHERE principal_id = $1 AND revoked_at IS NULL AND grace_until IS NULL AND (expires_at IS NULL OR expires_at > NOW())
         ORDER BY key_id`, [connectorId]);
+    const chain = held.rows.length > 0 ? await delegationService.resolveChain(connectorId, q) : null;
+    const accountRole = chain ? (chain.links[chain.links.length - 1]?.role ?? null) : null;
     for (const row of held.rows) {
-      const carried = parseJson<string[]>(row.scopes, []);
+      const carried = chain
+        ? delegationService.scopesInForce(chain, row, accountRole).scopes
+        : parseJson<string[]>(row.scopes, []);
       const covers = carried.includes('root') || scopes.every((scope) => carried.includes(scope));
       const pinCovers = String(row.transport ?? 'any') === 'any' || String(row.transport) === transport;
       if (covers && pinCovers) {
@@ -1712,7 +2172,7 @@ export class ChangeRequestService {
     }
     const source = await this.knowledgeSource(change.sourceId, ctx.filer);
     const operation = change.operation === undefined ? 'read' : change.operation;
-    if (operation !== 'read' && operation !== 'write') {
+    if (!isAcceptedOperation(KNOWLEDGE_COMPARTMENT_OPERATIONS, operation)) {
       throw refuse(422, 'INVALID_ACCESS_REQUEST', "operation is 'read' or 'write'", 'requester', '3', 'a compartment row is read or write');
     }
     const raw = change.projectIds;
@@ -1770,17 +2230,38 @@ export class ChangeRequestService {
 
   // ── knowledge.shared_writer ────────────────────────────────────────────
 
-  private async resolveSharedWriter(rawTargetId: unknown, change: Record<string, unknown>, ctx: { grantee: Grantee | null; filer: AuthorizationActor }): Promise<Filing> {
+  private async resolveSharedWriter(rawTargetId: unknown, change: Record<string, unknown>, ctx: { tier: Tier; grantee: Grantee | null; filer: AuthorizationActor }): Promise<Filing> {
     const grantee = ctx.grantee as Grantee;
-    const unknown = Object.keys(change).filter((key) => !['sourceId', 'expiresAt'].includes(key)).sort();
+    const unknown = Object.keys(change).filter((key) => !['action', 'operation', 'sourceId', 'accountId', 'expiresAt'].includes(key)).sort();
     if (unknown.length > 0) {
-      throw refuse(422, 'INVALID_ACCESS_REQUEST', `a knowledge.shared_writer change carries sourceId and expiresAt only (got ${unknown.join(', ')})`,
-        'requester', '3', 'the knowledge.shared_writer spec is {sourceId?, expiresAt?}', { fields: unknown });
+      throw refuse(422, 'INVALID_ACCESS_REQUEST', `a knowledge.shared_writer change carries action, sourceId, accountId and expiresAt only (got ${unknown.join(', ')})`,
+        'requester', '3', 'the knowledge.shared_writer spec is {action?, sourceId?, accountId?, expiresAt?}', { fields: unknown });
+    }
+    const rawAction = change.action ?? change.operation ?? 'add';
+    if (!isAcceptedOperation(KNOWLEDGE_SHARED_WRITER_OPERATIONS, rawAction)) {
+      throw refuse(422, 'INVALID_ACCESS_REQUEST', "a knowledge.shared_writer action is 'add' or 'remove'",
+        'requester', '3', "the knowledge.shared_writer action is 'add' or 'remove'");
+    }
+    const action = rawAction as 'add' | 'remove';
+    if (present(change.accountId) && (typeof change.accountId !== 'string' || lower(change.accountId) !== lower(grantee.id))) {
+      throw refuse(422, 'GRANTEE_NOT_ADMISSIBLE', 'change.accountId must match granteePrincipalId when both are given',
+        'grantee', '2.1', 'change.accountId names the grantee Account');
+    }
+    if (action === 'remove' && ctx.tier === 'user') {
+      throw refuse(403, 'REQUEST_STANDING_NONE',
+        'an ordinary user has no standing to ask to remove a shared-area writer: root or an administrator files it',
+        'requester', '4.1', 'removing a shared-area writer is filed by root or an administrator', { tier: ctx.tier });
+    }
+    if (action === 'remove' && present(change.expiresAt)) {
+      throw refuse(422, 'INVALID_ACCESS_REQUEST', 'a knowledge.shared_writer remove carries no expiresAt',
+        'requester', '3', 'removing a shared-area writer carries no expiry');
     }
     let sourceRaw: unknown = change.sourceId;
     if (typeof rawTargetId === 'string' && rawTargetId.length > 0) {
-      const [sourcePart, scope] = rawTargetId.split(':');
-      if (scope !== 'organisation' || (present(change.sourceId) && lower(String(change.sourceId)) !== lower(sourcePart))) {
+      const parts = rawTargetId.split(':');
+      const sourcePart = parts[0];
+      const scope = parts.length === 1 && action === 'remove' ? 'organisation' : parts[1];
+      if (parts.length > 2 || scope !== 'organisation' || (present(change.sourceId) && lower(String(change.sourceId)) !== lower(sourcePart))) {
         throw refuse(422, 'INVALID_ACCESS_REQUEST', "targetId is '<source>:organisation'", 'requester', '2.1', 'the writer-list target is <source>:<scope>');
       }
       sourceRaw = sourcePart;
@@ -1796,20 +2277,115 @@ export class ChangeRequestService {
       throw e;
     }
     if (!(await authorizationRepository.authorizedIds(ctx.filer, 'service', [source.id], 'read')).has(source.id)) throw absentSource();
-    this.assertExported(source.id, { accountIds: [grantee.id], projectIds: [] }, 'grantee');
-    const expiresAt = this.requestedExpiry(change.expiresAt);
+    if (action === 'add') {
+      this.assertExported(source.id, { accountIds: [grantee.id], projectIds: [] }, 'grantee');
+    }
+    const expiresAt = action === 'add' ? this.requestedExpiry(change.expiresAt) : null;
     const listed = (await pool.query(
       `SELECT 1 FROM knowledge_shared_writers WHERE source_id = $1 AND scope = 'organisation' AND account_id = $2
           AND (expires_at IS NULL OR expires_at > NOW())`, [source.id, grantee.id])).rows.length > 0;
-    if (listed) {
+    if (action === 'add' && listed) {
       throw refuse(409, 'ALREADY_HELD', 'the Account is already on the shared-area writer list', 'grantee', '4.2', 'a listed Account is refused');
     }
+    if (action === 'remove' && !listed) {
+      throw refuse(409, 'ALREADY_HELD', 'the Account is not on the shared-area writer list', 'grantee', '4.2', 'an unlisted Account needs no removal');
+    }
     const targetId = `${source.id}:organisation`;
+    if (action === 'remove') {
+      return {
+        targetType: 'knowledge.shared_writer', targetId, targetObjects: null, grantee,
+        before: { listed: true }, requested: { action: 'remove', sourceId: source.id, scope: 'organisation', accountId: grantee.id },
+        objects: [{ objectId: targetId, ownerIds: [] }], scope: { projectIds: [], reportIds: [], groupIds: [] },
+        lifetime: { choice: 'keep' }, subject: `knowledge.shared_writer remove on ${source.slug}`,
+      };
+    }
     return {
       targetType: 'knowledge.shared_writer', targetId, targetObjects: null, grantee,
       before: { listed: false }, requested: { sourceId: source.id, scope: 'organisation', accountId: grantee.id, expiresAt },
       objects: [{ objectId: targetId, ownerIds: [] }], scope: { projectIds: [], reportIds: [], groupIds: [] },
-      lifetime: { choice: 'until-date', revertAt: expiresAt }, subject: `knowledge.shared_writer on ${source.slug}`,
+      lifetime: { choice: 'until-date', revertAt: expiresAt ?? undefined }, subject: `knowledge.shared_writer on ${source.slug}`,
+    };
+  }
+
+  /**
+   * KA-2 (the E597 amendment section 4.2, owner ruling E612): register a
+   * knowledge source, or replace a pinned source's endpoint certificate; KA-3:
+   * change a knowledge Service's owner-plane configuration. Filed by anyone the
+   * door admits (K-C5: the door's own gate, no per-target scope); it names no
+   * grantee and changes no principal. Its one pending key is the bundle's
+   * certificate fingerprint (register) or the Service id (certificate,
+   * configuration).
+   */
+  private async resolveKnowledgeSourceTarget(
+    targetType: 'knowledge.source_register' | 'knowledge.source_certificate' | 'knowledge.source_configuration',
+    input: ChangeFilingInput, change: Record<string, unknown>, ctx: { filer: AuthorizationActor }): Promise<Filing> {
+    const resolved = targetType === 'knowledge.source_register'
+      ? resolveRegisterFiling(input.targetId, change)
+      : targetType === 'knowledge.source_configuration'
+        ? await resolveConfigurationFiling(input.targetId, change, ctx.filer)
+        : await resolveCertificateFiling(input.targetId, change, ctx.filer);
+    return {
+      targetType, targetId: resolved.targetId, targetObjects: null, grantee: null,
+      before: resolved.before, requested: resolved.requested,
+      objects: [{ objectId: resolved.objectId, ownerIds: [] }], scope: { projectIds: [], reportIds: [], groupIds: [] },
+      lifetime: null, subject: resolved.subject,
+      ...(resolved.facts ? { facts: resolved.facts } : {}),
+      ...(resolved.notice ? { notice: true } : {}),
+    };
+  }
+
+  /**
+   * RM-1 (repository map design, owner ruling E538, sections 3.4 and 9): the
+   * three knowledge-repository targets, each about ONE record named by
+   * targetId, with no grantee (KnowledgeRepositoryChangeTargets.ts).
+   */
+  private async resolveRepositoryTarget(targetType: 'knowledge.repository_attach' | 'knowledge.repository_unregister' | 'knowledge.repository_erase' | 'knowledge.repository_register' | 'knowledge.repository_update' | 'knowledge.repository_detach',
+    input: ChangeFilingInput, change: Record<string, unknown>, ctx: { filer: AuthorizationActor; accountId: string; tier: Tier }): Promise<Filing> {
+    const resolved = await resolveRepositoryFiling(pool, targetType, input.targetId, change, { filer: ctx.filer, accountId: ctx.accountId, tier: ctx.tier });
+    return {
+      targetType, targetId: resolved.targetId, targetObjects: null, grantee: null,
+      before: resolved.before, requested: resolved.requested, objects: resolved.objects,
+      scope: { projectIds: [], reportIds: [], groupIds: [] }, lifetime: null, subject: resolved.subject, facts: resolved.facts,
+    };
+  }
+
+  /** Slice S8: the plugin target, read by PluginChangeTargets.ts with the filer's own read of the plugin. */
+  private async resolvePluginTarget(input: ChangeFilingInput, change: Record<string, unknown>, ctx: {
+    accountId: string; tier: Tier; grantee: Grantee | null; filer: AuthorizationActor;
+  }): Promise<Filing> {
+    const grantee = ctx.grantee;
+    const resolved = await resolvePluginFiling(pool, input.targetId, change, {
+      accountId: ctx.accountId, tier: ctx.tier, grantee, filerScopes: ctx.filer.scopes,
+      requestedExpiry: (raw) => this.requestedExpiry(raw),
+    });
+    return {
+      targetType: 'plugin.capability', targetId: resolved.targetId, targetObjects: null, grantee,
+      before: resolved.before, requested: resolved.requested, objects: resolved.objects, scope: resolved.scope,
+      lifetime: null, subject: resolved.subject,
+    };
+  }
+
+  /** Slice S7: the Group-plane targets, read by GroupChangeTargets.ts with the filer's own directory read. */
+  private async resolveGroupTarget(targetType: ChangeTargetType, input: ChangeFilingInput, change: Record<string, unknown>, ctx: {
+    accountId: string; tier: Tier; grantee: Grantee | null; filer: AuthorizationActor; standing: StandingCheck;
+  }): Promise<Filing> {
+    let resolved;
+    try {
+      resolved = await resolveGroupFiling(pool, targetType, input.targetId, change, {
+        grantee: ctx.grantee,
+        groupReadable: (id) => this.directoryReadable(ctx.filer, 'groups', id),
+        profileReadable: (id) => this.directoryReadable(ctx.filer, 'access-profiles', id),
+        principalReadable: (id) => this.principalReadable(ctx.filer, ctx.accountId, id, ctx.tier, true),
+        standing: (groupAct) => ctx.standing({ objects: [], groupAct }),
+        requestedExpiry: (raw) => this.requestedExpiry(raw),
+      });
+    } catch (e) {
+      throw asChangeRefusal(e, 'requester', '3');
+    }
+    return {
+      targetType, targetId: resolved.targetId, targetObjects: null, grantee: ctx.grantee,
+      before: resolved.before, requested: resolved.requested, objects: resolved.objects, scope: resolved.scope,
+      lifetime: null, subject: resolved.subject,
     };
   }
 
@@ -2211,10 +2787,14 @@ export class ChangeRequestService {
       return targetType === 'phase.goal' ? { goal: row.goal ?? null } : { restricted: Boolean(row.restricted_access) };
     }
     if (targetType === 'task.roles' || targetType === 'task.access') {
-      const row = (await q.query(`SELECT shepherd_principal_id, verifier_principal_id, restricted_access FROM tasks WHERE id = $1${forUpdate}`, [id])).rows[0];
+      const row = (await q.query(`SELECT shepherd_principal_id, verifier_principal_id, verification_none, restricted_access FROM tasks WHERE id = $1${forUpdate}`, [id])).rows[0];
       if (!row) return null;
       return targetType === 'task.access' ? { restricted: Boolean(row.restricted_access) }
-        : { shepherdPrincipalId: id8(row.shepherd_principal_id), verifierPrincipalId: id8(row.verifier_principal_id) };
+        : {
+          shepherdPrincipalId: id8(row.shepherd_principal_id),
+          verifierPrincipalId: id8(row.verifier_principal_id),
+          verificationNone: Boolean(row.verification_none),
+        };
     }
     return null;
   }
@@ -2279,6 +2859,24 @@ export class ChangeRequestService {
       const task = (await q.query('SELECT owner_principal_id FROM tasks WHERE id = $1', [taskId])).rows[0];
       if (task?.owner_principal_id && lower(String(task.owner_principal_id)) === lower(spec.verifierPrincipalId)) {
         return { status: 409, code: 'CLAIMANT_VERIFIER_CONFLICT', message: 'The Assignee and Verifier must be different Principals' };
+      }
+    }
+    if (spec.verificationNone === true) {
+      const row = (await q.query(
+        `SELECT t.status, t.started_at, t.verification_none_cleared_at,
+                EXISTS (SELECT 1 FROM task_stream_entries e WHERE e.task_id = t.id
+                         AND e.event_type IN ('task.claimed', 'handover.finish')) AS has_work_entry,
+                EXISTS (SELECT 1 FROM task_execution_leases l WHERE l.task_id = t.id) AS has_lease
+           FROM tasks t WHERE t.id = $1`, [taskId])).rows[0];
+      if (!row) return { status: 404, code: 'TASK_NOT_FOUND', message: 'the Task no longer exists' };
+      if (row.verification_none_cleared_at) {
+        return { status: 409, code: 'VERIFICATION_NONE_CLEARED', message: 'Verification none was cleared on this Task and cannot be set again' };
+      }
+      if (String(row.status) !== 'todo' || row.started_at || row.has_work_entry || row.has_lease) {
+        return {
+          status: 409, code: 'VERIFICATION_NONE_TASK_STARTED',
+          message: 'Verification none can be set only at creation or while the Task is To Do and has never started',
+        };
       }
     }
     return null;
@@ -2376,12 +2974,32 @@ export class ChangeRequestService {
       if ((before.goal ?? null) === goal) throw held('the Phase already has this goal');
       requested = { goal };
     } else if (targetType === 'task.roles') {
-      this.onlyKeys(change, targetType, ['shepherdPrincipalId', 'verifierPrincipalId']);
+      this.onlyKeys(change, targetType, ['shepherdPrincipalId', 'verifierPrincipalId', 'verificationNone', 'verificationMode']);
       const shepherd = change.shepherdPrincipalId;
       const verifier = change.verifierPrincipalId;
-      if (shepherd === undefined && verifier === undefined) {
-        throw refuse(422, 'INVALID_TASK_ROLE', 'a task.roles change names a Shepherd, a Verifier, or both', 'requester', '3',
-          'the task.roles spec is {shepherdPrincipalId?, verifierPrincipalId?}');
+      const hasVerificationField = change.verificationNone !== undefined || change.verificationMode !== undefined;
+      if (shepherd === undefined && verifier === undefined && !hasVerificationField) {
+        throw refuse(422, 'INVALID_TASK_ROLE', 'a task.roles change names a Shepherd, a Verifier, or verificationNone', 'requester', '3',
+          'the task.roles spec is {shepherdPrincipalId?, verifierPrincipalId?, verificationNone?}');
+      }
+      let verificationNone: boolean | undefined;
+      if (hasVerificationField) {
+        if (change.verificationNone !== undefined && typeof change.verificationNone !== 'boolean') {
+          throw refuse(422, 'INVALID_VERIFICATION_NONE', 'verificationNone must be a boolean', 'requester', '3', 'verificationNone is a boolean');
+        }
+        if (change.verificationMode !== undefined && change.verificationMode !== 'none' && change.verificationMode !== 'verifier') {
+          throw refuse(422, 'INVALID_VERIFICATION_NONE', "verificationMode must be 'none' or 'verifier'", 'requester', '3', "verificationMode is 'none' or 'verifier'");
+        }
+        const fromBool = change.verificationNone as boolean | undefined;
+        const fromMode = change.verificationMode === 'none' ? true : change.verificationMode === 'verifier' ? false : undefined;
+        if (fromBool !== undefined && fromMode !== undefined && fromBool !== fromMode) {
+          throw refuse(422, 'INVALID_VERIFICATION_NONE', 'verificationNone and verificationMode disagree', 'requester', '3', 'verificationNone and verificationMode agree');
+        }
+        verificationNone = fromBool ?? fromMode;
+        if (shepherd !== undefined || verifier !== undefined) {
+          throw refuse(422, 'VERIFICATION_NONE_EXCLUSIVE', 'verificationNone is set or cleared on its own, without other role fields',
+            'requester', '3', 'verificationNone is set or cleared on its own');
+        }
       }
       if (shepherd !== undefined && (typeof shepherd !== 'string' || !UUID_PATTERN.test(shepherd))) {
         throw refuse(422, 'INVALID_TASK_ROLE', 'shepherdPrincipalId must be a Principal UUID', 'requester', '3', 'a Shepherd is a principal');
@@ -2392,6 +3010,7 @@ export class ChangeRequestService {
       requested = {};
       if (shepherd !== undefined) requested.shepherdPrincipalId = lower(String(shepherd));
       if (verifier !== undefined) requested.verifierPrincipalId = verifier === null ? null : lower(String(verifier));
+      if (verificationNone !== undefined) requested.verificationNone = verificationNone;
       for (const value of [requested.shepherdPrincipalId, requested.verifierPrincipalId]) {
         // A role holder (or Group) the filer cannot read is answered as one that does not exist.
         const isGroup = typeof value === 'string'
@@ -2532,6 +3151,7 @@ export class ChangeRequestService {
         JSON.stringify({
           type: filing.targetType, before: filing.before, requested: filing.requested,
           ...(filing.unreadByFiler && filing.unreadByFiler.length > 0 ? { filing: { unreadByFiler: filing.unreadByFiler } } : {}),
+          ...(filing.facts ? { facts: filing.facts } : {}),
         }),
         filing.scope.projectIds, filing.scope.reportIds, filing.scope.groupIds,
         filing.lifetime ? JSON.stringify(filing.lifetime) : null,
@@ -2661,6 +3281,35 @@ export class ChangeRequestService {
         'task.access': { change: {}, contentCodes: ['RESTRICTED_REQUIRED'], fields: ['restricted'] },
         'phase.access': { change: {}, contentCodes: ['RESTRICTED_REQUIRED'], fields: ['restricted'] },
         'report.visibility': { change: {}, contentCodes: ['VISIBILITY_REQUIRED'], fields: ['visibility'] },
+        // KA-2: the door's standing runs; the bundle or certificate is the caller's.
+        // KA-4 part C: {} is a request for a new source, so the probe files as one.
+        'knowledge.source_register': { change: {}, contentCodes: ['INVALID_ACCESS_REQUEST'], fields: ['bundle', 'allowedNetworks', 'slug', 'fulfils'] },
+        'knowledge.source_certificate': {
+          change: {}, contentCodes: ['REGISTRATION_FINGERPRINT_INVALID'], fields: ['certificatePem', 'certificateSha256', 'expectedCurrentSha256'],
+        },
+        // KA-3: the Service, its reading by the caller and the door's standing run; before and after are the caller's.
+        'knowledge.source_configuration': { change: {}, contentCodes: ['INVALID_ACCESS_REQUEST'], fields: ['before', 'after'] },
+        // slice S7: the Group or profile, its reading by the caller and the standing run; the content is the caller's.
+        'group.member': { change: {}, contentCodes: ['ACTION_REQUIRED'], fields: ['action', 'accountPrincipalId', 'expiresAt'] },
+        'group.steward': { change: {}, contentCodes: ['ACTION_REQUIRED'], fields: ['action', 'accountPrincipalId', 'role', 'expiresAt'] },
+        'group.lifecycle': { change: {}, contentCodes: ['ACTION_REQUIRED'], fields: ['action', 'name', 'description'] },
+        'group.ownership_status': { change: {}, contentCodes: ['ENABLED_REQUIRED'], fields: ['enabled'] },
+        'profile.assignment': { change: {}, contentCodes: ['ACTION_REQUIRED'], fields: ['action', 'expiresAt'] },
+        // slice S8: the plugin and its reading by the caller run; the capability is the caller's, from the list the stop names.
+        'plugin.capability': { change: {}, contentCodes: ['CAPABILITY_REQUIRED'], fields: ['capability', 'expiresAt'] },
+        // slice T2a: the task, phase and report targets.
+        'task.archive': { change: {}, contentCodes: ['OPERATION_REQUIRED'], fields: ['operation', 'reason'] },
+        'task.delete': { change: {}, contentCodes: [], fields: ['expectedStatus'] },
+        'phase.delete': { change: {}, contentCodes: [], fields: ['expectedRevision'] },
+        'report.delete': { change: {}, contentCodes: [], fields: ['mode'] },
+        'task.owner_completion': { change: {}, contentCodes: ['SUBTASK_REQUIRED'], fields: ['subtaskId', 'status', 'reviewNote'] },
+        // slice T2b: the registry targets.
+        'skill.owner': { change: {}, contentCodes: ['OWNER_REQUIRED'], fields: [['owner', 'PrincipalId'].join(''), 'expectedRevision', 'reason'] },
+        'knowledge.forge_declaration': {
+          change: {},
+          contentCodes: ['KIND_REQUIRED'],
+          fields: ['kind', 'operation', 'host', 'port', 'schemes', 'sshHostKey', 'allowPrivateAddress', 'requireCredential', 'name', 'allowedUrlPrefixes', 'usableBy', 'audienceCeiling'],
+        },
       };
       const shape = probe[targetType];
       const answer = await attempt({ targetType, targetId: input.targetId, change: shape?.change ?? {} });
@@ -2675,17 +3324,25 @@ export class ChangeRequestService {
           && UUID_PATTERN.test(input.targetId);
         const objectId = objectTarget ? lower(String(input.targetId)) : null;
         const located = objectId ? await this.locateObjects(pool, [{ type: S5_OBJECT_TYPE[targetType], id: objectId }]) : null;
+        // Slice S7: a content stop came after the caller read the Group, so its owner tier may be named.
+        const groupOwned = targetType === 'group.steward' && typeof input.targetId === 'string' && UUID_PATTERN.test(input.targetId);
         requestable.push({
-          targetType, grantees: targetType === 'knowledge.shared_writer' ? ('ok' in answer && answer.ok.tier !== 'user' ? 'any' : 'self') : 'none',
-          fields: shape.fields, bound: {},
-          deciders: this.previewDeciders(targetType, located ? { objects: located.objects, unreadByFiler: [] } as unknown as Filing : null),
+          targetType, grantees: targetType === 'knowledge.shared_writer' ? ('ok' in answer && answer.ok.tier !== 'user' ? 'any' : 'self')
+            : targetType === 'profile.assignment' ? 'any'
+            : targetType === 'plugin.capability' && !('ok' in answer) ? (answer.refusal.tier === 'root' || answer.refusal.tier === 'administrator' ? 'any' : 'self')
+            : 'none',
+          fields: shape.fields,
+          bound: targetType === 'plugin.capability' && !('ok' in answer) ? { capabilities: answer.refusal.capabilities, defaultExpiryDays: 14, maxExpiryDays: 90 } : {},
+          deciders: this.previewDeciders(targetType, located ? { objects: located.objects, unreadByFiler: [] } as unknown as Filing
+            : groupOwned ? { objects: [{ objectId: `group:${lower(String(input.targetId))}`, ownerIds: [lower(String(input.targetId))] }], unreadByFiler: [] } as unknown as Filing : null),
           before: 'ok' in answer ? answer.ok.filing.before : objectId ? await this.objectState(pool, targetType, objectId) : null,
         });
       } else {
         refusedEntry(targetType, answer.code, answer.refusal);
       }
     }
-    return { requestable, refused };
+    // section 4.3 / 5.4 (slice S6): each requestable target names the lifetimes it admits and the natural one.
+    return { requestable: requestable.map((entry) => ({ ...entry, lifetimes: lifetimeOffer(entry.targetType, null) })), refused };
   }
 
   /** Who a requestable target may be FOR: any Account or Group (root, an administrator, the owner tier) or the caller's own Account. */
@@ -2727,19 +3384,81 @@ export class ChangeRequestService {
       // section 6 "Where shown": the requester's own status read — the field diff only.
       return {
         view: 'requester',
-        change: { fields: fieldDiff(fields.spec.before, after), decided: Boolean(fields.spec.approved) },
+        lifetime: lifetimeOffer(fields.targetType, storedLifetime(fields.requestedLifetime), changeRemovesRow(fields.targetType, spec as { action?: unknown })),
+        change: { fields: fieldDiff(noteEraseBeforeForRequester(fields.targetType, fields.spec.before), after), decided: Boolean(fields.spec.approved) },
         deciders, decidable: false, standing: null, refusal: arm.refusal,
+        ...(fields.targetType === NOTE_ERASE_TARGET ? { noteErase: noteEraseView(fields.appliedEffect as Record<string, any> | null, {
+          mayHandleOrder: await noteEraseOrderHolder(pool, viewer, fields.targetId, (fields.spec.requested as Record<string, unknown> | null)?.refSha256),
+        }) } : {}),
+        // DD-7: the requester side never reads the bytes-retained line, whoever it is.
+        ...(fields.targetType === DOCUMENT_ERASE_TARGET ? { documentErase: documentEraseView(fields.appliedEffect as Record<string, any> | null, {
+          mayHandleOrder: await noteEraseOrderHolder(pool, viewer, fields.targetId, (fields.spec.requested as Record<string, unknown> | null)?.refSha256, 'document'),
+        }) } : {}),
       };
     }
     const reach = await changeReach(pool, fields.targetType, fields.spec.before, spec, fields.targetId);
     const diff = changeDiff(fields.targetType, fields.spec.before, after, spec, grantee, fields.targetId, reach);
+    // Check Note N6 (identity.terminate): surface subtreeCount and whether the subtree holds the decider.
+    let terminateFacts: { subtreeCount: number; holdsDecider: boolean; subtreePrincipalIds: string[]; subtreeHandles: string[] } | null = null;
+    if (fields.targetType === 'identity.terminate') {
+      const rawFacts = (fields.spec.facts ?? {}) as Record<string, unknown>;
+      const rawBefore = (fields.spec.before ?? {}) as Record<string, unknown>;
+      const subtreePrincipalIds = Array.isArray(rawFacts.subtreePrincipalIds)
+        ? (rawFacts.subtreePrincipalIds as string[])
+        : Array.isArray(rawBefore.subtreePrincipalIds)
+          ? (rawBefore.subtreePrincipalIds as string[])
+          : fields.targetId ? [fields.targetId] : [];
+      const subtreeHandles = Array.isArray(rawFacts.subtreeHandles)
+        ? (rawFacts.subtreeHandles as string[])
+        : Array.isArray(rawBefore.subtreeHandles)
+          ? (rawBefore.subtreeHandles as string[])
+          : [];
+      const subtreeCount = typeof rawFacts.subtreeCount === 'number'
+        ? rawFacts.subtreeCount
+        : typeof rawBefore.subtreeCount === 'number'
+          ? rawBefore.subtreeCount
+          : Math.max(1, subtreePrincipalIds.length);
+      const viewerIdLower = String(viewer.principalId ?? '').toLowerCase();
+      const holdsDecider = Boolean(
+        viewerIdLower && (
+          (fields.targetId && fields.targetId.toLowerCase() === viewerIdLower)
+          || subtreePrincipalIds.some((id) => String(id).toLowerCase() === viewerIdLower)
+        ),
+      );
+      terminateFacts = { subtreeCount, holdsDecider, subtreePrincipalIds, subtreeHandles };
+      fields.spec.facts = { ...(fields.spec.facts ?? {}), ...terminateFacts };
+    }
     return {
       view: 'decider',
-      change: { ...diff, decided: Boolean(fields.spec.approved) },
+      // section 5.4 (slice S6): the lifetimes this decision may choose, the
+      // preselected one (the filed choice, else the target's natural one).
+      lifetime: lifetimeOffer(fields.targetType, storedLifetime(fields.requestedLifetime), changeRemovesRow(fields.targetType, spec as { action?: unknown })),
+      change: {
+        ...diff,
+        decided: Boolean(fields.spec.approved),
+        ...(terminateFacts ? { subtreeCount: terminateFacts.subtreeCount, holdsDecider: terminateFacts.holdsDecider } : {}),
+      },
+      ...(terminateFacts ? { subtreeCount: terminateFacts.subtreeCount, holdsDecider: terminateFacts.holdsDecider } : {}),
       deciders,
-      decidable: record.status === 'pending' && arm.standing !== null,
+      // identity.terminate: a termination whose subtree holds the decider is refused at apply, so the page says so.
+      decidable: record.status === 'pending' && arm.standing !== null && !terminateFacts?.holdsDecider,
       standing: arm.standing,
-      refusal: arm.standing ? null : arm.refusal,
+      refusal: !arm.standing ? arm.refusal
+        : terminateFacts?.holdsDecider
+          ? { status: 409, code: TERMINATE_HOLDS_DECIDER, message: TERMINATE_HOLDS_DECIDER_MESSAGE, rule: changeDecidersRule(fields.targetType) }
+          : null,
+      // Administrator self-approval: the cases this session's standing lifted.
+      ...(arm.selfCases.length > 0 ? { selfCases: arm.selfCases } : {}),
+      // Note erase design sections 2.2 and 4.4: the decider drawer shows the residuals and the order's state.
+      ...(fields.targetType === NOTE_ERASE_TARGET ? { noteErase: noteEraseView(fields.appliedEffect as Record<string, any> | null, {
+        mayHandleOrder: await noteEraseOrderHolder(pool, viewer, fields.targetId, (fields.spec.requested as Record<string, unknown> | null)?.refSha256),
+      }) } : {}),
+      // DD-7 (document door section 10): "bytes retained: referenced elsewhere" is root's and an
+      // administrator session's order view only; the owner deciding its own document never reads it.
+      ...(fields.targetType === DOCUMENT_ERASE_TARGET ? { documentErase: documentEraseView(fields.appliedEffect as Record<string, any> | null, {
+        mayHandleOrder: await noteEraseOrderHolder(pool, viewer, fields.targetId, (fields.spec.requested as Record<string, unknown> | null)?.refSha256, 'document'),
+        administrator: viewer.isRoot || viewer.administratorOk,
+      }) } : {}),
     };
   }
 
@@ -2750,36 +3469,59 @@ export class ChangeRequestService {
    * (4) the standing arm. The hub's `decidable` and `decisionRefusal` and the
    * point read's `decidable` read it, so the page and the decide route answer
    * the same code. `cases` are the self-approval cases that hold, whatever
-   * else refused (the requester side, case (a), is read from them).
+   * else refused (the requester side, case (a), is read from them);
+   * `selfCases` are the cases a root or administrator stored session had
+   * lifted (a self-approval, if it decides).
    */
-  /** Whether `viewerPrincipalId` reads this change as its requester (section 5.5 case (a), section 6 "Where shown"). */
-  async requesterSideOf(viewerPrincipalId: string, record: { requesterPrincipalId: string; change?: ChangeFields }): Promise<boolean> {
+  /**
+   * Whether `viewer` reads this change as its requester (section 5.5 case (a),
+   * section 6 "Where shown"), read with the viewer's standing: a root or
+   * administrator session on a stored login session, whose cases are lifted,
+   * reads the decider's record of an item it may now decide.
+   */
+  async requesterSideOf(viewer: ChangeDeciderViewer, record: { requesterPrincipalId: string; change?: ChangeFields }): Promise<boolean> {
     const fields = record.change;
     if (!fields) return false;
-    return isRequesterSide(await this.selfDecisionCases(pool, {
+    return isRequesterSide(selfPreparedCases(viewer, await this.selfDecisionCases(pool, {
       requester_principal_id: record.requesterPrincipalId, grantee_principal_id: fields.granteePrincipalId,
       grantee_type: fields.granteeType, target_id: fields.targetId,
-    }, fields.targetType, fields.spec.before ?? {}, (fields.spec.approved ?? fields.spec.requested ?? {}) as Record<string, any>, viewerPrincipalId));
+    }, fields.targetType, fields.spec.before ?? {}, (fields.spec.approved ?? fields.spec.requested ?? {}) as Record<string, any>, viewer.principalId)).cases);
   }
 
   async decidability(q: Queryable, viewer: ChangeDeciderViewer,
-    record: { id: string; requesterPrincipalId: string; change?: ChangeFields }): Promise<ChangeDeciderArm & { cases: string[] }> {
+    record: { id: string; requesterPrincipalId: string; change?: ChangeFields }): Promise<ChangeDeciderArm & { cases: string[]; selfCases: string[] }> {
     const fields = record.change;
     const targetType = fields?.targetType ?? '';
-    const cases = fields ? await this.selfDecisionCases(q, {
+    const { cases, lifted: selfCases } = selfPreparedCases(viewer, fields ? await this.selfDecisionCases(q, {
       requester_principal_id: record.requesterPrincipalId, grantee_principal_id: fields.granteePrincipalId,
       grantee_type: fields.granteeType, target_id: fields.targetId,
-    }, targetType, fields.spec.before ?? {}, (fields.spec.approved ?? fields.spec.requested ?? {}) as Record<string, any>, viewer.principalId) : [];
+    }, targetType, fields.spec.before ?? {}, (fields.spec.approved ?? fields.spec.requested ?? {}) as Record<string, any>, viewer.principalId) : []);
     const arm = await this.changeDeciderArm(q, viewer, { id: record.id, target_type: targetType });
-    if (arm.refusal?.code === 'DECIDER_SESSION_KIND') return { ...arm, cases };
+    if (arm.refusal?.code === 'DECIDER_SESSION_KIND') return { ...arm, cases, selfCases };
     if (!(await approvalService.deciderLive(viewer.principalId))) {
       return { standing: null, cases, refusal: {
         status: 403, code: 'DECIDER_NO_LONGER_ADMITTED', message: 'the deciding Account is not an active, non-legacy Account acting as itself',
         rule: 'the decider is live at decide',
-      } };
+      }, selfCases };
     }
-    if (cases.length > 0) return { standing: null, cases, refusal: { status: 403, code: 'SELF_DECISION_REFUSED', message: SELF_DECISION_MESSAGE, rule: SELF_DECISION_RULE } };
-    return { ...arm, cases };
+    if (cases.length > 0) return { standing: null, cases, refusal: { status: 403, code: 'SELF_DECISION_REFUSED', message: SELF_DECISION_MESSAGE, rule: SELF_DECISION_RULE }, selfCases };
+    return { ...arm, cases, selfCases };
+  }
+
+  /**
+   * KA-2 (the E597 amendment section 4.4.2): the approve route's check of a
+   * knowledge-source item's `fingerprintConfirmation`, run BEFORE the decision
+   * consumes its step-up, so a missing, malformed or wrong confirmation is
+   * refused with the token still usable. Typed is required when the filer's
+   * chain-root Account is the decider (K-C14). The apply checks it again.
+   */
+  async checkFingerprintConfirmation(record: { requesterPrincipalId: string; change?: ChangeFields }, deciderPrincipalId: string,
+    raw: unknown): Promise<void> {
+    const fields = record.change;
+    if (!fields) return;
+    const requesterRoot = await authorityEditExecutor.chainRootAccount(pool, record.requesterPrincipalId);
+    const selfPrepared = Boolean(requesterRoot) && lower(String(requesterRoot)) === lower(deciderPrincipalId);
+    assertFingerprintConfirmed(fields.targetType, (fields.spec.requested ?? {}) as Record<string, any>, raw, selfPrepared);
   }
 
   // ═════════════════════════════ DECIDE ═════════════════════════════
@@ -2815,9 +3557,12 @@ export class ChangeRequestService {
     const requested = spec.requested as Record<string, any>;
     // section 5.4: the decider narrows, never widens; section 5.5 reads the APPROVED spec.
     const approved = input.decision === 'approve' ? this.narrowed(targetType, requested, input.editedChange, spec.before ?? {}) : requested;
-    // section 5.1 (3): self-approval is refused, root not exempt.
+    // section 5.1 (3): self-approval is refused, except for a root or
+    // administrator session on a stored login session, whose lifted cases
+    // stamp the decision's ledger (the break-glass session is not exempt).
+    let selfCases: string[] = [];
     if (input.decision === 'approve') {
-      await this.assertNotSelfDecision(client, row, targetType, spec.before ?? {}, approved, input.deciderPrincipalId);
+      selfCases = await this.assertNotSelfDecision(client, row, targetType, spec.before ?? {}, approved, input.deciderPrincipalId, viewer);
     }
     // section 5.1 (4): the first standing arm that admits.
     const arm = await this.changeDeciderArm(client, viewer, { id: approvalId, target_type: targetType });
@@ -2849,7 +3594,10 @@ export class ChangeRequestService {
         action: 'approval.deny', actor, resourceType: 'approval', resourceId: approvalId,
         metadata: { ...metadata, chain: await auditChainFor(client, requesterId) },
       }, client);
-      return;
+      if (targetType === REPOSITORY_ATTACH_TARGET) {
+        await auditAttachDenied(client, { approvalId, targetId: row.target_id ? String(row.target_id) : null, requested, actor, reason });
+      }
+      return this.decidedNotice(client, approvalId, requesterId, targetType, 'denied');
     }
     if (row.session_evidence && !row.requesting_credential_id) {
       // A session-filed request: its requester is a person's Account, live at decide.
@@ -2880,7 +3628,19 @@ export class ChangeRequestService {
       }
     }
     // section 6: the target is re-read; a difference from the snapshot lapses the request TARGET_CHANGED.
-    const stale = await this.staleReason(client, row, targetType, spec);
+    // KA-2: a knowledge-source item is re-checked on the APPROVED (edited) spec, under the registration lock.
+    // KA-3: a configuration item is re-checked field by field: every filed "before" value against the live row, under its lock.
+    const stale = KNOWLEDGE_SOURCE_TARGET_TYPES.includes(targetType)
+      ? await knowledgeStaleReason(client, targetType, row.target_id ? String(row.target_id) : null, approved)
+      : isKnowledgeRepositoryTarget(targetType)
+        ? await repositoryStaleReason(client, targetType, row.target_id ? String(row.target_id) : null, spec)
+      : targetType === KNOWLEDGE_CONFIGURATION_TARGET
+        ? await configurationStaleReason(client, row.target_id ? String(row.target_id) : null, (spec.before ?? {}) as Record<string, unknown>)
+      : isGroupPlaneTarget(targetType)
+        ? await groupStaleReason(client, row, targetType, spec)
+      : targetType === 'plugin.capability'
+        ? await pluginStaleReason(client, spec)
+        : await this.staleReason(client, row, targetType, spec, input);
     if (stale) {
       await lapse('TARGET_CHANGED', 409, 'EDIT_STALE',
         `the target changed after this request was filed (${stale}), so the request lapsed TARGET_CHANGED and nothing was applied`,
@@ -2892,7 +3652,7 @@ export class ChangeRequestService {
         accountIds: approved.subject.type === 'user' ? [String(approved.subject.id)] : [], projectIds: approved.projectIds,
       }, 'grantee');
     }
-    if (targetType === 'knowledge.shared_writer') {
+    if (targetType === 'knowledge.shared_writer' && !changeRemovesRow(targetType, approved)) {
       this.assertExported(String(approved.sourceId), { accountIds: [String(approved.accountId)], projectIds: [] }, 'grantee');
     }
     // section 5.1 (5): a Group manager decides grant.rows only within the write set.
@@ -2903,6 +3663,21 @@ export class ChangeRequestService {
         throw refuse(403, 'DECIDER_CEILING_EXCEEDED', `a Group manager decides the write set only: ${[...new Set(beyond)].join(', ')} is beyond it`,
           'decider', '5.2', 'a manager row decides grant.rows with verbs in the write set');
       }
+    }
+    // section 5.4 / Q11 (a) (slice S6): the decider's lifetime choice, no wider
+    // than the filed one (preselected when none is sent), checked against the
+    // APPROVED change, before the step-up is spent.
+    const relation = { taskId: row.related_task_id ? String(row.related_task_id) : null, phaseId: row.related_phase_id ? String(row.related_phase_id) : null };
+    const lifetimeContext = lifetimeContextOf(targetType, spec.before ?? {}, approved, relation);
+    const filedLifetime = storedLifetime(row.requested_lifetime) ?? parseChangeLifetime(undefined, lifetimeContext, 'decider');
+    const chosenLifetime = input.lifetime === undefined || input.lifetime === null ? null : parseChangeLifetime(input.lifetime, lifetimeContext, 'decider');
+    let lifetime: ChangeLifetime = decidedLifetime(filedLifetime, chosenLifetime);
+    if (EXPIRING_TARGETS.includes(targetType) && typeof approved.expiresAt === 'string') {
+      lifetime = { ...lifetime, revertAt: new Date(approved.expiresAt).toISOString() };
+    }
+    if (lifetime.choice !== 'keep' && targetType === 'identity.role' && !roleWidens(spec.before?.role, approved.role)) {
+      throw refuse(422, 'INVALID_LIFETIME', `the approved role '${String(approved.role)}' is not a widening of '${String(spec.before?.role ?? 'none')}': only keep ends it`,
+        'decider', '7.4', 'a dated or task-bound lifetime ends a widening only; a revert only narrows (AZ-A13 6(j))');
     }
     // section 5.3: the decision's ONE step-up is the apply's evidence.
     const evidence = { tokenId: input.stepUp.tokenId, method: input.stepUp.method, approvalId, deciderPrincipalId: input.deciderPrincipalId };
@@ -2919,6 +3694,12 @@ export class ChangeRequestService {
     const reach = await changeReach(client, targetType, spec.before ?? {}, approved, decidedTargetId);
     const diff = changeDiff(targetType, spec.before ?? {}, decision.after, approved, grantee, decidedTargetId, reach);
     const twoStep = TWO_STEP_TARGETS.includes(targetType);
+    // Note erase design section 4.3: the signed order is written into the stored
+    // effect ONLY; the ledger below (the approval.approved event and the
+    // approval.approve audit row) is built from `decision.effect`, which never carries it.
+    const storedEffect = typeof decision.signedOrder === 'string'
+      ? { ...decision.effect, order: { ...((decision.effect.order ?? {}) as Record<string, unknown>), signedOrder: decision.signedOrder } }
+      : decision.effect;
     await client.query(
       `UPDATE approvals
           SET status = 'approved', decided_by_principal_id = $2, decided_at = NOW(), decision_step_up = $3::jsonb,
@@ -2927,12 +3708,18 @@ export class ChangeRequestService {
               applied_effect = $8::jsonb, revert_at = $9, collect_expires_at = $10, updated_at = NOW()
         WHERE id = $1`,
       [approvalId, input.deciderPrincipalId, JSON.stringify(input.stepUp), JSON.stringify(approved), JSON.stringify(diff),
-        deciderStanding, twoStep, JSON.stringify(decision.effect), decision.revertAt,
+        deciderStanding, twoStep,
+        // A lifetime that ends the change is recorded with what was applied; keep
+        // (the default, nothing to end) is in the decision's ledger only.
+        JSON.stringify(lifetime.choice === 'keep' ? storedEffect : { ...storedEffect, lifetime }),
+        EXPIRING_TARGETS.includes(targetType) ? decision.revertAt : (lifetime.revertAt ?? null),
         twoStep ? new Date(Date.now() + CHANGE_COLLECT_TTL_MS) : null]);
     const ledger = {
       kind: 'change', targetType, deciderStanding, stepUp: input.stepUp,
-      before: spec.before ?? {}, after: decision.after, approved, effect: decision.effect,
+      before: spec.before ?? {}, after: decision.after, approved, effect: decision.effect, lifetime,
       edited: stableJson(approved) !== stableJson(requested), relationships: diff.summary,
+      // Administrator self-approval: the stamp, with the cases that were lifted.
+      ...(selfCases.length > 0 ? { selfApproved: true, selfCases } : {}),
     };
     await this.writeEvent(client, approvalId, 'approval.approved', actor, ledger);
     await auditService.record({
@@ -2941,8 +3728,111 @@ export class ChangeRequestService {
     }, client);
     // What the caller runs once its COMMIT has landed: the read caches of a
     // principal the decision changed (slice S4), never before (a rollback
-    // must not publish a role, a status or an Account that never existed).
-    return decision.afterCommit;
+    // must not publish a role, a status or an Account that never existed),
+    // and the requester's decision notice (slice S6).
+    const notice = await this.decidedNotice(client, approvalId, requesterId, targetType, 'approved');
+    const published = decision.afterCommit;
+    return () => {
+      if (typeof published === 'function') published();
+      notice();
+    };
+  }
+
+  /**
+   * THE DECISION NOTICE (section 9.5, slice S6): "a second endpoint notice
+   * `approval.decided` is dispatched to the requester's Account". The Account
+   * is the requester's chain root (a person filing on the session door is its
+   * own Account; a Connector or Agent filing on the bearer door, the Account
+   * above it), read on the decide transaction; only THAT Account's own enabled
+   * endpoints are reached, never a broadcast. The notice is id-only, like
+   * every endpoint notice: the approval id, the target type, the outcome and
+   * the deep link, never the decider (the requester's view never names who
+   * decided, section 4.3). Returned as a function the caller runs after its
+   * COMMIT, so a rolled-back decision notifies nobody.
+   */
+  private async decidedNotice(client: PoolClient, approvalId: string, requesterId: string, targetType: string,
+    outcome: 'approved' | 'denied' | 'fulfilled'): Promise<() => void> {
+    const account = (await client.query(
+      `WITH RECURSIVE up(id, parent, depth) AS (
+         SELECT id, parent_principal_id, 0 FROM principals WHERE id = $1
+         UNION ALL
+         SELECT p.id, p.parent_principal_id, up.depth + 1 FROM principals p JOIN up ON p.id = up.parent WHERE up.depth < 16)
+       SELECT id FROM up WHERE parent IS NULL LIMIT 1`, [requesterId])).rows[0];
+    if (!account) return () => undefined;
+    const accountId = String(account.id);
+    return () => {
+      notificationEndpointService.dispatchToPrincipal(accountId, {
+        name: CHANGE_DECIDED_NOTICE, objectType: 'approval', objectId: approvalId,
+        reason: `your ${targetType} change request was ${outcome}; see it on the board: ${approvalDeepLinkPath(approvalId)}`,
+        occurredAt: new Date().toISOString(),
+      }).catch((e) => logCaughtWarning('[ChangeRequestService] decision notice dispatch failed:', e));
+    };
+  }
+
+  /** KA-4 part C: the Service a fulfilled request for a new source was answered by (the decider's evidence), or null. */
+  async fulfilledServiceIdOf(approvalId: string): Promise<string | null> {
+    if (!UUID_PATTERN.test(approvalId)) return null;
+    const row = (await pool.query(
+      `SELECT applied_effect->'fulfilledBy'->>'serviceId' AS service_id FROM approvals
+        WHERE id = $1 AND kind = 'change' AND status = 'fulfilled'`, [approvalId])).rows[0];
+    return row?.service_id ? String(row.service_id) : null;
+  }
+
+  /**
+   * CLOSING A REQUEST FOR A NEW SOURCE (KA-4 part C, owner rulings E629,
+   * E632-E634): a registration that cites a notice (`fulfils`) closes it as
+   * FULFILLED, inside the registering transaction. It is never a decision of
+   * the notice and never a separate act (no route), so no self-decision case
+   * applies: its gate is the very arm that decides a register, root or an
+   * administrator on a STORED login session. Under `FOR UPDATE` it checks the
+   * row is a pending register notice inside its TTL; any failure leaves the
+   * notice as it is and answers `closed: false` with an existing code, and the
+   * registration still applies. The step-up the registration consumed is
+   * recorded as evidence, never consumed again. Returns what the registration
+   * records as `fulfils`, and the requester's decision notice to dispatch
+   * after COMMIT.
+   */
+  async fulfilNotice(client: Queryable, input: {
+    noticeId: string;
+    applierPrincipalId: string;
+    standing: 'root' | 'administrator' | null;
+    storedSession: boolean;
+    fulfilledBy: { approvalId: string | null; serviceId: string; tokenId: string; method: string };
+    actor: AuditActor;
+  }): Promise<{ fulfils: Record<string, unknown>; afterCommit: () => void }> {
+    const noticeId = lower(input.noticeId);
+    const notClosed = (code: string) => ({ fulfils: { approvalId: noticeId, closed: false, code }, afterCommit: () => undefined });
+    if (!UUID_PATTERN.test(noticeId)) return notClosed('TARGET_NOT_FOUND');
+    const row = (await client.query(
+      `SELECT id, kind, status, target_type, change_spec, requester_principal_id, pending_expires_at
+         FROM approvals WHERE id = $1 FOR UPDATE`, [noticeId])).rows[0];
+    const spec = row ? parseJson<Record<string, any>>(row.change_spec, {}) : {};
+    if (!row || row.kind !== 'change' || !isRegisterNotice(String(row.target_type), spec.requested as Record<string, unknown>)) {
+      return notClosed('TARGET_NOT_FOUND');
+    }
+    if (!input.storedSession || input.standing === null) return notClosed('DECIDER_SESSION_KIND');
+    if (row.status !== 'pending') return notClosed('APPROVAL_NOT_PENDING');
+    if (new Date(row.pending_expires_at).getTime() <= Date.now()) return notClosed('PENDING_EXPIRED');
+    const fulfilledBy = {
+      approvalId: input.fulfilledBy.approvalId, serviceId: input.fulfilledBy.serviceId,
+      tokenId: input.fulfilledBy.tokenId, method: input.fulfilledBy.method,
+    };
+    await client.query(
+      `UPDATE approvals SET status = 'fulfilled', decided_by_principal_id = $2, decided_at = NOW(), decider_standing = $3,
+              applied_effect = $4::jsonb, updated_at = NOW()
+        WHERE id = $1 AND status = 'pending'`,
+      [noticeId, input.applierPrincipalId, input.standing, JSON.stringify({ fulfilledBy })]);
+    const requesterId = String(row.requester_principal_id);
+    await this.writeEvent(client, noticeId, 'approval.fulfilled', input.actor, { kind: 'change', targetType: KNOWLEDGE_REGISTER_TARGET, fulfilledBy });
+    await auditService.record({
+      action: 'approval.decide', actor: input.actor, resourceType: 'approval', resourceId: noticeId,
+      metadata: {
+        decision: 'fulfilled', kind: 'change', targetType: KNOWLEDGE_REGISTER_TARGET, fulfilledBy, deciderStanding: input.standing,
+        chain: await auditChainFor(client, requesterId),
+      },
+    }, client as any);
+    const afterCommit = await this.decidedNotice(client as PoolClient, noticeId, requesterId, KNOWLEDGE_REGISTER_TARGET, 'fulfilled');
+    return { fulfils: { approvalId: noticeId, closed: true }, afterCommit };
   }
 
   /**
@@ -2964,13 +3854,55 @@ export class ChangeRequestService {
    * Otherwise null, with the reason the page shows.
    */
   async changeDeciderArm(q: Queryable, viewer: ChangeDeciderViewer, row: { id: string; target_type: string }): Promise<ChangeDeciderArm> {
+    const arm = await this.changeDeciderStanding(q, viewer, row);
+    // Check Note N6, read at runtime: the target's declared self-decision mode
+    // bounds the standings that decide it, whatever arm admitted the session.
+    if (arm.standing && !selfDecisionModeAdmits(String(row.target_type), arm.standing)) {
+      const mode = getChangeTargetDefinition(String(row.target_type))?.selfDecision.mode;
+      return {
+        standing: null,
+        refusal: {
+          status: 403, code: APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
+          message: `a ${String(row.target_type)} change is decided by root or an administrator login session (its self-decision mode is ${String(mode)})`,
+          rule: changeDecidersRule(String(row.target_type)),
+        },
+      };
+    }
+    return arm;
+  }
+
+  /** The standing arm of `changeDeciderArm`, before the declared self-decision mode bounds it. */
+  private async changeDeciderStanding(q: Queryable, viewer: ChangeDeciderViewer, row: { id: string; target_type: string }): Promise<ChangeDeciderArm> {
     const targetType = String(row.target_type);
     const rule = changeDecidersRule(targetType);
-    if (STORED_SESSION_TARGETS.includes(targetType as ChangeTargetType) && !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {
+    if (changeTargetNeedsStoredSession(targetType) && !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {
       return { standing: null, refusal: { status: 403, code: 'DECIDER_SESSION_KIND', message: 'this change is decided on a stored login session', rule } };
     }
+    // Tier `account` (section 8.3): the direct door is the Account's own act,
+    // so the Account it is about decides it, and nobody else (root included).
+    const accountTier = getChangeTargetDefinition(targetType);
+    if (accountTier?.decider.tier === 'account') {
+      const account = accountTier.deciderAccount ? await accountTier.deciderAccount(q, { id: row.id }) : null;
+      if (account && lower(account) === lower(viewer.principalId)) return { standing: 'owner', refusal: null };
+      return {
+        standing: null,
+        refusal: {
+          status: 403, code: APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
+          message: `a ${targetType} change is decided only by the Account it is about, on its own login session: an approval never does what its decider could not do directly`,
+          rule,
+        },
+      };
+    }
+    // RM-1 (design sections 3.4 and 9.1): the repository arm, the decide's and the hub's one copy.
+    const repository = await repositoryDeciderArm(q, viewer, { id: row.id, target_type: targetType }, rule);
+    if (repository) return repository;
     if (viewer.isRoot) return { standing: 'root', refusal: null };
-    const rootOnly = changeTargetNeedsRootSession(targetType);
+    // section 5.1 (4): an owner row of a Group is decided by a root session alone; a manager row reads on.
+    const ownerRow = targetType === 'group.steward'
+      && parseJson<Record<string, any>>((await q.query('SELECT change_spec FROM approvals WHERE id = $1', [row.id])).rows[0]?.change_spec, {}).requested?.role === 'owner';
+    const hardReportDelete = targetType === 'report.delete'
+      && parseJson<Record<string, any>>((await q.query('SELECT change_spec FROM approvals WHERE id = $1', [row.id])).rows[0]?.change_spec, {}).requested?.mode === 'hard';
+    const rootOnly = changeTargetNeedsRootSession(targetType) || ownerRow || hardReportDelete;
     if (viewer.administratorOk && !rootOnly) return { standing: 'administrator', refusal: null };
     const refused = (message: string): ChangeDeciderArm => ({
       standing: null, refusal: { status: 403, code: APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR, message, rule },
@@ -3000,8 +3932,10 @@ export class ChangeRequestService {
          FROM approval_change_objects o WHERE o.approval_id = $1 ORDER BY o.ordinal`,
       [row.id, viewer.principalId])).rows;
     if (objects.length === 0) return refused('this change names no object an owner decides');
-    const personOnly = (PERSON_OWNER_ONLY_TARGETS as readonly string[]).includes(targetType);
-    const managerTier = (MANAGER_TIER_TARGETS as readonly string[]).includes(targetType);
+    void PRINCIPAL_TARGETS;
+  const def = getChangeTargetDefinition(targetType);
+    const personOnly = def ? Boolean(def.decider.personOwnerOnly) : (PERSON_OWNER_ONLY_TARGETS as readonly string[]).includes(targetType);
+    const managerTier = def ? Boolean(def.decider.admitsManagerTier) : (MANAGER_TIER_TARGETS as readonly string[]).includes(targetType);
     let weakest: ChangeDeciderStanding = 'owner';
     for (const object of objects) {
       let standing: ChangeDeciderStanding | null = null;
@@ -3023,7 +3957,14 @@ export class ChangeRequestService {
   }
 
   /** The target re-derived at decide, compared with what the request was filed against. */
-  private async staleReason(client: PoolClient, row: any, targetType: ChangeTargetType, spec: Record<string, any>): Promise<string | null> {
+  private async staleReason(client: PoolClient, row: any, targetType: ChangeTargetType, spec: Record<string, any>,
+    input?: ChangeDecideInput): Promise<string | null> {
+    const registered = getChangeTargetDefinition(targetType);
+    if (registered?.stale) {
+      // The decide input reaches the hook: report.delete runs its evidence
+      // check there, on the deciding session's own facts (E767 amendment A1).
+      return registered.stale(client, row, spec, input);
+    }
     const before = spec.before ?? {};
     const requested = spec.requested ?? {};
     const objects = (await client.query(
@@ -3064,6 +4005,9 @@ export class ChangeRequestService {
       const listed = (await client.query(
         `SELECT 1 FROM knowledge_shared_writers WHERE source_id = $1 AND scope = 'organisation' AND account_id = $2
             AND (expires_at IS NULL OR expires_at > NOW())`, [requested.sourceId, requested.accountId])).rows.length > 0;
+      if (changeRemovesRow(targetType, requested)) {
+        return !listed ? 'the Account was removed from the list meanwhile' : null;
+      }
       return listed ? 'the Account was added to the list meanwhile' : null;
     }
     // ── slice S5: the object, re-read under its row lock, equals what was filed ──
@@ -3113,6 +4057,15 @@ export class ChangeRequestService {
 
   /** section 5.4: the decider narrows, never widens, per target. */
   private narrowed(targetType: ChangeTargetType, requested: Record<string, any>, raw: unknown, before: Record<string, any> = {}): Record<string, any> {
+    // KA-4 part C (owner ruling E629): approving a request for a new source
+    // writes nothing. Refused here, before any self-decision case is read, so
+    // a self-filed notice answers the same code; the rollback leaves the
+    // step-up unspent.
+    if (isRegisterNotice(targetType, requested)) {
+      throw refuse(422, 'APPROVAL_WRITES_NOTHING',
+        'approving a request for a new source writes nothing: register the source citing this request, or deny it',
+        'decider', '5.4', 'an approval writes something; a request for a new source closes when a registration cites it');
+    }
     if (raw === undefined || raw === null) return requested;
     if (typeof raw !== 'object' || Array.isArray(raw)) {
       throw refuse(422, 'EDIT_ONLY_NARROWS', 'editedChange is an object narrowing the requested change', 'decider', '5.4', 'the decider narrows only');
@@ -3123,8 +4076,10 @@ export class ChangeRequestService {
       'untick rows, verbs, scopes or Projects, shorten the expiry, write to read, or narrow a pin; never add', { targetType, ...detail });
     const allowed: Record<string, string[]> = {
       'grant.rows': ['rules', 'expiresAt'], 'credential.scopes': ['scopes'], 'credential.issue': ['scopes', 'transport', 'expiresAt'],
-      'knowledge.compartment': ['projectIds', 'operation', 'expiresAt'], 'knowledge.shared_writer': ['expiresAt'],
+      'knowledge.compartment': ['projectIds', 'operation', 'expiresAt'], 'knowledge.shared_writer': changeRemovesRow(targetType, requested) ? [] : ['expiresAt'],
       'grant.edit': [], 'grant.revoke': [],
+      // KA-2 (K-C15): register narrows its allowed networks and takes the slug as its named edit; certificate nothing.
+      ...KNOWLEDGE_NARROWABLE,
       // slice S4: a role narrows to a lower one; a warrant to a narrower
       // ceiling, lower caps, an earlier expiry or a narrower pin; the rest is
       // approved or denied as filed.
@@ -3132,9 +4087,21 @@ export class ChangeRequestService {
       'warrant.create': WARRANT_NARROWABLE, 'warrant.edit': WARRANT_NARROWABLE, 'warrant.revoke': [], 'warrant.resume': [],
       // slice S5 (section 5.4): no field narrowing: approve the named value or deny.
       ...Object.fromEntries(S5_TARGET_TYPES.map((type) => [type, [] as string[]])),
+      // RM-1 & F2-MAIN S1 / T2a / T2b: a repository, T2a task, or T2b registry change is approved as filed or denied.
+      ...Object.fromEntries([...KNOWLEDGE_REPOSITORY_TARGET_TYPES, ...S1_KNOWLEDGE_REPOSITORY_TARGET_TYPES, ...T2A_TASK_TARGET_TYPES, ...T2B_REGISTRY_TARGET_TYPES].map((type) => [type, [] as string[]])),
+      // slice S7 (section 5.4): a row narrows to a shorter lifetime only; a lifecycle act or a status is approved or denied as filed.
+      ...Object.fromEntries(S7_TARGET_TYPES.map((type) => [type, GROUP_ROW_TARGETS.includes(type) ? ['expiresAt'] : [] as string[]])),
+      // slice S8 (section 5.4): one row, a shorter lifetime only (or as filed for T3b policy/settings/cleanup).
+      'plugin.capability': changeRemovesRow(targetType, requested) ? [] : ['expiresAt'],
     };
-    const outside = Object.keys(edit).filter((key) => !(allowed[targetType] ?? []).includes(key)).sort();
+    const registered = getChangeTargetDefinition(targetType);
+    const allowedFields = allowed[targetType] ?? registered?.narrowableFields ?? [];
+    const outside = Object.keys(edit).filter((key) => !allowedFields.includes(key)).sort();
     if (outside.length > 0) throw narrows(`${outside.join(', ')} cannot be narrowed on a ${targetType} change`, { fields: outside });
+    if (registered?.narrow) return registered.narrow(requested, edit, before, narrows);
+    if (KNOWLEDGE_SOURCE_TARGET_TYPES.includes(targetType)) return narrowKnowledge(targetType, requested, edit, narrows);
+    // KA-3 (K-C15): a configuration change is approved or denied as filed.
+    if (targetType === KNOWLEDGE_CONFIGURATION_TARGET) return requested;
     if (targetType === 'identity.role') {
       if (edit.role === undefined) return requested;
       let role: string;
@@ -3273,15 +4240,19 @@ export class ChangeRequestService {
    * grantee or subject; (c) for a target on a principal (a credential, a
    * Connector, a grant's grantee) is that principal's chain-root Account; (d)
    * is named by a principal-valued field of the APPROVED change (the writer-list
-   * Account, the knowledge subject). Root is not exempt: a second person, or the
-   * break-glass row, decides. Run on the approved spec, before anything is applied.
+   * Account, the knowledge subject). A root or administrator session on a
+   * stored login session is exempt: the cases are lifted and returned, so the
+   * decision is stamped a self-approval. Every other decider, the break-glass
+   * session included, is refused: a second person decides. Run on the
+   * approved spec, before anything is applied.
    */
   private async assertNotSelfDecision(client: PoolClient, row: any, targetType: ChangeTargetType,
-    before: Record<string, any>, approved: Record<string, any>, deciderId: string): Promise<void> {
-    const cases = await this.selfDecisionCases(client, row, targetType, before, approved, deciderId);
+    before: Record<string, any>, approved: Record<string, any>, deciderId: string, viewer?: ChangeDeciderViewer): Promise<string[]> {
+    const { cases, lifted } = selfPreparedCases(viewer ?? null, await this.selfDecisionCases(client, row, targetType, before, approved, deciderId));
     if (cases.length > 0) {
       throw refuse(403, 'SELF_DECISION_REFUSED', SELF_DECISION_MESSAGE, 'decider', '5.5', SELF_DECISION_RULE, { cases });
     }
+    return lifted;
   }
 
   /**
@@ -3332,8 +4303,31 @@ export class ChangeRequestService {
         if (typeof value === 'string' && UUID_PATTERN.test(value)) { named.push({ id: value, case: 'd' }); groups.push(value); }
       }
     }
+    // (d), slice S7: the member or the appointee the approved change names.
+    if ((targetType === 'group.member' || targetType === 'group.steward') && approved.accountPrincipalId) {
+      named.push({ id: String(approved.accountPrincipalId), case: 'd' });
+    }
     if (approved.subject?.type === 'user') named.push({ id: String(approved.subject.id), case: 'd' });
     if (approved.subject?.type === 'group') groups.push(String(approved.subject.id));
+    // Check Note N6: targets registered via defineChangeTarget carry their
+    // explicit per-target `selfDecision` specification in the target table.
+    if (!(BUILT_TARGET_TYPES as readonly string[]).includes(targetType) || Boolean(getChangeTargetDefinition(targetType)?.resolve)) {
+      const refs = collectSelfDecisionRefs(targetType, row, before, approved);
+      for (const h of refs.caseDChainRootIds) {
+        const rootId = await authorityEditExecutor.chainRootAccount(client, String(h));
+        if (rootId) named.push({ id: rootId, case: 'd' });
+      }
+      for (const h of refs.caseCHolderIds) {
+        const rootId = await authorityEditExecutor.chainRootAccount(client, String(h));
+        if (rootId) named.push({ id: rootId, case: 'c' });
+      }
+      for (const principalId of refs.caseDPrincipalIds) {
+        named.push({ id: String(principalId), case: 'd' });
+      }
+      for (const groupId of refs.groupIds) {
+        groups.push(String(groupId));
+      }
+    }
     const found = (await client.query(
       `WITH RECURSIVE subtree AS (
          SELECT id FROM principals WHERE id = $1
@@ -3345,19 +4339,71 @@ export class ChangeRequestService {
          EXISTS (SELECT 1 FROM group_stewards g WHERE g.group_id = ANY($3::uuid[]) AND g.account_principal_id IN (SELECT id FROM subtree)) AS steward`,
       [deciderId, uniqueSorted(named.map((n) => n.id)), uniqueSorted(groups)])).rows[0];
     const hits = new Set((found?.named ?? []).map((id: string) => lower(id)));
-    const cases = [...new Set(named.filter((n) => hits.has(lower(n.id))).map((n) => n.case))];
+    let cases = [...new Set(named.filter((n) => hits.has(lower(n.id))).map((n) => n.case))];
+    // Tier `account` (section 8.3): the change is ABOUT the deciding Account and only it decides, so the
+    // cases that name it as the change's subject, (c) and (d), are the design, not a self-approval; case
+    // (a), its own principal having filed, still holds (another Account files, or the Account acts directly).
+    if (getChangeTargetDefinition(targetType)?.decider.tier === 'account') {
+      cases = cases.filter((c) => c !== 'c' && c !== 'd');
+    }
     if (found?.member || found?.steward) cases.push('b');
+    // RM-1 (design section 3.4): the requester's own Account decides its own
+    // repository attach only when it holds BOTH authorities (an unregister,
+    // when it is the registrant). Erase is never lifted here.
+    const registered = getChangeTargetDefinition(targetType);
+    // Check Note N6: a `never_self_decided_by_requester` target is never lifted by a target hook.
+    if (cases.includes('a') && selfDecisionModeAllowsLiftHook(targetType)) {
+      const liftedByRegistry = registered?.selfDecision.liftCaseA
+        ? await registered.selfDecision.liftCaseA(client, row.target_id ? String(row.target_id) : null, approved, deciderId)
+        : false;
+      const liftedByRepo = !liftedByRegistry && isKnowledgeRepositoryTarget(targetType)
+        && await repositorySelfDecisionLifted(client, targetType, row.target_id ? String(row.target_id) : null, approved, deciderId);
+      if (liftedByRegistry || liftedByRepo) {
+        cases = cases.filter((c) => c !== 'a');
+      }
+    }
     return [...new Set(cases)].sort();
   }
 
   /** The apply per target, with the decider as the standing principal. */
   private async apply(client: PoolClient, row: any, targetType: ChangeTargetType, grantee: Grantee | null, approved: Record<string, any>,
     input: ChangeDecideInput & { deciderStanding: ChangeDeciderStanding; evidence: { tokenId: string; method: string; approvalId: string; deciderPrincipalId: string } },
-    actor: AuditActor): Promise<{ after: Record<string, unknown>; effect: Record<string, unknown>; revertAt: string | null; afterCommit?: () => void }> {
+    actor: AuditActor): Promise<{ after: Record<string, unknown>; effect: Record<string, unknown>; revertAt: string | null; afterCommit?: () => void; signedOrder?: string }> {
     const approvalId = String(row.id);
     const requesterId = String(row.requester_principal_id);
     const deciderScopes = input.deciderScopes ?? [];
     try {
+      const registered = getChangeTargetDefinition(targetType);
+      // Section 8.3, for EVERY target in the table (a target with no runtime
+      // apply, such as the repository targets, included): the decider's tier,
+      // its declared self-decision mode and its scope reach are re-checked
+      // here, inside the decide transaction, before any branch writes.
+      if (registered) {
+        await assertRegisteredDeciderReach(client, registered, row, input);
+      }
+      if (registered?.apply) {
+        if (registered.objectType && registered.decider.objectAction && row.target_id
+          && (registered.objectType === 'project' || registered.objectType === 'phase' || registered.objectType === 'task' || registered.objectType === 'report' || registered.objectType === 'skill')) {
+          const req = input.deciderRequest;
+          const targetId = lower(String(row.target_id));
+          if (!req?.authorization?.authenticated
+            || !(await authorizationRepository.authorizedIds(req.authorization, registered.objectType, [targetId], registered.decider.objectAction, client)).has(targetId)) {
+            throw refuse(403, 'DECIDER_CEILING_EXCEEDED',
+              `this session does not hold ${registered.decider.objectAction} on the ${registered.objectType} itself: an approval never applies what its decider could not do directly`,
+              'decider', '5.1', "the approved change lies within the decider's own authority on the object", { action: registered.decider.objectAction });
+          }
+        }
+        // Note erase design section 1.6: the decide issues the apply context the
+        // erasure-order signer requires, for THIS approval, on THIS transaction.
+        const applyInput = isErasureTarget(targetType)
+          ? { ...input, erasureApplyContext: issueKnowledgeErasureApplyContext({ targetType, approvalId, client }) }
+          : input;
+        const applied = await registered.apply(client, row, approved, applyInput, actor);
+        return {
+          ...applied,
+          after: { ...(parseJson<Record<string, any>>(row.change_spec, {}).before ?? {}), ...applied.after },
+        };
+      }
       if (targetType === 'grant.rows') {
         const rules = approved.rules as ProfileRule[];
         // section 5.1(5): the approved rows lie within the DECIDER's effective authority.
@@ -3453,11 +4499,107 @@ export class ChangeRequestService {
       }
       if (targetType === 'knowledge.shared_writer') {
         const source = await resolveSharedWriterSource(client, approved.sourceId);
+        if (changeRemovesRow(targetType, approved)) {
+          const result = await knowledgeSharedWriterService.removeApprovedDecisionWithin(client, {
+            source, accountId: String(approved.accountId), reason: String(row.reason),
+            approvalId, deciderPrincipalId: input.deciderPrincipalId, actor, standing: administrativeStanding(input.deciderStanding), evidence: input.evidence,
+          });
+          return { after: { listed: false }, effect: { sourceId: source.id, sharedWriter: { accountId: result.accountId, removed: true, auditId: result.auditId } }, revertAt: null };
+        }
         const result = await knowledgeSharedWriterService.addApprovedWithin(client, {
           source, accountId: String(approved.accountId), reason: String(row.reason), expiresAt: String(approved.expiresAt),
           approvalId, deciderPrincipalId: input.deciderPrincipalId, actor, standing: administrativeStanding(input.deciderStanding), evidence: input.evidence,
         });
         return { after: { listed: true }, effect: { sourceId: source.id, sharedWriter: { accountId: result.accountId, auditId: result.auditId } }, revertAt: String(approved.expiresAt) };
+      }
+      if (targetType === KNOWLEDGE_CONFIGURATION_TARGET) {
+        // KA-3 (section 4.2, B1): the owner-plane act's own code, as the
+        // decider, inside the decision's transaction; its root ceiling is
+        // checked first (DECIDER_CEILING_EXCEEDED), which the root-only standing
+        // arm means a decider never reaches.
+        administrativeStanding(input.deciderStanding);
+        const applied = await applyConfigurationTarget(client, {
+          targetId: row.target_id ? String(row.target_id) : null, approved, deciderPrincipalId: input.deciderPrincipalId,
+          deciderScopes, actor, evidence: input.evidence,
+        });
+        return {
+          after: { ...(parseJson<Record<string, any>>(row.change_spec, {}).before ?? {}), ...applied.after }, effect: applied.effect, revertAt: null,
+        };
+      }
+      if (KNOWLEDGE_SOURCE_TARGET_TYPES.includes(targetType)) {
+        // KA-2 (section 4.4): the act's own core function, as the decider, with
+        // the decision's step-up as its evidence; the fingerprint confirmation
+        // is checked again here, inside the transaction (typed when the filer's
+        // chain-root Account is the decider, K-C14).
+        administrativeStanding(input.deciderStanding);
+        const requesterRoot = await authorityEditExecutor.chainRootAccount(client, requesterId);
+        const selfPrepared = Boolean(requesterRoot) && lower(String(requesterRoot)) === lower(input.deciderPrincipalId);
+        const confirmation = assertFingerprintConfirmed(targetType, approved, input.fingerprintConfirmation, selfPrepared);
+        // KA-4 part C: a register change citing a request for a new source
+        // closes it in this transaction (fulfilNotice); `fulfils` is never a
+        // narrowing, so it is the filed citation.
+        let fulfilled: (() => void) | undefined;
+        const citation = targetType === KNOWLEDGE_REGISTER_TARGET && typeof approved.fulfils === 'string' ? approved.fulfils : null;
+        const applied = await applyKnowledgeTarget(client, {
+          targetType, targetId: row.target_id ? String(row.target_id) : null, approved, confirmation,
+          deciderPrincipalId: input.deciderPrincipalId, actor, evidence: input.evidence,
+          ...(citation ? {
+            fulfil: async (transaction: PoolClient, serviceId: string) => {
+              const closing = await this.fulfilNotice(transaction, {
+                noticeId: citation, applierPrincipalId: input.deciderPrincipalId,
+                standing: input.deciderStanding === 'root' || input.deciderStanding === 'administrator' ? input.deciderStanding : null,
+                storedSession: isStoredLoginSessionKind(input.viewer?.authMethod ?? undefined),
+                fulfilledBy: { approvalId, serviceId, tokenId: input.evidence.tokenId, method: input.evidence.method },
+                actor,
+              });
+              fulfilled = closing.afterCommit;
+              return closing.fulfils;
+            },
+          } : {}),
+        });
+        return {
+          after: { ...(parseJson<Record<string, any>>(row.change_spec, {}).before ?? {}), ...applied.after }, effect: applied.effect, revertAt: null,
+          ...(fulfilled ? { afterCommit: fulfilled } : {}),
+        };
+      }
+      if (isKnowledgeRepositoryTarget(targetType)) {
+        // RM-1: the record family's own writer, as the decider, with the decision's step-up as its evidence.
+        const applied = await applyRepositoryTarget(client, {
+          targetType, targetId: row.target_id ? String(row.target_id) : null, approved,
+          deciderPrincipalId: input.deciderPrincipalId, actor, evidence: input.evidence,
+          deciderScopes, deciderRequest: input.deciderRequest ?? null, deciderStanding: input.deciderStanding,
+        });
+        return { after: { ...(parseJson<Record<string, any>>(row.change_spec, {}).before ?? {}), ...applied.after }, effect: applied.effect, revertAt: null };
+      }
+      if (targetType === 'plugin.capability') {
+        // Slice S8 (section 5.1 (5)): the standing arm admitted a root or administrator login session, the loaded manifest its only ceiling.
+        if (isPluginAdminChange(approved) && input.deciderStanding !== 'root' && !scopesSatisfy(deciderScopes, 'services:write' as any)) {
+          throw refuse(403, 'DECIDER_CEILING_EXCEEDED',
+            'this session does not hold services:write: an approval never applies what its decider could not do directly',
+            'decider', '5.1', "the approved change lies within the decider's own authority", { scope: 'services:write' });
+        }
+        const parsed = parseJson<Record<string, any>>(row.change_spec, {});
+        const applied = await applyPluginCapability(client, {
+          approvalId, approved, deciderPrincipalId: input.deciderPrincipalId, actor,
+          ledger: {
+            approvalId, kind: 'change', targetType, deciderStanding: input.deciderStanding, stepUp: input.stepUp,
+            chain: await auditChainFor(client, requesterId),
+          },
+        });
+        return { ...applied, after: { ...(parsed.before ?? {}), ...applied.after } };
+      }
+      if (isGroupPlaneTarget(targetType)) {
+        const parsed = parseJson<Record<string, any>>(row.change_spec, {});
+        const applied = await applyGroupTarget(client, {
+          targetType, targetId: String(row.target_id), approved, grantee,
+          deciderStanding: input.deciderStanding, deciderPrincipalId: input.deciderPrincipalId, authMethod: input.viewer?.authMethod ?? undefined,
+          evidence: input.evidence, reason: String(row.reason ?? ''), actor,
+          ledger: {
+            approvalId, kind: 'change', targetType, deciderStanding: input.deciderStanding, stepUp: input.stepUp,
+            before: parsed.before ?? {}, chain: await auditChainFor(client, requesterId),
+          },
+        });
+        return { ...applied, after: { ...(parsed.before ?? {}), ...applied.after } };
       }
       if ((S4_TARGET_TYPES as readonly string[]).includes(targetType)) {
         // The after-state is the before-state with what the act changed laid
@@ -3605,7 +4747,8 @@ export class ChangeRequestService {
     actor: AuditActor): Promise<{ after: Record<string, unknown>; effect: Record<string, unknown>; revertAt: string | null; afterCommit?: () => void }> {
     const approvalId = String(row.id);
     const targetId = lower(String(row.target_id));
-    const type = S5_OBJECT_TYPE[targetType];
+    const registered = getChangeTargetDefinition(targetType);
+    const type = (registered?.objectType as 'project' | 'phase' | 'task' | 'report' | undefined) ?? S5_OBJECT_TYPE[targetType];
     const request = input.deciderRequest;
     // 1. The decider's own session facts, or nothing is applied.
     if (!request || !request.authorization?.authenticated || !request.principalId
@@ -3615,7 +4758,7 @@ export class ChangeRequestService {
         'decider', '5.1', 'the executor runs its direct predicate on the decider');
     }
     // 2. section 5.1 (5): the decider's own reach on the object.
-    const action = S5_DECIDER_ACTION[targetType];
+    const action = registered ? registered.decider.objectAction : S5_DECIDER_ACTION[targetType];
     if (action && !(await authorizationRepository.authorizedIds(request.authorization, type, [targetId], action, client)).has(targetId)) {
       throw refuse(403, 'DECIDER_CEILING_EXCEEDED',
         `this session does not hold ${action} on the ${type} itself: an approval never applies what its decider could not do directly`,
@@ -3704,6 +4847,18 @@ export class ChangeRequestService {
     if (targetType === 'task.roles') {
       const problem = await this.taskRoleProblem(client, targetId, approved);
       if (problem) throw refuse(problem.status, problem.code, problem.message, 'target', '7.1', 'the roles route admits the holders at decide');
+      if (approved.verificationNone !== undefined) {
+        try {
+          await executors.tasks.setTaskVerificationNoneWithin(client, targetId, Boolean(approved.verificationNone), taskActor, ledger);
+        } catch (e) {
+          throw asChangeRefusal(e, 'decider', '7.1');
+        }
+        return {
+          after: { verificationNone: Boolean(approved.verificationNone), ...(approved.verificationNone ? { verifierPrincipalId: null } : {}) },
+          effect: { taskId: targetId, verificationNone: Boolean(approved.verificationNone) },
+          revertAt: null,
+        };
+      }
       // The roles route's SERVICE_INVOKE_REQUIRED binds a bearer only: every login
       // session that passes the Shepherd reach above holds services:invoke by its
       // role (scopesForRole: the writer, operator and root sets), so a decider never meets it.
@@ -3719,7 +4874,12 @@ export class ChangeRequestService {
     }
     if (targetType === 'task.access' || targetType === 'phase.access') {
       const before = parseJson<Record<string, any>>(row.change_spec, {}).before ?? {};
-      const accessInput = { restricted: Boolean(approved.restricted), reason: reason.slice(0, 1000), actorPrincipalId: request.principalId };
+      const accessInput = {
+        restricted: Boolean(approved.restricted),
+        reason: reason.slice(0, 1000),
+        actorPrincipalId: request.principalId,
+        ...(request.handle ? { actorHandle: request.handle } : {}),
+      };
       if (targetType === 'task.access') {
         await executors.taskAccess.setRestrictedAccess(targetId, accessInput, client);
       } else {

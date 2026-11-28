@@ -171,16 +171,20 @@ CONTROLS = [
      {C2_LINES, C2_FRAGMENT}, None),
     # ── LC-C1: a steward-row write wired into termination ──
     ('W1', 'LC-C1', 'termination removes the subtree\'s steward rows (a bearer-reachable Group-role removal, D-9)', TERMINATE,
-     "      const homePointersCleared = await clearHomePointersForPrincipals(\n        client, ids, actor, 'principal.terminate');\n",
-     "      await client.query('DELETE FROM group_stewards WHERE account_principal_id = ANY($1::uuid[])', [ids]);\n"
-     "      const homePointersCleared = await clearHomePointersForPrincipals(\n        client, ids, actor, 'principal.terminate');\n",
+     "    const homePointersCleared = await clearHomePointersForPrincipals(\n      client, ids, actor, 'principal.terminate');\n",
+     "    await client.query('DELETE FROM group_stewards WHERE account_principal_id = ANY($1::uuid[])', [ids]);\n"
+     "    const homePointersCleared = await clearHomePointersForPrincipals(\n      client, ids, actor, 'principal.terminate');\n",
      {C1_LINES, C1_TERMINATION, TERM_BEARER, TERM_SESSION}, None),
     # ── LC-C3: the route register ──
     ('R1', 'LC-C3', 'the managers scope rule is moved after the /groups rules, so the root rule answers first', SCOPES,
      "  { pattern: /^\\/groups\\/[^/]+\\/managers\\/[^/]+$/, methods: ['DELETE'], scope: 'authenticated' },\n"
+     "  { pattern: /^\\/groups\\/[^/]+\\/knowledge-writers$/, methods: ['GET', 'POST'], scope: 'authenticated' },\n"
+     "  { pattern: /^\\/groups\\/[^/]+\\/knowledge-writers\\/[^/]+$/, methods: ['DELETE'], scope: 'authenticated' },\n"
      "  { pattern: /^\\/groups\\/directory-sync$/, scope: 'root' },\n"
      "  { pattern: /^\\/groups(\\/|$)/, methods: ['GET'], scope: 'principals:read' },\n"
      "  { pattern: /^\\/groups(\\/|$)/, scope: 'root' },\n",
+     "  { pattern: /^\\/groups\\/[^/]+\\/knowledge-writers$/, methods: ['GET', 'POST'], scope: 'authenticated' },\n"
+     "  { pattern: /^\\/groups\\/[^/]+\\/knowledge-writers\\/[^/]+$/, methods: ['DELETE'], scope: 'authenticated' },\n"
      "  { pattern: /^\\/groups\\/directory-sync$/, scope: 'root' },\n"
      "  { pattern: /^\\/groups(\\/|$)/, methods: ['GET'], scope: 'principals:read' },\n"
      "  { pattern: /^\\/groups(\\/|$)/, scope: 'root' },\n"

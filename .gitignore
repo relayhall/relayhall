@@ -69,3 +69,6 @@ backend/data/device/
 graphify-out/
 # Dependency directories may be linked by isolated local checkouts.
 **/node_modules
+
+# Written by setup.sh --with-knowledge-exporter: names a host path of this deployment.
+docker-compose.knowledge-exporter.yml

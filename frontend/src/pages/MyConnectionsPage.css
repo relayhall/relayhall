@@ -16,16 +16,39 @@
 .conn-list { list-style: none; margin: var(--space-4) 0 0; padding: 0; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); overflow: hidden; }
 .conn-item { border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface); }
 .conn-item:last-child { border-bottom: 0; }
-.conn-item-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); padding: var(--space-3); }
-.conn-item-title { flex: 1; min-width: 180px; }
+/* E803: every connection row has ONE composition, whatever its name or its
+   kind label measure: name and kind, last seen and state on the first line,
+   the actions on their own line beneath. A wrapping flex row put a short
+   name's buttons inline and a long name's on a second row. */
+.conn-item-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-areas: "title meta cap state" "tools tools tools tools"; align-items: center; gap: var(--space-2) var(--space-3); padding: var(--space-3) var(--space-4); }
+.conn-item-title { grid-area: title; min-width: 0; }
+.conn-item-row > .conn-status { grid-area: state; justify-self: end; }
+.conn-item-row > .conn-item-cap { grid-area: cap; justify-self: end; }
+.conn-item-row > .conn-item-meta { grid-area: meta; justify-self: end; }
+.conn-item-row > .conn-item-tools { grid-area: tools; }
 .conn-item-name { display: block; margin: 0; color: var(--text-primary); font-size: var(--text-sm); font-weight: var(--font-semibold); }
 .conn-item-title small { display: block; margin-top: var(--space-1); color: var(--text-secondary); font-size: var(--text-xs); }
 .conn-item-meta { color: var(--text-secondary); font-size: var(--text-xs); }
+.conn-item-cap { max-width: 100%; }
 .conn-item-tools { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.conn-item-detail { padding: 0 var(--space-3) var(--space-4); border-top: 1px solid var(--border-subtle); }
+.conn-item-detail { padding: var(--space-3) var(--space-4) var(--space-4); border-top: 1px solid var(--border-subtle); }
 .conn-credential-choice { display: grid; gap: var(--space-1); max-width: 82ch; margin-top: var(--space-3); }
 .conn-credential-choice label { font-size: var(--text-sm); font-weight: var(--font-medium); }
-.conn-credential-choice select { width: 100%; min-width: 0; padding: var(--space-2); border: 1px solid var(--border-default); border-radius: var(--radius-md); background: var(--bg-surface); color: var(--text-primary); }
+
+/* E803: the Main connection's keys, and every scope list, as a padded block
+   of scope chips (.axm-scope, AccessManagerPage.css) rather than one long
+   comma-joined paragraph. */
+.conn-keys { margin: 0 var(--space-4) var(--space-3); padding: var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-elevated); }
+.conn-keys-title { margin: 0; color: var(--text-primary); font-size: var(--text-sm); font-weight: var(--font-semibold); }
+.conn-keys-list { list-style: none; margin: var(--space-2) 0 0; padding: 0; display: grid; gap: var(--space-2); }
+.conn-key { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-surface); }
+.conn-key-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.conn-key-name { color: var(--text-primary); font-size: var(--text-sm); font-weight: var(--font-medium); overflow-wrap: anywhere; }
+.conn-key-note { margin: 0; color: var(--text-secondary); font-size: var(--text-xs); line-height: var(--leading-normal); }
+.conn-scope-chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--space-1); }
+.conn-scope-none { color: var(--text-secondary); font-size: var(--text-xs); }
+.conn-scope-block { display: grid; gap: var(--space-2); max-width: 82ch; margin-top: var(--space-2); padding: var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-elevated); }
+.conn-scope-label { margin: 0; color: var(--text-secondary); font-size: var(--text-sm); }
 
 .conn-status { width: max-content; padding: var(--space-1) var(--space-2); border-radius: var(--radius-full); font-family: var(--font-mono); font-size: var(--text-xs); }
 .conn-status--live { border: 1px solid var(--status-success); color: var(--text-success); background: var(--status-success-soft); }
@@ -39,6 +62,8 @@
 .conn-adv-section { margin-top: var(--space-4); padding-top: var(--space-3); border-top: 1px solid var(--border-subtle); }
 .conn-adv-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2); }
 .conn-adv-section h3 { margin: 0 0 var(--space-2); font-size: var(--text-sm); color: var(--text-primary); }
+/* CLI step-up design C15: the hand-off requester flag of the credential shown. */
+.conn-handoff { display: grid; gap: var(--space-2); justify-items: start; }
 
 .conn-facts { display: grid; grid-template-columns: minmax(160px, max-content) 1fr; gap: var(--space-1) var(--space-3); margin: 0; font-size: var(--text-sm); }
 .conn-facts dt { color: var(--text-secondary); }
@@ -50,8 +75,10 @@
 .conn-agent-meta { color: var(--text-secondary); font-size: var(--text-xs); }
 
 @media (max-width: 640px) {
-  .conn-item-row { align-items: flex-start; }
-  .conn-item-tools { width: 100%; }
+  .conn-item-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "title state" "cap cap" "meta meta" "tools tools"; align-items: start; }
+  .conn-item-row > .conn-item-cap { justify-self: start; max-width: 100%; white-space: normal; }
+  .conn-item-row > .conn-item-meta { justify-self: start; }
+  .conn-keys { margin-inline: var(--space-3); }
   .conn-facts { grid-template-columns: 1fr; }
 }
 
@@ -71,3 +98,9 @@
 .conn-confirm-title { margin: 0 0 var(--space-2); color: var(--text-primary); font-size: var(--text-sm); font-weight: var(--font-semibold); }
 .conn-confirm .conn-actions { margin-top: var(--space-3); }
 .conn-focus-target:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
+.conn-objcap-modes { display: grid; gap: var(--space-2); margin: var(--space-2) 0 var(--space-3); }
+.conn-objcap-mode-option { display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--text-primary); }
+.conn-objcap-projects { display: grid; gap: var(--space-1); max-height: 12rem; overflow-y: auto; padding: var(--space-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-elevated); }
+.conn-objcap-project-row { display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--text-primary); }
+.conn-objcap-json { font-family: var(--font-mono); font-size: var(--text-xs); min-height: 7rem; }

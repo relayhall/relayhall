@@ -66,7 +66,7 @@ export const OAUTH_PROTECTED_RESOURCE_METADATA_PATH =
   `${OAUTH_WELL_KNOWN_ROUTE_PATH}${OAUTH_PROTECTED_RESOURCE_METADATA_SUFFIX}`;
 
 /** OAuth 2.1: the authorization-code grant, and nothing else (see above). */
-export const OAUTH_GRANT_TYPES_SUPPORTED = ['authorization_code'] as const;
+export const OAUTH_GRANT_TYPES_SUPPORTED = ['authorization_code', 'urn:ietf:params:oauth:grant-type:token-exchange'] as const;
 export const OAUTH_RESPONSE_TYPES_SUPPORTED = ['code'] as const;
 /** PKCE is REQUIRED and S256 is the only method accepted. */
 export const OAUTH_CODE_CHALLENGE_METHODS_SUPPORTED = ['S256'] as const;

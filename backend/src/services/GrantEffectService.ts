@@ -173,9 +173,14 @@ export class GrantEffectService {
         },
       });
     }
-    // Every inventory reader lets this holder through without a source.
-    const bypassed = !row.parent && !row.legacy_identity
+    // Every inventory reader lets this holder through without a direct grant row:
+    // an Account whose role derives root and is an administrator role, or a
+    // parented non-legacy principal (E744: warrant, R3 and mint ceilings evaluate
+    // the delegation chain rather than raw grants on Connectors or Agents).
+    const parentedNonLegacy = Boolean(row.parent) && !row.legacy_identity;
+    const adminAccountBypassed = !row.parent && !row.legacy_identity
       && ADMINISTRATOR_ROLES.has(role.toLowerCase()) && scopesForRole(role).includes('root');
+    const bypassed = parentedNonLegacy || adminAccountBypassed;
     return { probes, bypassed };
   }
 

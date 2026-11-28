@@ -68,6 +68,11 @@ import { liveStewardRows } from '../utils/liveStewardCondition';
 import { scopesForRole } from '../utils/identityScopes';
 import { auditChainFor } from '../utils/auditChain';
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A requested owner as a denied row records it: a principal UUID in lowercase, else null (never the raw text). */
+const auditedOwnerId = (id: string | null): string | null => (typeof id === 'string' && UUID.test(id) ? id.toLowerCase() : null);
+
 type Queryable = { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> };
 
 export const GROUP_OWNER_ROLE_REQUIRED = 'GROUP_OWNER_ROLE_REQUIRED';
@@ -127,7 +132,9 @@ export function stewardTransferRefusalCode(error: unknown): string | null {
  * THE ONE WRITER of a steward transfer's denied row (C.6): outside any
  * transaction, best-effort like every refusal audit (a ledger outage never
  * turns a refusal into an admission), with the refusal code, the clause, the
- * group-owner standing and the owners the act had read.
+ * group-owner standing and the owners the act had read. The requested owner
+ * is recorded only as a principal UUID, in lowercase: a pre-act refusal of a
+ * malformed request names a non-UUID string as null, never the raw text.
  */
 export async function recordStewardTransferRefusal(
   target: StewardTransferRefusalTarget,
@@ -139,7 +146,7 @@ export async function recordStewardTransferRefusal(
     resourceType: target.objectType, resourceId: target.objectId,
     metadata: {
       refusal: code, clause: 'LENSES-c C.6', subject: 'decider', standing: 'group-owner',
-      oldOwnerPrincipalId: target.currentOwnerId, newOwnerPrincipalId: target.targetOwnerId,
+      oldOwnerPrincipalId: target.currentOwnerId, newOwnerPrincipalId: auditedOwnerId(target.targetOwnerId),
       oldOwnerKind: kinds.old, newOwnerKind: kinds.new,
     },
   }).catch(() => undefined);

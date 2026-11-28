@@ -514,6 +514,11 @@ function assertIssuerShape(issuer: string): void {
   }
 }
 
+function requiredClaimKeys(requiredClaims: Record<string, unknown> | null | undefined): string[] {
+  if (!requiredClaims || typeof requiredClaims !== 'object' || Array.isArray(requiredClaims)) return [];
+  return Object.keys(requiredClaims).sort();
+}
+
 export class IdentityProviderService {
   async list(): Promise<IdentityProvider[]> {
     const result = await pool.query(`SELECT ${SELECT_COLUMNS} FROM identity_providers ORDER BY created_at`);
@@ -831,6 +836,10 @@ export class IdentityProviderService {
         status: created.status,
         subject_immutable: created.subjectImmutable,
         provisioning_mode: created.provisioningMode,
+        group_binding_mode: created.groupBindingMode,
+        groups_claim: created.groupsClaim,
+        login_group_whitelist_enabled: created.loginGroupWhitelistEnabled,
+        required_claims_keys: requiredClaimKeys(created.requiredClaims),
         allow_private_issuer_address: created.allowPrivateIssuerAddress,
         allow_claim_matching: created.allowClaimMatching,
         retain_id_token: created.retainIdToken,
@@ -1000,6 +1009,12 @@ export class IdentityProviderService {
         // at all, so the transition is legible in the ledger on both sides.
         login_group_whitelist_enabled_before: current.loginGroupWhitelistEnabled,
         login_group_whitelist_enabled_after: updated.loginGroupWhitelistEnabled,
+        group_binding_mode_before: current.groupBindingMode,
+        group_binding_mode_after: updated.groupBindingMode,
+        groups_claim_before: current.groupsClaim,
+        groups_claim_after: updated.groupsClaim,
+        required_claims_keys_before: requiredClaimKeys(current.requiredClaims),
+        required_claims_keys_after: requiredClaimKeys(updated.requiredClaims),
         provisioning_mode: updated.provisioningMode,
         allow_claim_matching: updated.allowClaimMatching,
         retain_id_token: updated.retainIdToken,
@@ -1174,6 +1189,467 @@ export class IdentityProviderService {
         WHERE id = $1`,
       [id, !ok, jwksRefreshed],
     );
+  }
+
+  // ── E716 (F2-MAIN T3d): transactional *Within helpers for identity_provider.policy ──
+
+  async createWithin(
+    client: PoolClient,
+    input: CreateIdentityProviderInput & { allocatedId?: string },
+    actor: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<IdentityProvider> {
+    assertIssuerShape(input.issuer);
+    const status = input.status ?? 'disabled';
+    const provisioningMode = input.provisioningMode ?? 'invited';
+    if (status === 'active') {
+      this.assertActivatable({ subjectImmutable: input.subjectImmutable, provisioningMode, scimClientPrincipalId: null });
+      const activeCheck = await client.query(
+        `SELECT id FROM identity_providers WHERE status = 'active' LIMIT 1`,
+      );
+      if (activeCheck.rows.length > 0) {
+        throw new IdentityProviderError(
+          'PROVIDER_SECOND_ACTIVE',
+          'exactly one Identity provider may be enabled (SS-14a). Disable the current one first.',
+        );
+      }
+    }
+
+    const heartbeatIntervalHours = heartbeatIntervalOf(input.scimHeartbeatIntervalHours) ?? null;
+    const stepUpPolicy = validateStepUpPolicy(input.stepUpPolicy) ?? null;
+    const id = input.allocatedId ?? crypto.randomUUID();
+    const secret = input.clientSecret ? encryptCredentialSecret(input.clientSecret, id) : null;
+    const privateKey = input.clientPrivateKey ? encryptCredentialSecret(input.clientPrivateKey, id) : null;
+
+    const result = await client.query(
+      `INSERT INTO identity_providers (
+         id, name, status, issuer, discovery_url, client_id, client_auth_method,
+         client_secret_ct, client_secret_key_id, client_private_key_ct, client_private_key_key_id,
+         scopes_requested, extra_authorize_params, additional_endpoint_origins,
+         handle_claim, display_name_claim, email_claim, groups_claim, required_claims,
+         subject_immutable, provisioning_mode, group_binding_mode,
+         scim_group_ref_attribute,
+         login_group_whitelist_enabled,
+         allow_private_issuer_address, allow_claim_matching, retain_id_token, provider_owns_profile,
+         clock_skew_seconds, session_ttl_seconds,
+         authentication_request_ttl_seconds, backchannel_logout_enabled, created_by_principal_id,
+         scim_heartbeat_interval_hours, step_up_policy)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15,$16,$17,$18,$19::jsonb,
+               $20,$21,$22,$34,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$35::jsonb)
+       RETURNING ${SELECT_COLUMNS}`,
+      [
+        id,
+        input.name,
+        status,
+        input.issuer,
+        input.discoveryUrl ?? defaultDiscoveryUrl(input.issuer),
+        input.clientId,
+        input.clientAuthMethod ?? 'client_secret_basic',
+        secret?.ciphertext ?? null,
+        secret?.encryptionKeyId ?? null,
+        privateKey?.ciphertext ?? null,
+        privateKey?.encryptionKeyId ?? null,
+        input.scopesRequested ?? 'openid profile email',
+        JSON.stringify(input.extraAuthorizeParams ?? {}),
+        JSON.stringify(input.additionalEndpointOrigins ?? []),
+        input.handleClaim ?? 'preferred_username',
+        input.displayNameClaim ?? 'name',
+        input.emailClaim ?? 'email',
+        input.groupsClaim ?? null,
+        JSON.stringify(input.requiredClaims ?? {}),
+        input.subjectImmutable,
+        provisioningMode,
+        input.groupBindingMode ?? 'off',
+        input.loginGroupWhitelistEnabled ?? false,
+        input.allowPrivateIssuerAddress ?? false,
+        input.allowClaimMatching ?? false,
+        input.retainIdToken ?? false,
+        input.providerOwnsProfile ?? false,
+        input.clockSkewSeconds ?? 60,
+        input.sessionTtlSeconds ?? null,
+        input.authenticationRequestTtlSeconds ?? 600,
+        input.backchannelLogoutEnabled ?? false,
+        actor.principalId ?? null,
+        heartbeatIntervalHours,
+        validateScimGroupRefAttribute(input.scimGroupRefAttribute) ?? 'externalId',
+        stepUpPolicy === null ? null : JSON.stringify(stepUpPolicy),
+      ],
+    ).catch((error: unknown) => {
+      if (isUniqueViolation(error, 'ux_identity_providers_issuer')) {
+        throw new IdentityProviderError('PROVIDER_ISSUER_TAKEN', 'an Identity provider is already configured for that issuer');
+      }
+      throw error;
+    });
+    const created = mapRow(result.rows[0]);
+    await syncHeartbeatRow(client, created.id, created.scimHeartbeatIntervalHours);
+    await auditService.record({
+      action: 'identity_provider.create',
+      actor,
+      resourceType: 'identity_provider',
+      resourceId: created.id,
+      metadata: {
+        issuer: created.issuer,
+        status: created.status,
+        subject_immutable: created.subjectImmutable,
+        provisioning_mode: created.provisioningMode,
+        group_binding_mode: created.groupBindingMode,
+        groups_claim: created.groupsClaim,
+        login_group_whitelist_enabled: created.loginGroupWhitelistEnabled,
+        required_claims_keys: requiredClaimKeys(created.requiredClaims),
+        allow_private_issuer_address: created.allowPrivateIssuerAddress,
+        allow_claim_matching: created.allowClaimMatching,
+        retain_id_token: created.retainIdToken,
+        scim_heartbeat_interval_hours: created.scimHeartbeatIntervalHours,
+        step_up_policy: created.stepUpPolicy,
+        ...(decisionLedger ? { decisionLedger } : {}),
+      },
+    }, client);
+    return created;
+  }
+
+  async updateWithin(
+    client: PoolClient,
+    id: string,
+    input: UpdateIdentityProviderInput,
+    actor: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<IdentityProvider> {
+    const current = await this.get(id, client);
+    if (!current) throw new IdentityProviderError('PROVIDER_NOT_FOUND', 'no such Identity provider');
+    if (input.issuer !== undefined) assertIssuerShape(input.issuer);
+
+    const next = {
+      subjectImmutable: input.subjectImmutable ?? current.subjectImmutable,
+      provisioningMode: input.provisioningMode ?? current.provisioningMode,
+      scimClientPrincipalId: current.scimClientPrincipalId,
+    };
+    let status = input.status ?? current.status;
+    let disabledBySubjectDeclaration = false;
+    if (
+      input.status === undefined &&
+      input.subjectImmutable === false &&
+      current.subjectImmutable &&
+      status === 'active'
+    ) {
+      status = 'disabled';
+      disabledBySubjectDeclaration = true;
+    }
+    if (status === 'active') {
+      this.assertActivatable(next);
+      const activeCheck = await client.query(
+        `SELECT id FROM identity_providers WHERE status = 'active' AND id <> $1::uuid LIMIT 1`,
+        [id],
+      );
+      if (activeCheck.rows.length > 0) {
+        throw new IdentityProviderError(
+          'PROVIDER_SECOND_ACTIVE',
+          'exactly one Identity provider may be enabled (SS-14a). Disable the current one first.',
+        );
+      }
+    }
+
+    const secret = input.clientSecret ? encryptCredentialSecret(input.clientSecret, id) : undefined;
+    const privateKey = input.clientPrivateKey ? encryptCredentialSecret(input.clientPrivateKey, id) : undefined;
+    const heartbeatIntervalHours = heartbeatIntervalOf(input.scimHeartbeatIntervalHours);
+    const stepUpPolicy = validateStepUpPolicy(input.stepUpPolicy);
+
+    const result = await client.query(
+      `UPDATE identity_providers SET
+         name = COALESCE($2, name),
+         status = $3,
+         issuer = COALESCE($4, issuer),
+         discovery_url = COALESCE($5, discovery_url),
+         client_id = COALESCE($6, client_id),
+         client_auth_method = COALESCE($7, client_auth_method),
+         client_secret_ct = COALESCE($8, client_secret_ct),
+         client_secret_key_id = COALESCE($9, client_secret_key_id),
+         client_private_key_ct = COALESCE($10, client_private_key_ct),
+         client_private_key_key_id = COALESCE($11, client_private_key_key_id),
+         scopes_requested = COALESCE($12, scopes_requested),
+         extra_authorize_params = COALESCE($13::jsonb, extra_authorize_params),
+         additional_endpoint_origins = COALESCE($14::jsonb, additional_endpoint_origins),
+         handle_claim = COALESCE($15, handle_claim),
+         display_name_claim = COALESCE($16, display_name_claim),
+         email_claim = COALESCE($17, email_claim),
+         groups_claim = COALESCE($18, groups_claim),
+         required_claims = COALESCE($19::jsonb, required_claims),
+         subject_immutable = $20,
+         provisioning_mode = $21,
+         group_binding_mode = COALESCE($22, group_binding_mode),
+         scim_group_ref_attribute = COALESCE($34, scim_group_ref_attribute),
+         login_group_whitelist_enabled = COALESCE($31, login_group_whitelist_enabled),
+         allow_private_issuer_address = COALESCE($23, allow_private_issuer_address),
+         allow_claim_matching = COALESCE($24, allow_claim_matching),
+         retain_id_token = COALESCE($25, retain_id_token),
+         provider_owns_profile = COALESCE($26, provider_owns_profile),
+         clock_skew_seconds = COALESCE($27, clock_skew_seconds),
+         session_ttl_seconds = COALESCE($28, session_ttl_seconds),
+         authentication_request_ttl_seconds = COALESCE($29, authentication_request_ttl_seconds),
+         backchannel_logout_enabled = COALESCE($30, backchannel_logout_enabled),
+         scim_heartbeat_interval_hours = CASE WHEN $32::boolean THEN $33::integer ELSE scim_heartbeat_interval_hours END,
+         step_up_policy = CASE WHEN $35::boolean THEN $36::jsonb ELSE step_up_policy END,
+         updated_at = now()
+       WHERE id = $1
+       RETURNING ${SELECT_COLUMNS}`,
+      [
+        id,
+        input.name ?? null,
+        status,
+        input.issuer ?? null,
+        input.discoveryUrl ?? null,
+        input.clientId ?? null,
+        input.clientAuthMethod ?? null,
+        secret?.ciphertext ?? null,
+        secret?.encryptionKeyId ?? null,
+        privateKey?.ciphertext ?? null,
+        privateKey?.encryptionKeyId ?? null,
+        input.scopesRequested ?? null,
+        input.extraAuthorizeParams ? JSON.stringify(input.extraAuthorizeParams) : null,
+        input.additionalEndpointOrigins ? JSON.stringify(input.additionalEndpointOrigins) : null,
+        input.handleClaim ?? null,
+        input.displayNameClaim ?? null,
+        input.emailClaim ?? null,
+        input.groupsClaim ?? null,
+        input.requiredClaims ? JSON.stringify(input.requiredClaims) : null,
+        next.subjectImmutable,
+        next.provisioningMode,
+        input.groupBindingMode ?? null,
+        input.allowPrivateIssuerAddress ?? null,
+        input.allowClaimMatching ?? null,
+        input.retainIdToken ?? null,
+        input.providerOwnsProfile ?? null,
+        input.clockSkewSeconds ?? null,
+        input.sessionTtlSeconds ?? null,
+        input.authenticationRequestTtlSeconds ?? null,
+        input.backchannelLogoutEnabled ?? null,
+        input.loginGroupWhitelistEnabled ?? null,
+        heartbeatIntervalHours !== undefined,
+        heartbeatIntervalHours ?? null,
+        validateScimGroupRefAttribute(input.scimGroupRefAttribute) ?? null,
+        stepUpPolicy !== undefined,
+        stepUpPolicy === undefined || stepUpPolicy === null ? null : JSON.stringify(stepUpPolicy),
+      ],
+    ).catch((error: unknown) => {
+      if (isUniqueViolation(error, 'ux_identity_providers_issuer')) {
+        throw new IdentityProviderError('PROVIDER_ISSUER_TAKEN', 'an Identity provider is already configured for that issuer');
+      }
+      throw error;
+    });
+    const updated = mapRow(result.rows[0]);
+    if (heartbeatIntervalHours !== undefined && heartbeatIntervalHours !== current.scimHeartbeatIntervalHours) {
+      await syncHeartbeatRow(client, id, updated.scimHeartbeatIntervalHours);
+    }
+    await auditService.record({
+      action: 'identity_provider.update',
+      actor,
+      resourceType: 'identity_provider',
+      resourceId: id,
+      metadata: {
+        status_before: current.status,
+        status_after: updated.status,
+        subject_immutable_before: current.subjectImmutable,
+        subject_immutable_after: updated.subjectImmutable,
+        disabled_by_subject_declaration: disabledBySubjectDeclaration,
+        login_group_whitelist_enabled_before: current.loginGroupWhitelistEnabled,
+        login_group_whitelist_enabled_after: updated.loginGroupWhitelistEnabled,
+        group_binding_mode_before: current.groupBindingMode,
+        group_binding_mode_after: updated.groupBindingMode,
+        groups_claim_before: current.groupsClaim,
+        groups_claim_after: updated.groupsClaim,
+        required_claims_keys_before: requiredClaimKeys(current.requiredClaims),
+        required_claims_keys_after: requiredClaimKeys(updated.requiredClaims),
+        provisioning_mode: updated.provisioningMode,
+        allow_claim_matching: updated.allowClaimMatching,
+        retain_id_token: updated.retainIdToken,
+        scim_heartbeat_interval_hours_before: current.scimHeartbeatIntervalHours,
+        scim_heartbeat_interval_hours_after: updated.scimHeartbeatIntervalHours,
+        step_up_policy_before: current.stepUpPolicy,
+        step_up_policy_after: updated.stepUpPolicy,
+        ...(decisionLedger ? { decisionLedger } : {}),
+      },
+    }, client);
+    return updated;
+  }
+
+  async setScimClientWithin(
+    client: PoolClient,
+    id: string,
+    principalId: string | null,
+    actor: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<IdentityProvider> {
+    const provider = await this.get(id, client);
+    if (!provider) throw new IdentityProviderError('PROVIDER_NOT_FOUND', 'no such Identity provider');
+    if (principalId === null && provider.status === 'active' && provider.provisioningMode === 'directory') {
+      throw new IdentityProviderError(
+        'PROVIDER_DIRECTORY_MODE_UNAVAILABLE',
+        'this Identity provider is enabled in directory mode, which binds only through the expected Identity links its SCIM client writes (SS-22): switch it to invited or jit, or disable it, before clearing the SCIM client',
+      );
+    }
+    if (principalId !== null) {
+      const target = await client.query(
+        'SELECT kind, status, legacy_identity, parent_principal_id FROM principals WHERE id = $1',
+        [principalId],
+      );
+      const row = target.rows[0];
+      if (!row) {
+        throw new IdentityProviderError('PROVIDER_SCIM_CLIENT_NOT_FOUND', 'that principalId resolves to no principal');
+      }
+      if (row.kind !== 'service' || row.parent_principal_id !== null) {
+        throw new IdentityProviderError(
+          'PROVIDER_SCIM_CLIENT_INVALID',
+          "the SCIM client is a parentless service Account, whose Connector presents the credential (A17.2/A24). A human Account, an Agent or a Connector itself is refused here.",
+        );
+      }
+      if (row.status !== 'active' || row.legacy_identity === true) {
+        throw new IdentityProviderError(
+          'PROVIDER_SCIM_CLIENT_INVALID',
+          'the SCIM client must be an active, non-legacy service Account',
+        );
+      }
+      if ((await registryConnectorsOf(client, principalId)).length === 0) {
+        throw new IdentityProviderError(
+          'PROVIDER_SCIM_CLIENT_UNPAIRED',
+          'that service Account is paired with no registry Connector (A17.2): register a Connector under it before naming it as the SCIM client',
+        );
+      }
+    }
+    let result;
+    try {
+      result = await client.query(
+        `UPDATE identity_providers SET scim_client_principal_id = $2, updated_at = now()
+          WHERE id = $1 RETURNING ${SELECT_COLUMNS}`,
+        [id, principalId],
+      );
+    } catch (error) {
+      if ((error as { code?: string }).code === '23505') {
+        throw new IdentityProviderError(
+          'PROVIDER_SCIM_CLIENT_TAKEN',
+          'that service Account is already the SCIM client of another Identity provider; one Account provisions for one provider, so that resolution stays a function',
+        );
+      }
+      if ((error as { code?: string }).code === '23514') {
+        throw new IdentityProviderError(
+          'PROVIDER_DIRECTORY_MODE_UNAVAILABLE',
+          'this Identity provider is enabled in directory mode, which binds only through the expected Identity links its SCIM client writes (SS-22): switch it to invited or jit, or disable it, before clearing the SCIM client',
+        );
+      }
+      throw error;
+    }
+    const updated = mapRow(result.rows[0]);
+    await auditService.record({
+      action: principalId === null ? 'identity_provider.scim_client.clear' : 'identity_provider.scim_client.set',
+      actor,
+      resourceType: 'identity_provider',
+      resourceId: id,
+      metadata: {
+        previous_scim_client_principal_id: provider.scimClientPrincipalId,
+        scim_client_principal_id: principalId,
+        ...(decisionLedger ? { decisionLedger } : {}),
+      },
+    }, client);
+    return updated;
+  }
+
+  async removeWithin(
+    client: PoolClient,
+    id: string,
+    actor: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<void> {
+    const current = await this.get(id, client);
+    if (!current) throw new IdentityProviderError('PROVIDER_NOT_FOUND', 'no such Identity provider');
+    const links = await client.query(
+      'SELECT count(*)::int AS n FROM identity_links WHERE identity_provider_id = $1',
+      [id],
+    );
+    const linkCount = Number(links.rows[0]?.n ?? 0);
+    if (linkCount > 0) {
+      throw new IdentityProviderError(
+        'PROVIDER_HAS_IDENTITY_LINKS',
+        `this Identity provider has ${linkCount} Identity link(s) and cannot be deleted: `
+          + 'disable it instead, which stops new linking and keeps every link and its '
+          + 'revocation history (§7.3, SS-8)',
+      );
+    }
+    await syncHeartbeatRow(client, id, null);
+    await directoryCarriageService.withProviderRemoval(client, id, actor, async () => {
+      await client.query('DELETE FROM identity_providers WHERE id = $1', [id]);
+    });
+    await auditService.record({
+      action: 'identity_provider.delete',
+      actor,
+      resourceType: 'identity_provider',
+      resourceId: id,
+      metadata: {
+        issuer: current.issuer,
+        ...(decisionLedger ? { decisionLedger } : {}),
+      },
+    }, client);
+  }
+
+  async addLoginGroupWithin(
+    client: PoolClient,
+    providerId: string,
+    groupId: string,
+    actor: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<void> {
+    const current = await this.get(providerId, client);
+    if (!current) throw new IdentityProviderError('PROVIDER_NOT_FOUND', 'no such Identity provider');
+    const inserted = await client.query(
+      `INSERT INTO identity_provider_login_groups (identity_provider_id, group_id, added_by_principal_id)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (identity_provider_id, group_id) DO NOTHING
+       RETURNING group_id`,
+      [providerId, groupId, actor.principalId ?? null],
+    ).catch((error: unknown) => {
+      if (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === '23503') {
+        throw new IdentityProviderError('LOGIN_GROUP_NOT_FOUND', 'no such Group');
+      }
+      throw error;
+    });
+    if (inserted.rows.length === 0) return;
+    await auditService.record({
+      action: 'identity_provider.login_group_add',
+      actor,
+      resourceType: 'identity_provider',
+      resourceId: providerId,
+      metadata: {
+        group_id: groupId,
+        ...(decisionLedger ? { decisionLedger } : {}),
+      },
+    }, client);
+  }
+
+  async removeLoginGroupWithin(
+    client: PoolClient,
+    providerId: string,
+    groupId: string,
+    actor: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<void> {
+    const current = await this.get(providerId, client);
+    if (!current) throw new IdentityProviderError('PROVIDER_NOT_FOUND', 'no such Identity provider');
+    const removed = await client.query(
+      `DELETE FROM identity_provider_login_groups
+        WHERE identity_provider_id = $1 AND group_id = $2
+        RETURNING group_id`,
+      [providerId, groupId],
+    );
+    if (removed.rows.length === 0) {
+      throw new IdentityProviderError('LOGIN_GROUP_NOT_LISTED', 'that Group does not gate login at this Identity provider');
+    }
+    await auditService.record({
+      action: 'identity_provider.login_group_remove',
+      actor,
+      resourceType: 'identity_provider',
+      resourceId: providerId,
+      metadata: {
+        group_id: groupId,
+        ...(decisionLedger ? { decisionLedger } : {}),
+      },
+    }, client);
   }
 }
 

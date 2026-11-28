@@ -1,0 +1,37 @@
+/* The session line on a board card (telemetry design v3 section 4.3, plane 4).
+   Green with the radio icon while a linked session is active, amber with the
+   warning icon when every linked session went quiet without finishing, grey
+   otherwise. The icon and the words carry the state, so colour is never the
+   only signal. */
+.task-session-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
+.task-session-line--active {
+  color: var(--text-success);
+  font-weight: 600;
+}
+
+.task-session-line--attention {
+  color: var(--text-warning);
+  font-weight: 600;
+}
+
+.task-session-line--quiet {
+  color: var(--text-secondary);
+}
+
+.task-session-line-icon {
+  flex: none;
+}
+
+.task-session-line-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

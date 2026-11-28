@@ -8,6 +8,7 @@ import { feedEventService, feedActorFields } from './FeedEventService';
 import { lifecyclePolicyService } from './LifecyclePolicyService';
 import { auditSkillRefusals } from '../utils/skillRefusalAudit';
 import { groupOwnerCondition } from '../utils/groupOwnerCondition';
+import { activeObjectRoleCondition } from '../utils/objectRoleCondition';
 import {
   groupOwnershipStandingTest, groupTransferAuditFields, type GroupTransferStanding,
 } from './GroupOwnershipTransfer';
@@ -127,6 +128,12 @@ export function draftVisibilitySql(viewer: SkillViewer, param: string | null, po
   if (param) {
     arms.push(`s.owner_principal_id = ${param}::uuid`);
     arms.push(groupOwnerCondition({ owner: 's.owner_principal_id', account: param, tier: 'use' }));
+    arms.push(activeObjectRoleCondition({
+      objectTypeSql: "'skill'",
+      objectIdSql: 's.id',
+      accountParam: param,
+      rolesSql: "ARRAY['admin', 'manager']::text[]",
+    }));
   }
   if (viewer.administrator) {
     if (point || viewer.allOwners) arms.push('TRUE');
@@ -435,6 +442,164 @@ export class SkillManager {
    * Principal the lifecycle event and trigger 083 check. The note is free
    * prose and never enters the row.
    */
+  async transitionWithin(
+    client: PoolClient,
+    skillId: string,
+    versionRef: string,
+    status: SkillVersionStatus,
+    actorPrincipalId: string | undefined,
+    note: string | undefined,
+    expectedRevision: string,
+    audit?: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<SkillVersion> {
+    const actor = requireActor(actorPrincipalId);
+    this.requireRevision(expectedRevision);
+    const catalog = await client.query('SELECT * FROM skills WHERE id = $1 FOR UPDATE', [skillId]);
+    this.assertRevision(catalog.rows[0], expectedRevision, skillId);
+    const version = await this.findVersionForUpdate(client, skillId, versionRef);
+    let publisherHandle = '';
+    if (status === 'published') {
+      const principal = await client.query('SELECT kind, handle FROM principals WHERE id = $1', [actor]);
+      if (principal.rows[0]?.kind !== 'human') {
+        throw new SkillContractError(403, 'HUMAN_REVIEW_REQUIRED', 'Publishing requires a human Principal');
+      }
+      if (version.created_by_principal_id === actor) {
+        throw new SkillContractError(409, 'INDEPENDENT_REVIEW_REQUIRED', 'A creator cannot publish their own Skill Version');
+      }
+      publisherHandle = String(principal.rows[0].handle ?? '');
+    }
+    await lifecyclePolicyService.evaluate(client, {
+      action: 'skill-version.transition',
+      subject: { kind: 'skill-version', id: version.id, revision: expectedRevision },
+      current: { skillId, status: version.status },
+      proposed: { skillId, status },
+    });
+    await client.query(
+      `INSERT INTO skill_version_events (skill_version_id, status, actor_principal_id, note)
+       VALUES ($1, $2, $3, $4)`, [version.id, status, actor, note || null],
+    );
+    if (status === 'published') {
+      const recordedBy: AuditActor = audit ?? { handle: publisherHandle, authMethod: 'unknown' };
+      await auditService.record({
+        action: 'skill.publish',
+        actor: { ...recordedBy, principalId: actor },
+        resourceType: 'skill',
+        resourceId: skillId,
+        metadata: {
+          skillVersionId: String(version.id),
+          version: Number(version.version),
+          previousStatus: version.status,
+          status,
+          previousPublishedVersionId: catalog.rows[0].current_published_version_id ?? null,
+          contentSha256: version.content_sha256,
+          ...(decisionLedger ? { decisionLedger } : {}),
+        },
+      }, client);
+    } else {
+      const event = status === 'review' ? { action: 'skill.submit_review' }
+        : status === 'draft' ? { action: 'skill.reject' } : { action: 'skill.retire' };
+      await auditService.record({
+        ...event,
+        actor: skillAuditActor(actor, audit),
+        resourceType: 'skill',
+        resourceId: skillId,
+        metadata: {
+          skillVersionId: String(version.id),
+          version: Number(version.version),
+          previousStatus: version.status,
+          status,
+          ...(decisionLedger ? { decisionLedger } : {}),
+        },
+      }, client);
+    }
+    if (status === 'draft' || status === 'review') {
+      await client.query(
+        'UPDATE skills SET revision = gen_random_uuid(), updated_at = now() WHERE id = $1', [skillId],
+      );
+    }
+    await feedEventService.emit(client, {
+      name: 'skill.updated', objectType: 'skill', objectId: skillId,
+      actorPrincipalId: actor ?? null, payload: { versionStatus: status },
+    });
+    const refreshed = await client.query(
+      'SELECT * FROM skill_version_state WHERE skill_id = $1 AND id = $2::uuid',
+      [skillId, version.id],
+    );
+    return this.mapVersionRow(refreshed.rows[0] ?? { ...version, status }, true);
+  }
+
+  async setGlobalWithin(
+    client: PoolClient,
+    skillId: string,
+    isGlobal: boolean,
+    expectedRevision: string,
+    audit?: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<{ id: string; isGlobal: boolean; revision: string }> {
+    this.requireRevision(expectedRevision);
+    const current = await client.query('SELECT id, revision::text AS revision FROM skills WHERE id = $1 FOR UPDATE', [skillId]);
+    this.assertRevision(current.rows[0], expectedRevision, skillId);
+    const result = await client.query(
+      `UPDATE skills SET is_global = $2, revision = gen_random_uuid(), updated_at = now()
+       WHERE id = $1 AND revision = $3::uuid RETURNING id, revision::text AS revision`,
+      [skillId, isGlobal, expectedRevision],
+    );
+    await auditService.record({
+      action: 'skill.set_global',
+      actor: skillAuditActor(undefined, audit),
+      resourceType: 'skill',
+      resourceId: skillId,
+      metadata: {
+        isGlobal,
+        ...(decisionLedger ? { decisionLedger } : {}),
+      },
+    }, client);
+    await feedEventService.emit(client, {
+      name: 'skill.updated', objectType: 'skill', objectId: skillId,
+      ...feedActorFields(audit), payload: {},
+    });
+    return { id: skillId, isGlobal, revision: String(result.rows[0].revision) };
+  }
+
+  async deleteWithin(
+    client: PoolClient,
+    id: string,
+    expectedRevision: string,
+    audit?: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<{ id: string; isGlobal: boolean }> {
+    this.requireRevision(expectedRevision);
+    const current = await client.query('SELECT id, revision, is_global FROM skills WHERE id = $1 FOR UPDATE', [id]);
+    this.assertRevision(current.rows[0], expectedRevision, id);
+    const history = await client.query('SELECT count(*)::integer AS count FROM skill_versions WHERE skill_id = $1', [id]);
+    const pins = await client.query('SELECT count(*)::integer AS count FROM project_skills WHERE skill_id = $1', [id]);
+    if ((history.rows[0]?.count || 0) > 0 || (pins.rows[0]?.count || 0) > 0) {
+      throw new SkillContractError(409, 'SKILL_HAS_HISTORY', 'Hard delete is refused while immutable history or project pins exist; retire a Version instead');
+    }
+    await lifecyclePolicyService.evaluate(client, {
+      action: 'skill.delete',
+      subject: { kind: 'skill', id, revision: expectedRevision },
+      proposed: null,
+    });
+    await feedEventService.emit(client, {
+      name: 'skill.deleted', objectType: 'skill', objectId: id,
+      globallyVisible: current.rows[0].is_global === true, payload: {},
+    });
+    await client.query('DELETE FROM skills WHERE id = $1 RETURNING id', [id]);
+    await auditService.record({
+      action: 'skill.delete',
+      actor: skillAuditActor(undefined, audit),
+      resourceType: 'skill',
+      resourceId: id,
+      metadata: {
+        isGlobal: current.rows[0].is_global === true,
+        ...(decisionLedger ? { decisionLedger } : {}),
+      },
+    }, client);
+    return { id, isGlobal: current.rows[0].is_global === true };
+  }
+
   async transition(skillId: string, versionRef: string, status: SkillVersionStatus,
       actorPrincipalId: string | undefined, note: string | undefined, expectedRevision: string,
       audit?: AuditActor): Promise<SkillVersion> {
@@ -571,8 +736,15 @@ export class SkillManager {
    * Publication is untouched: the independent-review rule binds the Version's
    * creator whoever owns the Skill.
    */
-  async changeOwner(skillId: string, input: SkillOwnerChange, expectedRevision: string,
-      audit: AuditActor, standing: GroupTransferStanding): Promise<{ skill: Skill; changed: boolean }> {
+  async changeOwnerWithin(
+    client: PoolClient,
+    skillId: string,
+    input: SkillOwnerChange,
+    expectedRevision: string,
+    audit: AuditActor,
+    standing: GroupTransferStanding,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<{ changed: boolean; previous: string | null; targetId: string; revision: string }> {
     this.requireRevision(expectedRevision);
     const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!input || typeof input.ownerPrincipalId !== 'string' || !UUID.test(input.ownerPrincipalId)) {
@@ -584,56 +756,63 @@ export class SkillManager {
         { field: 'reason' });
     }
     const targetId = input.ownerPrincipalId.toLowerCase();
+    const locked = await client.query(
+      'SELECT id::text AS id, revision::text AS revision, owner_principal_id::text AS owner FROM skills WHERE id = $1 FOR UPDATE',
+      [skillId]);
+    const row = locked.rows[0];
+    this.assertRevision(row, expectedRevision, skillId);
+    const previous: string | null = row.owner ?? null;
+    const evidence = await groupOwnershipStandingTest(client, {
+      objectType: 'skill', objectId: String(row.id).toLowerCase(),
+      currentOwnerId: previous, targetOwnerId: targetId,
+      standing, audit, auditAction: 'skill.owner.change',
+    });
+    const person = await client.query(
+      `SELECT id FROM principals WHERE id = $1 AND kind = 'human' AND status = 'active'
+         AND parent_principal_id IS NULL AND NOT legacy_identity FOR SHARE`, [targetId]);
+    if (person.rows.length !== 1) {
+      // Clause 9(a): an ACTIVE Group principal is a target too, admitted only
+      // through the standing test above; a disabled one is refused.
+      const group = evidence
+        ? await client.query(`SELECT id FROM principals WHERE id = $1 AND kind = 'group' AND status = 'active' FOR SHARE`, [targetId])
+        : { rows: [] };
+      if (group.rows.length !== 1) {
+        throw new SkillContractError(422, 'INVALID_SKILL_OWNER',
+          'The owner must be an active person Account or an active Group', { field: 'ownerPrincipalId' });
+      }
+    }
+    if (previous === targetId) {
+      return { changed: false, previous, targetId, revision: String(row.revision) };
+    }
+    await client.query(
+      `UPDATE skills SET owner_principal_id = $2, revision = gen_random_uuid(), updated_at = now() WHERE id = $1`,
+      [skillId, targetId]);
+    const revRow = await client.query('SELECT revision::text AS revision FROM skills WHERE id = $1', [skillId]);
+    await auditService.record({
+      action: 'skill.owner.change', actor: skillAuditActor(audit.principalId ?? undefined, audit),
+      resourceType: 'skill', resourceId: skillId,
+      metadata: {
+        oldOwnerPrincipalId: previous, newOwnerPrincipalId: targetId, reason: input.reason.trim(),
+        // Clause 9(f): kinds, member count, step-up and the admitting arm.
+        ...groupTransferAuditFields(evidence),
+        ...(decisionLedger ? { ...decisionLedger, decisionLedger } : {}),
+      },
+    }, client);
+    await feedEventService.emit(client, {
+      name: 'skill.updated', objectType: 'skill', objectId: skillId,
+      actorPrincipalId: audit.principalId ?? null, payload: { owner: 'changed' },
+    });
+    return { changed: true, previous, targetId, revision: String(revRow.rows[0]?.revision ?? row.revision) };
+  }
+
+  async changeOwner(skillId: string, input: SkillOwnerChange, expectedRevision: string,
+      audit: AuditActor, standing: GroupTransferStanding): Promise<{ skill: Skill; changed: boolean }> {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const locked = await client.query(
-        'SELECT id::text AS id, revision::text AS revision, owner_principal_id::text AS owner FROM skills WHERE id = $1 FOR UPDATE',
-        [skillId]);
-      const row = locked.rows[0];
-      this.assertRevision(row, expectedRevision, skillId);
-      const previous: string | null = row.owner ?? null;
-      const evidence = await groupOwnershipStandingTest(client, {
-        objectType: 'skill', objectId: String(row.id).toLowerCase(),
-        currentOwnerId: previous, targetOwnerId: targetId,
-        standing, audit, auditAction: 'skill.owner.change',
-      });
-      const person = await client.query(
-        `SELECT id FROM principals WHERE id = $1 AND kind = 'human' AND status = 'active'
-           AND parent_principal_id IS NULL AND NOT legacy_identity FOR SHARE`, [targetId]);
-      if (person.rows.length !== 1) {
-        // Clause 9(a): an ACTIVE Group principal is a target too, admitted only
-        // through the standing test above; a disabled one is refused.
-        const group = evidence
-          ? await client.query(`SELECT id FROM principals WHERE id = $1 AND kind = 'group' AND status = 'active' FOR SHARE`, [targetId])
-          : { rows: [] };
-        if (group.rows.length !== 1) {
-          throw new SkillContractError(422, 'INVALID_SKILL_OWNER',
-            'The owner must be an active person Account or an active Group', { field: 'ownerPrincipalId' });
-        }
-      }
-      if (previous === targetId) {
-        await client.query('COMMIT');
-        return { skill: await this.getById(skillId, true), changed: false };
-      }
-      await client.query(
-        `UPDATE skills SET owner_principal_id = $2, revision = gen_random_uuid(), updated_at = now() WHERE id = $1`,
-        [skillId, targetId]);
-      await auditService.record({
-        action: 'skill.owner.change', actor: skillAuditActor(audit.principalId ?? undefined, audit),
-        resourceType: 'skill', resourceId: skillId,
-        metadata: {
-          oldOwnerPrincipalId: previous, newOwnerPrincipalId: targetId, reason: input.reason.trim(),
-          // Clause 9(f): kinds, member count, step-up and the admitting arm.
-          ...groupTransferAuditFields(evidence),
-        },
-      }, client);
-      await feedEventService.emit(client, {
-        name: 'skill.updated', objectType: 'skill', objectId: skillId,
-        actorPrincipalId: audit.principalId ?? null, payload: { owner: 'changed' },
-      });
+      const res = await this.changeOwnerWithin(client, skillId, input, expectedRevision, audit, standing);
       await client.query('COMMIT');
-      return { skill: await this.getById(skillId, true), changed: true };
+      return { skill: await this.getById(skillId, true), changed: res.changed };
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;

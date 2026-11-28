@@ -62,3 +62,72 @@ describe('the knowledge source registration file input', () => {
     expect(css).toMatch(/\.ksr-file input\[type="file"\] \{[^}]*min-width:\s*0[^}]*max-width:\s*100%/);
   });
 });
+
+function mediaBlock(css: string, maxWidth: number): string {
+  const marker = `@media (max-width: ${maxWidth}px) {`;
+  const start = css.indexOf(marker);
+  expect(start, `${marker} is missing`).toBeGreaterThanOrEqual(0);
+  let depth = 0;
+  const open = css.indexOf('{', start);
+  for (let i = open; i < css.length; i += 1) {
+    if (css[i] === '{') depth += 1;
+    else if (css[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return css.slice(open + 1, i);
+    }
+  }
+  throw new Error(`unclosed ${marker}`);
+}
+
+function ruleInMedia(css: string, maxWidth: number, selector: string): string {
+  const block = mediaBlock(css, maxWidth);
+  const start = block.indexOf(`\n  ${selector} {`);
+  expect(start, `${selector} inside max-width: ${maxWidth}px is missing`).toBeGreaterThanOrEqual(0);
+  return block.slice(start, block.indexOf('\n  }', start));
+}
+
+describe('control-kit link buttons', () => {
+  test('.btn suppresses default link underlines for Link-based buttons', () => {
+    expect(rule(read('components/Button.css'), '.btn')).toMatch(/text-decoration:\s*none/);
+  });
+});
+
+describe('the Skills Registry mobile layout', () => {
+  const css = read('pages/SkillsPage.css');
+
+  test('clears the fixed top chrome below 1280px', () => {
+    const tabletHeader = ruleInMedia(css, 1279, '.skills-page-header');
+    expect(tabletHeader).toMatch(/padding-top:\s*calc\(14px \+ 44px \+ var\(--space-3\)\)/);
+    const mobileHeader = ruleInMedia(css, 768, '.skills-page-header');
+    expect(mobileHeader).toMatch(/position:\s*static/);
+    expect(mobileHeader).toMatch(/padding:\s*calc\(14px \+ 44px \+ var\(--space-3\)\)/);
+  });
+
+  test('the view toggle wraps and the controls stack full-width on phone widths', () => {
+    const toggle = ruleInMedia(css, 768, '.skills-view-toggle');
+    expect(toggle).toMatch(/flex-wrap:\s*wrap/);
+    const controls = ruleInMedia(css, 768, '.skills-page-controls');
+    expect(controls).toMatch(/flex-direction:\s*column/);
+    expect(controls).toMatch(/align-items:\s*stretch/);
+    expect(ruleInMedia(css, 768, '.skills-search')).toMatch(/width:\s*100%/);
+    expect(ruleInMedia(css, 768, '.skills-category-filter')).toMatch(/width:\s*100%/);
+    expect(ruleInMedia(css, 768, '.skills-category-filter .sort-select')).toMatch(/width:\s*100%/);
+    expect(ruleInMedia(css, 768, '.skills-page-controls .filter-toggle')).toMatch(/width:\s*100%/);
+  });
+
+  test('the grid sizes rows to content and overrides the global 44px [role=button] floor on cards', () => {
+    expect(rule(css, '.skills-grid')).toMatch(/grid-auto-rows:\s*max-content/);
+    const mobileGrid = ruleInMedia(css, 768, '.skills-grid');
+    expect(mobileGrid).toMatch(/grid-auto-rows:\s*max-content/);
+    expect(mobileGrid).toMatch(/overflow-y:\s*visible/);
+    expect(ruleInMedia(css, 768, '.skill-card[role="button"]')).toMatch(/min-height:\s*auto/);
+  });
+});
+
+describe('the ObjectPageShell mobile chrome clearance', () => {
+  test('offsets the shell and state view below the fixed 14px + 44px top bar at <= 1279px', () => {
+    const css = read('components/objectPage/ObjectPageShell.css');
+    const block = mediaBlock(css, 1279);
+    expect(block).toMatch(/\.object-page,\s*\n\s*\.object-page-state\s*\{[^}]*margin-top:\s*max\(0px,\s*calc\(14px \+ 44px \+ var\(--space-2\) - var\(--page-inset, 0px\)\)\)/);
+  });
+});

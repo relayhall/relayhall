@@ -1,0 +1,57 @@
+/* The agent-write line (task activity contract v2). Green with a filled dot
+   under nine minutes, grey with a hollow ring after; the words carry the
+   state as well, so colour is never the only signal. */
+.task-agent-write {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-1);
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
+.task-agent-write--active {
+  color: var(--text-success);
+  font-weight: 600;
+}
+
+.task-agent-write-dot {
+  flex: none;
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: var(--radius-full);
+  box-sizing: border-box;
+}
+
+.task-agent-write-dot--filled {
+  background: var(--status-success);
+}
+
+.task-agent-write-dot--hollow {
+  border: 2px solid var(--text-tertiary);
+  background: transparent;
+}
+
+.task-agent-write-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.task-agent-write-label,
+.task-agent-write-time {
+  overflow-wrap: anywhere;
+}
+
+/* Keyboard reach for the exact time (Task details, the working list): the
+   focused time shows it inline; a mouse gets the same from the title. */
+.task-agent-write-time:focus-visible {
+  outline: none;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--focus-ring);
+}
+
+.task-agent-write-time:focus-visible::after {
+  content: " (" attr(data-exact) ")";
+}

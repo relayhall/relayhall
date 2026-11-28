@@ -5,6 +5,12 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { AppearancePage } from './AppearancePage';
 
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
+
 const loadAppearance = vi.fn();
 const saveAppearance = vi.fn();
 const resetAppearance = vi.fn();
@@ -138,5 +144,35 @@ describe('AppearancePage', () => {
     expect(screen.getByLabelText('Link 1 label')).toBeInTheDocument();
     expect(screen.getByLabelText('Link 1 URL')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Remove link 1' })).toBeInTheDocument();
+  });
+});
+
+describe('the live preview follows the whole accent family (E803 item 2)', () => {
+  const hex = (value: string) => `${String.fromCharCode(35)}${value}`;
+  // A light Theme's cascade, as getComputedStyle reports it in a browser
+  // (jsdom applies no stylesheet). Values are the palette's own steps.
+  const CASCADE: Record<string, string> = {
+    '--bg-app': hex('e9edf2'), '--bg-surface': hex('ffffff'), '--bg-elevated': hex('f7f9fb'),
+    '--text-primary': hex('0f1216'), '--white': hex('ffffff'), '--slate-900': hex('0f1216'),
+    '--accent-soft': 'rgba(15, 118, 110, 0.12)', '--focus-ring-color': hex('0f766e'),
+  };
+
+  test('a custom accent reaches the Sign in label, the ink and the focus ring, not only the Continue fill', async () => {
+    vi.spyOn(window, 'getComputedStyle').mockImplementation(() => ({
+      getPropertyValue: (name: string) => CASCADE[name] ?? '',
+    }) as unknown as CSSStyleDeclaration);
+    loadAppearance.mockResolvedValue({ ...VIEW, overrides: { ...VIEW.overrides, accentColor: hex('c92626') } });
+    render(<AppearancePage />);
+    const preview = await screen.findByRole('region', { name: 'Live preview' });
+    const stage = within(preview).getByTestId('appearance-preview-stage');
+    expect(within(stage).getByText('Sign in')).toBeInTheDocument();
+    expect(within(stage).getByRole('button', { name: 'Continue' })).toBeInTheDocument();
+    await waitFor(() => expect(stage.style.getPropertyValue('--text-accent')).not.toBe(''));
+    for (const token of ['--text-on-fill', '--accent-hover', '--accent-active', '--accent-soft', '--focus-ring-color']) {
+      expect(stage.style.getPropertyValue(token), token).not.toBe('');
+    }
+    // Clearing the accent hands the preview back to the Theme's own family.
+    fireEvent.change(screen.getByLabelText('Accent colour hex value'), { target: { value: '' } });
+    await waitFor(() => expect(stage.style.getPropertyValue('--text-accent')).toBe(''));
   });
 });

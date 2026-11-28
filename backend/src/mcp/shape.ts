@@ -196,6 +196,14 @@ export function errorFromRest(
   if (status === 401) {
     parts.push('Your credential did not authenticate. Check RELAYHALL_TOKEN, and that the credential is neither revoked nor expired.');
   }
+  const fileBlock = envelope.file && typeof envelope.file === 'object' ? (envelope.file as Record<string, unknown>) : null;
+  const notFileableBlock = envelope.notFileable && typeof envelope.notFileable === 'object' ? (envelope.notFileable as Record<string, unknown>) : null;
+  const hasStandardRefusal = envelope.standard === 'BEARER_ACT_REQUIRES_SESSION';
+  if (fileBlock && typeof fileBlock.targetType === 'string') {
+    parts.push(`A person decides this: file with ${String(fileBlock.mcp ?? 'relayhall_access_request')} (action \`file\`, kind \`change\`, targetType \`${fileBlock.targetType}\`).`);
+  } else if (hasStandardRefusal && notFileableBlock && typeof notFileableBlock.reason === 'string') {
+    parts.push(`Not fileable: ${notFileableBlock.reason}.`);
+  }
   if (status === 403) {
     const boardScopes = scopesNamedByBoard(envelope);
     if (envelope.code === 'TRANSPORT_MISMATCH') {
@@ -212,7 +220,7 @@ export function errorFromRest(
       // scope (the board's own emitters all do). The declared scope is shown as
       // declared, never as the board's statement.
       parts.push(`The board identified a missing scope for this call (declared tool scope: \`${requiredScope}\`). Use relayhall_principal_whoami to inspect credential scopes, then relayhall_access_preview for effective object access.`);
-    } else {
+    } else if (!fileBlock && !hasStandardRefusal) {
       parts.push('The board refused this call; its error above is authoritative. Check the relevant object role, grant, state and scope before changing a credential. Use relayhall_principal_whoami to inspect credential scopes and relayhall_access_preview for effective object access.');
     }
   }

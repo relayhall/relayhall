@@ -1,4 +1,4 @@
-import { KeyRound, Palette, Plug, Server, ShieldCheck, SlidersHorizontal, Users, LucideIcon } from 'lucide-react';
+import { Plug, ShieldCheck, SlidersHorizontal, LucideIcon } from 'lucide-react';
 
 /**
  * THE SETTINGS INFORMATION ARCHITECTURE, as data.
@@ -18,9 +18,26 @@ import { KeyRound, Palette, Plug, Server, ShieldCheck, SlidersHorizontal, Users,
  * the server (`GET /principals/me` -> `settingsSurfaces`, computed by
  * `AccessSurfaceService.armDecision` — the same function the request path
  * calls). `fallback` is used only when the board did not answer at all.
+ *
+ * Card 94e78d19 (slice ADM-S2; design "One Administration area" v3, ratified
+ * E988): Access grants, Identities, Appearance and Services moved to the
+ * Administration area (`config/adminNavigation`), each keeping the gate it had
+ * here. Their old paths are aliases (`config/settingsRouteAliases`).
+ *
+ * Card 94e78d19 (slice ADM-S3): the Access manager was split (design 3.2).
+ * What was personal in it — Mint an agent, the Warrant registry and
+ * Credential reveals — is "Agents and warrants" at `/settings/agents`, under
+ * the same always-self key `settings.access-manager`; the administrator panels
+ * went to the Administration area, and the approvals queue to the hub. The
+ * "Access administration" group had nothing left in it, so it is gone.
+ *
+ * Card 94e78d19 (slice ADM-S4): Settings lists only personal pages, for root
+ * and member alike — Preferences, My connections, Plugin settings and Agents
+ * and warrants — in one "Personal" group. Plugin administration moved to
+ * Administration -> Plugins.
  */
 
-export type SettingsNavGroupId = 'preferences' | 'access' | 'deployment';
+export type SettingsNavGroupId = 'personal';
 
 /**
  * The entry ids, as a union rather than `string`.
@@ -35,11 +52,7 @@ export type SettingsNavEntryId =
   | 'preferences'
   | 'plugins'
   | 'connections'
-  | 'access-manager'
-  | 'access-grants'
-  | 'identities'
-  | 'appearance'
-  | 'services';
+  | 'agents';
 
 export interface SettingsNavGroupMeta {
   id: SettingsNavGroupId;
@@ -83,10 +96,10 @@ export interface SettingsNavEntry {
   fallback: SettingsNavFallback;
 }
 
+// Slice ADM-S4 (card 94e78d19): Settings holds only a person's own things, in
+// one group named for that (design section 9, "one Personal group").
 export const settingsNavGroups: SettingsNavGroupMeta[] = [
-  { id: 'preferences', label: 'Preferences', order: 0 },
-  { id: 'access', label: 'Access administration', order: 1 },
-  { id: 'deployment', label: 'Deployment', order: 2 },
+  { id: 'personal', label: 'Personal', order: 0 },
 ];
 
 /**
@@ -96,9 +109,11 @@ export const settingsNavGroups: SettingsNavGroupMeta[] = [
  */
 export const settingsNavEntries: SettingsNavEntry[] = [
   {
+    // Slice ADM-S4: plugin administration and, for a session that sees it,
+    // the deployment plugin settings moved to Administration -> Plugins.
     id: 'plugins', path: '/settings/plugins', label: 'Plugin settings',
-    description: 'Personal preferences and permitted deployment settings.',
-    icon: Plug, group: 'preferences', order: 2, surfaceKey: null, fallback: 'self',
+    description: 'Your plugins and the plugin settings offered to you.',
+    icon: Plug, group: 'personal', order: 2, surfaceKey: null, fallback: 'self',
   },
   {
     id: 'preferences',
@@ -106,7 +121,7 @@ export const settingsNavEntries: SettingsNavEntry[] = [
     label: 'Preferences',
     description: 'Theme, motion and your own login sessions.',
     icon: SlidersHorizontal,
-    group: 'preferences',
+    group: 'personal',
     order: 0,
     surfaceKey: 'settings.preferences',
     fallback: 'self',
@@ -117,72 +132,23 @@ export const settingsNavEntries: SettingsNavEntry[] = [
     label: 'My connections',
     description: 'The agents and tools connected as you.',
     icon: Plug,
-    group: 'preferences',
+    group: 'personal',
     order: 1,
     surfaceKey: null,
     fallback: 'self',
   },
   {
-    id: 'access-manager',
-    path: '/settings/access-manager',
-    label: 'Access manager',
-    description: 'Approvals, Warrants, credentials and identity providers.',
+    // Slice ADM-S3: the personal half of the old Access manager, under its
+    // always-self key. The old path is an alias (`config/settingsRouteAliases`).
+    id: 'agents',
+    path: '/settings/agents',
+    label: 'Agents and warrants',
+    description: 'Mint an agent, Warrants and credential reveals.',
     icon: ShieldCheck,
-    group: 'access',
-    order: 0,
+    group: 'personal',
+    order: 3,
     surfaceKey: 'settings.access-manager',
     fallback: 'self',
-  },
-  {
-    id: 'access-grants',
-    path: '/settings/access',
-    label: 'Access grants',
-    description: 'Direct grants over Tasks, Projects and the rest.',
-    icon: KeyRound,
-    group: 'access',
-    order: 1,
-    surfaceKey: 'settings.access-grants',
-    fallback: 'root',
-  },
-  {
-    id: 'identities',
-    path: '/settings/principals',
-    label: 'Identities',
-    description: 'Accounts, agents and their credentials.',
-    icon: Users,
-    group: 'access',
-    order: 2,
-    surfaceKey: 'settings.identities',
-    fallback: 'root',
-  },
-  {
-    id: 'appearance',
-    path: '/settings/appearance',
-    label: 'Appearance',
-    description: 'Deployment-wide branding, logo and default Theme.',
-    icon: Palette,
-    group: 'deployment',
-    order: 0,
-    surfaceKey: 'settings.appearance',
-    fallback: 'root',
-  },
-  {
-    // Card 08792425 (member N6, the default-store design's choice C7): the
-    // Services page, where an administrator registers a knowledge source from
-    // its installer's bundle. No Access-surface key: its one route family
-    // (`/knowledge-source-registrations`) is gated in the handler by the
-    // authentication KIND and a role (root or an administrator login
-    // session), which the catalogue cannot state, so the entry falls back to
-    // the root predicate and the page renders what the board answers.
-    id: 'services',
-    path: '/settings/services',
-    label: 'Services',
-    description: 'Knowledge sources and their registration.',
-    icon: Server,
-    group: 'deployment',
-    order: 1,
-    surfaceKey: null,
-    fallback: 'root',
   },
 ];
 
@@ -232,8 +198,14 @@ export interface SettingsNavAudience {
  * never rendered with a refusal behind it (SETGOV `83defda6`). A disabled
  * control still discloses that the deployment has the thing, which is exactly
  * what the arm's 404 concealment on a read family exists to prevent.
+ *
+ * It reads only the key and the fallback, so the Administration area applies
+ * the same rule to the pages that moved out of Settings (card 94e78d19).
  */
-export function settingsEntryVisible(entry: SettingsNavEntry, audience: SettingsNavAudience): boolean {
+export function settingsEntryVisible(
+  entry: Pick<SettingsNavEntry, 'surfaceKey' | 'fallback'>,
+  audience: SettingsNavAudience,
+): boolean {
   const fallback = entry.fallback === 'self' ? true : audience.canManage;
   if (entry.surfaceKey === null) return fallback;
   if (!audience.surfaces) return fallback;

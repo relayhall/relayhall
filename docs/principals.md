@@ -45,7 +45,7 @@ Two paths, and both start with an administrator that exists before anyone
 federates:
 
 1. **First-run, then SSO.** Complete the first-run step, then configure the
-   Identity provider from the Access manager. People signing in through it are
+   Identity provider from Administration, Directory. People signing in through it are
    created as `user`; an administrator raises anyone who needs more with the role
    act below.
 2. **Invited mode.** Complete the first-run step, pre-create the accounts you
@@ -121,7 +121,8 @@ existing behavior and audit contracts.
 ## Open an identity
 
 Every row on the **Identities** page opens that identity's own page
-(`/settings/principals?identity=<id>`, behind the same Identities entry). It
+(`/admin/identities?identity=<id>`, behind the same Identities entry; the old
+`/settings/principals?identity=<id>` still opens it). It
 shows, read-only:
 
 - its directory facts: handle, display name, kind, status, the identity it
@@ -147,7 +148,7 @@ manager's granted-access inventory rather than in its grant rows.
 
 For an administrator the page also carries the role change (below) as an action
 on the identity itself. It is offered on the same identities and bounded by the
-same rule as the Access manager's **Roles** section, which stays the bulk view.
+same rule as the **Roles** section of Identities, which stays the bulk view.
 
 ## Change a role
 
@@ -160,7 +161,7 @@ hub with step-up; the decision runs the same act, with the decider as the issuer
 relayhall principal role casey editor
 ```
 
-The same act is on the Access manager's **Roles** section, which lists every
+The same act is on the **Roles** section of Identities, which lists every
 role's catalogue entry ([roles.md](roles.md)), and on each identity's own page
 (**Identities**, open a row). Both show the chosen role's entry under the
 selector and ask for confirmation with that entry before they change anything.
@@ -198,8 +199,8 @@ relayhall principal set-password grace
 
 The command prompts twice and never takes the password as an argument, because an
 argument reaches shell history and every process listing on the machine. Pipe one
-in with `--stdin` when a script has to. The same act is on the Access manager's
-**Passwords** section.
+in with `--stdin` when a script has to. The same act is on the **Set password**
+section of Identities.
 
 It is bounded the same way the role act is, and by the same rules:
 

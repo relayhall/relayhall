@@ -118,6 +118,12 @@ const READER_REGISTER: Array<[string, string, ReaderClass, string]> = [
     "both appointments' raced ALREADY_A_STEWARD: after the rollback, names the role of the row the primary key met; never authority or disclosure"],
   ['services/GroupStewardService.ts', "'SELECT role, appointed_by_principal_id FROM group_stewards WHERE group_id = $1 AND account_principal_id = $2 FOR UPDATE',", 'WRITER_READ',
     "the removal's target lock (step 4): absent is 404, an owner row is refused to an owner; never authority"],
+  ['services/GroupChangeTargets.ts', '`SELECT role, appointed_at::text AS stamp FROM group_stewards WHERE group_id = $1 AND account_principal_id = $2 FOR UPDATE`,', 'WRITER_READ',
+    "card a09cc8e7 (E325 T3 S7): the row a Group-plane change filed against, compared at decide or matched before its revert; it names a refusal or a lapse and never confers authority"],
+  ['services/GroupChangeTargets.ts', "const row = (await q.query('SELECT role FROM group_stewards WHERE group_id = $1 AND account_principal_id = $2', [groupId, accountId])).rows[0];", 'WRITER_READ',
+    "card a09cc8e7 (E325 T3 S7): the row a Group-plane change filed against, compared at decide or matched before its revert; it names a refusal or a lapse and never confers authority"],
+  ['services/GroupChangeTargets.ts', "const stamp = (await client.query('SELECT appointed_at::text AS stamp FROM group_stewards WHERE group_id = $1 AND account_principal_id = $2',", 'WRITER_READ',
+    "card a09cc8e7 (E325 T3 S7): the row a Group-plane change filed against, compared at decide or matched before its revert; it names a refusal or a lapse and never confers authority"],
   ['services/ChangeRequestService.ts', 'EXISTS (SELECT 1 FROM group_stewards g WHERE g.group_id = ANY($3::uuid[]) AND g.account_principal_id IN (SELECT id FROM subtree)) AS steward`,', 'SELF_DECISION',
     "card 502fb19e (E325 section 5.5): a steward-row holder of a Group grantee or subject, live or inert, never decides that change; it can only refuse, never confer authority"],
 ];

@@ -178,9 +178,12 @@ describe('the pinned boot-check endpoint is held by one process at a time', () =
     // A leftover socket from an earlier run under the same pid is a harness
     // collision that has nothing to say about the endpoint.
     fs.rmSync(PROBE_TMP_ROOT, { recursive: true, force: true });
-    const startedAt = Date.now();
+    // process.hrtime is the host's monotonic clock, the one the probes stamp their windows with: a host clock
+    // stepping back would shorten a Date.now() span. Spawning the probes takes far longer than a timer's 1 ms
+    // early firing, so the bound below needs no tolerance.
+    const startedAt = process.hrtime.bigint();
     const results = await Promise.all(Array.from({ length: PROBES }, (_unused, i) => runProbe(i)));
-    const elapsed = Date.now() - startedAt;
+    const elapsed = Number((process.hrtime.bigint() - startedAt) / BigInt(1_000_000));
 
     // Each child ran with a temporary directory of its own, none of them this
     // process's: nothing in the mechanism may depend on that agreeing.
@@ -207,7 +210,8 @@ describe('the pinned boot-check endpoint is held by one process at a time', () =
       expect(window.to).toBeGreaterThanOrEqual(window.from + HOLD_MS);
     }
 
-    // The property under test: pairwise disjoint hold windows.
+    // The property under test: pairwise disjoint hold windows. The stamps are comparable across these
+    // processes because each probe reads process.hrtime, not a clock relative to its own start.
     for (let i = 1; i < windows.length; i += 1) {
       expect(windows[i].from).toBeGreaterThanOrEqual(windows[i - 1].to);
     }

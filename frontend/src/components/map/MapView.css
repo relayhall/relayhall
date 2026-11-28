@@ -246,7 +246,7 @@
 }
 
 .map-edge--active {
-  stroke: var(--status-info);
+  stroke: var(--status-in-progress);
 }
 
 .map-edge--satisfied {
@@ -254,7 +254,7 @@
 }
 
 .map-edge--neutral {
-  stroke: var(--border-strong);
+  stroke: var(--status-todo);
   stroke-width: 1.5;
 }
 
@@ -268,6 +268,7 @@
 .map-edge--knowledge.map-edge--neutral {
   stroke-width: 1.5;
 }
+
 
 /* ============================================================
    Bands — the phase/goal regions behind the tiles
@@ -294,8 +295,9 @@
   align-items: baseline;
   gap: var(--space-2);
   padding: var(--space-1) var(--space-3);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-inline-start: 3px solid var(--status-todo);
   border-radius: var(--radius-full);
   white-space: nowrap;
   z-index: 1;
@@ -345,8 +347,10 @@
   padding: var(--space-2) var(--space-3);
   z-index: 2;
   background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-strong);
+  border-inline-start: 4px solid var(--accent-color);
   border-radius: var(--radius-control);
+  box-shadow: var(--map-preview-shadow);
   pointer-events: none;
   /* THE HEADER IS A COLUMN, not a measurement (PLANE_METRICS.laneHeaderW).
      Its §1 counters are computed from the tasks in scope, so left free it
@@ -694,12 +698,20 @@
   color: var(--text-tertiary);
 }
 
+.map-lane-counter--done {
+  color: var(--status-success);
+}
+
 .map-lane-counter--live {
-  color: var(--status-info);
+  color: var(--status-in-progress);
 }
 
 .map-lane-counter--stuck {
   color: var(--status-danger);
+}
+
+.map-lane-counter--next {
+  color: var(--status-todo);
 }
 
 /* The pill is placed by the LAYOUT, in plane coordinates, like every other
@@ -813,27 +825,45 @@
   border-radius: var(--radius-control);
 }
 
-/* A Project contains Phases, so it reads one step heavier than they do. */
+/* A Phase card carries a 3px sky-blue structural bar; a Project card carries
+   an elevated panel frame and 4px brand bar so neither mimics a Task tile. */
+.map-aggregate--phase {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  border-inline-start: 3px solid var(--status-todo);
+}
+
 .map-aggregate--project {
   border-color: var(--border-strong);
+  border-inline-start: 4px solid var(--accent-color);
+  box-shadow: var(--map-preview-shadow);
 }
 
 /* §3's alarm treatment, at aggregate scale: a cluster containing stuck work
    must be findable without opening it. */
 .map-aggregate--stuck {
   border-color: var(--status-danger);
+  border-inline-start-color: var(--status-danger);
 }
 
 /* The Project kicker on a Phase node: secondary to the phase name, but
    present, because the phase name alone is ambiguous across the estate. */
 .map-aggregate-lane {
   grid-column: 1 / -1;
+  padding-inline-end: var(--space-8);
   font-size: var(--text-xs);
   line-height: var(--leading-tight);
   color: var(--text-tertiary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.map-aggregate-kicker {
+  font-weight: var(--font-bold);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-accent);
 }
 
 .map-aggregate-name {
@@ -874,15 +904,23 @@
      real offset box, the layout reruns, and the zero-overlap invariant holds
      against what is actually painted. */
   flex-wrap: wrap;
+  padding-block-start: var(--space-1);
+  border-block-start: 1px solid var(--border-subtle);
 }
 
-/* The rolled-up task count is the aggregate's headline number. */
+/* The rolled-up task count is the aggregate's headline number, framed as a pill. */
 .map-aggregate-count {
   position: absolute;
-  inset-block-start: var(--space-2);
-  inset-inline-end: var(--space-3);
+  inset-block-start: var(--space-1);
+  inset-inline-end: var(--space-2);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-full);
+  background: var(--bg-surface);
   font-size: var(--text-xs);
-  color: var(--text-tertiary);
+  font-weight: var(--font-semibold);
+  line-height: var(--leading-normal);
+  color: var(--text-secondary);
 }
 
 /* A rolled-up edge carries multiplicity in its stroke width, set inline from
@@ -903,7 +941,7 @@
    round 7 created another in the same file; naming the kind is what keeps this
    rule out of the way of the one above it. */
 .map-edge--aggregate.map-edge--dependency.map-edge--neutral {
-  stroke: var(--border-strong);
+  stroke: var(--status-todo);
 }
 
 /* A Report drawn once at an aggregate altitude (amendment §2/§5-A2.1).
@@ -1137,6 +1175,29 @@
   border-color: transparent;
 }
 
+/* E796: a Project's or Phase's name is a link to its page. It keeps the ink
+   it had as a control or as plain text: no link colour, no underline. */
+a.map-aggregate-select,
+a.map-band-name {
+  text-decoration: none;
+}
+
+a.map-band-name,
+a.map-lane-name {
+  color: inherit;
+}
+
+/* E796: the Project header and the Phase chip stay passive furniture (their
+   boxes take no pointer, so a press on them pans the Map), but the page link
+   inside them is a real target: a plain click opens it in place, middle-click
+   and Ctrl/Cmd+click open a new tab. Only the link takes the pointer. */
+.map-lane-header a.map-lane-name,
+.map-lane-header a.map-aggregate-select,
+.map-band-chip a.map-band-name,
+.map-band-chip a.map-aggregate-select {
+  pointer-events: auto;
+}
+
 .map-aggregate--selected {
   border-color: var(--accent-color);
 }
@@ -1303,8 +1364,8 @@
    and the quietest border the estate has, so archived ground reads as
    history beside work that is still live. */
 .map-container--archived {
-  border-color: var(--border-subtle);
-  background: var(--bg-surface);
+  border-color: var(--status-archived);
+  background: var(--status-archived-soft);
 }
 
 .map-container--selected {
@@ -1398,19 +1459,24 @@
 /* Status reaches the shape through a DATA ATTRIBUTE, not through a class
    assembled from a wire string: a class built from data is a class no gate
    can see and no stylesheet can be held to. */
-.map-tile--shape[data-status="completed"] {
-  border-color: var(--status-success);
-  background: var(--status-success-soft);
+.map-tile--shape[data-status="ideas"] {
+  border-color: var(--status-ideas);
+  background: var(--status-ideas-soft);
+}
+
+.map-tile--shape[data-status="todo"] {
+  border-color: var(--status-todo);
+  background: var(--status-todo-soft);
 }
 
 .map-tile--shape[data-status="in-progress"] {
-  border-color: var(--status-info);
-  background: var(--status-info-soft);
+  border-color: var(--status-in-progress);
+  background: var(--status-in-progress-soft);
 }
 
 .map-tile--shape[data-status="review"] {
-  border-color: var(--status-warning);
-  background: var(--status-warning-soft);
+  border-color: var(--status-review);
+  background: var(--status-review-soft);
 }
 
 .map-tile--shape[data-status="stuck"] {
@@ -1418,9 +1484,14 @@
   background: var(--status-danger-soft);
 }
 
-.map-tile--shape[data-status="ideas"] {
-  border-color: var(--status-idea);
-  background: var(--status-idea-soft);
+.map-tile--shape[data-status="completed"] {
+  border-color: var(--status-success);
+  background: var(--status-success-soft);
+}
+
+.map-tile--shape[data-status="archived"] {
+  border-color: var(--status-archived);
+  background: var(--status-archived-soft);
 }
 
 /* The tile's own opacity is the cross-fade weight, applied inline. It needs
@@ -1520,12 +1591,13 @@
    wrapper owns caption placement and hit testing, while the underlay owns the
    truthful geography. Archived work is the quiet central circle. */
 .map-organic-region { fill: var(--bg-surface); stroke: var(--border-strong); }
-.map-organic-region--core { fill: var(--bg-surface); stroke: var(--border-subtle); }
+.map-organic-region--core { fill: var(--status-archived-soft); stroke: var(--status-archived); }
 .map-organic-branch { fill: none; stroke: var(--border-strong); stroke-width: 16px; }
 .map-plane--branched .map-container--project { background: transparent; border-color: transparent; }
 
 .map-organic-region.map-container--stuck { fill: var(--status-danger-soft); stroke: var(--status-danger); }
 .map-organic-region.map-container--complete { fill: var(--status-success-soft); stroke: var(--status-success); }
+.map-organic-region.map-container--archived { fill: var(--status-archived-soft); stroke: var(--status-archived); }
 .map-container--core .map-container-card {
   position: absolute;
   left: calc(50% - 110px * var(--map-plane-inverse-scale));
@@ -1538,10 +1610,11 @@
 .map-organic-region .map-hull { fill: var(--bg-elevated); stroke: var(--border-default); }
 .map-organic-region .map-hull.map-container--stuck { fill: var(--status-danger-soft); stroke: var(--status-danger); }
 .map-organic-region .map-hull.map-container--complete { fill: var(--status-success-soft); stroke: var(--status-success); }
+.map-organic-region .map-hull.map-container--archived { fill: var(--status-archived-soft); stroke: var(--status-archived); }
 .map-plane--branched .map-tile { transition: left 500ms var(--ease-out), top 500ms var(--ease-out), opacity var(--transition-base) var(--ease-out); }
 
 /* Secondary metadata must remain legible on every status-tinted region. */
-.map-plane[data-plane-lod] :is(.map-aggregate-lane, .map-aggregate-count, .map-lane-counter:not(.map-lane-counter--live):not(.map-lane-counter--stuck)) {
+.map-plane[data-plane-lod] :is(.map-aggregate-lane:not(.map-aggregate-kicker), .map-aggregate-count, .map-lane-counter:not(.map-lane-counter--done):not(.map-lane-counter--live):not(.map-lane-counter--stuck):not(.map-lane-counter--next)) {
   color: var(--text-primary);
 }
 
@@ -1566,7 +1639,7 @@
 .map-project-ground.map-container--complete,
 .map-phase-ground.map-container--complete { fill: var(--status-success-soft); stroke: var(--status-success); }
 .map-project-ground.map-container--archived,
-.map-phase-ground.map-container--archived { fill: var(--bg-surface); stroke: var(--border-subtle); }
+.map-phase-ground.map-container--archived { fill: var(--status-archived-soft); stroke: var(--status-archived); }
 .map-project-territory { stroke-width: 2px; }
 .map-organic-region .map-hull { stroke-width: 1px; }
 
@@ -1666,6 +1739,64 @@
   box-shadow: none;
 }
 
+/* Visually distinct Project & Phase stats cards (E938): Project cards carry an
+   elevated panel frame + 4px structural bar; Phase cards carry a 3px sky-blue
+   bar + surface frame, with stuck/complete/archived status overrides. */
+.map-container-card--project {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-inline-start: 4px solid var(--accent-color);
+  border-radius: var(--radius-md);
+  box-shadow: var(--map-preview-shadow);
+}
+
+.map-container-card--phase {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-inline-start: 3px solid var(--status-todo);
+  border-radius: var(--radius-md);
+  box-shadow: var(--map-header-shadow);
+}
+
+.map-plane--rectangular :is(.map-lane-header, .map-container-card--project) {
+  background: color-mix(in srgb, var(--bg-elevated) 95%, transparent);
+  border-color: var(--border-strong);
+  border-inline-start: 4px solid var(--accent-color);
+  box-shadow: var(--map-preview-shadow);
+}
+
+.map-plane--rectangular :is(.map-band-chip, .map-container-card--phase) {
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  border-color: var(--border-default);
+  border-inline-start: 3px solid var(--status-todo);
+}
+
+.map-lane-header[data-stuck="true"],
+.map-plane--rectangular .map-lane-header[data-stuck="true"],
+.map-container--stuck .map-container-card--project,
+.map-plane--rectangular .map-container--stuck .map-container-card--project {
+  border-color: var(--status-danger);
+  border-inline-start-color: var(--status-danger);
+}
+
+.map-band-chip[data-stuck="true"],
+.map-plane--rectangular .map-band-chip[data-stuck="true"],
+.map-container--stuck .map-container-card--phase,
+.map-plane--rectangular .map-container--stuck .map-container-card--phase {
+  border-color: var(--status-danger);
+  border-inline-start-color: var(--status-danger);
+}
+
+.map-container--complete .map-container-card--phase,
+.map-plane--rectangular .map-container--complete .map-container-card--phase {
+  border-inline-start-color: var(--status-success);
+}
+
+.map-container--archived .map-container-card--phase,
+.map-plane--rectangular .map-container--archived .map-container-card--phase {
+  border-inline-start-color: var(--status-archived);
+}
+
 .map-connection-ghost { animation: map-connection-fade 220ms ease-out both; }
 .map-connection-reveal { stroke-dasharray: 1; animation: map-connection-draw 360ms ease-out both; }
 @keyframes map-connection-fade { from { opacity: .3; } to { opacity: 0; } }
@@ -1692,4 +1823,142 @@
   outline: calc(2px * var(--map-plane-inverse-scale, 1)) solid var(--map-hover-ink);
   outline-offset: calc(3px * var(--map-plane-inverse-scale, 1));
   box-shadow: 0 0 12px var(--map-hover-glow);
+}
+
+/* ============================================================
+   The Map legend (card af674b06). Its swatches are the Map's own classes, so
+   this sheet lays them out and never paints them. A swatch is a picture of ink,
+   not a control: it takes no hover and no press.
+   ============================================================ */
+.map-legend {
+  display: flex;
+  flex-direction: column;
+  inline-size: min(720px, 100%);
+  max-block-size: 100%;
+  overflow: hidden;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+}
+
+.map-legend-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+.map-legend-title {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: var(--font-semibold);
+  line-height: var(--leading-tight);
+}
+
+.map-legend-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-4);
+  overflow-y: auto;
+}
+
+.map-legend-body:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.map-legend-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.map-legend-section-title {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+  line-height: var(--leading-tight);
+  color: var(--text-secondary);
+}
+
+.map-legend-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.map-legend-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.map-legend-swatch {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 96px;
+  block-size: 32px;
+  pointer-events: none;
+}
+
+/* The Map's far tile accepts a press; here it is a picture of one. */
+.map-legend-swatch .map-tile--shape {
+  pointer-events: none;
+}
+
+.map-legend-swatch .subtask-progress-bar {
+  inline-size: 100%;
+}
+
+.map-legend-svg {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  overflow: visible;
+}
+
+/* Some of the Map's rules need an ancestor (`.task-card .priority-high`), which
+   is here for its name only: the host draws nothing of its own. */
+.map-legend-host {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+
+.map-legend-words {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+
+.map-legend-look {
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+  line-height: var(--leading-tight);
+}
+
+.map-legend-meaning {
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  color: var(--text-secondary);
+}
+
+.map-legend-note {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  color: var(--text-tertiary);
 }

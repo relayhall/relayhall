@@ -13,9 +13,11 @@ export interface BlueprintDocument {
   tasks: Record<string, unknown>[]; humanGates: Record<string, unknown>[]; reports: Record<string, unknown>[];
   dependencies: { task: string; dependsOn: string }[];
 }
+export type BlueprintDeleteBlockedReason = 'published' | 'instantiated' | null;
 export interface BlueprintSummary {
   id: string; key: string; version: number; name: string; summary?: string; tags: string[];
-  status?: 'draft' | 'review' | 'published' | 'retired'; authorPrincipalId?: string;
+  status?: 'draft' | 'review' | 'published' | 'retired'; authorPrincipalId?: string; ownerPrincipalId?: string | null; ownerKind?: 'human' | 'group' | null; ownerDisplayName?: string | null;
+  instantiationCount?: number; hasPublishedVersion?: boolean; canDelete?: boolean; deleteBlockedReason?: BlueprintDeleteBlockedReason;
   parameters: BlueprintParameter[]; references: Record<string, unknown>[]; target: BlueprintDocument['target'];
   counts: Record<string, number>; document: BlueprintDocument; projection: 'read' | 'use';
 }

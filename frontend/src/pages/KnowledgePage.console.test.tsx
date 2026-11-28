@@ -19,6 +19,12 @@ import { authenticatedFetch } from '../utils/auth';
 import { activeNavEntry } from '../utils/navActive';
 import { getSidebarNavItems } from '../config/navigation';
 import { formatDateTime } from '../utils/dateFormat';
+
+// A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
+// axe walk, with no clock in them. On a loaded runner every test here slows by the same
+// factor and outgrows vitest's 5 s default without being stuck. The budget is per file
+// and bounded: a real hang still fails at 30 s (src/testTimeBudgetCensus.test.ts).
+vi.setConfig({ testTimeout: 30_000 });
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 
 const NOTES = 'a1111111-1111-4111-8111-111111111111';
@@ -68,7 +74,7 @@ function serve(served: Served = {}): void {
   });
 }
 const calls = (fragment: string) => vi.mocked(authenticatedFetch).mock.calls.filter(([url]) => String(url).includes(fragment));
-async function ready() { await screen.findByText(/This query will be sent/); await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).not.toBeDisabled()); }
+async function ready() { await screen.findByText(/^Searching /); await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).not.toBeDisabled()); }
 async function searchFor(text: string) {
   fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: text } });
   fireEvent.click(screen.getByRole('button', { name: 'Search' }));
@@ -95,7 +101,8 @@ describe('the console reads only the governed knowledge routes', () => {
     serve();
     render(<KnowledgePage />);
     await ready();
-    fireEvent.click(screen.getAllByLabelText('All authorized')[0]);
+    fireEvent.click(screen.getByRole('button', { name: /^Sources:/ }));
+    fireEvent.click(screen.getByLabelText('All authorized'));
     expect(screen.getByText('Compartments: set per item by the source')).toBeTruthy();
     expect(screen.getByText('Compartments: design, ops')).toBeTruthy();
     expect(screen.getByLabelText('Design files')).toHaveAccessibleDescription('Compartments: design, ops');
@@ -115,8 +122,9 @@ describe('results: every row the core returned, with its source and score, in th
     const group = screen.getByRole('region', { name: 'Team notes' });
     const items = within(group).getAllByRole('listitem');
     expect(items.map((item) => within(item).getByRole('heading', { level: 3 }).textContent)).toEqual(['Release gate decision', 'Unrelated']);
-    expect(items.map((item) => [within(item).getByText(/^Source:/).textContent, within(item).getByText(/^Score:/).textContent]))
-      .toEqual([['Source: Team notes', 'Score: 0.82'], ['Source: Team notes', 'Score: 0.30']]);
+    expect(items.map((item) => [within(item).getByText(/^Source:/).textContent, within(item).getByText(/^Rank /).textContent]))
+      .toEqual([['Source: Team notes', 'Rank 1'], ['Source: Team notes', 'Rank 2']]);
+    items.forEach((item) => expect(within(item).queryByText(/^Score:/)).toBeNull());
     expect(within(items[0]).getByText('docs · relaybrain:note · Shared (c-1)')).toBeTruthy();
   });
 });
@@ -319,5 +327,63 @@ describe('navigation (E406)', () => {
     expect(activeNavEntry('/knowledge', entries)?.id).toBe('knowledge');
     expect(activeNavEntry('/knowledge/search', entries)?.id).toBe('knowledge');
     expect(activeNavEntry('/knowledgebase', entries)?.id).not.toBe('knowledge');
+  });
+});
+
+/** Review round 3c: every place the console shows text from a source or an answer shows it as TEXT. */
+describe('source and answer text in the console is shown as text (review round 3c)', () => {
+
+  // Every value below is markup-shaped; it must be shown as its characters, never as an element made of them.
+  const MARK = (name: string) => `<b>${name}</b><img src=x onerror=alert(1)>`;
+  function shownAsText(element: Element | null | undefined, ...names: string[]) {
+    expect(element ?? null).not.toBeNull();
+    expect(element!.querySelector('b, img, script, meta, a[href^="https://evil.example"]')).toBeNull();
+    for (const name of names) expect(element!.textContent).toContain(MARK(name));
+  }
+  const MARKED_SOURCES = [
+    { ...SOURCES[0], name: MARK('source-a'), categories: ['relaybrain:note', MARK('vocab')] },
+    { ...SOURCES[1], name: MARK('source-b'), compartments: [MARK('chip-compartment')] },
+  ];
+  const MARKED_ANSWER = {
+    success: true, coverage: coverage({ consulted: [NOTES, FILES], answered: [NOTES], timedOut: [FILES] }),
+    groups: [{ sourceId: NOTES, sourceSlug: 'team-notes', results: [{ handle: 'kh.marked', title: MARK('title'), snippet: MARK('snippet'),
+      contentKind: MARK('kind'), category: MARK('category'), compartment: { id: 'c-1', label: MARK('compartment') }, score: 0.5 }] }],
+    auditRef: MARK('audit'),
+  };
+  type Setup = 'search' | 'sources-chip' | 'categories-chip';
+  async function shown(setup: Setup) {
+    serve({ sources: { body: { success: true, sources: MARKED_SOURCES } }, query: { body: MARKED_ANSWER } });
+    render(<KnowledgePage />);
+    await ready();
+    if (setup === 'search') { await searchFor('marked'); return; }
+    fireEvent.click(screen.getByRole('button', { name: setup === 'sources-chip' ? /^Sources:/ : /^Categories:/ }));
+    fireEvent.click(screen.getByLabelText('All authorized'));
+  }
+  const CONSOLE_FIELDS: Array<[string, Setup, () => Element | null | undefined, string[]]> = [
+    ['a source name in the sources chip is shown as text', 'sources-chip', () => document.querySelector(`input[aria-describedby="knowledge-source-${FILES}"]`)?.closest('label'), ['source-b']],
+    ['declared compartments in the sources chip are shown as text', 'sources-chip', () => document.getElementById(`knowledge-source-${FILES}`), ['chip-compartment']],
+    ['a category in the categories chip is shown as text', 'categories-chip', () => [...document.querySelectorAll('.knowledge-chip-option')].find((label) => label.textContent?.includes('vocab')), ['vocab']],
+    ['the searched sources are named as text', 'search', () => document.querySelector('.knowledge-disclosure span'), ['source-a', 'source-b']],
+    ['a coverage line names its source as text', 'search', () => document.querySelector('.knowledge-source-states'), ['source-b']],
+    ['the search audit reference is shown as text', 'search', () => document.querySelector('section[aria-label="Search coverage"] small'), ['audit']],
+    ['a result group heading names its source as text', 'search', () => document.querySelector('.knowledge-group h2'), ['source-a']],
+    ['a result tag line is shown as text', 'search', () => document.querySelector('.knowledge-tags'), ['kind', 'category', 'compartment']],
+    ['a result title is shown as text', 'search', () => document.querySelector('.knowledge-title'), ['title']],
+    ['a result snippet is shown as text', 'search', () => document.querySelector('.knowledge-snippet'), ['snippet']],
+    ['a result source label is shown as text', 'search', () => document.querySelector('.knowledge-result-meta span'), ['source-a']],
+    ['the explain view details are shown as text', 'search', () => document.querySelector('.knowledge-explain'), ['category', 'compartment']],
+  ];
+  test.each(CONSOLE_FIELDS)('%s', async (_label, setup, locate, names) => {
+    await shown(setup);
+    shownAsText(locate(), ...names);
+  });
+
+  test('a search failure the core words itself is shown as text', async () => {
+    serve({ sources: { body: { success: true, sources: MARKED_SOURCES } }, query: { status: 400, body: { success: false, error: 'Bad request', message: MARK('error') } } });
+    render(<KnowledgePage />);
+    await ready();
+    fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: 'marked' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    shownAsText((await screen.findByRole('alert')).querySelector('p'), 'error');
   });
 });

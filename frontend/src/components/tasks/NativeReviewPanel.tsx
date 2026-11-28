@@ -42,6 +42,166 @@ export function latestTaskReviewDecision(legacy:ReviewHistoryEntry[]|undefined, 
   return decisions[0].label;
 }
 
+export function latestReviewHistoryEntry(legacy: ReviewHistoryEntry[] | undefined): ReviewHistoryEntry | null {
+  if (!legacy?.length) return null;
+  const indexed = legacy.map((entry, idx) => ({
+    entry,
+    idx,
+    at: Date.parse(entry.completedAt || entry.createdAt || ''),
+  }));
+  indexed.sort((a, b) => {
+    const aValid = Number.isFinite(a.at);
+    const bValid = Number.isFinite(b.at);
+    if (aValid && bValid && a.at !== b.at) return b.at - a.at;
+    return b.idx - a.idx;
+  });
+  return indexed[0].entry;
+}
+
+/**
+ * Records that `supersedingReportId` supersedes the older failing Report
+ * through the one supported link: a Task Reference of kind `report` carrying
+ * `metadata.supersedesReportId` (the same route and authority as the CLI, MCP
+ * and REST planes). The server refuses the link by name unless both Reports
+ * are live, the older one is linked to this Task and the newer one was created
+ * after it; the automated Verifier never infers supersession from wording.
+ */
+export async function recordReportSupersession(taskId: string, supersededReportId: string, supersedingReportId: string, label: string): Promise<void> {
+  const response = await authenticatedFetch(`${API}/tasks/${taskId}/references`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+    body: JSON.stringify({ kind: 'report', targetId: supersedingReportId, label, metadata: { supersedesReportId: supersededReportId } }),
+  });
+  let data: { error?: string; code?: string } = {};
+  try { data = await response.json(); } catch { data = {}; }
+  if (!response.ok) throw new Error(data.error || data.code || 'The supersession link was not recorded');
+}
+
+/**
+ * Owner ruling E762: recording a supersession link is a verify act (the Task's
+ * Verifier or the account owner/Main, never an implementer). The control is
+ * offered only when the server's caller-scoped `supersessionLinkAccess` says
+ * this viewer holds the act; the write repeats the check either way.
+ */
+export function supersessionControlTaskId(task: { id: string; supersessionLinkAccess?: { allowed: boolean } | null }): string | undefined {
+  return task.supersessionLinkAccess?.allowed === true ? task.id : undefined;
+}
+
+function MarkSupersededControl({ taskId, report, candidates }: {
+  taskId: string;
+  report: { id: string; title?: string | null };
+  candidates: Array<{ id: string; title?: string | null }>;
+}) {
+  const [choice, setChoice] = useState(candidates[0]?.id ?? '');
+  const [state, setState] = useState<'idle' | 'busy' | 'done'>('idle');
+  const [error, setError] = useState('');
+  if (candidates.length === 0) return null;
+  const selectId = `supersede-${report.id}`;
+  async function submit() {
+    if (!choice) return;
+    setState('busy'); setError('');
+    try {
+      const superseding = candidates.find(candidate => candidate.id === choice);
+      await recordReportSupersession(taskId, report.id, choice, `Supersedes ${report.title || report.id}: ${superseding?.title || choice}`);
+      setState('done');
+    } catch (value) {
+      setError(value instanceof Error ? value.message : 'The supersession link was not recorded');
+      setState('idle');
+    }
+  }
+  if (state === 'done') return <p role="status">Supersession recorded. Run the Verifier again to re-evaluate the evidence.</p>;
+  return (
+    <span>
+      {' '}<label htmlFor={selectId}>Superseded by</label>{' '}
+      <select id={selectId} value={choice} onChange={event => setChoice(event.target.value)}>
+        {candidates.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.title || candidate.id}</option>)}
+      </select>{' '}
+      <Button disabled={state === 'busy' || !choice} onClick={() => void submit()}>Mark superseded</Button>
+      {error && <span role="alert"> {error}</span>}
+    </span>
+  );
+}
+
+export function ReviewEvidenceBreakdown({ reviewHistory, taskId }: { reviewHistory: ReviewHistoryEntry[] | undefined; taskId?: string }) {
+  const latest = latestReviewHistoryEntry(reviewHistory);
+  if (!latest) return null;
+  const errorFindings = (latest.findings || []).filter(finding => finding.severity === 'error');
+  const reports = latest.evidence?.reports || [];
+  const unresolvedReports = reports.filter(
+    report =>
+      report.disposition === 'current_failure' ||
+      report.disposition === 'conflicting' ||
+      report.disposition === 'inaccessible'
+  );
+  const currentPassReports = reports.filter(report => report.disposition === 'current_pass');
+  const resolvedReports = reports.filter(report => report.disposition === 'resolved_historical');
+  const currentSignals = latest.evidence?.testSignals || [];
+  const resolvedSignals = latest.evidence?.resolvedTestSignals || [];
+
+  const hasUnresolved = errorFindings.length > 0 || unresolvedReports.length > 0;
+  const hasCurrentPass = currentPassReports.length > 0 || currentSignals.length > 0;
+  const hasResolved = resolvedReports.length > 0 || resolvedSignals.length > 0;
+
+  if (!hasUnresolved && !hasCurrentPass && !hasResolved) return null;
+
+  return (
+    <div>
+      {hasUnresolved ? (
+        <div role="region" aria-label="Current unresolved failures">
+          <h3>Current unresolved failures</h3>
+          <ul>
+            {errorFindings.map((finding, idx) => (
+              <li key={`err-${idx}`}>{finding.message}</li>
+            ))}
+            {unresolvedReports.map(report => (
+              <li key={`rep-fail-${report.id}`}>
+                <Link to={`/reports/${report.id}`}>{report.title || report.id}</Link>
+                {report.disposition ? ` (${report.disposition.replace(/_/g, ' ')})` : ''}
+                {report.dispositionReason ? ` — ${report.dispositionReason}` : ''}
+                {taskId && report.disposition === 'current_failure'
+                  ? <MarkSupersededControl taskId={taskId} report={report} candidates={currentPassReports.filter(candidate => candidate.id !== report.id)} />
+                  : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {hasCurrentPass ? (
+        <div role="region" aria-label="Current verification evidence">
+          <h3>Current verification evidence</h3>
+          <ul>
+            {currentPassReports.map(report => (
+              <li key={`rep-pass-${report.id}`}>
+                <Link to={`/reports/${report.id}`}>{report.title || report.id}</Link>
+                {report.dispositionReason ? ` — ${report.dispositionReason}` : ''}
+              </li>
+            ))}
+            {currentSignals.map((signal, idx) => (
+              <li key={`sig-pass-${idx}`}>{signal}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {hasResolved ? (
+        <div role="region" aria-label="Resolved historical evidence">
+          <h3>Resolved historical evidence</h3>
+          <ul>
+            {resolvedReports.map(report => (
+              <li key={`rep-hist-${report.id}`}>
+                <Link to={`/reports/${report.id}`}>{report.title || report.id}</Link>
+                {report.dispositionReason ? ` — ${report.dispositionReason}` : ' — Preserved historical report'}
+              </li>
+            ))}
+            {resolvedSignals.map((signal, idx) => (
+              <li key={`sig-hist-${idx}`}>{signal}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function NativeReviewPanel({taskId,verifierPrincipalId,status}:{taskId:string;verifierPrincipalId?:string|null;status:string}) {
   const cache=useQueryClient(); const [error,setError]=useState(''); const [busy,setBusy]=useState(false);
   const query=useNativeReviews(taskId);

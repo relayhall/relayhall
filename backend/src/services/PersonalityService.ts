@@ -1,6 +1,8 @@
 // PersonalityService.ts — CRUD for board-native Personalities
+import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
 import { ConflictFault } from '../utils/httpErrors';
+import { auditService, type AuditActor } from './AuditService';
 import { feedEventService } from './FeedEventService';
 import { PERSONALITY_VERSION_JOIN, PERSONALITY_VERSION_IDENTITY, PERSONALITY_DETAIL_SELECT, projectPersonalityVersion } from '../utils/personalityVersion';
 
@@ -52,7 +54,7 @@ export class PersonalityService {
     return result.rows[0] ? projectPersonalityVersion(result.rows[0], true) : null;
   }
 
-  private async written(queryable: PersonalityQueryable, id: string): Promise<Personality> {
+  async written(queryable: PersonalityQueryable, id: string): Promise<Personality> {
     const current = await this.current(queryable, 'id', id);
     if (!current) throw new Error('Personality write omitted its current immutable version');
     return current;
@@ -313,6 +315,167 @@ export class PersonalityService {
     } finally {
       client.release();
     }
+  }
+
+  // ── E716 (F2-MAIN T3d): transactional *Within helpers for personality.rows ──
+
+  async createWithin(
+    client: PoolClient,
+    input: {
+      slug: string;
+      name: string;
+      description?: string | null;
+      category?: string | null;
+      color?: string | null;
+      content?: string | null;
+    },
+    actor: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<Personality | null> {
+    const result = await client.query(
+      `INSERT INTO personalities
+         (slug, name, description, category, color, content, source_file, is_custom, source)
+       VALUES ($1, $2, $3, $4, $5, $6, NULL, true, 'managed')
+       ON CONFLICT (slug) DO NOTHING
+       RETURNING *`,
+      [
+        input.slug,
+        input.name,
+        input.description ?? null,
+        input.category ?? null,
+        input.color ?? null,
+        input.content ?? null,
+      ],
+    );
+    const current = result.rows[0] ? await this.written(client, result.rows[0].id) : null;
+    if (current && current.version !== 1) {
+      throw new Error('Personality creation omitted its initial immutable version');
+    }
+    if (current) {
+      await feedEventService.emit(client, {
+        name: 'personality.created',
+        objectType: 'personality',
+        objectId: current.id,
+        actorPrincipalId: actor.principalId ?? null,
+        payload: {},
+      });
+      await auditService.record({
+        action: 'personality.create',
+        actor,
+        resourceType: 'personality',
+        resourceId: current.id,
+        metadata: {
+          slug: current.slug,
+          name: current.name,
+          category: current.category,
+          ...(decisionLedger ? { decisionLedger } : {}),
+        },
+      }, client);
+    }
+    return current;
+  }
+
+  async updateWithin(
+    client: PoolClient,
+    id: string,
+    input: {
+      name?: string;
+      description?: string | null;
+      category?: string | null;
+      color?: string | null;
+      content?: string | null;
+    },
+    actor: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<Personality | null> {
+    const sets: string[] = [];
+    const values: unknown[] = [id];
+    for (const [field, column] of [
+      ['name', 'name'],
+      ['description', 'description'],
+      ['category', 'category'],
+      ['color', 'color'],
+      ['content', 'content'],
+    ] as const) {
+      if (input[field] !== undefined) {
+        values.push(input[field]);
+        sets.push(`${column} = $${values.length}`);
+      }
+    }
+    if (!sets.length) {
+      return this.written(client, id);
+    }
+    const result = await client.query(
+      `UPDATE personalities SET ${sets.join(', ')}, updated_at = now()
+        WHERE id = $1 AND source = 'managed' AND retired_at IS NULL RETURNING *`,
+      values,
+    );
+    const current = result.rows[0] ? await this.written(client, result.rows[0].id) : null;
+    if (current) {
+      await feedEventService.emit(client, {
+        name: 'personality.updated',
+        objectType: 'personality',
+        objectId: id,
+        actorPrincipalId: actor.principalId ?? null,
+        payload: {},
+      });
+      await auditService.record({
+        action: 'personality.update',
+        actor,
+        resourceType: 'personality',
+        resourceId: id,
+        metadata: {
+          slug: current.slug,
+          name: current.name,
+          category: current.category,
+          ...(decisionLedger ? { decisionLedger } : {}),
+        },
+      }, client);
+    }
+    return current;
+  }
+
+  async retireWithin(
+    client: PoolClient,
+    id: string,
+    reason: string | undefined,
+    actor: AuditActor,
+    decisionLedger?: Record<string, unknown>,
+  ): Promise<Personality | null> {
+    const existing = await this.written(client, id);
+    if (!existing || existing.retired_at) return null;
+    if (existing.source !== 'managed' || existing.slug === 'generalist') {
+      throw new ConflictFault('Only managed, non-generalist personalities can be retired', 'PERSONALITY_NOT_MANAGED');
+    }
+    const cleanReason = reason && reason.trim() ? reason.trim() : 'retired by an administrator';
+    const result = await client.query(
+      `UPDATE personalities
+          SET retired_at = now(), retired_reason = $2, updated_at = now()
+        WHERE id = $1 AND retired_at IS NULL RETURNING *`,
+      [id, cleanReason],
+    );
+    const current = result.rows[0] ? await this.written(client, result.rows[0].id) : null;
+    if (current) {
+      await feedEventService.emit(client, {
+        name: 'personality.deleted',
+        objectType: 'personality',
+        objectId: id,
+        actorPrincipalId: actor.principalId ?? null,
+        payload: {},
+      });
+      await auditService.record({
+        action: 'personality.retire',
+        actor,
+        resourceType: 'personality',
+        resourceId: id,
+        metadata: {
+          slug: current.slug,
+          reason: cleanReason,
+          ...(decisionLedger ? { decisionLedger } : {}),
+        },
+      }, client);
+    }
+    return current;
   }
 }
 

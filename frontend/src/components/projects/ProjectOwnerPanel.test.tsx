@@ -1,4 +1,4 @@
-import renderer, { act, type ReactTestRenderer } from 'react-test-renderer';
+import renderer, { act, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { beforeEach, expect, test, vi } from 'vitest';
 import { authenticatedFetch } from '../../utils/auth';
 import type { Project } from '../../types/project';
@@ -21,6 +21,25 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 const props = () => ({ project, onChanged: vi.fn(), onReload: vi.fn(), onUnavailable: vi.fn() });
 const rendered = (tree: ReactTestRenderer) => JSON.stringify(tree.toJSON());
 
+const ownerSelectors = (tree: ReactTestRenderer) =>
+  tree.root.findAll(node => node.type === 'button' && node.props['aria-haspopup'] === 'listbox');
+
+const ownerSelector = (tree: ReactTestRenderer): ReactTestInstance => {
+  const found = ownerSelectors(tree);
+  expect(found).toHaveLength(1);
+  return found[0];
+};
+
+const filterAndPickOwner = async (tree: ReactTestRenderer, searchQuery: string, matchLabel: string) => {
+  await act(async () => { ownerSelector(tree).props.onClick(); });
+  const search = tree.root.find(node => node.type === 'input' && node.props.type === 'search');
+  await act(async () => { search.props.onChange({ target: { value: searchQuery } }); });
+  const options = tree.root.findAll(node => node.type === 'li' && node.props.role === 'option');
+  const picked = options.find(opt => opt.findByProps({ className: 'form-searchable-select-option-label' }).children.join('').includes(matchLabel));
+  expect(picked, `expected filtered option containing "${matchLabel}"`).toBeDefined();
+  await act(async () => { picked!.props.onClick(); });
+};
+
 beforeEach(() => { vi.resetAllMocks(); });
 
 test('pending eligibility is loading, not falsely empty or authorized', async () => {
@@ -30,11 +49,11 @@ test('pending eligibility is loading, not falsely empty or authorized', async ()
   await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...input} />); });
   expect(rendered(tree)).toContain('Loading current ownership and access');
   expect(rendered(tree)).not.toContain('Unassigned');
-  expect(tree.root.findAllByType('select')).toHaveLength(0);
+  expect(ownerSelectors(tree)).toHaveLength(0);
   await act(async () => { resolve(json(access(false, 'CURRENT_ROLE_CEILING'))); await settle(); });
   expect(rendered(tree)).toContain('role cannot administer Projects');
   expect(rendered(tree)).toContain('Current owner:');
-  expect(tree.root.findAllByType('select')).toHaveLength(0);
+  expect(ownerSelectors(tree)).toHaveLength(0);
   act(() => tree.unmount());
 });
 
@@ -44,11 +63,11 @@ test('failed lookup is unknown, never an empty owner assertion', async () => {
   await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...input} />); await settle(); });
   expect(rendered(tree)).toContain('could not be verified');
   expect(rendered(tree)).not.toContain('Unassigned');
-  expect(tree.root.findAllByType('select')).toHaveLength(0);
+  expect(ownerSelectors(tree)).toHaveLength(0);
   act(() => tree.unmount());
 });
 
-test('eligible administrator confirms a revision-bound transfer; stale revision reloads instead of retrying', async () => {
+test('eligible administrator filters and confirms a revision-bound transfer; stale revision reloads instead of retrying', async () => {
   const input = props();
   vi.mocked(authenticatedFetch).mockImplementation(async (url, options) => {
     if (options?.method === 'PUT') return json({ success: false, code: 'REVISION_MISMATCH' }, 412);
@@ -61,8 +80,8 @@ test('eligible administrator confirms a revision-bound transfer; stale revision 
   let tree!: ReactTestRenderer;
   await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...input} />); await settle(); });
   expect(rendered(tree)).toContain('Current owner:');
-  expect(tree.root.findAllByType('select')).toHaveLength(1);
-  await act(async () => { tree.root.findByType('select').props.onChange({ target: { value: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' } }); });
+  expect(ownerSelectors(tree)).toHaveLength(1);
+  await filterAndPickOwner(tree, 'nex', 'Next (next)');
   await act(async () => { tree.root.findAllByType('button').find(button => button.props.children === 'Review owner change')!.props.onClick(); });
   await act(async () => { tree.root.findAllByType('button').find(button => button.props.children === 'Confirm owner change')!.props.onClick(); await settle(); });
   const write = vi.mocked(authenticatedFetch).mock.calls.find(([, options]) => options?.method === 'PUT')!;
@@ -90,16 +109,16 @@ test('focus revalidation keeps an unsaved owner draft and Review; only explicit 
     });
     let tree!: ReactTestRenderer;
     await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...input} />); await settle(); });
-    await act(async () => { tree.root.findByType('select').props.onChange({ target: { value: next } }); });
+    await filterAndPickOwner(tree, 'next', 'Next (next)');
     await act(async () => { window.dispatchEvent(new Event('focus')); await settle(); });
-    expect(tree.root.findByType('select').props.value).toBe(next);
+    expect(ownerSelector(tree).props['data-value']).toBe(next);
     expect(tree.root.findAllByType('button').some(button => button.props.children === 'Review owner change')).toBe(true);
     await act(async () => { tree.root.findAllByType('button').find(button => button.props.children === 'Review owner change')!.props.onClick(); });
     const reads = vi.mocked(authenticatedFetch).mock.calls.length;
     await act(async () => { window.dispatchEvent(new Event('focus')); await settle(); });
     expect(vi.mocked(authenticatedFetch).mock.calls.length).toBeGreaterThan(reads);
     expect(rendered(tree)).not.toContain('Loading current ownership');
-    expect(tree.root.findByType('select').props.value).toBe(next);
+    expect(ownerSelector(tree).props['data-value']).toBe(next);
     expect(vi.mocked(authenticatedFetch).mock.calls.some(([, options]) => options?.method === 'PUT')).toBe(false);
     expect(input.onChanged).not.toHaveBeenCalled();
     await act(async () => { tree.root.findAllByType('button').find(button => button.props.children === 'Confirm owner change')!.props.onClick(); await settle(); });
@@ -129,11 +148,11 @@ test('focus revalidation drops the draft when the verified owner changed elsewhe
     });
     let tree!: ReactTestRenderer;
     await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...props()} />); await settle(); });
-    await act(async () => { tree.root.findByType('select').props.onChange({ target: { value: next } }); });
+    await filterAndPickOwner(tree, 'next', 'Next (next)');
     await act(async () => { tree.root.findAllByType('button').find(button => button.props.children === 'Review owner change')!.props.onClick(); });
     currentOwner = other;
     await act(async () => { window.dispatchEvent(new Event('focus')); await settle(); });
-    expect(tree.root.findByType('select').props.value).toBe(other);
+    expect(ownerSelector(tree).props['data-value']).toBe(other);
     expect(tree.root.findAllByType('button').some(button => button.props.children === 'Confirm owner change')).toBe(false);
     expect(vi.mocked(authenticatedFetch).mock.calls.some(([, options]) => options?.method === 'PUT')).toBe(false);
     act(() => tree.unmount());
@@ -150,7 +169,8 @@ test('denied actor stays denied across focus revalidation and never writes', asy
     await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...props()} />); await settle(); });
     await act(async () => { window.dispatchEvent(new Event('focus')); await settle(); });
     expect(rendered(tree)).toContain('do not currently have Project administration authority');
-    expect(tree.root.findAllByType('select')).toHaveLength(0);
+    expect(rendered(tree)).toContain('or use Request a change below.');
+    expect(ownerSelectors(tree)).toHaveLength(0);
     expect(tree.root.findAllByType('button')).toHaveLength(0);
     const calls = vi.mocked(authenticatedFetch).mock.calls;
     expect(calls.filter(([url]) => String(url).endsWith('/owner-access')).length).toBe(2);
@@ -167,13 +187,13 @@ test('concealed Project closes owner controls and failed candidates forbid mutat
   let tree!: ReactTestRenderer;
   await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...input} />); await settle(); });
   expect(input.onUnavailable).toHaveBeenCalledTimes(1);
-  expect(tree.root.findAllByType('select')).toHaveLength(0);
+  expect(ownerSelectors(tree)).toHaveLength(0);
   act(() => tree.unmount());
 
   vi.mocked(authenticatedFetch).mockImplementation(async url => String(url).endsWith('/owner-candidates') ? json({}, 503) : json(access(true)));
   await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...props()} />); await settle(); });
   expect(rendered(tree)).toContain('Eligible Account choices are unavailable');
-  expect(tree.root.findAllByType('select')).toHaveLength(0);
+  expect(ownerSelectors(tree)).toHaveLength(0);
   act(() => tree.unmount());
 });
 
@@ -194,13 +214,13 @@ test('refused write closes Confirm even when refreshed authority is unchanged; a
   });
   let tree!: ReactTestRenderer;
   await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...input} />); await settle(); });
-  await act(async () => { tree.root.findByType('select').props.onChange({ target: { value: next } }); });
+  await filterAndPickOwner(tree, 'next', 'Next (next)');
   await act(async () => { button(tree, 'Review owner change')!.props.onClick(); });
   const reads = vi.mocked(authenticatedFetch).mock.calls.length;
   await act(async () => { button(tree, 'Confirm owner change')!.props.onClick(); await settle(); await settle(); });
   expect(vi.mocked(authenticatedFetch).mock.calls.length).toBeGreaterThan(reads + 1);
   expect(rendered(tree)).toContain('Ownership could not be changed');
-  expect(tree.root.findByType('select').props.value).toBe(next);
+  expect(ownerSelector(tree).props['data-value']).toBe(next);
   expect(button(tree, 'Confirm owner change')).toBeUndefined();
   expect(button(tree, 'Review owner change')).toBeDefined();
   expect(puts()).toHaveLength(1);
@@ -228,12 +248,12 @@ test('background 404 fails closed even when the parent keeps the panel mounted',
     });
     let tree!: ReactTestRenderer;
     await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...input} />); await settle(); });
-    await act(async () => { tree.root.findByType('select').props.onChange({ target: { value: next } }); });
+    await filterAndPickOwner(tree, 'next', 'Next (next)');
     await act(async () => { button(tree, 'Review owner change')!.props.onClick(); });
     concealed = true;
     await act(async () => { window.dispatchEvent(new Event('focus')); await settle(); });
     expect(input.onUnavailable).toHaveBeenCalledTimes(1);
-    expect(tree.root.findAllByType('select')).toHaveLength(0);
+    expect(ownerSelectors(tree)).toHaveLength(0);
     expect(tree.root.findAllByType('button')).toHaveLength(0);
     expect(rendered(tree)).toContain('could not be verified');
     expect(rendered(tree)).not.toContain('Current owner:');
@@ -258,11 +278,11 @@ test('focus revalidation resets draft and Review when the selected candidate is 
     });
     let tree!: ReactTestRenderer;
     await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...props()} />); await settle(); });
-    await act(async () => { tree.root.findByType('select').props.onChange({ target: { value: next } }); });
+    await filterAndPickOwner(tree, 'next', 'Next (next)');
     await act(async () => { button(tree, 'Review owner change')!.props.onClick(); });
     eligible = false;
     await act(async () => { window.dispatchEvent(new Event('focus')); await settle(); });
-    expect(tree.root.findByType('select').props.value).toBe(owner);
+    expect(ownerSelector(tree).props['data-value']).toBe(owner);
     expect(button(tree, 'Confirm owner change')).toBeUndefined();
     expect(button(tree, 'Review owner change')).toBeUndefined();
     expect(puts()).toHaveLength(0);
@@ -275,7 +295,7 @@ test('focus revalidation resets draft and Review when the selected candidate is 
 // AZ-A12 clauses 9(e) and 12 (card 311229fd): the owner selector offers the
 // Groups the server lists, and a transfer involving a Group carries a step-up
 // bound to (ownership.transfer, this Project) before anything is written.
-test('the selector offers Groups; a Group target asks for the step-up first and sends it with the transfer', async () => {
+test('the selector offers searchable Accounts & Groups; a Group target asks for step-up first and sends it with the transfer', async () => {
   const group = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
   const input = props();
   vi.mocked(authenticatedFetch).mockImplementation(async (url, options) => {
@@ -288,9 +308,16 @@ test('the selector offers Groups; a Group target asks for the step-up first and 
   });
   let tree!: ReactTestRenderer;
   await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...input} />); await settle(); });
-  expect(tree.root.findAllByType('optgroup').map(node => node.props.label)).toEqual(['Accounts', 'Groups']);
-  expect(rendered(tree)).toContain('Platform team');
-  await act(async () => { tree.root.findByType('select').props.onChange({ target: { value: group } }); });
+  await act(async () => { ownerSelector(tree).props.onClick(); });
+  const groupHeadings = tree.root
+    .findAll(node => node.type === 'div' && node.props.className === 'form-searchable-select-group-label')
+    .map(node => node.children.join(''));
+  expect(groupHeadings).toEqual(['Accounts', 'Groups']);
+  expect(rendered(tree)).toContain('Unassigned — clear owner');
+  expect(rendered(tree)).toContain('Platform team (featured)');
+  await act(async () => { ownerSelector(tree).props.onClick(); });
+
+  await filterAndPickOwner(tree, 'plat', 'Platform team (featured)');
   await act(async () => { button(tree, 'Review owner change')!.props.onClick(); });
   await act(async () => { void button(tree, 'Confirm owner change')!.props.onClick(); await settle(); });
   expect(puts()).toHaveLength(0);
@@ -304,7 +331,7 @@ test('the selector offers Groups; a Group target asks for the step-up first and 
   act(() => tree.unmount());
 });
 
-test('with no groups listed the selector is unchanged and a person transfer sends no step-up', async () => {
+test('with no groups listed the selector renders flat searchable options and a person transfer sends no step-up', async () => {
   const next = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
   vi.mocked(authenticatedFetch).mockImplementation(async (url, options) => {
     if (options?.method === 'PUT') return json({ success: true, project: { ...project, ownerPrincipalId: next } });
@@ -314,10 +341,31 @@ test('with no groups listed the selector is unchanged and a person transfer send
   });
   let tree!: ReactTestRenderer;
   await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...props()} />); await settle(); });
-  expect(tree.root.findAllByType('optgroup')).toHaveLength(0);
-  await act(async () => { tree.root.findByType('select').props.onChange({ target: { value: next } }); });
+  await act(async () => { ownerSelector(tree).props.onClick(); });
+  expect(tree.root.findAll(node => node.type === 'div' && node.props.role === 'group')).toHaveLength(0);
+  await act(async () => { ownerSelector(tree).props.onClick(); });
+
+  await filterAndPickOwner(tree, 'next', 'Next (next)');
   await act(async () => { button(tree, 'Review owner change')!.props.onClick(); });
   await act(async () => { button(tree, 'Confirm owner change')!.props.onClick(); await settle(); });
   expect(JSON.parse(String(puts()[0][1]?.body))).toEqual({ ownerPrincipalId: next });
+  act(() => tree.unmount());
+});
+
+// E802 item 4 + E939: the owner selector uses the control kit's SearchableSelect
+// at standard size, themed by .form-searchable-select-trigger with zero raw native select.
+test('the owner selector is the control kit SearchableSelect at standard size', async () => {
+  vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+    if (String(url).endsWith('/owner-candidates')) return json({ success: true, candidates: [{ id: owner, handle: 'owner', displayName: 'Owner' }] });
+    return json(access(true));
+  });
+  let tree!: ReactTestRenderer;
+  await act(async () => { tree = renderer.create(<ProjectOwnerPanel {...props()} />); await settle(); });
+  expect(tree.root.findAllByType('select')).toHaveLength(0);
+  const trigger = ownerSelector(tree);
+  expect(trigger.props.id).toBe('project-owner-selection');
+  expect(String(trigger.props.className).split(/\s+/)).toEqual(
+    expect.arrayContaining(['form-searchable-select-trigger', 'form-searchable-select-trigger--standard']),
+  );
   act(() => tree.unmount());
 });

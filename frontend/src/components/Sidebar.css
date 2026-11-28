@@ -168,6 +168,10 @@
   overflow: visible;
   display: block;
   transition: none;
+  /* E803: the Orb is a light particle cloud on a transparent frame. On the
+     light rail it washed out, so the host gives it a stage (--orb-stage): a
+     dark ground in relay-light, the rail's own ground in the dark Themes. */
+  background: var(--orb-stage);
 }
 
 /* Every OTHER plugin sidebar widget: its own labelled block below the avatar,

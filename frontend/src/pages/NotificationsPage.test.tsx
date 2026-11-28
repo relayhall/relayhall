@@ -60,7 +60,7 @@ const ITEMS: ActionItem[] = [
     object: { type: 'task', id: 't-s2', title: 'Blocked import' }, project: null, href: '/tasks/t-s2', detail: {} },
   { key: 'skill:sk-1', kind: 'skill', reasons: ['skill-publish'], since: hoursAgo(26),
     object: { type: 'skill', id: 'sk-1', title: 'terraform-review' }, project: null,
-    href: '/skills?skill=sk-1', detail: { versionId: 'v-3', version: 3, requesterHandle: 'editor-one' } },
+    href: '/skills/sk-1/versions/3', detail: { versionId: 'v-3', version: 3, requesterHandle: 'editor-one' } },
 ];
 
 let items: ActionItem[];
@@ -164,7 +164,7 @@ describe('the Notifications tab is "Needs your action"', () => {
     expect(within(row('Blocked import')).getByText('Its status is Stuck')).toBeInTheDocument();
     expect(within(row('Blocked import')).getByText('Waiting 20 min')).toBeInTheDocument();
     expect(within(row('terraform-review')).getByText('Skill version 3 waits for review, submitted by editor-one')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'terraform-review' })).toHaveAttribute('href', '/skills?skill=sk-1');
+    expect(screen.getByRole('link', { name: 'terraform-review' })).toHaveAttribute('href', '/skills/sk-1/versions/3');
     const time = within(row('Fix the flux')).getByText('Waiting 2 d');
     expect(time.tagName).toBe('TIME');
     expect(time).toHaveAttribute('dateTime', ITEMS[0].since);

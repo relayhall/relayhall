@@ -18,7 +18,7 @@ import {
   auditStewardTransferRefusal, consumeStewardTransferStepUp, stewardTransferStanding, type StewardTransferCaller,
   type StewardTransferRefusalTarget,
 } from './GroupOwnerStewardTransfer';
-import { runCreationTransaction } from '../db/creationTransaction';
+import { runCreationTransaction, type CreationTransaction } from '../db/creationTransaction';
 import type { TaskActor } from './TaskHistoryService';
 
 export type OwnerAccessReason =
@@ -228,6 +228,41 @@ export class ProjectOwnershipService {
    * here: a person at create is unchanged (clause 10(a)), and there is no
    * second path. Any refusal rolls the creation back with the transfer.
    */
+  async createWithGroupOwnerWithin(
+    client: PoolClient,
+    input: CreateProjectInput,
+    allocatedId: string,
+    ownerGroupId: string,
+    creator: CreationActor,
+    taskActor: TaskActor,
+    actor: OwnerMutationActor,
+    ledger: Record<string, unknown> | null = null,
+  ): Promise<{ project: Project; afterCommit: () => Promise<void> }> {
+    const effects: Array<() => void | Promise<void>> = [];
+    const transaction: CreationTransaction = {
+      client,
+      actor: taskActor,
+      source: 'ordinary',
+      afterCommit: (effect) => effects.push(effect),
+    };
+    const created = await projectService.create(input, creator, transaction, allocatedId);
+    const transfer = await this.transferWithin(client, created.id, ownerGroupId, created.revision, actor, true, ledger);
+    const moved = transfer.moved;
+    return {
+      project: transfer.project,
+      afterCommit: async () => {
+        for (const effect of effects) {
+          try {
+            await effect();
+          } catch (error) {
+            logCaughtFailure('[Project ownership] post-commit creation effect failed', error);
+          }
+        }
+        if (moved) await this.notify(moved.priorOwnerId, moved.newOwnerId);
+      },
+    };
+  }
+
   async createWithGroupOwner(
     input: CreateProjectInput,
     allocatedId: string,

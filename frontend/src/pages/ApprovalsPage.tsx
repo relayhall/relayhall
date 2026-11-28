@@ -1,3 +1,4 @@
+import { RequestStatus } from '../components/RequestStatus';
 import React from 'react';
 import { Gavel, Loader2 } from 'lucide-react';
 import { ApprovalsHub } from '../components/approvals/ApprovalsHub';
@@ -24,10 +25,15 @@ export { hubKind, hubStatus } from '../components/approvals/ApprovalsHub';
  * id the Access manager's published deep link carries.
  */
 export const ApprovalsPage: React.FC = () => {
-  const { me, loading: authorityLoading } = useMyPrincipal();
+  const { me, loading: authorityLoading, failed: authorityFailed, reload: reloadAuthority } = useMyPrincipal();
 
   if (authorityLoading) {
     return <div className="axm-state"><Loader2 className="axm-spin" aria-hidden="true" /> Checking authority…</div>;
+  }
+  // A FAILED identity read (429, 502/503, a network error) is not a refusal:
+  // say so and offer a retry, still showing nothing (review l29 R1 B1 sweep).
+  if (authorityFailed) {
+    return <RequestStatus loading={false} label="Checking authority…" error="Approvals could not be loaded. Please try again." onRetry={reloadAuthority} />;
   }
   if (!me) {
     return <div className="axm-error" role="alert">The approvals hub needs a resolved identity for this session.</div>;

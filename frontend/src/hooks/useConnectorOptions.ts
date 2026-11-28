@@ -37,6 +37,7 @@ export interface DescriptorField {
 
 export interface ConnectorDescriptor {
   version: number;
+  contentHash?: string;
   retired: boolean;
   options: DescriptorField[];
 }
@@ -74,6 +75,7 @@ async function fetchDescriptor(serviceId: string): Promise<ConnectorDescriptor> 
   const versionRecord = data?.descriptorVersion || {};
   const descriptor: ConnectorDescriptor = {
     version: versionRecord.version ?? 0,
+    ...(typeof versionRecord.contentHash === 'string' ? { contentHash: versionRecord.contentHash } : {}),
     retired: Boolean(versionRecord.retiredAt),
     options: versionRecord.descriptor?.options || [],
   };

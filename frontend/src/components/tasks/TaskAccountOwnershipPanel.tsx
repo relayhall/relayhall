@@ -5,6 +5,7 @@ import { Select } from '../ui/Select';
 import { PrincipalName, usePrincipalDirectory } from '../principals/principalDirectory';
 import { useStepUpRetry } from '../access/useStepUpRetry';
 import { readStepUpChallenge, sendWithStepUpRetry } from '../../utils/stepUpChallenge';
+import { RequestChangeDrawerButton } from '../approvals/RequestChangeDrawer';
 
 /** AZ-A12 clause 9(e): a transfer whose current owner or target is a Group
  * asks for a single-use step-up bound to (ownership.transfer, this Task). */
@@ -29,7 +30,7 @@ function groupOwnerLabel(ownership: Ownership): string | null {
 
 /** Mount with a Task id key: a pending response must never become another
  * Task's transfer precondition. No background refresh or automatic write retry. */
-export function TaskAccountOwnershipPanel({ taskId }: { taskId: string }) {
+export function TaskAccountOwnershipPanel({ taskId, hideRequestButton = false }: { taskId: string; hideRequestButton?: boolean }) {
   const { directory, loading } = usePrincipalDirectory();
   const [snapshot, setSnapshot] = useState<Ownership | null>(null);
   const [target, setTarget] = useState('');
@@ -104,9 +105,10 @@ export function TaskAccountOwnershipPanel({ taskId }: { taskId: string }) {
       </Select></label>
       {!loading && !directory && <p role="alert">The account directory is unavailable. Reload this page to try again.</p>}
       <label>Reason for ownership change<textarea required maxLength={2000} disabled={busy} value={reason} onChange={event => setReason(event.target.value)} /></label>
-      <p>This is an audited ownership change. Only the current owner, their appointed Main, or an authorized signed-in administrator can submit it.</p>
+      <p>This is an audited ownership change. Only the current owner, their appointed Main, or an authorized signed-in administrator can submit it, or use Request a change.</p>
       <Button type="submit" disabled={busy || !target || !reason.trim()}>Change account owner</Button>
     </form>}
+    {!hideRequestButton && <RequestChangeDrawerButton target={{ kind: 'task', taskId, defaultAct: 'task.account_owner' }} />}
     {retryDialog}
   </section>;
 }

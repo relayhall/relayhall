@@ -1,7 +1,7 @@
 import { PluginSidebarWidget } from './PluginSidebarWidget';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { Menu, X, LogOut, ChevronDown, Puzzle, Settings, User } from 'lucide-react';
+import { Menu, X, LogOut, ChevronDown, Puzzle, Settings, Shield, User } from 'lucide-react';
 import { getSidebarGroups, NavGroupMeta, NavItem, type NavAudience } from '../config/navigation';
 import './Sidebar.css';
 import { usePlugins } from '../contexts/PluginContext';
@@ -14,6 +14,8 @@ import { PluginInfo, PluginNavItem } from '../types/plugin';
 import { useBrowserSession } from '../utils/browserSession';
 import { useMyPrincipal } from '../hooks/usePrincipals';
 import { useMyLenses } from '../hooks/useMyLenses';
+import { useAdminAudience } from '../hooks/useAdminAudience';
+import { adminAreaVisible } from '../config/adminNavigation';
 import { activeNavEntry } from '../utils/navActive';
 import { NotificationBell } from './notifications/NotificationBell';
 
@@ -69,21 +71,21 @@ export function Sidebar({ connected }: SidebarProps) {
 
   useEffect(() => { setMobileOpen(false); }, [location.pathname]);
   const { plugins, pluginSidebarItems, loading: pluginsLoading } = usePlugins();
-  const { me, scopes, settingsSurfaces } = useMyPrincipal();
-  // RH-LENSES-d (card 4e159741): the navigation is drawn for the server's lens
-  // answer and the Settings shell's own audience. The fallback predicate is
-  // the Settings shell's, unchanged, and is used only when the board did not
-  // answer `settingsSurfaces`; neither decides authority.
+  const { me } = useMyPrincipal();
+  // RH-LENSES-d (card 4e159741): the sections are drawn for the server's lens
+  // answer, which decides nothing but what is rendered.
   const { lenses } = useMyLenses();
-  const navAudience: NavAudience = {
-    lenses,
-    settings: {
-      surfaces: settingsSurfaces,
-      canManage: Array.isArray(scopes)
-        ? scopes.includes('root')
-        : me?.role === 'admin' || me?.role === 'orchestrator',
-    },
-  };
+  const navAudience: NavAudience = { lenses };
+  // ONE ADMINISTRATION LINK (card 94e78d19, slice ADM-S4; design "One
+  // Administration area" v3, sections 3.1 and 5.1 rules 3, 4 and 6). The
+  // sidebar's Administration group gave way to one link above Settings. It is
+  // offered by the area's own rule, from the board's answers (`GET
+  // /principals/me` and the `GET /plugin-admin` probe, the audience the
+  // Administration shell computes) and not by the admin lens: the floor plus
+  // at least one visible page (Q-A option C). Nothing here grants authority;
+  // every page keeps its guard and the server its ceilings.
+  const { audience: adminAudience, loading: adminAudienceLoading } = useAdminAudience();
+  const administrationOffered = !adminAudienceLoading && adminAreaVisible(adminAudience);
 
   const pluginItems = [...pluginSidebarItems];
   const sidebarGroups = getSidebarGroups(navAudience);
@@ -356,7 +358,22 @@ export function Sidebar({ connected }: SidebarProps) {
               order follows the visual order. The word stays VISIBLE here, in
               the full rail and in the drawer; the 96px compact rail, which
               withholds every other text label, is the only place it is hidden,
-              and there it is clipped rather than removed so the name survives. */}
+              and there it is clipped rather than removed so the name survives.
+
+              Card 94e78d19 (slice ADM-S4): the ONE Administration link sits
+              immediately above Settings, in the same grammar, for a session
+              the Administration area is offered to; Settings stays adjacent to
+              Logout. */}
+          {me && administrationOffered && (
+            <Link
+              to="/admin"
+              className="sidebar-preferences-link"
+              title="Administration"
+            >
+              <Shield size={16} aria-hidden="true" />
+              <span className="sidebar-preferences-text">Administration</span>
+            </Link>
+          )}
           {me && (
             <Link
               to="/settings"
