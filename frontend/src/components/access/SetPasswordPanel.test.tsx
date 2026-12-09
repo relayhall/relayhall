@@ -16,6 +16,7 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { SetPasswordPanel } from './SetPasswordPanel';
 import type { Principal } from '../../types/task';
+import { chooseIdentityValue, identityRowTexts } from '../principals/identityPickerTestUtils';
 
 // A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
 // axe walk, with no clock in them. On a loaded runner every test here slows by the same
@@ -55,9 +56,7 @@ const renderPanel = (issuerRole: string) => render(
   />,
 );
 
-const options = () => Array.from(
-  (screen.getByLabelText('Account') as HTMLSelectElement).options,
-).map((option) => option.textContent || '');
+const options = () => identityRowTexts(screen.getByLabelText('Account'));
 
 const ok = (payload: unknown) => ({ ok: true, status: 200, json: async () => payload });
 const refused = (status: number, payload: unknown) =>
@@ -131,7 +130,7 @@ describe('what it says, and does not say', () => {
 
 describe('what it sends', () => {
   const fill = async (password: string, confirmation = password) => {
-    await userEvent.selectOptions(screen.getByLabelText('Account'), 'p-grace');
+    chooseIdentityValue(screen.getByLabelText('Account'), 'p-grace');
     await userEvent.type(screen.getByLabelText(/New password/), password);
     await userEvent.type(screen.getByLabelText('Type it again'), confirmation);
   };

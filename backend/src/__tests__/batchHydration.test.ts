@@ -85,6 +85,9 @@ function makeFakePool(counter: Counted) {
       const rows = /= ANY\(/i.test(sql) ? forTasks(depRows, params[0] as string[]) : forTask(depRows, params[0] as string);
       return { rows };
     }
+    if (/FROM task_role_profiles/i.test(sql) || /COALESCE\(t\.account_owner_principal_id/i.test(sql)) {
+      return { rows: [] };
+    }
     if (/FROM task_links/i.test(sql)) {
       const rows = /= ANY\(/i.test(sql) ? forTasks(linkRows, params[0] as string[]) : forTask(linkRows, params[0] as string);
       return { rows };

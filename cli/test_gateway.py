@@ -148,3 +148,32 @@ def test_gateway_installations_venues_links_and_access_check(monkeypatch):
     ])
     assert code == 0 and calls[0][1] == f"/gateway/venues/{U2}/clearance"
     assert "projectFilterIds" not in calls[0][2] and "inheritToThreads" not in calls[0][2]
+
+
+def test_gateway_audiences_watchdog_and_dead_letters(monkeypatch):
+    calls, code, _ = run_cli(monkeypatch, ["gateway", "audiences", "list"], {"audiences": []})
+    assert code == 0 and calls[0][1] == "/gateway/audiences"
+
+    calls, code, _ = run_cli(monkeypatch, [
+        "gateway", "audiences", "bind", "--broker", U1, "--introspector", U2,
+        "--gateway", U1, "--installation", U2, "--groups", U1, "--step-up-token", "su_aud1",
+    ], {"audience": {"id": U1}})
+    assert code == 0 and calls[0][0] == "POST" and calls[0][1] == "/gateway/audiences"
+    assert calls[0][2]["relevantGroupIds"] == [U1]
+
+    calls, code, _ = run_cli(monkeypatch, ["gateway", "audiences", "revoke", U1, "--reason", "done", "--step-up-token", "su_aud2"])
+    assert code == 0 and calls[0] == ("DELETE", f"/gateway/audiences/{U1}", {"reason": "done"}, {"X-RelayHall-Step-Up": "su_aud2"})
+
+    calls, code, _ = run_cli(monkeypatch, ["gateway", "watchdog", "status"], {"venues": []})
+    assert code == 0 and calls[0][1] == "/gateway/venues/watchdog"
+
+    calls, code, _ = run_cli(monkeypatch, [
+        "gateway", "watchdog", "override", U2, "--until", "2026-12-01T00:00:00Z", "--reason", "manual review", "--step-up-token", "su_wd1",
+    ])
+    assert code == 0 and calls[0][1] == f"/gateway/venues/{U2}/watchdog-override"
+
+    calls, code, _ = run_cli(monkeypatch, ["gateway", "dead-letters", "list"], {"deadLetters": []})
+    assert code == 0 and calls[0][1] == "/gateway/dead-letters"
+
+    calls, code, _ = run_cli(monkeypatch, ["gateway", "dead-letters", "replay", U2, "--step-up-token", "su_dlq1"])
+    assert code == 0 and calls[0] == ("POST", f"/gateway/dead-letters/{U2}/replay", {}, {"X-RelayHall-Step-Up": "su_dlq1"})

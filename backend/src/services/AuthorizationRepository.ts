@@ -1,15 +1,18 @@
 import { assignedClaimEligibleSql, assignedClaimPrincipalSql } from './AssignedClaimAuthority';
 import { pool } from '../db/connection';
+import { UUID_RE } from '../middleware/validate';
 import {
   AuthorizationAction,
   AuthorizationActor,
   AuthorizationResource,
   AuthorizationSqlDecision,
   AuthorizationSqlResource,
+  TaskReadCteDecision,
   authorizationService,
   isReportsProjectAccessEnabled,
 } from './AuthorizationService';
 import type { GrantResourceType } from './GrantService';
+import { projectCoveredSources, projectCoveredSourcesWithProjects } from './KnowledgeProjectAccess';
 
 /**
  * The list-query form of the point predicate: the FROM a query must read
@@ -38,6 +41,8 @@ export interface AuthorizationListScope<T extends GrantResourceType = GrantResou
   id: string;
   /** The predicate, rendered with placeholders starting at `paramOffset`. */
   render(paramOffset: number): AuthorizationSqlDecision;
+  /** Optional index-friendly CTE form for top-level `tasks` list/board/summary queries (card 0a0c9ef6). */
+  renderWithCtes?(paramOffset: number): TaskReadCteDecision;
 }
 
 /**
@@ -57,6 +62,39 @@ export interface AuthorizationListScope<T extends GrantResourceType = GrantResou
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export function candidateIds(ids: string[]): string[] {
   return [...new Set(ids.map(String))].filter((id) => CANONICAL_UUID.test(id));
+}
+
+/**
+ * ADMIT BEFORE PAGE (card bb88d00b, the page-before-hide class).
+ *
+ * A list that cuts its window (LIMIT) and only THEN narrows by authorization
+ * returns short pages and derives its flags, counts and cursors from rows the
+ * caller may not see. The repair is the read predicate in the list's own
+ * WHERE, before ORDER BY and LIMIT. This renders it for a list whose rows are
+ * not the resource rows themselves: `EXISTS (SELECT 1 FROM <scope FROM> WHERE
+ * <scope id> = <column> AND <the shared predicate>)`, the SAME `sqlCondition`
+ * `authorizedIds` runs (never a copy). Parameters are appended to `params`;
+ * nothing is interpolated but the scope's own SQL and the caller's column.
+ *
+ * The column's table alias must not be one the scope's FROM declares, or the
+ * correlation would bind inside the subquery instead of to the outer row; that
+ * is refused loudly rather than compiled into a predicate that admits wrongly.
+ * Where the admission is not one SQL predicate, `utils/admitThenPage` is the
+ * other half of the same rule.
+ */
+export function admittedBy(
+  scope: AuthorizationListScope,
+  column: string,
+  params: unknown[],
+): string {
+  const alias = /^([A-Za-z_][A-Za-z0-9_]*)\.[A-Za-z_][A-Za-z0-9_]*$/.exec(column)?.[1];
+  if (!alias) throw new Error(`admittedBy: the column must be <alias>.<column>, got ${column}`);
+  if (new RegExp(`(^|[\\s,])${alias}(\\s|$)`).test(scope.from)) {
+    throw new Error(`admittedBy: the alias ${alias} is declared inside the ${scope.type} scope and would shadow the outer row`);
+  }
+  const rendered = scope.render(params.length + 1);
+  params.push(...rendered.params);
+  return `EXISTS (SELECT 1 FROM ${scope.from} WHERE ${scope.id} = ${column} AND (${rendered.sql}))`;
 }
 
 interface PointDecision {
@@ -79,7 +117,7 @@ interface PointDecision {
 }
 
 const POINT_TYPES = new Set<GrantResourceType>([
-  'task', 'phase', 'project', 'report', 'skill', 'personality', 'service', 'blueprint',
+  'task', 'phase', 'project', 'report', 'skill', 'personality', 'service', 'blueprint', 'tool',
 ]);
 
 /** The database row -> evaluator shape mapping. EXPORTED so the inheritance
@@ -99,6 +137,7 @@ export function mapResource(type: GrantResourceType, row: Record<string, unknown
       assignedClaimPrincipalId: (row.assigned_claim_principal_id as string | null) ?? null,
       ownerPrincipalId: (row.owner_principal_id as string | null) ?? null,
       claimantPrincipalId: (row.owner_principal_id as string | null) ?? null,
+      intendedAssigneePrincipalId: (row.intended_assignee_principal_id as string | null) ?? null,
       creatorPrincipalId: (row.creator_principal_id as string | null) ?? null,
       shepherdPrincipalId: (row.shepherd_principal_id as string | null) ?? null,
       verifierPrincipalId: (row.verifier_principal_id as string | null) ?? null,
@@ -106,6 +145,7 @@ export function mapResource(type: GrantResourceType, row: Record<string, unknown
       // Section 6.8: present only when the row carries the arm's own SQL answer.
       ...(typeof row.verifier_guarded === 'boolean' ? { verifierGuarded: row.verifier_guarded } : {}),
       ...(Array.isArray(row.verifier_agent_ids) ? { verifierAgentPrincipalIds: (row.verifier_agent_ids as unknown[]).map(String) } : {}),
+      ...(Array.isArray(row.shepherd_agent_ids) ? { shepherdAgentPrincipalIds: (row.shepherd_agent_ids as unknown[]).map(String) } : {}),
       visibility: (row.visibility as AuthorizationResource['visibility']) ?? 'private',
       // 117 / packet 16896595 decision 2: the inherited arm walks
       // Task -> Phase -> Project. An ORPHAN Task (`project_id IS NULL`) has no
@@ -170,6 +210,9 @@ export function mapResource(type: GrantResourceType, row: Record<string, unknown
       accountOwnerPrincipalId: (row.account_owner_principal_id as string | null) ?? null,
       ownerPrincipalId: (row.author_principal_id as string | null) ?? null,
       ...(authorId ? { [reportOwnerPropKey]: authorId } : {}),
+      // Card e48fff86 (E1247): the tombstone travels with the resource so the
+      // in-memory evaluator applies the owner-or-administrator gate.
+      ...(row.deleted_at !== undefined ? { deletedAt: (row.deleted_at as string | Date | null) ?? null } : {}),
       creatorPrincipalId: authorId,
       ...(taskEvidenceReaders ? { taskEvidenceReaders } : {}),
       visibility: (row.visibility as AuthorizationResource['visibility']) ?? 'default',
@@ -197,6 +240,13 @@ export function mapResource(type: GrantResourceType, row: Record<string, unknown
       ownerPrincipalId: (row.owner_principal_id as string | null) ?? null,
       creatorPrincipalId: (row.creator_principal_id as string | null) ?? null,
       visibility: 'shared',
+    };
+  }
+  if (type === 'tool') {
+    return {
+      ...base,
+      ownerPrincipalId: (row.owner_principal_id as string | null) ?? null,
+      visibility: 'private',
     };
   }
   return base;
@@ -228,6 +278,7 @@ export class AuthorizationRepository {
                        t.project_id, t.restricted_access,
                        ph.restricted_access AS phase_restricted_access,
                        p.visibility AS project_visibility, p.status AS project_status,
+                       to_jsonb(t)->>'intended_assignee_principal_id' AS intended_assignee_principal_id,
                        to_jsonb(t)->>'shepherd_principal_id' AS shepherd_principal_id,
                        to_jsonb(t)->>'verifier_principal_id' AS verifier_principal_id,
                        to_jsonb(t)->>'verification_none' AS verification_none
@@ -253,10 +304,10 @@ export class AuthorizationRepository {
       case 'report': {
         const rptAccOwnerCol = ['account_owner', 'principal_id'].join('_');
         const rptProjStewardCol = ['owner', 'principal_id'].join('_');
-        text = `SELECT id, author_principal_id, account_owner_principal_id, visibility FROM reports
+        text = `SELECT id, author_principal_id, account_owner_principal_id, visibility, deleted_at FROM reports
                  WHERE id::text LIKE $1 || '%' ORDER BY id LIMIT 2`;
         if (isReportsProjectAccessEnabled('authorizeResource')) {
-          text = `SELECT r.id, r.author_principal_id, r.${rptAccOwnerCol}, r.visibility,
+          text = `SELECT r.id, r.author_principal_id, r.${rptAccOwnerCol}, r.visibility, r.deleted_at,
                          r.project_id, p.visibility AS project_visibility, p.status AS project_status,
                          p.${rptProjStewardCol} AS project_steward_id
                     FROM reports r
@@ -278,6 +329,14 @@ export class AuthorizationRepository {
         text = `SELECT id FROM services WHERE id::text = $1 OR slug = $1 ORDER BY id LIMIT 2`;
         params = [identifier];
         break;
+      case 'tool':
+        text = `SELECT se.id, cts.owner_principal_id
+                  FROM services se
+                  LEFT JOIN connector_tool_settings cts ON cts.service_id = se.id
+                 WHERE se.kind = 'connector' AND (se.id::text = $1 OR se.slug = $1)
+                 ORDER BY se.id LIMIT 2`;
+        params = [identifier];
+        break;
       case 'blueprint':
         text = `SELECT id, owner_principal_id, CASE WHEN owner_principal_id IS NULL THEN created_by_principal_id ELSE NULL END AS creator_principal_id FROM blueprints WHERE id::text = $1 OR key = $1 ORDER BY id LIMIT 2`;
         params = [identifier];
@@ -286,6 +345,19 @@ export class AuthorizationRepository {
         return null;
     }
     const result = await pool.query(text, params);
+    if (
+      UUID_RE.test(identifier)
+      && ['project', 'skill', 'personality', 'service', 'tool', 'blueprint'].includes(type)
+    ) {
+      const exactHit = result.rows.find((row) => String(row.id) === identifier);
+      if (exactHit) return mapResource(type, exactHit);
+      if (result.rows.length <= 1) return null;
+      const exactText = text.replace(/\s+OR\s+(?:se\.)?(?:name|slug|key)\s*=\s*\$1/g, '');
+      const exactResult = await pool.query(exactText, params);
+      return exactResult.rows.length === 1 && String(exactResult.rows[0].id) === identifier
+        ? mapResource(type, exactResult.rows[0])
+        : null;
+    }
     if (result.rows.length !== 1) return null;
     return mapResource(type, result.rows[0]);
   }
@@ -307,8 +379,9 @@ export class AuthorizationRepository {
             + ' LEFT JOIN projects p ON p.id = t.project_id',
           resource: {
             assignedClaimEligible: assignedClaimEligibleSql('t'), assignedClaimPrincipal: assignedClaimPrincipalSql('t'),
-            type, id: 't.id', owner: 't.owner_principal_id', claimant: 't.owner_principal_id',
+            type, id: 't.id', owner: 't.owner_principal_id', claimant: 't.owner_principal_id', intendedAssignee: 't.intended_assignee_principal_id',
             accountOwner: 'COALESCE(t.account_owner_principal_id, p.owner_principal_id)',
+            directAccountOwner: 't.account_owner_principal_id',
             creator: 't.creator_principal_id', visibility: 't.visibility',
             shepherd: 't.shepherd_principal_id', verifier: 't.verifier_principal_id',
             // Section 6.8 (E462 S4b): `none`, and the column that arms the chain guard on `verify`.
@@ -384,7 +457,7 @@ export class AuthorizationRepository {
                 WHERE rc.parent_principal_id IS NULL AND rc.kind='human' AND rc.alive
             ) evidence_audience ON TRUE`,
           resource: {
-            type, id: 'r.id', owner: 'r.author_principal_id', creator: 'r.author_principal_id',
+            type, id: 'r.id', deletedAt: 'r.deleted_at', owner: 'r.author_principal_id', creator: 'r.author_principal_id',
             accountOwner: 'r.account_owner_principal_id',
             taskEvidenceReaders: ['evidence_task.owner_principal_id', 'evidence_task.shepherd_principal_id', 'evidence_task.verifier_principal_id'],
             taskEvidenceAudience: 'evidence_audience.readers',
@@ -402,6 +475,11 @@ export class AuthorizationRepository {
         return { from: 'personalities pe', resource: { type, id: 'pe.id', visibility: "'shared'" } };
       case 'service':
         return { from: 'services se', resource: { type, id: 'se.id', visibility: "'shared'" } };
+      case 'tool':
+        return {
+          from: 'services se LEFT JOIN connector_tool_settings cts ON cts.service_id = se.id',
+          resource: { type, id: 'se.id', owner: 'cts.owner_principal_id', visibility: "'private'" },
+        };
       default:
         throw new Error('Unsupported authorization resource type');
     }
@@ -429,8 +507,71 @@ export class AuthorizationRepository {
       type,
       from,
       id: resource.id,
-      render: (paramOffset: number) => authorizationService.sqlCondition(actor, action, resource, paramOffset),
+      render: (paramOffset: number) => {
+        const condition = authorizationService.sqlCondition(actor, action, resource, paramOffset);
+        return type === 'tool'
+          ? { sql: `(se.kind = 'connector' AND (${condition.sql}))`, params: condition.params }
+          : condition;
+      },
+      ...(type === 'task' && action === 'read'
+        ? { renderWithCtes: (paramOffset: number) => authorizationService.taskReadListWithCtes(actor, resource, paramOffset) }
+        : {}),
     };
+  }
+
+  /**
+   * ADMIT BEFORE PAGE (card bb88d00b): the list-scope predicate as ONE
+   * correlated conjunct over a column of ANOTHER table whose authority is this
+   * resource (`task_native_reviews.task_id` is a Task's, `skill_version_state.
+   * skill_id` a Skill's). See `admittedBy`.
+   */
+  admittedConjunct<T extends GrantResourceType>(
+    actor: AuthorizationActor,
+    type: T,
+    action: AuthorizationAction,
+    column: string,
+    params: unknown[],
+  ): string {
+    return admittedBy(this.listScope(actor, type, action), column, params);
+  }
+
+  /**
+   * Selector-coverage list scope (V-85 / bb88d00b [2087407]): the same
+   * `sqlCondition` over `selectorShape(resource)` with `withoutAdministratorArm`
+   * that `selectorCoveredIds` evaluates, usable inside SQL candidate queries
+   * before ORDER BY / LIMIT.
+   */
+  selectorScope<T extends GrantResourceType>(
+    actor: AuthorizationActor,
+    type: T,
+    action: AuthorizationAction,
+  ): AuthorizationListScope<T> {
+    const { from, resource } = this.sqlResource(type);
+    const shape = selectorShape(resource);
+    return {
+      type,
+      from,
+      id: resource.id,
+      render: (paramOffset: number) => {
+        const condition = authorizationService.sqlCondition(actor, action, shape, paramOffset, {
+          withoutAdministratorArm: true,
+        });
+        return type === 'tool'
+          ? { sql: `(se.kind = 'connector' AND (${condition.sql}))`, params: condition.params }
+          : condition;
+      },
+    };
+  }
+
+  /** Correlated selector-coverage conjunct matching `selectorCoveredIds`. */
+  selectorAdmittedConjunct<T extends GrantResourceType>(
+    actor: AuthorizationActor,
+    type: T,
+    action: AuthorizationAction,
+    column: string,
+    params: unknown[],
+  ): string {
+    return admittedBy(this.selectorScope(actor, type, action), column, params);
   }
 
   /** One SQL-list adapter for both collection narrowing and point decisions.
@@ -453,10 +594,11 @@ export class AuthorizationRepository {
     if (uniqueIds.length === 0) return new Set();
     const { from, resource } = this.sqlResource(type);
     const condition = authorizationService.sqlCondition(actor, action, resource, 2);
+    const extra = type === 'tool' ? " AND se.kind = 'connector'" : '';
     const result = await queryable.query(
       `SELECT ${resource.id}::text AS id
          FROM ${from}
-        WHERE ${resource.id} = ANY($1::uuid[])
+        WHERE ${resource.id} = ANY($1::uuid[])${extra}
           AND ${condition.sql}`,
       [uniqueIds, ...condition.params],
     );
@@ -513,6 +655,7 @@ export class AuthorizationRepository {
     ids: string[],
     action: AuthorizationAction = 'read',
     queryable: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> } = pool,
+    options?: { projectArm?: boolean },
   ): Promise<Set<string>> {
     const uniqueIds = candidateIds(ids);
     if (uniqueIds.length === 0) return new Set();
@@ -529,7 +672,15 @@ export class AuthorizationRepository {
           AND ${condition.sql}`,
       [uniqueIds, ...condition.params],
     );
-    return new Set(result.rows.map((row) => String(row.id)));
+    const covered = new Set(result.rows.map((row) => String(row.id)));
+    if (options?.projectArm && type === 'service' && action === 'read') {
+      const remaining = uniqueIds.filter((id) => !covered.has(id));
+      if (remaining.length > 0) {
+        const projectCovered = await projectCoveredSources(actor, remaining, queryable);
+        for (const id of projectCovered) covered.add(id);
+      }
+    }
+    return covered;
   }
 
   /**
@@ -548,6 +699,7 @@ export class AuthorizationRepository {
     ids: string[],
     action: AuthorizationAction = 'read',
     queryable: { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> } = pool,
+    options?: { projectArm?: boolean },
   ): Promise<Map<string, string[]>> {
     const answer = new Map<string, string[]>();
     const uniqueIds = candidateIds(ids);
@@ -572,6 +724,16 @@ export class AuthorizationRepository {
     for (const row of result.rows) {
       const held = sources.filter((_source, index) => row[`basis_${index}`] === true).map((source) => source.basis);
       answer.set(String(row.id), [...new Set(held)]);
+    }
+    if (options?.projectArm && type === 'service' && action === 'read') {
+      const projectMap = await projectCoveredSourcesWithProjects(actor, uniqueIds, queryable);
+      for (const [sourceId, projects] of projectMap.entries()) {
+        if (projects.length === 0) continue;
+        const held = answer.get(sourceId) ?? [];
+        if (!held.includes('project')) {
+          answer.set(sourceId, [...held, 'project']);
+        }
+      }
     }
     return answer;
   }

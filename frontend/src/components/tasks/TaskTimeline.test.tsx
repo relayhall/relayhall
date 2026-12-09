@@ -7,7 +7,7 @@ import { MemoryRouter, useLocation, useNavigationType } from 'react-router-dom';
 import { afterEach, expect, test, vi } from 'vitest';
 
 import { authenticatedFetch } from '../../utils/auth';
-import { TaskTimeline, type TimelineEvent } from './TaskTimeline';
+import { TaskTimeline, TaskTimelineComposer, taskNoteRefusalMessage, type TimelineEvent } from './TaskTimeline';
 import { TIMELINE_RENDERER_REGISTRY } from './taskTimelineRendererRegistry';
 
 // A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
@@ -404,4 +404,113 @@ test('keeps attribution nullable, renders redaction tombstones, and tells the tr
   expect(authenticatedFetch).toHaveBeenCalledTimes(2);
   expect(container.querySelector('.task-timeline-audit-caption')).toHaveTextContent('ledger-grade stream');
   expect(container.querySelector('.task-timeline-audit-caption')).toHaveTextContent('audit trail, not a ledger');
+});
+
+// E1191 S-TASK-COMMENT: the composer writes through the same door as the CLI
+// (`relayhall task-append`) and MCP (`relayhall_task_stream_append`).
+function renderComposer() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const invalidate = vi.spyOn(client, 'invalidateQueries');
+  render(<QueryClientProvider client={client}><MemoryRouter><TaskTimelineComposer taskId={taskId} /></MemoryRouter></QueryClientProvider>);
+  return { invalidate };
+}
+
+test('the note composer posts the CLI/MCP stream body with an Idempotency-Key and refreshes the Timeline', async () => {
+  const user = userEvent.setup();
+  const { invalidate } = renderComposer();
+  vi.mocked(authenticatedFetch).mockResolvedValueOnce(new Response(JSON.stringify({ success: true, valid: true, entry: { id: 'e1' } }), { status: 201 }));
+  const post = screen.getByRole('button', { name: 'Post note' });
+  expect(post).toBeDisabled();
+  await user.type(screen.getByLabelText('Add a note'), 'Line one{Shift>}{Enter}{/Shift}line two');
+  await user.click(post);
+  expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+  const [url, init] = vi.mocked(authenticatedFetch).mock.calls[0];
+  expect(String(url)).toMatch(new RegExp(`/tasks/${taskId}/stream$`));
+  expect(init?.method).toBe('POST');
+  // The CLI sends {content, eventType: 'handover.note'}; the server's default
+  // entry type is the same, so the dashboard sends the content alone.
+  expect(JSON.parse(String(init?.body))).toEqual({ content: 'Line one\nline two' });
+  const key = (init?.headers as Record<string, string>)['Idempotency-Key'];
+  expect(key.length).toBeGreaterThanOrEqual(16);
+  expect(key.length).toBeLessThanOrEqual(128);
+  expect(await screen.findByRole('status')).toHaveTextContent('Note added.');
+  expect(screen.getByLabelText('Add a note')).toHaveValue('');
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['task-timeline', taskId] });
+});
+
+test('a refused note keeps its text, says why in plain words, and a retry reuses the same key', async () => {
+  const user = userEvent.setup();
+  renderComposer();
+  vi.mocked(authenticatedFetch)
+    .mockResolvedValueOnce(new Response(JSON.stringify({ success: false, code: 'SCOPE_CEILING', error: 'Writing non-guidance stream entries requires tasks:write' }), { status: 403 }))
+    .mockRejectedValueOnce(new TypeError('network'));
+  await user.type(screen.getByLabelText('Add a note'), 'Blocked note');
+  await user.click(screen.getByRole('button', { name: 'Post note' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('You are not allowed to add notes to this Task.');
+  expect(screen.getByLabelText('Add a note')).toHaveValue('Blocked note');
+  await user.click(screen.getByRole('button', { name: 'Post note' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('The note could not be sent.');
+  const keys = vi.mocked(authenticatedFetch).mock.calls.map(call => (call[1]?.headers as Record<string, string>)['Idempotency-Key']);
+  expect(keys[0]).toBe(keys[1]);
+});
+
+test('note refusals map to plain words', () => {
+  expect(taskNoteRefusalMessage(403, { code: 'SCOPE_CEILING' })).toBe('You are not allowed to add notes to this Task.');
+  expect(taskNoteRefusalMessage(404, {})).toBe('This Task was not found, or you cannot read it.');
+  expect(taskNoteRefusalMessage(500, {})).toBe('The note was not added.');
+});
+
+// E1198.1: a Report entry names its Report and links to it, from the caller's own point read.
+const LINKED_REPORT = '22222222-2222-4222-8222-222222222222';
+const linkEvent = event({
+  id: 'link-1', eventType: 'task.report_linked', title: 'Report linked', description: 'Report linked',
+  metadata: { reportId: LINKED_REPORT, act: 'link', basis: 'report-link', referenceId: 'r1' },
+});
+
+test('a Report link entry names the Report (title and author) and links to it', async () => {
+  renderTimeline([linkEvent]);
+  vi.mocked(authenticatedFetch).mockResolvedValueOnce(new Response(JSON.stringify({
+    success: true, report: { id: LINKED_REPORT, title: 'Evidence bundle', author_actor_name: 'paula' },
+  }), { status: 200 }));
+  const link = await screen.findByRole('link', { name: 'Evidence bundle' });
+  expect(link).toHaveAttribute('href', `/reports/${LINKED_REPORT}`);
+  expect(link.closest('p')).toHaveTextContent('Report: Evidence bundle · by paula');
+  expect(vi.mocked(authenticatedFetch).mock.calls[1][0]).toMatch(new RegExp(`/reports/${LINKED_REPORT}$`));
+});
+
+test('a Report the caller cannot read is never named', async () => {
+  renderTimeline([linkEvent]);
+  vi.mocked(authenticatedFetch).mockResolvedValueOnce(new Response(JSON.stringify({ success: false, error: 'Report not found' }), { status: 404 }));
+  expect(await screen.findByText('Report linked')).toBeInTheDocument();
+  await vi.waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText(/^Report:/)).toBeNull();
+  expect(screen.queryByRole('link')).toBeNull();
+});
+
+test('the link door entries have their own renderers', () => {
+  expect(TIMELINE_RENDERER_REGISTRY['task.report_linked']?.className).toBe('report-linked');
+  expect(TIMELINE_RENDERER_REGISTRY['task.report_unlinked']?.className).toBe('report-unlinked');
+});
+
+test('invoker statement issued and invoker stale system entries render cleanly', async () => {
+  expect(TIMELINE_RENDERER_REGISTRY['invoker.assertion.issued']?.className).toBe('invoker-assertion-issued');
+  expect(TIMELINE_RENDERER_REGISTRY['invoker.stale']?.className).toBe('invoker-stale');
+  renderTimeline([
+    event({
+      id: 'inv-issued-1',
+      eventType: 'invoker.assertion.issued',
+      title: 'Invoker statement issued',
+      description: 'Invoker statement issued (pull)',
+      metadata: { jti: 'jti-123', aud: 'svc-1', basis: 'armed' },
+    }),
+    event({
+      id: 'inv-stale-1',
+      eventType: 'invoker.stale',
+      title: 'Execution profile changed since armed',
+      description: 'Execution profile changed since armed',
+      metadata: { aud: 'svc-1' },
+    }),
+  ]);
+  expect(await screen.findByText('Invoker statement issued')).toBeInTheDocument();
+  expect(screen.getByText('Execution profile changed since armed')).toBeInTheDocument();
 });

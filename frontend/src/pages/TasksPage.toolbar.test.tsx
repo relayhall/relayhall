@@ -19,6 +19,9 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { authenticatedFetch } from '../utils/auth';
 import { TasksPage, resolveTaskView } from './TasksPage';
+// E1191: TasksPage loads the Map view lazily; loading the module here keeps
+// that import a resolved promise under this file's fake timers.
+import '../components/map/MapView';
 
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 vi.mock('../hooks/useWebSocket', () => ({
@@ -34,7 +37,7 @@ vi.mock('../hooks/usePrincipals', () => ({
 vi.mock('../components/tasks/TaskColumn', () => ({
   TaskColumn: ({ status }: { status: string }) => <section data-status={status} />,
 }));
-vi.mock('../components/Toast', () => ({ ToastContainer: () => null }));
+vi.mock('../components/Toast', () => ({ TOAST_UNTIL_CLOSED: Number.POSITIVE_INFINITY, ToastContainer: () => null }));
 
 const ALL_STATUSES = ['ideas', 'todo', 'in-progress', 'review', 'stuck', 'completed', 'archived'];
 const createBoardColumns = () => Object.fromEntries(
@@ -182,6 +185,8 @@ describe('Board|Map view switcher (§2.2)', () => {
     expect(board).toHaveAttribute('tabindex', '-1');
     // The Map replaces the board grid rather than rendering beside it.
     expect(document.querySelector('.tasks-page-board')).toBeNull();
+    // E1191: the Map view loads on first open (its own chunk); let that import settle.
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(screen.getByRole('region', { name: 'Task map' })).toBeInTheDocument();
   });
 });
@@ -333,6 +338,8 @@ describe('mobile toolbar recomposition (§2 mobile)', () => {
     // Map, driving mobileActiveTab — state the Map does not consume.
     await renderTasksPage('/tasks?view=map');
 
+    // E1191: the Map view loads on first open (its own chunk); let that import settle.
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(screen.getByRole('region', { name: 'Task map' })).toBeInTheDocument();
     // Absent, not merely hidden: a hidden control is still a control.
     expect(document.querySelector('.tasks-mobile-tabs')).toBeNull();

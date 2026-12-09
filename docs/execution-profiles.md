@@ -2,7 +2,8 @@
 
 An execution profile names a **Connector** — a registered Service that pulls
 and executes work — and carries **only the options that Connector declared**
-in its pinned capability-descriptor version. RelayHall never runs agents
+in its pinned capability-descriptor version (see
+[descriptor-convention.md](descriptor-convention.md)). RelayHall never runs agents
 itself: the profile is structured task data that travels with the compiled
 Brief; the pulling harness reads it, revalidates it, and decides.
 

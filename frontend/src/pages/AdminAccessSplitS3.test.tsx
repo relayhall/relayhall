@@ -133,6 +133,8 @@ import { GroupsPage } from './GroupsPage';
 import { AccessReviewPage } from './AccessReviewPage';
 import { AccessMapPage } from './AccessMapPage';
 import { AdminPluginsPage } from './AdminPluginsPage';
+import { AdminToolsPage } from './AdminToolsPage';
+import { KnowledgeDigestionAdminPage } from './KnowledgeDigestionAdminPage';
 import { AgentsAndWarrantsPage } from './AccessManagerPage';
 import { ApprovalsPage } from './ApprovalsPage';
 import { AccessManagerQueueMount } from '../components/approvals/__fixtures__/accessManagerQueueMount';
@@ -146,8 +148,11 @@ const PAGES: Record<AdminPageId, ReactNode> = {
   'access-review': <AccessReviewPage />,
   'access-map': <AccessMapPage />,
   services: <ServicesPage />,
+  tools: <AdminToolsPage />,
   plugins: <AdminPluginsPage />,
   appearance: <AppearancePage />,
+  digestion: <KnowledgeDigestionAdminPage />,
+  forge: null,
 };
 
 type Who = { me: unknown; scopes: string[] | null; settingsSurfaces: unknown };
@@ -276,11 +281,12 @@ describe('B1: identitiesDirectoryVisible guards the whole directory part of Iden
     expect(await screen.findByRole('link', { name: 'Open tessa' })).toHaveAttribute('href', `/admin/identities?identity=${TESSA}`);
     expect(view.container.querySelector('.principals-count')).not.toBeNull();
     expect(screen.getByRole('button', { name: 'Request a change' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: /^Roles$/ })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: /Passwords/ })).toBeInTheDocument();
     expect(screen.queryByTestId('create-identity-wizard')).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Create identity' }));
     expect(screen.getByTestId('create-identity-wizard')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('tab', { name: 'Roles & passwords' }));
+    expect(await screen.findByRole('heading', { name: /^Roles$/ })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Passwords/ })).toBeInTheDocument();
     cleanup();
 
     session(who);
@@ -312,15 +318,17 @@ describe('B1: identitiesDirectoryVisible guards the whole directory part of Iden
     session(editor);
     renderApp('/admin/identities');
     expect(await screen.findByRole('link', { name: 'Open tessa' })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Roles & passwords' })).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: /^Roles$/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: /Passwords/ })).not.toBeInTheDocument();
     cleanup();
 
-    // Not vacuous: the same answer with a role-act role shows both panels.
+    // Not vacuous: the same answer with a role-act role offers the Roles & passwords tab.
     session({ ...editor, me: { id: 'p-op2', handle: 'oli', role: 'operator' } });
     renderApp('/admin/identities');
     expect(await screen.findByRole('link', { name: 'Open tessa' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: /^Roles$/ })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('tab', { name: 'Roles & passwords' }));
+    expect(await screen.findByRole('heading', { name: /^Roles$/ })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /Passwords/ })).toBeInTheDocument();
   });
 

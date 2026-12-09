@@ -182,7 +182,7 @@ describe('ORDER - each act runs its predicate in order, in one transaction', () 
 
 describe('PURE - the ceiling, the horizon and the cap seam', () => {
   it('clause 3: the three types and the four verbs, exactly', () => {
-    expect([...STEWARD_GRANT_RESOURCE_TYPES]).toEqual(['project', 'skill', 'service']);
+    expect([...STEWARD_GRANT_RESOURCE_TYPES]).toEqual(['project', 'skill', 'service', 'tool']);
     expect([...STEWARD_GRANT_VERBS]).toEqual(['read', 'write', 'use', 'invoke']);
   });
 

@@ -36,6 +36,8 @@
         "blueprints:admin",
         "tasks:read",
         "tasks:write",
+        "tasks:verify",
+        "tasks:shepherd",
         "tasks:admin",
         "projects:read",
         "projects:write",
@@ -71,7 +73,7 @@
         "knowledge-contents:read",
         "knowledge-contents:write"
       ],
-      "mayReach": "Every read, use, write, invoke and admin scope (all 40 scopes below root).",
+      "mayReach": "Every read, use, write, invoke, admin, verify and shepherd scope (all 42 scopes below root).",
       "neverReaches": "Root, so no owner-plane route.",
       "sameCeilingAs": [],
       "assignedBy": [
@@ -95,6 +97,8 @@
         "blueprints:write",
         "tasks:read",
         "tasks:write",
+        "tasks:verify",
+        "tasks:shepherd",
         "projects:read",
         "projects:write",
         "phases:read",
@@ -121,7 +125,7 @@
         "knowledge-contents:read",
         "knowledge-contents:write"
       ],
-      "mayReach": "Every read, use, write and invoke scope (30 of the 40 scopes below root).",
+      "mayReach": "Every read, use, write, invoke, verify and shepherd scope (32 of the 42 scopes below root).",
       "neverReaches": "Root, so no owner-plane route and no admin scope.",
       "sameCeilingAs": [
         "user",
@@ -150,6 +154,8 @@
         "blueprints:write",
         "tasks:read",
         "tasks:write",
+        "tasks:verify",
+        "tasks:shepherd",
         "projects:read",
         "projects:write",
         "phases:read",
@@ -176,7 +182,7 @@
         "knowledge-contents:read",
         "knowledge-contents:write"
       ],
-      "mayReach": "Every read, use, write and invoke scope (30 of the 40 scopes below root).",
+      "mayReach": "Every read, use, write, invoke, verify and shepherd scope (32 of the 42 scopes below root).",
       "neverReaches": "Root, so no owner-plane route and no admin scope.",
       "sameCeilingAs": [
         "editor",
@@ -215,8 +221,8 @@
         "metrics:read",
         "knowledge-contents:read"
       ],
-      "mayReach": "Every read scope (13 of the 40 scopes below root).",
-      "neverReaches": "Root, so no owner-plane route and no use, write, invoke or admin scope.",
+      "mayReach": "Every read scope (13 of the 42 scopes below root).",
+      "neverReaches": "Root, so no owner-plane route and no use, write, invoke, admin, verify or shepherd scope.",
       "sameCeilingAs": [],
       "assignedBy": [
         "admin",
@@ -262,6 +268,8 @@
         "blueprints:write",
         "tasks:read",
         "tasks:write",
+        "tasks:verify",
+        "tasks:shepherd",
         "projects:read",
         "projects:write",
         "phases:read",
@@ -288,7 +296,7 @@
         "knowledge-contents:read",
         "knowledge-contents:write"
       ],
-      "mayReach": "Every read, use, write and invoke scope (30 of the 40 scopes below root).",
+      "mayReach": "Every read, use, write, invoke, verify and shepherd scope (32 of the 42 scopes below root).",
       "neverReaches": "Root, so no owner-plane route and no admin scope.",
       "sameCeilingAs": [
         "editor",
@@ -318,6 +326,8 @@
         "blueprints:write",
         "tasks:read",
         "tasks:write",
+        "tasks:verify",
+        "tasks:shepherd",
         "projects:read",
         "projects:write",
         "phases:read",
@@ -344,7 +354,7 @@
         "knowledge-contents:read",
         "knowledge-contents:write"
       ],
-      "mayReach": "Every read, use, write and invoke scope (30 of the 40 scopes below root).",
+      "mayReach": "Every read, use, write, invoke, verify and shepherd scope (32 of the 42 scopes below root).",
       "neverReaches": "Root, so no owner-plane route and no admin scope.",
       "sameCeilingAs": [
         "editor",
@@ -374,6 +384,8 @@
         "blueprints:write",
         "tasks:read",
         "tasks:write",
+        "tasks:verify",
+        "tasks:shepherd",
         "projects:read",
         "projects:write",
         "phases:read",
@@ -400,7 +412,7 @@
         "knowledge-contents:read",
         "knowledge-contents:write"
       ],
-      "mayReach": "Every read, use, write and invoke scope (30 of the 40 scopes below root).",
+      "mayReach": "Every read, use, write, invoke, verify and shepherd scope (32 of the 42 scopes below root).",
       "neverReaches": "Root, so no owner-plane route and no admin scope.",
       "sameCeilingAs": [
         "editor",

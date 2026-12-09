@@ -127,6 +127,9 @@
 // `decidable` also calls); (5) the decider's ceiling; (6) ONE step-up, whose
 // consumed token is the executor's evidence (section 5.3). Every refusal runs
 // before anything is applied, and its rollback un-consumes the step-up.
+import {
+  VERIFIER_PROFILE_CONNECTOR_MISMATCH, VERIFIER_PROFILE_CONNECTOR_MISMATCH_MESSAGE, verificationNoneMismatches, verifierChangeMismatches,
+} from './VerifierProfileConnector';
 import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
 import { auditService, type AuditActor } from './AuditService';
@@ -144,7 +147,7 @@ import { agentMintService, AgentMintError } from './AgentMintService';
 import { delegationService } from './DelegationService';
 import { grantService, GrantError, GRANT_RESOURCE_TYPES, type GrantResourceType, type GrantVerb } from './GrantService';
 import {
-  ApprovalError, approvalDeepLinkPath, approvalService, credentialReach, type ApprovalRefusal, type ApprovalRecord, type IdentityReached,
+  ApprovalError, approvalService, credentialReach, type ApprovalRefusal, type ApprovalRecord, type IdentityReached,
 } from './ApprovalService';
 import { APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR, ROLE_ACT_ISSUER_ROLES, isStoredLoginSessionKind } from '../utils/administratorSession';
 import { scopesForRole } from '../utils/identityScopes';
@@ -158,15 +161,19 @@ import { authorityEditExecutor, AuthorityEditError, statesEqual } from './Author
 import { knowledgeSharedWriterService, resolveSharedWriterSource, SharedWriterError } from './KnowledgeSharedWriterService';
 import { lifecycleSelectionFor, lifecycleSelectionMisses } from './KnowledgeLifecycleExporter';
 import { assertDecisionEvidence, DecisionEvidenceError } from '../utils/decisionEvidence';
-import { notificationEndpointService } from './NotificationEndpointService';
+import { decisionDigestOfRow, HEX64 } from '../utils/stepUpGrace';
+import {
+  BULK_SYNC_APPLY_LIMIT, BULK_TARGET_TYPES, bulkChangeRequestService, type BulkTargetType,
+} from './BulkChangeRequestService';
+import { bulkChangeApplyService, type BulkDeciderContext, type BulkPendingItemRow } from './BulkChangeApplyService';
+import { emitDecisionWakeSignal } from '../utils/decisionWakeSignal';
 import {
   EXPIRING_TARGETS, decidedLifetime, lifetimeOffer, parseChangeLifetime, roleRank, roleWidens, storedLifetime,
   type ChangeLifetime, type LifetimeContext,
 } from './ChangeLifetime';
-import { logCaughtWarning } from '../utils/secretSafeLog';
 import {
   BUILT_TARGET_TYPES, CHANGE_TARGET_SLICE, MANAGER_TIER_TARGETS, MULTI_OBJECT_TARGETS, OUT_TARGET_TYPES, PERSON_OWNER_ONLY_TARGETS,
-  PRINCIPAL_TARGETS, S4_TARGET_TYPES, STORED_SESSION_TARGETS, TWO_STEP_TARGETS, WARRANT_TARGETS,
+  PRINCIPAL_TARGETS, S4_TARGET_TYPES, STORED_SESSION_TARGETS, TASK_EXECUTION_SETTINGS_TARGET, TWO_STEP_TARGETS, WARRANT_TARGETS,
   changeDecidersRule, changeTargetAdmitsOwnerTier, changeTargetNeedsRootSession, changeTargetNeedsStoredSession,
   collectSelfDecisionRefs, getChangeTargetDefinition, isChangeTargetType, selfDecisionModeAdmits, selfDecisionModeAllowsLiftHook,
   TERMINATE_HOLDS_DECIDER, TERMINATE_HOLDS_DECIDER_MESSAGE,
@@ -190,6 +197,15 @@ import './ConfigChangeTargets';
 import './RestChangeTargets';
 import './E716ChangeTargets';
 import './GatewayChangeTargets';
+import './ToolChangeTargets';
+import './ConnectorSelectabilityChangeTargets';
+import './TaskExecutionChangeTargets';
+import { taskExecutionWarrantDeciderRefusal } from './TaskExecutionChangeTargets';
+// F7-QUOTA S2 (design v1.1 section 4): principal.quota, a Connector's or an Agent's request for another limit.
+import { PRINCIPAL_QUOTA_TARGET, QUOTA_RAISE_NEEDS_ADMINISTRATOR } from './QuotaChangeTargets';
+import { recordQuotaRefusal, requestQuotaRefusalDetail, requestQuotaStanding } from './QuotaResolver';
+// Runner identity S1 (design v0.2 A-7, B2): connector.invoker_disclosure, what a Connector is told about its invoker.
+import { INVOKER_DISCLOSURE_TARGET, INVOKER_DISCLOSURE_NEEDS_ADMINISTRATOR } from './InvokerDisclosureChangeTargets';
 // CodeMap v2 RM-1b (E961(b)): knowledge.repository_rebuild, an Agent's request for Rebuild now.
 import './KnowledgeRepositoryRebuildChangeTargets';
 import { REPOSITORY_REBUILD_TARGET } from './KnowledgeRepositoryRebuildChangeTargets';
@@ -218,6 +234,7 @@ import { principalVerifierUsability } from './VerifierUsability';
 import type { CreationTransaction } from '../db/creationTransaction';
 import crypto from 'crypto';
 import { isAcceptedOperation } from '../utils/changeTargetOperations';
+import { SEALED_FIELD_KEYS, taskContentConsentService } from './TaskContentConsentService';
 
 // W95 census item 2 (a): every operation spelling each validator below accepts.
 export const KNOWLEDGE_COMPARTMENT_OPERATIONS = ['read', 'write'] as const;
@@ -234,9 +251,8 @@ export const CHANGE_COLLECT_TTL_MS = DAY_MS;
 export const CHANGE_DECIDED_NOTICE = 'approval.decided';
 export const CHANGE_REASON_MIN = 20;
 export const CHANGE_REASON_MAX = 2000;
-/** One quota across kinds (the AZ-A9 clause 11 counters). */
-const QUOTA_PENDING = Number(process.env.RELAYHALL_APPROVAL_QUOTA_PENDING || 5);
-const QUOTA_DAILY = Number(process.env.RELAYHALL_APPROVAL_QUOTA_DAILY || 20);
+// One quota across kinds (the AZ-A9 clause 11 counters): F7-QUOTA S2 moved the
+// count and the limits to services/QuotaResolver.ts (`requestQuotaStanding`).
 /** clause 5: verbs a request may carry — never admin. */
 const REQUESTABLE_VERBS: readonly GrantVerb[] = ['read', 'write', 'use', 'invoke'];
 /** clause 5: every grant resource type except surface. */
@@ -244,7 +260,7 @@ const REQUESTABLE_RESOURCE_TYPES: readonly GrantResourceType[] = GRANT_RESOURCE_
 /** The object tables an exact grant.rows id resolves against at decide. */
 const OBJECT_TABLES: Partial<Record<GrantResourceType, string>> = {
   task: 'tasks', phase: 'phases', project: 'projects', report: 'reports', skill: 'skills',
-  personality: 'personalities', service: 'services', blueprint: 'blueprints',
+  personality: 'personalities', service: 'services', blueprint: 'blueprints', tool: 'services',
 };
 /** The fields a change filing carries on the bearer route. */
 export const CHANGE_FILING_FIELDS = [
@@ -267,7 +283,7 @@ export type FilingDoor = 'bearer' | 'session';
 /** Which tier admitted a filing (section 4.1): the Account's own tier, or the owner tier. */
 export type FilingStanding = 'root' | 'administrator' | 'owner' | 'user';
 /** The standings that decide a change (section 5.1 (4)); migration 158 binds the same words. */
-export type ChangeDeciderStanding = 'root' | 'administrator' | 'owner' | 'group-owner' | 'group-manager';
+export type ChangeDeciderStanding = 'root' | 'administrator' | 'tool-manager' | 'owner' | 'group-owner' | 'group-manager';
 
 /** The bases of the evaluator's owner sources (AuthorizationService.sqlCondition), the only ones the owner tier reads (F4). */
 const OWNER_SOURCE_BASES: ReadonlySet<string> = new Set([
@@ -281,7 +297,7 @@ const OWNABLE_FAMILY: Readonly<Record<string, string>> = { project: 'projects', 
 const SELF_DECISION_MESSAGE = 'you, or a principal under your Account, are the requester, the grantee or a member of it, the target principal or a principal the change names: another person decides';
 const SELF_DECISION_RULE = 'the decider is not the requester, the grantee, the target principal or named by the approved change';
 /** The decider standings, weakest last: a mixed item records its weakest arm. */
-const STANDING_ORDER: readonly ChangeDeciderStanding[] = ['root', 'administrator', 'owner', 'group-owner', 'group-manager'];
+const STANDING_ORDER: readonly ChangeDeciderStanding[] = ['root', 'administrator', 'tool-manager', 'owner', 'group-owner', 'group-manager'];
 
 /** The deciding session, as `changeDeciderArm` reads it. */
 export interface ChangeDeciderViewer {
@@ -388,6 +404,8 @@ function asChangeRefusal(e: unknown, subject: Subject, section: string): unknown
 const EXECUTOR_REFUSALS: ReadonlySet<string> = new Set([
   'ResourceContractError', 'GroupOwnershipTransferError', 'CharterError', 'PhaseError', 'ReportAccountOwnershipError',
   'DefaultVerifierRefusal', 'NotFoundFault', 'ConflictFault', 'InvalidRequestFault', 'AssignmentAccessError', 'RequestFaultError',
+  // E1190 S3: the Verifier role profile Connector refusal keeps its own code.
+  'VerifierProfileConnectorMismatchError',
   // KA-2: the knowledge-source core functions' own named refusals.
   'KnowledgeSourceRegistrationError', 'ServiceRegistryError',
   // S7: the Group-plane acts' own named refusals.
@@ -443,13 +461,24 @@ export async function assertRegisteredDeciderReach(
     throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
       `a ${targetType} change is decided by a root session only`, 'decider', '5.1', rule);
   }
-  if (registered.decider.tier === 'administrator' && standing !== 'root' && standing !== 'administrator') {
+  if (
+    registered.decider.tier === 'administrator'
+    && standing !== 'root'
+    && standing !== 'administrator'
+    && !(standing === 'tool-manager' && registered.decider.admitsToolManagerGroup === true)
+  ) {
     throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
       `a ${targetType} change is decided by root or an administrator login session`, 'decider', '5.1', rule);
   }
   if (registered.decider.tier === 'account') {
     const account = registered.deciderAccount ? await registered.deciderAccount(q, { id: String(row.id) }) : null;
-    if (standing !== 'owner' || !account || lower(account) !== lower(input.deciderPrincipalId)) {
+    if (targetType === 'task.connector_selection' && account === null) {
+      if (standing !== 'root' && standing !== 'administrator') {
+        throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
+          `a ${targetType} change on a non-person-owned Connector is decided by root or an administrator login session`,
+          'decider', '5.1', rule);
+      }
+    } else if (standing !== 'owner' || !account || lower(account) !== lower(input.deciderPrincipalId)) {
       throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
         `a ${targetType} change is decided only by the Account it is about, on its own login session`, 'decider', '5.1', rule);
     }
@@ -471,12 +500,19 @@ export async function assertRegisteredDeciderReach(
   }
 }
 
-function selfPreparedCases(viewer: ChangeDeciderViewer | null, cases: string[]): { cases: string[]; lifted: string[] } {
+function selfPreparedCases(
+  viewer: ChangeDeciderViewer | null,
+  cases: string[],
+  allowOwnerSelfApprove = false,
+): { cases: string[]; lifted: string[] } {
   if (cases.length === 0) return { cases, lifted: [] };
-  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {
+  if (!viewer || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {
     return { cases, lifted: [] };
   }
-  return { cases: [], lifted: cases };
+  if (viewer.isRoot || viewer.administratorOk || allowOwnerSelfApprove) {
+    return { cases: [], lifted: cases };
+  }
+  return { cases, lifted: [] };
 }
 
 /** The report visibility labels every authenticated principal reads (AuthorizationService.visibleToAuthenticated). */
@@ -673,6 +709,10 @@ export interface ChangeDecideInput {
   lifetime?: unknown;
   /** KA-2 (the E597 amendment section 4.4.2): the decider's `{mode, value}` confirmation of a knowledge-source item's fingerprint. */
   fingerprintConfirmation?: unknown;
+  /** Bulk v1.3: mandatory decisionDigest for bulk approvals. */
+  shownDigest?: unknown;
+  /** CC-2: mandatory 11-field SHA-256 digests when approving a Task task.connector_selection. */
+  consentDigests?: unknown;
 }
 
 /**
@@ -719,6 +759,28 @@ export interface ChangeFields {
   scopeGroupIds: string[];
   relatedTaskId: string | null;
   relatedPhaseId: string | null;
+  bulkMode?: 'explicit' | 'predicate' | null;
+  bulkSelector?: Record<string, unknown> | null;
+  bulkSummary?: Record<string, unknown> | null;
+  bulkTargetCount?: number | null;
+  bulkSnapshotHash?: string | null;
+  bulkDecisionDigest?: string | null;
+  bulkRun?: {
+    id: string;
+    status: string;
+    totalItems: number;
+    appliedCount: number;
+    skippedCount: number;
+    failedCount: number;
+    attemptCount: number;
+    startedAt: string | null;
+    finishedAt: string | null;
+    lastError: string | null;
+  } | null;
+  driftSummary?: {
+    leftSnapshotCount: number;
+    newlyMatchingCount: number | null;
+  } | null;
 }
 
 export function mapChangeFields(row: any): ChangeFields {
@@ -749,6 +811,26 @@ export function mapChangeFields(row: any): ChangeFields {
     scopeGroupIds: array(row.scope_group_ids),
     relatedTaskId: row.related_task_id ? String(row.related_task_id) : null,
     relatedPhaseId: row.related_phase_id ? String(row.related_phase_id) : null,
+    ...(row.bulk_mode ? {
+      bulkMode: String(row.bulk_mode) as 'explicit' | 'predicate',
+      bulkSelector: parseJson<Record<string, unknown> | null>(row.bulk_selector, null),
+      bulkSummary: parseJson<Record<string, unknown> | null>(row.bulk_summary, null),
+      bulkTargetCount: row.bulk_target_count !== null && row.bulk_target_count !== undefined ? Number(row.bulk_target_count) : null,
+      bulkSnapshotHash: row.bulk_snapshot_hash ? String(row.bulk_snapshot_hash) : null,
+      bulkDecisionDigest: decisionDigestOfRow(row),
+      bulkRun: row.bulk_run_id ? {
+        id: String(row.bulk_run_id),
+        status: String(row.bulk_run_status),
+        totalItems: Number(row.bulk_run_total_items),
+        appliedCount: Number(row.bulk_run_applied_count ?? 0),
+        skippedCount: Number(row.bulk_run_skipped_count ?? 0),
+        failedCount: Number(row.bulk_run_failed_count ?? 0),
+        attemptCount: Number(row.bulk_run_attempt_count ?? 0),
+        startedAt: iso(row.bulk_run_started_at),
+        finishedAt: iso(row.bulk_run_finished_at),
+        lastError: row.bulk_run_last_error ? String(row.bulk_run_last_error) : null,
+      } : null,
+    } : {}),
   };
 }
 
@@ -825,6 +907,19 @@ export function changeRequesterView(fields: ChangeFields): Record<string, unknow
     requestedLifetime: fields.requestedLifetime, revertAt: fields.revertAt, revertedAt: fields.revertedAt,
     appliedAt: fields.appliedAt, applied: appliedEffectForRequester(fields.appliedEffect),
     relatedTaskId: fields.relatedTaskId, relatedPhaseId: fields.relatedPhaseId,
+    ...(fields.bulkMode ? {
+      bulkMode: fields.bulkMode,
+      bulkSelector: fields.bulkSelector ?? null,
+      bulkSummary: (() => {
+        if (!fields.bulkSummary || typeof fields.bulkSummary !== 'object') return fields.bulkSummary ?? null;
+        const { verifierFlags: _vf, ...rest } = fields.bulkSummary as Record<string, unknown>;
+        return rest;
+      })(),
+      bulkTargetCount: fields.bulkTargetCount ?? null,
+      bulkSnapshotHash: fields.bulkSnapshotHash ?? null,
+      bulkRun: fields.bulkRun ?? null,
+      ...(fields.driftSummary !== undefined ? { driftSummary: fields.driftSummary } : {}),
+    } : {}),
     ...(fields.targetType === NOTE_ERASE_TARGET ? { noteErase: noteEraseView(fields.appliedEffect as Record<string, any> | null) } : {}),
     // DD-7 (document door section 10): the requester never reads whether the bytes were retained for another record.
     ...(fields.targetType === DOCUMENT_ERASE_TARGET ? { documentErase: documentEraseView(fields.appliedEffect as Record<string, any> | null) } : {}),
@@ -1120,12 +1215,19 @@ export function isRequesterSide(cases: readonly string[]): boolean {
 export function changeRecordForRequester<T extends { decidedByPrincipalId?: string | null; change?: ChangeFields }>(record: T): T {
   if (!record.change) return { ...record, decidedByPrincipalId: null };
   const diff = record.change.spec.diff as { fields?: unknown } | null;
+  const strippedBulkSummary = (() => {
+    const bs = record.change.bulkSummary;
+    if (!bs || typeof bs !== 'object') return bs;
+    const { verifierFlags: _vf, ...rest } = bs as Record<string, unknown>;
+    return rest;
+  })();
   return {
     ...record,
     decidedByPrincipalId: null,
     change: {
       ...record.change,
       deciderStanding: null,
+      ...(record.change.bulkMode ? { bulkSummary: strippedBulkSummary } : {}),
       appliedEffect: appliedEffectForRequester(record.change.appliedEffect),
       spec: {
         ...record.change.spec,
@@ -1199,6 +1301,11 @@ export class ChangeRequestService {
           await this.auditRefusal('approval.request', e, actor, { type: 'principal', id: input.requesterPrincipalId }, input.requesterPrincipalId);
           throw e;
         }
+      }
+      if ((BULK_TARGET_TYPES as readonly string[]).includes(filing.targetType)) {
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext('bulk_change_file:' || $1 || ':' || $2))`, [accountId, filing.targetType]);
+        const overlap = await this.pendingFor(client, filing, accountId);
+        if (overlap) throw this.pendingRefusal(overlap);
       }
       if (filing.targetType === DOCUMENT_ERASE_TARGET) {
         // DD-7: one open request per document, serialised in this transaction.
@@ -1547,6 +1654,12 @@ export class ChangeRequestService {
       || (targetType === 'plugin.capability' && isPluginAdminChange(input.change))
       // Slice S7: a membership, a role, a Group's life and status are about the Group; the Account is a field (section 5.5 (d)).
       || (isGroupPlaneTarget(targetType) && targetType !== 'profile.assignment')
+      || targetType === 'task.connector_selection' || targetType === 'service.selectability_share'
+      || targetType === TASK_EXECUTION_SETTINGS_TARGET
+      // F7-QUOTA S2: a quota change is about its one principal and names no grantee.
+      || targetType === PRINCIPAL_QUOTA_TARGET
+      // Runner identity S1: a disclosure change is about its one Connector and names no grantee.
+      || targetType === INVOKER_DISCLOSURE_TARGET
       || S4_TARGET_TYPES.includes(targetType) || S5_TARGET_TYPES.includes(targetType);
     if (objectOnly) {
       if (present(input.granteePrincipalId) || present(input.granteeType)) {
@@ -2860,6 +2973,23 @@ export class ChangeRequestService {
       if (task?.owner_principal_id && lower(String(task.owner_principal_id)) === lower(spec.verifierPrincipalId)) {
         return { status: 409, code: 'CLAIMANT_VERIFIER_CONFLICT', message: 'The Assignee and Verifier must be different Principals' };
       }
+      const intended = (await q.query('SELECT intended_assignee_principal_id FROM tasks WHERE id = $1', [taskId])).rows[0];
+      if (intended?.intended_assignee_principal_id && lower(String(intended.intended_assignee_principal_id)) === lower(spec.verifierPrincipalId)) {
+        return { status: 409, code: 'CLAIMANT_VERIFIER_CONFLICT', message: 'The Assignee and Verifier must be different Principals' };
+      }
+    }
+    // E1190 S3 (delta v2 B3): preview, filing, decide and bulk apply judge the
+    // Verifier role profile's Connector rule here, with the direct act's code.
+    if (spec.verificationNone === true) {
+      if (await verificationNoneMismatches(q, taskId)) {
+        return { status: 422, code: VERIFIER_PROFILE_CONNECTOR_MISMATCH, message: VERIFIER_PROFILE_CONNECTOR_MISMATCH_MESSAGE };
+      }
+    } else if (spec.verifierPrincipalId !== undefined) {
+      const current = (await q.query('SELECT verifier_principal_id::text AS v FROM tasks WHERE id = $1', [taskId])).rows[0];
+      const next = typeof spec.verifierPrincipalId === 'string' ? spec.verifierPrincipalId : null;
+      if (current && await verifierChangeMismatches(q, taskId, current.v ?? null, next)) {
+        return { status: 422, code: VERIFIER_PROFILE_CONNECTOR_MISMATCH, message: VERIFIER_PROFILE_CONNECTOR_MISMATCH_MESSAGE };
+      }
     }
     if (spec.verificationNone === true) {
       const row = (await q.query(
@@ -3001,14 +3131,14 @@ export class ChangeRequestService {
             'requester', '3', 'verificationNone is set or cleared on its own');
         }
       }
-      if (shepherd !== undefined && (typeof shepherd !== 'string' || !UUID_PATTERN.test(shepherd))) {
-        throw refuse(422, 'INVALID_TASK_ROLE', 'shepherdPrincipalId must be a Principal UUID', 'requester', '3', 'a Shepherd is a principal');
+      if (shepherd !== undefined && shepherd !== null && (typeof shepherd !== 'string' || !UUID_PATTERN.test(shepherd))) {
+        throw refuse(422, 'INVALID_TASK_ROLE', 'shepherdPrincipalId must be a Principal UUID or null', 'requester', '3', 'a Shepherd is a principal or none');
       }
       if (verifier !== undefined && verifier !== null && (typeof verifier !== 'string' || !UUID_PATTERN.test(verifier))) {
         throw refuse(422, 'INVALID_TASK_ROLE', 'verifierPrincipalId must be a Principal UUID or null', 'requester', '3', 'a Verifier is a principal or none');
       }
       requested = {};
-      if (shepherd !== undefined) requested.shepherdPrincipalId = lower(String(shepherd));
+      if (shepherd !== undefined) requested.shepherdPrincipalId = shepherd === null ? null : lower(String(shepherd));
       if (verifier !== undefined) requested.verifierPrincipalId = verifier === null ? null : lower(String(verifier));
       if (verificationNone !== undefined) requested.verificationNone = verificationNone;
       for (const value of [requested.shepherdPrincipalId, requested.verifierPrincipalId]) {
@@ -3091,27 +3221,45 @@ export class ChangeRequestService {
   }
 
   private async assertQuota(requesterId: string): Promise<void> {
-    const quota = (await pool.query(
-      `SELECT COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
-              COUNT(*) FILTER (WHERE requested_at > NOW() - INTERVAL '24 hours')::int AS daily
-         FROM approvals WHERE requester_principal_id = $1
-          AND NOT (kind = 'authority-edit' AND COALESCE(session_evidence->>'door', '') = 'one-act')`, [requesterId])).rows[0];
-    if (Number(quota.pending) >= QUOTA_PENDING || Number(quota.daily) >= QUOTA_DAILY) {
+    // F7-QUOTA S2: the one count and the requester's effective limits (QuotaResolver).
+    const standing = await requestQuotaStanding(requesterId, pool);
+    if (standing.exceeded) {
+      const detail = requestQuotaRefusalDetail(standing);
+      recordQuotaRefusal(standing.exceeded, 'REQUEST_QUOTA_EXCEEDED');
       throw refuse(429, 'REQUEST_QUOTA_EXCEEDED',
-        `request quota exceeded (${QUOTA_PENDING} pending / ${QUOTA_DAILY} per day, shared by every kind)`, 'requester', '4.2',
-        'one quota across kinds', { pending: Number(quota.pending), daily: Number(quota.daily) });
+        `request quota exceeded (${String(detail.quotaPending)} pending / ${String(detail.quotaDaily)} per day, shared by every kind)`, 'requester', '4.2',
+        'one quota across kinds', detail);
     }
   }
 
   /** The caller's OWN pending change on any of these objects (the per-requester key), or null. */
   private async pendingFor(q: Queryable, filing: Filing, accountId: string): Promise<string | null> {
+    const objectIds = filing.objects.map((o) => o.objectId);
     const row = (await q.query(
       `SELECT approval_id FROM approval_change_objects
         WHERE pending AND target_type = $1 AND object_id = ANY($2::text[]) AND requester_account_id = $3
           AND grantee_type IS NOT DISTINCT FROM $4 AND grantee_principal_id IS NOT DISTINCT FROM $5::uuid
         ORDER BY approval_id LIMIT 1`,
-      [filing.targetType, filing.objects.map((o) => o.objectId), accountId, filing.grantee?.type ?? null, filing.grantee?.id ?? null])).rows[0];
-    return row ? String(row.approval_id) : null;
+      [filing.targetType, objectIds, accountId, filing.grantee?.type ?? null, filing.grantee?.id ?? null])).rows[0];
+    if (row) return String(row.approval_id);
+    if ((BULK_TARGET_TYPES as readonly string[]).includes(filing.targetType) && objectIds.length > 0) {
+      const bulkRow = (await q.query(
+        `SELECT a.id::text AS approval_id
+           FROM approval_bulk_items abi
+           JOIN approvals a ON a.id = abi.approval_id
+           JOIN approval_change_objects aco ON aco.approval_id = a.id AND aco.ordinal = 0
+          WHERE aco.requester_account_id = $1
+            AND a.target_type = $2
+            AND (a.status = 'pending' OR (a.status = 'approved' AND a.applied_at IS NULL))
+            AND abi.apply_status = 'pending'
+            AND abi.filing_eligibility = 'actionable'
+            AND (abi.object_type || ':' || abi.object_id::text) = ANY($3::text[])
+          ORDER BY a.requested_at ASC
+          LIMIT 1`,
+        [accountId, filing.targetType, objectIds])).rows[0];
+      if (bulkRow) return String(bulkRow.approval_id);
+    }
+    return null;
   }
 
   private pendingRefusal(approvalId: string | null): ApprovalError {
@@ -3308,7 +3456,7 @@ export class ChangeRequestService {
         'knowledge.forge_declaration': {
           change: {},
           contentCodes: ['KIND_REQUIRED'],
-          fields: ['kind', 'operation', 'host', 'port', 'schemes', 'sshHostKey', 'allowPrivateAddress', 'requireCredential', 'name', 'allowedUrlPrefixes', 'usableBy', 'audienceCeiling'],
+          fields: ['kind', 'operation', 'host', 'port', 'schemes', 'sshHostKey', 'allowPrivateAddress', 'requireCredential', 'providerType', 'apiBaseUrl', 'name', 'credentialScope', 'orgName', 'allowedUrlPrefixes', 'usableBy', 'audienceCeiling'],
         },
       };
       const shape = probe[targetType];
@@ -3428,6 +3576,27 @@ export class ChangeRequestService {
       terminateFacts = { subtreeCount, holdsDecider, subtreePrincipalIds, subtreeHandles };
       fields.spec.facts = { ...(fields.spec.facts ?? {}), ...terminateFacts };
     }
+    let contentConsentSnapshot: Record<string, unknown> | null = null;
+    const crsBeforeSid = typeof fields.spec?.before?.serviceId === 'string' ? fields.spec.before.serviceId.trim().toLowerCase() : null;
+    const crsReqSid = typeof spec?.serviceId === 'string' ? spec.serviceId.trim().toLowerCase() : null;
+    if (
+      fields.targetType === 'task.connector_selection'
+      && record.status === 'pending'
+      && String(spec?.targetType ?? '') === 'task'
+      && typeof spec?.targetId === 'string'
+      && (!crsBeforeSid || !crsReqSid || crsBeforeSid !== crsReqSid)
+    ) {
+      const snap = await taskContentConsentService.readSealedTaskSnapshot(pool, String(spec.targetId));
+      if (snap) {
+        contentConsentSnapshot = {
+          taskId: snap.taskId,
+          currentDigest: snap.sealedDigest,
+          fields: snap.fields,
+          consentDigests: snap.fingerprints,
+          requiredFields: [...SEALED_FIELD_KEYS],
+        };
+      }
+    }
     return {
       view: 'decider',
       // section 5.4 (slice S6): the lifetimes this decision may choose, the
@@ -3439,6 +3608,7 @@ export class ChangeRequestService {
         ...(terminateFacts ? { subtreeCount: terminateFacts.subtreeCount, holdsDecider: terminateFacts.holdsDecider } : {}),
       },
       ...(terminateFacts ? { subtreeCount: terminateFacts.subtreeCount, holdsDecider: terminateFacts.holdsDecider } : {}),
+      ...(contentConsentSnapshot ? { contentConsentSnapshot } : {}),
       deciders,
       // identity.terminate: a termination whose subtree holds the decider is refused at apply, so the page says so.
       decidable: record.status === 'pending' && arm.standing !== null && !terminateFacts?.holdsDecider,
@@ -3479,24 +3649,30 @@ export class ChangeRequestService {
    * administrator session on a stored login session, whose cases are lifted,
    * reads the decider's record of an item it may now decide.
    */
-  async requesterSideOf(viewer: ChangeDeciderViewer, record: { requesterPrincipalId: string; change?: ChangeFields }): Promise<boolean> {
+  async requesterSideOf(viewer: ChangeDeciderViewer, record: { id?: string; requesterPrincipalId: string; change?: ChangeFields }): Promise<boolean> {
     const fields = record.change;
     if (!fields) return false;
+    let allowOwnerSelfApprove = false;
+    if (fields.targetType === TASK_EXECUTION_SETTINGS_TARGET && record.id && isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {
+      const arm = await this.changeDeciderArm(pool, viewer, { id: record.id, target_type: fields.targetType, bulk_mode: fields.bulkMode ?? null });
+      allowOwnerSelfApprove = Boolean(arm.standing);
+    }
     return isRequesterSide(selfPreparedCases(viewer, await this.selfDecisionCases(pool, {
       requester_principal_id: record.requesterPrincipalId, grantee_principal_id: fields.granteePrincipalId,
       grantee_type: fields.granteeType, target_id: fields.targetId,
-    }, fields.targetType, fields.spec.before ?? {}, (fields.spec.approved ?? fields.spec.requested ?? {}) as Record<string, any>, viewer.principalId)).cases);
+    }, fields.targetType, fields.spec.before ?? {}, (fields.spec.approved ?? fields.spec.requested ?? {}) as Record<string, any>, viewer.principalId), allowOwnerSelfApprove).cases);
   }
 
   async decidability(q: Queryable, viewer: ChangeDeciderViewer,
     record: { id: string; requesterPrincipalId: string; change?: ChangeFields }): Promise<ChangeDeciderArm & { cases: string[]; selfCases: string[] }> {
     const fields = record.change;
     const targetType = fields?.targetType ?? '';
+    const arm = await this.changeDeciderArm(q, viewer, { id: record.id, target_type: targetType, bulk_mode: fields?.bulkMode ?? null });
+    const allowOwnerSelfApprove = targetType === TASK_EXECUTION_SETTINGS_TARGET && Boolean(arm.standing);
     const { cases, lifted: selfCases } = selfPreparedCases(viewer, fields ? await this.selfDecisionCases(q, {
       requester_principal_id: record.requesterPrincipalId, grantee_principal_id: fields.granteePrincipalId,
       grantee_type: fields.granteeType, target_id: fields.targetId,
-    }, targetType, fields.spec.before ?? {}, (fields.spec.approved ?? fields.spec.requested ?? {}) as Record<string, any>, viewer.principalId) : []);
-    const arm = await this.changeDeciderArm(q, viewer, { id: record.id, target_type: targetType });
+    }, targetType, fields.spec.before ?? {}, (fields.spec.approved ?? fields.spec.requested ?? {}) as Record<string, any>, viewer.principalId) : [], allowOwnerSelfApprove);
     if (arm.refusal?.code === 'DECIDER_SESSION_KIND') return { ...arm, cases, selfCases };
     if (!(await approvalService.deciderLive(viewer.principalId))) {
       return { standing: null, cases, refusal: {
@@ -3541,10 +3717,14 @@ export class ChangeRequestService {
       throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR, 'the deciding session is not the decider', 'decider', '5.1',
         'the decider is the session that decides');
     }
-    // section 5.1 (1): the session kind, where the executor needs a STORED session.
-    if (STORED_SESSION_TARGETS.includes(targetType) && !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {
-      throw refuse(403, 'DECIDER_SESSION_KIND', `a ${targetType} change is applied on a stored login session: the break-glass session cannot decide it`,
-        'decider', '5.1', 'an executor that needs a stored session is decided on one');
+    const isBulk = row.bulk_mode !== null && row.bulk_mode !== undefined;
+    // section 5.1 (1) & E1055 / E1083: stored login session required for STORED_SESSION_TARGETS and ALL bulk decisions (approve and deny, all 4 targets).
+    if ((STORED_SESSION_TARGETS.includes(targetType) || isBulk) && !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {
+      throw refuse(403, 'DECIDER_SESSION_KIND',
+        isBulk
+          ? `a bulk ${targetType} change requires a stored login session: break-glass dashboard_jwt cannot decide it`
+          : `a ${targetType} change is applied on a stored login session: the break-glass session cannot decide it`,
+        'decider', '5.1', 'every bulk decision requires a stored login session');
     }
     // section 5.1 (2): the decider is still an active, non-legacy Account acting as itself.
     const decider = (await client.query(
@@ -3560,12 +3740,28 @@ export class ChangeRequestService {
     // section 5.1 (3): self-approval is refused, except for a root or
     // administrator session on a stored login session, whose lifted cases
     // stamp the decision's ledger (the break-glass session is not exempt).
+    let x5Arm: ChangeDeciderArm | null = null;
+    if (targetType === TASK_EXECUTION_SETTINGS_TARGET || targetType === PRINCIPAL_QUOTA_TARGET || targetType === INVOKER_DISCLOSURE_TARGET) {
+      x5Arm = await this.changeDeciderArm(client, viewer, { id: approvalId, target_type: targetType, bulk_mode: row.bulk_mode ?? null });
+    }
+    // F7-QUOTA S2 (design v1.1 section 4, C1): a principal.quota change is
+    // decided by an administrator only. Anyone else — the filer's own
+    // non-administrator Account included — is refused before the self-decision
+    // check, with the quota's own code.
+    // Runner identity S1 (B2): a connector.invoker_disclosure change likewise —
+    // and its requester's Account never decides it, an administrator included.
+    if ((targetType === PRINCIPAL_QUOTA_TARGET || targetType === INVOKER_DISCLOSURE_TARGET) && x5Arm && !x5Arm.standing && x5Arm.refusal) {
+      throw refuse(x5Arm.refusal.status, x5Arm.refusal.code, x5Arm.refusal.message, 'decider', '5.1', x5Arm.refusal.rule, { targetType });
+    }
     let selfCases: string[] = [];
     if (input.decision === 'approve') {
-      selfCases = await this.assertNotSelfDecision(client, row, targetType, spec.before ?? {}, approved, input.deciderPrincipalId, viewer);
+      selfCases = await this.assertNotSelfDecision(
+        client, row, targetType, spec.before ?? {}, approved, input.deciderPrincipalId, viewer,
+        targetType === TASK_EXECUTION_SETTINGS_TARGET && Boolean(x5Arm?.standing),
+      );
     }
     // section 5.1 (4): the first standing arm that admits.
-    const arm = await this.changeDeciderArm(client, viewer, { id: approvalId, target_type: targetType });
+    const arm = x5Arm ?? await this.changeDeciderArm(client, viewer, { id: approvalId, target_type: targetType, bulk_mode: row.bulk_mode ?? null });
     if (!arm.standing) {
       const refusal = arm.refusal ?? {
         status: 403, code: APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR, message: 'this session does not decide this change', rule: changeDecidersRule(targetType),
@@ -3627,6 +3823,153 @@ export class ChangeRequestService {
           'grantee', '7.4', 'the grantee is active at decide');
       }
     }
+    if (isBulk) {
+      // E1030 Q3 A: approve-or-deny as filed (no editedChange).
+      if (input.editedChange !== undefined && input.editedChange !== null) {
+        throw refuse(422, 'EDIT_ONLY_NARROWS', 'bulk change requests in v1 are approve-or-deny as filed', 'decider', '3.4', 'approve or deny as filed');
+      }
+      // Mandatory shownDigest for bulk approvals (v1.3 §4.1 item 2).
+      if (typeof input.shownDigest !== 'string' || !HEX64.test(input.shownDigest)
+        || input.shownDigest.toLowerCase() !== decisionDigestOfRow(row)) {
+        throw refuse(409, 'APPROVAL_CHANGED_SINCE_SHOWN',
+          'a bulk approval requires the current decisionDigest (shownDigest) as reviewed',
+          'decider', '4.1', 'shownDigest must match decisionDigestOfRow');
+      }
+      const reqFacts = input.deciderRequest;
+      if (!reqFacts || !reqFacts.authorization?.authenticated || !reqFacts.principalId
+        || lower(String(reqFacts.authorization.principalId ?? '')) !== lower(input.deciderPrincipalId)
+        || lower(reqFacts.principalId) !== lower(input.deciderPrincipalId)) {
+        throw refuse(403, APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
+          "a bulk change is applied on the deciding session's own facts, which this decision does not carry",
+          'decider', '5.1', 'the executor runs on the decider');
+      }
+
+      // (C3) Recompute snapshotHash under FOR UPDATE lock on approval_bulk_items.
+      const { actionableCount, totalCount } = await bulkChangeRequestService.recomputeAndVerifySnapshotHashUnderLock(client, row, actor);
+      const deciderCtx: BulkDeciderContext = {
+        deciderPrincipalId: input.deciderPrincipalId,
+        decidedStanding: deciderStanding,
+        authMethod: (viewer.authMethod as 'session' | 'cli_session'),
+        sessionId: reqFacts.sessionId ?? null,
+        sessionRole: reqFacts.sessionRole ?? null,
+        stepUpTokenId: input.stepUp.tokenId,
+        stepUpMethod: input.stepUp.method,
+        handle: reqFacts.handle || actor.handle || 'decider',
+        selfCases,
+      };
+      const requesterChain = await auditChainFor(client, requesterId);
+
+      if (actionableCount <= BULK_SYNC_APPLY_LIMIT) {
+        const pendingRes = await client.query(
+          `SELECT ordinal, object_type, object_id::text AS object_id, owner_ids, before_state
+             FROM approval_bulk_items
+            WHERE approval_id = $1 AND apply_status = 'pending' AND filing_eligibility = 'actionable'
+            ORDER BY ordinal ASC`,
+          [approvalId],
+        );
+        const items: BulkPendingItemRow[] = pendingRes.rows.map((r) => ({
+          ordinal: Number(r.ordinal),
+          objectType: String(r.object_type) as 'task' | 'phase',
+          objectId: lower(String(r.object_id)),
+          ownerIds: Array.isArray(r.owner_ids) ? r.owner_ids.map((id: any) => lower(String(id))) : [],
+          beforeState: typeof r.before_state === 'string' ? JSON.parse(r.before_state) : (r.before_state ?? {}),
+        }));
+
+        const applyRes = await bulkChangeApplyService.applyChunkInTransaction(client, {
+          approvalId,
+          requesterPrincipalId: requesterId,
+          reason: String(row.reason ?? ''),
+          targetType: targetType as BulkTargetType,
+          approved,
+          items,
+          deciderCtx,
+          skipDeciderSessionQuery: true,
+          syncAuthActor: reqFacts.authorization,
+        }, actor);
+
+        const countsRow = (await client.query(
+          `SELECT
+             COUNT(*) FILTER (WHERE apply_status = 'applied')::int AS applied_count,
+             COUNT(*) FILTER (WHERE apply_status IN ('skipped_already_at_target', 'skipped_ineligible', 'skipped_drifted'))::int AS skipped_count,
+             COUNT(*) FILTER (WHERE apply_status IN ('failed', 'cancelled'))::int AS failed_count
+             FROM approval_bulk_items WHERE approval_id = $1`,
+          [approvalId],
+        )).rows[0];
+        const appliedCount = Number(countsRow?.applied_count ?? applyRes.applied);
+        const skippedCount = Number(countsRow?.skipped_count ?? 0);
+        const failedCount = Number(countsRow?.failed_count ?? applyRes.failed);
+        const runStatus = failedCount > 0 ? 'completed_with_errors' : 'completed';
+        const effectSummary = {
+          bulk: true,
+          runId: null,
+          status: runStatus,
+          total: totalCount,
+          applied: appliedCount,
+          skipped: skippedCount,
+          failed: failedCount,
+        };
+
+        await client.query(
+          `UPDATE approvals
+              SET status = 'approved', decided_by_principal_id = $2, decided_at = NOW(), decision_step_up = $3::jsonb,
+                  change_spec = change_spec || jsonb_build_object('approved', $4::jsonb),
+                  decider_standing = $5, applied_at = NOW(), applied_effect = $6::jsonb, updated_at = NOW()
+            WHERE id = $1`,
+          [approvalId, input.deciderPrincipalId, JSON.stringify(input.stepUp), JSON.stringify(approved), deciderStanding, JSON.stringify(effectSummary)],
+        );
+        const ledger = {
+          kind: 'change', targetType, bulk: true, deciderStanding, stepUp: input.stepUp,
+          approved, effect: effectSummary,
+          ...(selfCases.length > 0 ? { selfApproved: true, selfCases } : {}),
+        };
+        await this.writeEvent(client, approvalId, 'approval.approved', actor, ledger);
+        await this.writeEvent(client, approvalId, failedCount > 0 ? 'approval.bulk_completed_with_errors' : 'approval.applied', actor, effectSummary);
+        await auditService.record({
+          action: 'approval.approve', actor, resourceType: 'approval', resourceId: approvalId,
+          metadata: { ...ledger, approvalId, chain: requesterChain },
+        }, client);
+        return this.decidedNotice(client, approvalId, requesterId, targetType, 'approved');
+      }
+
+      // Async path (> 100 actionable items): commit 'approved' with applied_at = NULL and enqueue approval_bulk_runs.
+      const anchor = (await client.query(
+        `SELECT requester_account_id::text AS requester_account_id
+           FROM approval_change_objects WHERE approval_id = $1 ORDER BY ordinal ASC LIMIT 1`,
+        [approvalId],
+      )).rows[0];
+      const requesterAccountId = anchor?.requester_account_id
+        ? String(anchor.requester_account_id)
+        : (await authorityEditExecutor.chainRootAccount(client, requesterId)) ?? requesterId;
+
+      await client.query(
+        `UPDATE approvals
+            SET status = 'approved', decided_by_principal_id = $2, decided_at = NOW(), decision_step_up = $3::jsonb,
+                change_spec = change_spec || jsonb_build_object('approved', $4::jsonb),
+                decider_standing = $5, applied_at = NULL, applied_effect = NULL, updated_at = NOW()
+          WHERE id = $1`,
+        [approvalId, input.deciderPrincipalId, JSON.stringify(input.stepUp), JSON.stringify(approved), deciderStanding],
+      );
+      const runIns = await client.query(
+        `INSERT INTO approval_bulk_runs (approval_id, requester_account_id, status, total_items, decider_context)
+         VALUES ($1, $2, 'queued', $3, $4::jsonb)
+         RETURNING id::text AS id`,
+        [approvalId, requesterAccountId, totalCount, JSON.stringify(deciderCtx)],
+      );
+      const bulkRunId = String(runIns.rows[0].id);
+      const ledger = {
+        kind: 'change', targetType, bulk: true, queued: true, bulkRunId, totalItems: totalCount, actionableCount,
+        deciderStanding, stepUp: input.stepUp, approved,
+        ...(selfCases.length > 0 ? { selfApproved: true, selfCases } : {}),
+      };
+      await this.writeEvent(client, approvalId, 'approval.approved', actor, ledger);
+      await this.writeEvent(client, approvalId, 'approval.bulk_queued', actor, { bulkRunId, totalItems: totalCount, actionableCount });
+      await auditService.record({
+        action: 'approval.approve', actor, resourceType: 'approval', resourceId: approvalId,
+        metadata: { ...ledger, approvalId, chain: requesterChain },
+      }, client);
+      return this.decidedNotice(client, approvalId, requesterId, targetType, 'approved');
+    }
+
     // section 6: the target is re-read; a difference from the snapshot lapses the request TARGET_CHANGED.
     // KA-2: a knowledge-source item is re-checked on the APPROVED (edited) spec, under the registration lock.
     // KA-3: a configuration item is re-checked field by field: every filed "before" value against the live row, under its lock.
@@ -3645,6 +3988,21 @@ export class ChangeRequestService {
       await lapse('TARGET_CHANGED', 409, 'EDIT_STALE',
         `the target changed after this request was filed (${stale}), so the request lapsed TARGET_CHANGED and nothing was applied`,
         'decider', '6', 'the target still equals the state the request was filed against');
+    }
+    const decideBeforeSid = typeof spec?.before?.serviceId === 'string' ? spec.before.serviceId.trim().toLowerCase() : null;
+    const decideApprovedSid = typeof approved?.serviceId === 'string' ? approved.serviceId.trim().toLowerCase() : null;
+    if (
+      targetType === 'task.connector_selection'
+      && String(approved.targetType ?? '') === 'task'
+      && (!decideBeforeSid || !decideApprovedSid || decideBeforeSid !== decideApprovedSid)
+    ) {
+      const targetTaskId = String(approved.targetId ?? row.related_task_id ?? '');
+      const validatedDigests = await taskContentConsentService.assertApprovalConsentDigestsInTx(
+        client,
+        targetTaskId,
+        input.consentDigests,
+      );
+      (approved as Record<string, unknown>).consentDigests = validatedDigests;
     }
     // section 4.2 / F7: a knowledge change is re-checked against the LIVE export selection.
     if (targetType === 'knowledge.compartment') {
@@ -3688,7 +4046,8 @@ export class ChangeRequestService {
     }
     const decision = await this.apply(client, row, targetType, grantee, approved, {
       ...input, deciderStanding, evidence,
-    }, actor);
+      ...(selfCases.length > 0 ? { selfApproved: true, selfCases } : {}),
+    } as any, actor);
     // section 6: the field AND relationship diff, stored with the decision.
     const decidedTargetId = row.target_id ? String(row.target_id) : null;
     const reach = await changeReach(client, targetType, spec.before ?? {}, approved, decidedTargetId);
@@ -3750,22 +4109,15 @@ export class ChangeRequestService {
    * decided, section 4.3). Returned as a function the caller runs after its
    * COMMIT, so a rolled-back decision notifies nobody.
    */
-  private async decidedNotice(client: PoolClient, approvalId: string, requesterId: string, targetType: string,
-    outcome: 'approved' | 'denied' | 'fulfilled'): Promise<() => void> {
-    const account = (await client.query(
-      `WITH RECURSIVE up(id, parent, depth) AS (
-         SELECT id, parent_principal_id, 0 FROM principals WHERE id = $1
-         UNION ALL
-         SELECT p.id, p.parent_principal_id, up.depth + 1 FROM principals p JOIN up ON p.id = up.parent WHERE up.depth < 16)
-       SELECT id FROM up WHERE parent IS NULL LIMIT 1`, [requesterId])).rows[0];
-    if (!account) return () => undefined;
-    const accountId = String(account.id);
+  /**
+   * E1085: no webhook receives any approval event, including `approval.decided`
+   * in ChangeRequestService. Post-commit only wakes the internal decision-wake
+   * scanner so any in-flight `decision` wake is promptly withdrawn.
+   */
+  private async decidedNotice(_client: PoolClient, _approvalId: string, _requesterId: string, _targetType: string,
+    _outcome: 'approved' | 'denied' | 'fulfilled'): Promise<() => void> {
     return () => {
-      notificationEndpointService.dispatchToPrincipal(accountId, {
-        name: CHANGE_DECIDED_NOTICE, objectType: 'approval', objectId: approvalId,
-        reason: `your ${targetType} change request was ${outcome}; see it on the board: ${approvalDeepLinkPath(approvalId)}`,
-        occurredAt: new Date().toISOString(),
-      }).catch((e) => logCaughtWarning('[ChangeRequestService] decision notice dispatch failed:', e));
+      emitDecisionWakeSignal();
     };
   }
 
@@ -3853,7 +4205,7 @@ export class ChangeRequestService {
    *     decider (LENSES-C).
    * Otherwise null, with the reason the page shows.
    */
-  async changeDeciderArm(q: Queryable, viewer: ChangeDeciderViewer, row: { id: string; target_type: string }): Promise<ChangeDeciderArm> {
+  async changeDeciderArm(q: Queryable, viewer: ChangeDeciderViewer, row: { id: string; target_type: string; bulk_mode?: unknown }): Promise<ChangeDeciderArm> {
     const arm = await this.changeDeciderStanding(q, viewer, row);
     // Check Note N6, read at runtime: the target's declared self-decision mode
     // bounds the standings that decide it, whatever arm admitted the session.
@@ -3868,14 +4220,59 @@ export class ChangeRequestService {
         },
       };
     }
+    if (arm.standing && String(row.target_type) === TASK_EXECUTION_SETTINGS_TARGET) {
+      const warrantRefusal = await taskExecutionWarrantDeciderRefusal(q, viewer, row.id);
+      if (warrantRefusal) return { standing: null, refusal: warrantRefusal };
+    }
+    // F7-QUOTA S2 (design v1.1 section 4, C1): only root or an administrator
+    // login session decides a principal.quota change; every other session is
+    // refused QUOTA_RAISE_NEEDS_ADMINISTRATOR (the session kind keeps its own code).
+    if (String(row.target_type) === PRINCIPAL_QUOTA_TARGET) {
+      const admitted = arm.standing === 'root' || arm.standing === 'administrator';
+      if (!admitted && arm.refusal?.code !== 'DECIDER_SESSION_KIND') {
+        return {
+          standing: null,
+          refusal: {
+            status: 403, code: QUOTA_RAISE_NEEDS_ADMINISTRATOR,
+            message: 'a principal.quota change is decided by an administrator only: neither the filer nor its own non-administrator Account decides it',
+            rule: changeDecidersRule(String(row.target_type)),
+          },
+        };
+      }
+    }
+    // Runner identity S1 (design v0.2 A-7, B2): a connector.invoker_disclosure
+    // change is never decided by its requester's own Account — an administrator
+    // who filed it included (the stored-session lift of section 5.5 does not
+    // apply) — and otherwise only by root or an administrator login session;
+    // the Connector's own non-administrator owner only files it.
+    if (String(row.target_type) === INVOKER_DISCLOSURE_TARGET) {
+      const requester = (await q.query('SELECT requester_principal_id FROM approvals WHERE id = $1', [row.id])).rows[0];
+      const requesterId = requester?.requester_principal_id ? String(requester.requester_principal_id) : null;
+      const requesterRoot = requesterId ? ((await authorityEditExecutor.chainRootAccount(q as any, requesterId)) ?? requesterId) : null;
+      if (requesterRoot && requesterRoot.toLowerCase() === String(viewer.principalId).toLowerCase()) {
+        return { standing: null, refusal: { status: 403, code: 'SELF_DECISION_REFUSED', message: SELF_DECISION_MESSAGE, rule: SELF_DECISION_RULE } };
+      }
+      const admitted = arm.standing === 'root' || arm.standing === 'administrator';
+      if (!admitted && arm.refusal?.code !== 'DECIDER_SESSION_KIND') {
+        return {
+          standing: null,
+          refusal: {
+            status: 403, code: INVOKER_DISCLOSURE_NEEDS_ADMINISTRATOR,
+            message: 'a connector.invoker_disclosure change is decided by an administrator only: the Connector owner who is not an administrator files it',
+            rule: changeDecidersRule(String(row.target_type)),
+          },
+        };
+      }
+    }
     return arm;
   }
 
   /** The standing arm of `changeDeciderArm`, before the declared self-decision mode bounds it. */
-  private async changeDeciderStanding(q: Queryable, viewer: ChangeDeciderViewer, row: { id: string; target_type: string }): Promise<ChangeDeciderArm> {
+  private async changeDeciderStanding(q: Queryable, viewer: ChangeDeciderViewer, row: { id: string; target_type: string; bulk_mode?: unknown }): Promise<ChangeDeciderArm> {
     const targetType = String(row.target_type);
     const rule = changeDecidersRule(targetType);
-    if (changeTargetNeedsStoredSession(targetType) && !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {
+    const isBulk = row.bulk_mode !== null && row.bulk_mode !== undefined;
+    if ((changeTargetNeedsStoredSession(targetType) || isBulk) && !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {
       return { standing: null, refusal: { status: 403, code: 'DECIDER_SESSION_KIND', message: 'this change is decided on a stored login session', rule } };
     }
     // Tier `account` (section 8.3): the direct door is the Account's own act,
@@ -3884,14 +4281,18 @@ export class ChangeRequestService {
     if (accountTier?.decider.tier === 'account') {
       const account = accountTier.deciderAccount ? await accountTier.deciderAccount(q, { id: row.id }) : null;
       if (account && lower(account) === lower(viewer.principalId)) return { standing: 'owner', refusal: null };
-      return {
-        standing: null,
-        refusal: {
-          status: 403, code: APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
-          message: `a ${targetType} change is decided only by the Account it is about, on its own login session: an approval never does what its decider could not do directly`,
-          rule,
-        },
-      };
+      if (targetType === 'task.connector_selection' && account === null) {
+        // Non-person-owned Connector: fall through to root/administrator arm (Q2 C / E1282).
+      } else {
+        return {
+          standing: null,
+          refusal: {
+            status: 403, code: APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR,
+            message: `a ${targetType} change is decided only by the Account it is about, on its own login session: an approval never does what its decider could not do directly`,
+            rule,
+          },
+        };
+      }
     }
     // RM-1 (design sections 3.4 and 9.1): the repository arm, the decide's and the hub's one copy.
     const repository = await repositoryDeciderArm(q, viewer, { id: row.id, target_type: targetType }, rule);
@@ -3908,6 +4309,20 @@ export class ChangeRequestService {
       standing: null, refusal: { status: 403, code: APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR, message, rule },
     });
     if (rootOnly) return refused(`a ${targetType} change is decided by a root session only`);
+    const defForToolMgr = getChangeTargetDefinition(targetType);
+    if (defForToolMgr?.decider.admitsToolManagerGroup === true && isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {
+      const tm = await q.query(
+        `SELECT 1 FROM tool_registry_settings trs
+           JOIN principals gp ON gp.id = trs.manager_group_principal_id AND gp.kind = 'group' AND gp.status = 'active'
+           JOIN groups g ON g.id = gp.id AND g.identity_provider_id IS NULL AND g.external_group_ref IS NULL
+          WHERE trs.id = TRUE
+            AND EXISTS (SELECT 1 FROM principals vp WHERE vp.id = $1::uuid AND vp.kind = 'human' AND vp.status = 'active' AND NOT vp.legacy_identity AND vp.parent_principal_id IS NULL)
+            AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = gp.id AND gm.account_principal_id = $1::uuid)
+          LIMIT 1`,
+        [viewer.principalId],
+      );
+      if (tm.rows.length > 0) return { standing: 'tool-manager', refusal: null };
+    }
     if (!changeTargetAdmitsOwnerTier(targetType)) return refused(`a ${targetType} change is decided by root or an administrator login session`);
     if (targetType === 'project.owner') {
       // section 5.2 (R12:205-211): its person owner moves a Project to another
@@ -4247,8 +4662,13 @@ export class ChangeRequestService {
    * approved spec, before anything is applied.
    */
   private async assertNotSelfDecision(client: PoolClient, row: any, targetType: ChangeTargetType,
-    before: Record<string, any>, approved: Record<string, any>, deciderId: string, viewer?: ChangeDeciderViewer): Promise<string[]> {
-    const { cases, lifted } = selfPreparedCases(viewer ?? null, await this.selfDecisionCases(client, row, targetType, before, approved, deciderId));
+    before: Record<string, any>, approved: Record<string, any>, deciderId: string, viewer?: ChangeDeciderViewer,
+    allowOwnerSelfApprove = false): Promise<string[]> {
+    const { cases, lifted } = selfPreparedCases(
+      viewer ?? null,
+      await this.selfDecisionCases(client, row, targetType, before, approved, deciderId),
+      allowOwnerSelfApprove,
+    );
     if (cases.length > 0) {
       throw refuse(403, 'SELF_DECISION_REFUSED', SELF_DECISION_MESSAGE, 'decider', '5.5', SELF_DECISION_RULE, { cases });
     }
@@ -4395,7 +4815,7 @@ export class ChangeRequestService {
         }
         // Note erase design section 1.6: the decide issues the apply context the
         // erasure-order signer requires, for THIS approval, on THIS transaction.
-        const applyInput = isErasureTarget(targetType)
+        const applyInput = (isErasureTarget(targetType) || targetType === 'knowledge.repository_erase')
           ? { ...input, erasureApplyContext: issueKnowledgeErasureApplyContext({ targetType, approvalId, client }) }
           : input;
         const applied = await registered.apply(client, row, approved, applyInput, actor);
@@ -4568,8 +4988,14 @@ export class ChangeRequestService {
           targetType, targetId: row.target_id ? String(row.target_id) : null, approved,
           deciderPrincipalId: input.deciderPrincipalId, actor, evidence: input.evidence,
           deciderScopes, deciderRequest: input.deciderRequest ?? null, deciderStanding: input.deciderStanding,
+          ...(targetType === 'knowledge.repository_erase'
+            ? { erasureApplyContext: issueKnowledgeErasureApplyContext({ targetType, approvalId, client }) }
+            : {}),
         });
-        return { after: { ...(parseJson<Record<string, any>>(row.change_spec, {}).before ?? {}), ...applied.after }, effect: applied.effect, revertAt: null };
+        return {
+          after: { ...(parseJson<Record<string, any>>(row.change_spec, {}).before ?? {}), ...applied.after }, effect: applied.effect, revertAt: null,
+          ...(typeof applied.signedOrder === 'string' ? { signedOrder: applied.signedOrder } : {}),
+        };
       }
       if (targetType === 'plugin.capability') {
         // Slice S8 (section 5.1 (5)): the standing arm admitted a root or administrator login session, the loaded manifest its only ceiling.
@@ -4792,6 +5218,10 @@ export class ChangeRequestService {
       };
     }
     if (targetType === 'task.account_owner') {
+      const { shepherdAcknowledgeService } = require('./ShepherdAcknowledgeService') as typeof import('./ShepherdAcknowledgeService');
+      await shepherdAcknowledgeService.enforceByTaskId(client, targetId, taskActor, {
+        act: 'change_request_apply', category: 'work', recordOnly: true, extraMetadata: { targetType, approvalId },
+      });
       const now = (await client.query(
         `SELECT COALESCE(t.account_owner_principal_id, p.owner_principal_id) AS owner, t.updated_at::text AS owner_revision
            FROM tasks t LEFT JOIN projects p ON p.id = t.project_id WHERE t.id = $1`, [targetId])).rows[0];
@@ -4862,8 +5292,12 @@ export class ChangeRequestService {
       // The roles route's SERVICE_INVOKE_REQUIRED binds a bearer only: every login
       // session that passes the Shepherd reach above holds services:invoke by its
       // role (scopesForRole: the writer, operator and root sets), so a decider never meets it.
-      const assignments: { shepherdPrincipalId?: string; verifierPrincipalId?: string | null } = {};
-      if (approved.shepherdPrincipalId !== undefined) assignments.shepherdPrincipalId = String(approved.shepherdPrincipalId);
+      const { shepherdAcknowledgeService } = require('./ShepherdAcknowledgeService') as typeof import('./ShepherdAcknowledgeService');
+      await shepherdAcknowledgeService.enforceByTaskId(client, targetId, taskActor, {
+        act: 'change_request_apply', category: 'work', recordOnly: true, extraMetadata: { targetType, approvalId },
+      });
+      const assignments: { shepherdPrincipalId?: string | null; verifierPrincipalId?: string | null } = {};
+      if (approved.shepherdPrincipalId !== undefined) assignments.shepherdPrincipalId = approved.shepherdPrincipalId === null ? null : String(approved.shepherdPrincipalId);
       if (approved.verifierPrincipalId !== undefined) assignments.verifierPrincipalId = approved.verifierPrincipalId === null ? null : String(approved.verifierPrincipalId);
       const transaction = { client, actor: taskActor, source: 'ordinary', afterCommit: () => undefined } as unknown as CreationTransaction;
       const outcome = await executors.tasks.assignTaskRoles(targetId, assignments, actor, transaction, request.authorization, undefined, ledger);
@@ -4881,6 +5315,10 @@ export class ChangeRequestService {
         ...(request.handle ? { actorHandle: request.handle } : {}),
       };
       if (targetType === 'task.access') {
+        const { shepherdAcknowledgeService } = require('./ShepherdAcknowledgeService') as typeof import('./ShepherdAcknowledgeService');
+        await shepherdAcknowledgeService.enforceByTaskId(client, targetId, taskActor, {
+          act: 'change_request_apply', category: 'work', recordOnly: true, extraMetadata: { targetType, approvalId },
+        });
         await executors.taskAccess.setRestrictedAccess(targetId, accessInput, client);
       } else {
         const revision = (await client.query('SELECT revision FROM phases WHERE id = $1', [targetId])).rows[0]?.revision;
@@ -4919,7 +5357,8 @@ export class ChangeRequestService {
     for (const rule of rules) {
       const table = OBJECT_TABLES[rule.resourceType];
       if (rule.selectorForm !== 'exact' || !table) continue;
-      const found = await client.query(`SELECT id::text AS id FROM ${table} WHERE id = ANY($1::uuid[])`, [rule.selectorIds]);
+      const kindClause = rule.resourceType === 'tool' ? " AND kind = 'connector'" : '';
+      const found = await client.query(`SELECT id::text AS id FROM ${table} WHERE id = ANY($1::uuid[])${kindClause}`, [rule.selectorIds]);
       const have = new Set(found.rows.map((r) => String(r.id)));
       const missing = rule.selectorIds.filter((id) => !have.has(lower(id)));
       if (missing.length > 0) {

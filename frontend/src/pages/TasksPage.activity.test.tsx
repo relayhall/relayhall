@@ -31,7 +31,7 @@ vi.mock('../components/tasks/TaskColumn', () => ({
     </section>
   ),
 }));
-vi.mock('../components/Toast', () => ({ ToastContainer: () => null }));
+vi.mock('../components/Toast', () => ({ TOAST_UNTIL_CLOSED: Number.POSITIVE_INFINITY, ToastContainer: () => null }));
 
 const ALL_STATUSES = ['ideas', 'todo', 'in-progress', 'review', 'stuck', 'completed', 'archived'];
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;

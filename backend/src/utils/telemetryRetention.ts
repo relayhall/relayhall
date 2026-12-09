@@ -25,14 +25,26 @@ const DAY_MS = 86_400_000;
 export const TELEMETRY_EVENT_RETENTION_DAYS_DEFAULT = 90;
 /** §6.5.2: "mandatory short retention" for quarantined payloads. */
 export const TELEMETRY_QUARANTINE_RETENTION_DAYS_DEFAULT = 7;
+/** E1202 §6.2: max consecutive session-day freeze failures before forced expiry. */
+export const TELEMETRY_SESSION_FREEZE_MAX_FAILURES_DEFAULT = 24;
 
 export const TELEMETRY_EVENT_RETENTION_VARIABLE = 'RELAYHALL_TELEMETRY_RETENTION_DAYS';
 export const TELEMETRY_QUARANTINE_RETENTION_VARIABLE = 'RELAYHALL_TELEMETRY_QUARANTINE_RETENTION_DAYS';
+export const TELEMETRY_SESSION_FREEZE_MAX_FAILURES_VARIABLE = 'RELAYHALL_TELEMETRY_SESSION_FREEZE_MAX_FAILURES';
 
 /** Ten years. A bound this side of "forever" is still a bound. */
 const MAX_DAYS = 3650;
+/** One week of hourly sweeps (0..168; 0 disables holding). */
+const MAX_SESSION_FREEZE_FAILURES = 168;
 
-export function parseRetentionDays(variable: string, raw: string | undefined, fallback: number): number {
+function parsePlainIntegerEnv(
+  variable: string,
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+  unit: string,
+): number {
   if (raw === undefined || raw.trim() === '') return fallback;
   // Plain digits only. `Number('9e1')` is 90 and `Number('0x5A')` is 90 too,
   // and a retention bound is not the place to discover that a deployment's
@@ -41,13 +53,30 @@ export function parseRetentionDays(variable: string, raw: string | undefined, fa
   // character.
   const trimmed = raw.trim();
   const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
-  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > MAX_DAYS) {
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
     throw new Error(
-      `${variable} must be a whole number of days between 1 and ${MAX_DAYS}; received ${JSON.stringify(raw)}. `
+      `${variable} must be a whole number of ${unit} between ${min} and ${max}; received ${JSON.stringify(raw)}. `
       + 'Telemetry retention refuses to fall back to its default when it has been told something it cannot honour.',
     );
   }
   return parsed;
+}
+
+export function parseRetentionDays(variable: string, raw: string | undefined, fallback: number): number {
+  return parsePlainIntegerEnv(variable, raw, fallback, 1, MAX_DAYS, 'days');
+}
+
+export function parseSessionFreezeMaxFailures(
+  raw: string | undefined = process.env[TELEMETRY_SESSION_FREEZE_MAX_FAILURES_VARIABLE],
+): number {
+  return parsePlainIntegerEnv(
+    TELEMETRY_SESSION_FREEZE_MAX_FAILURES_VARIABLE,
+    raw,
+    TELEMETRY_SESSION_FREEZE_MAX_FAILURES_DEFAULT,
+    0,
+    MAX_SESSION_FREEZE_FAILURES,
+    'failures',
+  );
 }
 
 const eventRetentionDays = parseRetentionDays(
@@ -70,6 +99,10 @@ if (quarantineRetentionDays > eventRetentionDays) {
   );
 }
 
+const sessionFreezeMaxFailures = parseSessionFreezeMaxFailures(
+  process.env[TELEMETRY_SESSION_FREEZE_MAX_FAILURES_VARIABLE],
+);
+
 /** TS-9 event-grain retention, in days. */
 export function telemetryEventRetentionDays(): number {
   return eventRetentionDays;
@@ -78,6 +111,11 @@ export function telemetryEventRetentionDays(): number {
 /** §6.5.2 quarantine retention, in days. */
 export function telemetryQuarantineRetentionDays(): number {
   return quarantineRetentionDays;
+}
+
+/** E1202 max consecutive freeze failures before forced expiry (0..168). */
+export function telemetrySessionFreezeMaxFailures(): number {
+  return sessionFreezeMaxFailures;
 }
 
 export function telemetryEventExpiry(now: Date): Date {

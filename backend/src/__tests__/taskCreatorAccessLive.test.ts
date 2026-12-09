@@ -60,7 +60,8 @@ async function grants(taskId:string) {return (await pool.query("SELECT * FROM gr
 test('ordinary orphan creator receives only exact revocable read/write and can arm then claim',async()=>{
   const user=await human('user'),task=await created(user);
   const rows=await grants(task.id);expect(rows).toHaveLength(2);expect(rows.map((x:any)=>[x.grantee_id,x.verb,x.provenance])).toEqual([[user.id,'read',null],[user.id,'write',null]]);
-  expect(task.ownerPrincipalId).toBeNull();expect(task.shepherdPrincipalId).toBe(user.id);
+  // TRM v1.4 (ratified E1113, design sha 2cf4e8e4 §2.2(2), TASK-ROLE-MODEL-DESIGN-DRAFT-v1.4 line 94; E977): "createTask NEVER writes shepherd_principal_id = actor.principalId. Creating a Task grants creator read/write access only (grantService.createForTaskCreator), not Shepherd authority." Code: TaskManagerDB.ts:2990-2996.
+  expect(task.ownerPrincipalId).toBeNull();expect(task.shepherdPrincipalId).toBeNull();
   const view=await call(user,'GET',`/tasks/${task.id}`);expect(view.status).toBe(200);
   expect(view.body.task.lifecycleAccess.arm.allowed).toBe(true);expect(view.body.task.lifecycleAccess.claim.reason).toBe('TASK_NOT_ARMED');
   expect((await call(user,'PATCH',`/tasks/${task.id}`,{autoStart:true})).status).toBe(200);
@@ -76,7 +77,10 @@ test('unrelated Task and creator-only Shepherd cannot bypass revoked write; read
   await pool.query("DELETE FROM grants WHERE resource_type='task' AND resource_id=$1 AND verb='write'",[task.id]);
   const view=await call(user,'GET',`/tasks/${task.id}`);expect(view.status).toBe(200);
   expect(view.body.task.lifecycleAccess.arm).toEqual({allowed:false,reason:'TASK_WRITE_REQUIRED'});
-  expect(view.body.task.lifecycleAccess.park.allowed).toBe(true);
+  // TRM v1.4 (ratified E1113, design sha 2cf4e8e4 §2.2(2), TASK-ROLE-MODEL-DESIGN-DRAFT-v1.4 line 94; E977): "createTask NEVER writes shepherd_principal_id = actor.principalId. Creating a Task grants creator read/write access only (grantService.createForTaskCreator), not Shepherd authority." Code: TaskManagerDB.ts:2990-2996.
+  // Park is a Shepherd power (E977 bounded powers); a read-only, non-Shepherd creator holds neither write nor
+  // Shepherd standing, so park is refused like arm (TaskLifecycleAccess.ts:28-30,44).
+  expect(view.body.task.lifecycleAccess.park).toEqual({allowed:false,reason:'TASK_WRITE_REQUIRED'});
   expect((await call(user,'PATCH',`/tasks/${task.id}`,{autoStart:true})).status).toBe(403);
   expect((await call(user,'POST',`/tasks/${task.id}/claim`,{})).status).toBe(403);
   expect((await grants(task.id)).map((x:any)=>x.verb)).toEqual(['read']);
@@ -108,9 +112,11 @@ test('delegated creator and verified human sponsor receive exact access; revoked
   const issued=await principalService.issueCredential({principalId:id,scopes:['tasks:read','tasks:write'],transport:'any'},{handle:'fixture',authMethod:'system'});
   const child={id,headers:{Authorization:`Bearer ${issued.fullKey}`}},task=await created(child);
   const rows=await grants(task.id);
-  expect(rows).toHaveLength(3);
+  // TRM v1.4 (ratified E1113, design sha 2cf4e8e4 §2.2(2), TASK-ROLE-MODEL-DESIGN-DRAFT-v1.4 line 94; E977): "createTask NEVER writes shepherd_principal_id = actor.principalId. Creating a Task grants creator read/write access only (grantService.createForTaskCreator), not Shepherd authority." Code: TaskManagerDB.ts:2990-2996.
+  // With no Shepherd stamp there is no Shepherd-materialised assignment:grant read row for the creator
+  // (TaskManagerDB.ts:3046-3052 materialises a role only for a resolved Shepherd).
+  expect(rows).toHaveLength(2);
   expect(rows.map((x:any)=>[x.grantee_type,x.grantee_id,x.resource_type,x.resource_id,x.verb,x.provenance]).sort()).toEqual([
-    ['principal',id,'task',task.id,'read','assignment:grant'],
     ['principal',parent.id,'task',task.id,'read',null],['principal',parent.id,'task',task.id,'write',null],
   ].sort());
   const view=await call(child,'GET',`/tasks/${task.id}`);
@@ -129,8 +135,9 @@ test('delegated creator and verified human sponsor receive exact access; revoked
   expect(deniedView.body.task.lifecycleAccess.arm).toEqual({allowed:false,reason:'TASK_WRITE_REQUIRED'});
   expect((await call(child,'PATCH',`/tasks/${deniedTask.id}`,{autoStart:true})).status).toBe(403);
   expect((await call(child,'POST',`/tasks/${deniedTask.id}/claim`,{})).status).toBe(403);
+  // TRM v1.4 (ratified E1113, design sha 2cf4e8e4 §2.2(2), TASK-ROLE-MODEL-DESIGN-DRAFT-v1.4 line 94; E977): "createTask NEVER writes shepherd_principal_id = actor.principalId. Creating a Task grants creator read/write access only (grantService.createForTaskCreator), not Shepherd authority." Code: TaskManagerDB.ts:2990-2996.
   expect((await grants(deniedTask.id)).map((x:any)=>[x.grantee_id,x.verb,x.provenance]).sort()).toEqual([
-    [id,'read','assignment:grant'],[parent.id,'read',null],
+    [parent.id,'read',null],
   ].sort());
 });
 test('grant or audit failure rolls back new Task and both grants',async()=>{
@@ -208,7 +215,8 @@ test('human undo of Todo ignores client target and cannot manufacture completion
   expect((await archiveState(task.id)).archive_disposition).toBe('abandoned');
   const restored=await call(user,'POST',`/tasks/${task.id}/unarchive`,{status:'completed',restore:true});expect(restored.status).toBe(200);expect(restored.body.restoredTo).toBe('todo');
   const row=await archiveState(task.id);expect(row.completed_at).toBeNull();expect(row.review_history).toEqual([]);expect(row.auto_start).toBe(false);
-  // Undo did not approve anything; a separate explicit owner disposition can.
+  // Undo did not approve anything; a separate explicit owner disposition can. E1417 (Q3c option C):
+  // this human Account Owner (role user) keeps that direct completion, with no Verifier and not from review.
   expect((await call(user,'PATCH',`/tasks/${task.id}`,{status:'completed'})).status).toBe(200);
   expect((await archiveState(task.id)).review_history).toEqual([]);
   expect((await pool.query("SELECT id FROM audit_events WHERE resource_id=$1 AND action='task.account_disposition' AND metadata->>'disposition'='completed'",[task.id])).rowCount).toBe(1);
@@ -397,7 +405,8 @@ async function sponsorAudit(taskId:string) {
 }
 test('human sponsor agrees across detail, list, search, pure authority and SQL without exposing unrelated private Tasks',async()=>{
  const parent=await human('user'),other=await human('user'),child=await delegated(parent),task=await created(child),privateTask=await created(other);
- expect(task.creatorPrincipalId).toBe(child.id);expect(task.shepherdPrincipalId).toBe(child.id);expect(task.ownerPrincipalId).toBeNull();
+ // TRM v1.4 (ratified E1113, design sha 2cf4e8e4 §2.2(2), TASK-ROLE-MODEL-DESIGN-DRAFT-v1.4 line 94; E977): "createTask NEVER writes shepherd_principal_id = actor.principalId. Creating a Task grants creator read/write access only (grantService.createForTaskCreator), not Shepherd authority." Code: TaskManagerDB.ts:2990-2996.
+ expect(task.creatorPrincipalId).toBe(child.id);expect(task.shepherdPrincipalId).toBeNull();expect(task.ownerPrincipalId).toBeNull();
  const list=await call(parent,'GET','/tasks?q='+encodeURIComponent(task.title));expect(list.status).toBe(200);
  expect(list.body.tasks.map((x:any)=>x.id)).toContain(task.id);
  expect((await call(parent,'GET','/tasks/'+task.id)).status).toBe(200);
@@ -455,7 +464,8 @@ test.each([false,true])('legitimate Agent creation supports direct human / Conne
  expect(task.creatorPrincipalId).toBe(agent.id);expect((await call(parent,'GET','/tasks/'+task.id)).status).toBe(200);
  expect((await call(agent,'PATCH','/tasks/'+task.id,{description:'off-task'})).status).toBe(403);
  const own=(await grants(task.id)).map((x:any)=>[x.grantee_id,x.verb,x.provenance]);
- expect(own.sort()).toEqual([[agent.id,'read','assignment:grant'],[parent.id,'read',null],[parent.id,'write',null]].sort());
+ // TRM v1.4 (ratified E1113, design sha 2cf4e8e4 §2.2(2), TASK-ROLE-MODEL-DESIGN-DRAFT-v1.4 line 94; E977): "createTask NEVER writes shepherd_principal_id = actor.principalId. Creating a Task grants creator read/write access only (grantService.createForTaskCreator), not Shepherd authority." Code: TaskManagerDB.ts:2990-2996.
+ expect(own.sort()).toEqual([[parent.id,'read',null],[parent.id,'write',null]].sort());
  expect((await sponsorAudit(task.id))[0].metadata.chain.map((x:any)=>x.principalId)).toEqual(viaConnector?[agent.id,connector.id,parent.id]:[agent.id,parent.id]);
 });
 test('explicit Connector object cap remains closed despite the new human grants',async()=>{
@@ -516,7 +526,8 @@ test('actual MCP Task-create handler reaches the same sponsor transaction and pr
  const tool=toolByName('relayhall_task_create'),args={title,status:'todo',idempotencyKey:crypto.randomUUID()},ctx={authorization:child.headers.Authorization,toolName:'relayhall_task_create'};
  const result=await tool.handler(args,ctx);
  const task=(await pool.query('SELECT id,creator_principal_id,shepherd_principal_id FROM tasks WHERE title=$1',[title])).rows[0];
- expect(result).toContain(task.id);expect(task.creator_principal_id).toBe(child.id);expect(task.shepherd_principal_id).toBe(child.id);
+ // TRM v1.4 (ratified E1113, design sha 2cf4e8e4 §2.2(2), TASK-ROLE-MODEL-DESIGN-DRAFT-v1.4 line 94; E977): "createTask NEVER writes shepherd_principal_id = actor.principalId. Creating a Task grants creator read/write access only (grantService.createForTaskCreator), not Shepherd authority." Code: TaskManagerDB.ts:2990-2996.
+ expect(result).toContain(task.id);expect(task.creator_principal_id).toBe(child.id);expect(task.shepherd_principal_id).toBeNull();
  expect((await call(parent,'GET','/tasks/'+task.id)).status).toBe(200);
  const before=await sponsorAudit(task.id);expect(before).toHaveLength(2);
  expect(await tool.handler(args,ctx)).toEqual(result);expect(await sponsorAudit(task.id)).toEqual(before);
@@ -539,7 +550,8 @@ test('project list, board search and restricted sibling privacy retain the exact
 test('service Account ancestry infers no human sponsor',async()=>{
  const accountId=(await pool.query("INSERT INTO principals(kind,handle,status,role,purpose) VALUES('service',$1,'active','user','Owned service Account fixture') RETURNING id",[tag()])).rows[0].id;
  const child=await delegated({id:accountId,headers:{}}),task=await created(child);
- expect((await grants(task.id)).map((x:any)=>[x.grantee_id,x.verb,x.provenance])).toEqual([[child.id,'read','assignment:grant']]);
+ // TRM v1.4 (ratified E1113, design sha 2cf4e8e4 §2.2(2), TASK-ROLE-MODEL-DESIGN-DRAFT-v1.4 line 94; E977): "createTask NEVER writes shepherd_principal_id = actor.principalId. Creating a Task grants creator read/write access only (grantService.createForTaskCreator), not Shepherd authority." Code: TaskManagerDB.ts:2990-2996.
+ expect((await grants(task.id)).map((x:any)=>[x.grantee_id,x.verb,x.provenance])).toEqual([]);
  expect(await sponsorAudit(task.id)).toEqual([]);
 });
 test('supported present-day exact grants remediate two owned legacy fixtures without fabricating sponsor provenance or altering unrelated grants',async()=>{
@@ -567,7 +579,8 @@ test('integrated sponsor access archives and undoes without role changes; revoca
  const admin=await human(),parent=await human('user'),child=await delegated(parent),task=await created(child);
  await grantOnly(task.id);
  const original=await archiveState(task.id),audit=await sponsorAudit(task.id);
- expect(task.creatorPrincipalId).toBe(child.id);expect(task.shepherdPrincipalId).toBe(child.id);
+ // TRM v1.4 (ratified E1113, design sha 2cf4e8e4 §2.2(2), TASK-ROLE-MODEL-DESIGN-DRAFT-v1.4 line 94; E977): "createTask NEVER writes shepherd_principal_id = actor.principalId. Creating a Task grants creator read/write access only (grantService.createForTaskCreator), not Shepherd authority." Code: TaskManagerDB.ts:2990-2996.
+ expect(task.creatorPrincipalId).toBe(child.id);expect(task.shepherdPrincipalId).toBeNull();
  expect((await call(parent,'POST',`/tasks/${task.id}/archive`,{})).status).toBe(200);
  expect((await archiveState(task.id)).archive_disposition).toBe('abandoned');
  expect((await call(parent,'POST',`/tasks/${task.id}/unarchive`,{})).body.restoredTo).toBe('todo');

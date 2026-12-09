@@ -44,7 +44,7 @@ const ORDINARY_MAIN_DERIVED = sorted([
   'reports:read', 'reports:write',
   'services:invoke', 'services:read', 'services:write',
   'skills:read', 'skills:use', 'skills:write',
-  'tasks:read', 'tasks:write',
+  'tasks:read', 'tasks:shepherd', 'tasks:verify', 'tasks:write',
   'telemetry:write',
 ]);
 const ADMIN_ONLY_SCOPES = [
@@ -58,9 +58,9 @@ const VIEWER_MAIN_DERIVED = sorted([
   'skills:read', 'tasks:read',
 ]);
 // The counts, literal too: a list edited to agree must also change a number.
-if (ORDINARY_MAIN_DERIVED.length !== 29 || ADMIN_ONLY_SCOPES.length !== 10 || ADMIN_MAIN_DERIVED.length !== 39
-  || VIEWER_MAIN_DERIVED.length !== 13 || new Set(ADMIN_MAIN_DERIVED).size !== 39) {
-  throw new Error('mainAuthorityOpensCensus: the literal Main scope lists no longer hold 29 / 10 / 39 / 13 distinct scopes');
+if (ORDINARY_MAIN_DERIVED.length !== 31 || ADMIN_ONLY_SCOPES.length !== 10 || ADMIN_MAIN_DERIVED.length !== 41
+  || VIEWER_MAIN_DERIVED.length !== 13 || new Set(ADMIN_MAIN_DERIVED).size !== 41) {
+  throw new Error('mainAuthorityOpensCensus: the literal Main scope lists no longer hold 31 / 10 / 41 / 13 distinct scopes');
 }
 
 function makeAccountLink(role = 'user', id = '11111111-1111-4111-8111-111111111111'): ChainLink {
@@ -198,7 +198,7 @@ describe('DelegationService.scopesInForce unit suite (d2–d5, m2–m6, m22)', (
     );
     expect(primaryRes.source).toBe('account-role');
     expect(codexRes.source).toBe('account-role');
-    expect(primaryRes.scopes).toHaveLength(29);
+    expect(primaryRes.scopes).toHaveLength(31);
     expect(sorted(primaryRes.scopes)).toEqual(ORDINARY_MAIN_DERIVED);
     // DD-5: a Main is a Connector, so the document scope derives (mint-only binds Agents).
     expect(primaryRes.scopes).toContain('knowledge-documents:write');
@@ -217,7 +217,7 @@ describe('DelegationService.scopesInForce unit suite (d2–d5, m2–m6, m22)', (
         adminRole,
       );
       expect(adminRes.source).toBe('account-role');
-      expect(adminRes.scopes).toHaveLength(39);
+      expect(adminRes.scopes).toHaveLength(41);
       expect(sorted(adminRes.scopes)).toEqual(ADMIN_MAIN_DERIVED);
       expect(adminRes.scopes.filter((s) => s.endsWith(':admin'))).toHaveLength(10);
       expect(adminRes.scopes).not.toContain('root');
@@ -290,7 +290,7 @@ describe('DelegationService.scopesInForce unit suite (d2–d5, m2–m6, m22)', (
     const derivingRes = delegationService.scopesInForce(chain, cred, 'user');
     expect(derivingRes.source).toBe('account-role');
     expect(derivingRes.narrowed).toEqual(['tasks:write', 'projects:write']);
-    expect(derivingRes.scopes).toHaveLength(27);
+    expect(derivingRes.scopes).toHaveLength(29);
     expect(sorted(derivingRes.scopes)).toEqual(ORDINARY_MAIN_DERIVED.filter((s) => s !== 'tasks:write' && s !== 'projects:write'));
     expect(derivingRes.scopes).not.toContain('tasks:write');
     expect(derivingRes.scopes).not.toContain('projects:write');
@@ -353,7 +353,7 @@ describe('DelegationService.scopesInForce unit suite (d2–d5, m2–m6, m22)', (
       'user',
     );
     expect(transitionedRes.source).toBe('account-role');
-    expect(transitionedRes.scopes).toHaveLength(29);
+    expect(transitionedRes.scopes).toHaveLength(31);
     expect(sorted(transitionedRes.scopes)).toEqual(ORDINARY_MAIN_DERIVED);
 
     // Review 4.8: a credential-metadata flag is no source of a transition: without the live receipt the key stays stored
@@ -439,6 +439,7 @@ describe('d14: Raw principal_credentials.scopes reader allowlist census (§3.1)'
     'services/gateway/GatewayOboService.ts': 'scopesInForce',
     'services/KnowledgeRepositoryChangeTargets.ts': 'scopesInForce',
     'services/PrincipalService.ts': 'narrowed_scopes',
+    'services/ReportManager.ts': 'scopesInForce',
     'services/SubscriberActorService.ts': 'scopesInForce',
     'services/TaskAuthoritySnapshot.ts': 'scopesInForce',
     'services/TaskElementService.ts': 'scopesInForce',
@@ -545,6 +546,12 @@ describe('d16: mainAuthorityOpensCensus (§2.4, §6, §7 row S2)', () => {
     '^\\/object-access\\/[^/]+\\/[^/]+$ | GET | authenticated',
     '^\\/object-access\\/[^/]+\\/[^/]+\\/(preview|grants(?:\\/[^/]+)?)$ | POST,PATCH,DELETE | authenticated',
     '^\\/principals\\/me\\/connectors\\/[^/]+$ | PATCH | authenticated',
+    '^\\/principals\\/me\\/connectors\\/[^/]+\\/credentials$ | POST | authenticated',
+    '^\\/principals\\/me\\/connectors\\/[^/]+\\/retire$ | POST | authenticated',
+    // F7-QUOTA S2 (card 5908f92c): limits reads for any credential (its own; others concealed), and the
+    // override writes, which the route answers SESSION_ONLY to every bearer (V-F7Q-1).
+    '^\\/principals\\/[^/]+\\/quotas$ | GET | authenticated',
+    '^\\/principals\\/[^/]+\\/quotas\\/[^/]+$ | PUT,DELETE | authenticated',
     '^\\/principals(\\/|$) | GET | principals:read',
     '^\\/credentials\\/[^/]+\\/(reveal|revoke)$ | * | authenticated',
     '^\\/credentials\\/[^/]+$ | PATCH | authenticated',
@@ -567,6 +574,7 @@ describe('d16: mainAuthorityOpensCensus (§2.4, §6, §7 row S2)', () => {
     '^\\/groups(\\/|$) | GET | principals:read',
     '^\\/appearance\\/?$ | GET | authenticated',
     '^\\/appearance\\/info\\/?$ | GET | authenticated',
+    '^\\/appearance\\/runtime\\/?$ | GET | authenticated',
     '^\\/preferences(\\/|$) | * | authenticated',
     '^\\/audit(\\/|$) | GET | audit:read',
     '^\\/events(\\/|$) | GET | tasks:read',
@@ -574,7 +582,11 @@ describe('d16: mainAuthorityOpensCensus (§2.4, §6, §7 row S2)', () => {
     '^\\/notifications\\/timeline\\/seen$ | POST | tasks:read',
     '^\\/notifications\\/actions\\/seen$ | POST | tasks:read',
     '^\\/notifications\\/actions\\/owner$ | GET | tasks:read',
+    // Card e8abb985 OL-3: the read-only Affected assignments queue, the Action Center's ceiling.
+    '^\\/drift$ | GET | tasks:read',
     '^\\/tasks\\/[^/]+\\/account-owner\\/steward$ | PUT | tasks:write',
+    '^\\/tasks\\/[^/]+\\/namings\\/[^/]+\\/revoke$ | POST | authenticated',
+    '^\\/tasks\\/[^/]+\\/invoker-assertion$ | POST | tasks:read',
     '^\\/tasks(\\/|$) | GET | tasks:read',
     '^\\/tasks(\\/|$) | * | tasks:write',
     '^\\/reports(\\/|$) | GET | reports:read',
@@ -587,25 +599,33 @@ describe('d16: mainAuthorityOpensCensus (§2.4, §6, §7 row S2)', () => {
     '^\\/projects\\/[^/]+\\/phases\\/reorder$ | POST | phases:write',
     '^\\/projects\\/[^/]+\\/owner\\/steward$ | PUT | projects:write',
     '^\\/projects\\/[^/]+\\/default-verifier$ | PUT | authenticated',
+    '^\\/projects\\/[^/]+\\/default-shepherd$ | GET | projects:read',
+    '^\\/projects\\/[^/]+\\/default-shepherd$ | PUT | authenticated',
+    '^\\/projects\\/[^/]+\\/default-role-profiles(\\/|$) | GET | projects:read',
+    '^\\/projects\\/[^/]+\\/default-role-profiles(\\/|$) | PUT | authenticated',
     '^\\/projects(\\/|$) | GET | projects:read',
     '^\\/projects(\\/|$) | * | projects:write',
     '^\\/phases\\/[^/]+\\/default-verifier$ | PUT | authenticated',
+    '^\\/phases\\/[^/]+\\/default-shepherd$ | GET | phases:read',
+    '^\\/phases\\/[^/]+\\/default-shepherd$ | PUT | authenticated',
+    '^\\/phases\\/[^/]+\\/default-role-profiles(\\/|$) | GET | phases:read',
+    '^\\/phases\\/[^/]+\\/default-role-profiles(\\/|$) | PUT | authenticated',
     '^\\/phases\\/[^/]+\\/brief$ | * | phases:read',
     '^\\/phases(\\/|$) | GET | phases:read',
     '^\\/phases(\\/|$) | * | phases:write',
     '^\\/sessions(\\/|$) | GET | tasks:read',
     '^\\/personalities(\\/|$) | GET | personalities:read',
     '^\\/personalities(\\/|$) | * | personalities:write',
-    '^\\/skills\\/[^/]+\\/versions\\/[^/]+\\/content$ | GET | skills:use',
+    '^\\/skills\\/[^/]+\\/versions\\/[^/]+\\/(content|files\\/raw)$ | GET | skills:use',
     '^\\/skills(\\/|$) | GET | skills:read',
     '^\\/skills(\\/|$) | * | skills:write',
-    '^\\/knowledge-sources\\/[^/]+\\/documents\\/status$ | POST | knowledge-contents:read',
+    '^\\/knowledge-sources\\/[^/]+\\/documents\\/(status|resolve)$ | POST | knowledge-contents:read',
     '^\\/knowledge-sources(\\/|$) | GET | knowledge-contents:read',
     '^\\/knowledge-contents(\\/|$) | GET | knowledge-contents:read',
     '^\\/knowledge-contents\\/edges$ | POST | knowledge-contents:read',
     '^\\/knowledge-notes$ | GET | knowledge-contents:read',
     '^\\/knowledge-queries(\\/|$) | POST | knowledge-contents:read',
-    '^\\/knowledge-writes\\/documents\\/propose$ | PUT | knowledge-documents:write',
+    '^\\/knowledge-writes\\/(documents|media)\\/propose$ | PUT | knowledge-documents:write',
     '^\\/knowledge-writes\\/(propose|preview|commit)$ | POST | knowledge-contents:write',
     '^\\/knowledge-shared-writers$ | GET | services:read',
     '^\\/knowledge-shared-writers(\\/remove)?$ | POST | authenticated',
@@ -614,10 +634,16 @@ describe('d16: mainAuthorityOpensCensus (§2.4, §6, §7 row S2)', () => {
     '^\\/knowledge-source-registrations\\/[^/]+(\\/return-bundle)?$ | GET | services:read',
     '^\\/knowledge-source-registrations\\/[^/]+\\/endpoint-certificate$ | POST | authenticated',
     '^\\/knowledge-source-administration$ | GET | services:read',
+    '^\\/knowledge-digestion-settings$ | GET | services:read',
+    '^\\/knowledge-digestion-settings\\/[^/]+\\/preview$ | POST | authenticated',
+    '^\\/knowledge-digestion-settings\\/[^/]+$ | PUT | authenticated',
     '^\\/knowledge-source-status\\/[^/]+$ | GET | services:read',
     '^\\/knowledge-source-access\\/[^/]+$ | GET | services:read',
     '^\\/knowledge-source-statistics$ | GET | services:read',
     '^\\/knowledge-source-content-statistics\\/[^/]+$ | GET | services:read',
+    '^\\/stats\\/subjects$ | GET | services:read',
+    '^\\/stats\\/work$ | GET | services:read',
+    '^\\/stats\\/compare$ | GET | services:read',
     '^\\/knowledge-repositories(\\/forge-(hosts|credentials)|\\/[^/]+)?$ | GET | knowledge-repositories:read',
     '^\\/knowledge-repositories$ | POST | knowledge-repositories:write',
     '^\\/knowledge-repositories\\/(?!forge-(hosts|credentials)$)[^/]+$ | PATCH | knowledge-repositories:write',
@@ -629,6 +655,17 @@ describe('d16: mainAuthorityOpensCensus (§2.4, §6, §7 row S2)', () => {
     '^\\/knowledge-repositories\\/(?!forge-(hosts|credentials)\\/)[^/]+\\/rebuild$ | POST | knowledge-repositories:write',
     '^\\/knowledge-repositories\\/forge-credentials\\/[^/]+\\/discover$ | POST | knowledge-repositories:write',
     '^\\/code-map\\/repos\\/[^/]+\\/(status|search|path|file|nodes\\/[^/]+\\/neighborhood)$ | GET | knowledge-repositories:read',
+    '^\\/services\\/selectability\\/settings\\/preflight$ | GET | authenticated',
+    '^\\/services\\/selectability\\/settings$ | PUT | authenticated',
+    '^\\/services\\/selectability\\/settings$ | GET | services:read',
+    '^\\/services\\/execution-choices\\/settings\\/preflight$ | GET | authenticated',
+    '^\\/services\\/execution-choices\\/settings$ | PUT | authenticated',
+    '^\\/services\\/execution-choices\\/settings$ | GET | services:read',
+    '^\\/services\\/[^/]+\\/selectability(\\/|$) | * | authenticated',
+    '^\\/services\\/[^/]+\\/automation-mark(\\/|$) | * | authenticated',
+    '^\\/services\\/[^/]+\\/invoker-disclosure$ | GET | services:read',
+    '^\\/services\\/[^/]+\\/invoker-disclosure$ | * | authenticated',
+    '^\\/services\\/[^/]+\\/drift\\/remap$ | POST | services:read',
     '^\\/services(\\/|$) | GET | services:read',
     '^\\/services(\\/|$) | * | services:write',
     '^\\/scim(\\/|$) | * | directory-provisioning:write',
@@ -660,11 +697,21 @@ describe('d16: mainAuthorityOpensCensus (§2.4, §6, §7 row S2)', () => {
     '^\\/telemetry\\/discovery$ | GET | authenticated',
     '^\\/telemetry\\/presence$ | GET | services:read',
     '^\\/telemetry\\/sessions$ | GET | services:read',
+    '^\\/telemetry\\/sessions\\/counts$ | GET | services:read',
     '^\\/telemetry\\/sessions\\/[^/]+$ | GET | services:read',
     '^\\/telemetry\\/stats$ | GET | services:read',
+    '^\\/telemetry\\/stats\\/series$ | GET | services:read',
     // Telemetry design v3 section 3.3 item 3 (E961, TQ4 A): adapter health, the same read family and ceiling.
     '^\\/telemetry\\/adapter-health$ | GET | services:read',
     '^\\/connectors\\/trust-policy$ | GET | services:read',
+    '^\\/connectors\\/client\\/status$ | GET | services:read',
+    '^\\/connectors\\/pairing\\/policy$ | GET,PUT | authenticated',
+    '^\\/connectors\\/[^/]+\\/pairing$ | GET,POST,DELETE | authenticated',
+    '^\\/connectors\\/[^/]+\\/pairing\\/[^/]+$ | GET,DELETE | authenticated',
+    '^\\/connectors\\/[^/]+\\/pairing\\/[^/]+\\/(approve|deny)$ | POST | authenticated',
+    '^\\/connectors\\/setup$ | GET | services:read',
+    '^\\/connectors\\/client-state$ | POST | telemetry:write',
+    '^\\/connectors\\/[^/]+\\/client-state$ | GET | services:read',
     // Wave 10 F8 (E944): gateway routes require kind='gateway' service, interactive browser cookie, or account caller in handler
     '^\\/gateway\\/verify$ | POST | services:invoke',
     '^\\/gateway\\/verifications\\/confirm$ | POST | services:invoke',
@@ -675,8 +722,26 @@ describe('d16: mainAuthorityOpensCensus (§2.4, §6, §7 row S2)', () => {
     '^\\/gateway\\/verifications\\/[^/]+\\/approve-browser$ | POST | authenticated',
     '^\\/gateway\\/installations$ | GET | services:read',
     '^\\/gateway\\/venues$ | GET | services:read',
+    '^\\/gateway\\/introspect$ | POST | services:invoke',
+    '^\\/gateway\\/venues\\/watchdog-report$ | POST | services:invoke',
+    '^\\/gateway\\/venues\\/ack-reset$ | POST | services:invoke',
+    '^\\/gateway\\/venues\\/watchdog$ | GET | services:read',
+    '^\\/assertions\\/invoker\\/introspect$ | POST | authenticated',
+    '^\\/gateway\\/confirmations$ | POST | services:invoke',
+    '^\\/gateway\\/audiences$ | GET | services:read',
+    '^\\/gateway\\/dead-letters$ | GET | services:read',
     '^\\/identity-links\\/platform\\/me$ | GET | authenticated',
     '^\\/identity-links\\/platform\\/me\\/[^/]+$ | DELETE | authenticated',
+    '^\\/tools\\/connectors$ | POST | authenticated',
+    '^\\/tools\\/connectors\\/[^/]+\\/shares$ | GET,PUT | authenticated',
+    '^\\/tools\\/areas$ | GET | authenticated',
+    '^\\/tools\\/areas\\/[^/]+\\/audience$ | PUT | authenticated',
+    '^\\/tools\\/connectors\\/[^/]+\\/refresh$ | POST | services:write',
+    '^\\/tools\\/(connectors|builtins)\\/[^/]+(\\/units\\/[^/]+)?\\/skills\\/[^/]+$ | POST,DELETE | authenticated',
+    '^\\/tools\\/connectors\\/[^/]+\\/(enable|disable)$ | POST | authenticated',
+    '^\\/tools\\/connectors\\/[^/]+\\/owner$ | PUT | authenticated',
+    '^\\/tools\\/settings\\/manager-group$ | GET,PUT | authenticated',
+    '^\\/tools(\\/[^/]+)?$ | GET | authenticated',
     '^\\/tool-catalogue\\/?$ | GET | authenticated',
     '^\\/openapi\\.json$ | GET | authenticated',
     '^\\/(models|dashboard)(\\/|$) | GET | tasks:read',
@@ -752,6 +817,21 @@ describe('d16: mainAuthorityOpensCensus (§2.4, §6, §7 row S2)', () => {
       expect(scopesSatisfy(adminScopes, ROOT_SCOPE)).toBe(false);
       expect(scopesSatisfy(ordinaryScopes, 'holds:write')).toBe(false);
       expect(scopesSatisfy(adminScopes, 'holds:write')).toBe(false);
+
+      // Read-only (viewer) Main opens ONLY ':read' and 'authenticated' RULES; never any write/use/invoke/admin/root rule
+      const viewerAccount = makeAccountLink('viewer');
+      const viewerChain = makeChain([makeMainLink(viewerAccount.principalId), viewerAccount]);
+      const viewerScopes = delegationService.scopesInForce(viewerChain, { scopes: [] }, 'viewer').scopes;
+      const viewerOpened = RULES.filter((r) => scopesSatisfy(viewerScopes, r.scope)).map(formatRule);
+      const expectedViewerOpened = EXPECTED_ORDINARY_OPEN_RULES.filter(
+        (line) => line.endsWith(':read') || line.endsWith('| authenticated'),
+      );
+      expect(viewerOpened).toEqual(expectedViewerOpened);
+      for (const r of RULES) {
+        if (r.scope !== 'authenticated' && !r.scope.endsWith(':read')) {
+          expect(scopesSatisfy(viewerScopes, r.scope)).toBe(false);
+        }
+      }
     } finally {
       if (saved === undefined) delete process.env.RELAYHALL_MAIN_DERIVATION;
       else process.env.RELAYHALL_MAIN_DERIVATION = saved;

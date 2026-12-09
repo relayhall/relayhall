@@ -110,15 +110,17 @@ export class ParsedSource {
  }
 }
 
-const canonicalModules:Record<string,string>={projectService:'ProjectService',phaseService:'PhaseService',taskManagerDB:'TaskManagerDB',reportManager:'ReportManager',taskElementService:'TaskElementService',blueprintProvenanceService:'BlueprintProvenanceService',auditService:'AuditService',authorizationRepository:'AuthorizationRepository',BlueprintRegistryService:'BlueprintRegistryService',taskReportLinkService:'TaskReportLinkService'};
+const canonicalModules:Record<string,string>={projectService:'ProjectService',phaseService:'PhaseService',taskManagerDB:'TaskManagerDB',reportManager:'ReportManager',taskElementService:'TaskElementService',blueprintProvenanceService:'BlueprintProvenanceService',auditService:'AuditService',authorizationRepository:'AuthorizationRepository',BlueprintRegistryService:'BlueprintRegistryService',taskReportLinkService:'TaskReportLinkService',connectorSelectabilityService:'ConnectorSelectabilityService'};
 const allowedOperations=new Set(['projectService.create','phaseService.create','taskManagerDB.createTask','taskManagerDB.addDependency','taskManagerDB.assignTaskRoles','reportManager.create','taskElementService.createReference','blueprintProvenanceService.stamp','auditService.record','authorizationRepository.listScope','authorizationRepository.authorizedIds','BlueprintRegistryService.resolve',
  // Card f3322b25 (E767, design section 2.1 W7): Blueprint Reports on Tasks of the same call write their live reference rows.
- 'taskReportLinkService.writeLink']);
-const serviceFunctions:Record<string,string>={requireBlueprintScope:'BlueprintRegistryService',blueprintNotFound:'BlueprintRegistryService',buildBlueprintPlan:'BlueprintPlanService',enforceBlueprintPlan:'BlueprintPlanService',blueprintRequestHash:'BlueprintPlanService'};
-const helperFunctions:Record<string,string>={...serviceFunctions,validateBlueprintValues:'blueprintDocument',blueprintDigest:'blueprintDocument',validateConnectorProfile:'executionProfile',v4:'uuid',runCreationTransaction:'creationTransaction'};
+ 'taskReportLinkService.writeLink','connectorSelectabilityService.evaluateNaming','connectorSelectabilityService.fileSelectionProposalInTx']);
+const serviceFunctions:Record<string,string>={requireBlueprintScope:'BlueprintRegistryService',blueprintNotFound:'BlueprintRegistryService',buildBlueprintPlan:'BlueprintPlanService',enforceBlueprintPlan:'BlueprintPlanService',blueprintRequestHash:'BlueprintPlanService',serviceIdForPrincipal:'ConnectorSelectabilityService'};
+const helperFunctions:Record<string,string>={...serviceFunctions,validateBlueprintValues:'blueprintDocument',blueprintDigest:'blueprintDocument',
+ // F7-QUOTA C4: a pure read of the validated document in memory (the role-profile quota suggestion kept on the receipt).
+ blueprintQuotaSuggestion:'blueprintDocument',validateConnectorProfile:'executionProfile',readExecutionChoicesEnforced:'executionOptionsPolicy',v4:'uuid',runCreationTransaction:'creationTransaction'};
 const workTables=new Set(['projects','phases','tasks','subtasks','reports','task_dependencies']);
 const sqlClean=(sql:string)=>sql.replace(/\/\*[\s\S]*?\*\//g,' ').replace(/--[^\n]*/g,' ').replace(/"/g,'');
-const modulePath=(expected:string)=>expected==='uuid'?'uuid':['blueprintDocument','executionProfile'].includes(expected)?`utils/${expected}`:['creationTransaction','connection'].includes(expected)?`db/${expected}`:`services/${expected}`;
+const modulePath=(expected:string)=>expected==='uuid'?'uuid':['blueprintDocument','executionProfile','executionOptionsPolicy'].includes(expected)?`utils/${expected}`:['creationTransaction','connection'].includes(expected)?`db/${expected}`:`services/${expected}`;
 const validModule=(entity:Entity,expected:string)=>entity.module?.replace(/^.*backend\/src\//,'').replace(/\.ts$/,'')===modulePath(expected);
 
 export function creationSqlFindings(unit:SourceUnit):Finding[]{
@@ -186,7 +188,16 @@ export function builderFindings(unit:SourceUnit):Finding[]{
 }
 
 const legitimateConsumers:Record<string,Set<string>>={
- 'services/BlueprintRegistryService.ts':new Set(['describe','list','get','save','store','importDocument','transition','export']),
+ // Card e8abb985 OL-3: `driftHolders` judges draft/review role entries for the "Affected assignments"
+ // queue inside the registry; only the findings leave it, never the document.
+ 'services/BlueprintRegistryService.ts':new Set(['describe','list','get','save','store','importDocument','transition','export','driftHolders']),
+ // Card e8abb985 OL-4: the bulk remap reads ONE draft's document inside its own transaction to edit the
+ // drifted role entry and save it through the registry writer (`save`, the caller's connection); only the
+ // item's before/after/eligibility leave it, never the document.
+ // E1543 Gap EC-1: `preflightEnforcementSwitch` judges published Blueprint documents with executionDriftService
+ // for admin switch-on preflight disclosure; only drift counts and redacted field findings leave it, never the document.
+ 'services/ExecutionChoicesSettingsService.ts':new Set(['preflightEnforcementSwitch']),
+ 'routes/driftRemap.ts':new Set(['remapItem']),
  'services/BlueprintInstantiationService.ts':new Set(['preview','instantiate']),
  'services/BlueprintPlanService.ts':new Set(['buildBlueprintPlan','blueprintRequestHash']),
  'utils/blueprintDocument.ts':new Set(['validateBlueprintDocument','validateBlueprintValues','substituteBlueprint','blueprintDigests','blueprintDigest','expandedDependencies']),

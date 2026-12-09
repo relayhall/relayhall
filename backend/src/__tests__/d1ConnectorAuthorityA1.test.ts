@@ -722,6 +722,56 @@ describe('D1 Option A1 (E744) -- Condition (6): GrantEffectService bypasses raw 
       '205_admin_area_menu_paths.sql',
       // Card a4ee4a62 (amendment E1006, Part 2): the reports.visibility default and trigger only; no grants row.
       '206_private_report_defaults.sql',
+      // F9 Tool Registry Slice 1 (E1053): tool settings, links, and CHECK widenings; touches zero grants rows.
+      '207_tool_registry.sql',
+      '208_bulk_change_requests.sql',
+      // Decision Wake v1.1 (E1058, E1085) - reserved slot 209 (207 and 208 held in RESERVED): feed_events_object_type_check + services.decision_wake_enabled + decision_wake_deliveries; zero grants rows.
+      '209_decision_wake.sql',
+      '210_telemetry_rollups.sql',
+      '211_connector_decision_wake_unflag_retire.sql',
+      // Tools Page & Area-Audience Amendment v1.6 (E1127-E1134): area audiences, connector shares, owner settings; touches zero grants rows.
+      '212_tools_page_v1_6.sql',
+      // E1137 (UI/knowledge RC): board search indexes only; no grants row.
+      '213_knowledge_board_search_indexes.sql',
+      // Card f069a303 (TRM v1.4, E1113): additive role/profile schema, triggers & server_written; no grants mutation.
+      '214_task_role_model.sql',
+      '215_f8_messaging_gateway_completion.sql',
+      '216_rc_approvals_target_type_union.sql',
+      '217_telemetry_model_session_rollups.sql',
+      '218_connector_pairing.sql',
+      '219_connector_selectability.sql',
+      // Card 430db0a2 (CC-1, D-S3 E1384): content consent columns & claim fingerprints; no grants mutation.
+      '220_content_consent_records.sql',
+      '221_access_map_authority_epoch.sql',
+      '222_connector_client_state.sql',
+      // ATT-B3 (9b30eb36): knowledge-document Task References + document Project Resources server-side tuples; zero grants rows.
+      '223_knowledge_document_attachments.sql',
+      // Card bfdb4229 (E1202 S1): additive telemetry_session_days tables only; zero grants mutation.
+      '224_telemetry_stats_series.sql',
+      '225_task_list_read_indexes.sql',
+      '226_execution_choices_and_automation_mark.sql',
+      '227_role_profile_unit_inputs.sql',
+      '228_execution_setting_change_requests.sql',
+      '229_role_profile_warrants.sql',
+      // Connector option lifecycle OL-3 (card e8abb985) - reserved slot 230: the Action Center seen mark admits `adjust`.
+      '230_action_seen_adjust_kind.sql',
+      '231_work_metric_rollups.sql',
+      // F7-QUOTA S2 (card 5908f92c) - reserved slot 232 (230-231 held in RESERVED): principal_quota_overrides, warrants.agent_quota, principal.quota.
+      '232_principal_quota_overrides.sql',
+      // My requests S5 (cards aa3f2a58, 86bdd138; E1425) - reserved slot 233: step_up_tokens.manifest_hash only; no grants row.
+      '233_step_up_token_manifest_hash.sql',
+      // Runner identity S1 (card 7ad3f3f0) - reserved slot 234 (233 held in RESERVED): invoker provenance, disclosure, connector.invoker_disclosure.
+      '234_invoker_provenance_and_disclosure.sql',
+      // Connector option lifecycle OL-4 (card e8abb985; D-69, Amendment 1 A1) - reserved slot 235: the closed idempotency
+      // operation set gains connector.drift.remap (CHECKs restated from 203); no grants row.
+      '235_connector_drift_remap_retry.sql',
+      '236_connector_device_names.sql',
+      '237_bulk_archive_batch_id.sql',
+      '238_skill_attached_files.sql',
+      '239_appearance_v2_enterprise.sql',
+      '240_appearance_orb_branding.sql',
+      '241_drop_dead_notification_tables.sql',
+      '242_task_batch_idempotency.sql',
     ]);
     expect(above196.filter((file) => namesGrantsMutation(file, fs.readFileSync(path.join(migrationsDir, file), 'utf8')))).toEqual([]);
   });

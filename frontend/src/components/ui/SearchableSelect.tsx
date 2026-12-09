@@ -13,6 +13,7 @@ import {
   computePopoverGeometry,
   matchesSelectFilter,
   mergeSelectRefs,
+  usePairedFieldLabel,
   type PopoverGeometry,
   type SearchableSelectGroup,
   type SearchableSelectOption,
@@ -76,7 +77,6 @@ export const SearchableSelect = React.forwardRef<HTMLButtonElement, SearchableSe
     const controlId = id ?? generatedId;
     const valueId = useId();
     const srLabelId = useId();
-    const autoLabelId = useId();
     const listboxId = useId();
     const groupIdPrefix = useId();
 
@@ -90,7 +90,6 @@ export const SearchableSelect = React.forwardRef<HTMLButtonElement, SearchableSe
     const [query, setQuery] = useState('');
     const [activeIndex, setActiveIndex] = useState(-1);
     const [geometry, setGeometry] = useState<PopoverGeometry | null>(null);
-    const [pairedLabelInfo, setPairedLabelInfo] = useState<{ id: string; text: string } | null>(null);
 
     const allOptions = useMemo(() => {
       const flat: SearchableSelectOption[] = [...options];
@@ -151,34 +150,7 @@ export const SearchableSelect = React.forwardRef<HTMLButtonElement, SearchableSe
 
     // Pair with an associated <label htmlFor={id}> or wrapping <label> so the
     // trigger exposes BOTH its field label and the current selected option.
-    useLayoutEffect(() => {
-      if (ariaLabel || ariaLabelledBy || typeof document === 'undefined') {
-        setPairedLabelInfo(null);
-        return undefined;
-      }
-      const labels = Array.from(document.querySelectorAll('label'));
-      const external = labels.find((lbl) => lbl.htmlFor === controlId);
-      const wrapping = triggerRef.current?.closest('label') ?? null;
-      const targetLabel = external ?? wrapping;
-      if (!targetLabel) {
-        setPairedLabelInfo(null);
-        return undefined;
-      }
-      let assignedId = false;
-      if (!targetLabel.id) {
-        targetLabel.id = autoLabelId;
-        assignedId = true;
-      }
-      const clone = targetLabel.cloneNode(true) as HTMLElement;
-      clone.querySelectorAll('.form-searchable-select').forEach((node) => node.remove());
-      const text = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
-      setPairedLabelInfo({ id: targetLabel.id, text });
-      return () => {
-        if (assignedId && targetLabel.id === autoLabelId) {
-          targetLabel.removeAttribute('id');
-        }
-      };
-    }, [ariaLabel, ariaLabelledBy, autoLabelId, controlId]);
+    const pairedLabelInfo = usePairedFieldLabel(triggerRef, controlId, Boolean(ariaLabel || ariaLabelledBy));
 
     useEffect(() => {
       if (disabled && open) {

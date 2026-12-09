@@ -1,0 +1,274 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:4273cff0-1248-5593-9628-9b31694dea65",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "bom-ref": "pkg:generic/relayhall-connector-windows-x64@1.0.0-beta.255",
+      "name": "relayhall-connector-windows-x64",
+      "version": "1.0.0-beta.255",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-archive",
+          "value": "python-3.13.12-embed-amd64.zip"
+        },
+        {
+          "name": "relayhall:runtime-archive-sha256",
+          "value": "76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/bzip2@1.0.8?arch=amd64&os=windows",
+      "name": "bzip2",
+      "version": "1.0.8",
+      "purl": "pkg:generic/bzip2@1.0.8?arch=amd64&os=windows",
+      "licenses": [
+        {
+          "license": {
+            "id": "bzip2-1.0.6"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-bundle",
+          "value": "windows-x64"
+        },
+        {
+          "name": "relayhall:bundled-files",
+          "value": "_bz2.pyd"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/cpython@3.13.12?arch=amd64&os=windows",
+      "name": "cpython",
+      "version": "3.13.12",
+      "purl": "pkg:generic/cpython@3.13.12?arch=amd64&os=windows",
+      "licenses": [
+        {
+          "license": {
+            "id": "PSF-2.0"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-bundle",
+          "value": "windows-x64"
+        },
+        {
+          "name": "relayhall:bundled-files",
+          "value": "python.exe,pythonw.exe,python313.dll,python3.dll,python313.zip"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/expat@2.6.4?arch=amd64&os=windows",
+      "name": "expat",
+      "version": "2.6.4",
+      "purl": "pkg:generic/expat@2.6.4?arch=amd64&os=windows",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-bundle",
+          "value": "windows-x64"
+        },
+        {
+          "name": "relayhall:bundled-files",
+          "value": "pyexpat.pyd"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/libffi@3.4.6?arch=amd64&os=windows",
+      "name": "libffi",
+      "version": "3.4.6",
+      "purl": "pkg:generic/libffi@3.4.6?arch=amd64&os=windows",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-bundle",
+          "value": "windows-x64"
+        },
+        {
+          "name": "relayhall:bundled-files",
+          "value": "libffi-8.dll,_ctypes.pyd"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/mpdecimal@4.0.0?arch=amd64&os=windows",
+      "name": "mpdecimal",
+      "version": "4.0.0",
+      "purl": "pkg:generic/mpdecimal@4.0.0?arch=amd64&os=windows",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-2-Clause"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-bundle",
+          "value": "windows-x64"
+        },
+        {
+          "name": "relayhall:bundled-files",
+          "value": "_decimal.pyd"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/openssl@3.0.18?arch=amd64&os=windows",
+      "name": "openssl",
+      "version": "3.0.18",
+      "purl": "pkg:generic/openssl@3.0.18?arch=amd64&os=windows",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-bundle",
+          "value": "windows-x64"
+        },
+        {
+          "name": "relayhall:bundled-files",
+          "value": "libcrypto-3.dll,libssl-3.dll,_ssl.pyd,_hashlib.pyd"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/sqlite@3.50.4?arch=amd64&os=windows",
+      "name": "sqlite",
+      "version": "3.50.4",
+      "purl": "pkg:generic/sqlite@3.50.4?arch=amd64&os=windows",
+      "licenses": [
+        {
+          "license": {
+            "id": "blessing"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-bundle",
+          "value": "windows-x64"
+        },
+        {
+          "name": "relayhall:bundled-files",
+          "value": "sqlite3.dll,_sqlite3.pyd"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/microsoft-vcruntime140@14.42?arch=amd64&os=windows",
+      "name": "vcruntime140",
+      "version": "14.42",
+      "purl": "pkg:generic/microsoft-vcruntime140@14.42?arch=amd64&os=windows",
+      "licenses": [
+        {
+          "license": {
+            "id": "LicenseRef-Microsoft-VCRuntime-Redist"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-bundle",
+          "value": "windows-x64"
+        },
+        {
+          "name": "relayhall:bundled-files",
+          "value": "vcruntime140.dll,vcruntime140_1.dll"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/xz@5.6.3?arch=amd64&os=windows",
+      "name": "xz-lzma",
+      "version": "5.6.3",
+      "purl": "pkg:generic/xz@5.6.3?arch=amd64&os=windows",
+      "licenses": [
+        {
+          "license": {
+            "id": "0BSD"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-bundle",
+          "value": "windows-x64"
+        },
+        {
+          "name": "relayhall:bundled-files",
+          "value": "_lzma.pyd"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/zlib@1.3.1?arch=amd64&os=windows",
+      "name": "zlib",
+      "version": "1.3.1",
+      "purl": "pkg:generic/zlib@1.3.1?arch=amd64&os=windows",
+      "licenses": [
+        {
+          "license": {
+            "id": "Zlib"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-bundle",
+          "value": "windows-x64"
+        },
+        {
+          "name": "relayhall:bundled-files",
+          "value": "python313.dll"
+        }
+      ]
+    }
+  ]
+}

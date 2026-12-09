@@ -59,13 +59,13 @@ import { draftVisibilitySql, type SkillViewer } from './SkillManager';
 /** The type filter's values, one per Timeline label. */
 export const TIMELINE_TYPES = [
   'task', 'status', 'update', 'stuck', 'review', 'report', 'phase', 'project', 'skill',
-  'skill-version', 'approval', 'hold', 'access',
+  'skill-version', 'approval', 'hold', 'service', 'access',
 ] as const;
 export type TimelineType = (typeof TIMELINE_TYPES)[number];
 
 /** The feed names each feed-backed type shows: the whitelist, and nothing else. */
 export const TIMELINE_FEED_NAMES: Readonly<Record<Exclude<TimelineType, 'skill-version' | 'approval' | 'hold'>, readonly string[]>> = {
-  task: ['task.created', 'task.archived'],
+  task: ['task.created', 'task.archived', 'task.unarchived'],
   status: ['task.updated'],
   update: ['task.updated'],
   stuck: ['task.stuck'],
@@ -74,12 +74,13 @@ export const TIMELINE_FEED_NAMES: Readonly<Record<Exclude<TimelineType, 'skill-v
   phase: ['phase.created', 'phase.updated'],
   project: ['project.updated'],
   skill: ['skill.created', 'skill.updated'],
+  service: ['service.invoker_disclosure_changed', 'service.client_updated'],
   access: ['task.acl_changed', 'report.acl_changed', 'phase.acl_changed', 'project.acl_changed', 'skill.acl_changed'],
 };
 
 /** The plain-words label of each type (design section 4.1). */
 export const TIMELINE_LABELS: Readonly<Record<TimelineType, string>> = {
-  task: 'Task created or archived',
+  task: 'Task created, archived, or unarchived',
   status: 'Status moved',
   update: 'Task updated',
   stuck: 'Stuck',
@@ -91,6 +92,7 @@ export const TIMELINE_LABELS: Readonly<Record<TimelineType, string>> = {
   'skill-version': 'Skill version decided',
   approval: 'Approval',
   hold: 'Connector hold',
+  service: 'Connector disclosure',
   access: 'Access changed',
 };
 
@@ -216,6 +218,7 @@ export interface TimelineQuery {
   scope: 'all' | 'mine';
   /** E453: a text search over the titles and labels the caller may see; null when not searching. */
   q: string | null;
+  batch?: string | null;
   before: TimelineCursor | null;
   limit: number;
 }
@@ -229,6 +232,21 @@ export interface TimelineItem {
   project: { id: string; name: string | null } | null;
   actor: { handle: string | null };
   detail: Record<string, unknown>;
+  batch?: {
+    batchId: string;
+    eventName: string;
+    count: number;
+    items: TimelineBatchMember[];
+  } | null;
+}
+
+export interface TimelineBatchMember {
+  id: string;
+  title: string | null;
+  status: string | null;
+  archiveDisposition: string | null;
+  projectId: string | null;
+  at: string;
 }
 
 export interface TimelinePage {
@@ -303,15 +321,21 @@ function wantedTypes(query: Pick<TimelineQuery, 'types' | 'acl'>): Set<TimelineT
   return new Set(base);
 }
 
+interface TimelineFeedGroup { key: string; row: any; batchId: string | null; eventName: string; tailCursor: string; members: any[] }
+
 export class TimelineService {
+  private readonly feedGroupsByRow = new WeakMap<object, TimelineFeedGroup>();
   constructor(private readonly pool: Pool = defaultPool) {}
 
   /**
    * The feed arm's statement. Exported shape (sql + params) so the EXPLAIN
    * tests read the very statement a page runs.
    */
-  buildFeedQuery(viewer: TimelineViewer, query: TimelineQuery, options: { before: string | null; limit: number }):
-    { sql: string; params: unknown[] } | null {
+  buildFeedQuery(
+    viewer: TimelineViewer,
+    query: TimelineQuery,
+    options: { before: string | null; limit: number; batchIds?: readonly string[]; minCursorExclusive?: string },
+  ): { sql: string; params: unknown[] } | null {
     const types = wantedTypes(query);
     const names = new Set<string>();
     for (const type of types) {
@@ -329,6 +353,11 @@ export class TimelineService {
         : `(fe.name <> 'task.updated' OR NOT ${STATUS_MOVE})`);
     }
     if (options.before !== null) clauses.push(`fe.cursor < ${p.add(options.before)}::bigint`);
+    if (options.minCursorExclusive) clauses.push(`fe.cursor >= ${p.add(options.minCursorExclusive)}::bigint`);
+    if (query.batch) clauses.push(`fe.bulk_batch_id = ${p.add(query.batch)}::uuid`);
+    if (options.batchIds && options.batchIds.length > 0) {
+      clauses.push(`fe.bulk_batch_id = ANY(${p.add([...options.batchIds])}::uuid[])`);
+    }
     if (query.project) clauses.push(`fe.project_id = ${p.add(query.project)}::uuid`);
     if (query.phase) {
       const phase = p.add(query.phase);
@@ -380,6 +409,7 @@ export class TimelineService {
       if (viewer.ceilings.phases) titled.push(`SELECT 'phase'::text, q_phase.id FROM phases q_phase WHERE ${ilike('q_phase.name', pattern)}`);
       if (viewer.ceilings.projects) titled.push(`SELECT 'project'::text, q_project.id FROM projects q_project WHERE ${ilike('q_project.name', pattern)}`);
       if (viewer.ceilings.skills) titled.push(`SELECT 'skill'::text, q_skill.id FROM skills q_skill WHERE ${ilike('q_skill.name', pattern)}`);
+      titled.push(`SELECT 'service'::text, q_svc.id FROM services q_svc WHERE ${ilike('COALESCE(q_svc.name, q_svc.slug)', pattern)}`);
       clauses.push(`(${feedLabelSql(timelineLabelMatches(query.q))}
              OR (fe.object_type, fe.object_id) IN (${titled.join(' UNION ALL ')}))`);
     }
@@ -415,12 +445,16 @@ export class TimelineService {
                WHERE ${skill.id} = fe.object_id AND ${narrowing}
                  AND (s.current_published_version_id IS NOT NULL OR ${draftVisibilitySql(viewer.skillViewer, account, false)})))`);
     }
+    // D-61: Connector invoker-disclosure change notices reach only the Connector's owning human Account.
+    arms.push(`(fe.object_type = 'service' AND fe.owner_principal_id = ${me}::uuid
+               AND EXISTS (SELECT 1 FROM principals me_p WHERE me_p.id = ${me}::uuid AND me_p.parent_principal_id IS NULL))`);
     clauses.push(`(${arms.join('\n            OR ')})`);
 
     const limit = p.add(options.limit);
     const sql = `${SUBTREE_CTE(me)}
       SELECT fe.cursor::text AS cursor, fe.name, fe.object_type, fe.object_id::text AS object_id,
              ${utcText('fe.occurred_at')} AS at, fe.project_id::text AS project_id, fe.payload,
+             fe.bulk_batch_id::text AS bulk_batch_id,
              COALESCE(fe.actor_handle, actor_principal.handle) AS actor_handle
         FROM feed_events fe
         LEFT JOIN principals actor_principal ON actor_principal.id = fe.actor_principal_id
@@ -430,9 +464,9 @@ export class TimelineService {
     return { sql, params: p.values };
   }
 
-  /** The approval arm's statement (login sessions only), windowed or keyset-capped. */
+  /** Window bounds shared by all non-feed timeline arms; limit is mandatory so last-page scans stay bounded. */
   buildApprovalQuery(viewer: TimelineViewer, query: TimelineQuery,
-    window: { before: string | null; floor: string | null; key: [string, string] | null; limit: number | null }):
+    window: { before: string | null; floor: string | null; key: [string, string] | null; limit: number }):
     { sql: string; params: unknown[] } | null {
     if (!viewer.isSession || !wantedTypes(query).has('approval')) return null;
     const p = new Params();
@@ -476,7 +510,7 @@ export class TimelineService {
     }
     const task = viewer.taskScope;
     const titleScope = p.scope(task);
-    const limit = window.limit === null ? '' : `LIMIT ${p.add(window.limit)}`;
+    const limit = `LIMIT ${p.add(window.limit)}`;
     const sql = `${SUBTREE_CTE(me)}
       SELECT ae.id::text AS id, ${utcText('ae.occurred_at')} AS at, ae.action,
              a.id::text AS approval_id, a.kind AS approval_kind, a.status AS approval_status,
@@ -497,7 +531,7 @@ export class TimelineService {
 
   /** The skill-version arm's statement (`skills:read`), windowed or keyset-capped. */
   buildSkillVersionQuery(viewer: TimelineViewer, query: TimelineQuery,
-    window: { before: string | null; floor: string | null; key: [string, string] | null; limit: number | null }):
+    window: { before: string | null; floor: string | null; key: [string, string] | null; limit: number }):
     { sql: string; params: unknown[] } | null {
     // Skills carry no project, so a project or phase filter leaves this arm out (R2-N3).
     if (!viewer.ceilings.skills || !wantedTypes(query).has('skill-version') || query.project || query.phase) return null;
@@ -530,7 +564,7 @@ export class TimelineService {
     if (query.q && !timelineLabelMatches(query.q).has('skill-version')) {
       clauses.push(ilike('s.name', p.add(timelineSearchPattern(query.q))));
     }
-    const limit = window.limit === null ? '' : `LIMIT ${p.add(window.limit)}`;
+    const limit = `LIMIT ${p.add(window.limit)}`;
     const sql = `${SUBTREE_CTE(me)}
       SELECT e.id::text AS id, ${utcText('e.created_at')} AS at, e.status, prev.status AS previous_status,
              s.id::text AS skill_id, s.name AS skill_name, sv.version, version_actor.handle AS actor_handle
@@ -556,7 +590,7 @@ export class TimelineService {
    * holds carry no project, so a project or phase filter leaves it out.
    */
   buildUsageHoldQuery(viewer: TimelineViewer, query: TimelineQuery,
-    window: { before: string | null; floor: string | null; key: [string, string] | null; limit: number | null }):
+    window: { before: string | null; floor: string | null; key: [string, string] | null; limit: number }):
     { sql: string; params: unknown[] } | null {
     if (!wantedTypes(query).has('hold') || query.project || query.phase) return null;
     const p = new Params();
@@ -583,7 +617,7 @@ export class TimelineService {
       const pattern = p.add(timelineSearchPattern(query.q));
       clauses.push(`(${ilike('connector_principal.handle', pattern)} OR ${ilike('ue.reason_code', pattern)})`);
     }
-    const limit = window.limit === null ? '' : `LIMIT ${p.add(window.limit)}`;
+    const limit = `LIMIT ${p.add(window.limit)}`;
     const sql = `SELECT ue.id::text AS id, ${utcText('ue.occurred_at')} AS at, ue.event, ue.reason_code,
              ue.hold_id::text AS hold_id, ue.connector_id::text AS connector_id,
              connector_principal.handle AS connector_handle, hold_actor.handle AS actor_handle
@@ -629,12 +663,108 @@ export class TimelineService {
       built ? (await db.query(built.sql, built.params)).rows : [];
 
     // The feed arm. In capped mode it already returned nothing once, and its
-    // keyset has not moved, so it is not asked again.
-    const feedRows = token?.capped ? [] : await run(this.buildFeedQuery(viewer, query, {
-      before: token?.feedBefore ?? null, limit: limit + 1,
-    }));
-    const feedPage = feedRows.slice(0, limit);
-    const feedHasMore = feedRows.length > limit;
+    // keyset has not moved, so it is not asked again. Rows sharing a non-null
+    // bulk_batch_id + event name fold into one grouped batch entry AFTER the
+    // authorized WHERE scope filters rows (never leaking hidden batch totals).
+    type FeedGroup = TimelineFeedGroup;
+    const feedGroups: FeedGroup[] = [];
+    if (!token?.capped) {
+      const seenGroups = new Map<string, FeedGroup>();
+      const priorCheckedBatches = new Set<string>();
+      const alreadyEmittedBatches = new Set<string>();
+      let chunkBefore: string | null = token?.feedBefore ?? null;
+      const chunkLimit = query.batch ? Math.max(limit, 200) + 1 : limit + 1;
+      for (let round = 0; round < 5 && feedGroups.length < limit + 1; round += 1) {
+        const chunk = await run(this.buildFeedQuery(viewer, query, {
+          before: chunkBefore,
+          limit: chunkLimit,
+        }));
+        if (chunk.length === 0) break;
+        const feedBeforeCursor = token?.feedBefore ?? null;
+        if (feedBeforeCursor) {
+          const toCheck = [...new Set(
+            chunk
+              .map((r: any) => (r.bulk_batch_id ? String(r.bulk_batch_id) : null))
+              .filter((b: unknown): b is string => typeof b === 'string' && b.length > 0 && !priorCheckedBatches.has(b)),
+          )];
+          for (const b of toCheck) priorCheckedBatches.add(b);
+          if (toCheck.length > 0) {
+            const earlier = await run(this.buildFeedQuery(viewer, query, {
+              before: null,
+              minCursorExclusive: feedBeforeCursor,
+              batchIds: toCheck,
+              limit: toCheck.length * 4,
+            }));
+            for (const row of earlier) {
+              if (row.bulk_batch_id) alreadyEmittedBatches.add(`${row.bulk_batch_id}:${row.name}`);
+            }
+          }
+        }
+        for (const row of chunk) {
+          const batchId = row.bulk_batch_id ? String(row.bulk_batch_id) : null;
+          const key = batchId ? `${batchId}:${row.name}` : `single:${row.cursor}`;
+          if (batchId && alreadyEmittedBatches.has(key)) continue;
+          const existing = seenGroups.get(key);
+          if (existing) {
+            if (BigInt(String(row.cursor)) < BigInt(existing.tailCursor)) {
+              existing.tailCursor = String(row.cursor);
+            }
+            existing.members.push(row);
+          } else {
+            const created: FeedGroup = {
+              key,
+              row,
+              batchId,
+              eventName: String(row.name),
+              tailCursor: String(row.cursor),
+              members: [row],
+            };
+            seenGroups.set(key, created);
+            feedGroups.push(created);
+            if (feedGroups.length >= limit + 1) break;
+          }
+        }
+        if (chunk.length < chunkLimit) break;
+        chunkBefore = String(chunk[chunk.length - 1].cursor);
+      }
+    }
+    const feedPageGroups = feedGroups.slice(0, limit);
+    const feedHasMore = feedGroups.length > limit;
+    const selectedBatchIds = [...new Set(
+      feedPageGroups.map((g) => g.batchId).filter((b): b is string => Boolean(b)),
+    )];
+    if (selectedBatchIds.length > 0) {
+      const hydrated = await run(this.buildFeedQuery(viewer, query, {
+        before: null,
+        batchIds: selectedBatchIds,
+        limit: Math.min(selectedBatchIds.length * 200, 1000),
+      }));
+      const byGroup = new Map<string, any[]>();
+      for (const row of hydrated) {
+        const b = row.bulk_batch_id ? String(row.bulk_batch_id) : null;
+        if (!b) continue;
+        const gKey = `${b}:${row.name}`;
+        const list = byGroup.get(gKey) ?? [];
+        list.push(row);
+        byGroup.set(gKey, list);
+      }
+      for (const group of feedPageGroups) {
+        if (!group.batchId) continue;
+        const members = byGroup.get(group.key);
+        if (members && members.length > 0) {
+          group.members = members;
+          for (const m of members) {
+            if (BigInt(String(m.cursor)) < BigInt(group.tailCursor)) {
+              group.tailCursor = String(m.cursor);
+            }
+          }
+        }
+      }
+    }
+    const feedPage = feedPageGroups.map((g) => {
+      this.feedGroupsByRow.set(g.row, g);
+      return g.row;
+    });
 
     let approvalRows: any[];
     let skillRows: any[];
@@ -679,7 +809,7 @@ export class TimelineService {
       const usageCut = usage.length > limit;
       const nextUsage = carry(usageRows, usageCut, usageFloor);
       next = feedHasMore || approvalsCut || skillCut || usageCut ? {
-        feedBefore: String(feedPage[feedPage.length - 1].cursor),
+        feedBefore: feedPageGroups[feedPageGroups.length - 1].tailCursor,
         approvalsBefore: nextApprovals.before, skillBefore: nextSkills.before,
         approvalsKey: nextApprovals.key, skillKey: nextSkills.key,
         usageBefore: nextUsage.before, usageKey: nextUsage.key,
@@ -746,21 +876,49 @@ export class TimelineService {
   /** Rows to items, sorted by (at DESC, source, id DESC) for display. Titles
    * are read only for objects the arms already admitted; a project's name only
    * where the caller reads that project. */
-  private async describe(db: TimelineDb, viewer: TimelineViewer, feed: any[], approvals: any[], skills: any[]): Promise<TimelineItem[]> {
-    const ids = (type: string) => [...new Set(feed.filter((row) => row.object_type === type).map((row) => String(row.object_id)))];
-    const titles = new Map<string, { title: string | null; handover?: boolean }>();
+  private async describe(
+    db: TimelineDb,
+    viewer: TimelineViewer,
+    feed: any[],
+    approvals: any[],
+    skills: any[],
+  ): Promise<TimelineItem[]> {
+    const feedGroups = feed.map((row) => this.feedGroupsByRow.get(row) ?? {
+      key: `single:${row.cursor}`,
+      row,
+      batchId: null,
+      eventName: String(row.name),
+      tailCursor: String(row.cursor),
+      members: [row],
+    });
+    const allFeedRows = feedGroups.flatMap((group) => group.members);
+    const ids = (type: string) => [...new Set(allFeedRows.filter((row) => row.object_type === type).map((row) => String(row.object_id)))];
+    const titles = new Map<string, {
+      title: string | null;
+      handover?: boolean;
+      status?: string | null;
+      archiveDisposition?: string | null;
+      projectId?: string | null;
+    }>();
     const read = async (type: string, sql: string) => {
       const wanted = ids(type);
       if (wanted.length === 0) return;
       for (const row of (await db.query(sql, [wanted])).rows) {
-        titles.set(`${type}:${row.id}`, { title: row.title ?? null, ...(row.handover !== undefined ? { handover: row.handover } : {}) });
+        titles.set(`${type}:${row.id}`, {
+          title: row.title ?? null,
+          ...(row.handover !== undefined ? { handover: row.handover } : {}),
+          ...(row.status !== undefined ? { status: row.status ?? null } : {}),
+          ...(row.archive_disposition !== undefined ? { archiveDisposition: row.archive_disposition ?? null } : {}),
+          ...(row.project_id !== undefined ? { projectId: row.project_id ? String(row.project_id) : null } : {}),
+        });
       }
     };
-    await read('task', 'SELECT id::text AS id, title FROM tasks WHERE id = ANY($1::uuid[])');
+    await read('task', 'SELECT id::text AS id, title, status, archive_disposition, project_id::text AS project_id FROM tasks WHERE id = ANY($1::uuid[])');
     await read('report', 'SELECT id::text AS id, title, (handover IS NOT NULL) AS handover FROM reports WHERE id = ANY($1::uuid[])');
     await read('phase', 'SELECT id::text AS id, name AS title FROM phases WHERE id = ANY($1::uuid[])');
     await read('project', 'SELECT id::text AS id, name AS title FROM projects WHERE id = ANY($1::uuid[])');
     await read('skill', 'SELECT id::text AS id, name AS title FROM skills WHERE id = ANY($1::uuid[])');
+    await read('service', 'SELECT id::text AS id, COALESCE(name, slug) AS title FROM services WHERE id = ANY($1::uuid[])');
 
     const projectIds = [...new Set([...feed, ...approvals].map((row) => row.project_id).filter(Boolean).map(String))];
     const projectNames = new Map<string, string>();
@@ -779,7 +937,8 @@ export class TimelineService {
       ? { id: String(id), name: projectNames.get(String(id)) ?? null } : null);
 
     const items: Array<TimelineItem & { source: string; sortId: string }> = [];
-    for (const row of feed) {
+    for (const group of feedGroups) {
+      const row = group.row;
       const kind = feedKind(row);
       const known = titles.get(`${row.object_type}:${row.object_id}`);
       const payload = (row.payload ?? {}) as Record<string, unknown>;
@@ -789,12 +948,49 @@ export class TimelineService {
       if (payload.stream && typeof payload.stream === 'object') detail.stream = payload.stream;
       if (kind === 'stuck' && payload.reason) detail.reason = payload.reason;
       if (row.object_type === 'report') detail.handover = known?.handover === true;
+      if (kind === 'service') {
+        if (typeof payload.door === 'string') detail.door = payload.door;
+        if (Array.isArray(payload.widens)) detail.widens = payload.widens;
+        if (Array.isArray(payload.narrows)) detail.narrows = payload.narrows;
+        if (payload.before && typeof payload.before === 'object') detail.before = payload.before;
+        if (payload.after && typeof payload.after === 'object') detail.after = payload.after;
+        if (typeof payload.installedVersion === 'string') detail.installedVersion = payload.installedVersion;
+        if (typeof payload.previousVersion === 'string') detail.previousVersion = payload.previousVersion;
+        if (typeof payload.headDescriptorVersion === 'number') detail.headDescriptorVersion = payload.headDescriptorVersion;
+        if (typeof payload.headDescriptorPublishedAt === 'string') detail.headDescriptorPublishedAt = payload.headDescriptorPublishedAt;
+      }
+      let batch: TimelineItem['batch'] = undefined;
+      if (group.batchId) {
+        const batchItems: TimelineBatchMember[] = group.members.map((member) => {
+          const meta = titles.get(`${member.object_type}:${member.object_id}`);
+          return {
+            id: String(member.object_id),
+            title: meta?.title ?? null,
+            status: meta?.status ?? null,
+            archiveDisposition: meta?.archiveDisposition ?? null,
+            projectId: meta?.projectId ?? (member.project_id ? String(member.project_id) : null),
+            at: String(member.at),
+          };
+        });
+        detail.batchId = group.batchId;
+        detail.count = batchItems.length;
+        detail.cursor = String(row.cursor);
+        batch = {
+          batchId: group.batchId,
+          eventName: group.eventName,
+          count: batchItems.length,
+          items: batchItems,
+        };
+      }
       items.push({
-        key: `feed:${row.cursor}`, at: String(row.at), kind, label: TIMELINE_LABELS[kind],
+        key: group.batchId ? `batch:${group.batchId}:${group.eventName}` : `feed:${row.cursor}`,
+        at: String(row.at), kind, label: TIMELINE_LABELS[kind],
         object: { type: String(row.object_type), id: String(row.object_id), title: known?.title ?? null },
         project: projectOf(row.project_id),
         actor: { handle: row.actor_handle ?? null },
-        detail, source: 'feed', sortId: String(row.cursor).padStart(20, '0'),
+        detail,
+        ...(batch ? { batch } : {}),
+        source: 'feed', sortId: String(row.cursor).padStart(20, '0'),
       });
     }
     for (const row of approvals) {
@@ -889,7 +1085,7 @@ function mergeUsageHoldItems(items: TimelineItem[], rows: any[]): void {
 function feedKind(row: any): TimelineType {
   const name = String(row.name);
   if (name.endsWith('.acl_changed')) return 'access';
-  if (name === 'task.created' || name === 'task.archived') return 'task';
+  if (name === 'task.created' || name === 'task.archived' || name === 'task.unarchived') return 'task';
   if (name === 'task.stuck') return 'stuck';
   if (name === 'task.review_requested') return 'review';
   if (name === 'task.updated') {
@@ -899,6 +1095,7 @@ function feedKind(row: any): TimelineType {
   if (name.startsWith('report.')) return 'report';
   if (name.startsWith('phase.')) return 'phase';
   if (name.startsWith('project.')) return 'project';
+  if (name.startsWith('service.')) return 'service';
   return 'skill';
 }
 

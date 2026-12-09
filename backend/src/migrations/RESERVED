@@ -140,3 +140,39 @@
 204 claude-stepup-grace-batch-0ea090b2-20261122 0ea090b2
 205 claude-adm-s3-access-split-94e78d19-20261123 94e78d19
 206 claude-reports-amendment-a4ee4a62-20261124 a4ee4a62
+207 claude-f9-tool-registry-s1-20261127 e624356a
+208 claude-bulk-change-requests-s1-20261127 3a30a8b2
+209 claude-decision-wake-s1-20261127
+210 claude-telemetry-rollup-v11-20261128
+211 claude-rc-train-207-209-20261128
+212 claude-tools-page
+213 claude-rc-ui-polish-appearance-20261128
+214 claude-rc-trm-v14-20261128 f069a303
+215 claude-rc-f8-gateway-v11-20261128 86508d90
+216 claude-rc-rc1-20261128
+217 claude-v50-bridge-rollups-20261130 38dc2510
+218 ag-lc-l3-ee386fd2-20261202 ee386fd2
+219 ag-sd-c1-048b4cca-20261202 048b4cca
+220 ag-cc-1-430db0a2-20261202 430db0a2
+221 ag-am2-2-bdf6b61f-20261202 bdf6b61f
+222 ag-lc-l5-94840bad-20261202 94840bad
+223 att-b3-knowledge-document-attachments-20261202 9b30eb36
+224 e1202-s1-stats-bfdb4229-20261202 bfdb4229
+225 ag-task-list-read-index-optb-0a0c9ef6-20261202 0a0c9ef6
+226 ag-exec-v38-x3-automation-mark-20261204
+227 ag-exec-v38-x4-role-units-inputs-20261204
+228 ag-exec-v38-x5-execution-setting-change-requests-20261204
+229 ag-exec-v38-rb3-role-profile-warrants-20261204
+230 ol3-action-seen-adjust-kind e8abb985
+231 stats-v2-s3-rollups-529a9c61-20261205 529a9c61
+232 claude-f7quota-s2-overrides-5908f92c-20261205 5908f92c
+233 claude-my-requests-s5-aa3f2a58-20261206 86bdd138
+234 claude-runner-identity-s1-7ad3f3f0-20261206 7ad3f3f0
+235 claude-ol4-bulk-remap-e8abb985-20261206 e8abb985
+236 ag-device-names-44-20261207
+237 ag-archive-history-54-20261207
+238 ag-e1514-skill-files-20261208 423a35d2
+239 ag-e1534-enterprise-appearance-20261208 56a1a803
+240 ag-e1534-orb-branding-20261209 56a1a803
+241 ag-e1546-drop-dead-notif-tables-2085231-20261209
+242 ag-e1546-m2-batch-idempotency-20261209

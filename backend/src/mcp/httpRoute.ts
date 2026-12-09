@@ -41,7 +41,7 @@
  * `mcp/provenance`. Mounting it the ordinary way would have classified every
  * MCP call as REST and made the §7.5 pin meaningless.
  */
-import { Router, type Request, type Response } from 'express';
+import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
 
 import { buildMcpServer } from './server';
@@ -51,6 +51,7 @@ import { MCP_TRANSPORT_STAMP, mcpChallengeFor, MCP_ROUTE_PATH } from './provenan
 import { GatewayError, gatewayClearanceRefusedBody } from '../services/gateway/GatewaySecurity';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { ingressTransportMiddleware } from '../utils/auditTransportContext';
+import { jsonBodyOptions } from '../utils/jsonBodyTypes';
 
 /** The mounted path, and the transport class it declares in `transportMap`.
  * Defined in `mcp/provenance` (see the note there) and re-exported here, which
@@ -73,7 +74,88 @@ function allowedHosts(): string[] {
     .split(',').map((value) => value.trim()).filter(Boolean);
 }
 
+export const MCP_DOCUMENT_UPLOAD_TOOL_NAME = 'relayhall_knowledge_document_upload';
+export const MCP_DOCUMENT_UPLOAD_MAX_DECODED_BYTES = 4 * 1024 * 1024;
+export const MCP_DOCUMENT_UPLOAD_JSON_LIMIT_BYTES = 6 * 1024 * 1024;
+
+function parseMcpJsonIfNeeded(req: Request, res: Response, next: NextFunction): void {
+  const alreadyParsed = Boolean((req as { _body?: boolean })._body)
+    || (typeof req.body === 'object' && req.body !== null && Object.keys(req.body as object).length > 0);
+  if (req.method !== 'POST' || alreadyParsed) {
+    next();
+    return;
+  }
+  const parser = express.json({
+    type: jsonBodyOptions.type,
+    limit: MCP_DOCUMENT_UPLOAD_JSON_LIMIT_BYTES,
+    verify: (rawReq, _rawRes, buf) => {
+      (rawReq as { _mcpRawBodyBytes?: number })._mcpRawBodyBytes = buf.byteLength;
+    },
+  });
+  parser(req, res, (err?: unknown) => {
+    if (err) {
+      const status = typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : 400;
+      if (status === 413) {
+        res.status(413).json({
+          error: 'Payload Too Large',
+          code: 'PAYLOAD_TOO_LARGE',
+          message: 'MCP request exceeds the 6 MiB upload envelope.',
+        });
+        return;
+      }
+      res.status(status).json({ error: 'Bad Request', code: 'INVALID_JSON', message: 'Malformed JSON body.' });
+      return;
+    }
+    next();
+  });
+}
+
+function enforceMcpPerToolBodyCap(req: Request, res: Response, next: NextFunction): void {
+  if (req.method !== 'POST' || req.body === undefined) {
+    next();
+    return;
+  }
+  const rawBytes = (req as { _mcpRawBodyBytes?: number })._mcpRawBodyBytes;
+  const headerBytes = Number(req.headers['content-length']);
+  const bodyBytes = typeof rawBytes === 'number'
+    ? rawBytes
+    : Number.isFinite(headerBytes) && headerBytes > 0
+      ? headerBytes
+      : Buffer.byteLength(JSON.stringify(req.body), 'utf8');
+  if (bodyBytes <= jsonBodyOptions.limit) {
+    next();
+    return;
+  }
+  const body = req.body as Record<string, unknown> | null;
+  const params = body && typeof body === 'object' && !Array.isArray(body)
+    ? (body.params as Record<string, unknown> | undefined)
+    : undefined;
+  const isUploadToolCall = body !== null
+    && typeof body === 'object'
+    && !Array.isArray(body)
+    && body.method === 'tools/call'
+    && params !== undefined
+    && typeof params === 'object'
+    && !Array.isArray(params)
+    && params.name === MCP_DOCUMENT_UPLOAD_TOOL_NAME;
+  if (!isUploadToolCall) {
+    res.status(413).json({
+      error: 'Payload Too Large',
+      code: 'PAYLOAD_TOO_LARGE',
+      message: 'MCP JSON request exceeds the 1 MiB limit; only relayhall_knowledge_document_upload may use the extended 6 MiB upload envelope.',
+    });
+    return;
+  }
+  next();
+}
+
 const router = Router();
+// Parse up to 6 MiB only on /mcp and enforce the 1 MiB cap for every tool other
+// than relayhall_knowledge_document_upload (ATT-B11, §10 / §16).
+router.use(parseMcpJsonIfNeeded);
+router.use(enforceMcpPerToolBodyCap);
 // CLI step-up §8: everything the /mcp endpoint itself writes to the audit
 // ledger reads transport `mcp` (MCP provenance), overriding the REST
 // ingress's outer `api`.

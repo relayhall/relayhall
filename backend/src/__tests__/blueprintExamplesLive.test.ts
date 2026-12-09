@@ -82,7 +82,7 @@ afterAll(async()=>{if(server)await new Promise<void>(resolve=>server.close(()=>r
 jest.setTimeout(90000);
 async function parameters(name:string){
  if(name==='project-design'){
-  const id=(await pool.query("INSERT INTO projects(name,status,visibility) VALUES('Example existing project','active','private') RETURNING id")).rows[0].id;
+  const id=(await pool.query("INSERT INTO projects(name,status,visibility,owner_principal_id,default_verifier_principal_id) VALUES('Example existing project','active','private',$1,$2) RETURNING id",[author.id,principals.verifier_principal.id])).rows[0].id;
   return {target:{mode:'existing-project',project:id},parameterValues:{design_name:'Portable design',owning_project:id,author_principal:principals.author_principal.handle,verifier_principal:principals.verifier_principal.handle,ratifier_principal:principals.ratifier_principal.handle,governing_documents:'Reviewed governing record',review_rounds_cap:4}};
  }
  if(name==='governed-deployment')return {target:{mode:'new-project'},parameterValues:{change_name:'Portable change',target_environment:'staging',repository:'example repository',approver:principals.approver.handle,deployer:principals.deployer.handle,rollback_window_hours:24}};

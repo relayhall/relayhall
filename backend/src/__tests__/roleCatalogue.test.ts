@@ -109,7 +109,7 @@ describe('the ceiling is derived, never restated', () => {
     const reads = BELOW_ROOT.filter((scope) => scope.endsWith(':read'));
     expect(scopesForRole('viewer')).toEqual(reads);
     expect(entry('viewer').mayReach).toBe(`Every read scope (${reads.length} of the ${BELOW_ROOT.length} scopes below root).`);
-    expect(entry('operator').mayReach).toBe(`Every read, use, write, invoke and admin scope (all ${BELOW_ROOT.length} scopes below root).`);
+    expect(entry('operator').mayReach).toBe(`Every read, use, write, invoke, admin, verify and shepherd scope (all ${BELOW_ROOT.length} scopes below root).`);
     expect(entry('user').neverReaches).toBe('Root, so no owner-plane route and no admin scope.');
   });
 

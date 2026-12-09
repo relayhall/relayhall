@@ -343,6 +343,22 @@ describe('sanitisation (no script execution, no javascript: links)', () => {
     render('<a href="https://example.com">warm the knowledge instance</a>');
     expect(dom(sanitizeRenderedHtml('<a href="/tasks/1" class="link">t</a>')).querySelector('a')?.getAttribute('class')).toBe('link');
   });
+
+  test('V-23: drops form, action, non-checkbox controls, dialog, and style attributes', () => {
+    const hostile = [
+      '<form action="https://evil.example/post"><input type="password"><select><option>x</option></select>',
+      '<textarea>s</textarea><button type="submit">Go</button></form>',
+      '<dialog open style="position:fixed">Modal</dialog>',
+      '<a href="https://example.com" action="https://evil.example" formaction="https://evil.example" style="color:red">ok</a>',
+    ].join('');
+    const host = render(hostile);
+    assertInert(host);
+    expect(host.querySelector('form, button, select, textarea, dialog, input:not([type="checkbox"])')).toBeNull();
+    const link = host.querySelector('a');
+    expect(link?.getAttribute('action')).toBeNull();
+    expect(link?.getAttribute('formaction')).toBeNull();
+    expect(link?.getAttribute('style')).toBeNull();
+  });
 });
 
 /**
@@ -423,5 +439,79 @@ describe('link browsing: the wikilink rewrite (S2)', () => {
     expect([...plain.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual([null, null]);
     expect(plain.textContent).toContain('[[roadmap|the plan]]');
     expect(plain.querySelector('[data-kn-link]')).toBeNull();
+  });
+
+  test('renders sha256:<hex> document links as resolve buttons and strips invalid button markup', () => {
+    const hex = 'aB'.repeat(32);
+    const rendered = renderKnowledgeMarkdown(
+      `[Download PDF](sha256:${hex}) <button type="button" onclick="alert(1)" data-kn-doc-sha="nothex">bad</button> <button type="submit" data-kn-doc-sha="${'c'.repeat(64)}">bad2</button>`,
+      null,
+    );
+    const host = dom(rendered.html);
+    const buttons = [...host.querySelectorAll('button')];
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].textContent).toBe('Download PDF');
+    expect(buttons[0].getAttribute('type')).toBe('button');
+    expect(buttons[0].getAttribute('class')).toBe('kn-doc-sha-link');
+    expect(buttons[0].getAttribute('data-kn-doc-sha')).toBe(hex.toLowerCase());
+    expect(buttons[0].hasAttribute('onclick')).toBe(false);
+  });
+
+  test('E1539: rb:link/* governed note links resolve through wikilinks, strip id| prefix, unescape E1471 #3 brackets, handle fragments, and keep DOMPurify XSS/zero-leakage guarantees', () => {
+    const ID_WG = '0123456789abcdef0123456789abcdef';
+    const ID_ESC = 'abcdef0123456789abcdef0123456789';
+    const ID_FRAG = '11112222333344445555666677778888';
+    const ID_MISS = '99998888777766665555444433332222';
+    const H_WG = '/knowledge/read?s=s1&h=kh.wg';
+    const H_ESC = '/knowledge/read?s=s1&h=kh.esc';
+    const H_FRAG = '/knowledge/read?s=s1&h=kh.frag';
+    const rbMap = new Map<string, string>([
+      ['20260710T205230--c4c4f3c1|Aga Persistent WireGuard Access Implementation', H_WG],
+      ['20260710T205500--d4d4e4e4|Aga [WireGuard] Setup', H_ESC],
+      ['Plain Note', H_FRAG],
+    ]);
+    const rbLinks = { hrefFor: (raw: string) => rbMap.get(raw) ?? null };
+
+    const md = [
+      `See [20260710T205230--c4c4f3c1|Aga Persistent WireGuard Access Implementation](rb:link/${ID_WG}),`,
+      `[20260710T205500--d4d4e4e4|Aga \\[WireGuard\\] Setup](rb:link/${ID_ESC}),`,
+      `[Plain Note](rb:link/${ID_FRAG}#Part%20two),`,
+      `[20260710T205900--f1f1f1f1|Missing Secret Note](rb:link/${ID_MISS}),`,
+      `[20260710T205901--f2f2f2f2|<b>XSS</b><img src=x onerror=alert(1)>](rb:link/${ID_MISS}),`,
+      `[Bad](javascript:alert(1)) and <a href="rb:link/${ID_WG}" data-kn-link="">forged-rb</a>.`,
+    ].join('\n');
+
+    const res = renderKnowledgeMarkdown(md, null, { wikilinks: rbLinks });
+    const host = dom(res.html);
+
+    expect([...host.querySelectorAll('a')].map((a) => [
+      a.textContent,
+      a.getAttribute('href'),
+      a.hasAttribute('data-kn-link'),
+      a.className,
+    ])).toEqual([
+      ['Aga Persistent WireGuard Access Implementation', H_WG, true, 'kn-wikilink'],
+      ['Aga [WireGuard] Setup', H_ESC, true, 'kn-wikilink'],
+      ['Plain Note', `${H_FRAG}#kn-h-part-two`, true, 'kn-wikilink'],
+      ['forged-rb', null, false, ''],
+    ]);
+
+    expect([...host.querySelectorAll('.kn-wikilink-unavailable')].map((s) => [s.tagName, s.textContent, s.getAttribute('title')])).toEqual([
+      ['SPAN', 'Missing Secret Note', 'Not available to you, or not found'],
+      ['SPAN', '<b>XSS</b><img src=x onerror=alert(1)>', 'Not available to you, or not found'],
+    ]);
+    expect(res.unresolvedLinks).toBe(2);
+    expect(host.querySelector('b, img')).toBeNull();
+    expect(host.querySelector('[href^="javascript"]')).toBeNull();
+
+    // Without wikilinks (side panel): strips id| prefix cleanly into grey span with unresolvedLinks === 0 and zero reader links
+    const side = renderKnowledgeMarkdown(`[20260710T205230--c4c4f3c1|Aga Persistent WireGuard Access Implementation](rb:link/${ID_WG})`, null);
+    const sideHost = dom(side.html);
+    expect(side.unresolvedLinks).toBe(0);
+    expect(sideHost.querySelectorAll('a')).toHaveLength(0);
+    const unavailable = sideHost.querySelector('.kn-link-unavailable')!;
+    expect(unavailable.tagName).toBe('SPAN');
+    expect(unavailable.className).toBe('kn-link-unavailable');
+    expect(unavailable.textContent).toBe('Aga Persistent WireGuard Access Implementation');
   });
 });

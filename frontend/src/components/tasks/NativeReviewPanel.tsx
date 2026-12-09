@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { authenticatedFetch } from '../../utils/auth';
+import { useVisibleRefetchInterval } from '../../utils/visibilityPolling';
 import { Button } from '../Button';
 import type { ReviewHistoryEntry } from '../../types/task';
 
@@ -23,7 +24,9 @@ export function nativeSessionPath(session:NativeReview['session']):string|null {
   return '/sessions?'+new URLSearchParams({sessionRef:session.sessionRef,connectorId:session.connectorId,sourceProduct:session.sourceProduct}).toString();
 }
 export function useNativeReviews(taskId:string) {
-  return useQuery({queryKey:['native-reviews',taskId],queryFn:async()=> (await read(`/tasks/${taskId}/native-reviews`)).result as NativeReview[],refetchInterval:15000});
+  // Paused while the tab is hidden (see `visibilityPolling`).
+  const refetchInterval=useVisibleRefetchInterval(15000);
+  return useQuery({queryKey:['native-reviews',taskId],queryFn:async()=>(await read(`/tasks/${taskId}/native-reviews`)).result as NativeReview[],refetchInterval,refetchIntervalInBackground:false});
 }
 
 export function latestTaskReviewDecision(legacy:ReviewHistoryEntry[]|undefined, native:NativeReview[]|undefined):string {

@@ -85,14 +85,14 @@ def main():
                 raise AssertionError(label + ': structured assertion result missing')
             data = json.loads(report.read_text())
             assertions = [a for suite in data.get('testResults', []) for a in suite.get('assertionResults', [])]
-            if len(assertions) != 90 or data.get('numTotalTestSuites') != 2 or any(a['status'] not in ['passed', 'failed'] for a in assertions):
+            if len(assertions) != 98 or data.get('numTotalTestSuites') != 2 or any(a['status'] not in ['passed', 'failed'] for a in assertions):
                 raise AssertionError(label + ': test inventory drift, skipped assertion or compile/import failure')
             return run.returncode, assertions
 
         def green(label):
             code, assertions = invoke(label)
             if code or any(a['status'] != 'passed' for a in assertions):
-                raise AssertionError(label + ': all90 assertions must pass')
+                raise AssertionError(label + ': all98 assertions must pass')
             return assertions
 
         baseline = green('baseline')
@@ -122,7 +122,7 @@ def main():
         (out / 'source-readback.json').write_text(json.dumps({'changed': changed}, indent=2) + '\n')
         if changed:
             raise AssertionError('Live source drift invalidates copied proof')
-    result = {'baseline': 90, 'restored': 90, 'acceptedControls': 3, 'liveSourceUnchanged': True, 'copyRemoved': not copied.exists()}
+    result = {'baseline': 98, 'restored': 98, 'acceptedControls': 3, 'liveSourceUnchanged': True, 'copyRemoved': not copied.exists()}
     (out / 'summary.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result))
 

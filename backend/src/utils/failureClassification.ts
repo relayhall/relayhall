@@ -83,6 +83,11 @@ export type FailureCode = (typeof FAILURE_CODES)[number];
 export const ERROR_CLASS_NAMES = [
   // Owner ruling E462 S4b: verification modes (services/VerificationModes.ts), a RequestFaultError.
   'VerificationModeError',
+  // F9 Tool Registry Slice 1 (E1053): services/ToolRegistryService.ts.
+  'ToolRegistryError',
+  // Runner identity S2 (94da35d1 / 7ad3f3f0): services/InvokerAssertionSigner.ts.
+  'InvokerAssertionError',
+  'DeviceNameError',
   // Platform and driver.
   'Error',
   'TypeError',
@@ -117,15 +122,21 @@ export const ERROR_CLASS_NAMES = [
   'MainAppointmentError',
   // Wave 10 F8: gateway border and platform identity link refusals.
   'GatewayError',
+  'OutboundSsrfError',
   'IdentityLinkError',
   // Card 41e24358: the default Verifier write's own refusals.
   'DefaultVerifierRefusal',
+  // Card be301477 (E1190 S3): the Verifier role profile Connector refusal, a
+  // RequestFaultError subclass whose status, code and message are constants
+  // in VerifierProfileConnector and whose field is a fixed vocabulary.
+  'VerifierProfileConnectorMismatchError',
   // Card 80892045 (P2-D): the current-authority preview's refusals, a
   // RequestFaultError subclass whose status, code and message are literals in
   // AuthorityPreviewService; it never carries a driver's text or a secret.
   'AuthorityPreviewError',
   // Card 1e56dbef (AZ-A12 build 6): the Access Explorer read model's refusals.
   'AccessExplorerError',
+  'ConnectorClientDistributionError',
   'DelegationEvaluatorError',
   'MetricsCollectorDenied',
   // Card 27322abb (owner ruling 60307311 §1.1): the first-run act's refusals.
@@ -140,6 +151,7 @@ export const ERROR_CLASS_NAMES = [
   // utils/cliHandoffActs and utils/jcs; none ever quotes a caller value, a
   // token, a code or a verifier.
   'CliHandoffError',
+  'ConnectorPairingError',
   'HandoffActError',
   'CanonicalJsonError',
   'AppearanceValidationError',
@@ -196,6 +208,11 @@ export const ERROR_CLASS_NAMES = [
   'InvalidRequestFault',
   'NotFoundFault',
   'PreferencesValidationError',
+  'ConnectorNotSelectableError',
+  'ConnectorSelectionInvalidError',
+  // Card e8abb985 OL-2: 409 ROLE_NEEDS_ADJUSTMENT; its message is a fixed literal and
+  // its details carry descriptor labels only for a reader of the Connector.
+  'RoleNeedsAdjustmentError',
   'ProfileValidationError',
   'ReportHandoverValidationError',
   'ReportReferenceLookupError',
@@ -218,6 +235,12 @@ export const ERROR_CLASS_NAMES = [
   // a fixed sentence and the database cause only as `cause`; the input refusal
   // carries a core-authored code and sentence about the caller's own input.
   'KnowledgeWriteAuditError',
+  // Stats v2 S3 (card 529a9c61): the work-metric backfill refusal (code only, no data).
+  'WorkMetricBackfillRefused',
+  // Stats v2 S4 (card 529a9c61): GET /stats/work and /stats/compare fixed-code refusals.
+  'WorkInvalidParameterError',
+  'WorkRollupsNotReadyError',
+  'WorkStatsRowBoundExceededError',
   'KnowledgeWriteInputRefusal',
   // Card 549cc51f: the shared-area writer list's refusals. Status, code, field
   // and message are developer-authored literals in KnowledgeSharedWriterService;
@@ -228,6 +251,7 @@ export const ERROR_CLASS_NAMES = [
   // KnowledgeSourceRegistration (or the descriptor and outbound-policy
   // refusals it re-raises); it never carries a credential or a key.
   'KnowledgeSourceRegistrationError',
+  'KnowledgeDigestionError',
   // Repository map RM-1 (E538): the knowledge repository record's refusals.
   // Status, code, field and message are developer-authored literals in
   // KnowledgeRepositoryService; it never carries a credential value or a URL.
@@ -260,6 +284,8 @@ export const ERROR_CLASS_NAMES = [
   // count, a limit or a time is the only value one may name, never a reason
   // text, a credential or a label.
   'ConnectorHoldError',
+  // F7-QUOTA S2 (card 5908f92c): the limits and overrides refusals.
+  'QuotaOverrideError',
   // RH-KW1 candidate C — the coverage builder. It is raised only when a
   // CALLER of the builder tried to encode a state §7.5's partition forbids
   // (two outcomes for one source, a modifier on a source that did not answer,
@@ -320,6 +346,10 @@ export const ERROR_CLASS_NAMES = [
   'TelemetryPepperError',
   'TelemetryPolicyError',
   'TelemetryQuarantineInputError',
+  // E1202 S1 (card bfdb4229): closed parameter/readiness/bound refusals.
+  'TelemetryInvalidSeriesParameterError',
+  'TelemetryRollupsNotReadyError',
+  'TelemetrySeriesRowBoundExceededError',
   // RH-TW1b (card dac2ca71) - an OTLP body the receiver cannot read. Carries a
   // stable `code` and a fixed sentence of the decoder's own; never a payload byte.
   'OtlpDecodeError',
@@ -339,6 +369,21 @@ export const ERROR_CLASS_NAMES = [
   // hints; never a driver string or secret.
   'ConnectorObjectCapError',
   'AccessMapError',
+  // E1083 Bulk Change Requests worker/apply refusals (developer-authored literals only).
+  'BulkDeciderHaltedError',
+  'BulkItemDriftedError',
+  'BulkItemFailedError',
+  // CC-2 Consent acts (card 82ac79c4): sealed content fingerprint / stale-view refusals.
+  'ContentChangedSinceViewError',
+  'ConsentFingerprintsRequiredError',
+  'TaskContentUnconfirmedError',
+  'TaskTextLockedWhileClaimedError',
+  // ATT-B3 (9b30eb36): linker knowledge-document read-check refusal (status 404, closed prose).
+  'DocumentLinkForbiddenError',
+  // Execution Options v3.8 X4 (§6.3 / E1403): marked Automation Connector or minted Agent unit/input change requires approval.
+  'AgentUnitInputApprovalRequiredError',
+  // E1514 (card 423a35d2): Skill attached-file validation refusals (literal messages only).
+  'SkillFileError',
   // Answers that are not class names.
   'UNKNOWN',
   'NonError',

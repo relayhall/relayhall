@@ -591,26 +591,27 @@ async function main() {
   const verifierActor = {
     principalId: verifier.id, handle: verifier.handle, role: "qa" as const,
     authorization: { principalId: verifier.id, handle: verifier.handle, role: "qa",
-      scopes: ["tasks:read", "tasks:write"], authenticated: true, delegation: null },
+      scopes: ["tasks:read", "tasks:write", "tasks:verify"], authenticated: true, delegation: null },
   };
-  // Terminal first — which reaps the links but keeps the warrant pointer.
-  await taskManagerDB.updateTask(task10, { status: "review" } as any, verifierActor as any);
+  // Terminal first — an independent mover enters review, then verifier completes (E1113 Cond 4).
+  await taskManagerDB.updateTask(task10, { status: "review" } as any, assignerRoot as any);
   await taskManagerDB.updateTask(task10, { status: "completed" } as any, verifierActor as any);
   const afterTerminal = await pool.query("SELECT execution_warrant_id FROM tasks WHERE id = $1", [task10]);
   out.s10_terminalKeepsTheWarrantPointer = afterTerminal.rows[0].execution_warrant_id === deadWarrant;
 
   // POSITIVE CONTROL: reopening while the warrant is STILL LIVE re-attaches
   // rather than unassigning — so section 10 can tell "dead warrant" from
-  // "any reopen at all".
-  await taskManagerDB.updateTask(task10, { status: "in-progress" } as any, verifierActor as any);
+  // "any reopen at all". (SD-C2b clears prior Connector namings on status-only
+  // reopen unless executionServiceId is re-confirmed on reopen.)
+  await taskManagerDB.updateTask(task10, { status: "in-progress", executionServiceId: ten.serviceId, executionDescriptorVersion: 1, executionProfile: { serviceId: ten.serviceId, descriptorVersion: 1, options: {} } } as any, verifierActor as any);
   const liveReopen = await pool.query("SELECT execution_service_id FROM tasks WHERE id = $1", [task10]);
   out.control10_reopenWithLiveWarrantKeepsAssignment = liveReopen.rows[0].execution_service_id !== null;
 
   // Now kill the warrant behind its back and reopen again.
-  await taskManagerDB.updateTask(task10, { status: "review" } as any, verifierActor as any);
+  await taskManagerDB.updateTask(task10, { status: "review" } as any, assignerRoot as any);
   await taskManagerDB.updateTask(task10, { status: "completed" } as any, verifierActor as any);
   await pool.query("UPDATE warrants SET status = 'revoked', revoked_at = NOW() WHERE id = $1", [deadWarrant]);
-  await taskManagerDB.updateTask(task10, { status: "in-progress" } as any, verifierActor as any);
+  await taskManagerDB.updateTask(task10, { status: "in-progress", executionServiceId: ten.serviceId, executionDescriptorVersion: 1, executionProfile: { serviceId: ten.serviceId, descriptorVersion: 1, options: {} } } as any, verifierActor as any);
   const deadReopen = await pool.query(
     "SELECT execution_service_id, execution_warrant_id FROM tasks WHERE id = $1", [task10]);
   out.s10_reopenWithDeadWarrantReturnsUnassigned =
@@ -1017,7 +1018,8 @@ async function main() {
   out.s14_roleArmIsTheRatifiedText = predicateSource.split("const roleGrantSql =").length === 2
     && roleArmEnd > roleArmStart && predicateSource.slice(roleArmStart, roleArmEnd) === ratifiedRoleArm;
   const seamFlag = "excludeVehicleRole: true";
-  out.s14_predicateMentionsOnlyTheRoleArm = predicateSource.split(seamFlag).length === 2
+  // Card 311229fd added the assumed-membership branch alongside the direct call in authorityCore.
+  out.s14_predicateMentionsOnlyTheRoleArm = predicateSource.split(seamFlag).length === 3
     && predicateSource.split(ratifiedRoleArm).length === 2
     && !/vehicle/i.test(predicateSource.split(seamFlag).join("").split(ratifiedRoleArm).join(""));
   out.s14_scopeMapMentionsNoVehicle = !/vehicle/i.test(scopeMapSource);

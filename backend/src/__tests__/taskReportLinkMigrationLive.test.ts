@@ -74,6 +74,8 @@ const hex64 = () => crypto.randomBytes(32).toString('hex');
 /** The columns task_references had at 190 (the fixed public list 191 keeps readers on). */
 const COLUMNS_190 = ['id', 'task_id', 'kind', 'target_id', 'target_uri', 'label', 'metadata', 'created_by_principal_id', 'original_task_link_id', 'created_at'];
 const UNLINK_COLUMNS = ['unlinked_at', 'unlinked_by_principal_id', 'unlink_basis', 'unlink_reason'];
+/** Columns added by later migrations (223_knowledge_document_attachments) that stay untouched across 190 <-> 191 replay. */
+const POST_191_COLUMNS = new Set(['document_source_id', 'document_descriptor_version', 'document_compartment_id', 'document_ref']);
 
 type Client = { query: (text: string, params?: unknown[]) => Promise<any>; release: () => void };
 const MIGRATION_192_FILE = '192_task_report_link_idempotency.sql';
@@ -86,7 +88,8 @@ afterAll(async () => { await pool.end(); });
 async function columns(client: Client): Promise<string[]> {
   return (await client.query(
     `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'task_references' ORDER BY ordinal_position`)).rows
-    .map((row: any) => row.column_name);
+    .map((row: any) => String(row.column_name))
+    .filter((name: string) => !POST_191_COLUMNS.has(name));
 }
 async function violation(client: Client, text: string, params: unknown[] = []): Promise<string | null> {
   await client.query('SAVEPOINT probe');

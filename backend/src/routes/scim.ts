@@ -48,8 +48,11 @@ import {
 import {
   SCIM_GROUP_SCHEMA,
   SCIM_GROUP_MAPPED_ATTRIBUTES,
+  excludesMembers,
+  parseGroupFilter,
   scimGroupProvisioningService,
   scimGroupResource,
+  type ScimGroupFilter,
 } from '../services/identity/ScimGroupProvisioning';
 import {
   SCIM_GROUPS_RUNG_AMENDMENT,
@@ -546,15 +549,28 @@ router.get('/v2/Groups', async (req: Request, res: Response): Promise<void> => {
     // The same two floors the User listing takes, for the same reason:
     // `startIndex` is 1-based and `count` is non-negative, because `count=0`
     // is the ordinary reconciliation request.
+    //
+    // The filter is parsed like the User listing's: two enumerated `eq` forms,
+    // everything else `400 invalidFilter`. A filter this handler did not read
+    // used to answer EVERY Group, and a client looking a group up by name
+    // then PATCHed the first resource it got back (recipe gap G2).
+    let filter: ScimGroupFilter | undefined;
+    if (req.query.filter !== undefined) {
+      if (typeof req.query.filter !== 'string') {
+        throw new ScimError(400, 'invalidFilter', 'filter must be a single expression');
+      }
+      filter = parseGroupFilter(req.query.filter);
+    }
     const startIndex = readBoundedInteger(req.query.startIndex, 1, 'startIndex', 1);
     const count = Math.min(readBoundedInteger(req.query.count, DEFAULT_PAGE_COUNT, 'count', 0), MAX_PAGE_COUNT);
-    const page = await scimGroupProvisioningService.list(provider, { startIndex, count });
+    const excludeMembers = excludesMembers(req.query.excludedAttributes);
+    const page = await scimGroupProvisioningService.list(provider, { startIndex, count, filter });
     sendScim(res, 200, {
       schemas: [SCIM_LIST_RESPONSE_SCHEMA],
       totalResults: page.totalResults,
       itemsPerPage: page.resources.length,
       startIndex,
-      Resources: page.resources.map(scimGroupResource),
+      Resources: page.resources.map((record) => scimGroupResource(record, { excludeMembers })),
     });
   } catch (error) {
     sendScimError(res, error, 'list groups');
@@ -571,7 +587,7 @@ router.get('/v2/Groups/:id', async (req: Request, res: Response): Promise<void> 
       // boundary, in the same words the User rung uses.
       throw new ScimError(404, null, 'no such Group');
     }
-    sendScim(res, 200, scimGroupResource(record));
+    sendScim(res, 200, scimGroupResource(record, { excludeMembers: excludesMembers(req.query.excludedAttributes) }));
   } catch (error) {
     sendScimError(res, error, 'get group');
   }

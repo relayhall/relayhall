@@ -96,6 +96,9 @@ const INSERT_GROUP = `
 async function main() {
   const db = new Client({ connectionString: process.env.RELAYHALL_TEST_DB_URL });
   await db.connect();
+  // Refresh planner statistics on the shared CI database before running the compiled
+  // verdict queries, avoiding stale pg_statistic plans against the 5 s production cap.
+  await db.query('ANALYZE');
   const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-access-explorer-drill-'));
@@ -202,11 +205,21 @@ async function main() {
     // The root Explorer's verdict for a caller: the object hop's holder row, else its parent's principal hop.
     const stated = async (caller, object) => {
       const hop = await send('GET', `/access-explorer/objects/${object.type}/${object.id}`, root);
-      const holder = (hop.json && hop.json.explorer.holders || []).find((entry) => entry.principalId === caller.id);
+      if (hop.status !== 200 || !hop.json?.explorer) {
+        check(`${caller.label} on ${object.label}: root object hop answers 200`, false,
+          { status: hop.status, json: hop.json });
+        return [];
+      }
+      const holder = (hop.json.explorer.holders || []).find((entry) => entry.principalId === caller.id);
       if (holder) return holder.actions.map((entry) => entry.action);
       if (!caller.parent) return [];
       const parent = await send('GET', `/access-explorer/principals/${caller.parent}?objectType=${object.type}&objectId=${object.id}`, root);
-      const row = (parent.json && parent.json.explorer.children || []).find((entry) => entry.principalId === caller.id);
+      if (parent.status !== 200 || !parent.json?.explorer) {
+        check(`${caller.label} on ${object.label}: root principal hop answers 200`, false,
+          { status: parent.status, json: parent.json });
+        return [];
+      }
+      const row = (parent.json.explorer.children || []).find((entry) => entry.principalId === caller.id);
       return row ? row.actions.map((entry) => entry.action) : [];
     };
     const family = (type) => (type === 'project' ? 'projects' : 'tasks');
@@ -225,7 +238,7 @@ async function main() {
         }
         if (caller.auth.cookie && actions.includes('read')) {
           const own = await send('GET', `/access-explorer/objects/${object.type}/${object.id}`, caller.auth);
-          const mine = own.json && own.json.explorer.holders.find((entry) => entry.principalId === caller.id);
+          const mine = own.json?.explorer?.holders?.find((entry) => entry.principalId === caller.id);
           check(`${caller.label} on ${object.label}: its own object hop states the same verdict`, own.status === 200
             && own.json.explorer.projection === 'self' && own.json.explorer.holders.length === 1 && mine
             && JSON.stringify(mine.actions.map((entry) => entry.action).sort()) === JSON.stringify([...actions].sort()),
@@ -246,13 +259,13 @@ async function main() {
       && JSON.stringify(hidden.json) === JSON.stringify(absent.json), { hidden: hidden.json, absent: absent.json });
 
     const groupHop = await send('GET', `/access-explorer/groups/${G}`, { cookie: accounts.outsider.cookie });
-    const tiers = Object.fromEntries((groupHop.json && groupHop.json.explorer.members || []).map((m) => [m.principalId, m.tier]));
+    const tiers = Object.fromEntries((groupHop.json?.explorer?.members || []).map((m) => [m.principalId, m.tier]));
     check('the Group hop names each member\'s tier', groupHop.status === 200
       && tiers[accounts.member.id] === 'use' && tiers[accounts.manager.id] === 'edit', tiers);
 
     const steward = await send('GET', `/groups/${G}/members/${accounts.member.id}/access`, { cookie: accounts.manager.cookie });
     const plain = await send('GET', `/groups/${G}/members/${accounts.manager.id}/access`, { cookie: accounts.member.cookie });
-    const ownedP = steward.json && steward.json.access.owned.find((entry) => entry.type === 'project' && entry.id === P);
+    const ownedP = steward.json?.access?.owned?.find((entry) => entry.type === 'project' && entry.id === P);
     check('SR-3 answers a live steward\'s session with the member\'s reach through the Group', steward.status === 200
       && steward.json.access.member && steward.json.access.member.tier === 'use' && ownedP
       && JSON.stringify(ownedP.actions.map((entry) => entry.action).sort()) === JSON.stringify(['invoke', 'read', 'use']),
@@ -272,9 +285,9 @@ async function main() {
     const outsiderHop = await send('GET', `/access-explorer/principals/${connectorId}`, { cookie: accounts.outsider.cookie });
     const outsiderText = JSON.stringify(outsiderHop.json);
     check("an outsider's principal hop is the GET /principals record: no bound Task, no Warrant", outsiderHop.status === 200
-      && outsiderHop.json.explorer.projection === 'directory' && outsiderHop.json.explorer.authority === null
-      && JSON.stringify(outsiderHop.json.explorer.principal) === JSON.stringify(listed.get(connectorId))
-      && outsiderHop.json.explorer.children.some((child) => child.id === agentId)
+      && outsiderHop.json?.explorer?.projection === 'directory' && outsiderHop.json?.explorer?.authority === null
+      && JSON.stringify(outsiderHop.json?.explorer?.principal) === JSON.stringify(listed.get(connectorId))
+      && Boolean(outsiderHop.json?.explorer?.children?.some((child) => child.id === agentId))
       && !outsiderText.includes(TA) && !outsiderText.includes('boundTaskId') && !outsiderText.includes('mintedUnderWarrantId'),
     outsiderHop.json);
 

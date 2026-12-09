@@ -11,8 +11,10 @@
  * See docs/observability.md.
  */
 import { Router, Request, Response } from 'express';
+import { pollReadCache } from '../middleware/pollCache';
 import type { Pool } from 'pg';
-import { pool as defaultPool } from '../db/connection';
+import { pool as mainPool, telemetryReadPool } from '../db/connection';
+const defaultPool: Pool = telemetryReadPool ?? mainPool;
 import type { CanonicalAdapterHealth, CanonicalAdapterHealthStatus } from '../types/CanonicalSession';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 
@@ -52,6 +54,6 @@ export async function getPipelineHealth(_req: Request, res: Response): Promise<v
   }
 }
 
-router.get('/pipeline-health', getPipelineHealth);
+router.get('/pipeline-health', pollReadCache('sessions-pipeline-health', { groups: ['telemetry'] }), getPipelineHealth);
 
 export default router;

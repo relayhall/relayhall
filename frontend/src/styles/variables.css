@@ -75,10 +75,12 @@
      exists so a Theme on light surfaces can still clear 4.5:1 — a status
      colour is both label ink and affordance fill, and contrast is symmetric,
      so one value has to satisfy both readings. */
+  --green-200: #bbf7d0;
   --green-300: #86efac;
   --green-400: #4ade80;
   --green-500: #22c55e;
   --green-600: #16a34a;
+  --green-700: #15803d;
   --green-800: #166534;
   --green-900: #14532d;
   --amber-300: #fcd34d;
@@ -244,6 +246,7 @@ html:not([data-theme]),
   --bg-elevated: var(--slate-700);
   --bg-glass: var(--overlay-weak);
   --bg-glass-hover: var(--overlay-medium);
+  --bg-chip-neutral: var(--slate-500);
 
   /* Text */
   --text-primary: var(--slate-50);
@@ -283,6 +286,9 @@ html:not([data-theme]),
   --status-success: var(--green-400);
   --status-success-strong: var(--green-500);
   --status-success-soft: rgba(74, 222, 128, 0.15);
+  /* Skipped Subtasks (E1226.5): decided and done, so green, one step lighter
+     than completed and distinct from it; clears 3:1 on every surface. */
+  --status-skipped: var(--green-300);
   --status-warning: var(--amber-400);
   --status-warning-strong: var(--amber-500);
   --status-warning-soft: rgba(251, 191, 36, 0.15);
@@ -341,6 +347,19 @@ html:not([data-theme]),
   --map-hover-outline: var(--cyan-map-950);
   --map-preview-shadow: 0 4px 18px #0008;
   --map-header-shadow: 0 2px 8px rgb(0 0 0 / 12%);
+  /* Categorical series palette for E1202 Stats charts (clear >=3:1 on --bg-surface) */
+  --chart-series-1: var(--teal-400);
+  --chart-series-2: var(--blue-400);
+  --chart-series-3: var(--violet-400);
+  --chart-series-4: var(--amber-400);
+  --chart-series-5: var(--orange-400);
+  --chart-series-6: var(--emerald-300);
+  --chart-series-7: var(--cyan-400);
+  --chart-series-8: var(--red-400);
+  --chart-series-other: var(--slate-200);
+  --chart-series-unstated: var(--slate-300);
+  --chart-series-unknown: var(--slate-100);
+  --chart-error-line: var(--red-400);
 }
 
 [data-theme="relay-light"] {
@@ -362,6 +381,7 @@ html:not([data-theme]),
   --bg-elevated: var(--white);
   --bg-glass: var(--overlay-weak);
   --bg-glass-hover: var(--overlay-medium);
+  --bg-chip-neutral: var(--slate-75);
 
   /* Text */
   --text-primary: var(--slate-900);
@@ -399,6 +419,9 @@ html:not([data-theme]),
   --status-success: var(--green-800);
   --status-success-strong: var(--green-900);
   --status-success-soft: rgba(22, 101, 52, 0.10);
+  /* Skipped Subtasks (E1226.5): decided and done, so green, one step lighter
+     than completed and distinct from it; clears 3:1 on every surface. */
+  --status-skipped: var(--green-700);
   --status-warning: var(--amber-800);
   --status-warning-strong: var(--amber-900);
   --status-warning-soft: rgba(133, 77, 14, 0.10);
@@ -457,6 +480,19 @@ html:not([data-theme]),
   --map-hover-outline: var(--bg-surface);
   --map-preview-shadow: var(--shadow-2);
   --map-header-shadow: var(--shadow-1);
+  /* Categorical series palette for E1202 Stats charts (clear >=3:1 on --bg-surface) */
+  --chart-series-1: var(--teal-700);
+  --chart-series-2: var(--blue-700);
+  --chart-series-3: var(--violet-700);
+  --chart-series-4: var(--amber-800);
+  --chart-series-5: var(--orange-700);
+  --chart-series-6: var(--green-700);
+  --chart-series-7: var(--cyan-700);
+  --chart-series-8: var(--red-700);
+  --chart-series-other: var(--slate-500);
+  --chart-series-unstated: var(--slate-400);
+  --chart-series-unknown: var(--slate-900);
+  --chart-error-line: var(--red-700);
 }
 
 [data-theme="high-contrast"] {
@@ -475,6 +511,7 @@ html:not([data-theme]),
   --bg-elevated: var(--slate-900);
   --bg-glass: var(--overlay-weak);
   --bg-glass-hover: var(--overlay-medium);
+  --bg-chip-neutral: var(--slate-500);
 
   /* Text */
   --text-primary: var(--white);
@@ -512,6 +549,9 @@ html:not([data-theme]),
   --status-success: var(--green-300);
   --status-success-strong: var(--green-400);
   --status-success-soft: rgba(134, 239, 172, 0.20);
+  /* Skipped Subtasks (E1226.5): decided and done, so green, one step lighter
+     than completed and distinct from it; clears 3:1 on every surface. */
+  --status-skipped: var(--green-200);
   --status-warning: var(--amber-300);
   --status-warning-strong: var(--amber-400);
   --status-warning-soft: rgba(252, 211, 77, 0.20);
@@ -567,6 +607,19 @@ html:not([data-theme]),
   --map-hover-outline: var(--black);
   --map-preview-shadow: var(--shadow-2);
   --map-header-shadow: var(--shadow-1);
+  /* Categorical series palette for E1202 Stats charts (clear >=3:1 on --bg-surface) */
+  --chart-series-1: var(--teal-300);
+  --chart-series-2: var(--blue-300);
+  --chart-series-3: var(--violet-300);
+  --chart-series-4: var(--yellow-300);
+  --chart-series-5: var(--orange-300);
+  --chart-series-6: var(--green-300);
+  --chart-series-7: var(--cyan-300);
+  --chart-series-8: var(--red-300);
+  --chart-series-other: var(--slate-200);
+  --chart-series-unstated: var(--slate-300);
+  --chart-series-unknown: var(--white);
+  --chart-error-line: var(--red-300);
 }
 
 

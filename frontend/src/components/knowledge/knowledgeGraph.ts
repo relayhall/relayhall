@@ -19,6 +19,7 @@ import {
   type KnowledgeSource,
 } from './knowledgeModel';
 import { KEY_RETIRED_TEXT, PAGE_REFUSED_TEXT } from './knowledgeRead';
+import { cleanKnowledgeTitle, unwrapKnowledgeSentinels } from './knowledgeSentinels';
 import type { NeighbourhoodNode, NeighbourhoodNote, NeighbourhoodReference } from './knowledgeNotes';
 import { computeGalaxyOverviewLayout } from './knowledgeGraphLayout';
 import type { GraphLayoutInput, GraphLayoutNodePosition } from './knowledgeGraphWorkerProtocol';
@@ -85,25 +86,12 @@ export function knowledgeGraphHref(sourceId: string, handle: string): string {
 }
 
 /**
- * Decodes literal `\uXXXX` escape sequences in source-returned titles/labels
- * (e.g. `\u2014` -> `—`) into printable Unicode characters (`>= 0x20`,
- * excluding surrogates `0xD800..0xDFFF` and control range `0x7F..0x9F`).
- * Malformed or non-printable sequences are left untouched.
+ * Unwraps any backend/source untrusted-data sentinels (`BEGIN_UNTRUSTED_*` /
+ * `END_UNTRUSTED_*`, including truncated prefixes) and decodes literal `\uXXXX`
+ * escape sequences in source-returned titles/labels for human web UI display.
  */
 export function unescapeGraphDisplayTitle(raw: string): string {
-  if (!raw || !raw.includes('\\u')) return raw;
-  return raw.replace(/\\u([0-9a-fA-F]{4})/g, (match, hex: string) => {
-    const code = Number.parseInt(hex, 16);
-    if (
-      !Number.isFinite(code) ||
-      code < 0x20 ||
-      (code >= 0x7f && code <= 0x9f) ||
-      (code >= 0xd800 && code <= 0xdfff)
-    ) {
-      return match;
-    }
-    return String.fromCharCode(code);
-  });
+  return cleanKnowledgeTitle(raw);
 }
 
 /**
@@ -931,6 +919,64 @@ export function buildPairwiseEdgeBatches(
   return batches;
 }
 
+/**
+ * Chunks an arbitrary list of loaded cluster notes (and discovered connected hubs)
+ * into pairwise `POST /knowledge-contents/edges` batches (<= 25 handles per call)
+ * with no 25-note or 150-note truncation, prioritizing MOC hubs first.
+ */
+export function buildClusterEdgeBatches(
+  candidates: readonly { id: string; handle: string; visualKind?: GraphNodeVisualKind }[],
+): Array<{ handles: string[]; handleToId: Map<string, string> }> {
+  const ordered = [...candidates].sort((a, b) => {
+    const aRank = a.visualKind === 'moc' ? 0 : a.visualKind === 'decision' ? 1 : 2;
+    const bRank = b.visualKind === 'moc' ? 0 : b.visualKind === 'decision' ? 1 : 2;
+    return aRank - bRank;
+  });
+
+  const seenIds = new Set<string>();
+  const seenHandles = new Set<string>();
+  const unique: Array<{ id: string; handle: string }> = [];
+  for (const item of ordered) {
+    if (!item.handle || seenIds.has(item.id) || seenHandles.has(item.handle)) continue;
+    seenIds.add(item.id);
+    seenHandles.add(item.handle);
+    unique.push({ id: item.id, handle: item.handle });
+  }
+  if (unique.length < 2) return [];
+
+  const makeBatch = (slice: readonly { id: string; handle: string }[]) => {
+    const handles: string[] = [];
+    const handleToId = new Map<string, string>();
+    for (const entry of slice) {
+      if (!handleToId.has(entry.handle)) {
+        handles.push(entry.handle);
+        handleToId.set(entry.handle, entry.id);
+      }
+      if (handles.length >= GRAPH_EDGES_BATCH_MAX) break;
+    }
+    return { handles, handleToId };
+  };
+
+  if (unique.length <= GRAPH_EDGES_BATCH_MAX) {
+    return [makeBatch(unique)];
+  }
+
+  const groups: Array<Array<{ id: string; handle: string }>> = [];
+  for (let i = 0; i < unique.length; i += GRAPH_PAIRWISE_GROUP_SIZE) {
+    groups.push(unique.slice(i, i + GRAPH_PAIRWISE_GROUP_SIZE));
+  }
+  const batches: Array<{ handles: string[]; handleToId: Map<string, string> }> = [];
+  for (let i = 0; i < groups.length; i += 1) {
+    for (let j = i + 1; j < groups.length; j += 1) {
+      const batch = makeBatch([...groups[i], ...groups[j]]);
+      if (batch.handles.length >= 2) {
+        batches.push(batch);
+      }
+    }
+  }
+  return batches;
+}
+
 /** Bounded-concurrency runner (4 at a time for pairwise edges checks, §3.7). */
 export async function runBoundedConcurrency<T>(
   items: readonly T[],
@@ -1033,6 +1079,10 @@ export const GRAPH_OVERVIEW_COUNT_MAX = 1_000_000;
 export const GRAPH_OVERVIEW_NOTES_PAGE = 24;
 export const GRAPH_OVERVIEW_GROUPS = ['compartment', 'category', 'moc'] as const;
 export type OverviewGroupKind = (typeof GRAPH_OVERVIEW_GROUPS)[number];
+export const GRAPH_CLUSTER_ORDERS = ['count_desc', 'label_asc'] as const;
+export type ClusterOrderKind = (typeof GRAPH_CLUSTER_ORDERS)[number];
+export const GRAPH_CLUSTER_KINDS = ['all', 'project', 'group', 'repository', 'personal', 'shared'] as const;
+export type ClusterKindFilter = (typeof GRAPH_CLUSTER_KINDS)[number];
 
 /** Exact Amendment v2 §3.1 & CHECK-v2 Note 2 pre-G6a inline fallback copy. */
 export const GRAPH_PRE_G6A_BANNER_TEXT =
@@ -1053,6 +1103,8 @@ export interface OverviewClusterItem {
   noteCount?: number;
   documentCount?: number;
   mocCount?: number;
+  compartmentKind?: string;
+  lastUpdatedAt?: string;
 }
 
 export interface OverviewClusterEdge {
@@ -1075,6 +1127,8 @@ export interface GraphOverviewPage {
   sourceId: string;
   clusters: OverviewClusterItem[];
   truncatedClusters: boolean;
+  totalClusters?: number;
+  clusterAfter?: string;
   orphanCount?: number;
   clusterEdges?: OverviewClusterEdge[];
   notes: OverviewNoteItem[];
@@ -1130,6 +1184,8 @@ function parseOverviewCluster(raw: unknown): OverviewClusterItem | null {
   if (documentCount === null) return null;
   const mocCount = parseBoundedInt(v.mocCount, 0, GRAPH_OVERVIEW_COUNT_MAX);
   if (mocCount === null) return null;
+  const compartmentKind = typeof v.compartmentKind === 'string' && v.compartmentKind.trim() ? v.compartmentKind : undefined;
+  const lastUpdatedAt = typeof v.lastUpdatedAt === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.lastUpdatedAt) ? v.lastUpdatedAt : undefined;
   return {
     clusterId: v.clusterId,
     kind: v.kind as OverviewGroupKind,
@@ -1139,6 +1195,8 @@ function parseOverviewCluster(raw: unknown): OverviewClusterItem | null {
     ...(noteCount !== undefined ? { noteCount } : {}),
     ...(documentCount !== undefined ? { documentCount } : {}),
     ...(mocCount !== undefined ? { mocCount } : {}),
+    ...(compartmentKind !== undefined ? { compartmentKind } : {}),
+    ...(lastUpdatedAt !== undefined ? { lastUpdatedAt } : {}),
   };
 }
 
@@ -1158,6 +1216,7 @@ function parseOverviewNote(raw: unknown): OverviewNoteItem | null {
   ) {
     return null;
   }
+  const cleanSnippet = typeof v.snippet === 'string' ? unwrapKnowledgeSentinels(v.snippet) : '';
   return {
     handle: v.handle,
     ...(typeof v.noteId === 'string' && v.noteId ? { noteId: v.noteId } : {}),
@@ -1168,7 +1227,7 @@ function parseOverviewNote(raw: unknown): OverviewNoteItem | null {
       id: comp.id,
       ...(typeof comp.label === 'string' ? { label: comp.label } : {}),
     },
-    ...(typeof v.snippet === 'string' && v.snippet ? { snippet: v.snippet } : {}),
+    ...(cleanSnippet ? { snippet: cleanSnippet } : {}),
   };
 }
 
@@ -1186,13 +1245,24 @@ export async function loadGraphOverview(input: {
   group: OverviewGroupKind;
   order?: 'title' | 'path';
   after?: string;
+  clustersOnly?: boolean;
+  clusterOrder?: ClusterOrderKind;
+  clusterKind?: ClusterKindFilter;
+  clusterQuery?: string;
+  clusterAfter?: string;
   signal?: AbortSignal;
 }): Promise<GraphOverviewOutcome> {
+  const trimmedQuery = input.clusterQuery?.trim();
   const params = new URLSearchParams({
     sourceId: input.sourceId,
     group: input.group,
     order: input.order ?? 'title',
     ...(input.after ? { after: input.after } : {}),
+    ...(input.clustersOnly ? { clustersOnly: 'true' } : {}),
+    ...(input.clusterOrder ? { clusterOrder: input.clusterOrder } : {}),
+    ...(input.clusterKind && input.group === 'compartment' ? { clusterKind: input.clusterKind } : {}),
+    ...(trimmedQuery ? { clusterQuery: trimmedQuery } : {}),
+    ...(input.clusterAfter ? { clusterAfter: input.clusterAfter } : {}),
   });
   let response: Response;
   try {
@@ -1319,6 +1389,18 @@ export async function loadGraphOverview(input: {
     }
     notes.push(parsed);
   }
+  const totalClusters = parseBoundedInt(body.totalClusters, 0, GRAPH_OVERVIEW_COUNT_MAX);
+  if (totalClusters === null) {
+    return {
+      ok: false,
+      preG6a: false,
+      code: 'source_protocol_error',
+      failure: classifyKnowledgeFailure(502, { code: 'source_protocol_error' }, 'read'),
+    };
+  }
+  const clusterAfter = body.truncatedClusters === true && typeof body.clusterAfter === 'string' && body.clusterAfter
+    ? body.clusterAfter
+    : undefined;
   const retrieval = body.retrieval as { status?: unknown } | undefined;
   return {
     ok: true,
@@ -1326,6 +1408,8 @@ export async function loadGraphOverview(input: {
       sourceId: typeof body.sourceId === 'string' ? body.sourceId : input.sourceId,
       clusters,
       truncatedClusters: body.truncatedClusters === true,
+      ...(totalClusters !== undefined ? { totalClusters } : {}),
+      ...(clusterAfter !== undefined ? { clusterAfter } : {}),
       ...(orphanCount !== undefined ? { orphanCount } : {}),
       ...(clusterEdges !== undefined ? { clusterEdges } : {}),
       notes,
@@ -1682,6 +1766,7 @@ export type GraphLabelPriorityTier =
   | 'hovered'
   | 'selected'
   | 'match'
+  | 'neighbour'
   | 'hub'
   | 'moc'
   | 'highDegree'
@@ -1708,7 +1793,7 @@ export interface GraphLabelAABB {
 
 /**
  * Priority rank matching KV-G8 specification:
- * `hovered/tapped > selected > search match > hubs > MOCs/subnodes > high-degree/task notes > leaf notes`.
+ * `hovered/tapped/focused > selected > search match > selection neighbours > hubs > MOCs/subnodes > high-degree/task notes > leaf notes`.
  */
 export function labelPriorityRank(tier: GraphLabelPriorityTier): number {
   switch (tier) {
@@ -1718,6 +1803,8 @@ export function labelPriorityRank(tier: GraphLabelPriorityTier): number {
       return 60;
     case 'match':
       return 50;
+    case 'neighbour':
+      return 45;
     case 'hub':
       return 40;
     case 'moc':
@@ -1727,6 +1814,31 @@ export function labelPriorityRank(tier: GraphLabelPriorityTier): number {
     case 'leaf':
       return 10;
   }
+}
+
+/**
+ * E1235 label rule for note and reference nodes: titles are hidden by default.
+ * A title is shown only while its node is hovered, touch-tapped or keyboard
+ * focused (`hovered`), selected (`selected`), a search match (`match`), or a
+ * direct neighbour of the selected node (`neighbour`). Returns null when the
+ * label stays hidden. Hub (cluster) labels are not governed by this rule.
+ *
+ * Neighbours of the selection were chosen over a zoom threshold: zooming in on
+ * a dense area brings the overlap back, while the selection's neighbourhood is
+ * bounded, meaningful and still runs through the AABB collision cull.
+ */
+export function resolveGraphNodeLabelTier(state: {
+  hovered?: boolean;
+  focused?: boolean;
+  selected?: boolean;
+  match?: boolean;
+  neighbourOfSelection?: boolean;
+}): GraphLabelPriorityTier | null {
+  if (state.hovered || state.focused) return 'hovered';
+  if (state.selected) return 'selected';
+  if (state.match) return 'match';
+  if (state.neighbourOfSelection) return 'neighbour';
+  return null;
 }
 
 export function computeScreenLabelAABB(
@@ -1767,7 +1879,7 @@ export function aabbOverlaps(a: GraphLabelAABB, b: GraphLabelAABB, margin = 2): 
 /**
  * Deterministically culls overlapping SVG `<text>` labels in screen space
  * strictly following the priority order:
- * `hovered/tapped > selected > search match > hubs > MOCs/subnodes > high-degree/task notes > leaf notes`.
+ * `hovered/tapped/focused > selected > search match > selection neighbours > hubs > MOCs/subnodes > high-degree/task notes > leaf notes`.
  */
 export function cullOverlappingGraphLabels(
   candidates: readonly GraphLabelCandidate[],
@@ -1805,4 +1917,103 @@ export function cullOverlappingGraphLabels(
   }
 
   return { visibleIds, acceptedBoxes, boxesById };
+}
+
+/**
+ * F14 Line 6 (`1fd5de08` / `2085210`): client-side node-kind & edge-layer filters
+ * applied over already reader-scoped graph data (never triggers extra fetches).
+ */
+export type MapNodeKindFilter = Record<GraphNodeVisualKind, boolean> & {
+  reference: boolean;
+};
+
+export interface MapEdgeLayerFilter {
+  outgoing: boolean;
+  backlink: boolean;
+  mutual: boolean;
+  cluster: boolean;
+}
+
+export interface MapLayerFilters {
+  kinds: MapNodeKindFilter;
+  edges: MapEdgeLayerFilter;
+}
+
+export const DEFAULT_MAP_LAYER_FILTERS: MapLayerFilters = {
+  kinds: {
+    moc: true,
+    decision: true,
+    note: true,
+    document: true,
+    reference: true,
+  },
+  edges: {
+    outgoing: true,
+    backlink: true,
+    mutual: true,
+    cluster: true,
+  },
+};
+
+export function createDefaultMapLayerFilters(): MapLayerFilters {
+  return {
+    kinds: { ...DEFAULT_MAP_LAYER_FILTERS.kinds },
+    edges: { ...DEFAULT_MAP_LAYER_FILTERS.edges },
+  };
+}
+
+export function countActiveMapLayerFilters(
+  filters: MapLayerFilters,
+  includeClusterLayer = false,
+): { active: number; total: number } {
+  const kindVals = Object.values(filters.kinds);
+  const edgeVals = includeClusterLayer
+    ? [filters.edges.outgoing, filters.edges.backlink, filters.edges.mutual, filters.edges.cluster]
+    : [filters.edges.outgoing, filters.edges.backlink, filters.edges.mutual];
+  const all = [...kindVals, ...edgeVals];
+  return {
+    active: all.filter(Boolean).length,
+    total: all.length,
+  };
+}
+
+export function isDefaultMapLayerFilters(
+  filters: MapLayerFilters,
+  includeClusterLayer = false,
+): boolean {
+  const { active, total } = countActiveMapLayerFilters(filters, includeClusterLayer);
+  return active === total;
+}
+
+export type DirectedEdgeRole = 'outgoing' | 'backlink' | 'mutual';
+
+/**
+ * Classify a directed graph edge (`fromId -> toId`) relative to `focusNodeId`
+ * (using mutual edges when `reverseExists` is true). When `focusNodeId` is
+ * absent or neither endpoint is focused, outbound direction defaults to `'outgoing'`.
+ */
+export function classifyEdgeDirectionForSelection(
+  edge: { fromId: string; toId: string },
+  focusNodeId: string | null | undefined,
+  hasReverseEdge: boolean,
+): DirectedEdgeRole {
+  if (hasReverseEdge) return 'mutual';
+  if (focusNodeId && edge.toId === focusNodeId && edge.fromId !== focusNodeId) {
+    return 'backlink';
+  }
+  return 'outgoing';
+}
+
+export function edgeMatchesLayerFilter(
+  role: DirectedEdgeRole,
+  edgesFilter: MapEdgeLayerFilter,
+): boolean {
+  switch (role) {
+    case 'mutual':
+      return edgesFilter.mutual;
+    case 'backlink':
+      return edgesFilter.backlink;
+    case 'outgoing':
+      return edgesFilter.outgoing;
+  }
 }

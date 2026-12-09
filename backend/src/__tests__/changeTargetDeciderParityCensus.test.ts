@@ -45,7 +45,7 @@ function loadFamilyModules(): string[] {
 function tierStandings(def: ChangeTargetDefinition): string[] {
   switch (def.decider.tier) {
     case 'root': return ['root'];
-    case 'administrator': return ['root', 'administrator'];
+    case 'administrator': return def.decider.admitsToolManagerGroup ? ['root', 'administrator', 'tool-manager'] : ['root', 'administrator'];
     case 'account': return ['owner'];
     default: {
       const out = ['root', 'administrator', 'owner'];
@@ -112,6 +112,9 @@ const NO_DIRECT_DOOR_ROW: readonly string[] = [
   'knowledge.note_erase',
   // DD-7 (document door section 10): nor a document's; retire is the door's last act on it.
   'knowledge.document_erase',
+  // SD-C1 (migration 219): schema + census registration before SD-C2 builds naming/share routes.
+  'task.connector_selection',
+  'service.selectability_share',
 ];
 
 /** 0 authenticated < 1 a read < 2 any other verb < 3 an admin scope < 4 root. */

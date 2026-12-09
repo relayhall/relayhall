@@ -32,7 +32,32 @@ vi.mock('../utils/auth', () => ({
       groups = groups.map((group) => (path.endsWith(String(group.id)) ? { ...group, featured: body.featured } : group));
       return { ok: true, status: 200, json: async () => ({ success: true }) };
     }
+    if (path === '/principals/me') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          principal: { id: 'p-root', handle: 'root', role: admin ? 'admin' : 'user', kind: 'human' },
+          scopes: ['principals:read', ...(admin ? ['root'] : [])],
+          settingsSurfaces: [{ key: 'settings.identities', visible: admin }],
+        }),
+      };
+    }
     if (path === '/groups') return { ok: true, status: 200, json: async () => ({ success: true, groups }) };
+    if (path === '/groups/g-1/members') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          members: [
+            { groupId: 'g-1', accountPrincipalId: 'acct-1', handle: 'alice', kind: 'human', status: 'active', source: 'local', addedAt: '2026-12-01T00:00:00Z' },
+            { groupId: 'g-1', accountPrincipalId: 'conn-1', handle: 'worker-box', kind: 'service', status: 'active', source: 'local', addedAt: '2026-12-01T00:00:00Z' },
+          ],
+        }),
+      };
+    }
     return { ok: false, status: 404, json: async () => ({}) };
   }),
 }));
@@ -93,5 +118,27 @@ describe('the designed empty state', () => {
     // the empty state no longer says one does.
     expect(screen.queryByText(/Local groups are created/)).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Advanced' })).not.toBeInTheDocument();
+  });
+});
+
+describe('AM2-4: Group detail member list and Open in Access map links', () => {
+  test('expands Members to list members linking to Identities and /access-map?node=...', async () => {
+    renderPage();
+    const engRow = (await screen.findByRole('row', { name: /Engineering/ }));
+    expect(within(engRow).getByRole('link', { name: 'Open in Access map: Engineering' })).toHaveAttribute(
+      'href',
+      '/access-map?node=group%3Ag-1',
+    );
+    await userEvent.click(within(engRow).getByRole('button', { name: 'Members' }));
+    const detail = await screen.findByLabelText('Members of Engineering');
+    expect(within(detail).getByRole('link', { name: 'alice' })).toHaveAttribute('href', '/admin/identities?identity=acct-1');
+    expect(within(detail).getByRole('link', { name: 'Open in Access map: alice' })).toHaveAttribute(
+      'href',
+      '/access-map?node=account%3Aacct-1',
+    );
+    expect(within(detail).getByRole('link', { name: 'Open in Access map: worker-box' })).toHaveAttribute(
+      'href',
+      '/access-map?node=connector%3Aconn-1',
+    );
   });
 });

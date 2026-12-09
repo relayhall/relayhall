@@ -25,7 +25,7 @@ export const TASK_STATUS_OPTIONS: ReadonlyArray<{ value: TaskStatus; label: stri
 
 export const TASK_PRIORITY_OPTIONS: readonly TaskPriority[] = ['urgent', 'high', 'normal', 'low', 'someday'] as const;
 
-export const THINKING_LEVEL_OPTIONS: readonly string[] = ['', 'low', 'medium', 'high'] as const;
+export const THINKING_LEVEL_OPTIONS: readonly string[] = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 export const parseTagsInput = (value: string): string[] =>
   Array.from(new Set(value.split(',').map(tag => tag.trim()).filter(Boolean)));
@@ -249,16 +249,17 @@ export function DueAtInput({ id, value, onChange, refusal = null, disabled = fal
   );
 }
 
-export function PersonalitySelect({ personalities, value, onChange, disabled = false, valueKey = 'id' }: {
+export function PersonalitySelect({ personalities, value, onChange, disabled = false, valueKey = 'id', ariaLabel = 'Personality' }: {
   personalities: ReadonlyArray<PersonalitySummary>;
   value: string;
   onChange: (personalityId: string) => void;
   disabled?: boolean;
   valueKey?: 'id' | 'slug';
+  ariaLabel?: string;
 }) {
   const known = !value || personalities.some(p => (valueKey === 'slug' ? p.slug : p.id) === value);
   return (
-    <Select aria-label="Personality" value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
+    <Select aria-label={ariaLabel} value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
       <option value="">— Select personality —</option>
       {personalities.map(personality => {
         const optionValue = valueKey === 'slug' ? personality.slug : personality.id;
@@ -273,22 +274,24 @@ export function PersonalitySelect({ personalities, value, onChange, disabled = f
   );
 }
 
-export function ModelInput({ value, onChange, disabled = false }: {
+export function ModelInput({ value, onChange, disabled = false, ariaLabel = 'Model' }: {
   value: string;
   onChange: (model: string) => void;
   disabled?: boolean;
+  ariaLabel?: string;
 }) {
-  return <input aria-label="Model" value={value} disabled={disabled} placeholder="Default model" onChange={event => onChange(event.target.value)} />;
+  return <input aria-label={ariaLabel} value={value} disabled={disabled} placeholder="Default model" onChange={event => onChange(event.target.value)} />;
 }
 
-export function ThinkingSelect({ value, onChange, disabled = false }: {
+export function ThinkingSelect({ value, onChange, disabled = false, ariaLabel = 'Thinking' }: {
   value: string;
   onChange: (thinking: string) => void;
   disabled?: boolean;
+  ariaLabel?: string;
 }) {
   const known = THINKING_LEVEL_OPTIONS.includes(value);
   return (
-    <Select aria-label="Thinking" value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
+    <Select aria-label={ariaLabel} value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
       {THINKING_LEVEL_OPTIONS.map(level => <option key={level} value={level}>{level || 'Default'}</option>)}
       {!known && value ? <option value={value}>Parameter {value}</option> : null}
     </Select>
@@ -319,10 +322,11 @@ export function TaskSectionShell({ id, heading, action, children }: {
  *  A dotted frame marks the editable element; the corner pencil is icon-only
  *  visually but keeps the full accessible name — screen readers hear
  *  "Edit <label>", sighted users get it as a tooltip. */
-export function EditableFrame({ label, onEdit, disabled = false, children }: {
+export function EditableFrame({ label, onEdit, disabled = false, disabledReason, children }: {
   label: string;
   onEdit: () => void;
   disabled?: boolean;
+  disabledReason?: string;
   children: ReactNode;
 }) {
   return (
@@ -332,7 +336,7 @@ export function EditableFrame({ label, onEdit, disabled = false, children }: {
         className="editable-frame-edit"
         variant="ghost"
         ariaLabel={`Edit ${label}`}
-        title={`Edit ${label}`}
+        title={disabled && disabledReason ? disabledReason : `Edit ${label}`}
         disabled={disabled}
         onClick={onEdit}
         icon={<Pencil size={16} aria-hidden="true" />}

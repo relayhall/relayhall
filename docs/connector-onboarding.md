@@ -117,9 +117,11 @@ connector fronting several: a principal that fronted two published services
 could not be rung. Registration, descriptor and token commit together or not
 at all (see [services.md](services.md)).
 
-**The install line.** On the last wizard step the first thing shown is one
-line to run on the machine where the harness lives, in place of a
-configuration snippet:
+**The install line.** When the last wizard step takes the manual path for a
+Windows computer (see [Agent-first setup](#agent-first-setup-pairing) for the
+path that shows no token), its step 1, marked *Start here*, is one line to run
+in a terminal on the machine where the harness lives, not in the agent's chat,
+in place of a configuration snippet:
 
 ```text
 relayhall connector install --harness <claude-code|codex|vscode|antigravity> --board https://<your-board>
@@ -128,16 +130,160 @@ relayhall connector install --harness <claude-code|codex|vscode|antigravity> --b
 It names the harness and the board's origin and nothing else. The installer
 asks for the token at a hidden prompt, so the token never appears on a command
 line, in a shell history or in a process list; the wizard shows the token once,
-in its own block, to paste there. Under the install line the per-client
-configuration blocks are folded into one closed **Set up by hand instead**
-disclosure, which says what they cost: they put the token in the client's own
-configuration or environment. They stay for the platforms the installer does
-not run on yet (macOS and Linux).
+as step 2, beside the rule to paste it only at the installer's hidden prompt,
+never in the agent's chat. The bootstrap prompt comes next, for the agent's
+chat once step 1 has finished. Under these steps the per-client configuration
+blocks are folded into one closed **Set up by hand instead** disclosure, which
+says what they cost: they put the token in the client's own configuration or
+environment. The setup line sits under **Technical details**. On a macOS or
+Linux computer the installer does not run yet, so the last step says that and
+leads with those configuration blocks instead, numbered, with the bootstrap
+prompt after them.
 
 If the person making the connection cannot delegate part of the harness set,
 the wizard names the scopes the token will lack (for example
 `telemetry:write`), and counts what it issues against the whole set of
 sixteen, so a cut-down token never reads as complete.
+
+## Agent-first setup (pairing)
+
+When the board can make sure a person confirms each new device, Connect your
+agent shows no token at all. You paste one setup prompt into the agent; the
+agent downloads the board's signed client, checks it and runs the installer
+with a one-time pairing code; the installer waits until you approve the
+device; then the board gives the token to the installer once, and the
+installer keeps it in the connector's protected store on that computer.
+Nobody copies, pastes or sees the token.
+
+**When the wizard takes this path.** All of these must hold:
+
+- the template is one of the four harnesses and you did not choose to set it
+  up by hand;
+- the computer you picked is Windows, a client signing key is configured on
+  the board, the board serves a signed client for that computer, and it has
+  an instance key for that client;
+- **Confirm each new device** is on. The wizard reads the setting when it
+  opens (`GET /connectors/pairing/policy`), and a setting it could not read
+  counts as off: with confirmation off, the code alone would release a token,
+  and the code sits in the agent's chat.
+
+The last step then opens with the line "Agent-first setup: your agent installs
+the connector; you approve it here." Otherwise it takes the manual path and
+its first line names the reason, for example "Manual setup, because device
+confirmation is off on this board."
+
+Confirmation is read again when the computer asks for its token, and only an
+administrator can switch it off, with a step-up check. If the board's answer
+to the code request says confirmation is off, the page cancels the code,
+never shows it, and sends you to the manual path: a one-time token made under
+My connections > *connection* > Advanced > Create credential.
+
+**The three steps.** Each block of the last step says where it runs, in what,
+and what it changes:
+
+| Step | Runs on | In | Changes |
+| --- | --- | --- | --- |
+| 1. Paste the setup prompt into the agent (*Start here*) | The computer where the agent runs | The agent's chat | Downloads the client into a folder, adds the connector, the agent's MCP entry, a sign-in task and telemetry; the token goes to Windows protected storage |
+| 2. Confirm this device | This computer | This page | Lets the token go to that computer |
+| 3. Connected | This computer | This page | Nothing: it shows which computer connected |
+
+Above step 1 the page says: "If that computer already has a RelayHall
+connector for this agent on this board, setup stops and changes nothing.
+relayhall connector status on that computer lists what is installed." Under
+the steps, **Technical details** (the board origin, the download address, the
+archive and source digests, the instance-key fingerprint and the reservation
+id) and a guide for downloading the client in the browser stay folded.
+
+**The setup prompt.** For Claude Code on a Windows computer, with example
+values, it reads:
+
+```text
+Set up my RelayHall Claude Code connection to https://board.example and verify it is working:
+Read only the board, through this MCP server, and this connector's own folders (its MCP entry, its local connection skill and its state folder); never the owner's private working set, other sessions' scratchpads or other hosts.
+1. Download the RelayHall client from https://board.example/connectors/client/windows-x64/relayhall-connector-1.9.0-windows-x64.zip, verify its SHA-256 checksum with Get-FileHash -Algorithm SHA256 equals 1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd, and extract it with Expand-Archive into a folder.
+2. Before installing, run: & '<folder>\relayhall.cmd' connector status. If it lists a connector with harness claude-code and board https://board.example, stop here, change nothing, and ask me what to do.
+3. Run (piping the pairing code via stdin only, never as a command argument): 'RH-AB12-CD34-EF56' | & '<folder>\relayhall.cmd' connector install --harness claude-code --board https://board.example --pair-stdin --instance-key abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234 --name "my-laptop"
+4. The installer then prints three words and waits for approval. Show me the three words. I approve this device myself on the RelayHall page; never approve it yourself.
+5. Confirm setup with: relayhall connector check
+6. Open the "relayhall" MCP server, call relayhall_brief_compile with {"session": true}, and give me a compact readiness matrix with real ids and any remaining gaps.
+Do not arm or claim unrelated work.
+```
+
+For macOS and Linux only the commands differ: the checksum is checked with
+`shasum -a 256` or `sha256sum`, the archive is extracted, the client is
+`<folder>/relayhall`, and the code is piped with `printf '%s\n'`. The prompt
+has three renderers, the dashboard's, the CLI's and the backend's, and the test
+suites compare each of them with one committed fixture; the block above is
+that fixture's Windows case, compared byte for byte.
+
+The prompt carries the pairing code and never a token. Step by step:
+
+- **Step 2** runs the downloaded client's `connector status`, which reads only
+  what is installed on that computer and makes no network call. The agent stops
+  only when one listed connector has both the harness and the board the prompt
+  names. The installer refuses a second connector for the same MCP entry on its
+  own and changes nothing; the step makes the agent ask you before it gets
+  there.
+- **Step 3** gives the installer the code on standard input, never as a
+  command argument. The installer sends it to the board with the computer's
+  name, system and client version, prints "Confirm on your RelayHall page that
+  the words match:" followed by three words, and waits.
+- **Step 4** tells the agent to show you the three words and never to approve
+  the device itself.
+- **You approve.** The page's step 2 shows "Confirm this device:" with the
+  computer's name and the three words. Check that they match what the
+  installer printed, then click **Approve**, or **Deny**. Approving and denying
+  need the signed-in login session of the Account that owns the connection; a
+  connector credential cannot do either.
+- **The token.** On its next check the installer receives the token once,
+  keeps it in the operating system's protected store, points the agent's MCP
+  entry at the connector's local proxy, registers the sign-in task and, for
+  Claude Code, Codex and Antigravity, writes the local connection skill. The
+  agent then runs `relayhall connector check` and opens its board session.
+
+If you deny the device, or the code expires first, the installer stops with
+"Nothing was changed." The page says the code was cancelled or expired;
+**Pair again** makes a new code and **Revoke** cancels the open ones.
+
+The installer keeps tokens only in Windows protected storage in this version.
+On macOS and Linux `relayhall connector install` refuses before it reads the
+code, so the wizard and **Pair a computer** offer the agent-first path on
+Windows only, even when the board serves a client for the other systems: for
+macOS or Linux they take the manual path and say why, and you set the client
+up in its settings there.
+
+**Pair a computer.** To connect another computer to a connection you already
+have, open My connections > *connection* > **Pair a computer** (offered for an
+active harness connection you registered). It runs the same three steps. The
+new computer's token gets the connection's current credential scopes, limited
+to the harness set and to what you may pass on now; a scope added with a
+step-up check, such as `tasks:verify`, is not copied. It can only narrow: a
+scope the current credential lacks is not added back. The first computer stays
+connected, and the connection then has one token per computer; you can revoke
+either under Advanced. To give that computer a connection of its own instead,
+use Connect your agent with a new name. When a name you pick in the wizard is
+already taken, the message says both: open My connections > *name* > Pair a
+computer if it is your connection and this computer should share it, or pick
+another name.
+
+**From the CLI.** `relayhall connectors pair <connector id> --harness <harness>`
+makes the code and prints the same setup prompt, with your kept
+`relayhall login --account` session; `relayhall connectors pairing
+list|approve|deny` read, approve and deny. Every pairing verb refuses an `rh_`
+credential before anything is sent. A code made in the CLI is approved with
+`relayhall connectors pairing approve` in your own terminal, which shows the
+computer's name and the three words first and runs only at an interactive
+terminal; My connections does not list open codes made elsewhere. The setup
+prompt and the installer's waiting line name the page in both cases. See
+[Pairing a computer from the CLI](cli.md#pairing-a-computer-from-the-cli).
+
+**Not on MCP.** Pairing issues a credential, and MCP never does: no MCP tool
+makes a pairing code or approves a device.
+
+**A Verifier seat.** A harness connection does not get `tasks:verify`. The
+wizard's first step says so: connect it first, then have the agent ask for it
+(an access request for its own credential) and approve that request with
+step-up.
 
 ## The local connector
 
@@ -318,7 +464,7 @@ changes during the read, still refuses (`ACCOUNT_CHANGED_*`).
 | `collect --once [--name N]` | One cycle: trust check, then every account read and posted. Exit 0 when every account was read and posted, 1 otherwise, 75 when another cycle holds the lock. |
 | `collect --check [--name N]` | The trust check and a dry read of every account; posts nothing. |
 | `check` | Also runs `collect --check` when `collector.json` is present: `harness binary trust` and `quota dry read`. |
-| `run` | What the task runs: one `collect --once` when `collector.json` is present. |
+| `run` | What the task runs: one `collect --once` when `collector.json` is present; without it, the connector declares to the board, at most once an hour, that it collects no plan quota, so the board shows "quota not collected" rather than the last collector refusal. |
 | `status` | The last cycle: accounts read, codes, the trusted version. |
 
 **Trust before any read.** The harness binary runs only after it passes
@@ -503,13 +649,52 @@ on the machine.
 The policy fails closed: an unknown field, a value out of range or a missing
 file stops the ring (`check` names the field; the daemon then runs one
 collector cycle as before). `kinds` takes `run`, `notify` or `ignore` per kind;
-`stuck` takes `notify` or `ignore` only. `maxConcurrentRuns` is 1 to 4,
+`stuck` takes `notify` or `ignore` only (the Shepherd kinds are below).
+`maxConcurrentRuns` is 1 to 4,
 `runTimeoutMinutes` 5 to 240. A Task runs in the first `workdirs` entry that
 names its Project (read through the Task's Phase), else in the first entry
 that names none; a Task no entry covers is refused `WORKDIR_NOT_CONFIGURED` and
 the person is told. `hold: true` starts nothing (`USAGE_HOLD`) and keeps the
 work for later. `serviceId` lets the local own-work guard work before the first
 implement wake has taught the ring its own service.
+
+**Shepherd runs (local opt-in).** A connector that is a Task's Shepherd can run
+a Shepherd for it (Task Role Model Shepherd execution delta v2). Nothing
+changes until `kinds` names a Shepherd kind with an action other than
+`ignore`; then the socket opens with `?wake=3` instead of `?wake=2`:
+
+```json
+  "kinds": {"implement": "run", "verify": "run", "stuck": "notify",
+            "armable": "run", "orchestrate": "notify",
+            "possibly_stalled": "notify", "review_waiting": "notify"},
+  "maxShepherdRuns": 1, "shepherdRunsPerHour": 6,
+  "shepherdCooldownMinutes": 30, "shepherdRunTimeoutMinutes": 10
+```
+
+`armable` and `orchestrate` take `run`, `notify` or `ignore` (default
+`notify`: no runs); `possibly_stalled` and `review_waiting` take `notify` or
+`ignore` only. A run starts only for an `armable` wake on a parked To Do Task
+that is not blocked, or an `orchestrate` wake on a To Do Task (any other status
+is told, never run), and only when the Task's Shepherd, read again under the
+connector's token, is this connector. A `guidance` wake is acknowledged and
+recorded, never run: the implementer reads guidance from the Task stream. The
+run mints a shepherd Agent under a Warrant only (`via: warrant`, the scopes
+`tasks:read`, `tasks:shepherd`, `reports:read` and `telemetry:write` that the
+connector holds, `maxAgeHours: 1`); the Warrant's scope ceiling must name
+`tasks:shepherd`. It claims nothing and writes no Report; its record is the
+board's own act rows, the `wake.outcome` frame and the two usage envelopes. Its
+model and effort come from the Task's `roleProfiles.shepherd` only (else the
+harness's own defaults), and a profile naming another connector's service is
+refused `PROFILE_CONNECTOR_MISMATCH`. Its prompt names only the Task id and
+the wake kind, and its per-run proxy offers only the Brief, read, arm, park,
+re-arm, update (`model`, `thinking`; `thinking` only raises the implementer's
+effort, `SHEPHERD_EFFORT_LOWER_REFUSED` otherwise) and guide tools; the board's act cap is
+the authority (see [authorization.md](authorization.md)). One run per kind,
+Task and occurrence, a per-Task cooldown and an hourly cap, all kept in the
+state file across restarts; at most `maxShepherdRuns` at a time and one per
+Task; a failed Shepherd run is never retried and the person is told once.
+Catch-up also reads `GET /api/tasks?shepherdPrincipalId=<self>&status=todo`
+for parked Tasks it shepherds.
 
 **What it does with a wake.** It acknowledges at once (`wake.ack`: the daemon
 has it), re-reads the Task under its own token, applies the policy and reports
@@ -691,7 +876,11 @@ connector's own token, at most once every five seconds, joining JSON exports
 into one request of at most 1 MiB and 1000 records (protobuf goes one by one).
 A full queue (8 MiB) answers 503 with `Retry-After`; a 429 from the board is
 waited out and resent; a 5xx or no answer is tried three times, a 4xx is
-dropped under the board's code. Nothing is spooled to disk:
+dropped under the board's code. The board's partial success is read for both
+encodings: the records it took but did not keep are counted
+(`rejectedRecords`) under its refusal codes (`rejectedBy`, for example
+`OTLP_PRODUCT_NOT_DECLARED`), so a relay that forwards everything while the
+board keeps nothing says so. Nothing is spooled to disk:
 `relay-state.json` in the connector's folder holds counts and codes only, and
 `connector status` and `telemetry status` show them. A port taken at start is
 `RELAY_PORT_IN_USE`: the relay never moves, because the settings file names

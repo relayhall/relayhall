@@ -182,6 +182,8 @@ const parseJson = (value: unknown): any => (typeof value === 'string' ? JSON.par
 // ─────────────────────────────── fixtures ────────────────────────────────────
 
 const FOUR_SCOPES = ['tasks:read', 'tasks:write', 'reports:read', 'reports:write'];
+const VERIFIER_SCOPES = ['tasks:read', 'tasks:verify', 'reports:read', 'reports:write'];
+const CONNECTOR_SCOPES = [...FOUR_SCOPES, 'tasks:verify'];
 
 let OWNER: Caller;
 let CONNECTOR: Caller;
@@ -206,7 +208,7 @@ async function registerConnector(owner: Caller): Promise<Caller> {
   const slug = `b10-connector-${tag()}`;
   const registered = await call(owner, 'POST', '/services', {
     slug, name: slug, description: 'Bound-Agent claim drill connector.', kind: 'connector',
-    issueCredential: { scopes: FOUR_SCOPES, label: slug, transport: 'api' },
+    issueCredential: { scopes: CONNECTOR_SCOPES, label: slug, transport: 'api' },
   });
   expect(registered.status).toBe(201);
   const row = await pool.query('SELECT principal_id FROM services WHERE slug = $1', [slug]);
@@ -238,7 +240,7 @@ async function mintThroughApproval(targetTaskId: string, options: {
   connector?: Caller;
 } = {}): Promise<Minted> {
   const connector = options.connector ?? CONNECTOR;
-  const scopes = options.scopes ?? FOUR_SCOPES;
+  const scopes = options.scopes ?? (options.role === 'verifier' ? VERIFIER_SCOPES : FOUR_SCOPES);
   const requested = await call(connector, 'POST', '/delegation/agent-mints',
     // No rules is an ABSENT field, as a stock client sends it.
     { targetTaskId, requestedScopes: scopes, via: 'approval',
@@ -504,7 +506,7 @@ describe('the session mint path (the Access manager form sends no rules) works i
 describe('an explicitly narrowed approval still narrows', () => {
   it('tasks:write unticked at approval: bootstraps, and the claim is refused 403 at the route ceiling naming tasks:write', async () => {
     const taskId = await armedTask(`B10 NARROWED-SCOPES TASK ${tag()}`);
-    const agent = await mintThroughApproval(taskId, { role: 'verifier',
+    const agent = await mintThroughApproval(taskId, {
       editedScopes: ['tasks:read', 'reports:read', 'reports:write'] });
     expect(await ownObjects(agent.principalId)).toEqual([]);
     await bootstrap(agent.token);
@@ -540,12 +542,53 @@ describe('an explicitly narrowed approval still narrows', () => {
 });
 
 describe('AZ-A10 role-bound verifier Agent', () => {
+  async function mintVerifierUnderWarrant(targetTaskId: string): Promise<{ principalId: string; credentialId: string; token: string }> {
+    const adminId = await makeAccount('admin');
+    const creator = {
+      principalId: adminId,
+      isRoot: true,
+      stepUp: { tokenId: 'fixture', method: 'password' },
+    };
+    const audit = { principalId: adminId, handle: 'p2b-fixture', authMethod: 'system' };
+    const ceilingRules = [
+      { resourceType: 'task', selectorForm: 'all-in-project', selectorIds: [PROJECT_ID], verbs: ['read', 'write'] },
+      { resourceType: 'phase', selectorForm: 'all-in-project', selectorIds: [PROJECT_ID], verbs: ['read'] },
+    ];
+    const warrant = await warrantService.create({
+      name: `A10 verifier warrant ${tag()}`,
+      holderPrincipalId: CONNECTOR.principalId,
+      anchors: [{ anchorType: 'task', anchorId: targetTaskId }],
+      ceilingRules,
+      ceilingScopes: CONNECTOR_SCOPES,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    }, creator, audit);
+    const minted = await call(CONNECTOR, 'POST', '/delegation/agent-mints', {
+      targetTaskId,
+      via: 'warrant',
+      warrantId: warrant.id,
+      role: 'verifier',
+      requestedScopes: VERIFIER_SCOPES,
+      requestedRules: [],
+    }, { 'Idempotency-Key': key('warrant-verifier') });
+    expect(minted.status).toBe(201);
+    return {
+      principalId: String(minted.json.pack.principalId),
+      credentialId: String(minted.json.pack.credentialId),
+      token: String(minted.json.pack.secretOnce),
+    };
+  }
+
   it('files an ordinary verdict Report and rejects its own bound Task after an independent handoff', async () => {
     const taskId = await armedTask(`A10 VERDICT ${tag()}`);
     const implementer = await mintThroughApproval(taskId);
-    const verifier = await mintThroughApproval(taskId, { role: 'verifier' });
+    const verifier = await mintVerifierUnderWarrant(taskId);
+    // v3.8 §5.3: Agents cannot be named in verifierPrincipalId; name parent CONNECTOR instead.
+    const refusedAgent = await call(OWNER, 'PATCH', `/tasks/${taskId}/roles`,
+      { verifierPrincipalId: verifier.principalId });
+    expect(refusedAgent.status).toBe(422);
+    expect(refusedAgent.json?.code).toBe('AGENT_ROLE_NOT_ALLOWED');
     expect((await call(OWNER, 'PATCH', `/tasks/${taskId}/roles`,
-      { verifierPrincipalId: verifier.principalId })).status).toBe(200);
+      { verifierPrincipalId: CONNECTOR.principalId })).status).toBe(200);
     await bootstrap(implementer.token);
     await bootstrap(verifier.token);
     expect(mcpFailed(await mcpCall(implementer.token, 'relayhall_task_claim', { task: taskId }))).toBe(false);
@@ -613,7 +656,7 @@ describe('AZ-A10 role-bound verifier Agent', () => {
   it('coexists with the implementer slot, keeps read rows, and reaches only its own verdict route', async () => {
     const taskId = await armedTask(`A10 VERIFIER TASK ${tag()}`);
     const implementer = await mintThroughApproval(taskId);
-    const verifier = await mintThroughApproval(taskId, { role: 'verifier' });
+    const verifier = await mintVerifierUnderWarrant(taskId);
     const roles = await pool.query(
       'SELECT id, bound_task_role FROM principals WHERE id = ANY($1::uuid[])',
       [[implementer.principalId, verifier.principalId]],
@@ -628,8 +671,12 @@ describe('AZ-A10 role-bound verifier Agent', () => {
       [taskId, verifier.principalId],
     );
     expect(verifierRows.rows.map((row: any) => row.verb)).toEqual(['read']);
-    const assigned = await call(OWNER, 'PATCH', `/tasks/${taskId}/roles`,
+    const refusedAgent = await call(OWNER, 'PATCH', `/tasks/${taskId}/roles`,
       { verifierPrincipalId: verifier.principalId });
+    expect(refusedAgent.status).toBe(422);
+    expect(refusedAgent.json?.code).toBe('AGENT_ROLE_NOT_ALLOWED');
+    const assigned = await call(OWNER, 'PATCH', `/tasks/${taskId}/roles`,
+      { verifierPrincipalId: CONNECTOR.principalId });
     expect(assigned.status).toBe(200);
     await bootstrap(verifier.token);
     expect((await call({ label: 'verifier', principalId: verifier.principalId,
@@ -663,11 +710,11 @@ describe('AZ-A10 role-bound verifier Agent', () => {
     const good = await warrantService.create({
       name: `A10 project ceiling ${tag()}`, holderPrincipalId: CONNECTOR.principalId,
       anchors: [{ anchorType: 'task', anchorId: taskId }], ceilingRules,
-      ceilingScopes: FOUR_SCOPES, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      ceilingScopes: CONNECTOR_SCOPES, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
     }, creator, audit);
     const goodMint = await call(CONNECTOR, 'POST', '/delegation/agent-mints', {
       targetTaskId: taskId, via: 'warrant', warrantId: good.id, role: 'verifier',
-      requestedScopes: FOUR_SCOPES, requestedRules: [],
+      requestedScopes: VERIFIER_SCOPES, requestedRules: [],
     }, { 'Idempotency-Key': key('warrant-role') });
     expect([goodMint.status, goodMint.json?.code, goodMint.json?.path, goodMint.json?.pack?.role]).toEqual([201, undefined, 'warrant', 'verifier']);
     const bad = await warrantService.create({
@@ -705,12 +752,12 @@ describe('AZ-A10 role-bound verifier Agent', () => {
         { resourceType: 'task', selectorForm: 'all-in-project', selectorIds: [PROJECT_ID], verbs: ['read', 'write'] },
         { resourceType: 'report', selectorForm: 'exact', selectorIds: [inside], verbs: ['read'] },
       ],
-      ceilingScopes: FOUR_SCOPES, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      ceilingScopes: CONNECTOR_SCOPES, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
     }, { principalId: adminId, isRoot: true, stepUp: { tokenId: 'fixture', method: 'password' } },
     { principalId: adminId, handle: 'p2b-fixture', authMethod: 'system' });
     const minted = await call(CONNECTOR, 'POST', '/delegation/agent-mints', {
       targetTaskId: taskId, via: 'warrant', warrantId: warrant.id, role: 'verifier',
-      requestedScopes: FOUR_SCOPES, requestedRules: [],
+      requestedScopes: VERIFIER_SCOPES, requestedRules: [],
     }, { 'Idempotency-Key': key('warrant-later-reference') });
     expect(minted.status).toBe(201);
     const agentId = String(minted.json.pack.principalId);

@@ -87,7 +87,14 @@ const MEMBER_ME = {
   delegableScopes: [],
   settingsSurfaces: ['settings.identities', 'settings.access-grants', 'settings.services', 'settings.appearance']
     .map((key) => ({ key, visible: false })),
+  // E1191 (R-10): the board answers the plugin-admin question here, so the
+  // shell does not ask `GET /plugin-admin`. An older board without the field
+  // is probed after the identity read (the staggered test below).
+  pluginAdministrator: false,
 };
+/** The same member on a board older than E1191: no `pluginAdministrator`. */
+const { pluginAdministrator: _omitted, ...OLDER_BOARD_MEMBER_ME } = MEMBER_ME;
+const board = { older: false };
 
 function respond(status: number, body: unknown): Response {
   return { status, ok: status >= 200 && status < 300, json: async () => body } as unknown as Response;
@@ -99,7 +106,7 @@ function later<T>(ms: number, value: T): Promise<T> {
 
 function fakeBoard(url: string): Promise<Response> {
   requests.push(url);
-  if (url.endsWith('/principals/me')) return later(delays.identity, respond(200, MEMBER_ME));
+  if (url.endsWith('/principals/me')) return later(delays.identity, respond(200, board.older ? OLDER_BOARD_MEMBER_ME : MEMBER_ME));
   // The board refuses a member plugin administration.
   if (url.endsWith('/plugin-admin')) return later(delays.probe, respond(403, { code: 'FORBIDDEN', error: 'Forbidden' }));
   return Promise.reject(new Error(`unexpected request: ${url}`));
@@ -108,6 +115,7 @@ function fakeBoard(url: string): Promise<Response> {
 beforeEach(() => {
   vi.useFakeTimers();
   control.frozen = false;
+  board.older = false;
   delays.identity = 1500;
   delays.probe = 1500;
   requests.length = 0;
@@ -191,15 +199,21 @@ describe('F1: a member on a direct link while identity and the plugin-admin prob
     expect(seen().page, `${path} at 10 s`).toBe(`${label} page`);
     expect(seen().unavailable).toBe(false);
 
-    // The shell asked the board once for each.
+    // The shell asked the board once for its identity, and (E1191) never for
+    // the plugin-admin probe: /principals/me already answered it.
     expect(requests.filter((url) => url.endsWith('/principals/me'))).toHaveLength(1);
-    expect(requests.filter((url) => url.endsWith('/plugin-admin'))).toHaveLength(1);
+    expect(requests.filter((url) => url.endsWith('/plugin-admin'))).toHaveLength(0);
   });
 
   test.each([
-    ['identity first', 1500, 2500],
-    ['probe first', 2500, 1500],
-  ])('with the answers staggered (%s), the half-answered window is still the loading state', async (_order, identity, probe) => {
+    // E1191: the current board answers both questions on /principals/me.
+    ['a current board, identity at 2500 ms', false, 2500, 0, 2500],
+    // An older board: the probe is asked once identity answered (1500 ms, and
+    // the render that notices it, which under these fake timers lands at the
+    // next sample) and answers 700 ms after it was asked.
+    ['an older board, identity at 1500 ms then the probe', true, 1500, 700, 3500],
+  ])('with the answers staggered (%s), the half-answered window is still the loading state', async (_order, older, identity, probe, doneAt) => {
+    board.older = older;
     delays.identity = identity;
     delays.probe = probe;
     renderAt('/admin/groups');
@@ -207,7 +221,7 @@ describe('F1: a member on a direct link while identity and the plugin-admin prob
     await settle();
     await advanceTo(2000, clock);
     expect(seen(), 'one of the two has answered').toEqual(LOADING);
-    await advanceTo(2500, clock);
+    await advanceTo(doneAt, clock);
     expect(seen()).toEqual({ loading: false, unavailable: false, h1: ['Groups page'], page: 'Groups page', menu: false });
   });
 });
@@ -223,7 +237,7 @@ describe('control: a shell that never re-renders after the load', () => {
     await advanceTo(10_000, clock);
     // Both answers are in, and the member is still on the loading state: the
     // (b) expectation above would fail on exactly this output.
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(1);
     expect(seen()).toEqual(LOADING);
     expect(seen().page).toBeNull();
   });

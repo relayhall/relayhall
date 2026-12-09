@@ -11,7 +11,7 @@ function source():BlueprintDocument { return {
  tasks:[{key:'inspect',title:'Inspect',defaults:{executionProfile:{service:'hermes',options:{command:'Run {{answer}}'}}}}]
 }; }
 function context(options:DescriptorOption[]=[{key:'command',type:'string',required:true}]):BlueprintPlanContext {
- return {target:{mode:'new-project'},resolve:jest.fn(async(kind,name)=>({kind,name,id:'resolved-connector',version:3,serviceKind:'connector',descriptor:{options}})),authorize:jest.fn(async()=>true)};
+ return {target:{mode:'new-project'},resolve:jest.fn(async(kind,name)=>({kind,name,id:'resolved-connector',version:3,serviceKind:'connector',descriptor:{options}})),authorize:jest.fn(async()=>true),executionChoicesEnforced:async()=>false};
 }
 describe('Blueprint pinned descriptor interpolation',()=>{
  test('direct option syntax is portable but remains untouched by ordinary text substitution',()=>{
@@ -21,7 +21,7 @@ describe('Blueprint pinned descriptor interpolation',()=>{
  test('shared plan uses the resolved pin and the actual canonical option normalizer exactly once',async()=>{
   const d=source();d.parameters.push({key:'other',label:'Other',promptText:'Other?',type:'string',required:false,default:'Recursive'});const original=JSON.stringify(d);const ctx=context();
   const plan=await buildBlueprintPlan(d,{answer:'{{other}}'},config,ctx);
-  expect(plan.tasks[0].executionProfile).toEqual(normalizeConnectorProfileOptions({options:{command:'Run {{other}}'}},'resolved-connector',3,{options:[{key:'command',type:'string',required:true}]}));
+  expect(plan.tasks[0].executionProfile).toEqual(normalizeConnectorProfileOptions({options:{command:'Run {{other}}'}},'resolved-connector',3,{options:[{key:'command',type:'string',required:true}]}, { executionChoicesEnforced: false }));
   expect(plan.tasks[0].executionProfile.descriptorVersion).toBe(3);
   expect(plan.tasks[0].defaults.executionProfile.options).toEqual(plan.tasks[0].executionProfile.options);
   expect(ctx.resolve).toHaveBeenCalledWith('service','hermes',2,undefined);

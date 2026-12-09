@@ -29,6 +29,7 @@ import { auditActorFromRequest } from '../utils/auditActor';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { pool } from '../db/connection';
 import { isLoginSessionKind } from '../utils/administratorSession';
+import { quotaViewerOf } from '../utils/quotaViewer';
 import { authorityEditExecutor } from '../services/AuthorityEditExecutor';
 import {
   auditRouteRefusal, canonicalObjectId, editorContext, editorStanding, editResponse, refuseStanding, sendAuthorityEditError,
@@ -79,6 +80,7 @@ function sendWarrantError(res: Response, e: unknown): boolean {
     // helper beyond the classes it already guards on.
     res.status(e.status).json({
       error: 'Refused', code: e.code, message: e.message,
+      ...(e instanceof WarrantError ? e.detail : {}),
       ...(e instanceof StepUpError && e.challenge ? { stepUp: e.challenge } : {}),
     });
     return true;
@@ -307,6 +309,9 @@ router.post('/', async (req: AuthRequest, res: Response): Promise<void> => {
     });
     const warrant = await warrantService.create(req.body ?? {}, {
       principalId: viewer.principalId, isRoot: viewer.isRoot,
+      // F7-QUOTA S3 (design 4, C1): an agentQuota above the deployment default
+      // is an administrator's act, decided from the authentication.
+      administrator: quotaViewerOf(req).administrator,
       // Review 1897c959 B1: the middleware-computed session scope set is
       // the creator's current effective scope authority — the ceiling's
       // scope half must lie within it.
@@ -324,7 +329,8 @@ router.post('/', async (req: AuthRequest, res: Response): Promise<void> => {
 // PATCH /warrants/:id — name and description, and (AZ-A13 clause 10,
 // ratified 2026-10-11, E95) the warrant's authority IN PLACE: the ceiling
 // (re-pinned: `ceilingProfileId`, or `ceilingRules` the server publishes),
-// `ceilingScopes`, `maxConcurrent`, `maxTotal`, `expiresAt`, `transportPin`.
+// `ceilingScopes`, `maxConcurrent`, `maxTotal`, `expiresAt`, `transportPin`, and
+// (F7-QUOTA S3) `agentQuota`, whose raise above the default is an administrator's.
 // Holder, anchors, `agentMaxAgeHours` and status are still refused
 // WARRANT_AUTHORITY_IMMUTABLE. The editor is root, an administrator login
 // session, or the owning Account (clause 4a); a narrowing saves, a widening

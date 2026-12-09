@@ -166,4 +166,11 @@ describe('Currently working on, by agent write (contract v2)', () => {
     expect(time).toHaveAttribute('datetime', at(4));
     expect(time.getAttribute('data-exact')).toMatch(/November 2026/);
   });
+
+  test('E1489: active task items link via real <a href> anchors for middle-click and Ctrl-click', async () => {
+    writes = { 'task-1': wrote('task-1', 2) };
+    await renderPanel(2);
+    const link = await screen.findByRole('link', { name: 'Working task 1' });
+    expect(link).toHaveAttribute('href', '/tasks/task-1');
+  });
 });

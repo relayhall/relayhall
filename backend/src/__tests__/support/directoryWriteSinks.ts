@@ -84,4 +84,5 @@ export const DIRECTORY_WRITE_REGISTER = [
   // than trusted: see 'the one dynamic table token is drawn from a closed
   // literal list' in directoryCarriageSeamCensus.
   ['services/BlueprintProvenanceService.ts', 'stamp', 'UPDATE ${table} SET ${columns} WHERE id=ANY($1::uuid[])'],
+  ['routes/defaultRoleDefaultsRoute.ts', 'writeDefaultRoleProfileInTx', "UPDATE ${target === 'project' ? 'projects' : 'phases'} SET revision = gen_random_uuid(), updated_at = NOW() WHERE id = $1 RETURNING revision"],
 ];

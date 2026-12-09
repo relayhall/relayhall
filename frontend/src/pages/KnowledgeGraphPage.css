@@ -95,6 +95,15 @@
   overflow-wrap: anywhere;
 }
 
+.knowledge-graph-heading-inline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+
 .knowledge-graph-counter {
   margin: 0;
   color: var(--text-secondary);
@@ -202,6 +211,15 @@
   stroke-width: 2.25;
 }
 
+.knowledge-graph-edge-backlink {
+  stroke: var(--status-info);
+  stroke-dasharray: 5 3;
+}
+
+.knowledge-graph-edge-mutual {
+  stroke-width: 2.4;
+}
+
 .knowledge-graph-arrow {
   fill: var(--border-strong);
 }
@@ -267,11 +285,33 @@
   stroke-dasharray: 2 2;
 }
 
+/* Card 5d588330 (E1240): labels are placed in screen space by the page (anchor
+   and side per label), drawn over a halo of the canvas colour so edges never
+   run through the text. */
 .knowledge-graph-node-label {
   fill: var(--text-primary);
   font-size: var(--text-xs);
-  text-anchor: middle;
   pointer-events: none;
+  paint-order: stroke;
+  stroke: var(--bg-app);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+
+.knowledge-graph-node-active .knowledge-graph-focus-halo {
+  stroke: var(--accent-color);
+  stroke-width: 2.5;
+}
+
+.knowledge-graph-label-layer {
+  pointer-events: none;
+  user-select: none;
+}
+
+.knowledge-graph-node-active .knowledge-graph-node-label,
+.knowledge-graph-node-selected .knowledge-graph-node-label,
+.knowledge-graph-node-label-active {
+  font-weight: var(--font-bold);
 }
 
 .knowledge-graph-legend {
@@ -431,48 +471,6 @@
   box-shadow: var(--focus-ring);
 }
 
-.knowledge-graph-relations {
-  display: grid;
-  gap: var(--space-2);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  font-size: var(--text-sm);
-}
-
-.knowledge-graph-relation-item {
-  display: grid;
-  gap: var(--space-1);
-}
-
-.knowledge-graph-relation-dir {
-  color: var(--text-secondary);
-  font-size: var(--text-xs);
-}
-
-.knowledge-graph-relation-btn {
-  justify-self: start;
-  min-height: var(--control-compact);
-  padding: 0 var(--space-2);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  background: var(--bg-app);
-  color: var(--text-primary);
-  font-size: var(--text-xs);
-  text-align: left;
-  cursor: pointer;
-  overflow-wrap: anywhere;
-}
-
-.knowledge-graph-relation-btn:hover {
-  background: var(--bg-surface-hover);
-}
-
-.knowledge-graph-relation-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
 .knowledge-graph-list-view {
   display: grid;
   gap: var(--space-3);
@@ -598,7 +596,7 @@
 
 .knowledge-graph-search-input {
   min-height: var(--control-compact);
-  padding: 0 var(--space-6) 0 var(--space-6);
+  padding: 0 var(--space-8) 0 var(--space-8);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
   background: var(--bg-app);
@@ -609,8 +607,8 @@
 
 .knowledge-graph-search-input:focus-visible {
   outline: none;
+  border-color: var(--border-accent);
   box-shadow: var(--focus-ring);
-  border-color: var(--border-strong);
 }
 
 .knowledge-graph-search-clear {

@@ -78,7 +78,7 @@ export const STEWARD_GRANT_ACT = 'group.steward_grant';
 export const STEWARD_REVOKE_ACT = 'group.steward_revoke';
 
 /** Clause 3(d): the three resource types the owner named that exist. */
-export const STEWARD_GRANT_RESOURCE_TYPES: readonly GrantResourceType[] = ['project', 'skill', 'service'];
+export const STEWARD_GRANT_RESOURCE_TYPES: readonly GrantResourceType[] = ['project', 'skill', 'service', 'tool'];
 /** Clause 3(a) and SA-1(ii): every grant verb but `admin`. */
 export const STEWARD_GRANT_VERBS: readonly GrantVerb[] = ['read', 'write', 'use', 'invoke'];
 

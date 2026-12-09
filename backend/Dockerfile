@@ -13,7 +13,7 @@ ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
 COPY package*.json ./
 
 # Install all dependencies (needed for build)
-RUN npm install --silent --no-fund --no-audit --loglevel=error
+RUN npm ci --silent --no-fund --no-audit --loglevel=error
 
 # Copy source code
 COPY . .
@@ -34,7 +34,7 @@ WORKDIR /app
 
 # Copy package files and install production dependencies only
 COPY package*.json ./
-RUN npm install --omit=dev --silent --no-fund --no-audit --loglevel=error
+RUN npm ci --omit=dev --silent --no-fund --no-audit --loglevel=error
 
 # Copy built files from builder
 COPY --from=builder /app/dist ./dist
@@ -66,6 +66,11 @@ ARG RELEASE_DIRTY=unknown
 ARG RELEASE_BUILD_CONTEXT=unknown
 ARG RELEASE_BUILT_AT=unknown
 ARG RELAYHALL_RELEASE_VERSION=
+LABEL org.opencontainers.image.title="RelayHall Backend"
+LABEL org.opencontainers.image.description="RelayHall Core API, MCP server, and task coordination backend"
+LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.url="https://github.com/relayhall/relayhall"
+LABEL org.opencontainers.image.created=$RELEASE_BUILT_AT
 LABEL org.opencontainers.image.revision=$RELEASE_SHA
 LABEL org.opencontainers.image.source="https://github.com/relayhall/relayhall"
 LABEL org.opencontainers.image.version=$RELAYHALL_RELEASE_VERSION

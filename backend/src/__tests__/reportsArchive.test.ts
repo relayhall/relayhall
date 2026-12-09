@@ -169,13 +169,13 @@ describe('report archive lifecycle routes', () => {
       expect(bad.status).toBe(400);
       expect(((await bad.json()) as { code: string }).code).toBe('INVALID_STATUS');
     });
-    expect(manager.list).toHaveBeenCalledWith(expect.objectContaining({ status: 'archived' }), expect.any(Function));
+    expect(manager.list).toHaveBeenCalledWith(expect.objectContaining({ status: 'archived' }), expect.objectContaining({ conjunct: expect.any(Function) }));
   });
 
   it('the default list neither filters explicitly nor opts into archived rows', async () => {
     await withServer(async base => {
       expect((await fetch(`${base}/reports`)).status).toBe(200);
     });
-    expect(manager.list).toHaveBeenCalledWith(expect.objectContaining({ status: undefined, include_archived: false }), expect.any(Function));
+    expect(manager.list).toHaveBeenCalledWith(expect.objectContaining({ status: undefined, include_archived: false }), expect.objectContaining({ conjunct: expect.any(Function) }));
   });
 });

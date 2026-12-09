@@ -549,9 +549,10 @@ describe('(7) controls', () => {
     // withdraws a change request and previews one; none of them decides.
     // Note erase design v1.4 section 4.3: the erasure receipt route records the
     // run of an already approved order; it decides nothing.
+    // SD-C3 (§3(c) item 8): POST /:id/revoke revokes an approved task.connector_selection naming.
     expect(mounted).toEqual([
-      'GET /', 'GET /:id', 'GET /requests/preview', 'POST /:id/approve', 'POST /:id/deny', 'POST /:id/erasure-receipt',
-      'POST /:id/withdraw', 'POST /requests',
+      'GET /', 'GET /:id', 'GET /:id/bulk-items', 'GET /requests/preview', 'POST /:id/approve', 'POST /:id/deny',
+      'POST /:id/erasure-receipt', 'POST /:id/revoke', 'POST /:id/withdraw', 'POST /requests', 'POST /requests/bulk', 'POST /requests/preview-bulk',
     ]);
   });
 

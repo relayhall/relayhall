@@ -82,6 +82,11 @@
   animation: fadeIn var(--transition-fast) var(--ease-out);
 }
 
+/* Task workspace fills the content area edge-to-edge without the outer shell inset. */
+.main-content:has(.task-detail-page) {
+  --page-inset: var(--space-0);
+}
+
 /* Only the desktop Task workspace consumes a fixed viewport budget. The
    session banner remains a flex sibling, so it never overlaps its header. */
 @media (min-width: 1280px) and (min-height: 480px) {
@@ -178,9 +183,9 @@
 }
 
 .next-steps {
-  background: var(--status-info-soft);
-  color: var(--text-on-fill);
-  border: 1px solid var(--status-info-soft);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
 }
 
 .api-info h3,
@@ -286,7 +291,7 @@
   margin-top: 1.5rem;
   padding: 1rem;
   background: var(--status-info-soft);
-  color: var(--text-on-fill);
+  color: var(--text-primary);
   border: 1px solid var(--status-info-soft);
   border-radius: 8px;
 }

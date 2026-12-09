@@ -1,14 +1,20 @@
 import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { UNSAFE_LocationContext } from 'react-router-dom';
+import { UNSAFE_LocationContext, useParams } from 'react-router-dom';
+import { useInsideMainLandmark } from '../contexts/MainLandmarkContext';
 import { authenticatedFetch } from '../utils/auth';
 import { useMyPrincipal } from '../hooks/usePrincipals';
 import { formatDateTime } from '../utils/dateFormat';
 import { ChevronDown, ChevronUp, Search } from 'lucide-react';
 import { Button } from '../components/Button';
+import { PageHeader } from '../components/ui/PageHeader';
 import { ChipPopover, InfoTip, ToggleChip } from '../components/ui/ChipPopover';
 import { SegmentedControl, type SegmentedOption } from '../components/ui/SegmentedControl';
 import { RequestChangeButton } from '../components/approvals/RequestChangeDialog';
 import { KnowledgeReader, type KnowledgeReaderItem } from '../components/knowledge/KnowledgeReader';
+import { KnowledgeNoteEditor } from '../components/knowledge/KnowledgeNoteEditor';
+import { writableNoteSourcesOf } from '../components/knowledge/knowledgeNoteWrite';
+import { KnowledgeDocumentUpload } from '../components/knowledge/KnowledgeDocumentUpload';
+import { uploadableDocumentSourcesOf } from '../components/knowledge/knowledgeDocumentUpload';
 import { KnowledgeStatus } from '../components/knowledge/KnowledgeStatus';
 import { KnowledgeSources } from '../components/knowledge/KnowledgeSources';
 import { KnowledgeAccess } from '../components/knowledge/KnowledgeAccess';
@@ -18,6 +24,7 @@ import { originState } from '../components/knowledge/knowledgeRead';
 import { OpenInGraphLink } from '../components/knowledge/OpenInGraphLink';
 import { KnowledgeVaultGraphTab } from '../components/knowledge/KnowledgeVaultGraphTab';
 import { KnowledgeOverviewTab } from '../components/knowledge/KnowledgeOverviewTab';
+import { KnowledgeRepositoriesTab } from '../components/knowledge/KnowledgeRepositoriesTab';
 import { graphTabSourcesOf, sourceDeclaresGraph } from '../components/knowledge/knowledgeGraph';
 import { accessTabViewer } from '../components/knowledge/knowledgeAccess';
 import { noteSourcesOf } from '../components/knowledge/knowledgeNotes';
@@ -28,10 +35,12 @@ import {
   readKnowledgeSessionCache, readOpenedKnowledgeHandles, updateKnowledgeSessionScrollY, writeKnowledgeSessionCache,
 } from '../components/knowledge/knowledgeSessionCache';
 import {
-  OUTCOME_TEXT, answerOutcome, classifyKnowledgeFailure, compartmentText, emptyAnswerText, explainHit, failureMessage,
-  groupMatchView, matchView, ratingView, sourceCompartmentsText, sourceStates, unreachableFailure,
+  KNOWLEDGE_LIMIT_PER_SOURCE, KNOWLEDGE_LIMIT_PER_SOURCE_MAX, NO_CLOSE_MATCH_TEXT,
+  OUTCOME_TEXT, answerNoCloseMatch, answerOutcome, classifyKnowledgeFailure, compartmentText, emptyAnswerText, explainHit, failureMessage,
+  groupMatchView, interleaveKnowledgeGroups, matchView, ratingView, resultsCountText, sourceCompartmentsText, sourceStates, unreachableFailure,
   type KnowledgeAnswer, type KnowledgeFailure, type KnowledgeHit, type KnowledgeSource,
 } from '../components/knowledge/knowledgeModel';
+import { cleanKnowledgeSnippet, cleanKnowledgeTitle } from '../components/knowledge/knowledgeSentinels';
 import './KnowledgePage.css';
 const API = import.meta.env.VITE_API_BASE_URL || '/api';
 type Answer = KnowledgeAnswer;
@@ -44,11 +53,12 @@ type Answer = KnowledgeAnswer;
  * visit to another tab and back leaves the query, the answer and the status log
  * as they were.
  */
-type KnowledgeTab = 'overview' | 'search' | 'sources' | 'access' | 'notes' | 'graph';
+type KnowledgeTab = 'overview' | 'search' | 'sources' | 'repositories' | 'access' | 'notes' | 'graph';
 const KNOWLEDGE_TAB_OPTIONS: Array<SegmentedOption<KnowledgeTab>> = [
   { value: 'overview', label: 'Overview' },
   { value: 'search', label: 'Search' },
   { value: 'sources', label: 'Sources' },
+  { value: 'repositories', label: 'Repositories' },
 ];
 const ACCESS_TAB_OPTION: SegmentedOption<KnowledgeTab> = { value: 'access', label: 'Access' };
 const NOTES_TAB_OPTION: SegmentedOption<KnowledgeTab> = { value: 'notes', label: 'Notes' };
@@ -62,6 +72,11 @@ type NotesView = 'browse' | 'explore';
 const NOTES_VIEW_OPTIONS: Array<SegmentedOption<NotesView>> = [
   { value: 'browse', label: 'Browse' },
   { value: 'explore', label: 'Maps and links' },
+];
+type ResultsView = 'combined' | 'by-source';
+const RESULTS_VIEW_OPTIONS: Array<SegmentedOption<ResultsView>> = [
+  { value: 'combined', label: 'Combined' },
+  { value: 'by-source', label: 'By source' },
 ];
 /**
  * KV-8: the view is addressable, so a note opened from it can return to it. `?tab=sources|notes` opens that tab
@@ -80,7 +95,7 @@ export interface SearchChoices {
   superseded?: boolean;
 }
 const VALID_SEARCH_KINDS = new Set(['code', 'docs', 'data']);
-const tabFromAddress = (value: string | null): KnowledgeTab => (value === 'overview' || value === 'sources' || value === 'notes' || value === 'graph' ? value : 'search');
+const tabFromAddress = (value: string | null): KnowledgeTab => (value === 'overview' || value === 'sources' || value === 'repositories' || value === 'notes' || value === 'graph' ? value : 'search');
 export function knowledgeViewSearch(tab: KnowledgeTab, notesView: NotesView, browse: BrowseChoices, search?: SearchChoices, graphSourceId?: string, overviewSourceId?: string): string {
   const params = new URLSearchParams();
   if (tab !== 'search') params.set('tab', tab);
@@ -102,7 +117,7 @@ export function knowledgeViewSearch(tab: KnowledgeTab, notesView: NotesView, bro
     }
   }
   if (tab === 'graph' && graphSourceId) params.set('source', graphSourceId);
-  if (tab === 'overview' && overviewSourceId) params.set('source', overviewSourceId);
+  if (tab === 'overview' && overviewSourceId && overviewSourceId !== 'all') params.set('source', overviewSourceId);
   const text = params.toString();
   return text ? `?${text}` : '';
 }
@@ -129,6 +144,24 @@ function browseChoicesFrom(params: URLSearchParams): BrowseChoices {
     if (value) choices[key] = value;
   }
   return choices;
+}
+interface SearchBodyChoices {
+  q: string;
+  kinds: string[];
+  allSources: boolean;
+  selected: string[];
+  allCategories: boolean;
+  categories: string[];
+  includeArchive: boolean;
+  includeSuperseded: boolean;
+}
+/**
+ * The one `/knowledge-queries` body this page sends, for the search and again
+ * (narrowed to one source, at the per-source maximum) for "Show more from
+ * <source>" (E1191 S-KN-RESULTS).
+ */
+function knowledgeSearchBody(c: SearchBodyChoices): Record<string, unknown> {
+  return { protocol_version: 2, q: c.q, kinds: c.kinds, ...(!c.allSources ? { sources: c.selected } : {}), ...(!c.allCategories ? { categories: c.categories } : {}), includeArchive: c.includeArchive, ...(c.includeSuperseded ? { includeSuperseded: true } : {}), limitPerSource: KNOWLEDGE_LIMIT_PER_SOURCE, timeoutMs: 8000 };
 }
 const knowledgeTabId = (tab: KnowledgeTab): string => `knowledge-tab-${tab}`;
 const knowledgePanelId = (tab: KnowledgeTab): string => `knowledge-panel-${tab}`;
@@ -199,6 +232,7 @@ function failureOf(caught:unknown):KnowledgeFailure {
  */
 export function KnowledgePage() {
   // KV-8: the address the page was opened at (read once; the page writes it back as the view changes).
+  const { repositoryId: routeRepositoryId } = useParams<{ repositoryId?: string }>();
   const routerLocation=useContext(UNSAFE_LocationContext);
   const [address]=useState(()=>new URLSearchParams(routerLocation?.location.search||(typeof window!=='undefined'?window.location.search:'')));
   const initialSearch=useMemo(()=>searchChoicesFrom(address),[address]);
@@ -214,14 +248,17 @@ export function KnowledgePage() {
   const [askedQuery,setAskedQuery]=useState(()=>initialSearch.q??'');
   const [explained,setExplained]=useState<Set<string>>(()=>new Set());
   const [reading,setReading]=useState<KnowledgeReaderItem|null>(null);
+  const [noteEditorOpen,setNoteEditorOpen]=useState(false);
+  const [uploadOpen,setUploadOpen]=useState(false);
   // Line 2 (the status panel): every search run on this page, its answer or its
   // failure, in memory only. A reload starts it again; nothing is stored.
   const [searchLog,setSearchLog]=useState<KnowledgeSearchRecord[]>([]);
-  const [tab,setTab]=useState<KnowledgeTab>(()=>tabFromAddress(address.get('tab')));
+  const [tab,setTab]=useState<KnowledgeTab>(()=>routeRepositoryId ? 'repositories' : tabFromAddress(address.get('tab')));
   const [workspaceMaximized,setWorkspaceMaximized]=useState(false);
   useEffect(()=>{if(tab!=='graph')setWorkspaceMaximized(false);},[tab]);
   // Source status is collapsed until the reader opens it. It stays mounted, hidden, so its own state (the recorded figures) survives a collapse.
   const [statusOpen,setStatusOpen]=useState(false);
+  const [resultsView,setResultsView]=useState<ResultsView>('combined');
   const { me, scopes, loading: meLoading }=useMyPrincipal();
   const principalId=me?.id??null;
   const openedHandles=useMemo(()=>(isValidPrincipalId(principalId)?readOpenedKnowledgeHandles(principalId):new Set<string>()),[principalId,openedTick]);
@@ -232,6 +269,12 @@ export function KnowledgePage() {
     void accessTabViewer({role:me.role,scopes,sources}).then(v=>{if(live)setAccessViewer(v);}).catch(()=>{if(live)setAccessViewer(null);});
     return()=>{live=false;};},[me,scopes,loaded,sources]);
   const noteSources=useMemo(()=>noteSourcesOf(sources),[sources]);
+  const writableNoteSources=useMemo(()=>writableNoteSourcesOf(sources),[sources]);
+  const hasNoteWriteScope=scopes===undefined||scopes===null||scopes.includes('root')||scopes.includes('knowledge-contents:write');
+  const canComposeNote=loaded&&!error&&hasNoteWriteScope&&writableNoteSources.length>0;
+  const documentUploadSources=useMemo(()=>uploadableDocumentSourcesOf(sources),[sources]);
+  const hasDocumentWriteScope=scopes===undefined||scopes===null||scopes.includes('root')||scopes.includes('knowledge-documents:write');
+  const canUploadDocument=loaded&&!error&&hasDocumentWriteScope&&documentUploadSources.length>0;
   const browseSources=useMemo(()=>browseSourcesOf(sources),[sources]);
   const graphSources=useMemo(()=>graphTabSourcesOf(sources),[sources]);
   const hasNotes=noteSources.length>0||browseSources.length>0;
@@ -278,10 +321,27 @@ export function KnowledgePage() {
   const changeIncludeArchive=(value:boolean)=>{archiveTouched.current=true;setIncludeArchive(value);};
   // Search ratings (S9): the source hides older versions unless asked; this page asks only on this choice.
   const [includeSuperseded,setIncludeSuperseded]=useState(()=>Boolean(initialSearch.superseded));
+  // E1191 S-KN-RESULTS: the body of the answer on screen, the per-source limit each group was asked at, and the
+  // one "Show more" request in flight. A new search bumps the generation, so a late "more" answer is dropped.
+  type SearchSnapshot={choices:SearchChoices;activeQ:string;activeKinds:string[];activeAllSources:boolean;activeSelected:string[];activeAllCategories:boolean;activeCategories:string[];activeArchive:boolean;activeSuperseded:boolean;body:Record<string,unknown>;searchCacheKey:string|null;};
+  const lastSearchBody=useRef<Record<string,unknown>|null>(null);
+  const lastSearchSnapshot=useRef<SearchSnapshot|null>(null);
+  const searchGeneration=useRef(0);
+  const [shownLimits,setShownLimits]=useState<Record<string,number>>({});
+  // Per source: the "more" answer reported nothing cut (no truncatedResults, invalidResults or partial entry for it).
+  const [moreComplete,setMoreComplete]=useState<Record<string,boolean>>({});
+  const [moreBusy,setMoreBusy]=useState<string|null>(null);
+  const [moreFailure,setMoreFailure]=useState<{sourceId:string;text:string}|null>(null);
+  const hasCodemapSource=useMemo(()=>sources.some(s=>(s.categories??[]).includes('relaybrain:codemap')),[sources]);
+  const [includeCodemap,setIncludeCodemap]=useState(()=>Boolean(initialSearch.sources?.includes('codemap')));
   useEffect(()=>{let live=true;api('/knowledge-sources').then(v=>{if(live){setSources(Array.isArray(v.sources)?v.sources:[]);setLoaded(true);}}).catch(e=>{if(live){fail(e,'list');setLoaded(true);}});return()=>{live=false;};},[listAttempt]);
   const vocabulary=[...new Set(sources.filter(s=>allSources || selected.includes(s.id)).flatMap(s=>s.categories??[]))].sort();
   const toggle=(xs:string[],x:string)=>xs.includes(x)?xs.filter(v=>v!==x):[...xs,x];
-  const runSearch=async(overrideChoices?:SearchChoices)=>{setError('');setRetryable(null);setReading(null);setExplained(new Set());setRestoredAt(null);
+  const executeSearchSnapshot=async(snap:SearchSnapshot)=>{setError('');setRetryable(null);setReading(null);setExplained(new Set());setRestoredAt(null);
+    setSubmittedSearch(snap.choices);lastSearchSnapshot.current=snap;lastSearchBody.current=snap.body;searchGeneration.current+=1;setShownLimits({});setMoreComplete({});setMoreBusy(null);setMoreFailure(null);
+    setBusy(true);setAnswer(null);setAskedQuery(snap.activeQ);try{const value:Answer=await api('/knowledge-queries',snap.body);setAnswer(value);setSearchLog(log=>appendSearchRecord(log,{kind:'answer',answer:value}));if(isValidPrincipalId(principalId)&&snap.searchCacheKey)writeKnowledgeSessionCache(principalId,snap.searchCacheKey,{kind:'search',scrollY:typeof window!=='undefined'?window.scrollY:0,query:snap.activeQ,askedQuery:snap.activeQ,answer:value,selected:snap.activeSelected,allSources:snap.activeAllSources,kinds:snap.activeKinds,categories:snap.activeCategories,allCategories:snap.activeAllCategories,includeArchive:snap.activeArchive,includeSuperseded:snap.activeSuperseded});}catch(e){fail(e,'search');setSearchLog(log=>appendSearchRecord(log,{kind:'failed',failure:failureOf(e)}));}finally{setBusy(false);}
+  };
+  const runSearch=async(overrideChoices?:SearchChoices)=>{setError('');setRetryable(null);
     const activeQ=overrideChoices?.q??q;
     const activeKinds=overrideChoices?.kinds?[...overrideChoices.kinds]:kinds;
     const activeAllSources=overrideChoices?(!overrideChoices.sources):allSources;
@@ -291,10 +351,12 @@ export function KnowledgePage() {
     const activeArchive=overrideChoices?.archive!==undefined?Boolean(overrideChoices.archive):includeArchive;
     const activeSuperseded=overrideChoices?.superseded!==undefined?Boolean(overrideChoices.superseded):includeSuperseded;
     if(!activeKinds.length || (!activeAllSources&&!activeSelected.length) || (!activeAllCategories&&!activeCategories.length)){setError('Choose at least one value in each narrowed selector.');return;}
-    const nextChoices:SearchChoices={q:activeQ,...(!activeAllSources?{sources:activeSelected}:{}),...(activeKinds.join(',')!=='code,docs,data'?{kinds:activeKinds}:{}),...(!activeAllCategories?{categories:activeCategories}:{}),...(activeArchive?{archive:true}:{}),...(activeSuperseded?{superseded:true}:{})};
-    setSubmittedSearch(nextChoices);
-    const searchCacheKey=knowledgeViewSearch('search','browse',{},nextChoices);
-    setBusy(true);setAnswer(null);setAskedQuery(activeQ);try{const value:Answer=await api('/knowledge-queries',{protocol_version:2,q:activeQ,kinds:activeKinds,...(!activeAllSources?{sources:activeSelected}:{}),...(!activeAllCategories?{categories:activeCategories}:{}),includeArchive:activeArchive,...(activeSuperseded?{includeSuperseded:true}:{}),limitPerSource:8,timeoutMs:8000});setAnswer(value);setSearchLog(log=>appendSearchRecord(log,{kind:'answer',answer:value}));if(isValidPrincipalId(principalId)&&searchCacheKey)writeKnowledgeSessionCache(principalId,searchCacheKey,{kind:'search',scrollY:typeof window!=='undefined'?window.scrollY:0,query:activeQ,askedQuery:activeQ,answer:value,selected:activeSelected,allSources:activeAllSources,kinds:activeKinds,categories:activeCategories,allCategories:activeAllCategories,includeArchive:activeArchive,includeSuperseded:activeSuperseded});}catch(e){fail(e,'search');setSearchLog(log=>appendSearchRecord(log,{kind:'failed',failure:failureOf(e)}));}finally{setBusy(false);}
+    const activeCodemap=hasCodemapSource&&includeCodemap;
+    const querySources=activeCodemap?[...(activeAllSources?sources.map(s=>s.id):activeSelected.filter(id=>id!=='codemap')),'codemap']:(!activeAllSources?activeSelected:undefined);
+    const choices:SearchChoices={q:activeQ,...(querySources?{sources:querySources}:{}),...(activeKinds.join(',')!=='code,docs,data'?{kinds:activeKinds}:{}),...(!activeAllCategories?{categories:activeCategories}:{}),...(activeArchive?{archive:true}:{}),...(activeSuperseded?{superseded:true}:{})};
+    const searchCacheKey=knowledgeViewSearch('search','browse',{},choices);
+    const body=knowledgeSearchBody({q:activeQ,kinds:activeKinds,allSources:querySources?false:activeAllSources,selected:querySources??activeSelected,allCategories:activeAllCategories,categories:activeCategories,includeArchive:activeArchive,includeSuperseded:activeSuperseded});
+    await executeSearchSnapshot({choices,activeQ,activeKinds,activeAllSources,activeSelected,activeAllCategories,activeCategories,activeArchive,activeSuperseded,body,searchCacheKey});
   };
   const initialRestoreHandled=useRef(!initialSearch.q);
   const pendingScrollYRef=useRef<number|null>(null);
@@ -309,6 +371,8 @@ export function KnowledgePage() {
         setKinds(cached.kinds);setCategories(cached.categories);setAllCategories(cached.allCategories);
         archiveTouched.current=true;setIncludeArchive(cached.includeArchive);setIncludeSuperseded(cached.includeSuperseded);
         pendingScrollYRef.current=cached.scrollY;
+        lastSearchBody.current=knowledgeSearchBody({q:cached.askedQuery,kinds:cached.kinds,allSources:cached.allSources,selected:cached.selected,allCategories:cached.allCategories,categories:cached.categories,includeArchive:cached.includeArchive,includeSuperseded:cached.includeSuperseded});
+        searchGeneration.current+=1;setShownLimits({});setMoreComplete({});setMoreFailure(null);
         setAnswer(cached.answer);setRestoredAt(cached.savedAt);
         return;
       }
@@ -327,10 +391,41 @@ export function KnowledgePage() {
     }
   },[answer,restoredAt]);
   const search=(e:React.FormEvent)=>{e.preventDefault();void runSearch();};
-  const retry=()=>{if(retryable==='list'){setError('');setRetryable(null);setLoaded(false);setListAttempt(n=>n+1);}else if(retryable==='search')void runSearch();};
+  const retry=()=>{if(retryable==='list'){setError('');setRetryable(null);setLoaded(false);setListAttempt(n=>n+1);}else if(retryable==='search')void(lastSearchSnapshot.current?executeSearchSnapshot(lastSearchSnapshot.current):runSearch());};
   const sourceName=(id:string)=>sources.find(s=>s.id===id)?.name??answer?.groups.find(g=>g.sourceId===id)?.sourceSlug??id;
   const explain=(hit:KnowledgeHit,sourceId:string,rank:number,groupSize:number)=>answer?explainHit({hit,rank,groupSize,sourceId,sourceLabel:sourceName(sourceId),coverage:answer.coverage,query:askedQuery,formatInstant:(value)=>formatDateTime(value,value)}):[];
   const toggleExplain=(key:string)=>setExplained(current=>{const next=new Set(current);if(next.has(key))next.delete(key);else next.add(key);return next;});
+  // E1191 S-KN-RESULTS: ask ONE source again for up to 25 results and put its answer in place of its group. The
+  // source's own order is kept and nothing is merged or re-ranked; if it does not answer, the first results stay.
+  const showMore=async(sourceId:string)=>{
+    const base=lastSearchBody.current;if(!base||moreBusy)return;
+    const generation=searchGeneration.current;
+    setMoreBusy(sourceId);setMoreFailure(null);
+    try{
+      const value:Answer=await api('/knowledge-queries',{...base,sources:[sourceId],limitPerSource:KNOWLEDGE_LIMIT_PER_SOURCE_MAX});
+      if(generation!==searchGeneration.current)return;
+      setSearchLog(log=>appendSearchRecord(log,{kind:'answer',answer:value}));
+      const group=value.groups.find(g=>g.sourceId===sourceId);
+      if(!group||!value.coverage.answered.includes(sourceId)){setMoreFailure({sourceId,text:`${sourceName(sourceId)} did not answer the request for more results; the first results are kept.`});return;}
+      setAnswer(current=>current?{...current,groups:current.groups.map(g=>g.sourceId===sourceId?group:g)}:current);
+      setShownLimits(limits=>({...limits,[sourceId]:KNOWLEDGE_LIMIT_PER_SOURCE_MAX}));
+      const moreCov=value.coverage;
+      const complete=!moreCov.truncatedResults.includes(sourceId)&&!moreCov.invalidResults.includes(sourceId)&&!(moreCov.partialSources??[]).some(p=>p.id===sourceId);
+      setMoreComplete(current=>({...current,[sourceId]:complete}));
+    }catch(e){
+      if(generation!==searchGeneration.current)return;
+      setSearchLog(log=>appendSearchRecord(log,{kind:'failed',failure:failureOf(e)}));
+      setMoreFailure({sourceId,text:`More results from ${sourceName(sourceId)} could not be loaded; the first results are kept. ${failureMessage(failureOf(e))}`});
+    }finally{if(generation===searchGeneration.current)setMoreBusy(null);}
+  };
+  const moreControl=(g:{sourceId:string;results:readonly unknown[]})=>{
+    const label=sourceName(g.sourceId),limit=shownLimits[g.sourceId]??KNOWLEDGE_LIMIT_PER_SOURCE,failure=moreFailure?.sourceId===g.sourceId?moreFailure.text:null;
+    let body:React.ReactNode=null;
+    if(limit>=KNOWLEDGE_LIMIT_PER_SOURCE_MAX)body=<p className="knowledge-more-note">{g.results.length>=KNOWLEDGE_LIMIT_PER_SOURCE_MAX?`Showing the first ${KNOWLEDGE_LIMIT_PER_SOURCE_MAX} results from ${label}, the most one search returns per source. Narrow the search to reach others.`:moreComplete[g.sourceId]?`All ${g.results.length} results from ${label} are shown.`:`Showing ${g.results.length} ${g.results.length===1?'result':'results'} from ${label}.`}</p>;
+    else if(g.results.length>=limit)body=<Button variant="secondary" size="compact" disabled={moreBusy!==null} onClick={()=>void showMore(g.sourceId)}>{moreBusy===g.sourceId?'Loading…':`Show more from ${label}`}</Button>;
+    if(!body&&!failure)return null;
+    return <div className="knowledge-more" key={`more-${g.sourceId}`}>{body}{failure&&<p className="knowledge-more-failure" role="alert">{failure}</p>}</div>;
+  };
   // The chips read the same state the checkboxes inside them edit.
   const sourcesSummary=allSources?'all':selected.length===1?sourceName(selected[0]):`${selected.length} of ${sources.length}`;
   const categoriesSummary=allCategories?'all':categories.length<=2&&categories.length>0?categories.join(', '):`${categories.length} selected`;
@@ -338,13 +433,27 @@ export function KnowledgePage() {
   const outcome=cov?answerOutcome(cov):null;
   const states=cov?sourceStates(cov,sourceName):[];
   const total=answer?answer.groups.reduce((n,g)=>n+g.results.length,0):0;
+  const countText=answer?resultsCountText(answer.groups):null;
+  const noCloseMatch=answer?answerNoCloseMatch(answer.groups):false;
   const mainClassName=['knowledge-page',(tab==='graph'||tab==='overview')?'knowledge-page--wide':'',(tab==='graph'&&workspaceMaximized)?'knowledge-page--maximized':''].filter(Boolean).join(' ');
-  return <main className={mainClassName}>
-    <header><p className="knowledge-eyebrow">Your authorized sources</p><h1>Knowledge</h1><p>Search the knowledge sources you may read; the core checks your access on every request.</p></header>
+  const PageRoot=useInsideMainLandmark()?'div':'main';
+  return <PageRoot className={mainClassName}>
+    <PageHeader
+      eyebrow={<span className="knowledge-eyebrow">Your authorized sources</span>}
+      title="Knowledge"
+      subtitle="Search the knowledge sources you may read; the core checks your access on every request."
+      className="knowledge-header-row"
+      actionsClassName="knowledge-header-actions"
+      secondaryActions={[
+        ...(canUploadDocument ? [{ id: 'upload-file', label: 'Upload file', onClick: () => setUploadOpen(true) }] : []),
+        ...(canComposeNote ? [{ id: 'new-note', label: 'New note', onClick: () => setNoteEditorOpen(true) }] : []),
+      ]}
+    />
     <SegmentedControl<KnowledgeTab> ariaLabel="Knowledge view" className="knowledge-tabs" options={tabOptions} value={tab} onChange={chooseTab} tabs={KNOWLEDGE_TAB_IDS}/>
     <div role="tabpanel" id={knowledgePanelId(tab)} aria-labelledby={knowledgeTabId(tab)} tabIndex={0} className="knowledge-panel">
-    {tab==='overview'&&<KnowledgeOverviewTab sources={sources} sourcesLoaded={loaded} initialSourceId={overviewSourceId} onSourceChange={setOverviewSourceId}/>}
+    {tab==='overview'&&<KnowledgeOverviewTab sources={sources} sourcesLoaded={loaded} initialSourceId={overviewSourceId} onSourceChange={setOverviewSourceId} onOpenBrowseNotes={(sourceId)=>{setBrowseChoices({sourceId,show:'all',order:'title'});setNotesView('browse');setTab('notes');}}/>}
     {tab==='sources'&&<KnowledgeSources/>}
+    {tab==='repositories'&&<KnowledgeRepositoriesTab initialRepositoryId={routeRepositoryId??null}/>}
     {tab==='access'&&accessViewer&&<KnowledgeAccess viewer={accessViewer} sources={sources}/>}
     {tab==='notes'&&hasNotes&&<>
       {browseSources.length>0&&noteSources.length>0&&<SegmentedControl<NotesView> ariaLabel="Notes view" className="knowledge-view-switch" options={NOTES_VIEW_OPTIONS} value={shownNotesView} onChange={setNotesView}/>}
@@ -364,6 +473,7 @@ export function KnowledgePage() {
         <Button type="submit" disabled={busy||!loaded}>{busy?'Working…':'Search'}</Button>
       </div>
       <div className="knowledge-chips" role="group" aria-label="Search filters">
+        <span className="knowledge-chips-label" aria-hidden="true">Filters:</span>
         <ChipPopover name="Sources" summary={sourcesSummary} footer={loaded?<RequestChangeButton target={{kind:'knowledge',sources:sources.map(s=>({id:s.id,name:s.name}))}} intro="Missing a Project's notes?"/>:undefined}>
           <label className="knowledge-chip-option"><input type="checkbox" checked={allSources} onChange={e=>setAllSources(e.target.checked)}/>All authorized</label>{!allSources&&sources.map(s=><div className="knowledge-source-option" key={s.id}><label className="knowledge-chip-option"><input type="checkbox" checked={selected.includes(s.id)} onChange={()=>setSelected(toggle(selected,s.id))} aria-describedby={`knowledge-source-${s.id}`}/>{s.name}</label><span className="knowledge-source-note" id={`knowledge-source-${s.id}`}>{sourceCompartmentsText(s)}</span></div>)}
         </ChipPopover>
@@ -375,6 +485,7 @@ export function KnowledgePage() {
         </ChipPopover>
         <ToggleChip pressed={includeArchive} onPressedChange={changeIncludeArchive}>Include archive</ToggleChip>
         <ToggleChip pressed={includeSuperseded} onPressedChange={setIncludeSuperseded}>Show older versions</ToggleChip>
+        {hasCodemapSource&&<ToggleChip pressed={includeCodemap} onPressedChange={setIncludeCodemap}>Include CodeMap</ToggleChip>}
       </div>
       <p className="knowledge-disclosure"><span>Searching {sources.filter(s=>allSources||selected.includes(s.id)).map(s=>s.name).join(', ')||'none'}</span><InfoTip label="Where this query goes">This query will be sent to eligible sources in this selection. Identity-filtered sources receive your source-specific identity and permitted groups.</InfoTip></p>
     </form>
@@ -387,15 +498,17 @@ export function KnowledgePage() {
       {cov.invalidResults.length>0&&<p>Invalid source results were omitted.</p>}<small>Audit reference: {answer?.auditRef}</small>
     </section>}
     {restoredAt!==null&&answer&&cov&&<div className="knowledge-restored-banner" role="status"><span>{`Restored from ${formatRestoredTime(restoredAt)} — Re-run search to refresh`}</span><Button variant="secondary" size="compact" onClick={()=>{const searchCacheKey=knowledgeViewSearch('search','browse',{},submittedSearch);if(isValidPrincipalId(principalId)&&searchCacheKey)clearKnowledgeSessionCacheEntry(principalId,searchCacheKey);void runSearch();}}>Refresh</Button></div>}
-    {answer&&cov&&<section className="knowledge-results" aria-label="Results">
-      {total===0&&<p className="knowledge-empty" role="status">{emptyAnswerText(cov)}</p>}
-      {answer.groups.map((g,gi)=>{const label=sourceName(g.sourceId),groupSource=sources.find(s=>s.id===g.sourceId),canGraph=sourceDeclaresGraph(groupSource),gm=groupMatchView(g),hasReading=Boolean(gm.readAs||gm.rules.length||gm.rerankerNote||gm.hint);return <section className="knowledge-group" key={g.sourceId} aria-labelledby={`knowledge-group-${gi}`}><h2 id={`knowledge-group-${gi}`}>{label}</h2>{hasReading&&<div className="knowledge-reading">{gm.readAs&&<span className="knowledge-reading-kinds">{gm.readAs}</span>}{gm.rules.map((rule,ri)=><span className="knowledge-rating-chip" key={`${ri}-${rule}`}>{rule}</span>)}{gm.rerankerNote&&<span className="knowledge-reading-reranker">{gm.rerankerNote}</span>}{gm.hint&&<p className="knowledge-reading-hint">{gm.hint}</p>}</div>}{!g.results.length?<p>No matching authorized results.</p>:<>
-        {gm.noStrongMatch&&<p className="knowledge-no-strong-match" role="status">No strong match</p>}
-        <ol className="knowledge-result-list">{g.results.map((h,i)=>{
-        const key=`${gi}-${i}`,open=explained.has(key),rows=explain(h,g.sourceId,i+1,g.results.length),rating=ratingView(h),mv=matchView(h,askedQuery);
-        return <li className="knowledge-result" key={h.handle+i}>
+    {answer&&cov&&(()=>{
+      const visibleGroups = answer.groups;
+      const renderResultCard = (h: KnowledgeHit, sourceId: string, label: string, gi: number, i: number, groupSize: number, canGraph: boolean) => {
+        const hitTitle=cleanKnowledgeTitle(h.title);
+        const hitSnippet=cleanKnowledgeSnippet(h.snippet);
+        const cleanedHit={...h,title:hitTitle,snippet:hitSnippet};
+        const key=`${gi}-${i}`,open=explained.has(key),rows=explain(cleanedHit,sourceId,i+1,groupSize),rating=ratingView(h),mv=matchView(cleanedHit,askedQuery);
+        return <li className="knowledge-result" key={`${sourceId}:${h.handle}:${i}`}>
           <div className="knowledge-tags">{h.contentKind}{h.category?' · '+h.category:''} · {compartmentText(h.compartment)}</div>
           <div className="knowledge-rating" role="group" aria-label={`Rating of result ${i+1}`}>
+            <span className="knowledge-source-pill">{label}</span>
             <span className="knowledge-rank">Rank {i+1}</span>
             <span className="knowledge-match-summary">{mv.summary}</span>
             {rating.barPercent!==null&&<span className="knowledge-rating-bar" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={rating.barPercent} aria-label={`${rating.barLabel==='rank agreement'?'Rank agreement':'Score'} ${rating.barPercent}% of the best possible`}><span className="knowledge-rating-fill" style={{width:`${rating.barPercent}%`}}/></span>}
@@ -404,18 +517,53 @@ export function KnowledgePage() {
             {mv.rules.map((rule,ri)=><span className="knowledge-rating-chip" key={`${ri}-${rule}`}>{rule}</span>)}
             {rating.authority&&<span className="knowledge-rating-chip knowledge-rating-authority">{rating.authority}</span>}
             {rating.superseded==='word'&&<span className="knowledge-rating-chip knowledge-rating-superseded">Superseded</span>}
-            {rating.superseded==='link'&&<Button variant="secondary" size="compact" className="knowledge-rating-newer" ariaLabel={`Superseded: open the newer version of ${h.title}`} onClick={()=>setReading({handle:h.superseded!.by!,title:`Newer version of ${h.title}`,sourceLabel:label,facts:[]})}>Superseded · open newer</Button>}
+            {rating.superseded==='link'&&<Button variant="secondary" size="compact" className="knowledge-rating-newer" ariaLabel={`Superseded: open the newer version of ${hitTitle}`} onClick={()=>setReading({handle:h.superseded!.by!,title:`Newer version of ${hitTitle}`,sourceLabel:label,facts:[]})}>Superseded · open newer</Button>}
             {openedHandles.has(h.handle)&&<span className="knowledge-opened-badge">Opened</span>}
           </div>
-          <h3 className="knowledge-result-title"><button type="button" className="knowledge-title" aria-haspopup="dialog" onClick={()=>setReading({handle:h.handle,title:h.title,sourceLabel:label,sourceId:g.sourceId,facts:rows,...(h.original?{originalHandle:h.original,derivedSnippet:h.snippet}:{})})}>{h.title}</button></h3>
-          <p className="knowledge-snippet">{h.snippet}</p>
+          <h3 className="knowledge-result-title"><button type="button" className="knowledge-title" aria-haspopup="dialog" onClick={()=>setReading({handle:h.handle,title:hitTitle,sourceLabel:label,sourceId,facts:rows,...(h.original?{originalHandle:h.original,derivedSnippet:hitSnippet}:{})})}>{hitTitle}</button></h3>
+          {hitSnippet&&<blockquote className="knowledge-snippet">{hitSnippet}</blockquote>}
           <div className="knowledge-result-meta"><span>Source: {label}</span>
-            <Button variant="secondary" size="compact" ariaExpanded={open} ariaControls={`knowledge-explain-${key}`} ariaLabel={`Why this matched: ${h.title}`} onClick={()=>toggleExplain(key)}>Why this matched</Button>
-            {h.original&&<Button variant="secondary" size="compact" ariaLabel={`Preview original attachment: ${h.title}`} onClick={()=>setReading({handle:h.handle,title:h.title,sourceLabel:label,sourceId:g.sourceId,facts:rows,originalHandle:h.original,derivedSnippet:h.snippet,autoLoadAttachment:true})}>Preview original attachment</Button>}
-            {canGraph&&<OpenInGraphLink sourceId={g.sourceId} handle={h.handle} state={readState} className="knowledge-result-graph-link" ariaLabel={`Open in graph: ${h.title}`} onClick={()=>markHandleOpened(h.handle)}/>}</div>
+            <Button variant="secondary" size="compact" ariaExpanded={open} ariaControls={`knowledge-explain-${key}`} ariaLabel={`Why this matched: ${hitTitle}`} onClick={()=>toggleExplain(key)}>Why this matched</Button>
+            {h.original&&<Button variant="secondary" size="compact" ariaLabel={`Preview original attachment: ${hitTitle}`} onClick={()=>setReading({handle:h.handle,title:hitTitle,sourceLabel:label,sourceId,facts:rows,originalHandle:h.original,derivedSnippet:hitSnippet,autoLoadAttachment:true})}>Preview original attachment</Button>}
+            {canGraph&&<OpenInGraphLink sourceId={sourceId} handle={h.handle} state={readState} className="knowledge-result-graph-link" ariaLabel={`Open in graph: ${hitTitle}`} onClick={()=>markHandleOpened(h.handle)}/>}</div>
           <dl className="knowledge-explain" id={`knowledge-explain-${key}`} hidden={!open}>{rows.map(row=><React.Fragment key={row.term}><dt>{row.term}</dt><dd>{row.detail}</dd></React.Fragment>)}</dl>
-        </li>;})}</ol></>}</section>;})}
-    </section>}
+        </li>;
+      };
+      const combinedItems = resultsView === 'combined' ? interleaveKnowledgeGroups(visibleGroups) : [];
+      const groupSummaries = resultsView === 'combined' ? visibleGroups.map((g, gi) => {
+        const label = sourceName(g.sourceId);
+        const gm = groupMatchView(g);
+        const hasReading = Boolean(gm.readAs || gm.rules.length || gm.rerankerNote || gm.hint);
+        return { g, gi, label, gm, hasReading };
+      }).filter((item) => item.hasReading || item.gm.noStrongMatch || !item.g.results.length) : [];
+      return <section className="knowledge-results" aria-label="Results">
+        {visibleGroups.length>0&&<div className="knowledge-results-header">
+          {countText&&<p className="knowledge-results-count">{countText}</p>}
+          <SegmentedControl<ResultsView> ariaLabel="Results view" className="knowledge-results-switch" options={RESULTS_VIEW_OPTIONS} value={resultsView} onChange={setResultsView}/>
+        </div>}
+        {total===0&&<p className="knowledge-empty" role="status">{emptyAnswerText(cov)}</p>}
+        {noCloseMatch&&<p className="knowledge-no-close-match" role="status">{NO_CLOSE_MATCH_TEXT}</p>}
+        {resultsView==='combined'?<>
+          {groupSummaries.length>0&&<div className="knowledge-combined-summaries">{groupSummaries.map(({ g, label, gm, hasReading })=>(
+            <div className="knowledge-combined-group-note" key={g.sourceId}>
+              <span className="knowledge-source-pill">{label}</span>
+              {hasReading&&<div className="knowledge-reading">{gm.readAs&&<span className="knowledge-reading-kinds">{gm.readAs}</span>}{gm.rules.map((rule,ri)=><span className="knowledge-rating-chip" key={`${ri}-${rule}`}>{rule}</span>)}{gm.rerankerNote&&<span className="knowledge-reading-reranker">{gm.rerankerNote}</span>}{gm.hint&&<p className="knowledge-reading-hint">{gm.hint}</p>}</div>}
+              {gm.noStrongMatch&&<span className="knowledge-no-strong-match" role="status">No strong match</span>}
+              {!g.results.length&&<span className="knowledge-combined-empty">No matching authorized results.</span>}
+            </div>
+          ))}</div>}
+          {combinedItems.length>0&&<ol className="knowledge-result-list">{combinedItems.map(({ group, groupIndex, hit, rankIndex })=>{
+            const label=sourceName(group.sourceId);
+            const groupSource=sources.find(s=>s.id===group.sourceId);
+            const canGraph=sourceDeclaresGraph(groupSource);
+            return renderResultCard(hit, group.sourceId, label, groupIndex, rankIndex, group.results.length, canGraph);
+          })}</ol>}
+          {combinedItems.length>0&&visibleGroups.map(g=>moreControl(g))}
+        </>:visibleGroups.map((g,gi)=>{const label=sourceName(g.sourceId),groupSource=sources.find(s=>s.id===g.sourceId),canGraph=sourceDeclaresGraph(groupSource),gm=groupMatchView(g),hasReading=Boolean(gm.readAs||gm.rules.length||gm.rerankerNote||gm.hint);return <section className="knowledge-group" key={g.sourceId} aria-labelledby={`knowledge-group-${gi}`}><h2 id={`knowledge-group-${gi}`}>{label}</h2>{hasReading&&<div className="knowledge-reading">{gm.readAs&&<span className="knowledge-reading-kinds">{gm.readAs}</span>}{gm.rules.map((rule,ri)=><span className="knowledge-rating-chip" key={`${ri}-${rule}`}>{rule}</span>)}{gm.rerankerNote&&<span className="knowledge-reading-reranker">{gm.rerankerNote}</span>}{gm.hint&&<p className="knowledge-reading-hint">{gm.hint}</p>}</div>}{!g.results.length?<p>No matching authorized results.</p>:<>
+          {gm.noStrongMatch&&<p className="knowledge-no-strong-match" role="status">No strong match</p>}
+          <ol className="knowledge-result-list">{g.results.map((h,i)=>renderResultCard(h,g.sourceId,label,gi,i,g.results.length,canGraph))}</ol>{moreControl(g)}</>}</section>;})}
+      </section>;
+    })()}
     {loaded&&sources.length>0&&<div className="knowledge-status-disclosure">
       <Button variant="secondary" size="compact" icon={statusOpen?<ChevronUp size={16}/>:<ChevronDown size={16}/>} ariaExpanded={statusOpen} ariaControls="knowledge-status-region" onClick={()=>setStatusOpen(open=>!open)}>Source status</Button>
       <div id="knowledge-status-region" hidden={!statusOpen}><KnowledgeStatus sources={sources} log={searchLog} label={sourceName}/></div>
@@ -423,6 +571,8 @@ export function KnowledgePage() {
     </>}
     </>}
     {reading&&<KnowledgeReader item={reading} onClose={()=>setReading(null)} fullPageState={readState}/>}
+    {noteEditorOpen&&<KnowledgeNoteEditor sources={sources} onClose={()=>setNoteEditorOpen(false)} onOpenCommitted={(item)=>setReading(item)}/>}
+    {uploadOpen&&<KnowledgeDocumentUpload sources={sources} onClose={()=>setUploadOpen(false)} onOpenCommitted={(item)=>setReading(item)}/>}
     </div>
-  </main>;
+  </PageRoot>;
 }

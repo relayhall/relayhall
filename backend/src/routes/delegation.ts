@@ -43,12 +43,16 @@ import {
 } from '../services/ApprovalService';
 import { auditService } from '../services/AuditService';
 import { warrantService, WarrantError } from '../services/WarrantService';
-import { AgentMintError, validateRequestedScopes, normalizeMintRole } from '../services/AgentMintService';
+import { storedAgentQuota } from '../services/QuotaOverrideService';
+import {
+  AGENT_REQUESTED_MAX_AGE_HOURS_CAP, AgentMintError, validateRequestedScopes, normalizeMintRole, mintRoleIsShepherd,
+} from '../services/AgentMintService';
 import { validateRules, AccessProfileError } from '../services/AccessProfileService';
 import { stepUpService, StepUpError, stepUpChallengeBody } from '../services/StepUpService';
 import { auditActorFromRequest } from '../utils/auditActor';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { pool } from '../db/connection';
+import { RequestFaultError } from '../utils/httpErrors';
 import { boardEndpointFor, composeOnboardingPack } from '../utils/onboardingPack';
 import { generateTaskPromptWithSkills } from '../utils/promptTemplate';
 import { taskManagerDB } from '../services/TaskManagerDB';
@@ -56,6 +60,8 @@ import { actorFromRequest, filterAuthorizedResources } from '../middleware/share
 import type { MintedAgentPack } from '../services/AgentMintService';
 import { isBearerCredentialKind, isLoginSessionKind } from '../utils/administratorSession';
 import { withRequesterFulfilment } from './knowledge';
+import { bulkChangeRequestService } from '../services/BulkChangeRequestService';
+import { encodeMyRequestsCursor, myRequestItems, parseSubtreePaginationQuery } from '../services/MyRequestsService';
 
 const router = Router();
 
@@ -129,9 +135,14 @@ function packResponse(req: AuthRequest, pack: MintedAgentPack, brief: string): M
 
 function sendMintError(res: Response, e: unknown): boolean {
   if (e instanceof ApprovalError || e instanceof WarrantError || e instanceof AgentMintError
-    || e instanceof StepUpError || e instanceof AccessProfileError) {
+    || e instanceof StepUpError || e instanceof AccessProfileError || e instanceof RequestFaultError) {
+    const details = (e instanceof AgentMintError || e instanceof RequestFaultError) && 'details' in e ? (e as { details?: unknown }).details : undefined;
     // Card 7a99d63e (SU-14): what to step up for, on STEP_UP_REQUIRED.
-    res.status(e.status).json({ error: 'Refused', code: e.code, message: e.message, ...stepUpChallengeBody(e) });
+    // F7-QUOTA S2 (design section 3.3): a quota refusal names the quota, limit, used, window and source.
+    const quota = e instanceof ApprovalError && e.code === 'MINT_QUOTA_EXCEEDED' && e.refusal ? e.refusal
+      // F7-QUOTA S3 (design 1.3): RUN_RATE_EXCEEDED names the same fields.
+      : e instanceof WarrantError ? e.detail : {};
+    res.status(e.status).json({ error: 'Refused', code: e.code, message: e.message, ...quota, ...(details !== undefined ? { details } : {}), ...stepUpChallengeBody(e) });
     return true;
   }
   return false;
@@ -159,6 +170,19 @@ router.post('/agent-mints', idempotent('agent.mint.request'), async (req: AuthRe
         res.status(422).json({ error: 'Unprocessable Entity', code: 'INVALID_MINT_REQUEST', message: "via:'approval' and warrantId are mutually exclusive" });
         return;
       }
+      // TRM Shepherd execution delta v2 section 3.2 condition 1: a Shepherd
+      // run's Agent is minted under a Warrant only, never through an Approval.
+      const shepherdMint = mintRoleIsShepherd(req.body?.role, req.body?.requestedScopes);
+      if (via === 'approval' && shepherdMint) {
+        res.status(422).json({ error: 'Unprocessable Entity', code: 'SHEPHERD_MINT_WARRANT_ONLY', message: 'A shepherd Agent is minted under a Warrant only' });
+        return;
+      }
+      const requestedMaxAge = req.body?.maxAgeHours;
+      if (requestedMaxAge !== undefined && (typeof requestedMaxAge !== 'number' || !Number.isInteger(requestedMaxAge)
+        || requestedMaxAge < 1 || requestedMaxAge > AGENT_REQUESTED_MAX_AGE_HOURS_CAP)) {
+        res.status(422).json({ error: 'Unprocessable Entity', code: 'INVALID_MINT_REQUEST', message: `maxAgeHours must be a whole number from 1 to ${AGENT_REQUESTED_MAX_AGE_HOURS_CAP}` });
+        return;
+      }
       if (via === 'approval') {
         const approval = await approvalService.request({
           requesterPrincipalId: req.principal.id,
@@ -167,6 +191,7 @@ router.post('/agent-mints', idempotent('agent.mint.request'), async (req: AuthRe
           requestedScopes: req.body?.requestedScopes,
           requestedRole: req.body?.role,
           requestedRules: req.body?.requestedRules,
+          authorizationActor: req.authorizationActor ?? actorFromRequest(req),
         }, auditActorFromRequest(req));
         res.status(202).json({ success: true, path: 'approval', approval });
         return;
@@ -176,7 +201,6 @@ router.post('/agent-mints', idempotent('agent.mint.request'), async (req: AuthRe
       // in mintUnderWarrant's chain validation (an agent principal's mint
       // dies at assertRequesterLive → chain shape / requester checks).
       const scopes = validateRequestedScopes(req.body?.requestedScopes);
-      normalizeMintRole(req.body?.role, scopes);
       const rules = req.body?.requestedRules === undefined || req.body?.requestedRules === null
         ? []
         : (Array.isArray(req.body.requestedRules) && req.body.requestedRules.length === 0 ? [] : validateRules(req.body.requestedRules));
@@ -185,6 +209,7 @@ router.post('/agent-mints', idempotent('agent.mint.request'), async (req: AuthRe
         res.status(422).json({ error: 'Refused', code: 'AGENT_PLANE_REFUSED', message: 'Agent-layer credentials never mint (AZ-28): a sub-worker is a sibling minted by the Connector' });
         return;
       }
+      normalizeMintRole(req.body?.role, scopes);
       try {
         // §7.4: the Brief compiles FIRST and fails closed — a mint whose
         // pack cannot carry its Brief never happens.
@@ -213,11 +238,18 @@ router.post('/agent-mints', idempotent('agent.mint.request'), async (req: AuthRe
           authority: { scopes, rules },
           role: req.body?.role,
           label: typeof req.body?.label === 'string' ? req.body.label.slice(0, 128) : null,
+          ...(requestedMaxAge !== undefined ? { maxAgeHours: requestedMaxAge as number } : {}),
         }, auditActorFromRequest(req));
         res.status(201).json({ success: true, path: 'warrant', selectedWarrantId: pack.mintedUnderWarrantId, pack: packResponse(req, pack, compiled.brief) });
         return;
       } catch (warrantErr) {
-        // Omitted `via` + no containing warrant → the §6.1 request path.
+        // Omitted `via` + no containing warrant → the §6.1 request path,
+        // except for a shepherd Agent (delta v2 section 3.2 condition 1).
+        if (shepherdMint && !warrantId && via === undefined && warrantErr instanceof WarrantError
+          && warrantErr.code === 'NO_CONTAINING_WARRANT') {
+          res.status(422).json({ error: 'Unprocessable Entity', code: 'SHEPHERD_MINT_WARRANT_ONLY', message: 'A shepherd Agent is minted under a Warrant only' });
+          return;
+        }
         if (!warrantId && via === undefined && warrantErr instanceof WarrantError && warrantErr.code === 'NO_CONTAINING_WARRANT') {
           const approval = await approvalService.request({
             requesterPrincipalId: req.principal.id,
@@ -226,6 +258,7 @@ router.post('/agent-mints', idempotent('agent.mint.request'), async (req: AuthRe
             requestedScopes: req.body?.requestedScopes,
             requestedRole: req.body?.role,
             requestedRules: req.body?.requestedRules,
+            authorizationActor: req.authorizationActor ?? actorFromRequest(req),
           }, auditActorFromRequest(req));
           res.status(202).json({ success: true, path: 'approval', approval });
           return;
@@ -238,6 +271,12 @@ router.post('/agent-mints', idempotent('agent.mint.request'), async (req: AuthRe
       // §6.1a: the atomic session mint. The step-up token binds to
       // ('agent.mint', targetTaskId) and burns INSIDE this dispatch.
       normalizeMintRole(req.body?.role, validateRequestedScopes(req.body?.requestedScopes));
+      // Delta v2 section 3.2 condition 1: a shepherd Agent is minted under a
+      // Warrant only; a session mint is not a Warrant mint.
+      if (mintRoleIsShepherd(req.body?.role, req.body?.requestedScopes)) {
+        res.status(422).json({ error: 'Unprocessable Entity', code: 'SHEPHERD_MINT_WARRANT_ONLY', message: 'A shepherd Agent is minted under a Warrant only' });
+        return;
+      }
       const stepUpToken = typeof req.body?.stepUpToken === 'string' ? req.body.stepUpToken : '';
       const stepUp = await stepUpService.consume(pool, {
         token: stepUpToken,
@@ -344,6 +383,7 @@ router.post('/agent-mints/:approvalId/collect', idempotent('agent.mint.collect')
       presentingCredentialId: req.credentialId,
       presentingPrincipalId: req.principal.id,
       presentingEffectiveScopes: req.scopes ?? [],
+      authorizationActor: req.authorizationActor ?? actorFromRequest(req),
     }, auditActorFromRequest(req));
     res.status(201).json({ success: true, pack: packResponse(req, pack, compiled.brief) });
   } catch (e) {
@@ -369,7 +409,7 @@ router.get('/warrants', async (req: AuthRequest, res: Response): Promise<void> =
       `SELECT w.id, w.name, w.description, w.status, w.holder_principal_id,
               w.ceiling_profile_version_id, w.ceiling_rules, w.ceiling_scopes,
               w.expires_at, w.transport_pin, w.agent_max_age_hours,
-              w.max_concurrent, w.max_total, w.minted_total
+              w.max_concurrent, w.max_total, w.minted_total, w.agent_quota
          FROM warrants w
         WHERE w.holder_principal_id = $1
            OR w.holder_principal_id IN (
@@ -397,6 +437,8 @@ router.get('/warrants', async (req: AuthRequest, res: Response): Promise<void> =
         agentMaxAgeHours: row.agent_max_age_hours === null ? null : Number(row.agent_max_age_hours),
         maxConcurrent: row.max_concurrent === null ? null : Number(row.max_concurrent),
         maxTotal: row.max_total === null ? null : Number(row.max_total),
+        // F7-QUOTA S3 (design 6): the limits an Agent minted under it takes by default.
+        agentQuota: storedAgentQuota(row.agent_quota),
         mintedTotal: Number(row.minted_total ?? 0),
       })),
     });
@@ -550,7 +592,7 @@ router.post('/access-requests', async (req: AuthRequest, res: Response): Promise
   }
 });
 
-// GET /delegation/access-requests — the caller's OWN requests; ?status= ?kind=.
+// GET /delegation/access-requests — the caller's OWN requests; ?status= ?kind=; ?scope=subtree adds its descendants' requests.
 // Without `kind` it lists every kind but agent-mint, exactly as it always did;
 // `kind=agent-mint` lists the caller's own mint requests through the same
 // requester view (change-request design section 9.1: the tool's `status`
@@ -563,8 +605,37 @@ router.get('/access-requests', async (req: AuthRequest, res: Response): Promise<
       && ['pending', 'approved', 'denied', 'collected', 'lapsed', 'fulfilled'].includes(req.query.status) ? req.query.status : undefined;
     const kind = typeof req.query.kind === 'string'
       && (APPROVAL_KINDS as readonly string[]).includes(req.query.kind) ? req.query.kind as ApprovalKind : undefined;
+    const viewerActor = req.authorizationActor ?? actorFromRequest(req);
+    // My requests design v0.2 section 3.3 (card aa3f2a58, slice S4; D4):
+    // scope own (the default, exactly as before) or subtree, the caller plus its
+    // descendants (a Connector and its own Agents) through the same chain text
+    // the person's view=mine reads; never a sibling Connector or the Account's
+    // own filings, and no decidableByYou (a bearer decides nothing).
+    const scope = req.query.scope;
+    if (scope !== undefined && scope !== 'own' && scope !== 'subtree') {
+      res.status(400).json({ error: 'Bad Request', code: 'ACCESS_REQUEST_FILTER_INVALID', message: 'scope must be own or subtree' });
+      return;
+    }
+    if (scope === 'subtree') {
+      const paging = parseSubtreePaginationQuery(req.query as Record<string, unknown>);
+      if (!paging.ok) {
+        res.status(400).json({ error: 'Bad Request', code: 'ACCESS_REQUEST_FILTER_INVALID', message: paging.message });
+        return;
+      }
+      const rows = await approvalService.listChain(caller.principalId, {
+        status: (status ?? 'all') as any, kind, order: 'requested', after: paging.cursor, limit: paging.limit + 1,
+      });
+      const more = rows.length > paging.limit;
+      const page = rows.slice(0, paging.limit);
+      const items = await myRequestItems({ principalId: caller.principalId, handle: req.userId ?? null, actor: viewerActor, decider: null }, page);
+      const nextCursor = more && page.length > 0
+        ? encodeMyRequestsCursor(page[page.length - 1].chainRequestedAtText, page[page.length - 1].id)
+        : null;
+      res.json({ success: true, scope: 'subtree', approvals: items, limit: paging.limit, nextCursor, more });
+      return;
+    }
     const approvals = await approvalService.listAccessRequestsForRequester(caller.principalId, status, kind);
-    res.json({ success: true, approvals: await Promise.all(approvals.map(async (approval) => withRequesterFulfilment(req, await approvalService.requesterView(approval)))) });
+    res.json({ success: true, approvals: await Promise.all(approvals.map(async (approval) => withRequesterFulfilment(req, await approvalService.requesterView(approval, viewerActor)))) });
   } catch (e) {
     if (sendAccessRequestError(res, e)) return;
     const errorId = logCaughtFailure('[Delegation API] access request list failed:', e);
@@ -600,13 +671,91 @@ router.get('/access-requests/preview', async (req: AuthRequest, res: Response): 
   }
 });
 
+// POST /delegation/access-requests/preview-bulk — dry-run bulk preview (bearer door, v1.3 §5.1).
+router.post('/access-requests/preview-bulk', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const caller = await requireAgentPlane(req, res, 'approval.read');
+    if (!caller) return;
+    const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body as Record<string, unknown> : {};
+    const preview = await bulkChangeRequestService.previewBulk({
+      door: 'bearer',
+      requesterPrincipalId: caller.principalId,
+      requestingCredentialId: req.credentialId ?? null,
+      authorizationActor: req.authorizationActor ?? actorFromRequest(req),
+      body,
+    });
+    res.json({ success: true, ...preview });
+  } catch (e) {
+    if (sendAccessRequestError(res, e)) return;
+    const errorId = logCaughtFailure('[Delegation API] bulk access request preview failed:', e);
+    res.status(500).json({ error: 'Internal Server Error', code: 'ACCESS_REQUEST_PREVIEW_FAILED', message: 'Failed to preview bulk access request', errorId });
+  }
+});
+
+// POST /delegation/access-requests/bulk — file a bulk change request (bearer door, v1.3 §5.1).
+router.post('/access-requests/bulk', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const caller = await requireAgentPlane(req, res, 'approval.request');
+    if (!caller) return;
+    const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body as Record<string, unknown> : {};
+    const approval = await bulkChangeRequestService.fileBulk({
+      door: 'bearer',
+      requesterPrincipalId: caller.principalId,
+      requestingCredentialId: req.credentialId ?? '',
+      authorizationActor: req.authorizationActor ?? actorFromRequest(req),
+      body,
+    }, auditActorFromRequest(req));
+    res.status(202).json({
+      success: true,
+      approval: await approvalService.requesterView(approval, req.authorizationActor ?? actorFromRequest(req)),
+    });
+  } catch (e) {
+    if (sendAccessRequestError(res, e)) return;
+    const errorId = logCaughtFailure('[Delegation API] bulk access request failed:', e);
+    res.status(500).json({ error: 'Internal Server Error', code: 'ACCESS_REQUEST_FAILED', message: 'Failed to file bulk access request', errorId });
+  }
+});
+
+// GET /delegation/access-requests/:approvalId/bulk-items — live read-filtered bulk items (requester-only, 404-concealed).
+router.get('/access-requests/:approvalId/bulk-items', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const caller = await requireAgentPlane(req, res, 'approval.read');
+    if (!caller) return;
+    await approvalService.getAccessRequestForRequester(req.params.approvalId, caller.principalId);
+    const result = await bulkChangeRequestService.listBulkItems(
+      req.authorizationActor ?? actorFromRequest(req),
+      req.params.approvalId,
+      req.query as Record<string, unknown>,
+    );
+    if (result.format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('X-RelayHall-Omitted-Unreadable-Count', String(result.omittedUnreadableCount));
+      res.send(result.csv ?? '');
+      return;
+    }
+    res.json({
+      success: true,
+      items: result.items,
+      nextCursor: result.nextCursor,
+      totalSnapshotCount: result.totalSnapshotCount,
+      visibleMatchingCount: result.visibleMatchingCount,
+      omittedUnreadableCount: result.omittedUnreadableCount,
+    });
+  } catch (e) {
+    if (sendAccessRequestError(res, e)) return;
+    const errorId = logCaughtFailure('[Delegation API] bulk-items read failed:', e);
+    res.status(500).json({ error: 'Internal Server Error', code: 'ACCESS_REQUEST_READ_FAILED', message: 'Failed to read bulk items', errorId });
+  }
+});
+
 // GET /delegation/access-requests/:approvalId — one OWN request (404-conceal).
 router.get('/access-requests/:approvalId', async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const caller = await requireAgentPlane(req, res, 'approval.read');
     if (!caller) return;
+    const viewerActor = req.authorizationActor ?? actorFromRequest(req);
     const approval = await approvalService.getAccessRequestForRequester(req.params.approvalId, caller.principalId);
-    res.json({ success: true, approval: await withRequesterFulfilment(req, await approvalService.requesterView(approval)) });
+    res.json({ success: true, approval: await withRequesterFulfilment(req, await approvalService.requesterView(approval, viewerActor)) });
   } catch (e) {
     if (sendAccessRequestError(res, e)) return;
     const errorId = logCaughtFailure('[Delegation API] access request read failed:', e);

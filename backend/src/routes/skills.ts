@@ -1,8 +1,14 @@
 // skills.ts - immutable Agent Skills registry REST contract.
 import { Router, Request, Response, NextFunction } from 'express';
+import Busboy from 'busboy';
 import {
   skillManager, SkillContractError, SkillProvenance, SkillVersionStatus, type SkillViewer,
 } from '../services/SkillManager';
+import { ApiRateLimiter } from '../middleware/apiRateLimit';
+import { loginClientKey } from '../middleware/loginRateLimit';
+import {
+  MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES_PER_VERSION, SkillFileError, sanitizeDownloadFilename,
+} from '../utils/skillFiles';
 import { skillViewerAccount } from '../utils/skillViewer';
 import { groupTransferStandingOf, sendGroupTransferRefusal, GroupOwnershipTransferError } from '../services/GroupOwnershipTransfer';
 import { lifecyclePolicyDenialEnvelope } from '../services/LifecyclePolicyService';
@@ -17,10 +23,11 @@ import { UUID_RE as PATH_UUID_RE } from '../middleware/validate';
 const router = Router();
 const VERSION_FIELDS = [
   'skill_md', 'description', 'usage_instructions', 'category', 'config', 'tags',
-  'provenance', 'source_uri',
+  'provenance', 'source_uri', 'files',
 ];
 const CREATE_FIELDS = ['name', ...VERSION_FIELDS, 'is_global'];
-const QUERY_LIMITS = { category: 100, tag: 128, search: 256 } as const;
+const QUERY_LIMITS = { category: 100, tag: 128, search: 256, path: 240 } as const;
+const skillBlobUploadLimiter = new ApiRateLimiter(60, 60_000);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PROVENANCE: SkillProvenance[] = ['human-authored', 'imported', 'agent-drafted'];
 /** skill_versions.version is a PostgreSQL integer. */
@@ -127,6 +134,24 @@ function validateVersionBody(body: unknown, create: boolean): string | null {
     return 'imported provenance requires source_uri';
   }
   if (value.is_global !== undefined && typeof value.is_global !== 'boolean') return 'is_global must be a boolean';
+  if (value.files !== undefined) {
+    if (!Array.isArray(value.files) || value.files.length > MAX_SKILL_FILES_PER_VERSION) {
+      return `files must be an array of at most ${MAX_SKILL_FILES_PER_VERSION} attached file descriptors`;
+    }
+    for (const item of value.files) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return 'each file entry must be an object';
+      const entry = item as Record<string, unknown>;
+      for (const k of Object.keys(entry)) {
+        if (k !== 'path' && k !== 'sha256' && k !== 'executable') return `Unknown field '${k}' in files entry`;
+      }
+      if (typeof entry.path !== 'string' || typeof entry.sha256 !== 'string') {
+        return 'each files entry requires string path and sha256';
+      }
+      if (entry.executable !== undefined && typeof entry.executable !== 'boolean') {
+        return 'files entry executable must be a boolean';
+      }
+    }
+  }
   return null;
 }
 
@@ -149,7 +174,7 @@ function sendSkillError(res: Response, error: unknown, context: string): void {
     sendApiError(res, policy.status, policy.code, policy.message, undefined, policy.details);
     return;
   }
-  if (error instanceof SkillContractError) {
+  if (error instanceof SkillContractError || error instanceof SkillFileError) {
     sendApiError(res, error.status, error.code, error.message, undefined, error.details);
     return;
   }
@@ -237,6 +262,51 @@ router.get('/:id/versions', async (req: AuthRequest, res: Response): Promise<voi
 // still computed and the authorization still runs BEFORE the comparison, so a
 // caller who may not read this version gets its error, never a 304 that would
 // confirm the content it holds is current.
+// Guard static /files/SHA256SUMS, /files/raw, /files route ordering ahead of /:version (E1514).
+router.get('/:id/versions/:version/files/SHA256SUMS', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!checkQueryKeys(req, res, [])) return;
+    const sums = await skillManager.getVersionSha256Sums(req.params.id, req.params.version, viewerOf(req));
+    const etag = `"${sums.bundleSha256}"`;
+    res.setHeader('ETag', etag);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Skill-Bundle-Sha256', sums.bundleSha256);
+    if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) { res.status(304).end(); return; }
+    res.type('text/plain; charset=utf-8').send(sums.text);
+  } catch (error) { sendSkillError(res, error, 'read version SHA256SUMS'); }
+});
+
+router.get('/:id/versions/:version/files/raw', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!checkQueryKeys(req, res, ['path'])) return;
+    const rawPath = req.query.path;
+    if (typeof rawPath !== 'string' || !rawPath.trim()) {
+      sendApiError(res, 400, 'INVALID_SKILL_FILE_PATH', 'Query parameter path is required');
+      return;
+    }
+    const file = await skillManager.getVersionFile(req.params.id, req.params.version, rawPath, viewerOf(req));
+    const etag = `"${file.sha256}"`;
+    res.setHeader('ETag', etag);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Disposition', `attachment; filename="${sanitizeDownloadFilename(file.path)}"`);
+    res.setHeader('X-Skill-File-Sha256', file.sha256);
+    res.setHeader('X-Skill-Bundle-Sha256', file.bundleSha256);
+    if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) { res.status(304).end(); return; }
+    res.setHeader('Content-Type', file.mime);
+    res.setHeader('Content-Length', String(file.byteSize));
+    res.send(file.bytes);
+  } catch (error) { sendSkillError(res, error, 'download version file'); }
+});
+
+router.get('/:id/versions/:version/files', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!checkQueryKeys(req, res, [])) return;
+    const manifest = await skillManager.listVersionFiles(req.params.id, req.params.version, viewerOf(req));
+    res.json({ success: true, ...manifest });
+  } catch (error) { sendSkillError(res, error, 'list version files'); }
+});
+
 router.get('/:id/versions/:version/content', async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     if (!checkQueryKeys(req, res, [])) return;
@@ -293,6 +363,126 @@ router.post('/', async (req: AuthRequest, res: Response): Promise<void> => {
       skillViewerAccount(actorFromRequest(req)));
     res.status(201).json({ success: true, skill });
   } catch (error) { sendSkillError(res, error, 'create'); }
+});
+
+router.post('/:id/blobs', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!checkQueryKeys(req, res, [])) return;
+    const rateDecision = skillBlobUploadLimiter.check(actor(req) || loginClientKey(req));
+    if (!rateDecision.allowed) {
+      res.setHeader('Retry-After', String(rateDecision.retryAfterSeconds));
+      sendApiError(res, 429, 'RATE_LIMITED', 'Skill blob upload rate limit exceeded; retry shortly');
+      return;
+    }
+    await skillManager.assertCanStageBlob(req.params.id, viewerOf(req));
+    const contentType = String(req.headers['content-type'] || '');
+    const headerFilename = typeof req.headers['x-skill-filename'] === 'string'
+      ? req.headers['x-skill-filename']
+      : (typeof req.headers['x-skill-path'] === 'string' ? req.headers['x-skill-path'] : undefined);
+
+    if (/^multipart\/form-data(?:;|$)/i.test(contentType)) {
+      let parser: Busboy.Busboy;
+      try {
+        parser = Busboy({
+          headers: req.headers,
+          limits: { files: 1, fields: 2, parts: 3, fileSize: MAX_SKILL_FILE_BYTES },
+        });
+      } catch {
+        sendApiError(res, 400, 'MALFORMED_MULTIPART', 'Malformed multipart upload');
+        return;
+      }
+      let fileSeen = false;
+      let fileTooLarge = false;
+      let invalidPart = false;
+      let uploadFilename = headerFilename;
+      let uploadMime: string | undefined;
+      const chunks: Buffer[] = [];
+      let completed = false;
+      parser.on('file', (fieldName, stream, info) => {
+        if (fieldName !== 'file' || fileSeen) { invalidPart = true; stream.resume(); return; }
+        fileSeen = true;
+        if (!uploadFilename && info?.filename) uploadFilename = info.filename;
+        if (info?.mimeType) uploadMime = info.mimeType;
+        stream.on('limit', () => { fileTooLarge = true; });
+        stream.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+      });
+      parser.on('field', (name, value) => {
+        if ((name === 'path' || name === 'filename') && typeof value === 'string' && value.trim()) {
+          uploadFilename = value.trim();
+        }
+      });
+      parser.on('filesLimit', () => { invalidPart = true; });
+      parser.on('fieldsLimit', () => { invalidPart = true; });
+      parser.on('partsLimit', () => { invalidPart = true; });
+      parser.on('error', () => {
+        if (completed) return;
+        completed = true;
+        sendApiError(res, 400, 'MALFORMED_MULTIPART', 'Malformed multipart upload');
+      });
+      parser.on('close', async () => {
+        if (completed) return;
+        completed = true;
+        if (fileTooLarge) {
+          sendApiError(res, 413, 'FILE_TOO_LARGE', 'Attached Skill files must be 2 MiB or smaller');
+          return;
+        }
+        if (invalidPart || !fileSeen) {
+          sendApiError(res, 400, 'ONE_FILE_REQUIRED', 'Upload one multipart field named file');
+          return;
+        }
+        try {
+          const blob = await skillManager.stageBlob(
+            req.params.id,
+            Buffer.concat(chunks),
+            { filename: uploadFilename, declaredMime: uploadMime },
+            viewerOf(req),
+            actor(req),
+          );
+          res.status(201).json({ success: true, blob });
+        } catch (error) { sendSkillError(res, error, 'stage blob'); }
+      });
+      req.pipe(parser);
+      return;
+    }
+
+    if (/^application\/json(?:;|$)/i.test(contentType)) {
+      sendApiError(res, 415, 'MULTIPART_OR_BINARY_REQUIRED',
+        'Stage Skill file blobs as multipart/form-data (field "file") or application/octet-stream');
+      return;
+    }
+
+    const declaredLen = Number(req.headers['content-length'] ?? 0);
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_SKILL_FILE_BYTES) {
+      sendApiError(res, 413, 'FILE_TOO_LARGE', 'Attached Skill files must be 2 MiB or smaller');
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let tooLarge = false;
+    req.on('data', (chunk: Buffer) => {
+      if (tooLarge) return;
+      total += chunk.length;
+      if (total > MAX_SKILL_FILE_BYTES) { tooLarge = true; chunks.length = 0; return; }
+      chunks.push(chunk);
+    });
+    req.on('error', (err) => sendSkillError(res, err, 'read blob upload'));
+    req.on('end', async () => {
+      if (tooLarge) {
+        sendApiError(res, 413, 'FILE_TOO_LARGE', 'Attached Skill files must be 2 MiB or smaller');
+        return;
+      }
+      try {
+        const blob = await skillManager.stageBlob(
+          req.params.id,
+          Buffer.concat(chunks),
+          { filename: headerFilename, declaredMime: contentType },
+          viewerOf(req),
+          actor(req),
+        );
+        res.status(201).json({ success: true, blob });
+      } catch (error) { sendSkillError(res, error, 'stage blob'); }
+    });
+  } catch (error) { sendSkillError(res, error, 'stage blob'); }
 });
 
 router.put('/:id', async (req: AuthRequest, res: Response): Promise<void> => {

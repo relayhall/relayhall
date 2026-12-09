@@ -12,6 +12,13 @@ import {
   type PendingWake, type WakeAckIdentity,
 } from '../services/ConnectorWakeService';
 import { parseWakeAck, WAKE_ACK_MAX_BYTES, WAKE_ACK_QUEUE_LIMIT } from '../utils/connectorWakeProtocol';
+import { executionDriftService } from '../services/ExecutionDriftService';
+// Card e8abb985 OL-2: these SQL fakes answer nothing about descriptor versions; the drift
+// gate itself is proven on live PostgreSQL (optionLifecycleLive.test.ts), so it is stubbed
+// to "no role needs adjustment" here, exactly as the selection check is.
+beforeEach(() => {
+  jest.spyOn(executionDriftService, 'blockingRolesForTask').mockResolvedValue([]);
+});
 
 const SERVICE = '00000000-0000-4000-8000-0000000000aa';
 const PRINCIPAL = '00000000-0000-4000-8000-0000000000bb';
@@ -185,6 +192,7 @@ function harness(config: Partial<typeof DEFAULT_WAKE_CONFIG> = {}): Harness {
   };
   const pool: any = {
     query: jest.fn(async (sql: string, params: any[]) => {
+      if (/connector_selectability_settings/.test(sql)) return { rows: [{ connector_selectability_enforced: false }] };
       if (/FROM services/.test(sql)) return { rows: [{ id: SERVICE }] };
       if (/FROM feed_events/.test(sql)) return { rows: [{ cursor: '40' }] };
       if (/FROM tasks WHERE id = ANY/.test(sql)) {

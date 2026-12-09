@@ -163,11 +163,60 @@
 }
 
 .phases-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-xs);
   color: var(--text-secondary);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   padding: 0 var(--space-2);
+}
+
+/* E1191 S-PHASE-INK: the board's status inks, keyed by the status value
+   (never a class assembled from data). The ink paints the pill's border and
+   a leading dot, both non-text UI (3:1 pairs in the contrast matrix); the
+   label stays in the secondary text token, so every theme keeps its text
+   contrast. */
+.phases-status::before {
+  content: '';
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.phases-status[data-status="todo"] {
+  border-color: var(--status-todo);
+}
+
+.phases-status[data-status="todo"]::before {
+  background: var(--status-todo);
+}
+
+.phases-status[data-status="in-progress"] {
+  border-color: var(--status-in-progress);
+}
+
+.phases-status[data-status="in-progress"]::before {
+  background: var(--status-in-progress);
+}
+
+.phases-status[data-status="completed"] {
+  border-color: var(--status-success);
+}
+
+.phases-status[data-status="completed"]::before {
+  background: var(--status-success);
+}
+
+.phases-status[data-status="archived"] {
+  border-color: var(--status-archived);
+}
+
+.phases-status[data-status="archived"]::before {
+  background: var(--status-archived);
 }
 
 .phases-goal {

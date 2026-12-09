@@ -142,3 +142,25 @@ describe('the manager lens offers My team, from the server\'s answer', () => {
     });
   }
 });
+
+describe('AM2-4: Access map sidebar entry follows principals:read', () => {
+  test('renders /access-map link for READER_SESSION (principals:read) and ROOT_SESSION, omits for PLAIN_SESSION', async () => {
+    lensAnswer.mockResolvedValue(answer(200, { lenses: ['member'], admin: false }));
+
+    useMyPrincipal.mockReturnValue(READER_SESSION);
+    await renderSettled();
+    expect(screen.getByRole('link', { name: 'Access map' })).toHaveAttribute('href', '/access-map');
+    expect(document.querySelector('.nav-group--flat')?.contains(screen.getByRole('link', { name: 'Access map' }))).toBe(false);
+
+    cleanup();
+    useMyPrincipal.mockReturnValue(ROOT_SESSION);
+    await renderSettled();
+    expect(screen.getByRole('link', { name: 'Access map' })).toHaveAttribute('href', '/access-map');
+    expect(document.querySelector('.nav-group--flat')?.contains(screen.getByRole('link', { name: 'Access map' }))).toBe(false);
+
+    cleanup();
+    useMyPrincipal.mockReturnValue(PLAIN_SESSION);
+    await renderSettled();
+    expect(screen.queryByRole('link', { name: 'Access map' })).not.toBeInTheDocument();
+  });
+});

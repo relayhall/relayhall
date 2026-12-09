@@ -78,15 +78,18 @@ describe("GET /reports taskId route obligations", () => {
     expect(body).toContain("taskId,");
   });
 
-  it("shared authorization narrows pagination candidates and rechecks fetched content before serialization", () => {
-    // Pagination counts only visible candidates through the shared policy.
-    // Fetched full rows are checked again before serialization because their
-    // visibility/content may change after the candidate/count decision.
+  it("shared authorization narrows the count and the page in the query and rechecks fetched content before serialization", () => {
+    // Pagination counts only visible rows through the shared policy, decided
+    // IN the COUNT and page statements (E1191: reportListVisibility composes
+    // the shared report list scope and reportVisibilitySql; parity with
+    // filterVisibleReports is reportsListInQueryLive). Fetched full rows are
+    // checked again before serialization because their visibility/content may
+    // change after the count/page decision.
     const routes = read("routes/reports.ts");
     const start = routes.indexOf("router.get('/'");
     const body = routes.slice(start, routes.indexOf("\nrouter.", start + 10));
     const listIdx = body.indexOf("reportManager.list(");
-    const candidateFilter = "(rows) => filterVisibleReports(req as AuthRequest, rows)";
+    const candidateFilter = "}, reportListVisibility(req as AuthRequest));";
     const finalFilter = "const reports = await filterVisibleReports(req as AuthRequest, result.reports)";
     const candidateIdx = body.indexOf(candidateFilter);
     const finalIdx = body.indexOf(finalFilter);
@@ -104,6 +107,11 @@ describe("GET /reports taskId route obligations", () => {
     const composed = visibility.slice(visibility.indexOf("export async function filterVisibleReports"));
     expect(composed.indexOf("filterAuthorizedResources"))
       .toBeLessThan(composed.indexOf("filterVisiblePromotions"));
+    // The in-query form composes the same two halves: the shared report list
+    // scope (narrowing 1) and reportVisibilitySql (narrowings 2 and 3).
+    const inQuery = visibility.slice(visibility.indexOf("export function reportListVisibility"));
+    expect(inQuery).toContain("authorizedListScope(req, 'report', 'read')");
+    expect(inQuery).toContain("reportVisibilitySql('r', input, params");
 
     // Forward the visible count/page decision, not a page-length total or
     // constant hasMore. Concurrent final-row omissions can shorten this page.

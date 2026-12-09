@@ -1,4 +1,5 @@
 """Blueprint CLI projection; all authority and writes stay in the canonical API."""
+import argparse
 import json
 import os
 import re
@@ -53,6 +54,7 @@ def register(sub):
     command.add_argument('instantiation'); command.add_argument('--warrant', required=True); command.add_argument('--out')
     command = verbs.add_parser('setup', help='Explicitly confirm the displayed setup file; arms nothing')
     command.add_argument('instantiation'); command.add_argument('--file', required=True); command.add_argument('--idempotency-key', required=True)
+    command.add_argument('--acknowledge-shepherd', action='store_true', default=argparse.SUPPRESS, help='Acknowledge overriding an actively shepherded Task (recorded as shepherd.override)')
     set_owner = verbs.add_parser('set-owner', help='Transfer Blueprint ownership to an Account or Group')
     set_owner.add_argument('blueprint')
     set_owner.add_argument('--owner', required=True, help='New Account or Group owner UUID')
@@ -213,6 +215,8 @@ def run(args, api):
                         output.write(json.dumps(result, ensure_ascii=False, indent=2) + '\n')
                 return emit(result)
             body = setup_body(json.loads(Path(args.file).read_text(encoding='utf-8')), args.instantiation)
+            if getattr(args, 'acknowledge_shepherd', False):
+                body['acknowledgeShepherd'] = True
             key = args.idempotency_key
             if not 16 <= len(key) <= 128 or not key.strip(): raise ValueError('Idempotency key must contain 16–128 characters.')
             print('Idempotency-Key: ' + key, file=sys.stderr)

@@ -52,7 +52,7 @@ describe('dependency search ordering', () => {
   });
 
   test('adds exact id and title ranking branches to the SQL order clause', async () => {
-    await taskManager.queryTasks({ q: 'Dependency picker fix', limit: 10 });
+    await taskManager.queryTasks({ q: 'Dependency picker fix' });
 
     const [query] = mockQuery.mock.calls[0];
     expect(query).toContain('ORDER BY');

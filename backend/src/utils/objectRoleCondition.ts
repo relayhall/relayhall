@@ -63,14 +63,104 @@ export interface ObjectRoleAssumeInput {
   syntheticBlank?: boolean;
 }
 
+/** SQL EXISTS checking that `accountParam` is an active parentless non-legacy human Account. */
+export function activeHumanPrincipalSql(accountParam: string): string {
+  return `EXISTS (
+    SELECT 1
+      FROM principals mp
+     WHERE mp.id = ${accountParam}::uuid
+       AND mp.kind = 'human'
+       AND mp.status = 'active'
+       AND mp.parent_principal_id IS NULL
+       AND NOT mp.legacy_identity
+  )`;
+}
+
+function activeObjectRoleGroupIdsSql(accountParam: string): string {
+  return `SELECT gm.group_id
+               FROM group_members gm
+               JOIN principals gp ON gp.id = gm.group_id AND gp.kind = 'group' AND gp.status = 'active'
+              WHERE gm.account_principal_id = ${accountParam}::uuid`;
+}
+
+/** SQL SELECT yielding object_ids granted to `accountParam` (directly or via active Group) for `objectType`. */
+export function activeObjectRoleObjectIdsSql(input: {
+  objectType: ObjectAccessType;
+  accountParam: string;
+  rolesSql: string;
+  activeGroupsCte?: string;
+}): string {
+  if (!isObjectRoleSharingEnabled()) return 'SELECT NULL::uuid WHERE FALSE';
+  const groupIdsSql = input.activeGroupsCte
+    ? `SELECT id FROM ${input.activeGroupsCte}`
+    : activeObjectRoleGroupIdsSql(input.accountParam);
+  return `SELECT org.object_id
+    FROM object_role_grants org
+   WHERE org.object_type = '${input.objectType}'
+     AND org.role = ANY(${input.rolesSql}::text[])
+     AND (org.expires_at IS NULL OR org.expires_at > NOW())
+     AND (
+       (org.subject_type = 'account' AND org.subject_id = ${input.accountParam}::uuid)
+       OR (org.subject_type = 'group' AND org.subject_id IN (${groupIdsSql}))
+     )`;
+}
+
+export interface ObjectRoleGrantAssumeInput {
+  objectTypeParam: string;
+  objectIdParam: string;
+  roleParam: string;
+  subjectTypeParam: string;
+  subjectIdParam: string;
+  syntheticBlank?: boolean;
+}
+
+export interface PhaseRoleGrantAssumeInput {
+  phaseIdParam: string;
+  roleParam: string;
+  subjectTypeParam: string;
+  subjectIdParam: string;
+  syntheticBlank?: boolean;
+}
+
+/** One named place for a transient object-role assumption (E1299). */
+export function assumedObjectRoleClause(assumeObjectRole: ObjectRoleGrantAssumeInput): string {
+  return `SELECT ${assumeObjectRole.objectTypeParam}::text AS object_type, `
+    + `${assumeObjectRole.objectIdParam}::uuid AS object_id, `
+    + `${assumeObjectRole.roleParam}::text AS role, `
+    + `${assumeObjectRole.subjectTypeParam}::text AS subject_type, `
+    + `${assumeObjectRole.subjectIdParam}::uuid AS subject_id, `
+    + `NULL::timestamptz AS expires_at`;
+}
+
+/** One named place for a transient Phase-role assumption (E1299). */
+export function assumedPhaseRoleClause(assumePhaseRole: PhaseRoleGrantAssumeInput): string {
+  return `SELECT 'phase'::text AS object_type, `
+    + `${assumePhaseRole.phaseIdParam}::uuid AS object_id, `
+    + `${assumePhaseRole.roleParam}::text AS role, `
+    + `${assumePhaseRole.subjectTypeParam}::text AS subject_type, `
+    + `${assumePhaseRole.subjectIdParam}::uuid AS subject_id, `
+    + `NULL::timestamptz AS expires_at`;
+}
+
 export function activeObjectRoleTargetsCondition(input: {
   targetClauses: readonly string[];
   accountParam: string;
   assumeMembership?: ObjectRoleAssumeInput;
+  assumeObjectRole?: ObjectRoleGrantAssumeInput;
+  assumePhaseRole?: PhaseRoleGrantAssumeInput;
 }): string {
   if (!isObjectRoleSharingEnabled() || input.targetClauses.length === 0) return 'FALSE';
-  const { targetClauses, accountParam, assumeMembership } = input;
+  const { targetClauses, accountParam, assumeMembership, assumeObjectRole, assumePhaseRole } = input;
   const targetSql = targetClauses.length === 1 ? targetClauses[0] : `(${targetClauses.join(' OR ')})`;
+  const assumedRole = assumeObjectRole ?? assumePhaseRole;
+  const assumedOrgSource = assumeObjectRole
+    ? assumedObjectRoleClause(assumeObjectRole)
+    : assumePhaseRole
+      ? assumedPhaseRoleClause(assumePhaseRole)
+      : null;
+  const orgFrom = assumedOrgSource
+    ? `(SELECT object_type, object_id, role, subject_type, subject_id, expires_at FROM object_role_grants UNION ALL ${assumedOrgSource}) org`
+    : 'object_role_grants org';
   const assumedGroupBranch = assumeMembership
     ? `
           UNION ALL
@@ -81,21 +171,24 @@ export function activeObjectRoleTargetsCondition(input: {
                 AND gp_assumed.kind = 'group'
                 AND gp_assumed.status = 'active'
            )`
-    : '';
-  const principalCheck = assumeMembership?.syntheticBlank
+    : assumedRole?.syntheticBlank
+      ? `
+          UNION ALL
+          SELECT ${assumedRole.subjectIdParam}::uuid
+           WHERE ${assumedRole.subjectTypeParam} = 'group'
+             AND EXISTS (
+               SELECT 1 FROM principals gp_assumed
+                WHERE gp_assumed.id = ${assumedRole.subjectIdParam}::uuid
+                  AND gp_assumed.kind = 'group'
+                  AND gp_assumed.status = 'active'
+             )`
+      : '';
+  const principalCheck = (assumeMembership?.syntheticBlank || assumedRole?.syntheticBlank)
     ? 'TRUE'
-    : `EXISTS (
-         SELECT 1
-           FROM principals mp
-          WHERE mp.id = ${accountParam}::uuid
-            AND mp.kind = 'human'
-            AND mp.status = 'active'
-            AND mp.parent_principal_id IS NULL
-            AND NOT mp.legacy_identity
-       )`;
+    : activeHumanPrincipalSql(accountParam);
   return `EXISTS (
     SELECT 1
-      FROM object_role_grants org
+      FROM ${orgFrom}
      WHERE ${targetSql}
        AND (org.expires_at IS NULL OR org.expires_at > NOW())
        AND (
@@ -103,10 +196,7 @@ export function activeObjectRoleTargetsCondition(input: {
          OR (
            org.subject_type = 'group'
            AND org.subject_id IN (
-             SELECT gm.group_id
-               FROM group_members gm
-               JOIN principals gp ON gp.id = gm.group_id AND gp.kind = 'group' AND gp.status = 'active'
-              WHERE gm.account_principal_id = ${accountParam}::uuid${assumedGroupBranch}
+             ${activeObjectRoleGroupIdsSql(accountParam)}${assumedGroupBranch}
            )
          )
        )
@@ -120,11 +210,15 @@ export function activeObjectRoleCondition(input: {
   accountParam: string;
   rolesSql: string;
   assumeMembership?: ObjectRoleAssumeInput;
+  assumeObjectRole?: ObjectRoleGrantAssumeInput;
+  assumePhaseRole?: PhaseRoleGrantAssumeInput;
 }): string {
-  const { objectTypeSql, objectIdSql, accountParam, rolesSql, assumeMembership } = input;
+  const { objectTypeSql, objectIdSql, accountParam, rolesSql, assumeMembership, assumeObjectRole, assumePhaseRole } = input;
   return activeObjectRoleTargetsCondition({
     targetClauses: [`(org.object_type = ${objectTypeSql} AND org.object_id = ${objectIdSql} AND org.role = ANY(${rolesSql}::text[]))`],
     accountParam,
     assumeMembership,
+    assumeObjectRole,
+    assumePhaseRole,
   });
 }

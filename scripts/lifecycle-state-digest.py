@@ -42,6 +42,8 @@ DESCRIPTOR_MAX_KNOWLEDGE_CLASSES = 16
 DESCRIPTOR_MAX_KNOWLEDGE_COMPARTMENTS = 64
 DESCRIPTOR_DOCUMENT_MIN_BYTES = 1_048_576
 DESCRIPTOR_DOCUMENT_MAX_BYTES = 16_777_216
+DESCRIPTOR_MEDIA_MIN_BYTES = 1_048_576
+DESCRIPTOR_MEDIA_MAX_BYTES = 268_435_456
 
 KNOWLEDGE_MAX_RELEVANT_GROUPS = 64
 KNOWLEDGE_MAX_ALLOWED_NETWORKS = 32
@@ -77,7 +79,28 @@ DESCRIPTOR_DOCUMENT_MEDIA_TYPES = (
     "text/markdown",
     "text/plain",
 )
+DESCRIPTOR_MEDIA_MEDIA_TYPES = (
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/mp4",
+    "audio/x-m4a",
+    "audio/ogg",
+    "audio/opus",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/wave",
+    "audio/webm",
+    "audio/flac",
+    "audio/x-flac",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+)
 DESCRIPTOR_DOCUMENT_LAYOUTS = ("docling", "text")
+DESCRIPTOR_DIGESTION_EMBEDDINGS = ("off", "text", "multimodal")
+DESCRIPTOR_DIGESTION_TRANSCRIPTION_MODES = ("off", "local", "external")
+DESCRIPTOR_OCR_LANGUAGE_PATTERN = re.compile(r"\A[a-z]{2,8}(?:_[a-z]{2,8})?\Z")
+DESCRIPTOR_PROVIDER_SECRET_PREFIX_PATTERN = re.compile(r"\A(?:https?://|secret-ref:)", re.IGNORECASE)
 DESCRIPTOR_NOTES_FLAGS = ("neighbourhood", "links", "list", "backlinks", "edges")
 
 KNOWLEDGE_OWNER_PLANE_FIELDS = (
@@ -687,7 +710,7 @@ def validate_descriptor(raw: Any) -> dict[str, Any]:
                     fail("descriptor.knowledgeSource.write: must be an object")
                 reject_unknown_keys(
                     write_raw,
-                    ("protocol_version", "kinds", "door_revision", "document"),
+                    ("protocol_version", "kinds", "door_revision", "document", "media"),
                     "descriptor.knowledgeSource.write",
                 )
                 wpv = write_raw.get("protocol_version")
@@ -704,6 +727,8 @@ def validate_descriptor(raw: Any) -> dict[str, Any]:
                 if is_note_only:
                     if "document" in write_raw:
                         fail("descriptor.knowledgeSource.write.document: requires document kind")
+                    if "media" in write_raw:
+                        fail("descriptor.knowledgeSource.write.media: requires document kind")
                     write_out["kinds"] = ["note"]
                     if "door_revision" in write_raw:
                         write_out["door_revision"] = 2
@@ -744,25 +769,174 @@ def validate_descriptor(raw: Any) -> dict[str, Any]:
                         fail("descriptor.knowledgeSource.write.document.digestion: must be an object")
                     reject_unknown_keys(
                         dig,
-                        ("ocr", "captions", "layout"),
+                        (
+                            "ocr",
+                            "ocrProvider",
+                            "ocrLanguages",
+                            "captions",
+                            "visionProvider",
+                            "visionModel",
+                            "layout",
+                            "embeddings",
+                            "embeddingsExternal",
+                            "embeddingsProvider",
+                            "transcription",
+                            "transcriptionExternal",
+                            "transcriptionProvider",
+                            "transcriptionModel",
+                            "transcriptionMaxMinutesPerFile",
+                            "transcriptionMaxMinutesPerDay",
+                        ),
                         "descriptor.knowledgeSource.write.document.digestion",
                     )
                     if not isinstance(dig.get("ocr"), bool) or not isinstance(dig.get("captions"), bool):
                         fail("descriptor.knowledgeSource.write.document.digestion: ocr/captions must be boolean")
                     if dig.get("layout") not in DESCRIPTOR_DOCUMENT_LAYOUTS:
                         fail("descriptor.knowledgeSource.write.document.digestion.layout: invalid layout")
+                    dig_out: dict[str, Any] = {
+                        "ocr": dig["ocr"],
+                        "captions": dig["captions"],
+                        "layout": dig["layout"],
+                    }
+                    if "ocrLanguages" in dig:
+                        ocr_langs = dig["ocrLanguages"]
+                        if (
+                            not isinstance(ocr_langs, list)
+                            or len(ocr_langs) < 1
+                            or len(ocr_langs) > 16
+                            or any(
+                                not isinstance(lang, str) or not DESCRIPTOR_OCR_LANGUAGE_PATTERN.match(lang)
+                                for lang in ocr_langs
+                            )
+                        ):
+                            fail("descriptor.knowledgeSource.write.document.digestion.ocrLanguages: must be 1..16 ISO language tags")
+                        dig_out["ocrLanguages"] = list(ocr_langs)
+
+                    def _safe_provider_label(val: Any, field_name: str) -> str:
+                        if not isinstance(val, str) or len(val.strip()) == 0 or utf16_len(val) > 128:
+                            fail(f"{field_name}: must be a non-empty label of at most 128 characters")
+                        ensure_valid_unicode(val)
+                        trimmed = val.strip()
+                        if DESCRIPTOR_PROVIDER_SECRET_PREFIX_PATTERN.match(trimmed) or trimmed.startswith("rh_"):
+                            fail(f"{field_name}: may name only a provider label, never a URL, token or secret reference")
+                        return trimmed
+
+                    if "ocrProvider" in dig:
+                        if dig_out["ocr"] is not True:
+                            fail("descriptor.knowledgeSource.write.document.digestion.ocrProvider: requires ocr true")
+                        dig_out["ocrProvider"] = _safe_provider_label(
+                            dig["ocrProvider"],
+                            "descriptor.knowledgeSource.write.document.digestion.ocrProvider",
+                        )
+                    if "visionProvider" in dig:
+                        if dig_out["captions"] is not True:
+                            fail("descriptor.knowledgeSource.write.document.digestion.visionProvider: requires captions true")
+                        dig_out["visionProvider"] = _safe_provider_label(
+                            dig["visionProvider"],
+                            "descriptor.knowledgeSource.write.document.digestion.visionProvider",
+                        )
+                    if "visionModel" in dig:
+                        if dig_out["captions"] is not True:
+                            fail("descriptor.knowledgeSource.write.document.digestion.visionModel: requires captions true")
+                        dig_out["visionModel"] = _safe_provider_label(
+                            dig["visionModel"],
+                            "descriptor.knowledgeSource.write.document.digestion.visionModel",
+                        )
+
+                    if "embeddings" in dig:
+                        emb = dig["embeddings"]
+                        if not isinstance(emb, str) or emb not in DESCRIPTOR_DIGESTION_EMBEDDINGS:
+                            fail("descriptor.knowledgeSource.write.document.digestion.embeddings: must be off, text, or multimodal")
+                        dig_out["embeddings"] = emb
+                    if "embeddingsExternal" in dig:
+                        emb_ext = dig["embeddingsExternal"]
+                        if not isinstance(emb_ext, bool):
+                            fail("descriptor.knowledgeSource.write.document.digestion.embeddingsExternal: must be a boolean")
+                        if emb_ext is True and (dig_out.get("embeddings") == "off" or "embeddingsProvider" not in dig):
+                            fail("descriptor.knowledgeSource.write.document.digestion.embeddingsProvider: embeddingsExternal true requires active embeddings and embeddingsProvider")
+                        dig_out["embeddingsExternal"] = emb_ext
+                    if "embeddingsProvider" in dig:
+                        dig_out["embeddingsProvider"] = _safe_provider_label(
+                            dig["embeddingsProvider"],
+                            "descriptor.knowledgeSource.write.document.digestion.embeddingsProvider",
+                        )
+                    if "transcription" in dig:
+                        tr = dig["transcription"]
+                        if not isinstance(tr, str) or tr not in DESCRIPTOR_DIGESTION_TRANSCRIPTION_MODES:
+                            fail("descriptor.knowledgeSource.write.document.digestion.transcription: must be off, local, or external")
+                        dig_out["transcription"] = tr
+                    if "transcriptionExternal" in dig:
+                        tr_ext = dig["transcriptionExternal"]
+                        if not isinstance(tr_ext, bool):
+                            fail("descriptor.knowledgeSource.write.document.digestion.transcriptionExternal: must be a boolean")
+                        if tr_ext is True and (dig_out.get("transcription") != "external" or "transcriptionProvider" not in dig):
+                            fail("descriptor.knowledgeSource.write.document.digestion.transcriptionProvider: transcriptionExternal true requires external transcription and transcriptionProvider")
+                        dig_out["transcriptionExternal"] = tr_ext
+                    if "transcriptionProvider" in dig:
+                        dig_out["transcriptionProvider"] = _safe_provider_label(
+                            dig["transcriptionProvider"],
+                            "descriptor.knowledgeSource.write.document.digestion.transcriptionProvider",
+                        )
+                    if "transcriptionModel" in dig:
+                        dig_out["transcriptionModel"] = _safe_provider_label(
+                            dig["transcriptionModel"],
+                            "descriptor.knowledgeSource.write.document.digestion.transcriptionModel",
+                        )
+                    if "transcriptionMaxMinutesPerFile" in dig:
+                        max_file = dig["transcriptionMaxMinutesPerFile"]
+                        if not is_js_integer(max_file) or int(max_file) < 1 or int(max_file) > 1440:
+                            fail("descriptor.knowledgeSource.write.document.digestion.transcriptionMaxMinutesPerFile: must be integer in 1..1440")
+                        dig_out["transcriptionMaxMinutesPerFile"] = int(max_file)
+                    if "transcriptionMaxMinutesPerDay" in dig:
+                        max_day = dig["transcriptionMaxMinutesPerDay"]
+                        if not is_js_integer(max_day) or int(max_day) < 1 or int(max_day) > 10080:
+                            fail("descriptor.knowledgeSource.write.document.digestion.transcriptionMaxMinutesPerDay: must be integer in 1..10080")
+                        dig_out["transcriptionMaxMinutesPerDay"] = int(max_day)
+
                     write_out["kinds"] = ["note", "document"]
                     if "door_revision" in write_raw:
                         write_out["door_revision"] = 2
                     write_out["document"] = {
                         "maxBytes": int(max_bytes),
                         "mediaTypes": norm_mt,
-                        "digestion": {
-                            "ocr": dig["ocr"],
-                            "captions": dig["captions"],
-                            "layout": dig["layout"],
-                        },
+                        "digestion": dig_out,
                     }
+                    if "media" in write_raw:
+                        med_raw = write_raw.get("media")
+                        if not is_plain_object(med_raw):
+                            fail("descriptor.knowledgeSource.write.media: must be an object")
+                        reject_unknown_keys(
+                            med_raw,
+                            ("maxBytes", "mediaTypes"),
+                            "descriptor.knowledgeSource.write.media",
+                        )
+                        med_max = med_raw.get("maxBytes")
+                        if (
+                            not is_js_integer(med_max)
+                            or int(med_max) < DESCRIPTOR_MEDIA_MIN_BYTES
+                            or int(med_max) > DESCRIPTOR_MEDIA_MAX_BYTES
+                        ):
+                            fail("descriptor.knowledgeSource.write.media.maxBytes: out of range")
+                        med_mts = med_raw.get("mediaTypes")
+                        if (
+                            not isinstance(med_mts, list)
+                            or len(med_mts) < 1
+                            or len(med_mts) > len(DESCRIPTOR_MEDIA_MEDIA_TYPES)
+                        ):
+                            fail("descriptor.knowledgeSource.write.media.mediaTypes: invalid array")
+                        seen_med: set[str] = set()
+                        norm_med: list[str] = []
+                        for idx, mt in enumerate(med_mts):
+                            if not isinstance(mt, str) or mt not in DESCRIPTOR_MEDIA_MEDIA_TYPES:
+                                fail(f"descriptor.knowledgeSource.write.media.mediaTypes[{idx}]: unsupported")
+                            if mt in seen_med:
+                                fail(f"descriptor.knowledgeSource.write.media.mediaTypes[{idx}]: duplicate")
+                            seen_med.add(mt)
+                            norm_med.append(mt)
+                        write_out["media"] = {
+                            "maxBytes": int(med_max),
+                            "mediaTypes": norm_med,
+                        }
                 ks_out["write"] = write_out
 
             if "notes" in block:
@@ -1111,6 +1285,117 @@ def run_self_test(fixture_path: Path) -> int:
             accepted = False
         if accepted:
             fail(f"invalid case {iname!r}: unexpectedly accepted")
+
+    # Validate expanded document.digestion surface (ocrLanguages, embeddings*, transcription*).
+    v10_doc_digestion = {
+        "ocr": True,
+        "ocrLanguages": ["eng", "pol"],
+        "captions": False,
+        "layout": "text",
+        "embeddings": "text",
+        "embeddingsExternal": False,
+        "embeddingsProvider": " local ",
+        "transcription": "local",
+        "transcriptionExternal": False,
+        "transcriptionProvider": "speaches",
+        "transcriptionModel": "Systran/faster-whisper-small",
+        "transcriptionMaxMinutesPerFile": 60,
+        "transcriptionMaxMinutesPerDay": 240,
+    }
+    v10_desc = {
+        "options": [],
+        "knowledgeSource": {
+            "protocol_version": 2,
+            "compartment_mode": "dynamic-opaque",
+            "compartments": [],
+            "classes": [{"key": "documents", "content": "mixed"}],
+            "categories": ["relaybrain:document", "topic:general"],
+            "write": {
+                "protocol_version": 1,
+                "kinds": ["note", "document"],
+                "document": {
+                    "maxBytes": 16_777_216,
+                    "mediaTypes": ["application/pdf", "text/plain"],
+                    "digestion": v10_doc_digestion,
+                },
+            },
+        },
+    }
+    v10_norm_hash, v10_state = build_canonical_state_json(first["serviceId"], v10_desc, first["ownerPlane"])
+    v10_digest = f"sha256:{sha256_hex(v10_state)}"
+    if not DIGEST_PATTERN.match(v10_digest):
+        fail("v10 digestion self-test failed")
+    v10_norm = validate_descriptor(v10_desc)["knowledgeSource"]["write"]["document"]["digestion"]
+    if (
+        v10_norm.get("ocrLanguages") != ["eng", "pol"]
+        or v10_norm.get("embeddingsProvider") != "local"
+        or v10_norm.get("transcriptionMaxMinutesPerDay") != 240
+    ):
+        fail("v10 digestion normalization self-test failed")
+
+    # Validate E1544 (0038) optional ocrProvider, visionProvider, visionModel fields
+    e1544_desc = json.loads(json.dumps(v10_desc))
+    e1544_desc["knowledgeSource"]["write"]["document"]["digestion"].update(
+        {
+            "ocrProvider": " mistral-ocr ",
+            "captions": True,
+            "visionProvider": " openai ",
+            "visionModel": " gpt-4o-mini ",
+        }
+    )
+    e1544_norm_hash, e1544_state = build_canonical_state_json(first["serviceId"], e1544_desc, first["ownerPlane"])
+    e1544_digest = f"sha256:{sha256_hex(e1544_state)}"
+    if not DIGEST_PATTERN.match(e1544_digest) or e1544_norm_hash == v10_norm_hash:
+        fail("e1544 digestion self-test failed")
+    e1544_norm = validate_descriptor(e1544_desc)["knowledgeSource"]["write"]["document"]["digestion"]
+    if (
+        e1544_norm.get("ocrProvider") != "mistral-ocr"
+        or e1544_norm.get("visionProvider") != "openai"
+        or e1544_norm.get("visionModel") != "gpt-4o-mini"
+    ):
+        fail("e1544 digestion normalization self-test failed")
+
+    bad_digestion_patches = [
+        {"ocrLanguages": []},
+        {"ocrLanguages": ["EN"]},
+        {"ocr": False, "ocrProvider": "mistral-ocr"},
+        {"ocrProvider": "https://ocr.example.com/v1"},
+        {"ocrProvider": "secret-ref:ocr"},
+        {"ocrProvider": "rh_ocr_secret"},
+        {"captions": False, "visionProvider": "openai"},
+        {"captions": False, "visionModel": "gpt-4o-mini"},
+        {"captions": True, "visionProvider": "http://127.0.0.1:8080/v1"},
+        {"captions": True, "visionModel": "secret-ref:vision"},
+        {"ocrEndpoint": "https://ocr.example.com/v1"},
+        {"embeddings": "invalid"},
+        {"embeddings": "off", "embeddingsExternal": True, "embeddingsProvider": "openai"},
+        {"embeddings": "text", "embeddingsExternal": True, "__unset__": ["embeddingsProvider"]},
+        {"embeddingsProvider": "https://api.example.com/v1"},
+        {"embeddingsProvider": "secret-ref:openai"},
+        {"embeddingsProvider": "rh_secret_token"},
+        {"transcription": "cloud"},
+        {"transcription": "local", "transcriptionExternal": True, "transcriptionProvider": "deepgram"},
+        {"transcription": "external", "transcriptionExternal": True, "__unset__": ["transcriptionProvider"]},
+        {"transcriptionModel": "https://models.example.com"},
+        {"transcriptionMaxMinutesPerFile": 0},
+        {"transcriptionMaxMinutesPerFile": 1441},
+        {"transcriptionMaxMinutesPerFile": True},
+        {"transcriptionMaxMinutesPerDay": 10081},
+    ]
+    for idx, patch in enumerate(bad_digestion_patches):
+        bad_desc = json.loads(json.dumps(v10_desc))
+        patch_copy = dict(patch)
+        for unset_key in patch_copy.pop("__unset__", []):
+            bad_desc["knowledgeSource"]["write"]["document"]["digestion"].pop(unset_key, None)
+        bad_desc["knowledgeSource"]["write"]["document"]["digestion"].update(patch_copy)
+        accepted_bad = False
+        try:
+            _ = compute_state_digest(first["serviceId"], bad_desc, first["ownerPlane"])
+            accepted_bad = True
+        except DigestInputError:
+            accepted_bad = False
+        if accepted_bad:
+            fail(f"invalid v10 digestion case {idx} ({patch!r}) unexpectedly accepted")
 
     print(
         f"lifecycle_state_digest_self_test=pass "

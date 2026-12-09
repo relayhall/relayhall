@@ -213,8 +213,7 @@ export const MUTATIONS: Mutation[] = [
     id: 'M11',
     reintroduces: "the own() AND-cap reads the project-bounded form as `all-except` (the catch-all `else`)",
     file: SERVICE,
-    find: '            parts.push(`(${resource.project} IS NOT NULL AND ${resource.project} '
-      + '= ANY(${nextParam(rule.selectorIds)}::uuid[]))`);',
+    find: '          parts.push(`(${resource.project} IS NOT NULL AND ${resource.project} = ANY(${nextParam(rule.selectorIds)}::uuid[]))`);',
     replace: '            parts.push(`NOT (${resource.id} = ANY(${nextParam(rule.selectorIds)}::uuid[]))`);',
     expects: ['emits the bounded arm on a shape that HAS a project coordinate'],
   },
@@ -222,7 +221,7 @@ export const MUTATIONS: Mutation[] = [
     id: 'M12',
     reintroduces: 'the own() cap emits a project arm for a shape that HAS no project column',
     file: SERVICE,
-    find: '          if (resource.project) {',
+    find: '        if (resource.project) {',
     replace: '          if (!resource.project) {',
     // Inverting the guard swaps the two cases, so BOTH own()-cap assertions go
     // red — the shape that should emit the arm stops, and the shape that should

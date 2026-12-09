@@ -48,6 +48,17 @@ jest.mock('../db/connection', () => ({
         return { rows: db.endpointRows.length ? [{ id: params?.[0], principal_id: db.endpointRows[0].principal_id, kind: db.endpointRows[0].kind, target: db.endpointRows[0].target, enabled: db.endpointRows[0].enabled }] : [] };
       }
       if (/FROM notification_endpoints/.test(text)) return { rows: db.endpointRows };
+      if (/INSERT INTO notification_dispatch_rate/.test(text)) {
+        const eid = String(params?.[0] ?? '');
+        const slots = ((db as any).rateSlots ?? {}) as Record<string, number>;
+        const lastAt = slots[eid] ?? 0;
+        const nowMs = Date.now();
+        if (nowMs - lastAt >= 60_000) {
+          (db as any).rateSlots = { ...slots, [eid]: nowMs };
+          return { rows: [{ endpoint_id: eid }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }
       return { rows: [], rowCount: 0 };
     }),
   },
@@ -83,6 +94,7 @@ beforeEach(() => {
   db.failDb = false;
   db.failFeed = false;
   db.upsertError = null;
+  (db as any).rateSlots = {};
   audits.length = 0;
   auditBehavior.fail = false;
   // Assembled low-entropy fixture: a credential-shaped literal here would
@@ -375,7 +387,12 @@ describe('exception dispatch — ID-only, loop-guarded, best-effort', () => {
       return { ok: true } as never;
     });
     try {
-      const service = new NotificationEndpointService();
+      const { pool: mockedPool } = require('../db/connection');
+      const service = new NotificationEndpointService(mockedPool, async (req: any) => {
+        const res = await (global as any).fetch(req.url, { method: req.method, headers: req.headers, body: req.body });
+        const status = res?.status ?? 200;
+        return { ok: Boolean(res?.ok), status, errorCode: res?.ok ? null : `HTTP_${status}`, error: res?.ok ? null : `HTTP ${status}` };
+      });
       const count = await service.dispatchException({
         name: 'task.stuck', objectType: 'task', objectId: 'task-1', reason: 'status_stale', occurredAt: '2026-08-22T03:00:00.000Z',
       });

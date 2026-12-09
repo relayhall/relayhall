@@ -98,6 +98,24 @@ describe('D11 guard — the predicate', () => {
       .toThrow(/refused database server \(clawboard-dev-db\)/);
   });
 
+  it('refuses mixed/uppercase clawboard names and hosts (case-insensitive D11 guard)', () => {
+    const assertAllowed = loadGuard();
+    expect(() => assertAllowed({ DB_NAME: 'CLAWBOARD' })).toThrow(/refused database \(CLAWBOARD\)/);
+    expect(() => assertAllowed({ DB_NAME: 'Clawboard_Dev' })).toThrow(/refused database \(Clawboard_Dev\)/);
+    expect(() => assertAllowed({ DB_NAME: 'relayhall_dev', DB_HOST: 'CLAWBOARD-DB' }))
+      .toThrow(/refused database server \(CLAWBOARD-DB\)/);
+  });
+
+  it('enforces D11 containment on direct LISTEN/NOTIFY config overrides', () => {
+    process.env.DB_NAME = 'relayhall_guard_probe';
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { resolveDirectPgConfig } = require('../services/realtimeTransport');
+    expect(() => resolveDirectPgConfig({ DB_DIRECT_HOST: 'clawboard-db', DB_NAME: 'relayhall_dev' }))
+      .toThrow(/refused database server \(clawboard-db\)/);
+    expect(() => resolveDirectPgConfig({ DB_HOST: 'localhost', DB_NAME: 'clawboard' }))
+      .toThrow(/refused database \(clawboard\)/);
+  });
+
   it('allows an ordinary RelayHall database', () => {
     const assertAllowed = loadGuard();
     expect(() => assertAllowed({ DB_NAME: 'relayhall_dev', DB_HOST: 'localhost' })).not.toThrow();

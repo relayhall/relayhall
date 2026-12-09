@@ -19,7 +19,11 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
  * moment; the bell's number is `counts.unseen` and nothing else.
  *
  * The four kinds (choice C1), in the order the server groups them and the
- * design names them: Decisions, Verify, Stuck, Skill reviews. Inside a kind
+ * design names them: Decisions, Verify, Stuck, Skill reviews; then (card
+ * e8abb985, Connector option lifecycle slice OL-3) Needs adjustment: one item
+ * per Connector whose withdrawn options hold runs of Tasks, defaults or
+ * Blueprint drafts the caller may change, linking to that Connector's
+ * Affected assignments. Inside a kind
  * the server lists the longest-waiting item first. Each kind is capped at 200
  * items with a `capped` flag; a capped count is a floor and says so.
  *
@@ -27,9 +31,9 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
  * "Other", last, with plain words (card 5854f0d6 review): the bell's number
  * is the server's total, so every row it counts must be a row it shows.
  */
-export const ACTION_KINDS = ['decision', 'verify', 'stuck', 'skill'] as const;
+export const ACTION_KINDS = ['decision', 'verify', 'stuck', 'skill', 'adjust'] as const;
 export type ActionKind = (typeof ACTION_KINDS)[number];
-/** A group: one of the four kinds, or "other" for every kind this client does not know. */
+/** A group: one of the known kinds, or "other" for every kind this client does not know. */
 export type ActionGroupKind = ActionKind | 'other';
 
 /** The group headings, in the design's order (section 3.2), then "Other". */
@@ -38,6 +42,7 @@ export const ACTION_GROUPS: ReadonlyArray<{ kind: ActionGroupKind; heading: stri
   { kind: 'verify', heading: 'Verify' },
   { kind: 'stuck', heading: 'Stuck' },
   { kind: 'skill', heading: 'Skill reviews' },
+  { kind: 'adjust', heading: 'Needs adjustment' },
   { kind: 'other', heading: 'Other' },
 ];
 
@@ -51,7 +56,7 @@ export interface ActionItem {
   reasons: string[];
   /** Since when it has waited (ISO). */
   since: string;
-  object: { type: 'task' | 'approval' | 'skill'; id: string; title: string | null };
+  object: { type: 'task' | 'approval' | 'skill' | 'service'; id: string; title: string | null };
   project: { id: string; name: string | null } | null;
   /** Where the act is done: a dashboard path. */
   href: string;
@@ -96,6 +101,7 @@ export async function fetchActions(signal?: AbortSignal): Promise<ActionsSummary
       verify: Number(counts.verify) || 0,
       stuck: Number(counts.stuck) || 0,
       skill: Number(counts.skill) || 0,
+      adjust: Number(counts.adjust) || 0,
       total,
       // A server without the seen mark has no unseen count: every item is unseen.
       unseen: typeof counts.unseen === 'number' ? counts.unseen : total,
@@ -105,6 +111,7 @@ export async function fetchActions(signal?: AbortSignal): Promise<ActionsSummary
       verify: capped.verify === true,
       stuck: capped.stuck === true,
       skill: capped.skill === true,
+      adjust: capped.adjust === true,
       other: Object.entries(capped).some(([kind, value]) => !isKind(kind) && value === true),
     },
   };
@@ -165,6 +172,7 @@ export function actionSubject(item: ActionItem): string {
   if (title) return title;
   if (item.kind === 'decision') return approvalKindLabel(text(item.detail?.approvalKind) ?? 'agent-mint');
   if (item.kind === 'skill') return 'A skill';
+  if (item.kind === 'adjust') return 'A Connector';
   if (item.kind === 'other') return 'An item';
   return 'A task';
 }
@@ -179,6 +187,29 @@ const STUCK_REASONS: Record<string, string> = {
   lease_expired: 'Stuck: its lease expired',
   status_stale: 'Stuck: no activity for a while',
 };
+
+const ADJUST_HOLDERS: ReadonlyArray<[string, string, string]> = [
+  ['task', 'Task role', 'Task roles'],
+  ['projectDefault', 'Project default', 'Project defaults'],
+  ['phaseDefault', 'Phase default', 'Phase defaults'],
+  ['blueprintDraft', 'Blueprint draft', 'Blueprint drafts'],
+];
+
+/**
+ * "4 Task roles need adjustment on <Connector>" (design v0.2 section 5): the
+ * holders the caller may change whose drift holds automatic runs, by kind.
+ */
+export function adjustReason(item: Pick<ActionItem, 'object' | 'detail'>): string {
+  const counts = (item.detail?.counts ?? {}) as Record<string, unknown>;
+  const parts = ADJUST_HOLDERS
+    .map(([key, one, many]) => [Number(counts[key]) || 0, one, many] as const)
+    .filter(([n]) => n > 0)
+    .map(([n, one, many]) => `${n} ${n === 1 ? one : many}`);
+  const total = ADJUST_HOLDERS.reduce((sum, [key]) => sum + (Number(counts[key]) || 0), 0);
+  const where = text(item.object?.title) ? ` on ${item.object.title}` : '';
+  if (parts.length === 0) return `Assignments need adjustment${where}`;
+  return `${parts.join(', ')} ${total === 1 ? 'needs' : 'need'} adjustment${where}`;
+}
 
 /** The line that says why the item waits on you. */
 export function actionReason(item: ActionItem): string {
@@ -205,6 +236,8 @@ export function actionReason(item: ActionItem): string {
       const requester = text(item.detail.requesterHandle);
       return `Skill${version} waits for review${requester ? `, submitted by ${requester}` : ''}`;
     }
+    case 'adjust':
+      return adjustReason(item);
     default:
       return 'Waits for your action. This dashboard does not know this kind of item yet; open it to see what it needs.';
   }

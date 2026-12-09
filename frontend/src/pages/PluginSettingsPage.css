@@ -5,3 +5,5 @@
 .plugin-settings-list button[aria-pressed=true] { outline: 2px solid var(--accent-color); }
 .plugin-settings-detail { min-width: 0; }
 .plugin-settings-detail .plugin-frame-container { min-height: 400px; }
+.plugin-settings-appearance-link { font-size: var(--text-sm); color: var(--text-secondary); margin: 0 0 var(--space-3); }
+.plugin-settings-appearance-link a { color: var(--text-accent); text-decoration: underline; }

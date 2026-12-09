@@ -1115,6 +1115,28 @@ describe('(7) the dialed URL is the Service row knowledge_write_endpoint; a Serv
     expect(DIALS).toBe(before);
   });
 
+  it('the built-in board source is refused on both propose and commit without dialing (ka3)', async () => {
+    const boardRow = await pool.query(`SELECT id FROM services WHERE slug = 'board'`);
+    const boardId = String(boardRow.rows[0]?.id ?? '');
+    expect(boardId).toMatch(/^[0-9a-f-]{36}$/);
+    const before = DIALS;
+    const proposedBoard = await propose(WRITER, { title: 'board-note', content: 'board-content', taskId: TASK_ID, source: boardId });
+    expect({ status: proposedBoard.status, code: proposedBoard.json?.code }).toEqual({ status: 403, code: 'source_not_write_capable' });
+    // Even with a real committed-source proposal in hand, targeting the board source on commit is refused without dialing.
+    const valid = await propose(WRITER, { title: 'ka3-valid', content: 'ka3-valid', taskId: TASK_ID, source: SOURCE });
+    expect(valid.status).toBe(200);
+    const dialsAfterPropose = DIALS;
+    const commitBoard = await call(WRITER, 'POST', '/knowledge-writes/commit', {
+      source: boardId,
+      proposalId: valid.json.result.proposal_id,
+      previewDigest: sha256('ka3-valid'),
+      expectedRevision: 'absent',
+    }, { 'Idempotency-Key': key('board-commit') });
+    expect({ status: commitBoard.status, code: commitBoard.json?.code }).toEqual({ status: 403, code: 'refused' });
+    expect(DIALS).toBe(dialsAfterPropose);
+    expect(before).toBeLessThanOrEqual(dialsAfterPropose);
+  });
+
   it('the owner plane refuses a write endpoint on a source whose descriptor declares no write block', async () => {
     const set = await setWriteEndpoint(NO_WRITE_SOURCE, STUB.url('/nowrite'));
     expect({ status: set.status, code: set.json?.code }).toEqual({ status: 422, code: 'KNOWLEDGE_WRITE_BLOCK_REQUIRED' });

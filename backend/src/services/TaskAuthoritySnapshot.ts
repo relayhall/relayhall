@@ -10,17 +10,20 @@ import { gatewayOboService } from './gateway/GatewayOboService';
 /** Fresh identity authority for bounded Task lifecycle exceptions. The caller
  * owns the Task lock; no fallback actor and no extra authority-row lock order. */
 export async function taskAuthoritySnapshot(
-  client: PoolClient, actor: TaskActor, taskId: string, requiredScope: Scope = 'tasks:write',
+  client: PoolClient, actor: TaskActor, taskId: string, requiredScope: Scope | readonly Scope[] = 'tasks:write',
 ): Promise<AuthorizationActor[] | null> {
   const trusted = actor.authorization;
   if (!actor.principalId || !trusted?.authenticated || trusted.principalId !== actor.principalId) return null;
+  const allowedScopes = Array.isArray(requiredScope) ? requiredScope : [requiredScope];
+  const scopeAllowed = (value: AuthorizationActor): boolean =>
+    allowedScopes.some(scope => authorizationService.authorizeRoute(value, scope).allowed);
   if (trusted.delegation?.links?.[0]?.syntheticOboLink === true) {
     if (!actor.credentialId) return null;
     try {
       const fresh = await gatewayOboService.resolveFreshOboActor(client, actor.credentialId);
       if (fresh.principalId !== actor.principalId) return null;
       const actors = [trusted, fresh];
-      if (actors.some(value => !authorizationService.authorizeRoute(value, requiredScope).allowed)) return null;
+      if (actors.some(value => !scopeAllowed(value))) return null;
       return actors;
     } catch {
       return null;
@@ -70,6 +73,6 @@ export async function taskAuthoritySnapshot(
   };
   // Neither a role change nor a session snapshot may widen the trusted request.
   const actors = [trusted, fresh];
-  if (actors.some(value => !authorizationService.authorizeRoute(value, requiredScope).allowed)) return null;
+  if (actors.some(value => !scopeAllowed(value))) return null;
   return actors;
 }

@@ -147,12 +147,12 @@ describe('My connections - Connector object access (D1 Option A2)', () => {
     await waitFor(() => expect(screen.getByText('Main Registry')).toBeInTheDocument());
     expect(screen.getByText('Object access: All Account items (Main)')).toBeInTheDocument();
     expect(screen.getByText('Object access: 1 Project')).toBeInTheDocument();
-    expect(screen.getByText(/Appointing this Connector as Main restores object access/i)).toBeInTheDocument();
-
     const mainCard = screen.getByRole('heading', { name: 'Main Registry' }).closest('li')!;
     expect(within(mainCard).queryByRole('button', { name: 'Edit object access' })).toBeNull();
 
     const cappedCard = screen.getByRole('heading', { name: 'Laptop Registry' }).closest('li')!;
+    await user.click(within(cappedCard).getByRole('button', { name: /Advanced/ }));
+    expect(screen.getByText(/Appointing this Connector as Main restores object access/i)).toBeInTheDocument();
     await user.click(within(cappedCard).getByRole('button', { name: 'Appoint as Main' }));
     await waitFor(() => expect(postedOwnerControl).toHaveLength(1));
     expect(await screen.findByText(/Object access has been restored to All Account items/i)).toBeInTheDocument();
@@ -235,6 +235,7 @@ describe('My connections - Connector object access (D1 Option A2)', () => {
 
     // Registry narrowing (from All Account items -> Beta) requires NO step-up dialog
     const regCard = screen.getByRole('heading', { name: 'Laptop Registry' }).closest('li')!;
+    await user.click(within(regCard).getByRole('button', { name: /Advanced/ }));
     await user.click(within(regCard).getByRole('button', { name: 'Edit object access' }));
     await user.click(within(regCard).getByLabelText('Selected Projects'));
     await waitFor(() => expect(within(regCard).getByText('Beta')).toBeInTheDocument());

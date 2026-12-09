@@ -22,8 +22,8 @@ const task = (status = 'in-progress') => ({ id: '44444444-4444-4444-8444-4444444
 const card = (props: { agentWrite?: TaskAgentWrite; status?: string }) => render(
   <MemoryRouter><TaskCard task={task(props.status)} agentWrite={props.agentWrite} onDragStart={vi.fn()} onDragEnd={vi.fn()}
     onUpdate={vi.fn()} onSubtaskTransition={vi.fn()} onDelete={vi.fn()} /></MemoryRouter>);
-const tile = (mapAgent: TaskAgentWrite | null, status = 'in-progress') => render(
-  <MemoryRouter><TaskCard task={task(status)} density="map-detail" mapAgent={mapAgent}
+const tile = (mapAgent: TaskAgentWrite | null, status = 'in-progress', mapGlowNowMs?: number) => render(
+  <MemoryRouter><TaskCard task={task(status)} density="map-detail" mapAgent={mapAgent} mapGlowNowMs={mapGlowNowMs}
     mapDetail={{ title: true, meta: true, progress: true, agentName: true }} onOpen={vi.fn()}
     onDragStart={vi.fn()} onDragEnd={vi.fn()} onUpdate={vi.fn()} onSubtaskTransition={vi.fn()} onDelete={vi.fn()} disableDrag /></MemoryRouter>);
 const lineText = (container: HTMLElement) => container.querySelector('.task-agent-write-text')?.textContent;
@@ -130,4 +130,38 @@ test('a Map tile outside In Progress, or with nothing read, has no agent slot', 
   expect(container.querySelector('.task-card-map-agent')).toBeNull();
   unmount();
   expect(tile(null).container.querySelector('.task-card-map-agent')).toBeNull();
+});
+
+test('active-agent glow state reflects live write activity on map-tile and map-detail cards', () => {
+  const nowMs = Date.parse(AT) + 30_000;
+  const activeDetail = tile(write('active'), 'in-progress', nowMs);
+  expect(activeDetail.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+  expect(activeDetail.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'api-write');
+  activeDetail.unmount();
+
+  const reviewDetail = tile(write('active'), 'review', nowMs);
+  expect(reviewDetail.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+  expect(reviewDetail.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'api-write');
+  reviewDetail.unmount();
+
+  const activeFar = render(
+    <MemoryRouter><TaskCard task={task('in-progress')} density="map-tile" mapAgent={write('active')} mapGlowNowMs={nowMs}
+      mapDetail={{ title: true, meta: false, progress: true, agentName: false }} onOpen={vi.fn()}
+      onDragStart={vi.fn()} onDragEnd={vi.fn()} onUpdate={vi.fn()} onSubtaskTransition={vi.fn()} onDelete={vi.fn()} disableDrag /></MemoryRouter>,
+  );
+  expect(activeFar.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+  expect(activeFar.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'api-write');
+  activeFar.unmount();
+
+  for (const [label, row, status] of [
+    ['stale', write('stale', 3_600_000), 'in-progress'],
+    ['none', write('none', 3_600_000), 'in-progress'],
+    ['null', null, 'in-progress'],
+    ['expired', write('active'), 'in-progress'],
+    ['archived', write('active'), 'archived'],
+  ] as const) {
+    const res = tile(row, status, label === 'expired' ? Date.parse(AT) + 200_000 : nowMs);
+    expect(res.container.querySelector('article'), label).toHaveAttribute('data-agent-active', 'false');
+    res.unmount();
+  }
 });

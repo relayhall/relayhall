@@ -70,13 +70,16 @@ test('database-issued API keys and real delegation/grants separate private accou
  const owner=await account(),a=await account(),b=await account();
  const ta=await task(owner),tb=await task(owner);await grant(a,ta);await grant(b,tb);
  const ca=await connector(a),cb=await connector(b),start=await head();
- await emit(ta);const end=await emit(tb);
+ const seenByA=await emit(ta);const end=await emit(tb);
  const wa=await connect(ca.authorization,start) as WebSocket,wb=await connect(cb.authorization,start) as WebSocket;
- expect((await page(wa,end)).events.map((e:any)=>e.objectId)).toEqual([ta]);
+ // Card bb88d00b: a frame's cursor is the last event SENT to that account, never
+ // a later row it may not read (a's frames stop at its own event, not at b's).
+ expect((await page(wa,seenByA)).events.map((e:any)=>e.objectId)).toEqual([ta]);
  expect((await page(wb,end)).events.map((e:any)=>e.objectId)).toEqual([tb]);
+ expect(inbox.get(wa)!.some((frame:any)=>frame.nextCursor===end)).toBe(false);
  // Reconnect from a processed checkpoint and receive only subsequent events.
  const disconnected=new Promise<void>(resolve=>wa.once('close',()=>resolve()));wa.close();await disconnected;
- const later=await emit(ta),resumed=await connect(ca.authorization,end) as WebSocket;
+ const later=await emit(ta),resumed=await connect(ca.authorization,seenByA) as WebSocket;
  const recovery=await page(resumed,later);
  expect(recovery.events.map((e:any)=>e.objectId)).toEqual([ta]);
  expect(recovery.events.every((e:any)=>BigInt(e.cursor)>BigInt(end))).toBe(true);
@@ -94,7 +97,12 @@ test('revoking a real object grant conceals later events on the already-open soc
  const start=await head(),ws=await connect(c.authorization,start) as WebSocket;await page(ws,start);
  const visible=await emit(t);expect((await page(ws,visible)).events.map((e:any)=>e.objectId)).toEqual([t]);
  expect((await pool.query('DELETE FROM grants WHERE id=$1',[g])).rowCount).toBe(1);
- const hidden=await emit(t);expect((await page(ws,hidden)).events).toEqual([]);
+ // Card bb88d00b: the hidden event is read past, never sent, and no frame names its cursor.
+ const hidden=await emit(t);await new Promise(r=>setTimeout(r,600));
+ const frames=inbox.get(ws)!;
+ expect(frames.flatMap((frame:any)=>frame.events).map((e:any)=>e.cursor)).not.toContain(hidden);
+ expect(frames.some((frame:any)=>frame.nextCursor===hidden)).toBe(false);
+ expect(frames[frames.length-1].nextCursor).toBe(visible);
 });
 test('revoking the database credential closes its live socket with 1008',async()=>{
  const parent=await account(),c=await connector(parent),start=await head(),ws=await connect(c.authorization,start) as WebSocket;

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ChevronLeft } from 'lucide-react';
+import { ChevronLeft, Maximize2, Minimize2 } from 'lucide-react';
 import type { BlueprintDocument } from '../../types/blueprint';
 import { Button } from '../Button';
 import { Select } from '../ui/Select';
+import { IdentityPicker } from '../principals/IdentityPicker';
 import {
   principalDisplayLabel,
   type DirectoryPrincipal,
@@ -29,6 +30,8 @@ export interface BlueprintGateInspectorProps {
   principals: ReadonlyArray<DirectoryPrincipal>;
   basePath: string;
   readOnly: boolean;
+  expanded?: boolean;
+  onToggleExpand?: () => void;
   cycleError: string | null;
   validationError?: { field: string; message: string } | null;
   pickingArmKey: string | null;
@@ -217,6 +220,8 @@ export function BlueprintGateInspector({
   principals,
   basePath,
   readOnly,
+  expanded = false,
+  onToggleExpand,
   cycleError,
   validationError = null,
   pickingArmKey,
@@ -271,20 +276,34 @@ export function BlueprintGateInspector({
   };
 
   return (
-    <div className="blueprint-gate-inspector">
+    <div className={`blueprint-gate-inspector${expanded ? ' blueprint-gate-inspector--expanded' : ''}`}>
       <div className="blueprint-builder-inspector-head">
         <Link className="blueprint-builder-nav-link" to={basePath}>
           <ChevronLeft size={16} aria-hidden="true" /> Back to map
         </Link>
-        {!readOnly && (
-          <Button
-            variant="danger"
-            size="compact"
-            onClick={() => onDeleteGate(gateKey)}
-          >
-            Delete gate
-          </Button>
-        )}
+        <div className="blueprint-builder-inspector-actions">
+          {onToggleExpand ? (
+            <Button
+              variant="secondary"
+              size="compact"
+              icon={expanded ? <Minimize2 size={16} aria-hidden="true" /> : <Maximize2 size={16} aria-hidden="true" />}
+              ariaLabel={expanded ? 'Collapse inspector' : 'Expand inspector'}
+              ariaExpanded={expanded}
+              onClick={onToggleExpand}
+            >
+              {expanded ? 'Collapse' : 'Expand'}
+            </Button>
+          ) : null}
+          {!readOnly && (
+            <Button
+              variant="danger"
+              size="compact"
+              onClick={() => onDeleteGate(gateKey)}
+            >
+              Delete gate
+            </Button>
+          )}
+        </div>
       </div>
 
       {validationError ? (
@@ -427,26 +446,22 @@ export function BlueprintGateInspector({
       <div className="blueprint-gate-field">
         <label>
           Decider
-          <Select
+          <IdentityPicker
             aria-label="Decider"
             value={deciderValue}
             disabled={readOnly || isPlaceholderString(deciderValue)}
-            onChange={event =>
-              onChangeDocument(updateGateInDocument(document, gateKey, { decider: event.target.value }))
+            onChange={next =>
+              onChangeDocument(updateGateInDocument(document, gateKey, { decider: next }))
             }
-          >
-            <option value="">Select a decider</option>
-            {portablePrincipals.map(principal => (
-              <option key={principal.id} value={principal.handle}>
-                {principalDisplayLabel(principal, principal.id)} (@{principal.handle})
-              </option>
-            ))}
-            {deciderValue && !portablePrincipals.some(p => p.handle === deciderValue) ? (
-              <option value={deciderValue}>
-                {isPlaceholderString(deciderValue) ? `Parameter ${deciderValue}` : `@${deciderValue}`}
-              </option>
-            ) : null}
-          </Select>
+            leadingOptions={[{ value: '', label: 'Select a decider' }]}
+            candidates={portablePrincipals}
+            context={principals}
+            valueFor={principal => principal.handle}
+            labelFor={principal => `${principalDisplayLabel(principal, principal.id)} (@${principal.handle})`}
+            trailingOptions={deciderValue && !portablePrincipals.some(p => p.handle === deciderValue)
+              ? [{ value: deciderValue, label: isPlaceholderString(deciderValue) ? `Parameter ${deciderValue}` : `@${deciderValue}` }]
+              : []}
+          />
         </label>
         <FieldMarkAdornment
           document={document}
@@ -460,7 +475,7 @@ export function BlueprintGateInspector({
 
       <section className="blueprint-gate-arms" aria-label="Gate arms">
         <div className="blueprint-gate-arms-head">
-          <h3>Arms</h3>
+          <h2>Arms</h2>
           {!readOnly && (
             <Button
               variant="secondary"

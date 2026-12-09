@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Archive, ArrowLeft, Check, GitBranch, Globe, FolderOpen, Bookmark, RefreshCw, X } from 'lucide-react';
+import { AlertTriangle, Archive, ArrowLeft, Check, FileText, GitBranch, Globe, FolderOpen, Bookmark, RefreshCw, X } from 'lucide-react';
 import { authenticatedFetch } from '../../utils/auth';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { Button } from '../Button';
@@ -152,6 +152,7 @@ const KIND_ICONS: Record<ResourceKind, React.ReactNode> = {
   environment: <Globe size={16} />,
   workspace: <FolderOpen size={16} />,
   reference: <Bookmark size={16} />,
+  document: <FileText size={16} />,
 };
 
 type EditorStep = 'kind' | 'form' | 'review' | 'done';

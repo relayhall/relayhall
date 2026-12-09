@@ -3,8 +3,10 @@ import { createPortal } from 'react-dom';
 import { Link, useInRouterContext } from 'react-router-dom';
 import { FilePlus2, Loader2, X } from 'lucide-react';
 import { Button } from '../Button';
+import { TaskSearchPicker } from '../pickers/ObjectPickers';
 import { IconButton } from '../ui/IconButton';
 import { Select } from '../ui/Select';
+import { IdentityPicker } from '../principals/IdentityPicker';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { useMyPrincipal, usePrincipals } from '../../hooks/usePrincipals';
 import { authenticatedFetch } from '../../utils/auth';
@@ -550,18 +552,15 @@ export function RequestChangeDrawer({ target, onClose }: { target: RequestChange
                   <label htmlFor={`${idBase}-principal`}>
                     {act === 'grant.rows' ? 'Service' : 'Account or Service'}
                   </label>
-                  <Select
+                  <IdentityPicker
                     id={`${idBase}-principal`}
                     value={selectedPrincipalId}
-                    onChange={(event) => setSelectedPrincipalId(event.target.value)}
-                  >
-                    <option value="">Choose a principal</option>
-                    {(act === 'grant.rows' ? activeServices : activeAccounts).map((principal) => (
-                      <option key={principal.id} value={principal.id}>
-                        {principal.handle} ({principal.kind})
-                      </option>
-                    ))}
-                  </Select>
+                    onChange={setSelectedPrincipalId}
+                    leadingOptions={[{ value: '', label: 'Choose a principal' }]}
+                    candidates={act === 'grant.rows' ? activeServices : activeAccounts}
+                    context={mergedPrincipals}
+                    labelFor={(principal) => `${principal.handle} (${principal.kind})`}
+                  />
                 </div>
               )}
 
@@ -589,20 +588,15 @@ export function RequestChangeDrawer({ target, onClose }: { target: RequestChange
                 {admitsAnyGrantee && (
                   <div className="form-group">
                     <label htmlFor={`${idBase}-grantee`}>For</label>
-                    <Select
+                    <IdentityPicker
                       id={`${idBase}-grantee`}
                       value={grantee}
-                      onChange={(event) => setGrantee(event.target.value)}
-                    >
-                      <option value="">Myself ({me?.handle ?? 'my Account'})</option>
-                      {activeAccounts
-                        .filter((p) => p.id !== me?.id)
-                        .map((principal) => (
-                          <option key={principal.id} value={principal.id}>
-                            {principal.handle}
-                          </option>
-                        ))}
-                    </Select>
+                      onChange={setGrantee}
+                      leadingOptions={[{ value: '', label: `Myself (${me?.handle ?? 'my Account'})` }]}
+                      candidates={activeAccounts.filter((p) => p.id !== me?.id)}
+                      context={mergedPrincipals}
+                      labelFor={(principal) => principal.handle}
+                    />
                   </div>
                 )}
               </>
@@ -623,18 +617,15 @@ export function RequestChangeDrawer({ target, onClose }: { target: RequestChange
             {act === 'phase.default_verifier' && (
               <div className="form-group">
                 <label htmlFor={`${idBase}-phase-verifier`}>Default Verifier</label>
-                <Select
+                <IdentityPicker
                   id={`${idBase}-phase-verifier`}
                   value={verifierId}
-                  onChange={(event) => setVerifierId(event.target.value)}
-                >
-                  <option value="">None (clear default Verifier)</option>
-                  {activeHumanAccounts.map((principal) => (
-                    <option key={principal.id} value={principal.id}>
-                      {principal.handle}
-                    </option>
-                  ))}
-                </Select>
+                  onChange={setVerifierId}
+                  leadingOptions={[{ value: '', label: 'None (clear default Verifier)' }]}
+                  candidates={activeHumanAccounts}
+                  context={mergedPrincipals}
+                  labelFor={(principal) => principal.handle}
+                />
               </div>
             )}
 
@@ -656,34 +647,30 @@ export function RequestChangeDrawer({ target, onClose }: { target: RequestChange
               <>
                 <div className="form-group">
                   <label htmlFor={`${idBase}-task-shepherd`}>Shepherd</label>
-                  <Select
+                  <IdentityPicker
                     id={`${idBase}-task-shepherd`}
                     value={shepherdId}
-                    onChange={(event) => setShepherdId(event.target.value)}
-                  >
-                    <option value="">Keep current Shepherd</option>
-                    {activeAccounts.map((principal) => (
-                      <option key={principal.id} value={principal.id}>
-                        {principal.handle}
-                      </option>
-                    ))}
-                  </Select>
+                    onChange={setShepherdId}
+                    leadingOptions={[{ value: '', label: 'Keep current Shepherd' }]}
+                    candidates={activeAccounts}
+                    context={mergedPrincipals}
+                    labelFor={(principal) => principal.handle}
+                  />
                 </div>
                 <div className="form-group">
                   <label htmlFor={`${idBase}-task-verifier`}>Verifier</label>
-                  <Select
+                  <IdentityPicker
                     id={`${idBase}-task-verifier`}
                     value={verifierId}
-                    onChange={(event) => setVerifierId(event.target.value)}
-                  >
-                    <option value="">Keep current Verifier</option>
-                    <option value="__clear__">None (clear Verifier)</option>
-                    {activeAccounts.map((principal) => (
-                      <option key={principal.id} value={principal.id}>
-                        {principal.handle}
-                      </option>
-                    ))}
-                  </Select>
+                    onChange={setVerifierId}
+                    leadingOptions={[
+                      { value: '', label: 'Keep current Verifier' },
+                      { value: '__clear__', label: 'None (clear Verifier)' },
+                    ]}
+                    candidates={activeAccounts}
+                    context={mergedPrincipals}
+                    labelFor={(principal) => principal.handle}
+                  />
                 </div>
               </>
             )}
@@ -691,20 +678,18 @@ export function RequestChangeDrawer({ target, onClose }: { target: RequestChange
             {(act === 'task.account_owner' || act === 'report.account_owner') && (
               <div className="form-group">
                 <label htmlFor={`${idBase}-account-owner`}>Account owner</label>
-                <Select
+                <IdentityPicker
                   id={`${idBase}-account-owner`}
                   value={ownerId}
-                  onChange={(event) => setOwnerId(event.target.value)}
-                >
-                  <option value="">
-                    {act === 'task.account_owner' ? 'Inherit from Project (clear override)' : 'Choose an Account owner'}
-                  </option>
-                  {activeAccounts.map((principal) => (
-                    <option key={principal.id} value={principal.id}>
-                      {principal.handle}
-                    </option>
-                  ))}
-                </Select>
+                  onChange={setOwnerId}
+                  leadingOptions={[{
+                    value: '',
+                    label: act === 'task.account_owner' ? 'Inherit from Project (clear override)' : 'Choose an Account owner',
+                  }]}
+                  candidates={activeAccounts}
+                  context={mergedPrincipals}
+                  labelFor={(principal) => principal.handle}
+                />
               </div>
             )}
 
@@ -862,13 +847,11 @@ export function RequestChangeDrawer({ target, onClose }: { target: RequestChange
 
             {lifetime === 'until-task' && (
               <div className="form-group">
-                <label htmlFor={`${idBase}-related-task`}>Related task id</label>
-                <input
+                <label htmlFor={`${idBase}-related-task`}>Related task</label>
+                <TaskSearchPicker
                   id={`${idBase}-related-task`}
-                  className="form-input"
-                  type="text"
                   value={relatedTaskId}
-                  onChange={(event) => setRelatedTaskId(event.target.value)}
+                  onChange={(next) => setRelatedTaskId(next)}
                 />
               </div>
             )}

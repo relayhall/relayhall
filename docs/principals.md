@@ -55,6 +55,36 @@ federates:
 
 There is no supported path that edits the database directly, and none is needed.
 
+#### Before you connect an identity provider
+
+- **Declare the public address.** The redirect URI is built from
+  `RELAYHALL_PUBLIC_API_URL` and from nothing else (never from a request
+  header), so a provider cannot be used while it is empty. `./setup.sh` writes it
+  when you answer `https` to the public-address question; an `http` answer leaves
+  it empty. Behind TLS, set `RELAYHALL_PUBLIC_API_URL=https://<your host>/api` in
+  `.env` ([Domain and TLS](../DEPLOYMENT.md#domain-and-tls)). For a trial on the
+  Docker host itself, `http://localhost:<frontend port>/api` works. Then run
+  `docker compose up -d --wait relayhall-backend`.
+- **Register the redirect URI at the provider.** It is
+  `<RELAYHALL_PUBLIC_API_URL>/auth/sso/callback`, for example
+  `https://board.example.com/api/auth/sso/callback`. For **Microsoft Entra ID**,
+  add it as a *Web* redirect URI on the app registration; the issuer is
+  `https://login.microsoftonline.com/<tenant id>/v2.0`, and the client id and a
+  client secret come from the same app registration.
+- **Create it with the CLI (or `POST /identity-providers`) and keep the client
+  secret off the command line.** `relayhall identity-provider create` needs a
+  root session (`relayhall login`, the break-glass sign-in, is one) and reads
+  the secret with `--client-secret-file <path>` (`-` reads standard input, for a
+  pipe from a password manager) or `--client-secret-prompt` (a hidden terminal
+  prompt); a value given as an argument is refused and nothing is sent. Create
+  the provider `--status disabled`, check it with
+  `relayhall identity-provider test-connection <id>` (or on Administration,
+  Access manager), then enable it there or with
+  `relayhall identity-provider update <id> --status active`.
+- **Group admission.** `requiredClaims` and `groupBindingMode` are set over REST
+  (`POST /identity-providers`, `PATCH /identity-providers/{id}`); the CLI has no
+  flags for them yet. See [sso-group-admission.md](sso-group-admission.md).
+
 ## Create an identity
 
 There is one flow, and it is the **Create identity** button on the Identities
@@ -302,4 +332,8 @@ directory requires ordinary authenticated read access.
 
 Credentials are managed separately. Disabling a principal immediately prevents
 its scoped API credentials from authenticating, without deleting attribution
-history.
+history. Each owning Account can also enable or clear a Connector `api_key`
+credential as a CLI hand-off client via
+`POST /credentials/{id}/cli-handoff-requester` on a stored dashboard login
+session with single-use step-up (`credential.cli_handoff_requester`, see
+[the API reference](api.md)).

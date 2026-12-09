@@ -3,7 +3,7 @@
 import './config/bootSecretsCheck';
 import { runWarrantLifecycleSweep } from './utils/warrantLifecycleSchedule';
 import { startKnowledgeLifecycleExporter } from './services/KnowledgeLifecycleExporter';
-import express, { Express, Request, Response } from 'express';
+import express, { Express, NextFunction, Request, Response } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 // Imported HERE, above the module-level `app.use(...)` that reads it. This
@@ -13,15 +13,17 @@ import helmet from 'helmet';
 // ReferenceError from `dist/server.js` in the container. The compiled boot
 // check in CI exists because that is exactly how this line was first found.
 import { jsonBodyOptions } from './utils/jsonBodyTypes';
+import { MCP_ROUTE_PATH as MCP_INGRESS_PATH } from './mcp/provenance';
 import morgan from 'morgan';
 import http from 'http';
 import dotenv from 'dotenv';
-import { pool, BOOT_CHECK_MODE } from './db/connection';
+import { pool, telemetryReadPool, BOOT_CHECK_MODE } from './db/connection';
 import { healthHandler, livezHandler, orchestrationConfigurationHandler, readinessHandler, setServerDraining } from './routes/health';
 // RH-P3.C8: imported ahead of the interleaved route code below — server.ts
 // executes statements between import groups, so these must precede their
 // first use at the rate-limit/probe block.
 import { apiRateLimit } from './middleware/apiRateLimit';
+import { pollCacheInvalidation } from './middleware/pollCache';
 import { trustProxySetting } from './middleware/trustProxy';
 import { ingressTransportMiddleware } from './utils/auditTransportContext';
 import { runFunctionalProbe } from './utils/functionalProbe';
@@ -35,7 +37,6 @@ import { setObjectRoleInvalidationSink } from './services/ObjectRoleService';
 import { ConnectorNotificationService } from './services/ConnectorNotificationService';
 import { connectorWakeService } from './services/ConnectorWakeService';
 import { taskManagerDB as taskManager } from './services/TaskManagerDB';
-import { taskAnalyzer } from './services/taskAnalyzer';
 import { autoArchive } from './services/autoArchive';
 import { reviewerHeartbeatService } from './services/ReviewerHeartbeatService';
 import { taskOrchestrationService } from './services/TaskOrchestrationService';
@@ -46,6 +47,9 @@ import { PluginLoader } from './services/PluginLoader';
 import { appearanceService } from './services/AppearanceService';
 import { getLegacyAppearanceDisplayName } from './config/relayhall';
 import { apiRootHandler } from './routes/apiRoot';
+import { assertGatewaySignatureCanary, isGatewayBorderEnabled } from './services/gateway/GatewaySecurity';
+import { assertInvokerPairwiseSecretConfigured } from './services/InvokerAssertionSigner';
+import { knowledgeAssertionKeysetConfigured } from './services/KnowledgeAssertionSigner';
 import {
   deploymentIdentityConfiguration,
   formatDeploymentIdentityRefusal,
@@ -173,7 +177,15 @@ app.use(morgan(NODE_ENV === 'development' ? 'dev' : 'combined'));
 // The JSON types in ONE place (`utils/jsonBodyTypes`): `application/json`
 // and RFC 7644's `application/scim+json`, which the default type list left
 // unparsed and a conforming provisioning client refused (card 127556e1).
-app.use(express.json(jsonBodyOptions));
+const standardJsonParser = express.json(jsonBodyOptions);
+function standardOrMcpJsonParser(req: Request, res: Response, next: NextFunction): void {
+  if (req.path === MCP_INGRESS_PATH || req.path.startsWith(`${MCP_INGRESS_PATH}/`)) {
+    next();
+    return;
+  }
+  standardJsonParser(req, res, next);
+}
+app.use(standardOrMcpJsonParser);
 app.use(express.urlencoded({ extended: true }));
 
 // No media bytes are served from core: the last policy route (the public
@@ -189,6 +201,9 @@ app.use(express.urlencoded({ extended: true }));
 // monitor must never be told 429 about the thing it watches), and the login
 // path keeps its own stricter exponential backoff underneath.
 app.use(apiRateLimit);
+// Item 25: every state-changing request invalidates the polled-read cache
+// (middleware/pollCache) before any router runs, for REST and the MCP ingress alike.
+app.use(pollCacheInvalidation);
 // CLI step-up §8 (CS-2): every request runs under the REST ingress's audit
 // transport `api`; the /mcp route and the in-process MCP ingress override it
 // with `mcp`, and a CLI act session's own rows read `cli`. Server-derived,
@@ -231,6 +246,7 @@ import oauthRoutes, { oauthWellKnownRoutes } from './routes/oauth';
 import appearanceRoutes from './routes/appearance';
 import { telemetryService } from './services/TelemetryService';
 import { telemetryRetentionService } from './services/TelemetryRetentionService';
+import { workMetricRollupService } from './services/WorkMetricRollupService';
 import { connectorHoldEnrolmentService } from './services/ConnectorHoldEnrolmentService';
 import { telemetryQuarantineService } from './services/TelemetryQuarantineService';
 import { registerTelemetrySchedules } from './utils/telemetrySchedules';
@@ -261,14 +277,17 @@ import { telemetryExportConfig, validateTelemetryExportConfigAtBoot } from './ut
 import { telemetryOtlpExporter } from './services/TelemetryOtlpExporter';
 import { OAUTH_ROUTE_PATH, OAUTH_WELL_KNOWN_ROUTE_PATH } from './utils/oauthMetadata';
 import knowledgeJwksRoutes from './routes/knowledgeJwks';
+import connectorsClientPublicRouter from './routes/connectorsClient';
 import { buildOpenApiSpec } from './openapi/spec';
 import { apiErrorHandler } from './utils/apiErrors';
 import { webhookDeliveryWorker } from './services/WebhookDeliveryWorker';
+import { bulkChangeApplyWorker } from './services/BulkChangeApplyWorker';
 import { createPluginProxy } from './middleware/pluginProxy';
 import { setPluginHostLoader, PLUGIN_EFFECTIVE_SETTINGS_ROUTE_PATH, pluginEffectiveSettingsHandler } from './routes/pluginHost';
 import { refreshTrustedProxyAddresses } from './middleware/loginRateLimit';
 import { sweepExpiredIdempotencyRecords } from './middleware/idempotency';
 import { cliHandoffService } from './services/CliHandoffService';
+import { connectorsPublicExchangeHandler } from './routes/connectors';
 
 // RELAYHALL_OTLP_GRPC_PORT: unset or empty = no OTLP/gRPC listener. A value
 // that is not a port refuses the boot here, in boot-check mode too, so a typo
@@ -311,6 +330,7 @@ app.use('/config', configRoutes);
 // Only the ACTIVE asset is reachable here — history is root-gated and arrives
 // with the rest of RH-UI.4.
 app.use('/appearance', appearanceRoutes);
+app.post('/connectors/pairing/exchange', connectorsPublicExchangeHandler);
 
 // RH-P3.C6 — the OAuth 2.1 authorization server (strategy §Phase 3, ratified
 // C3 amendment). Public by contract: its whole purpose is to serve a client
@@ -356,6 +376,10 @@ app.get(PLUGIN_EFFECTIVE_SETTINGS_ROUTE_PATH, pluginEffectiveSettingsHandler);
 // caller it has. It publishes canonical semantic token values and nothing else.
 app.use('/plugins', publicPluginThemeRoutes);
 
+// LC-L2a (E1324 §5.1, §6.1, E1309): public, rate-limited connector client
+// distribution (signed manifest, served-set, and bundle downloads).
+app.use('/connectors/client', connectorsClientPublicRouter);
+
 // Every protected router, in the ONE order routeRegistry declares. Adding a
 // mount there adds it to BOTH ingresses at once, which is the point: a family
 // reachable over REST is reachable over MCP by construction.
@@ -374,6 +398,7 @@ app.use(MCP_ROUTE_PATH, mcpRoutes);
 app.use(apiErrorHandler); // must stay after all routes: normalizes uncaught errors to the API envelope
 if (!BOOT_CHECK_MODE) {
   webhookDeliveryWorker.start();
+  bulkChangeApplyWorker.start();
   connectorWakeService.start();
 }
 // Note: nginx strips /api/ prefix, so routes are registered without it
@@ -499,13 +524,20 @@ if (!BOOT_CHECK_MODE) {
     // Reuse the existing hourly retention tick. Product event detail must age
     // out even on an idle deployment with no new completion to trigger pruning.
     sweepRetention: () => withPgAdvisoryLock('relayhall.sweeper.telemetryRetention', async () => {
+      // Stats v2 S3 (card 529a9c61): freeze closed work-metric days first, while
+      // yesterday's MCP actions are certainly still in the log. It catches and
+      // counts its own failures, so retention below always runs.
+      await workMetricRollupService.freeze();
       await telemetryRetentionService.sweep();
       await pool.query('SELECT product_metric_prune()');
       // Budgets design 3.3 (E492, N7; slice H2): quota observations past
       // their configured retention (default 40 days).
       await connectorHoldEnrolmentService.pruneObservations();
     }),
-    evaluateAlarms: () => telemetryQuarantineService.evaluateAlarms(),
+    evaluateAlarms: async () => {
+      const lockRes = await withPgAdvisoryLock('relayhall.sweeper.telemetryAlarms', () => telemetryQuarantineService.evaluateAlarms());
+      return lockRes.acquired ? lockRes.result : [];
+    },
     // Identifiers and numbers only — the same rule the plane's audit writes
     // follow (§6.5.3). Nothing in the line comes from a payload.
     emitAlarm: (line: string) => { console.warn(line); },
@@ -868,9 +900,6 @@ const startListening = (): void => { server.listen(PORT, async () => {
     logCaughtWarning('[Startup] task manager initialization failed', err);
   }
 
-  taskAnalyzer.initialize();
-  console.log('✅ Task analyzer started');
-
   autoArchive.start();
   console.log('✅ Auto-archive started');
   
@@ -960,8 +989,7 @@ process.on('SIGTERM', async () => {
   // Close HTTP server
   server.close(() => {
     console.log('Server closed');
-    pool.end();
-    process.exit(0);
+    void Promise.allSettled([pool.end(), telemetryReadPool.end()]).finally(() => process.exit(0));
   });
 }); };
 
@@ -970,13 +998,37 @@ process.on('SIGTERM', async () => {
 // activity by contract and starts directly once the identity configuration
 // is well formed. The deployment identity (card 7f0c84f0) is the LAST gate
 // before the listener, so every existing gate still runs first, unchanged.
+function verifyGatewayCanaryOrExit(): void {
+  if (!isGatewayBorderEnabled()) return;
+  try {
+    assertGatewaySignatureCanary();
+  } catch (err) {
+    logCaughtFailure('🛑 [GatewayCanary] startup check FAILED — terminating before listen:', err);
+    process.exit(1);
+  }
+}
+
+function verifyInvokerPairwiseSecretOrExit(): void {
+  if (process.env.NODE_ENV !== 'production' || !knowledgeAssertionKeysetConfigured()) return;
+  try {
+    assertInvokerPairwiseSecretConfigured();
+  } catch (err) {
+    logCaughtFailure('🛑 [InvokerAssertion] pairwise isolation secret check FAILED — terminating before listen:', err);
+    process.exit(1);
+  }
+}
+
 if (BOOT_CHECK_MODE) {
   verifyDeploymentIdentityConfigurationOrExit();
+  verifyGatewayCanaryOrExit();
+  verifyInvokerPairwiseSecretOrExit();
   startListening();
 } else {
   void verifyCredentialKeysetOrExit()
     .then(verifyTelemetryPepperOrExit)
     .then(verifyDeploymentIdentityOrExit)
+    .then(verifyGatewayCanaryOrExit)
+    .then(verifyInvokerPairwiseSecretOrExit)
     .then(startListening);
 }
 

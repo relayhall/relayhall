@@ -1,13 +1,14 @@
 # CI: what runs, where, and how fast
 
-RelayHall runs **two logical tiers** in **four workflow files**, with each tier
+RelayHall runs **three logical tiers** in **six workflow files**, with each tier
 byte-identical on GitHub Actions and on Gitea Actions — the first steps of the contract job are a `cmp` of every
 pair, so they cannot drift.
 
 | Workflow | Runs on | What it is for | Target |
 | --- | --- | --- | --- |
-| `ci.yml` — **fast tier** | every push of every branch except `ci-full/**`, every tag except `v*` release tags, every pull request | the check that catches the largest share of ordinary mistakes in the shortest time | green in **≤ 15 minutes** |
-| `ci-full.yml` — **full tier** | `workflow_dispatch`, pushes to `ci-full/**` | every real-PostgreSQL gate, every mutation drill, every red-proof control | green in **≤ 25 minutes** |
+| `ci.yml` — **fast tier** | every push of every branch except `ci-full/**` and `ci-drills/**`, every tag except `v*` release tags, every pull request | the check that catches the largest share of ordinary mistakes in the shortest time | green in **≤ 15 minutes** |
+| `ci-full.yml` — **full tier** | `workflow_dispatch`, pushes to `ci-full/**` | every real-PostgreSQL product suite | green in **≤ 25 minutes** |
+| `ci-drills.yml` — **drill tier** | nightly `schedule`, `workflow_dispatch`, pushes to `ci-drills/**` | every mutation drill and red-proof control | nightly / pre-public-cut |
 
 ## Where this shape comes from
 
@@ -24,14 +25,23 @@ shared database.
 
 ## THE GUARD — read this before you promote anything
 
-The ruling moved the full matrix off every push. It did **not** make it
-optional:
+The ruling moved the full matrix off every push. The release gates in force
+are these rulings, always on the EXACT sha (the same forty-hex commit, not an
+ancestor and not "the same branch this morning"):
 
-- **A full-tier green on the EXACT SHA is required before any TST deploy, any
-  production deploy, and any release tag.** Not on an ancestor, not on "the same
-  branch this morning" — the same forty-hex commit.
-- **DEV may be deployed from a fast-tier-green `main`.** That is the whole
-  latitude the ruling buys.
+- **Internal releases (E334).** Fast CI green on the exact sha, plus the TST
+  rehearsal for the release's classes, plus the Proxmox snapshot, plus the
+  read-back. The full tier is a non-blocking signal: one run after each
+  production release on the released commit, coalesced, plus on demand (E346).
+- **The public cut (E1230, with E1226).** The live suites green (`ci-full.yml`)
+  AND one drill run green (`ci-drills.yml`) on the public sha. A failed job may
+  be re-run on that same sha; each red log is kept and its cause classified.
+- **DEV may be deployed from a fast-tier-green `main`.**
+
+**Drill cadence (E1230, cadence N2).** The mutation drills moved out of
+`ci-full.yml` into `ci-drills.yml` (see "The drill tier" below). A full matrix
+proof on a sha requires both `ci-full.yml` AND one `ci-drills.yml` run green
+on it (`git push origin <sha>:refs/heads/ci-drills/<name>`).
 
 How to get one on demand, for a SHA that is not a release:
 
@@ -70,15 +80,155 @@ restores source files in a finally block. Its database guard permits only a
 local disposable test database or the exact CI PostgreSQL service; the same
 control command can be reproduced locally from `backend/`.
 
-`scripts/ci-gate-steps.txt` names every gate step this repository ran when CI
-was split, and `scripts/check-workflow-shape.py` requires each of those 87 names
-to appear **exactly once** across the two workflows. Once, not at least once: a
+`scripts/ci-gate-steps.txt` names every censused gate step (292 entries) across
+the full and drill tiers, and `scripts/check-workflow-shape.py` requires each
+to appear **exactly once** across the workflows. Once, not at least once: a
 gate quietly present in both tiers pays its cost on every push, and a gate
 present in neither has been deleted by a refactor rather than by a decision. The
 rule fails closed, and the census file's own deletion reddens the gate's control
 (`scripts/test-workflow-shape-gate.py`) rather than retiring the rule.
 
 Adding a gate means adding its step name to that file in the same commit.
+
+## A red gate does not hide the gates after it (E1169)
+
+A full-tier or drill-tier job used to stop at its first red gate step: in run
+9418, one red gate in a live-gate job left twenty later gates unrun, so the run
+could not say which of them were green. Since E1169 every job of `ci-full.yml`
+and `ci-drills.yml` has one shape, held by `scripts/check-workflow-shape.py`
+rule 12 and its control `scripts/test-workflow-shape-gate.py`:
+
+- **Setup steps first, ids `setup_*`**: checkout, toolchain, install, the
+  PostgreSQL readiness wait, the schema, and any build a gate reads (the
+  compiled-process job's build, and `live_gates_b`'s build, which the boot
+  check and the two `dist/` readers after it need). A setup step has no `if:`,
+  so a red one stops the job at once, and every gate is skipped: no gate
+  reports on a broken setup.
+  `live_gates_b`'s build runs before all 43 of its gates although only three
+  read its output, so a failed build now skips all 43 where it used to redden
+  the boot check (gate 33) after the 32 gates before it had run; that is acceptable
+  because the fast tier compiles the same commit with the same compiler and
+  `tsconfig.json` (`npx tsc --noEmit`; `npm run build` is `tsc`), so a build
+  that fails here has already failed fast CI.
+- **Gate steps next, ids `gate_*`**, each with exactly
+  `if: ${{ !cancelled() && steps.<setup>.outcome == 'success' && ... }}` over
+  every setup step of its job. Naming a status function replaces the implicit
+  `success()`, so the gate after a red gate still runs; the red gate still
+  fails the job by the runner's own rule.
+- **One last step, `verdict`**, under `if: ${{ !cancelled() }}`: it runs
+  `scripts/ci-step-verdict.py` on `${{ toJSON(steps) }}`, prints every red or
+  skipped step by name, and exits non-zero if there is one. That is a second,
+  independent reason for the job to be red.
+- **No `continue-on-error`, anywhere.** It is what turns a red step into a
+  green job.
+
+Adding a gate to one of these jobs means giving it a unique `gate_*` id and the
+job's gate condition (copy it from the gate above). A new step that a gate
+depends on is setup: give it a `setup_*` id, put it before the first gate, and
+add its outcome to every gate condition of the job; rule 12 refuses a
+condition that misses one.
+
+**How the two runner lines evaluate it.** Measured on 1 Dec 2026 with
+`scripts/drill-gate-continuation.py`, which runs a real job's exact ids, names
+and conditions under a runner binary's `exec` (two red gates, a red setup step,
+all green, and the old shape as the negative control; 8 of 8 on both): a red
+gate does not stop the gates after it, the job still fails, and a red setup
+step skips every gate. `exec` has no server cancel, so the cancel and job time
+limit behaviour below is READ FROM THE RUNNER SOURCE (act 0.261.7, and the 5.x
+runner's `act/runner/job_executor.go` and `run_context.go`), not measured:
+
+- act_runner 0.2.13 (act 0.261.7): `cancelled()` is never true there (the job
+  status is only success or failure), so `!cancelled()` always holds; a server
+  cancel or a job time limit still stops the job, because the step pipeline
+  returns at the first cancelled context before the next step's `if:` is read.
+- The 5.x runner: a server cancel makes `cancelled()` true, so the remaining
+  gates and the verdict skip. A **job time limit** is recorded as a failure,
+  not a cancel, so the remaining gates run on under one fresh five-minute
+  context shared by all of them: a timed-out job can run up to about five
+  minutes past its `timeout-minutes`, then every remaining step fails at once.
+  The limit is still a hang detector; it is now a hang detector with a
+  five-minute tail.
+
+Two things this does not do. A red gate can leave rows behind that redden a
+later gate on the same database, so read the verdict from the first red gate
+down. And the drill tier relies on each drill withdrawing its guard in a
+disposable copy (the `ci-drills.yml` header): a drill that crashed while it had
+mutated the shared checkout in place would leave the later drills of its job
+running on that tree, so such a drill must work in a copy.
+
+## A gate step with several commands runs all of them
+
+A step body runs under `bash -e`, so a gate step that lists several test
+commands used to stop at the first red one, and the commands after it never
+ran. In ci-full run 9439 the F8 gateway step stopped at a suite whose database
+guard refused the CI database, and the six suites after it had not run in CI
+since they were added. A gate step with more than one test command now passes
+them to `scripts/ci-run-all.py`, one quoted argument each:
+
+```yaml
+run: |
+  export proof_dir="$(mktemp -d)"
+  python3 ../scripts/ci-run-all.py \
+    'npm run test:first' \
+    'python3 ../scripts/x-mutations.py --output-dir "$proof_dir/receipts"'
+```
+
+It runs every command in its own `bash -e -o pipefail -c` with the step's
+environment, never stops early, prints one `green` or `RED` line per command,
+and exits 1 if any was red. The step stays one gate step, so the gate census
+does not change. A variable the commands share must be `export`ed. A command is
+red when:
+
+- it exits non-zero, including 127 (reported as "command not found"), or is
+  killed by a signal; with pipefail, a red stage of a pipe is not hidden by a
+  green last stage;
+- it is a jest command (`npm test`, `npm run test*`, `npx jest`, `jest`, after an
+  optional `cd <dir> &&` and `NAME=value` prefixes, quoted values included) and
+  its output shows a run with no passing test: no tests at all, every test
+  skipped, a `-t` filter that matched nothing, "No tests found" (even under
+  `--passWithNoTests`), or "Test suite failed to run" (a suite that failed to
+  load, such as a refused database guard), even when the exit code was masked.
+  Every jest summary in the output is checked, so a second run in one command
+  that found nothing is red. A jest command with no summary at all is red;
+- it is a `node --test` command and any of its runs passed no test, or it
+  printed no pass count.
+
+What it does not see is listed in the script's header: jest or node reached
+through a shell script, a Python drill or `npm run <other>` (judged by exit code
+only; the mutation drills run jest against mutants on purpose and own their
+counts), a command that hides its own status (`|| true` on a non-jest command,
+`set +e`, a background `&`), and an empty `node --test` file, which node 20
+reports as one passing test. `backend/src/__tests__/ciRunAllWrapper.test.ts`
+drives the wrapper with real jest and node for each verdict;
+`scripts/test-workflow-shape-gate.py` drives it with fake tools.
+
+**Rule 13 of `scripts/check-workflow-shape.py`** holds the workflows to this.
+For every gate step of `ci-full.yml` and `ci-drills.yml`, it refuses:
+
+- two or more bare test commands (a command inside a `for`/`while`/`until`
+  loop counts as several);
+- a step that calls the wrapper and also runs any test command outside it,
+  before or after it: a bare command after a red wrapper would never run;
+- a step that calls the wrapper while the tree lacks it.
+
+A test command, after quoted text is blanked, continuation lines are joined,
+each line is split at `&&`, `||`, `;` and `|`, and leading `if`/`then`/`else`/
+`elif`/`do`/`while`/`until`/`time`/`!` and `NAME=value` prefixes are removed,
+is any of: `npm test`, `npm run test*` or `drill*`, `npx jest|vitest|playwright`,
+`jest`, `vitest`, `pytest`, `node --test`, `node <file>.js|mjs|cjs|ts`,
+`python[3] -m pytest|unittest`, `python[3] <file>.py`, `bash|sh <file>.sh`,
+`./<anything>`, or a path to a `.sh` or `.py` file. `npm run build`, `cat`,
+`mktemp` and `export` lines are not. It cannot see a test command reached
+through `bash -c`, `eval`, a variable or a shell function. Its control,
+`scripts/test-workflow-shape-gate.py`, carries a mutant for each form and a
+passing counterpart for each.
+
+On 1 Dec 2026 twelve gate steps had more than one test command: six in
+`ci-full.yml` (SETGOV backstop, password act, native verification, F8 gateway,
+standalone report atomic, blueprint descriptor and setup) and six in
+`ci-drills.yml` (grant and credential request, RF-4 main key seeding, blueprint
+document policy, lens contract, authority edit in place, blueprint canonical
+runtime). All twelve run through the wrapper.
 
 ## The fast tier, job by job
 
@@ -282,12 +432,14 @@ green. Split cost: 37s + 43s against 225s.
 
 ## The full tier, job by job
 
-Thirteen jobs, each with its **own** `postgres:16` service and readiness/schema
-preparation. The original direct-helper jobs retain their relative order from
+Since E1230 the full tier holds the live product suites only: nine jobs, each
+with its **own** `postgres:16` service and readiness/schema preparation. The
+mutation drills run in the drill tier (`ci-drills.yml`, sixteen jobs of the same
+shape, see "The drill tier" below). The original direct-helper jobs retain their relative order from
 the old serial `backend` job; the authority-edit, assignment-coupling and
 completion-reference jobs are separate specialized jobs described below.
 
-The full tier runs only on the CI runner that carries the `relayhall-full` label: all thirteen jobs declare `runs-on: relayhall-full`, so a runner without that label never picks one up. A fork that has no such runner either adds the label to one of its runners or reverts that line to `ubuntu-latest` in both workflow copies. The fast tier is unchanged and stays on `ubuntu-latest`, so every runner still serves it.
+The full tier runs only on the CI runner that carries the `relayhall-full` label: all nine jobs, and the sixteen of the drill tier, declare `runs-on: relayhall-full`, so a runner without that label never picks one up. A fork that has no such runner either adds the label to one of its runners or reverts that line to `ubuntu-latest` in both workflow copies. The fast tier is unchanged and stays on `ubuntu-latest`, so every runner still serves it.
 
 `backend/scripts/wait-for-postgres.js` is the shared readiness gate. It requires
 two successful `SELECT 1` queries two seconds apart, within a 180-second
@@ -305,33 +457,65 @@ separate finite service-health allowance also accommodates the measured boot on
 runners that gate job setup on health. The 180-second query budget starts when
 the helper runs, after setup; it is not a bound on total service or job startup.
 Service health is not a substitute for the query gate.
+**Splitting `mutation_controls` (E1227; since E1230 its three parts run in the drill tier).** Its 29 steps took about 130 minutes
+in run 9257 and were killed at 150 in run 9300, longer than any other job. It
+is now three jobs of about equal measured time, balanced on run 9257's step
+minutes (the last run in which every step ran): `mutation_controls_authority`,
+`mutation_controls_knowledge` and `mutation_controls_interface`. Every drill in
+it drives its own suite under mutation and reads no rows another gate wrote,
+so each part starts from its own freshly migrated database; each part keeps
+the relative order its steps held, and the UI refinement drill, which clones
+the clean checkout, still runs first in its part. The same steps run, under
+the same names, exactly once across both tiers. The Connector ring drill
+(79.5 of `blueprint_controls`' 91.5 minutes in run 9257) moved to
+`connector_ring_controls`. Per-part minutes in the table above are estimates
+until a full-tier run measures them. With three or more slots the full tier's
+longest job becomes `live_gates_targets` (about 105 minutes) instead of
+`mutation_controls` (about 130-215); E1230 then moved every drill to the
+drill tier.
+
 The `relayhall_ci` services also set `PGCTLTIMEOUT: '300'` and
 `POSTGRES_INITDB_ARGS: --no-sync` so their initialisation does not depend on disk
 latency: on a busy runner disk the image entrypoint's temporary server overran
 the default 60-second `pg_ctl -w` limit and the container exited before
 readiness, and the databases are disposable, so skipping initdb's fsync is safe.
 
+**Without durability (E1227).** The same `POSTGRES_INITDB_ARGS` also carries
+`-c fsync=off -c synchronous_commit=off -c full_page_writes=off`. PostgreSQL 16's
+`initdb -c` writes those settings into the new cluster's `postgresql.conf`, so
+they hold from the first server start for every connection and every database a
+drill copies from a template. The mechanism is plain service `env:`, which every
+runner hands to the container unchanged: no service `command:` and no
+runner-specific container `options`. Checked on `postgres:16` (16.15):
+`pg_settings` reports all three `off`, source `configuration file`. The databases
+are disposable, so a crash costs at most a re-run. The expected saving is 10-30
+per cent on database-heavy drills, an estimate until a full-tier run measures it.
+The data directory deliberately stays on disk rather than on `--tmpfs`: anonymous
+PostgreSQL volumes left on the full-tier runner host measured 0.4 to 6.3 GB (the
+largest 4.9 GB of databases and 1.1 GB of WAL), which several jobs at once would
+put in the RAM of a 12-16 GB runner; with fsync off the kernel already keeps the
+hot pages cached and writes them back lazily. `ciPostgresReadiness.test.ts` pins
+the setting on every `relayhall_ci` service. The owned
+`completion_reference_lifecycle` service (about one minute; its service
+environment is pinned exactly) keeps the defaults.
 
-| Job | Contains | Measured (busy / quiet) |
+
+| Job | Contains | Measured (run 9114 step minutes; estimates until a run measures the new jobs) |
 | --- | --- | --- |
-| `carriage_controls` | the carriage red-proof drill | 29 / 19 min |
-| `mutation_controls` | Project→Task inheritance semantic controls; Blueprint document policy and census real-red controls; the UI refinement, Settings identity UI, Map plane, Personality version projection and Group roles drills (added 19 Oct 2026, not yet remeasured in CI) | 25 / 23 min |
-| `knowledge_console_controls` | the Knowledge search console mutation drill alone (moved out of `mutation_controls`, which it brought to 135 of its 150 minutes), on its own database, timeout 120 | about 56 min of drill work on the lane host |
-| `drill_controls` | the compiled-process drills and the mutation drills given a tier by the machinery queue | not remeasured here |
-| `board_drill_controls` | the Access Explorer, Notifications and Timeline and Action Center queue drills, each on its own template database | about 50 min for the first two |
-| `authority_edit_controls` | AZ-A13 authority edit in-place live suite and mutation controls | not remeasured here |
-| `blueprint_controls` | the Connector ring drill (E462 S5, pytest only, no database; moved out of `drill_controls`, which it pushed past its 150 minutes in full-tier run 7601); Blueprint canonical runtime and gate real-red controls; Blueprint MCP isolated source; three clean installations | 21 / 21 min before the ring drill; the ring drill alone measured 45 to 48 min |
-| `assignment_coupling_controls` | S7 assignment-access coupling (all 19 sections, re-anchored to AZ-A10), then the 17-control role-grant-expiry mutation drill (the live suite itself runs once, in `live_gates`), then the 15-control A1 report-delete drill (5752ccb0, about 15 min on the lane host); last, a build and the compiled MCP/REST Task archive parity drill | isolated Linux replay: 18m23s; hosted CI pending |
-| `live_gates_targets` | the change-request target drills (T1 and T2 live suites and their mutation controls), the F2-MAIN live suites and the RF-4 Main key seeding gates, on a database of their own | about 100 min, timeout 150 |
-| `live_gates` | the live authorization chain without those steps, the personality contract, the boot check on the compiled build and the two drills that read `backend/dist` | about 65 min, timeout 120 |
-| `feata_drills` | the FEAT-A backend and MCP red proofs | 10 / 9 min |
-| `scale_load` | the estate-scale read-load contract | 5 / 5 min |
-| `completion_reference_lifecycle` | owned completion-reference lifecycle storage regressions, Node 22.23.4 bookworm, 10-minute timeout | not remeasured here |
+| `live_gates_a` | the live authorization chain, part 1: list/point parity through the Notifications and Timeline suite, without its mutation drills | about 19 min of steps, estimate |
+| `live_gates_b` | part 2: the Action Center queue suite through the Standalone Report suite, with the boot check on the compiled build and the two steps that read `backend/dist` after it | about 19 min of steps, estimate |
+| `live_gates_targets` | the change-request T1 and T2 live suites, the F2-MAIN live suites, RF-4 Main key seeding live, the erasure targets and the D1/K8s live suites | about 5 min of steps, estimate |
+| `compiled_process_drills` | the build and the eight drills that boot `backend/dist` and replay the product over HTTP (live checks, not mutations) | about 1 min |
+| `authority_edit_controls` | the AZ-A13 authority edit, grants list and grants writer live suites | about 2 min |
+| `blueprint_controls` | the Blueprint descriptor and setup live suites; three clean installations | no separate timing yet (estimate 10) |
+| `assignment_coupling_controls` | S7 assignment-access coupling; the compiled MCP/REST Task archive parity drill | under 1 min of steps |
+| `scale_load` | the estate-scale read-load contract | 1-2 min |
+| `completion_reference_lifecycle` | owned completion-reference lifecycle storage regressions, Node 22.23.4 bookworm | 0.5-1.1 min |
 
-**Definition order is load order.** The runner takes four jobs at once and this
-workflow has thirteen, so queued work can extend the wall clock as slots become
-available. The carriage drill is the longest single step in the repository and
-cannot be split, so it is defined first; the shortest jobs are defined last. If
+**Definition order is load order.** The runner takes a few jobs at once and this
+workflow has nine, so queued work can extend the wall clock as slots become
+available. The two halves of the live chain are the longest jobs and are defined
+first; the shortest jobs are defined last. If
 you add a job, put it in the file in descending order of expected duration.
 
 The new `assignment_coupling_controls` job owns a fresh PostgreSQL service so
@@ -339,7 +523,7 @@ S7's backfill and lifecycle fixtures do not enter another live job's ordered
 chain. Its three named steps each appear once in the gate census, on both forges.
 All 17 expiry drill controls must fail only at their declared assertions,
 with `sourceUnchanged` and `copyRemoved` closure receipts. The
-150-minute job timeout is the existing runner ceiling, **not measured minutes**.
+job timeout is a hang detector, **not measured minutes** (see Job time limits below). Since E1230 the two drills run nightly in `assignment_coupling_drills`.
 An isolated Linux runner replay on 13 October 2026 tested the
 then-current source with Node 20 and PostgreSQL 16.
 The test container had two CPUs and 4 GiB; its separate database had one CPU
@@ -374,13 +558,13 @@ direct-helper jobs, it uses the owned `fixture` user and
 The subsequent `npm run test:completion-reference-lifecycle` entry asserts the
 explicit owned endpoint before spawning Jest; direct Jest config performs the
 same assertion before importing the base config. That entry guard is not the
-readiness wait. `ciPostgresReadiness.test.ts` enumerates all thirteen jobs and
+readiness wait. `ciPostgresReadiness.test.ts` enumerates all nine jobs here and the fifteen of the drill tier, and
 rejects missing/reordered/masked/conditional readiness, extra schema paths and
 endpoint drift. These mocked/static controls do not replace a full-tier run.
 
 Three order dependencies are load-bearing and are why the grouping is what it is:
 
-- **`live_gates` starts with the list/point authorization parity gate**, on a
+- **`live_gates_a` starts with the list/point authorization parity gate**, on a
   freshly migrated database, because its assertions are equalities over counts.
 - **The boot check stays ahead of the SETGOV contract census and the
   orchestration reachability drill**, because it is the step that runs
@@ -406,6 +590,97 @@ thresholds, which is why it never reproduced there. The scrape now runs with
 `SET LOCAL jit = off`, as the authority preview already did, and keeps its 5 s
 budget. `productMetricsLive` proves it on any database with a connection whose
 JIT thresholds are zero.
+
+## The drill tier
+
+Owner ruling E1230 (drill cadence N2): the mutation drills - every red-proof
+control that withdraws one guard in a disposable copy and must redden exactly the
+tests it declares - prove the strength of the tests, not the behaviour of the
+product, and their answer changes only when the mutated source, the tests or the
+drill change. They moved from `ci-full.yml` to `ci-drills.yml`; the live product
+suites stay per sha in `ci-full.yml`. Same checks, same step bodies; a step that
+ran a live suite AND its drill (the six "live and mutation controls" steps, the
+password act with the charter approval audit drill, the server-written columns
+suite with the success-criteria drill, the Personality contract with its live
+mutations, the Blueprint descriptor and setup suites with the runtime real-red
+controls) was split into its live half (per sha) and its drill half (nightly),
+and the census names both. `liveSuiteCiWiringCensus.test.ts` still reads
+`ci-full.yml` only, so every live suite must stay reachable per sha.
+
+**When it runs.**
+
+- Nightly on the default branch: `schedule`, cron `30 20 * * *` (20:30 UTC).
+  TODAY the full-tier runner takes one job at a time (see Runner capacity), so
+  a drill run takes about 13-15 hours and can still hold the runner, ahead of
+  any per-sha `ci-full.yml` run, on most mornings. Once the approved runner
+  upgrade (capacity 2) and a second full-tier runner are in place, a run at two
+  slots (about 6.5-7.5 hours) is mostly done before the 03:20-06:00 UTC runner
+  quiet window.
+- On demand: `workflow_dispatch`.
+- On a push to `ci-drills/<name>`: `git push origin <sha>:refs/heads/ci-drills/<name>`.
+  The fast tier ignores `ci-drills/**` (one ref, one workflow; see THE GUARD).
+- `scripts/check-workflow-shape.py` rule 11 pins exactly these three triggers
+  and the fast tier's exclusion; rule 9 forbids an `if:` in this file as in
+  `ci-full.yml`.
+
+**Which runner.** Every drill job declares `runs-on: relayhall-full`, the same
+label as the full tier, so only runners carrying that label pick them up. The
+forge was 28.4.0 on 30 November 2026; it honours `on: schedule` for workflows on
+the default branch. A schedule is registered when the workflow file reaches the
+default branch, so the first nightly after the merge is the first live proof.
+The public GitHub copy carries the same file, and GitHub has no runner with
+that label: its nightly jobs wait unserved and GitHub fails or cancels them after
+about a day, so the public repository shows a failed or cancelled drill run every
+night. It gates nothing there. Whether to guard against it is an owner decision
+before the public cut; the workflow is not changed for it here.
+
+**The public-cut gate.** A public cut needs, on its exact sha, the live suites
+green (`ci-full.yml`) AND one drill run green (`ci-drills.yml`, by a
+`ci-drills/<name>` push). E1226: a failed job may be re-run on that same sha;
+each red log is kept and its cause classified (product regression, drill or
+machinery, load) before the re-run counts.
+
+**A red nightly is never silent.** No board credential runs inside CI (a new
+credential would be an owner decision, and this needs none). The dispatcher's
+daily read of the forge (one call through its read helper) fetches the latest
+scheduled `ci-drills.yml` run on the default branch; on a red, or when no run
+started in the last 26 hours, it writes one row on machinery repair card
+9b761f09 with the run id, the red jobs and steps and a first classification.
+The one machinery repair sub-agent (E369) repairs a drill or machinery red; a
+red that is a real product regression is fixed forward first (E356). The
+forge's own failure notifications, where enabled, are a convenience on top,
+not the record.
+
+**Wall time (estimates).** Per sha, the full tier is about 75 runner-minutes
+in nine jobs, the longest about 21 minutes. The drill tier is about 770-900
+runner-minutes in sixteen jobs, the longest (the mutation drills given a tier)
+about 103 minutes.
+
+- TODAY, at one slot (the full-tier runner takes one job at a time): the full
+  tier about 75-80 minutes, the drill tier about 13-15 hours, and a nightly drill
+  run can block per-sha full runs most mornings.
+- After the approved runner upgrade (capacity 2) plus a second full-tier runner:
+  the full tier about 40 minutes at two slots and 25-30 at three or more; the
+  drill tier about 6.5-7.5 hours at two slots and 3.5-4 hours at four.
+
+**What runs in the drill tier**, job by job (definition order is load order):
+
+- `drill_controls`: Default Verifier mutation controls (41e24358); Group owner tier mutation controls (ee81ee0f); Group ownership transfer mutation controls (311229fd); Group principal mutation controls (20f40e40); Group owner hub mutation controls (a9b1e69c); Non-UUID path id mutation controls (bc847bd0); Project-scoped authorization mutation controls (RH-AZ.PROJ-a); Dashboard authorization mutation controls (72258a60); First-run administrator and role act mutation controls (27322abb); Mint target authorization mutation controls (45e7110a); Liveness bookkeeping bound mutation controls (8491557e); Task authorization planner cost mutation controls (9b761f09).
+- `drill_controls_connector`: Wake protocol 2 kinds and outcome mutation controls (E462 S4); Verification modes mutation controls (E462 S4b); Shepherd run mutation controls (E1190 S4); Connector holds mutation controls (E492 H1); Connector hold enrolment mutation controls (E492 H2). Split from `drill_controls` (machinery queue 9b761f09): that job needed about 175 minutes on the full-tier runner, which kills a job at 150. The planner cost drill stays last in `drill_controls`; it brings its own database (a fresh migrated template, one copy per run), so it could run anywhere in that job.
+- `connector_ring_controls`: Connector ring mutation controls (E462 S5).
+- `change_request_target_drill`: Universal change requests: mutation controls (e97e65ea T2).
+- `mutation_controls_authority`: Project to Task inheritance semantic controls; Agent mint ceiling mutation controls (785e1eed); Grant and credential request mutation controls (785e1eed P1-B, P1-B-2); Owner-only gates mutation controls (b5c83682).
+- `board_drill_controls`: Access Explorer mutation controls (1e56dbef); Notifications and Timeline mutation controls (5854f0d6); Action Center queue for agents mutation controls (E467).
+- `knowledge_console_controls`: Knowledge search console mutation controls (F14 1fd5de08).
+- `change_request_drills`: Universal change requests: mutation controls (e97e65ea T1); RF-4 Main key seeding mutation controls (93b9683b); Knowledge note erasure target: mutation controls (c1694c88).
+- `mutation_controls_knowledge`: Knowledge default search scope mutation controls (40e0e542); Knowledge Sources tab mutation controls (F14-3a); Knowledge Access tab mutation controls (F14-3b); Knowledge recorded figures mutation controls (F14-3c); Knowledge write door D-2 mutation controls (0a42b17d).
+- `mutation_controls_interface`: UI refinement mutation controls (9b761f09); Settings identity UI mutation controls (9b761f09); Map plane mutation controls (9b761f09); Personality version projection mutation controls (9b761f09); Authority edit frontend mutation controls (AZ-A13 stage 3); Task activity mutation controls (b595b3b0); Plugin view default mutation controls (8fe6d7bb); Sidebar widget grow mutation controls (E438, d1471ea9); Plugin health probe mutation controls (fa519c4c); Trust proxy by address real-red controls (a4ee4a62); Blueprint document policy and census real-red controls (7e202fca); Group roles mutation controls (46cfbd1d); Lens contract mutation controls (4e159741); Steward grant arm mutation controls (2085756).
+- `live_gates_drills`: Success criteria mutation drill (c3880767); Authority preview mutation controls (P2-D); Charter approval audit mutation drill (bc5cd9f0); CLI hand-off mutation controls (E560 CS-2); Step-up grace window and batch approval mutation controls (W95 0ea090b2); Shared-area writer list mutation controls (549cc51f); MCP action log mutation controls (ab8f78e9); Plugin bridge board metrics: mutation controls (e220be94); Plugin availability and settings mutation controls (bedf50cc); Example plugin contract proof mutation controls (bedf50cc); Knowledge source registration mutation controls (08792425); Knowledge repositories mutation controls (9c73ea38); Task agent writes mutation controls (62fc7bef); Personality live mutation controls; Native verification session privacy mutation controls (1444cc80).
+- `authority_edit_drills`: Grants writer and bulk revoke mutation controls (E413); Authority edit in place mutation controls (1a38270d).
+- `assignment_coupling_drills`: Role-grant-expiry mutation controls (500fedaa, absorbs 699b1f0b); Report delete through a change request mutation controls (5752ccb0).
+- `blueprint_drills`: Blueprint canonical runtime and gate real-red controls (7e202fca); Blueprint MCP real-red controls in isolated source (7e202fca).
+- `feata_drills`: FEAT-A backend red proofs (7d38a6e0); FEAT-A MCP receipt and schema red proofs.
+- `carriage_controls`: Red-proof drill for the carriage controls (74e02a05, B-L10a).
 
 ## Reproducing a job locally
 
@@ -520,7 +795,7 @@ keeps the rows earlier steps wrote, so the chain stays the chain CI runs.
 | Skill draft provenance against the creator kind | `skill_provenance_<suffix>` | `skill_provenance_ci_local_test` |
 | Immutable Personality versions and production API contract | `personality_contract_<suffix>` | `personality_contract_ci_local` |
 | Native verification evidence, authority and session correlation, and its session privacy mutation controls; MCP Task history readers | a loopback host and exactly `relayhall_native_review_test` | `relayhall_native_review_test` |
-| `mutation_controls`: Task activity mutation controls | 127.0.0.1 or localhost and exactly `relayhall_task_activity_test` | `relayhall_task_activity_test` |
+| `mutation_controls_interface`: Task activity mutation controls | 127.0.0.1 or localhost and exactly `relayhall_task_activity_test` | `relayhall_task_activity_test` |
 | `blueprint_controls`: canonical runtime and gate controls; three clean installations | the step passes `--profile ci`, which admits only the CI service | recorded `env-unmet`; run the script with `--profile local` instead |
 
 With `--db env` a guarded step whose name your database does not satisfy is
@@ -584,7 +859,19 @@ How to read it:
   runs in CI after the steps before it in its job, on the database those steps
   left, so reproduce a step after its predecessors (`run --job`, or
   `--from-step N`, which still runs the job's setup) rather than on an
-  arbitrary shared database.
+  arbitrary shared database. Two live suites enforce explicit shared-database
+  preconditions before writing anything (`NEEDS A FRESH DATABASE`, machinery
+  `9b761f09`): `Approvals hub view, live (b1e3b16d)` (`approvalsHubLive.test.ts`,
+  `requireNoForeignVerificationRequests`) refuses if older active native
+  verification requests in `task_native_reviews` (`pending` with future
+  `request_expires_at`, or `leased`/`attested` with future `lease_expires_at`)
+  sit on Tasks a new Account can read; and `Connector holds, live (E492 H1)`
+  (`connectorHoldsLive.test.ts`, `requireUncappedDecisions`, also run by
+  `Connector holds mutation controls (E492 H1)` in `drill_controls_connector`)
+  refuses if older pending Decisions already fill the Action Center `decision`
+  kind to `ACTIONS_KIND_CAP` for an administrator. Both suites pass when run on
+  a fresh database or after job predecessors that leave those preconditions
+  clean.
 - **Drills that measure the whole board bring their own database.** The
   Notifications and Timeline, the Access Explorer and the Knowledge search
   console drills each migrate a fresh template database once and start every
@@ -598,7 +885,7 @@ How to read it:
   board-wide state follows the same shape. The Access Explorer and the
   Notifications and Timeline drills (about 50 minutes together) run in their
   own job, `board_drill_controls`, after `drill_controls`. The console drill
-  runs alone in `knowledge_console_controls`, after `mutation_controls`.
+  runs alone in `knowledge_console_controls`, after the three `mutation_controls_*` parts.
 - The shared setup steps (`npm ci`, the readiness wait, base schema and
   migrations) need the job database and nothing else, and are not listed.
 
@@ -613,29 +900,29 @@ loosened to pass on a busy host; run it again when the host is quiet.
 | Job | Step | Local database | Environment beyond the service mapping | Also needs |
 | --- | --- | --- | --- | --- |
 | `carriage_controls` | Red-proof drill for the carriage controls (74e02a05, B-L10a) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `mutation_controls` | Project to Task inheritance semantic controls | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `mutation_controls` | Agent mint ceiling mutation controls (785e1eed) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `mutation_controls` | UI refinement mutation controls (9b761f09) | none | - | frontend `npm ci`; a CLEAN committed checkout (it clones it); no database |
-| `mutation_controls` | Settings identity UI mutation controls (9b761f09) | none | - | frontend `npm ci`; a CLEAN committed checkout (it clones it); no database |
-| `mutation_controls` | Map plane mutation controls (9b761f09) | none | - | frontend `npm ci`; edits and restores two frontend files in place: no other writer in the checkout; no database |
-| `mutation_controls` | Personality version projection mutation controls (9b761f09) | none (it pins an unreachable placeholder database for its mocked suite) | - | - |
-| `mutation_controls` | Authority edit frontend mutation controls (AZ-A13 stage 3) | none | - | frontend `npm ci` |
-| `mutation_controls` | Knowledge default search scope mutation controls (40e0e542) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | frontend `npm ci` |
-| `mutation_controls` | Task activity mutation controls (b595b3b0) | exactly `relayhall_task_activity_test` on 127.0.0.1 or localhost | `CI=true` | frontend `npm ci` |
-| `mutation_controls` | Plugin view default mutation controls (8fe6d7bb) | none | - | - |
-| `mutation_controls` | Sidebar widget grow mutation controls (E438, d1471ea9) | none | - | frontend `npm ci` (its widget half is vitest) |
-| `mutation_controls` | Plugin health probe mutation controls (fa519c4c) | none | - | - |
-| `mutation_controls` | Blueprint document policy and census real-red controls (7e202fca) | none | - | fixed `/tmp/blueprint-*-proof` paths (one run at a time) |
-| `mutation_controls` | Grant and credential request mutation controls (785e1eed P1-B, P1-B-2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `mutation_controls` | Group roles mutation controls (46cfbd1d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `mutation_controls` | Lens contract mutation controls (4e159741) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | frontend `npm ci` (its dashboard half is vitest) |
-| `mutation_controls` | Owner-only gates mutation controls (b5c83682) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `drill_controls` | Build the backend the compiled-process drills boot | none | - | - |
-| `drill_controls` | Group stewards against the compiled process (46cfbd1d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above); a FRESH database |
-| `drill_controls` | Authority edit in place against the compiled process (1a38270d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above) |
-| `drill_controls` | Group owner tiers against the compiled process (ee81ee0f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above) |
-| `drill_controls` | Group ownership transfer against the compiled process (311229fd) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above) |
-| `drill_controls` | Group principal against the compiled process (20f40e40) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above) |
+| `mutation_controls_authority` | Project to Task inheritance semantic controls | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `mutation_controls_authority` | Agent mint ceiling mutation controls (785e1eed) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `mutation_controls_interface` | UI refinement mutation controls (9b761f09) | none | - | frontend `npm ci`; a CLEAN committed checkout (it clones it); no database |
+| `mutation_controls_interface` | Settings identity UI mutation controls (9b761f09) | none | - | frontend `npm ci`; a CLEAN committed checkout (it clones it); no database |
+| `mutation_controls_interface` | Map plane mutation controls (9b761f09) | none | - | frontend `npm ci`; edits and restores two frontend files in place: no other writer in the checkout; no database |
+| `mutation_controls_interface` | Personality version projection mutation controls (9b761f09) | none (it pins an unreachable placeholder database for its mocked suite) | - | - |
+| `mutation_controls_interface` | Authority edit frontend mutation controls (AZ-A13 stage 3) | none | - | frontend `npm ci` |
+| `mutation_controls_knowledge` | Knowledge default search scope mutation controls (40e0e542) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | frontend `npm ci` |
+| `mutation_controls_interface` | Task activity mutation controls (b595b3b0) | exactly `relayhall_task_activity_test` on 127.0.0.1 or localhost | `CI=true` | frontend `npm ci` |
+| `mutation_controls_interface` | Plugin view default mutation controls (8fe6d7bb) | none | - | - |
+| `mutation_controls_interface` | Sidebar widget grow mutation controls (E438, d1471ea9) | none | - | frontend `npm ci` (its widget half is vitest) |
+| `mutation_controls_interface` | Plugin health probe mutation controls (fa519c4c) | none | - | - |
+| `mutation_controls_interface` | Blueprint document policy and census real-red controls (7e202fca) | none | - | fixed `/tmp/blueprint-*-proof` paths (one run at a time) |
+| `mutation_controls_authority` | Grant and credential request mutation controls (785e1eed P1-B, P1-B-2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `mutation_controls_interface` | Group roles mutation controls (46cfbd1d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `mutation_controls_interface` | Lens contract mutation controls (4e159741) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | frontend `npm ci` (its dashboard half is vitest) |
+| `mutation_controls_authority` | Owner-only gates mutation controls (b5c83682) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `compiled_process_drills` | Build the backend the compiled-process drills boot | none | - | - |
+| `compiled_process_drills` | Group stewards against the compiled process (46cfbd1d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above); a FRESH database |
+| `compiled_process_drills` | Authority edit in place against the compiled process (1a38270d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above) |
+| `compiled_process_drills` | Group owner tiers against the compiled process (ee81ee0f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above) |
+| `compiled_process_drills` | Group ownership transfer against the compiled process (311229fd) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above) |
+| `compiled_process_drills` | Group principal against the compiled process (20f40e40) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` first (the step above) |
 | `drill_controls` | Default Verifier mutation controls (41e24358) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `drill_controls` | Group owner tier mutation controls (ee81ee0f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `drill_controls` | Group ownership transfer mutation controls (311229fd) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
@@ -646,86 +933,90 @@ loosened to pass on a busy host; run it again when the host is quiet.
 | `drill_controls` | First-run administrator and role act mutation controls (27322abb) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits and restores backend files in place: no other writer in the checkout |
 | `drill_controls` | Mint target authorization mutation controls (45e7110a) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `drill_controls` | Liveness bookkeeping bound mutation controls (8491557e) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits and restores backend files in place: no other writer in the checkout |
-| `drill_controls` | Wake protocol 2 kinds and outcome mutation controls (E462 S4) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after |
-| `drill_controls` | Verification modes mutation controls (E462 S4b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after |
-| `drill_controls` | Task authorization planner cost mutation controls (9b761f09) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after |
+| `drill_controls_connector` | Wake protocol 2 kinds and outcome mutation controls (E462 S4) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after |
+| `drill_controls_connector` | Verification modes mutation controls (E462 S4b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after |
+| `drill_controls_connector` | Connector holds mutation controls (E492 H1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | a FRESH database (or an uncapped Action Center `decision` kind for an administrator, or `requireUncappedDecisions` stops with `NEEDS A FRESH DATABASE`); edits a private copy of the tree; the source tree is fingerprinted before and after |
+| `drill_controls` | Task authorization planner cost mutation controls (9b761f09) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after; needs CREATEDB: copies the named database aside, runs every suite on a fresh copy of a migrated template, and puts it back |
 | `authority_edit_controls` | Authority edits in place, live (1a38270d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `authority_edit_controls` | Authority edit in place mutation controls (1a38270d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `blueprint_controls` | Connector ring mutation controls (E462 S5) | none | - | pytest; edits a private copy of `cli/`; the source tree is fingerprinted before and after |
-| `blueprint_controls` | Blueprint canonical runtime and gate real-red controls (7e202fca) | CI service only (`--profile ci`); locally run the script with `--profile local` and its own fixture database | `CI=true` | fixed `/tmp/blueprint-*-proof` paths (one run at a time) |
-| `blueprint_controls` | Blueprint MCP real-red controls in isolated source (7e202fca) | none | - | frontend `npm ci`; a fixed `/tmp/blueprint-mcp-proof` path |
+| `authority_edit_drills` | Authority edit in place mutation controls (1a38270d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `connector_ring_controls` | Connector ring mutation controls (E462 S5) | none | - | pytest; edits a private copy of `cli/`; the source tree is fingerprinted before and after |
+| `blueprint_drills` | Blueprint canonical runtime and gate real-red controls (7e202fca) | CI service only (`--profile ci`); locally run the script with `--profile local` and its own fixture database | `CI=true` | fixed `/tmp/blueprint-*-proof` paths (one run at a time) |
+| `blueprint_drills` | Blueprint MCP real-red controls in isolated source (7e202fca) | none | - | frontend `npm ci`; a fixed `/tmp/blueprint-mcp-proof` path |
 | `blueprint_controls` | Three clean Blueprint installations and portability (7e202fca) | CI service only (`--profile ci`); locally run the script with `--profile local` and its own fixture database | `CI=true` | a fixed `/tmp/blueprint-examples-proof` path |
 | `assignment_coupling_controls` | S7 assignment-access coupling, live (500fedaa) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `assignment_coupling_controls` | Role-grant-expiry mutation controls (500fedaa, absorbs 699b1f0b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `assignment_coupling_controls` | Report delete through a change request mutation controls (5752ccb0) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after |
+| `assignment_coupling_drills` | Role-grant-expiry mutation controls (500fedaa, absorbs 699b1f0b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `assignment_coupling_drills` | Report delete through a change request mutation controls (5752ccb0) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | edits a private copy of the tree; the source tree is fingerprinted before and after |
 | `assignment_coupling_controls` | MCP Task archive parity, live (94b3b6ea, 14d33463) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | builds `backend/dist` in the step |
-| `live_gates` | List/point authorization parity (08f42f36) | loopback, name containing `test`, `contract` or `fixture` | - | a FRESH database: it is the first step and asserts equalities over counts |
-| `live_gates` | Project-bounded selector form, live (95572530) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Task create/move target Project authorization (9c177e6a) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Project to Task Grant inheritance | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Project ownership authority and atomicity | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Task point-route refusal shape (f9b7febe) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Blueprint atomic creation, transport and retry contract (7e202fca) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Blueprint gates and role authority contract (7e202fca) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Session touch burst bound (8491557e) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Mint target authorization (45e7110a) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Grant and credential requests file, decide, collect and revoke, live (785e1eed P1-B, P1-B-2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Internal execution keys are never request fields, live (7c77fcf3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Server-written Task columns are never request fields, live (c3880767) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Approvals hub view, live (b1e3b16d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Assignment grant expiry, live (785e1eed P2-B) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Current authority preview against the live evaluator (P2-D) | `relayhall_p2d_test*` on 127.0.0.1 or localhost | `CI=true`, `P2D_COMPILED=1` | builds `backend/dist` in the step; `P2D_COMPILED=1` loads the compiled modules |
-| `live_gates` | Authority preview mutation controls (P2-D) | `relayhall_p2d_test*` on 127.0.0.1 or localhost | `CI=true` | - |
-| `live_gates` | Report link authorization (aad1894b, 91af25a6) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Telemetry projection authorization and replay (50e74c1d) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Telemetry receiver limits, two-client race (beac9c79) | any disposable database the `DB_*` keys name (the probe has no name guard: point it at a disposable one only) | - | a MIGRATED database: the probe derives its tables from `public` and refuses, naming them, without them |
-| `live_gates` | MCP-derived agent sessions (35b73092) | loopback, name containing `test`, `contract` or `fixture` | - | nothing else writing to the database: section (g) waits for it to go quiet and diffs the whole schema |
-| `live_gates` | Day-one connection acceptance (6e25ae48, 3f145fa3) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | The password act (bc5cd9f0) | exactly `relayhall_report_sponsor_test` on 127.0.0.1 | - | - |
-| `live_gates` | Step-up through the Identity provider (a3e76724) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Knowledge fan-out set and board authorization (0b4b779b) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Directory group carriage, live (74e02a05) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Task write-field contract (9c3a1aa4, 7d38a6e0) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Featured, home group and the creation default, live (4287af8a) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Skill draft provenance against the creator kind, live (f87776ad) | `skill_provenance_<suffix>` | `CI=true` | - |
-| `live_gates` | Session-brief bootstrap for a task-scoped Agent, live (1118fefa) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Rule-less task-bound Agent works its bound Task, live (c334177b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | New-card defaults land in the project inbox phase, live (b13e5ac9) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Agent mint ceiling equals the live predicate, live (785e1eed) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Group principal kind and lifecycle, live (20f40e40) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Group roles, owners and managers, live (46cfbd1d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Lens contract, live (4e159741) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Group owners' gates and the manager lens, live (b5c83682) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Group ownership by tier, live (ee81ee0f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Default Verifier per Project and Phase, live (41e24358) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Group ownership transfer act, live (311229fd) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Knowledge write door through the router and MCP, live (b796067e) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Knowledge default search scope through the router and MCP, live (40e0e542) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Shared-area writer list, live and mutation controls (549cc51f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | List/point authorization parity (08f42f36) | loopback, name containing `test`, `contract` or `fixture` | - | a FRESH database: it is the first step and asserts equalities over counts |
+| `live_gates_a` | SETGOV seed-census fast backstop and projection oracles (6cd12685, E1158) | none | - | runs the pure 6cd12685 projection oracle controls and the EVADABLE BACKSTOP fast check |
+| `live_gates_a` | SETGOV executed seed projection against PostgreSQL 16 (6cd12685) | loopback (`setgov_6cd12685_*` ephemeral DBs + rolled-back `relayhall_ci`) | `CI=true`, `RELAYHALL_LIVE_REQUIRED=true` | proves `database/init.sql` + all migrations, `71108f97` `IS FALSE` red proof, and live arm agreement |
+| `live_gates_a` | Project-bounded selector form, live (95572530) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Task create/move target Project authorization (9c177e6a) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Project to Task Grant inheritance | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Project ownership authority and atomicity | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Task point-route refusal shape (f9b7febe) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Blueprint atomic creation, transport and retry contract (7e202fca) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Blueprint gates and role authority contract (7e202fca) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Session touch burst bound (8491557e) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Mint target authorization (45e7110a) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Grant and credential requests file, decide, collect and revoke, live (785e1eed P1-B, P1-B-2) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Internal execution keys are never request fields, live (7c77fcf3) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Server-written Task columns are never request fields, live (c3880767) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Approvals hub view, live (b1e3b16d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | a FRESH database (or one with no older active native verification requests in `task_native_reviews` on Tasks a new Account can read, or `requireNoForeignVerificationRequests` stops with `NEEDS A FRESH DATABASE`) |
+| `live_gates_a` | Assignment grant expiry, live (785e1eed P2-B) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Current authority preview against the live evaluator (P2-D) | `relayhall_p2d_test*` on 127.0.0.1 or localhost | `CI=true`, `P2D_COMPILED=1` | builds `backend/dist` in the step; `P2D_COMPILED=1` loads the compiled modules |
+| `live_gates_drills` | Authority preview mutation controls (P2-D) | `relayhall_p2d_test*` on 127.0.0.1 or localhost | `CI=true` | - |
+| `live_gates_a` | Report link authorization (aad1894b, 91af25a6) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Telemetry projection authorization and replay (50e74c1d) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Telemetry receiver limits, two-client race (beac9c79) | any disposable database the `DB_*` keys name (the probe has no name guard: point it at a disposable one only) | - | a MIGRATED database: the probe derives its tables from `public` and refuses, naming them, without them |
+| `live_gates_a` | MCP-derived agent sessions (35b73092) | loopback, name containing `test`, `contract` or `fixture` | - | nothing else writing to the database: section (g) waits for it to go quiet and diffs the whole schema |
+| `live_gates_a` | Day-one connection acceptance (6e25ae48, 3f145fa3) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | The password act (bc5cd9f0) | exactly `relayhall_report_sponsor_test` on 127.0.0.1 | - | - |
+| `live_gates_a` | Step-up through the Identity provider (a3e76724) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Knowledge fan-out set and board authorization (0b4b779b) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Directory group carriage, live (74e02a05) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Task write-field contract (9c3a1aa4, 7d38a6e0) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Featured, home group and the creation default, live (4287af8a) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_a` | Skill draft provenance against the creator kind, live (f87776ad) | `skill_provenance_<suffix>` | `CI=true` | - |
+| `live_gates_a` | Session-brief bootstrap for a task-scoped Agent, live (1118fefa) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Rule-less task-bound Agent works its bound Task, live (c334177b) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | New-card defaults land in the project inbox phase, live (b13e5ac9) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Agent mint ceiling equals the live predicate, live (785e1eed) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Group principal kind and lifecycle, live (20f40e40) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Group roles, owners and managers, live (46cfbd1d) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Lens contract, live (4e159741) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Group owners' gates and the manager lens, live (b5c83682) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Group ownership by tier, live (ee81ee0f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Default Verifier per Project and Phase, live (41e24358) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Group ownership transfer act, live (311229fd) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_a` | Connector holds, live (E492 H1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | a FRESH database (or an uncapped Action Center `decision` kind for an administrator, or `requireUncappedDecisions` stops with `NEEDS A FRESH DATABASE`) |
+| `live_gates_b` | Knowledge write door through the router and MCP, live (b796067e) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Knowledge default search scope through the router and MCP, live (40e0e542) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Shared-area writer list, live and mutation controls (549cc51f) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
 | `live_gates_targets` | Universal change requests: model, standing and decide, live (e97e65ea T1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates_targets` | Universal change requests: mutation controls (e97e65ea T1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | MCP action log through the router and MCP, live (ab8f78e9) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | MCP action log mutation controls (ab8f78e9) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Plugin bridge board metrics: queue and throughput, live (e220be94) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Plugin bridge board metrics: mutation controls (e220be94) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | MCP Lease claim through the router and MCP, live (76369965) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Subtask structure verbs through the router and MCP, live (2bc7b303) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Task activity attribution, authority and isolation, live (b595b3b0) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Non-UUID path ids refused by name through the router and MCP, live (bc847bd0) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Scoped connector WebSocket notifications against real PostgreSQL | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
-| `live_gates` | Retry contract against a real PostgreSQL (fb06c930, owner ruling 94ecf329) | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Dependency graph concurrency and Brief authorization | loopback, name containing `test`, `contract` or `fixture` | - | - |
-| `live_gates` | Prove the SSO login-drill oracles (cba66ebb, 533db731) | none | - | - |
-| `live_gates` | Prove the SETGOV drill oracles (bbec04de, annex 85a2218d) | none | - | - |
-| `live_gates` | Immutable Personality versions and production API contract | `personality_contract_<suffix>` | `CI=true` | - |
-| `live_gates` | Boot check on the compiled build (the artefact the container runs) | none | - | builds `backend/dist`; port 3997 free; no database |
-| `live_gates` | Prove the SETGOV contract census and its normaliser anchor (bbec04de) | none | `RELAYHALL_BOOT_CHECK=1` | reads `backend/dist`: run the boot check first |
-| `live_gates` | Prove the orchestration-configuration drill oracles (590c638a) | none | - | - |
-| `live_gates` | Orchestration configuration reaches the compiled process (590c638a) | none | - | reads `backend/dist`: run the boot check first |
-| `live_gates` | Native verification evidence, authority and session correlation (6b8af7d6) | exactly `relayhall_native_review_test` on a loopback host | `CI=true`, `RELAYHALL_DEPLOYMENT_ID=11111111-1111-4111-8111-111111111111` | - |
-| `live_gates` | Native verification session privacy mutation controls (1444cc80) | exactly `relayhall_native_review_test` on a loopback host | `CI=true` | - |
-| `live_gates` | MCP Task history readers, live (P2-C) | exactly `relayhall_native_review_test` on a loopback host | `CI=true` | - |
-| `live_gates` | Standalone Report atomic creation and sponsor authority (a79978ee) | exactly `relayhall_report_sponsor_test` on 127.0.0.1 | `CI=true` | - |
+| `change_request_drills` | Universal change requests: mutation controls (e97e65ea T1) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | MCP action log through the router and MCP, live (ab8f78e9) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_drills` | MCP action log mutation controls (ab8f78e9) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Plugin bridge board metrics: queue and throughput, live (e220be94) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_drills` | Plugin bridge board metrics: mutation controls (e220be94) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | MCP Lease claim through the router and MCP, live (76369965) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Subtask structure verbs through the router and MCP, live (2bc7b303) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Task activity attribution, authority and isolation, live (b595b3b0) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Non-UUID path ids refused by name through the router and MCP, live (bc847bd0) | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Scoped connector WebSocket notifications against real PostgreSQL | loopback, name containing `test`, `contract` or `fixture` | `CI=true` | - |
+| `live_gates_b` | Retry contract against a real PostgreSQL (fb06c930, owner ruling 94ecf329) | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_b` | Dependency graph concurrency and Brief authorization | loopback, name containing `test`, `contract` or `fixture` | - | - |
+| `live_gates_b` | Prove the SSO login-drill oracles (cba66ebb, 533db731) | none | - | - |
+| `live_gates_b` | Prove the SETGOV drill oracles (bbec04de, annex 85a2218d) | none | - | - |
+| `live_gates_b` | Immutable Personality versions and production API contract | `personality_contract_<suffix>` | `CI=true` | - |
+| `live_gates_b` | Boot check on the compiled build (the artefact the container runs) | none | - | builds `backend/dist`; port 3997 free; no database |
+| `live_gates_b` | Prove the SETGOV contract census and its normaliser anchor (bbec04de) | none | `RELAYHALL_BOOT_CHECK=1` | reads `backend/dist`: run the boot check first |
+| `live_gates_b` | Prove the orchestration-configuration drill oracles (590c638a) | none | - | - |
+| `live_gates_b` | Orchestration configuration reaches the compiled process (590c638a) | none | - | reads `backend/dist`: run the boot check first |
+| `live_gates_b` | Native verification evidence, authority and session correlation (6b8af7d6) | exactly `relayhall_native_review_test` on a loopback host | `CI=true`, `RELAYHALL_DEPLOYMENT_ID=11111111-1111-4111-8111-111111111111` | - |
+| `live_gates_drills` | Native verification session privacy mutation controls (1444cc80) | exactly `relayhall_native_review_test` on a loopback host | `CI=true` | - |
+| `live_gates_b` | MCP Task history readers, live (P2-C) | exactly `relayhall_native_review_test` on a loopback host | `CI=true` | - |
+| `live_gates_b` | Standalone Report atomic creation and sponsor authority (a79978ee) | exactly `relayhall_report_sponsor_test` on 127.0.0.1 | `CI=true` | - |
 | `feata_drills` | FEAT-A backend red proofs (7d38a6e0) | loopback, name containing `test`, `contract` or `fixture` | - | - |
 | `feata_drills` | FEAT-A MCP receipt and schema red proofs | none | - | - |
 | `scale_load` | Report list, search and count compile no JIT code (2086773) | loopback, or the CI service database | `CI=true` | a server built with JIT support (its vacuity control compiles on purpose) |
@@ -760,11 +1051,11 @@ the same literal-count class; each now has a full-tier step:
 
 | Drill | What had drifted | Home |
 | --- | --- | --- |
-| `scripts/lenses-stewards-mutations.py` | control X1 spelled the step-up block twice and a later change rewrote it; control R1 did not declare the challenge-methods test the same change added on its route | `mutation_controls`: Group roles mutation controls (about 4 minutes) |
-| `scripts/ui-refinement-mutations.py` | four literal test counts; the Task detail suite grew from 43 to 263 tests; one anchor became ambiguous when the sidebar widget blocks took the same spread. Since 20 Oct 2026 it also carries the board filter controls `filters-selected-first` (the Selected group drawn after the rest) and `filters-clear-own-only` (a filter's own clear reaching every filter), against `FilterBar.refinement.test.tsx`. The sidebar current-page control `single-current-page` is joined by `per-link-prefix-highlight`, which restores the per-link character-prefix rule so two entries are drawn active while the announced page stays single | `mutation_controls`: UI refinement mutation controls (vitest only) |
-| `scripts/test-map-plane-mutations.py` | the size-map cell (`cellOf`), the faded container sink, the band's phase ground and the chip's caption ownership all moved; control `band-fade-override` is retired, because the phase ground carries no fade a constant override could differ from. Since 20 Oct 2026 it also carries the fit-to-shown controls `fit-replay` (a departure's hole closes), `fit-replay-b1` (a live task depending on an archived one returns to its column), `fit-organic-fit` (Organic regions and the archive core shrink back), `fit-sequence` (an edit re-sorts nothing), `fit-declared-order`, `fit-empty-phase`, `fit-absent-lane`, `fit-stored-record` and `fit-repack`; `fit-compaction` is retired, because the lattice is replayed from what is shown and has no hole left to close, and the `filter` control's test asserts that late measurements move nothing beyond the hole the filter closes. Since 20 Oct 2026 it carries a control per A7a behaviour: `edge-dedupe` and `edge-identity` (a relationship listed twice draws once, under a tuple identity), `split-keyboard`, `split-floor`, `split-storage` and `split-replaces` (the Map and list split), `link-ring`, `link-no-render`, `link-focus`, `link-row`, `link-scroll` and `link-chain` (hover linking), and `project-layer-contain` and `project-layer-depth` (the project ground beneath the phases) | `mutation_controls`: Map plane mutation controls (vitest only) |
-| `scripts/ui-settings-mutations.py` | three literal test counts (the twin of the UI refinement drill); red at its baseline | `mutation_controls`: Settings identity UI mutation controls (vitest only) |
-| `scripts/test-personality-version-mutations.py` | green, but its baseline and closing runs asserted a literal 39 tests | `mutation_controls`: Personality version projection mutation controls (mocked jest, under a minute) |
+| `scripts/lenses-stewards-mutations.py` | control X1 spelled the step-up block twice and a later change rewrote it; control R1 did not declare the challenge-methods test the same change added on its route | `mutation_controls_interface`: Group roles mutation controls (about 4 minutes) |
+| `scripts/ui-refinement-mutations.py` | four literal test counts; the Task detail suite grew from 43 to 263 tests; one anchor became ambiguous when the sidebar widget blocks took the same spread. Since 20 Oct 2026 it also carries the board filter controls `filters-selected-first` (the Selected group drawn after the rest) and `filters-clear-own-only` (a filter's own clear reaching every filter), against `FilterBar.refinement.test.tsx`. The sidebar current-page control `single-current-page` is joined by `per-link-prefix-highlight`, which restores the per-link character-prefix rule so two entries are drawn active while the announced page stays single | `mutation_controls_interface`: UI refinement mutation controls (vitest only) |
+| `scripts/test-map-plane-mutations.py` | the size-map cell (`cellOf`), the faded container sink, the band's phase ground and the chip's caption ownership all moved; control `band-fade-override` is retired, because the phase ground carries no fade a constant override could differ from. Since 20 Oct 2026 it also carries the fit-to-shown controls `fit-replay` (a departure's hole closes), `fit-replay-b1` (a live task depending on an archived one returns to its column), `fit-organic-fit` (Organic regions and the archive core shrink back), `fit-sequence` (an edit re-sorts nothing), `fit-declared-order`, `fit-empty-phase`, `fit-absent-lane`, `fit-stored-record` and `fit-repack`; `fit-compaction` is retired, because the lattice is replayed from what is shown and has no hole left to close, and the `filter` control's test asserts that late measurements move nothing beyond the hole the filter closes. Since 20 Oct 2026 it carries a control per A7a behaviour: `edge-dedupe` and `edge-identity` (a relationship listed twice draws once, under a tuple identity), `split-keyboard`, `split-floor`, `split-storage` and `split-replaces` (the Map and list split), `link-ring`, `link-no-render`, `link-focus`, `link-row`, `link-scroll` and `link-chain` (hover linking), and `project-layer-contain` and `project-layer-depth` (the project ground beneath the phases) | `mutation_controls_interface`: Map plane mutation controls (vitest only) |
+| `scripts/ui-settings-mutations.py` | three literal test counts (the twin of the UI refinement drill); red at its baseline | `mutation_controls_interface`: Settings identity UI mutation controls (vitest only) |
+| `scripts/test-personality-version-mutations.py` | green, but its baseline and closing runs asserted a literal 39 tests | `mutation_controls_interface`: Personality version projection mutation controls (mocked jest, under a minute) |
 
 `scripts/blueprints-frontend-mutations.py` and
 `scripts/blueprints-transport-mutations.py` are not orphans: the isolated
@@ -803,9 +1094,11 @@ and one live suite to the full tier, each born with its step:
 `backend/scripts/group-owner-hub-compiled-drill.js` (20 checks: the hub
 classes, the owner fields, the owner-change socket and the Group-owner feed
 basis against `dist/server.js` with real sessions, step-up and sockets; after
-the Group principal drill), `scripts/group-owner-hub-mutations.py` (19
-controls, each reddening its own declared tests of the live suite, two of
-them for the build 4 skill rows of G.2 drill 1) and
+the Group principal drill), `scripts/group-owner-hub-mutations.py` (23
+controls, each reddening its own declared tests of the live suite and of the
+feed parity block of `pageBeforeHideCostLive`, two of them for the build 4
+skill rows of G.2 drill 1; the feed rule is withdrawn at both of its sites,
+the page query and the row-by-row rule, and at each alone) and
 `npm run test:group-owner-hub` (`src/__tests__/groupOwnerHubLive.test.ts`).
 
 The Notifications and Timeline work (Slice A) adds
@@ -984,7 +1277,17 @@ adds one live suite and one drill, each born with its step:
   its declared tests of that suite red by an assertion (the fifth also the JIT
   tests, only when its own receipt shows a point estimate at the threshold), and a
   run that measured nothing is INCONCLUSIVE (exit 3), never a MISS.
-  `--describe` checks every anchor without a database.
+  `--describe` checks every anchor without a database. The text candidate
+  filter declares the flat test only: on the suite's own board it estimates
+  under `jit_above_cost`, so the three JIT tests stay green for it (they
+  can redden only on a database holding more Tasks than the suite seeds, such
+  as one that earlier drills filled).
+  The drill brings its own database (machinery queue 9b761f09, V-96): the named
+  database is copied aside, a fresh database is migrated as a template, every
+  run (baseline and each control) gets a new copy of it under the named
+  database's name, and the original is put back at the end. So it gives the
+  same verdicts alone on a fresh database and after the other drills, and it
+  need not run last.
 
 Slice H2 (the per-Account hold Connector, `holds:write` and the reads a budget
 plugin needs) adds one live suite to the same step and one drill:
@@ -999,9 +1302,23 @@ plugin needs) adds one live suite to the same step and one drill:
   reads (observations with durationMinutes, hourly rollups, release windows,
   the batched read) narrowed to one Account, and the retention prune.
 - `scripts/connector-hold-enrolment-mutations.py` (step "Connector hold
-  enrolment mutation controls (E492 H2)" in `drill_controls`): 29 controls over
+  enrolment mutation controls (E492 H2)" in `drill_controls_connector`): 29 controls over
   the live suite and the holds:write census (`holdsWriteScopeSurface`), each
   red at exactly its declared tests by an assertion.
+
+F7-QUOTA slice S1 (reported usage quotas on MCP and the CLI, owner rulings
+E659 and E537) adds one live suite to the same step, so no workflow changes:
+
+- `src/__tests__/usageQuotaPlanesLive.test.ts` (in `npm run
+  test:connector-holds`, so in the step "Connector holds, live (E492 H1)"):
+  `relayhall_usage_quota_report` as one `POST /telemetry/quotas` stored for the
+  caller's own Connector and Account, the four outcomes the same on REST, MCP
+  and the CLI, refusal parity (no `telemetry:write`, an undeclared product, an
+  invalid snapshot, a chain with no Connector), the dashboard session, REST,
+  `relayhall quotas list --json` and `relayhall_usage_quota_list` giving the
+  same answer to the same Account and never a stranger's, the same refusal
+  without `services:read`, and one report through the real stdio MCP entry
+  read back over REST.
 
 Run a drill as its step does: from `backend/`, with `RELAYHALL_TEST_DB_URL` and
 the `DB_*` keys naming the same disposable database (`CI=true` only in CI);
@@ -1057,7 +1374,8 @@ Use a stable branch name (for example `ci-full/owner-main-control-20261007`)
 during iteration rather than making a new branch for every commit.
 
 Runs on `main`, `release/**` and tags retain their regular CI evidence.
-Manual dispatch exists only in the full tier. Full-tier `workflow_dispatch` runs, `ci-full/main` and
+Manual dispatch exists in the full tier and in the drill tier (`ci-drills.yml`),
+not in the fast tier. Full-tier `workflow_dispatch` runs, `ci-full/main` and
 `ci-full/release/**` runs retain their full evidence. Protected runs use a
 unique run-ID group: merely setting `cancel-in-progress: false` can still
 replace an older pending run in a shared concurrency group.
@@ -1139,15 +1457,13 @@ the mocked suite now cost about two minutes.
 ## Runner capacity
 
 The private runner takes **four** jobs concurrently (the full-tier runner one at
-a time since 19 October 2026, for the race described below) and caps a job at 150
-minutes (raised from 75 on 11 Oct 2026, after the document-controls job, 63 minutes on an idle runner, was killed twice beside running lanes); ten of the thirteen full-tier jobs declare `timeout-minutes: 150` to match;
-`live_gates` and `knowledge_console_controls` declare 120 and the
-completion-reference job declares a tighter 10-minute timeout. Measured at
+a time since 19 October 2026, for the race described below) and each job declares its own `timeout-minutes` (see Job time limits below);
+the runner's own job ceiling must stay above the largest of them. Measured at
 capacity 2 the host peaked at load 6.9 of 32 cores with 25 GB RAM and 22 GB disk
 free. Going higher needs a fresh measurement, and disk is the binding constraint
 rather than CPU: each concurrent job holds its own workspace volume — and the
-full tier now asks for thirteen workspaces and thirteen PostgreSQL containers rather than
-three.
+full and drill tiers now ask for nine and sixteen workspaces and PostgreSQL
+containers rather than three.
 
 **The setup-node action-cache race.** The private full-tier
 runner's `act_runner` clones every remote action into one cache directory per
@@ -1165,6 +1481,76 @@ way. The runner side holds it instead: one job at a time until `act_runner` is
 upgraded past the release that serialises action-cache reads (upstream fix in
 1.0.2), after which concurrency can return. Until then a red at the setup step
 with either signature is this race, not the change under test.
+
+## Job time limits
+
+Owner ruling E1225 (30 November 2026): *a limit should catch a hung job, not a
+slow one*. A job killed at 90 per cent costs a whole re-run, so every
+`timeout-minutes` is a hang detector sized from measured durations:
+`max(2 x p95, p95 + 30 min)` (the maximum where there are only a few runs),
+rounded up and capped at 300 minutes. Measured on 24-30 November 2026 (fast
+tier: about 48 runs per job; full tier: runs 9011, 9114, 9257 and 9300):
+
+| Job | Measured | `timeout-minutes` |
+| --- | --- | --- |
+| `changes` | p95 0.5, max 1.2 | 30 |
+| `repository-contract` | p95 11, max 24 | 45 |
+| `backend` | p95 5, max 12 | 45 |
+| `frontend` | p95 9, max 11 | 45 |
+| `frontend-unit` (each shard) | p95 11, max 11 | 45 |
+| `cli` | p95 10, max 17 | 45 |
+| `live_gates_a` | about 19 of the 76-82 (runs 9011, 9114), estimate | 60 |
+| `live_gates_b` | about 19 of the 76-82, estimate | 60 |
+| `live_gates_targets` | about 5 of the 117-148, estimate | 45 |
+| `compiled_process_drills` | about 1 | 30 |
+| `authority_edit_controls` | about 2 of the 36-43 | 45 |
+| `blueprint_controls` | estimate 10 | 60 |
+| `assignment_coupling_controls` | under 1 of the 24-29 | 45 |
+| `scale_load` | 1-2 | 150 |
+| `completion_reference_lifecycle` | 0.5-1.1 | 30 |
+| `drill_controls` (drill tier) | 95-103 (the compiled drills, about 1, left it); about 98 after five connector steps left it (run 9419: 93, plus planner cost about 5) | 210 |
+| `drill_controls_connector` (drill tier) | estimate 86 (run 9419 steps; H1 41 s per control; H2 local x 1.7) | 180 |
+| `connector_ring_controls` (drill tier) | 45-48 (October), 79.5-95 (runs 9257, 9114) | 180 |
+| `change_request_target_drill` (drill tier) | 65-83 (runs 9257, 9114) | 180 |
+| `mutation_controls_authority` (drill tier) | estimate 46 (run 9257 steps), about 115 busy | 240 |
+| `board_drill_controls` (drill tier) | 61-80 | 180 |
+| `knowledge_console_controls` (drill tier) | 61-70 | 150 |
+| `change_request_drills` (drill tier) | 59 (run 9114: 32.1 + 21.1 + 5.3) | 120 |
+| `mutation_controls_knowledge` (drill tier) | estimate 47 (run 9257 steps), about 100 busy | 210 |
+| `mutation_controls_interface` (drill tier) | estimate 47 (run 9257 steps), about 95 busy | 210 |
+| `live_gates_drills` (drill tier) | about 45 (run 9114, the halves estimated) | 120 |
+| `authority_edit_drills` (drill tier) | 40 (run 9114: 3.3 + 37.0) | 90 |
+| `assignment_coupling_drills` (drill tier) | 28 (run 9114: 10.5 + 17.8) | 60 |
+| `blueprint_drills` (drill tier) | 11-13 (runs 9257, 9114) | 45 |
+| `feata_drills` (drill tier) | 6-10 | 150 |
+| `carriage_controls` (drill tier) | 5-13 | 150 |
+
+No limit was lowered for the same work. A job whose drills left it (E1227, E1230)
+is sized again from what stays in it; the new jobs are sized from step minutes of
+runs 9114 and 9257, estimates until a run measures them as jobs.
+
+**Not yet effective above 150 minutes.** A workflow limit above the runner's
+own job `timeout` (150 minutes on the full-tier runner) or above the forge's
+limit on a task's total running time (Gitea `[actions] ENDLESS_TASK_TIMEOUT`,
+3 hours by default) has no effect. Both caps live outside this repository and
+must be raised there by the operator (the runner to about 330 minutes, the
+forge to about 6 hours). Until both are raised, the full-tier runner still
+kills every job at 150 minutes, and the 180 to 300 minute limits above are not
+the effective bound. E1227 split `mutation_controls`, which sat at the cap with
+little headroom, into three parts of about 45 measured minutes each.
+
+**What a hang now costs.** A fast-tier job that hangs now runs for 45 minutes
+before it is killed (30 before; 20 for `cli`, 10 for `changes`, now 30). The
+full-tier runner takes one job at a time, so a run in which every job hangs
+could hold it for the sum of the limits: 525 minutes for `ci-full.yml` and
+2295 for `ci-drills.yml` (about 47 hours for both) once the outside
+caps are raised, against 1750 minutes before E1225 and 2460 for both while the
+150-minute runner cap still applies.
+
+The test runners follow the same rule: Jest and Vitest default to a 30-second
+per-test (and hook) timeout instead of 5 seconds (`backend/jest.config.js`,
+`frontend/vitest.config.ts`). Assertions about SPEED stay explicit elapsed-time
+expectations and are not loosened.
 
 ## SCALE fixture database guard
 
@@ -1190,6 +1576,6 @@ python3 backend/scripts/test-scale-database-guard.py --output-dir tmp/scale-guar
 The load mutation drill writes its logs under the ignored repository directory
 `tmp/scale-drill` by default; `SCALE_DRILL_LOGS` overrides that directory. Its
 database reset still uses the drill's documented local disposable container.
-The child-lookup index migration is129 in the reservation ledger.
+The child-lookup index migration is 129 in the reservation ledger.
 
 Lifecycle entry/scheduler correction: both npm run test:completion-reference-lifecycle and direct Jest --config backend/jest.completion-reference.config.js apply the same pure endpoint assertion before any base config, service or pool imports. RELAYHALL_TEST_DB_URL is the authority for the assertion; actual readiness PG* and storage DB_* must exactly match its decoded fields. DATABASE_URL is ignored. Local fixture requires 127.0.0.1, explicit non-default high port and mixed_cleanup_test_* database; CI postgres:5432 requires CI=true and fixture user. The legacy file notifier these suites once stubbed is removed (choice C10); a status move's notification is its feed row, which the suites assert. The scheduled warrant callback reports each resolved retryable warrantId/status/code through existing diagnostics and waits for the next 60-second tick; there is no immediate retry. Creation-owner COMMIT 40001 rolls back and maps to ASSIGNMENT_REFERENCE_BUSY/409.

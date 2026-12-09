@@ -3,6 +3,7 @@ import { AlertTriangle, RefreshCw, Loader2 } from 'lucide-react';
 import { usePlugins } from '../contexts/PluginContext';
 import { attachOrbStatusForwarder } from '../utils/orbStatus';
 import { attachPluginBridge, trustedPluginMessage } from '../utils/pluginBridge';
+import { createVisibilityAwareInterval } from '../utils/visibilityPolling';
 import './PluginFrame.css';
 import { useBrowserSession } from '../utils/browserSession';
 
@@ -101,10 +102,14 @@ export function PluginFrame({ pluginName, proxyPath, apiBase, surface }: PluginF
     window.addEventListener('message', msgHandler);
 
     // Direct DOM polling — reads iframe content scrollHeight directly.
-    // Runs every 500ms, stops once height is stable for 4 cycles (~2s).
+    // Runs every 500ms, stops once height is stable for 4 cycles (~2s), and
+    // pauses while the tab is hidden.
     let stableCount = 0;
     let lastHeight = 0;
-    const poll = setInterval(() => {
+    // `finish` is only ever called from a tick, after `stopPoll` is assigned.
+    let stopPoll = () => {};
+    const finish = () => stopPoll();
+    stopPoll = createVisibilityAwareInterval(() => {
       try {
         const body = iframeRef.current?.contentDocument?.body;
         if (!body) return;
@@ -113,7 +118,7 @@ export function PluginFrame({ pluginName, proxyPath, apiBase, surface }: PluginF
           setIframeHeight(prev => Math.max(prev ?? 0, h));
           if (h === lastHeight) {
             stableCount++;
-            if (stableCount >= 4) clearInterval(poll);
+            if (stableCount >= 4) finish();
           } else {
             lastHeight = h;
             stableCount = 0;
@@ -121,13 +126,13 @@ export function PluginFrame({ pluginName, proxyPath, apiBase, surface }: PluginF
         }
       } catch {
         // Cross-origin iframe — stop polling
-        clearInterval(poll);
+        finish();
       }
     }, 500);
 
     return () => {
       window.removeEventListener('message', msgHandler);
-      clearInterval(poll);
+      stopPoll();
     };
   }, [iframeSrc]);
 

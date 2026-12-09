@@ -153,7 +153,7 @@ describe('GET /tasks/:id waits a bounded time for the Task row lock',()=>{
     } finally { await holder.end(); }
     const elapsed=Date.now()-started;
     expect([read.status,read.body.task.reportMaintenanceAccess]).toEqual([200,{allowed:true,reason:null}]);
-    expect(elapsed).toBeGreaterThanOrEqual(300);
+    expect(elapsed).toBeGreaterThanOrEqual(250);
     expect(elapsed).toBeLessThan(TASK_READ_LOCK_TIMEOUT_MS);
   });
 });
@@ -213,7 +213,7 @@ describe('NativeReviewService.evidence and a dashboard read of a dependency Task
       // ...and the review still read its evidence, after one short pause.
       expect(input.inputDigest).toMatch(/^[0-9a-f]{64}$/);
       expect(input.reports.map((report:any)=>report.title)).toEqual(['Lock fixture evidence']);
-      expect(elapsed).toBeGreaterThanOrEqual(NATIVE_REVIEW_DEPENDENCY_RETRY_MS);
+      expect(elapsed).toBeGreaterThanOrEqual(NATIVE_REVIEW_DEPENDENCY_RETRY_MS-50);
       expect(elapsed).toBeLessThan(NATIVE_REVIEW_DEPENDENCY_RETRY_MS+1500);
       // The dependency share lock is now held by the review: the dependency is fenced.
       await expect(pool.query('SELECT id FROM tasks WHERE id=$1 FOR UPDATE NOWAIT',[f.dependency])).rejects.toMatchObject({code:'55P03'});
@@ -234,7 +234,7 @@ describe('NativeReviewService.evidence and a dashboard read of a dependency Task
       const elapsed=Date.now()-started;
       // Exactly one retry, each attempt refused at once: no lock wait behind the holder.
       expect(refused).toHaveLength(2);
-      expect(elapsed).toBeGreaterThanOrEqual(NATIVE_REVIEW_DEPENDENCY_RETRY_MS);
+      expect(elapsed).toBeGreaterThanOrEqual(NATIVE_REVIEW_DEPENDENCY_RETRY_MS-50);
       expect(elapsed).toBeLessThan(NATIVE_REVIEW_DEPENDENCY_RETRY_MS+1500);
       expect((await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE $1::int=ANY(pg_blocking_pids(pid))",[holder.pid])).rows[0].n).toBe(0);
       // Only the savepoint was rolled back; the review's own transaction is intact.

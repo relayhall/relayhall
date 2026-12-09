@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Loader2, PenLine } from 'lucide-react';
 import { Button } from '../Button';
-import { Select } from '../ui/Select';
+import { IdentityPicker } from '../principals/IdentityPicker';
+import { GroupPicker } from '../pickers/ObjectPickers';
 import { principalLabel, type StepUpRequest } from './accessShared';
 import type { Principal } from '../../types/task';
 import { authenticatedFetch } from '../../utils/auth';
@@ -450,17 +451,16 @@ export const SharedWritersPanel: React.FC<{
             <div className="axm-editor-grid">
               <div className="form-group">
                 <label htmlFor="axm-shared-writers-account">Account</label>
-                <Select
+                <IdentityPicker
                   id="axm-shared-writers-account"
                   required
                   value={accountId}
-                  onChange={(event) => { setAccountId(event.target.value); setOutcome(null); }}
-                >
-                  <option value="">Choose an Account&hellip;</option>
-                  {candidates.map((candidate) => (
-                    <option key={candidate.id} value={candidate.id}>{principalLabel(candidate)}</option>
-                  ))}
-                </Select>
+                  onChange={(next) => { setAccountId(next); setOutcome(null); }}
+                  leadingOptions={[{ value: '', label: 'Choose an Account…' }]}
+                  candidates={candidates}
+                  context={principals}
+                  labelFor={principalLabel}
+                />
               </div>
               <div className="form-group">
                 <label htmlFor="axm-shared-writers-expiry">
@@ -563,14 +563,11 @@ export const SharedWritersPanel: React.FC<{
             <form className="axm-editor" onSubmit={addGroup} aria-label="Add a Group public-area writer">
               <div className="axm-editor-grid">
                 <div className="form-group">
-                  <label htmlFor="axm-shared-writers-group-id">Group ID</label>
-                  <input
+                  <label htmlFor="axm-shared-writers-group-id">Group</label>
+                  <GroupPicker
                     id="axm-shared-writers-group-id"
-                    className="form-input"
-                    type="text"
-                    placeholder="Group UUID"
                     value={groupIdInput}
-                    onChange={(event) => { setGroupIdInput(event.target.value); setOutcome(null); }}
+                    onChange={(next) => { setGroupIdInput(next); setOutcome(null); }}
                   />
                 </div>
                 <div className="form-group">

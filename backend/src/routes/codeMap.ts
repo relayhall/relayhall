@@ -25,16 +25,18 @@ import { Router, Response } from 'express';
 import type { AuthRequest } from '../middleware/auth';
 import { sendApiError } from '../utils/apiErrors';
 import { logCaughtFailure } from '../utils/secretSafeLog';
-import { pool } from '../db/connection';
-import { KnowledgeRepositoryError, knowledgeRepositoryService } from '../services/KnowledgeRepositoryService';
+import { KnowledgeRepositoryError } from '../services/KnowledgeRepositoryService';
+import {
+  CODEMAP_LOCATOR_BANNER,
+  CODEMAP_TRUTH_BASIS,
+  codeMapRelayService,
+  type CodeMapAction,
+} from '../services/CodeMapRelayService';
 import { repositoryActorOf } from './knowledgeRepositories';
 
 export const codeMapRouter = Router();
 
-/** Section 5.6: every CodeMap answer carries the locator contract. */
-export const CODEMAP_TRUTH_BASIS = 'codemap_locator_only';
-export const CODEMAP_LOCATOR_BANNER = 'CodeMap is a structural locator, not source truth; read the exact source file/lines before citing behavior. '
-  + 'Files with zero extracted symbols are absent from graph nodes.';
+export { CODEMAP_LOCATOR_BANNER, CODEMAP_TRUTH_BASIS };
 
 /** The five reads of section 5.6, each a path under `/repos/:id`. */
 export const CODEMAP_READ_ROUTES = [
@@ -45,36 +47,43 @@ export const CODEMAP_READ_ROUTES = [
   '/repos/:id/file',
 ] as const;
 
-async function codeMapRead(req: AuthRequest, res: Response): Promise<void> {
-  res.set('Cache-Control', 'private, no-store');
-  try {
-    const actor = repositoryActorOf(req);
-    if (!actor) {
-      res.status(403).json({ success: false, error: 'Refused', code: 'PRINCIPAL_REQUIRED', message: 'This route needs a principal acting for an active Account' });
-      return;
+function makeCodeMapHandler(action: CodeMapAction) {
+  return async (req: AuthRequest, res: Response): Promise<void> => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+      const actor = repositoryActorOf(req);
+      if (!actor) {
+        res.status(403).json({ success: false, error: 'Refused', code: 'PRINCIPAL_REQUIRED', message: 'This route needs a principal acting for an active Account' });
+        return;
+      }
+      const data = await codeMapRelayService.read(
+        req,
+        actor,
+        req.params.id,
+        action,
+        (req.query ?? {}) as Record<string, unknown>,
+        { nodeId: req.params.nodeId },
+      );
+      res.status(200).json({ success: true, ...data });
+    } catch (e) {
+      if (e instanceof KnowledgeRepositoryError) {
+        const body: Record<string, unknown> = { success: false, error: e.status === 503 ? 'Unavailable' : 'Refused', code: e.code, message: e.message };
+        if (e.code === 'CODEMAP_EXTENSION_NOT_ENABLED') {
+          body.truth_basis = CODEMAP_TRUTH_BASIS;
+        }
+        res.status(e.status).json(body);
+        return;
+      }
+      const errorId = logCaughtFailure('[CodeMap] read failed:', e);
+      sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to process the CodeMap request', undefined, { errorId });
     }
-    // The record family's concealment first, then map readership (section 4.2,
-    // I-6): record authority alone reads no map; either refusal is an unknown id.
-    await knowledgeRepositoryService.mapReadable(pool, actor, req.params.id);
-    res.status(503).json({
-      success: false, error: 'Unavailable', code: 'CODEMAP_EXTENSION_NOT_ENABLED',
-      message: 'The CodeMap extension is not enabled for this repository\'s knowledge Service',
-      truth_basis: CODEMAP_TRUTH_BASIS,
-    });
-  } catch (e) {
-    if (e instanceof KnowledgeRepositoryError) {
-      res.status(e.status).json({ success: false, error: 'Refused', code: e.code, message: e.message });
-      return;
-    }
-    const errorId = logCaughtFailure('[CodeMap] read failed:', e);
-    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to process the CodeMap request', undefined, { errorId });
-  }
+  };
 }
 
-codeMapRouter.get('/repos/:id/status', codeMapRead);
-codeMapRouter.get('/repos/:id/search', codeMapRead);
-codeMapRouter.get('/repos/:id/nodes/:nodeId/neighborhood', codeMapRead);
-codeMapRouter.get('/repos/:id/path', codeMapRead);
-codeMapRouter.get('/repos/:id/file', codeMapRead);
+codeMapRouter.get('/repos/:id/status', makeCodeMapHandler('status'));
+codeMapRouter.get('/repos/:id/search', makeCodeMapHandler('search'));
+codeMapRouter.get('/repos/:id/nodes/:nodeId/neighborhood', makeCodeMapHandler('neighborhood'));
+codeMapRouter.get('/repos/:id/path', makeCodeMapHandler('path'));
+codeMapRouter.get('/repos/:id/file', makeCodeMapHandler('file'));
 
 export default codeMapRouter;

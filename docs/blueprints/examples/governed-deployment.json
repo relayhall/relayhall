@@ -128,10 +128,7 @@
     {
       "key": "verify-staging",
       "title": "Staging verification",
-      "phase": "phase-verify",
-      "roles": {
-        "verifier": "{{approver}}"
-      }
+      "phase": "phase-verify"
     },
     {
       "key": "deploy",

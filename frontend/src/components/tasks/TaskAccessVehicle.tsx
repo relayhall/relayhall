@@ -97,14 +97,20 @@ export default function TaskAccessVehicle({ taskId }: { taskId: string }) {
       <h3 className="access-vehicle-title"><KeyRound size={16} aria-hidden="true" /> Assignment access</h3>
       <p className="access-vehicle-hint">
         {assignment.carriedBy === 'warrant' ? (
-          <>
-            Assigned to <strong>{assignment.executionServiceName}</strong>, carried by the Warrant{' '}
-            <strong>{assignment.warrantName}</strong>
-            {assignment.warrantStatus && assignment.warrantStatus !== 'active'
-              ? ` (${assignment.warrantStatus})`
-              : ''}
-            . Revoking that Warrant unassigns this Task.
-          </>
+          assignment.warrantName ? (
+            <>
+              Assigned to <strong>{assignment.executionServiceName}</strong>, carried by the Warrant{' '}
+              <strong>{assignment.warrantName}</strong>
+              {assignment.warrantStatus && assignment.warrantStatus !== 'active'
+                ? ` (${assignment.warrantStatus})`
+                : ''}
+              . Revoking that Warrant unassigns this Task.
+            </>
+          ) : (
+            <>
+              Assigned to <strong>{assignment.executionServiceName}</strong>, carried by a Warrant.
+            </>
+          )
         ) : (
           <>
             Assigned to <strong>{assignment.executionServiceName}</strong> with automatic read access to
@@ -133,15 +139,25 @@ export default function TaskAccessVehicle({ taskId }: { taskId: string }) {
                 <span>profile &ldquo;{link.profileName}&rdquo;</span>
               )}
               {link.landedOnHandle && <span>held by <code>{link.landedOnHandle}</code></span>}
-              {link.targetKind === 'grant' && (
-                <span
-                  className="access-vehicle-expiry"
-                  title={link.expiresAt ? formatInstantUtc(link.expiresAt) : undefined}
-                >
-                  {rowExpiry(link)}
-                  {assignmentDate(link) ? ` (${assignmentDate(link)})` : ''}
-                </span>
-              )}
+              {link.targetKind === 'grant' && (() => {
+                const expiryText = `${rowExpiry(link)}${assignmentDate(link) ? ` (${assignmentDate(link)})` : ''}`;
+                const utcInstant = link.expiresAt ? formatInstantUtc(link.expiresAt) : undefined;
+                const expiryLabel = utcInstant ? `${expiryText}, ${utcInstant}` : undefined;
+                return link.expiresAt ? (
+                  <time
+                    className="access-vehicle-expiry"
+                    dateTime={link.expiresAt}
+                    title={utcInstant}
+                    aria-label={expiryLabel}
+                  >
+                    {expiryText}
+                  </time>
+                ) : (
+                  <span className="access-vehicle-expiry">
+                    {expiryText}
+                  </span>
+                );
+              })()}
               {!link.createdByAssignment && (
                 <span className="access-vehicle-owned">
                   pre-existing — this assignment only depends on it, and will not remove it

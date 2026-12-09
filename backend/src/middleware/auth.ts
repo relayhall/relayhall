@@ -84,6 +84,10 @@ export interface AuthRequest extends Request {
   requestedBy?: { principalId: string; credentialId: string };
   isGatewayService?: boolean;
   gatewayServiceId?: string;
+  /** §3(a): stripped control flag for shepherded-Task acknowledgement. */
+  acknowledgeShepherd?: boolean;
+  /** Execution Options v3.8 §2: memoized live automation-mark lookup for Connector credentials. */
+  isAutomationConnector?: boolean;
 }
 
 export function isGatewayControlRestAllowed(method: string, mountedPath: string): boolean {
@@ -95,6 +99,9 @@ export function isGatewayControlRestAllowed(method: string, mountedPath: string)
       || clean === '/gateway/verifications/confirm'
       || clean === '/gateway/access-check'
       || clean === '/gateway/execute'
+      || clean === '/gateway/venues/watchdog-report'
+      || clean === '/gateway/venues/ack-reset'
+      || clean === '/gateway/confirmations'
       || clean === '/oauth/token'
       || clean === '/principals/me/brief'
     );

@@ -29,6 +29,7 @@ import { MCP_TOOLS, REMOVED_V1_TOOLS } from '../mcp/registry';
 import * as bootstrapService from '../services/McpBootstrapService';
 import * as inProcess from '../mcp/inProcess';
 import { principalService, type Principal, type PrincipalCredential } from '../services/PrincipalService';
+import { toolRegistryService } from '../services/ToolRegistryService';
 
 const TOKEN = 'rh_dev_keyid01.secretsecretsecretsecret';
 
@@ -109,6 +110,7 @@ afterAll((done) => { server.close(() => done()); });
 beforeEach(() => {
   jest.restoreAllMocks();
   jest.spyOn(principalService, 'bumpLastSeen').mockImplementation(() => undefined as never);
+  jest.spyOn(toolRegistryService, 'isAreaAllowedForActor').mockResolvedValue(true);
   authenticateAs('mcp');
 });
 
@@ -246,7 +248,7 @@ describe('the protocol', () => {
       'relayhall_task_timeline_get', 'relayhall_report_search', 'relayhall_report_get',
       'relayhall_project_get', 'relayhall_phase_get', 'relayhall_project_resource_get',
       'relayhall_brief_compile', 'relayhall_blueprint_get', 'relayhall_skill_get',
-      'relayhall_service_get',
+      'relayhall_service_get', 'relayhall_service_descriptor_get',
     ];
     for (const name of names) {
       const tool = MCP_TOOLS.find((entry) => entry.name === name)!;
@@ -404,7 +406,7 @@ describe('the protocol', () => {
       expect(tool).toBeDefined();
       expect(tool!.inputSchema.additionalProperties).toBe(false);
       expect(tool!.inputSchema.required).toEqual(['taskId', 'dependsOnTaskId']);
-      expect(Object.keys(tool!.inputSchema.properties).sort()).toEqual(['dependsOnTaskId', 'taskId']);
+      expect(Object.keys(tool!.inputSchema.properties).sort()).toEqual(['acknowledgeShepherd', 'dependsOnTaskId', 'taskId']);
       for (const key of ['taskId', 'dependsOnTaskId']) {
         const field = tool!.inputSchema.properties[key];
         expect(field).toMatchObject({ type: 'string', format: 'uuid', minLength: 36, maxLength: 36 });

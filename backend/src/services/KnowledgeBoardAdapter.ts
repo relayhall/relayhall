@@ -202,65 +202,35 @@ export async function searchBoard(
   const actor = req.authorizationActor ?? actorFromRequest(req);
   const scopes = actor.scopes ?? null;
   const kinds = new Set(input.kinds);
+  const permitted = BOARD_COMPARTMENTS.filter(
+    // §5.5 (d) per compartment + §5.1 composed object-family scope.
+    (compartment) => kinds.has(BOARD_COMPARTMENT_KIND[compartment]) && boardCompartmentPermitted(scopes, compartment),
+  );
+  if (permitted.length === 0) return { results: [], truncated: false };
+
+  // Query permitted compartments concurrently with limit + 1 so one board leg
+  // pays max(compartment latencies) instead of their sum, while preserving
+  // canonical compartment order, exact limitPerSource budget, and truncation.
+  const probeLimit = Math.max(0, input.limit) + 1;
+  const compartmentBatches = await Promise.all(
+    permitted.map((compartment) => {
+      const probe = { ...input, limit: probeLimit };
+      return compartment === 'reports'
+        ? searchReports(req, probe)
+        : compartment === 'tasks'
+          ? searchTasks(req, probe)
+          : searchSkills(req, probe);
+    }),
+  );
+
   const results: BoardResult[] = [];
   let truncated = false;
-
-  for (const compartment of BOARD_COMPARTMENTS) {
-    // The remaining budget. Once it is spent the board stops asking: a
-    // compartment that would have matched is a TRUNCATION, not an absence,
-    // and the caller is told which source dropped rows rather than being
-    // handed a set that quietly exceeds the cap it asked for.
-    const remaining = input.limit - results.length;
-    if (remaining <= 0) {
-      truncated = truncated || await compartmentHasMatch(req, compartment, input, scopes, kinds);
-      continue;
-    }
-    // §5.5 (d), applied per compartment: the board declares `docs` for
-    // reports and tasks and `code` for skills, and a request that asked for
-    // neither gets that compartment's rows from nobody.
-    if (!kinds.has(BOARD_COMPARTMENT_KIND[compartment])) continue;
-    // §5.1's composed SCOPE half. A caller holding `knowledge-contents:read`
-    // and object grants but NOT `reports:read` gets nothing from the reports
-    // group — acceptance item 11's third clause.
-    if (!boardCompartmentPermitted(scopes, compartment)) continue;
-
-    // One extra row is asked for, and never returned: it is how the adapter
-    // learns that the budget — not the corpus — is what ended the list.
-    const probe = { ...input, limit: remaining + 1 };
-    const rows = compartment === 'reports'
-      ? await searchReports(req, probe)
-      : compartment === 'tasks'
-        ? await searchTasks(req, probe)
-        : await searchSkills(req, probe);
+  for (const rows of compartmentBatches) {
+    const remaining = Math.max(0, input.limit - results.length);
     if (rows.length > remaining) truncated = true;
-    results.push(...rows.slice(0, remaining));
+    if (remaining > 0) results.push(...rows.slice(0, remaining));
   }
   return { results, truncated };
-}
-
-/**
- * Would this compartment have matched, had there been budget?
- *
- * Asked only once the budget is spent, and only to decide `truncated`. It
- * runs the same authorized query with a limit of one, so it cannot see a row
- * the caller could not see.
- */
-async function compartmentHasMatch(
-  req: AuthRequest,
-  compartment: BoardCompartment,
-  input: BoardSearchInput,
-  scopes: string[] | null,
-  kinds: Set<KnowledgeContentKind>,
-): Promise<boolean> {
-  if (!kinds.has(BOARD_COMPARTMENT_KIND[compartment])) return false;
-  if (!boardCompartmentPermitted(scopes, compartment)) return false;
-  const probe = { ...input, limit: 1 };
-  const rows = compartment === 'reports'
-    ? await searchReports(req, probe)
-    : compartment === 'tasks'
-      ? await searchTasks(req, probe)
-      : await searchSkills(req, probe);
-  return rows.length > 0;
 }
 
 async function searchReports(req: AuthRequest, input: BoardSearchInput): Promise<BoardResult[]> {
@@ -299,11 +269,16 @@ async function searchReports(req: AuthRequest, input: BoardSearchInput): Promise
   const limitParam = `$${params.length}`;
 
   const sql = `
-    SELECT r.id, r.title, r.summary, r.content, r.updated_at,
+    SELECT r.id, r.title, r.updated_at,
+           CASE
+             WHEN r.summary IS NOT NULL THEN LEFT(r.summary, 2048)
+             ELSE LEFT(r.content, 2048)
+           END AS snippet_source,
            (r.title ILIKE $1 ESCAPE '\\') AS title_hit
       FROM ${reportScope.from}
      WHERE r.deleted_at IS NULL
        AND r.status <> 'deleted'
+       AND (r.project_id IS NULL OR NOT EXISTS (SELECT 1 FROM projects archived_proj WHERE archived_proj.id = r.project_id AND archived_proj.status = 'archived'))
        AND (r.title ILIKE $1 ESCAPE '\\' OR r.summary ILIKE $1 ESCAPE '\\' OR r.content ILIKE $1 ESCAPE '\\')
        AND ${reportCondition.sql}
        AND (
@@ -320,7 +295,7 @@ async function searchReports(req: AuthRequest, input: BoardSearchInput): Promise
   return result.rows.map((row) => ({
     ref: `report:${row.id}`,
     title: String(row.title ?? ''),
-    snippet: snippetOf(row.summary ?? row.content),
+    snippet: snippetOf(row.snippet_source),
     contentKind: BOARD_COMPARTMENT_KIND.reports,
     compartment: 'reports' as const,
     score: row.title_hit ? TITLE_MATCH_SCORE : BODY_MATCH_SCORE,
@@ -337,10 +312,12 @@ async function searchTasks(req: AuthRequest, input: BoardSearchInput): Promise<B
   const limitParam = `$${params.length}`;
 
   const sql = `
-    SELECT t.id, t.title, t.description, t.updated_at, t.project_id,
+    SELECT t.id, t.title, t.updated_at, t.project_id,
+           LEFT(t.description, 2048) AS snippet_source,
            (t.title ILIKE $1 ESCAPE '\\') AS title_hit
       FROM ${scope.from}
      WHERE t.archived_at IS NULL
+       AND (t.project_id IS NULL OR NOT EXISTS (SELECT 1 FROM projects archived_proj WHERE archived_proj.id = t.project_id AND archived_proj.status = 'archived'))
        AND (t.title ILIKE $1 ESCAPE '\\' OR COALESCE(t.description, '') ILIKE $1 ESCAPE '\\')
        AND ${condition.sql}
      ORDER BY t.updated_at DESC NULLS LAST, t.id
@@ -350,7 +327,7 @@ async function searchTasks(req: AuthRequest, input: BoardSearchInput): Promise<B
   return result.rows.map((row) => ({
     ref: `task:${row.id}`,
     title: String(row.title ?? ''),
-    snippet: snippetOf(row.description),
+    snippet: snippetOf(row.snippet_source),
     contentKind: BOARD_COMPARTMENT_KIND.tasks,
     compartment: 'tasks' as const,
     score: row.title_hit ? TITLE_MATCH_SCORE : BODY_MATCH_SCORE,

@@ -23,7 +23,20 @@ git config --file "$TMP/malicious-home/.gitconfig" "url.$ATTACKER.insteadOf" "$B
 REWRITE_KEY="url.$ATTACKER.insteadOf"
 git -C "$ROOT" config --local "$REWRITE_KEY" "$BARE"
 
-HOME="$TMP/malicious-home" "$ROOT/scripts/publish-to-github.sh" \
+# --initial-bundle must refuse exit 2 without a deployment pattern set.
+set +e
+env -u RELAYHALL_RESIDUE_PATTERNS -u RELAYHALL_RESIDUE_PATTERNS_FILE \
+  HOME="$TMP/malicious-home" "$ROOT/scripts/publish-to-github.sh" \
+  --source HEAD --target "$BARE" --receipt "$TMP/no-pat-receipt.json" --initial-bundle "$TMP/no-pat.bundle" \
+  > "$TMP/no-pat-bundle.out" 2> "$TMP/no-pat-bundle.err"
+NO_PAT_BUNDLE_RC=$?
+set -e
+[ "$NO_PAT_BUNDLE_RC" = 2 ]
+grep -q 'deployment pattern' "$TMP/no-pat-bundle.err"
+[ ! -e "$TMP/no-pat.bundle" ] && [ ! -e "$TMP/no-pat-receipt.json" ]
+
+HOME="$TMP/malicious-home" RELAYHALL_RESIDUE_PATTERNS='[["PRIVATE-GATE-TEST-[R]ESIDUE","test deployment pattern"]]' \
+  "$ROOT/scripts/publish-to-github.sh" \
   --source HEAD --target "$BARE" --receipt "$RECEIPT" --initial-bundle "$BUNDLE" > "$TMP/dry-run.log"
 grep -q '^DRY_RUN_ONLY=1$' "$TMP/dry-run.log"
 [ "$(stat -c '%a' "$RECEIPT")" = 600 ]
@@ -106,7 +119,8 @@ git --git-dir="$BARE" show -s --format=%B "$PUBLIC_COMMIT" | grep -q "Source-Git
 "$ROOT/scripts/publish-to-github.sh" \
   --source HEAD --target "$BARE" --receipt "$TMP/second-receipt.json" > "$TMP/second-dry-run.log"
 grep -q "^PUBLIC_COMMIT=$PUBLIC_COMMIT$" "$TMP/second-dry-run.log"
-if "$ROOT/scripts/publish-to-github.sh" --source HEAD --target "$BARE" \
+if RELAYHALL_RESIDUE_PATTERNS='[["PRIVATE-GATE-TEST-[R]ESIDUE","test deployment pattern"]]' \
+  "$ROOT/scripts/publish-to-github.sh" --source HEAD --target "$BARE" \
   --receipt "$TMP/non-root-receipt.json" --initial-bundle "$TMP/non-root.bundle" > "$TMP/non-root.out" 2>&1; then
   echo 'Initial bundle unexpectedly accepted an existing public main' >&2; exit 1
 fi
@@ -260,4 +274,40 @@ echo 'nested_unallowlisted_path_block=pass'
 echo 'seeded_secret_block=pass'
 echo 'archived_secret_block=pass'
 echo 'encoded_secret_block=pass'
+# --push must refuse exit 2 without a deployment pattern set before contacting GitHub.
+PUSH_ORIGIN="$TMP/push-origin.git"
+git init --quiet --bare "$PUSH_ORIGIN"
+git --git-dir="$PUSH_ORIGIN" config receive.shallowUpdate true
+git clone --quiet "$ROOT" "$TMP/push-checkout"
+git -C "$TMP/push-checkout" remote set-url origin "$PUSH_ORIGIN"
+git -C "$TMP/push-checkout" checkout -B main --quiet
+git -C "$TMP/push-checkout" push --quiet origin main
+PUSH_SHA=$(git -C "$TMP/push-checkout" rev-parse HEAD)
+set +e
+env -u RELAYHALL_RESIDUE_PATTERNS -u RELAYHALL_RESIDUE_PATTERNS_FILE \
+  RELAYHALL_PRIVATE_ORIGIN="$PUSH_ORIGIN" \
+  RELAYHALL_PUBLICATION_APPROVED_SHA="$PUSH_SHA" \
+  RELAYHALL_PUBLICATION_APPROVED_PUBLIC_COMMIT="$PUBLIC_COMMIT" \
+  RELAYHALL_PUBLICATION_APPROVED_RECEIPT_SHA256="0000000000000000000000000000000000000000000000000000000000000000" \
+  GITHUB_TOKEN="dummy-token-for-preflight-test" \
+  "$TMP/push-checkout/scripts/publish-to-github.sh" --source main --receipt "$TMP/second-receipt.json" --push \
+  > "$TMP/no-pat-push.out" 2> "$TMP/no-pat-push.err"
+NO_PAT_PUSH_RC=$?
+set -e
+[ "$NO_PAT_PUSH_RC" = 2 ]
+grep -q 'deployment pattern' "$TMP/no-pat-push.err"
+
+# A repo-root .residue-patterns.local.json must still scan the exported snapshot even though git archive omits untracked files.
+printf '[["%s","repo-root local residue file"]]' 'Publication routing [r]egression fixture' > "$TMP/private-next/.residue-patterns.local.json"
+set +e
+env -u RELAYHALL_RESIDUE_PATTERNS -u RELAYHALL_RESIDUE_PATTERNS_FILE \
+  "$TMP/private-next/scripts/publish-to-github.sh" --source HEAD --target "$BARE" --receipt "$TMP/local-pattern-receipt.json" \
+  > "$TMP/local-pattern.out" 2> "$TMP/local-pattern.err"
+LOCAL_PATTERN_RC=$?
+set -e
+[ "$LOCAL_PATTERN_RC" = 1 ]
+grep -q 'repo-root local residue file' "$TMP/local-pattern.out"
+
 echo 'symlink_publication_block=pass'
+echo 'require_deployment_patterns_on_push_and_bundle=pass'
+echo 'repo_root_local_patterns_forwarded=pass'

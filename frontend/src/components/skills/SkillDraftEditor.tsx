@@ -7,6 +7,7 @@ import { useMyPrincipal } from '../../hooks/usePrincipals';
 import { Button } from '../Button';
 import { IconButton } from '../ui/IconButton';
 import { Select } from '../ui/Select';
+import { SkillDraftFilesSection, type DraftStagedFile } from './SkillFilesPanel';
 import './SkillPage.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -62,6 +63,12 @@ export const SkillDraftEditor: React.FC<SkillDraftEditorProps> = ({ mode, skill 
   const [configText, setConfigText] = useState(JSON.stringify(source?.config || {}, null, 2));
   const [tags, setTags] = useState<string[]>(source?.tags || []);
   const [tagInput, setTagInput] = useState('');
+  const initialFiles: DraftStagedFile[] = (source?.files ?? []).map((f) => ({
+    path: f.path, sha256: f.sha256, byteSize: f.byteSize, mime: f.mime, executable: f.executable,
+  }));
+  const [stagedFiles, setStagedFiles] = useState<DraftStagedFile[]>(initialFiles);
+  const filesChanged = JSON.stringify(stagedFiles.map(f => [f.path, f.sha256, Boolean(f.executable)]))
+    !== JSON.stringify(initialFiles.map(f => [f.path, f.sha256, Boolean(f.executable)]));
   const { me } = useMyPrincipal();
   const provenanceOptions = provenanceOptionsFor(me?.kind);
   const [provenanceChoice, setProvenanceChoice] = useState<SkillProvenance | null>(null);
@@ -82,11 +89,13 @@ export const SkillDraftEditor: React.FC<SkillDraftEditorProps> = ({ mode, skill 
     try { config = JSON.parse(configText); } catch { setError('Config must be valid JSON'); return; }
     setSaving(true); setError(null);
     try {
+      const includeFiles = !isCreate && (filesChanged || stagedFiles.length > 0);
       const body = isCreate
         ? { name: name.trim(), description, usage_instructions: skillMd, category: category || undefined,
             config, tags, provenance, source_uri: provenance === 'imported' ? sourceUri : undefined }
         : { skill_md: skillMd, category: category || undefined, config, tags, provenance,
-            source_uri: provenance === 'imported' ? sourceUri : undefined };
+            source_uri: provenance === 'imported' ? sourceUri : undefined,
+            ...(includeFiles ? { files: stagedFiles.map(f => ({ path: f.path, sha256: f.sha256, executable: Boolean(f.executable) })) } : {}) };
       const response = await authenticatedFetch(
         isCreate ? `${API_BASE_URL}/skills` : `${API_BASE_URL}/skills/${encodeURIComponent(skill!.id)}`,
         { method: isCreate ? 'POST' : 'PUT', headers: {
@@ -98,7 +107,7 @@ export const SkillDraftEditor: React.FC<SkillDraftEditorProps> = ({ mode, skill 
       onSaved(data.skill as Skill);
     } catch (err) { setError(err instanceof Error ? err.message : 'Unable to save Skill Version'); }
     finally { setSaving(false); }
-  }, [name, description, skillMd, category, configText, tags, provenance, sourceUri, isCreate, skill, onSaved]);
+  }, [name, description, skillMd, category, configText, tags, provenance, sourceUri, isCreate, skill, onSaved, filesChanged, stagedFiles]);
 
   return (
     <div className="skill-page-form">
@@ -142,6 +151,13 @@ export const SkillDraftEditor: React.FC<SkillDraftEditorProps> = ({ mode, skill 
           onChange={e => setTagInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addTag(); } }} />
           <Button variant="secondary" size="compact" icon={<Plus size={16} />} onClick={addTag} disabled={!tagInput.trim()}>Add</Button></div>
       </div>
+      {!isCreate && skill && (
+        <SkillDraftFilesSection
+          skillId={skill.id}
+          files={stagedFiles}
+          onChange={setStagedFiles}
+        />
+      )}
       <div className="form-actions"><Button variant="secondary" size="compact" onClick={onCancel}>Cancel</Button>
         <Button variant="primary" size="compact" icon={<Save size={16} />} onClick={saveDraft} disabled={saving}>{saving ? 'Saving…' : 'Save immutable draft'}</Button>
       </div>

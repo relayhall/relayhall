@@ -18,6 +18,8 @@ vi.mock('react-router-dom', () => ({
   useLocation: () => ({ pathname: '/tasks', search: '?view=board&q=roving', hash: '', state: null, key: 'test' }),
   useSearchParams: () => [new URLSearchParams(), vi.fn()],
   useNavigate: () => navigate,
+  // E1191 S-LINKS: the board opener is a real link; its href comes from useHref.
+  useHref: (to: string) => to,
 }));
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 vi.mock('../hooks/useWebSocket', () => ({ useWebSocket: () => ({ subscribe: vi.fn(() => vi.fn()) }) }));
@@ -25,7 +27,7 @@ vi.mock('../hooks/useToast', () => ({
   useToast: () => ({ toasts: [], success: vi.fn(), warning: vi.fn() }),
 }));
 vi.mock('../components/tasks/FilterBar', () => ({ FilterBar: () => null }));
-vi.mock('../components/Toast', () => ({ ToastContainer: () => null }));
+vi.mock('../components/Toast', () => ({ TOAST_UNTIL_CLOSED: Number.POSITIVE_INFINITY, ToastContainer: () => null }));
 
 const makeTask = (id: string, title: string, status: string) => ({
   id, title, status, priority: 'normal', tags: [], subtasks: [], created: '', updated: '',

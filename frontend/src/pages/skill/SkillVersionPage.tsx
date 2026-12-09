@@ -6,6 +6,7 @@ import { formatDateTime } from '../../utils/dateFormat';
 import { parseVersionNumber, skillPath } from '../../utils/skillRoutes';
 import { skillOwnerLabel } from '../../components/skills/skillOwner';
 import { SkillVersionActions } from '../../components/skills/SkillVersionActions';
+import { SkillFilesPanel } from '../../components/skills/SkillFilesPanel';
 import { Button } from '../../components/Button';
 import { SkillContentPanel } from './SkillContentPanel';
 import { SkillVersionAuthor } from './SkillVersions';
@@ -88,6 +89,11 @@ export function SkillVersionPage({ skill, versionText, refreshKey, onChanged }: 
           <p className="skill-page-text">{version.description}</p>
         </section>
       )}
+      <SkillFilesPanel
+        skillId={skill.id}
+        version={answer.kind === 'ready' ? answer.version : version}
+        compareWith={skill.published_version && skill.published_version.version !== version.version ? skill.published_version : null}
+      />
       <SkillContentPanel answer={answer} onRetry={() => { void retry(); }} />
       {version.config && Object.keys(version.config).length > 0 && (
         <section className="skill-page-panel" aria-labelledby="skill-version-config">
@@ -98,6 +104,7 @@ export function SkillVersionPage({ skill, versionText, refreshKey, onChanged }: 
       <dl className="skill-page-meta">
         <div className="skill-page-meta-item"><dt className="skill-page-meta-label">Created</dt><dd className="skill-page-meta-value">{formatDateTime(version.created_at)}</dd></div>
         <div className="skill-page-meta-item"><dt className="skill-page-meta-label">SHA-256</dt><dd className="skill-page-meta-value">{version.content_sha256.slice(0, 12)}…</dd></div>
+        {version.bundle_sha256 && <div className="skill-page-meta-item"><dt className="skill-page-meta-label">Bundle SHA-256</dt><dd className="skill-page-meta-value">{version.bundle_sha256.slice(0, 12)}…</dd></div>}
         <div className="skill-page-meta-item"><dt className="skill-page-meta-label">Provenance</dt><dd className="skill-page-meta-value">{version.provenance}</dd></div>
         <div className="skill-page-meta-item"><dt className="skill-page-meta-label">Author</dt><dd className="skill-page-meta-value"><SkillVersionAuthor version={version} /></dd></div>
         <div className="skill-page-meta-item"><dt className="skill-page-meta-label">Owner</dt><dd className="skill-page-meta-value">{skillOwnerLabel(skill)}</dd></div>

@@ -4,11 +4,24 @@
 feed fan-out.
 
 Each control below edits literal anchors in a DISPOSABLE COPY of the tree, runs
-the live suite src/__tests__/groupOwnerHubLive.test.ts against a REAL
-disposable PostgreSQL through the production router, and requires that suite to
+the live suites src/__tests__/groupOwnerHubLive.test.ts and
+src/__tests__/pageBeforeHideCostLive.test.ts (the feed parity matrix and the
+row-by-row basis) against a REAL disposable PostgreSQL, and requires them to
 go red at EXACTLY the predeclared set of tests, for an assertion (not a compile
 error, a timeout or a crashed fixture). Every control reddens a different set,
 so no two controls can be satisfied by one assertion (G.2 drill 11).
+
+A rule enforced at more than one site is withdrawn EVERYWHERE it is enforced
+by one control (one edit per site), and each site is also withdrawn alone by
+its own control. Since card bb88d00b the feed's read rule is enforced twice:
+in the page query (`admittedPredicate`, what GET /events reads) and in the
+row-by-row rule (`basis: 'scanned'`, what the webhook delivery worker and the
+Connector wake loop read). Every anchor must match exactly once, so a site
+that moves or disappears fails the drill before any suite runs instead of
+leaving a control that withdraws nothing.
+
+Every control runs, whatever an earlier one did: the drill reports EVERY
+survivor and exits non-zero if there is any.
 
 The controls withdraw, one at a time, what the build promises:
   - the hub: the owner column decides `group` first, the owning Group listed
@@ -17,7 +30,8 @@ The controls withdraw, one at a time, what the build promises:
   - the owner fields: ownerKind and ownerDisplayName on the Project record and
     the Task account-owner read, the name joined server-side, and the OpenAPI;
   - the feed: a Group owner's transition event reaches its members through the
-    use-tier fragment, which a disabled Group fails;
+    use-tier fragment, which a disabled Group fails, in the page query and in
+    the row-by-row rule;
   - the owner-change socket hint: fanned out to the active members only, and
     still both owners;
   - the bell: My work counts Group ownership at the edit tier only;
@@ -44,7 +58,11 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = 'src/__tests__/groupOwnerHubLive.test.ts'
+# (suite, the describe block it runs, or None for every test). The cost suite runs
+# only its feed parity block: its other blocks seed 20,000 hidden events.
+SUITES = [('src/__tests__/groupOwnerHubLive.test.ts', None),
+          ('src/__tests__/pageBeforeHideCostLive.test.ts',
+           'the feed SQL rule admits exactly what the row-by-row rule admits')]
 HUB = 'backend/src/services/ApprovalHubService.ts'
 APPROVALS = 'backend/src/services/ApprovalService.ts'
 PROJECTS = 'backend/src/services/ProjectService.ts'
@@ -71,6 +89,13 @@ P_OPENAPI = ('the OpenAPI Project schema and the account-owner read require owne
              'and a Project answer has exactly the schema keys')
 F_MEMBERS = "a Group-owner transition event reaches the Group's members and managers, never a non-member"
 F_DISABLED = 'a disabled Group principal reaches nobody through its recorded ownership'
+# pageBeforeHideCostLive: the feed parity matrix (the page query against the
+# row-by-row rule) for the three callers who belong to the fixture's Groups,
+# and the row-by-row basis read directly.
+PARITY_MEMBERS = {f'{caller}: the SQL page and the row-by-row rule admit the same events'
+                  for caller in ('user session', 'group member session', 'user cli session (synthetic)')}
+R_MEMBERS = "the row-by-row rule admits a Group-owned transition to the Group's members, and not another Group's"
+R_DISABLED = "the row-by-row rule admits a disabled Group's recorded ownership to nobody, its members included"
 S_FANOUT = 'the owner-change socket hint fans out to the active members of the prior owning Group'
 S_INACTIVE = 'an inactive member of the prior owning Group is not told'
 S_PERSONS = 'a transfer between persons tells exactly the two owners'
@@ -85,6 +110,24 @@ K_OTHERS = ('drill 1 (skill rows): a non-member gets nothing of the draft, and a
             'never writes')
 REPOSITORY = 'backend/src/services/AuthorizationRepository.ts'
 SKILLS = 'backend/src/services/SkillManager.ts'
+
+# The feed's read rule is enforced at two sites (card bb88d00b): the page query
+# `admittedPredicate` (GET /events) and the row-by-row rule `admitRows`
+# (`basis: 'scanned'`: the webhook delivery worker and the Connector wake loop).
+FEED_PAGE_GROUP_ARM = (FEED, "                   WHERE owner_group.kind = 'group'\n",
+                       "                   WHERE FALSE AND owner_group.kind = 'group'\n")
+FEED_ROW_GROUP_ARM = (FEED, '      if (row.owner_principal_id && groupOwnerAllowed.has(String(row.owner_principal_id))) return true;\n', '')
+# The use-tier fragment replaced by bare membership (no Group or member status).
+FEED_PAGE_USE_TIER = (
+    FEED, "AND ${groupOwnerCondition({ owner: 'owner_group.id', account: meParam, tier: 'use' })})` : null,",
+    "AND (EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = owner_group.id "
+    "AND gm.account_principal_id = ${meParam}::uuid) "
+    "OR (FALSE AND ${groupOwnerCondition({ owner: 'owner_group.id', account: meParam, tier: 'use' })})))` : null,")
+FEED_ROW_USE_TIER = (
+    FEED, "          WHERE ${groupOwnerCondition({ owner: 'recorded.owner_id', account: '$2', tier: 'use' })}`,",
+    "          WHERE EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = recorded.owner_id "
+    "AND gm.account_principal_id = $2::uuid) "
+    "OR (FALSE AND ${groupOwnerCondition({ owner: 'recorded.owner_id', account: '$2', tier: 'use' })})`,")
 
 MY_WORK_ARM ="         OR ${groupOwnerCondition({ owner: MY_WORK_GROUP_OWNER, account: me, tier: 'edit' })}"
 
@@ -126,15 +169,26 @@ CONTROLS = [
     ('the OpenAPI Project schema does not require the owner fields', [
         (SPEC, "'ownerPrincipalId', 'ownerKind', 'ownerDisplayName', 'inboxPhaseId'", "'ownerPrincipalId', 'inboxPhaseId'")],
      {P_OPENAPI}),
-    ("the feed's Group-owner basis is dropped", [
-        (FEED, '      if (row.owner_principal_id && groupOwnerAllowed.has(String(row.owner_principal_id))) return true;\n', '')],
-     {F_MEMBERS}),
-    ("the feed's Group-owner basis skips the use-tier fragment", [
-        (FEED, "          WHERE ${groupOwnerCondition({ owner: 'recorded.owner_id', account: '$2', tier: 'use' })}`,",
-         "          WHERE EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = recorded.owner_id "
-         "AND gm.account_principal_id = $2::uuid) "
-         "OR (FALSE AND ${groupOwnerCondition({ owner: 'recorded.owner_id', account: '$2', tier: 'use' })})`,")],
-     {F_DISABLED}),
+    # The feed's Group-owner basis, at both sites, then at each site alone.
+    ("the feed's Group-owner basis is withdrawn everywhere it is enforced (page query and row-by-row rule)",
+     [FEED_PAGE_GROUP_ARM, FEED_ROW_GROUP_ARM],
+     {F_MEMBERS, R_MEMBERS}),
+    ("the feed's Group-owner basis is withdrawn from the page query alone",
+     [FEED_PAGE_GROUP_ARM],
+     {F_MEMBERS, *PARITY_MEMBERS}),
+    ("the feed's Group-owner basis is withdrawn from the row-by-row rule alone (webhook worker, wake loop)",
+     [FEED_ROW_GROUP_ARM],
+     {R_MEMBERS, *PARITY_MEMBERS}),
+    # Its use-tier fragment (an active Group, an active member), the same way.
+    ("the feed's Group-owner use-tier fragment is withdrawn everywhere it is enforced (page query and row-by-row rule)",
+     [FEED_PAGE_USE_TIER, FEED_ROW_USE_TIER],
+     {F_DISABLED, R_DISABLED}),
+    ("the feed's Group-owner use-tier fragment is withdrawn from the page query alone",
+     [FEED_PAGE_USE_TIER],
+     {F_DISABLED, *PARITY_MEMBERS}),
+    ("the feed's Group-owner use-tier fragment is withdrawn from the row-by-row rule alone (webhook worker, wake loop)",
+     [FEED_ROW_USE_TIER],
+     {R_DISABLED, *PARITY_MEMBERS}),
     ('the owner-change hint is not fanned out', [
         (TRANSFER, '      recipients = await ownerChangeRecipients(pool, [priorOwnerId, newOwnerId]);',
          '      void ownerChangeRecipients;')],
@@ -204,23 +258,30 @@ def require_disposable_database():
 
 
 def run_suite(copy, out, label):
-    report = out / f'{label}.json'
-    command = ['node', 'node_modules/jest/bin/jest.js', '--runInBand', '--testPathIgnorePatterns=/node_modules/',
-               '--runTestsByPath', SUITE, '--json', f'--outputFile={report}']
-    with (out / f'{label}.log').open('w') as log:
-        code = subprocess.run(command, cwd=copy / 'backend', stdout=log, stderr=subprocess.STDOUT, timeout=900).returncode
-    result = json.loads(report.read_text()) if report.exists() else {}
-    tests = [a for f in result.get('testResults', []) for a in f.get('assertionResults', [])]
-    suite_messages = ' '.join(str(f.get('message', '')) for f in result.get('testResults', []))
-    return code, tests, re.sub(r'\x1b\[[0-9;]*m', '', suite_messages)
+    """Run every suite (one jest process each, in SUITES order); return the worst exit code, the tests that ran
+    (a block left out by its filter reports its tests as pending: they are not part of the run) and the suite
+    messages."""
+    codes, tests, suite_messages = [], [], []
+    for index, (suite, block) in enumerate(SUITES):
+        report = out / f'{label}.{index}.json'
+        command = ['node', 'node_modules/jest/bin/jest.js', '--runInBand', '--testPathIgnorePatterns=/node_modules/',
+                   '--runTestsByPath', suite, '--json', f'--outputFile={report}']
+        if block:
+            command += ['--testNamePattern', '^' + re.escape(block) + ' ']
+        with (out / f'{label}.{index}.log').open('w') as log:
+            codes.append(subprocess.run(command, cwd=copy / 'backend', stdout=log, stderr=subprocess.STDOUT,
+                                        timeout=900).returncode)
+        result = json.loads(report.read_text()) if report.exists() else {}
+        tests += [a for f in result.get('testResults', []) for a in f.get('assertionResults', [])
+                  if a.get('status') != 'pending']
+        suite_messages += [str(f.get('message', '')) for f in result.get('testResults', [])]
+    return max(codes), tests, re.sub(r'\x1b\[[0-9;]*m', '', ' '.join(suite_messages))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--describe', action='store_true')
-    parser.add_argument('--discover', action='store_true',
-                        help='report what each control reddens and continue (for writing the must-fail sets)')
     args = parser.parse_args()
 
     for _, edits, _ in CONTROLS:
@@ -230,6 +291,10 @@ def main():
     sets = [frozenset(c[2]) for c in CONTROLS]
     if len(set(sets)) != len(sets) or any(not s for s in sets):
         raise SystemExit('every control must declare a non-empty must-fail set that no other control shares')
+    for name, edits, _ in CONTROLS:
+        sites = [(path, anchor) for path, anchor, _ in edits]
+        if len(set(sites)) != len(sites):
+            raise SystemExit(f'a control names one site twice: {name}')
     if args.describe:
         print(json.dumps([{'control': c[0], 'files': sorted({e[0] for e in c[1]}), 'mustFail': sorted(c[2])}
                           for c in CONTROLS], indent=2))
@@ -278,8 +343,9 @@ def main():
                              'failed': sorted(failed), 'red': semantic})
             (out / 'receipts.json').write_text(json.dumps(receipts, indent=2))
             print(f"{'RED ' if semantic else 'MISS'} {name} -> {sorted(failed)}", flush=True)
-            if not semantic and not args.discover:
-                raise SystemExit(f'control did not fail at its declared assertions: {name}')
+            if not semantic:
+                for title in sorted(failed ^ set(must_fail)):
+                    print(f"   {'undeclared' if title in failed else 'missing'}: {title}", flush=True)
     finally:
         shutil.rmtree(copy, ignore_errors=True)
         after = fingerprints(ROOT)
@@ -288,6 +354,10 @@ def main():
         }, indent=2))
     if before != fingerprints(ROOT):
         raise SystemExit('the source tree changed during the drill')
+    survivors = [r['control'] for r in receipts if not r['red']]
+    if survivors:
+        raise SystemExit(f'{len(survivors)} of {len(receipts)} controls did not fail at their declared assertions: '
+                         + '; '.join(survivors))
     print(f'all {len(receipts)} controls red at their declared assertions; source unchanged')
 
 

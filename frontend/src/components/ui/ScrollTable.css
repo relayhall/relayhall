@@ -1,0 +1,326 @@
+/* E1185, owner ruling E1196: THE shared table wrapper (ScrollTable.tsx) and its
+   full-screen dialog (TableExpandDialog). Markdown tables get the same frame as
+   HTML (utils/markdownTables.ts). Wide tables scroll sideways inside their own
+   frame instead of squeezing columns; cells keep a readable width. */
+
+.scroll-table {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  margin-block: var(--space-3);
+}
+
+.scroll-table-toolbar {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.scroll-table-expand {
+  min-block-size: var(--control-compact);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.scroll-table-expand:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.scroll-table-expand:focus-visible,
+.scroll-table-viewport:focus-visible,
+.table-expand-dialog-close:focus-visible,
+.table-expand-dialog-body:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.scroll-table-viewport {
+  /* E1499: keep internal sticky header/column z-indexes inside this viewport
+     so sticky columns (such as Product) never layer above page/section headers. */
+  position: relative;
+  z-index: 0;
+  isolation: isolate;
+  max-inline-size: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+
+/* A data table names its own class (telemetry, admin, approvals, knowledge
+   and the rest) and keeps its page's look: the frame only scrolls it and
+   offers the full-screen view (E1196). */
+.scroll-table .scroll-table-viewport table[class],
+.table-expand-dialog .table-expand-dialog-body table[class] {
+  margin: 0;
+}
+
+/* A Markdown table (no class of its own), in the inline frame and in the
+   full-screen dialog. The double class keeps these ahead of each page's older
+   `<page> table` rules. */
+.scroll-table .scroll-table-viewport > table:not([class]),
+.table-expand-dialog .table-expand-dialog-body > table:not([class]) {
+  inline-size: max-content;
+  min-inline-size: 100%;
+  max-inline-size: none;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+}
+
+.scroll-table .scroll-table-viewport > table:not([class]) th,
+.scroll-table .scroll-table-viewport > table:not([class]) td,
+.table-expand-dialog .table-expand-dialog-body > table:not([class]) th,
+.table-expand-dialog .table-expand-dialog-body > table:not([class]) td {
+  min-inline-size: 8ch;
+  max-inline-size: 48ch;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.scroll-table .scroll-table-viewport > table:not([class]) th,
+.table-expand-dialog .table-expand-dialog-body > table:not([class]) th {
+  background: var(--bg-elevated);
+  font-weight: var(--font-semibold);
+}
+
+.scroll-table .scroll-table-viewport > table:not([class]) tbody tr:nth-child(even) td,
+.table-expand-dialog .table-expand-dialog-body > table:not([class]) tbody tr:nth-child(even) td {
+  background: var(--bg-surface-hover);
+}
+
+.table-expand-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  /* V-10 B1: opened from inside windows (the Charter version window is 1000): the sheet layer. */
+  z-index: var(--z-sheet);
+  display: flex;
+  padding: var(--space-4);
+  background: var(--scrim);
+}
+
+.table-expand-dialog {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-3);
+  color: var(--text-primary);
+}
+
+.table-expand-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-block-end: 1px solid var(--border-default);
+}
+
+.table-expand-dialog-title {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: var(--font-semibold);
+}
+
+.table-expand-dialog-close {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-block-size: var(--control-compact);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.table-expand-dialog-close:hover {
+  background: var(--bg-surface-hover);
+}
+
+/* No block-start padding: the visible top edge of the scroller is where a
+   sticky header row pins (card 3e6f46b8). The scroll padding keeps a focused
+   cell clear of the pinned header and pinned columns (Verifier C2); ScrollTable
+   writes the measured sizes on the scroller, a Markdown copy uses the default. */
+/* The pinned geometry of a sticky table, as ScrollTable measures it and
+   writes it on the scroller of the moment (inline style, which wins over these
+   defaults). A table that does not opt in keeps the defaults: a header row of
+   about 3rem (a Markdown copy in the dialog), nothing pinned sideways. */
+.scroll-table-viewport,
+.table-expand-dialog-body {
+  --scroll-table-head: 3rem;
+  --scroll-table-pinned: 0px;
+  --scroll-table-sticky-1: 0px;
+}
+
+.table-expand-dialog-body {
+  flex: 1;
+  min-block-size: 0;
+  overflow: auto;
+  padding: var(--space-0) var(--space-4) var(--space-4);
+  scroll-padding-block-start: var(--scroll-table-head);
+  scroll-padding-inline-start: var(--scroll-table-pinned);
+}
+
+/* EVERY table in the full-screen view keeps its header row in view while the
+   body scrolls (React and Markdown; card 3e6f46b8). Opaque, so rows never show
+   through; the rule under it is a shadow, because a collapsed border stays
+   behind when its cell sticks. Only the table's own header (child combinators):
+   a table nested in a cell keeps its header in place. Nothing changes inline. */
+.table-expand-dialog-body > table > thead > tr > th,
+.table-expand-dialog-body > div > table > thead > tr > th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: var(--bg-elevated);
+  box-shadow: inset 0 -1px var(--border-default);
+}
+
+/* E1494 (3e6f46b8): nested session timeline tables inside an expanded ScrollTable
+   row pin their own header over the outer table header while scrolled within them
+   and release cleanly outside. */
+.table-expand-dialog-body table table > thead > tr > th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 4;
+  box-sizing: border-box;
+  height: var(--scroll-table-head);
+  background: var(--bg-elevated);
+  box-shadow: inset 0 -1px var(--border-default);
+}
+
+/* ── opt-in: pinned leading columns (stickyColumns) ───────────────────── */
+
+/* The scroller of a sticky table is a size container: under 600 px only the
+   first column stays pinned. */
+.scroll-table-viewport:has(> [data-sticky-columns]),
+.table-expand-dialog-body:has(> [data-sticky-columns]) {
+  container: scroll-table-scroller / inline-size;
+  scroll-padding-inline-start: var(--scroll-table-pinned);
+}
+
+/* A pinned column sticks to the scroller's content edge: no side padding, so
+   no strip of scrolled cells shows beside it. */
+.table-expand-dialog-body:has(> [data-sticky-columns]) {
+  padding-inline: var(--space-0);
+}
+
+/* Separate borders: a collapsed border would not move with a pinned cell. */
+[data-sticky-columns] > table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+[data-sticky-columns] > table > * > tr > :first-child:not([colspan]),
+[data-sticky-columns='2'] > table > * > tr > :nth-child(2):not([colspan]) {
+  position: sticky;
+  z-index: 1;
+  background: var(--bg-surface);
+}
+
+[data-sticky-columns] > table > * > tr > :first-child:not([colspan]) {
+  inset-inline-start: 0;
+}
+
+[data-sticky-columns='2'] > table > * > tr > :nth-child(2):not([colspan]) {
+  inset-inline-start: var(--scroll-table-sticky-1);
+}
+
+/* The pinned header cells sit over both the header row and the pinned body. */
+[data-sticky-columns] > table > thead > tr > :first-child:not([colspan]),
+[data-sticky-columns='2'] > table > thead > tr > :nth-child(2):not([colspan]) {
+  z-index: 3;
+  background: var(--bg-elevated);
+}
+
+/* While scrolled sideways, the last pinned column draws its edge. */
+[data-sticky-columns='1'][data-scrolled-x] > table > * > tr > :first-child:not([colspan]),
+[data-sticky-columns='2'][data-scrolled-x] > table > * > tr > :nth-child(2):not([colspan]) {
+  box-shadow: inset -1px 0 var(--border-strong);
+}
+
+[data-sticky-columns='1'][data-scrolled-x] > table > thead > tr > :first-child:not([colspan]),
+[data-sticky-columns='2'][data-scrolled-x] > table > thead > tr > :nth-child(2):not([colspan]) {
+  box-shadow: inset -1px 0 var(--border-strong), inset 0 -1px var(--border-default);
+}
+
+@container scroll-table-scroller (max-width: 599px) {
+  [data-sticky-columns='2'] > table > * > tr > :nth-child(2):not([colspan]) {
+    position: static;
+    box-shadow: none;
+  }
+
+  [data-sticky-columns='2'] > table > thead > tr > :nth-child(2):not([colspan]) {
+    position: sticky;
+    inset-inline-start: auto;
+    z-index: 2;
+    box-shadow: inset 0 -1px var(--border-default);
+  }
+
+  [data-sticky-columns='2'][data-scrolled-x] > table > * > tr > :first-child:not([colspan]) {
+    box-shadow: inset -1px 0 var(--border-strong);
+  }
+}
+
+/* ── opt-in: a height-bounded inline frame (bounded) ──────────────────── */
+
+.scroll-table[data-bounded] {
+  container: scroll-table-frame / inline-size;
+}
+
+@container scroll-table-frame (min-width: 768px) {
+  .scroll-table-viewport {
+    max-block-size: min(70dvh, 48rem);
+    overflow: auto;
+    scroll-padding-block-start: var(--scroll-table-head);
+  }
+
+  .scroll-table-viewport > div > table > thead > tr > th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: var(--bg-elevated);
+    box-shadow: inset 0 -1px var(--border-default);
+  }
+
+  .scroll-table-viewport table table > thead > tr > th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 4;
+    box-sizing: border-box;
+    height: var(--scroll-table-head);
+    background: var(--bg-elevated);
+    box-shadow: inset 0 -1px var(--border-default);
+  }
+}
+
+@media (max-width: 640px) {
+  .table-expand-dialog-backdrop {
+    padding: 0;
+  }
+
+  .table-expand-dialog {
+    border-radius: 0;
+  }
+}

@@ -79,6 +79,12 @@ assignment surface; ordinary Task create/update rejects these identifiers.
 The caller must be the Task's Shepherd or an administrator. The Verifier must
 differ from the Assignee, and assigning a Service Principal as Shepherd also
 requires `services:invoke` (or `root`).
+`GET /tasks/{id}` carries `roleEditAccess` `{shepherd, verifier}`, each
+`{allowed, reason}`: whether this caller may change the Shepherd (which also
+answers whether it may clear the Verifier) or set the Verifier on that route.
+It is asked of the same checks the route applies, so the dashboard enables the
+Shepherd and Verifier pickers only when the server would accept the change. It
+is a display hint, not a grant: the write repeats every check.
 
 The execution assignment follows the same rule. `executionServiceId` and
 `executionDescriptorVersion` are fields a Task read reports (the Connector the
@@ -99,7 +105,7 @@ these: see [Task create and edit fields](#task-create-and-edit-fields).
 
 - `GET /principals` — identity anchor rows (id, kind, handle, role, …; metadata never exposed). `503` until migrations 062/063 apply. **Group principals are left out** (AZ-A12): pass `?kind=group` to list them. `?kind=` takes `human`, `agent`, `service` or `group`; any other value is `400 INVALID_PRINCIPAL_KIND`. `includeHidden=true` never adds Groups.
   **Paging is additive.** Without `limit`, `offset` or `cursor` the answer is the unbounded list it always was. With any of them it is ONE page, ordered by kind then handle, in the envelope `GET /grants` uses for a page: `pagination: { limit, offset, sort, returned, total, hasMore, nextCursor }`. `limit` is 1 to 200 (default 50); pass `offset`, or the previous page's `nextCursor` as `cursor` (not both). The page and `total` are read under the same filter as the unpaged list, so `total` counts only principals this caller may list (hidden compatibility rows only with `includeHidden` and management authority; Groups only with `kind=group`). A malformed value or a cursor the list did not issue is `400 INVALID_QUERY_VALUE`.
-- `GET /principals/me` — the caller's resolved principal + scopes; `404` until a principal resolves for the identity (expected for legacy JWTs pre-migration).
+- `GET /principals/me` — the caller's resolved principal, `scopes`, `delegableScopes`, `settingsSurfaces`, and `pluginAdministrator` (`boolean`, matching `GET /plugin-admin` standing); `404` until a principal resolves for the identity (expected for legacy JWTs pre-migration).
 - `GET /tasks?owner=<handle>|mine=true|unassigned=true` — `owner` and `unassigned` filter on the Assignee (`tasks.owner_principal_id`; the identifiers keep their historical names). `mine=true` is My work (owner ruling E826): the Tasks where the caller's principal or any principal under it — an Account's Connectors and their Agents, at any depth; a Connector's own Agents — is the Assignee (or claimant), account owner, creator, Shepherd or Verifier, or whose Group owner the caller holds as owner or manager. It is the rule of the Timeline's `scope=mine`, read in one server-side statement, and the same `mine=true` narrows `GET /tasks/board`, `/tasks/ids`, `/tasks/aggregates` and `/tasks/graph` (so a Map Phase or Project shows when it holds such a Task). A Connector or Agent caller reads its own subtree, never its parent Account's. The filter only narrows Tasks the caller may already read. `mine=true` returns `[]` when the caller has no principal; all three answer `503` pre-migration.
 - `POST /tasks/{id}/claim` / `POST /tasks/{id}/release` — Assignee-set writes. Claim is idempotent for the current Assignee, `409` when another principal is already the Assignee; release requires being the Assignee (orchestrator role may force). A claim's `200` carries `claim.outcome` (`claimed`, or `already_assignee` for the accepted retry); every refusal carries `details.reason` in the vocabulary of the Task's `lifecycleAccess.claim.reason` (`409 TASK_ALREADY_ASSIGNED` when another principal holds it) and writes a Refused `task.claim` audit row. See [who the claimant is](TASK-REPORT-WORKFLOW.md#who-the-claimant-is).
 - `POST /principals` `{handle, kind, displayName?, purpose?}` — create an **Account**: a parentless human or service principal (A17.1). `kind=group` is refused like any other kind outside `human`/`service`/`agent`, and a handle starting `group:` is refused by name (`400`, "The group: prefix is reserved for Group principals"): Group principals are created only with their Group. `purpose` is **required** for service Accounts (`422 PURPOSE_REQUIRED`); `kind=agent` is refused (`422 AGENT_MINT_ONLY` — Agent identities arrive only through the delegation machinery). Reserved seed handles and anything starting `agent:` are refused (a hand-made `agent:` handle would collide with a spawn principal and capture that task's attribution).
@@ -286,7 +292,10 @@ the action log and do not count.
 `GET /tasks/:id/sessions?includeFinished=&limit=&offset=` (telemetry design
 v3) answer which agent SESSIONS are on each Task: counts of active, idle, stale
 and finished linked sessions, a state, `needsAttention`, recent sessions and
-totals. The same frame as above (`tasks:read`, unreadable ids omitted or a
+totals. Each session carries `agentRole`, the Task role its Agent was minted
+for (`implementer`, `verifier` or `shepherd`: a Shepherd run says `shepherd`;
+TRM Shepherd execution delta v2 section 6), null for a Connector's own session
+or on a read without `services:read`. The same frame as above (`tasks:read`, unreadable ids omitted or a
 404, `400 INVALID_ACTIVITY_IDS` / `INVALID_TASK_SESSIONS_QUERY`, no-store,
 `503 TASK_SESSION_ACTIVITY_UNAVAILABLE`), and stricter on Accounts: only
 sessions written under the caller's own Account are counted at all (root reads
@@ -750,13 +759,43 @@ enforcing per-object page read scopes (`OBJECT_PAGE_READ_SCOPE`) plus
 for every root-only view, and non-navigable label-only compartment subjects for
 Project `owner` login sessions:
 
-- **`GET /access-map/neighbours`** (`node=<kind>:<id>`, optional `edges`, `cursor`,
-  `limit` `1..24`, `activeOnly=true`): bounded 1-hop active-only expansion.
-  Never invokes `verdict()`; `board-wide` `class:authenticated` edges run one
-  batched `'read'`-only SQL check per distinct object type. Cursor pagination is
-  counted strictly after concealment filtering (`nextCursor` reveals zero hidden
-  counts). `directory-group-ref` mirrors `GET /directory-group-references`;
-  `identity-provider` requires a `root` login session.
+- **`GET /access-map/categories`** (`node=<kind>:<id>`): SQL-admitted per-category
+  admitted counts (`LIMIT 10001` -> `10,000+` when `truncatedCount: true`), omitting
+  any object category whose `OBJECT_PAGE_READ_SCOPE` the viewer lacks (R2).
+  Also emits additive `branches[]` (`{ key, direction: 'in' | 'out', edgeKind, targetKind, label, description, count, truncatedCount, accessSemantic: 'access' | 'context' }`),
+  splitting multi-relationship and multi-target branches cleanly (omitting `0`-count
+  branches) and marking exploration-only links as `context` vs authority links as `access`.
+  Parity faults and timeouts fail uniformly with `504 ACCESS_MAP_TIMEOUT`.
+- **`GET /access-map/neighbours`** (`node=<kind>:<id>`, optional `edges`, `direction`
+  `in|out`, `targetKind`, `cursor`,
+  `limit` `1..24` mixed or `1..100` for one category in `edges`, `activeOnly=true`):
+  bounded 1-hop active-only expansion. Optional `direction` (`edge.to === node` for `in`,
+  `edge.from === node` for `out`) and `targetKind` (`MapNodeKind`) filter edges before
+  cursor/limit paging. Object categories admit inside the SQL
+  query via `sqlCondition` (`listScope`) and confirm every returned row (up to
+  101, including look-ahead) via `authorizePoint`; a parity disagreement fails
+  the whole answer with uniform `504 ACCESS_MAP_TIMEOUT` and raises an operator
+  alert (no partial page, cursor, or count). Never invokes `verdict()`; `board-wide`
+  `class:authenticated` edges run one batched `'read'`-only SQL check per distinct
+  object type. Cursor pagination is counted strictly after concealment (`nextCursor`
+  reveals zero hidden counts). All budgets are all-or-nothing (`504 ACCESS_MAP_TIMEOUT`,
+  never soft-budget partial pages; R4). A database statement timeout also answers
+  `504 ACCESS_MAP_TIMEOUT` on all routes; a timeout is never a refusal.
+  `503 ACCESS_MAP_FAILED` stays the fail-closed evaluation error.
+  - **Connected people (`E1264`):** for non-root viewers, person (`account`),
+    Connector, and Agent nodes are admitted only when active, non-hidden, and
+    connected to the viewer (self/own chain, shared active Group co-members or
+    stewards, or named as Assignee/Shepherd/Verifier/account owner on a readable
+    Task, owner on a readable Project, or non-erased author on a readable Report).
+    Non-connected nodes return the uniform `404 ACCESS_MAP_NODE_NOT_FOUND`;
+    `GET /principals` is not narrowed.
+  - **Per-viewer cache & ETag (`E1268`):** `/access-map/*` responses carry a strong `ETag` hashed solely from the admitted payload (`If-None-Match` returns `304 Not Modified`); server-side per-viewer LRU entries (5-minute TTL, invalidated by internal authority epoch triggers) re-confirm every cached row before return.
+  - **Own-Group edges (`E1271`) & tool-area audience (`E1272`):** a non-delegated
+    live Group member sees her Group's `holds-grant`, `object-role`, and
+    `profile-assignee` edges towards objects she can read (or type-wide grants
+    whose read scope she holds); restricted `group <-> tool-area` audience edges
+    are drawn only for the Group's live members, stewards/editors, and `root`
+    login sessions (never for bearers).
   - **`knowledge-writer` / `knowledge-attached` rule precedence:** (1) `root`
     login session sees full compartments and writer provenance; (2) Project `owner`
     login session (`services:read`) sees owned-Project compartments with
@@ -764,14 +803,76 @@ Project `owner` login sessions:
     members / live stewards see `group_knowledge_writers` without provenance;
     (3) non-root `admin`/`operator` without Project ownership or Group
     membership/stewardship and unpermitted bearers are concealed.
+- **`GET /access-map/search`** (`q` of 2 to 100 characters, optional `kinds`,
+  `limit` `1..24`): seed search by friendly name across the non-principal node
+  kinds (Accounts, Connectors and Agents come from `GET /principals`). Every
+  candidate passes the same admission as `neighbours`, so a name the caller
+  cannot read is never returned; `truncated` says the list was cut.
 - **`GET /access-map/why`** (`principal=<uuid>`, `object=<type>:<uuid>`, optional
   `action`): live evaluator explanation via `sqlCondition(..., { includeSources: true })`,
   with `nominatedBy[]` clipped strictly through `visibleNominatingEdges` (`why <= map`).
+  For a non-root viewer, a basis that rests on a Grant, an object role, a Profile
+  assignment, a Group-owned Project or a bound Task is listed for an action only
+  beside a nominating edge the viewer may see that backs that basis for that action
+  (the row's own Grant verb, role or Profile verbs); otherwise it is dropped. The
+  same holds for `role-grant`, backed by the principal's role-linked Grant (its own
+  verb) only when the viewer may read the role Task and the Grant; for
+  `project-report-read`, backed by the Report's Project only when that Project is
+  admitted to the viewer and the principal's read of it survives this same rule,
+  decided as the evaluator decides this basis (owner, Grants, Profiles and roles on
+  the Project; never its visibility label); and for `task-evidence-reader`, backed
+  only by a Task linked to the Report that the viewer may read and that makes the
+  principal an evidence reader. A `task-evidence-reader` basis is listed with no
+  nominating edge, so that Task's id never appears. A Grant a Task role created
+  counts only as `role-grant`, never as `grant`. A
+  Connector's or Agent's own Grants and Profile assignments back nothing (its
+  Account's rows decide), `delegation-chain` is listed only beside a surviving
+  Account-side basis, and an action left with no basis is not listed. Adding such a
+  row that the viewer may not see does not change the answer, with these
+  exceptions:
+  - On a private object, a route the viewer cannot see may be what lets the
+    viewer read the object at all: without it the call answers `404`, with it
+    `200` with empty `verdicts`.
+  - For a Connector or Agent principal, bases that come from its Account's rows
+    are not shown to a non-root viewer.
+  Bases read off the principal or object itself (for example `owner`,
+  `visibility`, Task roles) are not clipped. A `root` login session sees every basis.
+- **`GET /access-map/path`** (`from=<kind>:<id>`, `to=<kind>:<id>`, optional
+  `mode=access|relation` defaulting to `relation`, optional `action`, optional
+  `limit` `1..5` defaulting to `3`): complete-or-nothing bounded shortest paths
+  between two admitted Permission Map elements. All bounds (`depth <= 6`,
+  `<= 500` admitted neighbours per expanded node, `<= 500` admitted node
+  expansions) apply strictly after admission. Each path also includes additive
+  `hops[]` (`{ edgeId, fromNodeId, toNodeId, edgeKind, accessSemantic, label, description }`)
+  distinguishing qualifying `access` steps from exploration-only `context` steps.
+  When no complete admitted chain
+  connects `from` to `to`, returns `{ paths: [], message: "No connection you can see" }`
+  with zero partial paths and no basis words (`E1322` basis hints stay on
+  `/access-map/why`). In `access` mode, principal endpoints fail closed with the
+  concealed `404 ACCESS_MAP_NODE_NOT_FOUND` unless `mayDiscloseMapAuthority` holds,
+  and `(principal, object)` queries confirm the live `verdict()` for `action` (or
+  any permitted action).
+- **`GET /access-map/requirements`** (`principal=<uuid|you|kind:id>`,
+  `object=<type>:<uuid>|tool-area:<area>`, optional `action`): evaluates concrete
+  requirements for `principal` to perform `action` on `object` (direct grant /
+  inherited Project grant, eligible Groups strictly filtered under V-121 B2 with
+  bearers receiving `[]`, and Account role ceiling upgrades), with impact counts
+  strictly over caller-admitted rows and standing labels without naming hidden
+  owners; non-disclosable principals receive a generic standard-account answer
+  with `alreadyHolds: null`.
 - **`GET /access-map/simulate`** (`groupId=<uuid>`, optional `tier=use|edit`,
   `candidateId`, `object`, `cursor`, `limit` `1..24`): `root` login session only
   (`403 LOGIN_SESSION_REQUIRED` / `ROOT_SESSION_REQUIRED`), evaluated inside
   `BEGIN TRANSACTION READ ONLY` with `pg_try_advisory_xact_lock` atomic
   1-concurrent-run-per-caller cap (`429 ACCESS_MAP_SIMULATE_CONCURRENT_LIMIT`).
+- **`GET /access-map/simulate/summary`** (`changeKind=membership|objectRole|grant|toolAudience|phaseRole`,
+  target params such as `groupId`/`tier`, `object`/`role`, `phaseId`, `resourceType`/`resourceId`/`verb`,
+  or `area`, plus optional `candidateId`): checks caller's own seed gate on every named element first
+  (`404 ACCESS_MAP_NODE_NOT_FOUND`), then runs the matching write decider check-only. Returns per-type counts
+  clipped to simulator visibility inside `BEGIN TRANSACTION READ ONLY`. Non-root simulators and `rh_`
+  bearers receive `"what this change gives"` only; bearers receive numbers only (`never Apply`).
+- **`GET /access-map/simulate/items`** (same change params plus required `type`, optional `cursor`, `limit` `1..100`):
+  login session only (`403 LOGIN_SESSION_REQUIRED` for bearers per E1300), keyset-paged strictly after hiding.
 
 Refusals: `400 INVALID_EXPLORER_TYPE`, `INVALID_EXPLORER_OBJECT_ID`,
 `INVALID_EXPLORER_QUERY` (`objectType` and `objectId` come together),
@@ -1233,11 +1334,14 @@ these routes is refused `403 AGENT_PLANE_ONLY`.
 
 | Route | What it does |
 |---|---|
-| `POST /delegation/access-requests` | File a request. `202 { approval }`. |
+| `POST /delegation/access-requests` | File a request. `202 { approval }`. Takes no `Idempotency-Key` (a `change` deduplicates pending targets with `409 CHANGE_PENDING`; `grant`, `credential`, and `authority-edit` list and withdraw duplicates via `GET` + `/withdraw`). |
 | `GET /delegation/access-requests` | List your own requests (`?status=`, `?kind=`). Without `kind`, every kind but `agent-mint`; `kind=agent-mint` lists your own mint requests with their task and scopes. |
 | `GET /delegation/access-requests/{approvalId}` | Read one of your own requests. |
 | `POST /delegation/access-requests/{approvalId}/withdraw` | Lapse your own pending request (`WITHDRAWN`). |
 | `POST /delegation/access-requests/{approvalId}/collect` | Collect an approved credential request: `201` with the new key, once. A grant request answers `409 NOT_COLLECTABLE`. |
+| `POST /delegation/access-requests/preview-bulk` | Dry-run bulk change preview (`200 { ...summary, previewHash }`). |
+| `POST /delegation/access-requests/bulk` | File one bulk change request (`202 { approval }`). Takes no `Idempotency-Key` (guards snapshot drift with `expectedPreviewHash`). |
+| `GET /delegation/access-requests/{approvalId}/bulk-items` | Page readable items of your own bulk request (`?cursor=`, `?limit=`, `?filter=`). |
 
 Every filing carries `kind`, a `reason`, `relatedTaskId` and/or
 `relatedPhaseId`, and an optional `requestedExpiresAt`:
@@ -1699,14 +1803,18 @@ source named (the registry is never enumerated). The dry run is not wrapped in
 a `READ ONLY` transaction: its validators read through the shared pool, not
 one client.
 
-**Who decides** is one ordered predicate, run on the locked row before
-anything is applied (every refusal leaves the step-up unspent):
+**Who decides** is one ordered predicate, run before anything is applied
+(every refusal leaves the step-up unspent):
 
 1. a login session (a bearer is `SESSION_ONLY`; a target whose executor needs
    a stored session refuses the break-glass session `DECIDER_SESSION_KIND`);
 2. the decider is an active, non-legacy Account acting as itself, for EVERY
    kind (`403 DECIDER_NO_LONGER_ADMITTED`);
-3. self-approval is refused (`SELF_DECISION_REFUSED`, `cases` (a)-(d): the
+3. for `knowledge.source_register` (with a bundle, not `change: {}`) and
+   `knowledge.source_certificate` approvals, `fingerprintConfirmation`
+   `{mode, value}` is verified against the stored fingerprint before standing
+   is judged (and refused `422 UNKNOWN_FIELD` if sent on deny or any other item);
+4. self-approval is refused (`SELF_DECISION_REFUSED`, `cases` (a)-(d): the
    requester's Account, the grantee or a member or steward of a Group grantee,
    the target principal's Account, an Account the approved change names; over
    the decider's whole subtree), except for a root or administrator session on
@@ -1716,15 +1824,15 @@ anything is applied (every refusal leaves the step-up unspent):
    decider and the break-glass session keep every case. The standing arm, the
    decider's ceiling and the executor's own refusals still apply (an
    administrator never changes her own role: `SELF_ROLE_CHANGE_REFUSED`);
-4. the first standing that admits, recorded as `deciderStanding`: `root`;
-   `administrator` (not for `grant.edit` and `grant.revoke`, which a root
-   session alone decides); the owner tier — `owner` when every object's stored
-   owner value names the decider, `group-owner` when it names a Group in which
-   the decider holds a live owner row, `group-manager` for `grant.rows` alone
-   through a live manager row; else `403 APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR`
-   with the reason;
-5. the approved change lies within the decider's own authority;
-6. ONE step-up; the executor re-checks that the consumed token is this
+5. under the locked row, the first standing that admits is recorded as
+   `deciderStanding`: `root`; `administrator` (not for `grant.edit` and
+   `grant.revoke`, which a root session alone decides); the owner tier —
+   `owner` when every object's stored owner value names the decider,
+   `group-owner` when it names a Group in which the decider holds a live owner
+   row, `group-manager` for `grant.rows` alone through a live manager row; else
+   `403 APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR` with the reason;
+6. the approved change lies within the decider's own authority;
+7. ONE step-up; the executor re-checks that the consumed token is this
    decider's `approval.decide` for this approval before it applies anything
    (`STEP_UP_REQUIRED` otherwise).
 
@@ -2188,7 +2296,14 @@ classified, so a new column never becomes a request field by default.
 `definitionOfDone`, `constraints`, `notes` and `dueAt`, and `archiveReason`
 on a `PATCH` that archives. Each keeps its own rules: the lifecycle gates on
 `status`; `services:invoke` and descriptor validation on `executionProfile`;
-the Warrant and grant-expiry rules beside it; and the notes and due-date
+the Warrant and grant-expiry rules beside it; parent integrity on `parentId`
+(a full Task UUID or `null` — malformed values answer `400 INVALID_PARENT_ID`,
+self-parent and ancestor cycles answer `400 SELF_PARENT` / `CIRCULAR_PARENT`,
+non-null parents require `read` authority on an existing parent Task decided in
+the same transaction with missing and unreadable parents both answering `404`
+`PARENT_TASK_NOT_FOUND`, deleting a parent clears child `parent_id`, and per
+owner ruling E669 MCP `relayhall_task_create`/`update` and CLI `create`/`update`
+do not write `parentId`); and the notes and due-date
 validators. `executionMode` is retired and still answers `400 FIELD_RETIRED`.
 The six Task fields retired by migration 151 (`completedBy`, `activeAgent`,
 `acpSessionKey`, `sessionRefs`, `lastChecked`, `autoCreated`, and their
@@ -2283,8 +2398,9 @@ credential-scoped, replay `return`).
   append), and Subtasks at or after it move down one; `status` defaults to
   `empty` and takes the six Subtask states. A state other than `empty` meets
   the rule the status verb applies from `empty`: an implementation caller may
-  start a Subtask `in-progress`, `review` or `stuck`; `completed` needs actual
-  account-owner or appointed Main authority (a Verifier is refused
+  start a Subtask `in-progress`, `review` or `stuck`; `completed` needs the
+  human Account Owner on a login session (an appointed Main Connector, any other
+  Connector and any Agent are refused `403 TASK_COMPLETION_FORBIDDEN`; a Verifier is refused
   `409 SUBTASK_COMPLETE_FROM_REVIEW`: completion is a verdict from review). A
   completed Task refuses an unfinished Subtask (`409 TASK_REOPEN_REQUIRED`).
   Answers `201 {success, task, subtaskId, position, subtask}`; the new
@@ -2794,7 +2910,10 @@ is unchanged.
   exists, else null) and `confirmedByLabel` (who confirmed the fingerprint at
   registration, by display name). `credentialReference` is the NAME of the channel
   credential and `credentialResolves` says whether that name resolves in the
-  core's environment; no secret value is ever in the body.
+  core's environment; no secret value is ever in the body. Document-capable sources also carry `documents.digestion` (ATT-B5: `ocr`, `ocrLanguages`, `embeddings`, `embeddingsExternal`, `embeddingsProvider`, `transcription`, `transcriptionExternal`, `transcriptionProvider`, caps — never endpoints, egress rules, or secret refs).
+- **`GET /knowledge-digestion-settings`** → `200 {success, sources}` (ATT-B5, E1259): administrator read (`root`, administrator login session, or administrator bearer under `services:read`) returning each document-capable source's normalized `settings`, honest `badges`, and `warnings` (never secret values).
+- **`POST /knowledge-digestion-settings/{id}/preview`** → `200 {success, serviceId, before, after, badges, warnings, externalProviders, requiresStepUp}`: strict administrator login-session preview showing §8 content-leaving warnings before saving; bearer credentials are refused `403 KNOWLEDGE_DIGESTION_REQUIRES_SESSION` and inline secret fields/tokens are refused `422 DIGESTION_SECRET_VALUE_FORBIDDEN`.
+- **`PUT /knowledge-digestion-settings/{id}`** → `200 {success, service, descriptorVersion, settings, badges, warnings, auditId}`: strict administrator login-session write consuming a single-use step-up (`knowledge.source.digestion_settings`, bound to `{id}`); external providers additionally require canonical HTTPS endpoint, explicit `egressRule`, and named `secretRef` (E1259), publishing a new immutable descriptor version and writing an `audit_events` row (`knowledge.digestion_settings.update`).
 - **`GET /knowledge-source-status/{id}`** → `200 {success, schemaVersion:
   "rh.knowledge-source.status/1", sourceId, audience, windowDays, windowStart,
   recordedBy, reached, sourceFailure, refusedForCaller}`, each class `{searches,
@@ -2937,6 +3056,27 @@ estate, unless it is an administrator bearer (owner ruling E612: an administrato
 | 403 | `PRINCIPAL_REQUIRED` | the session has no resolved Account, or the bearer's Account chain does not resolve |
 | 403 | the scope ceiling | the caller does not hold `services:read` |
 
+- **`GET /knowledge-source-content-statistics/{id}`** → `200 {success,
+  schemaVersion: "rh.knowledge-source.content-statistics/1", sourceId,
+  sourceName, audience, supported, ...}` (`KV-S8`). Relays a knowledge source's
+  own content, vector, pipeline, health, document digestion, and `stats_version:
+  3` growth telemetry on demand under `services:read`.
+  - Optional query parameters: `granularity=day|week` (default `day`),
+    `windowDays=30|90|365` (default `90`), `compartment` (UUID), `noteType`
+    (slug), and `author` (invalid values answer `400 INVALID_QUERY_VALUE`).
+  - **Server-decided `audience`:** root, an administrator login session, or an
+    administrator bearer (owner ruling E612) receives `audience: "estate"`;
+    every other login session or `rh_` bearer holding `knowledge-contents:read`
+    for a source in its `GET /knowledge-sources` set receives `audience: "own"`
+    (readable note/MOC/document/wikilink/orphan counts by tier or note type,
+    own digestion counters, and own growth buckets — never `broker`, estate
+    totals, paths, or filenames).
+  - The built-in board source and external sources without `/knowledge/stats`
+    answer `supported: false` (`200`). Absent, unreadable, or non-UUID ids
+    answer the identical `404 KNOWLEDGE_SOURCE_NOT_FOUND`; malformed upstream
+    answers `502 SOURCE_PROTOCOL_ERROR`; unreachable upstream answers `503
+    SOURCE_UNAVAILABLE` (fail-closed validation strips paths or control chars).
+
 ## Knowledge repositories (repository map, slice RM-1)
 
 The core half of the repository map: the record of a registered git
@@ -3051,7 +3191,11 @@ The source's own refusals pass through with their status and `refusedBy:
 and `review-release` proposals, `preview`, and `commit` ride
 `POST /knowledge-writes/{propose,preview,commit}` with `kind: "document"` under
 `knowledge-documents:write`. Post-commit digestion status is read via
-`POST /knowledge-sources/{id}/documents/status` (`knowledge-contents:read`).
+`POST /knowledge-sources/{id}/documents/status` (`knowledge-contents:read`),
+and a content digest (`sha256`) in notes is resolved to a sealed handle via
+`POST /knowledge-sources/{id}/documents/resolve` (`knowledge-contents:read`;
+returns uniform `404 not_found` when absent, unreadable, paused, retired, or
+erased).
 Releasing a document paused by a secret-scan hit (`action: "review-release"`,
 human act `KD1`) requires the deployment owner — defined in Core as a
 parentless human Account holding role `admin` or `orchestrator` and the `root`
@@ -3199,7 +3343,12 @@ and retries a batch once with the same key.
 `PATCH /tasks/batch` — `{ "ids": [<uuid>…max 100], "updates": { … } }`.
 Allowed fields: `status`, `priority`, `project`, `autoStart`, `tags`, `notes`,
 `blockedReason`. Per-id results; HTTP 200 if ≥1 succeeded, 422 if all failed.
-Lifecycle gates apply per task exactly as in single PATCH.
+Lifecycle gates apply per task exactly as in single PATCH. After the batch, the
+route reads every writable Task back and answers `readBack {checked, clean, drift}`:
+for succeeded Tasks it checks the requested fields, unchanged `phaseId`, and
+`updated_at` progression; for failed writable Tasks it checks that the row is
+unchanged; out-of-grant (`TASK_NOT_FOUND`) and `FORBIDDEN` rows are never read
+back (`unavailable: true` means the read-back query itself failed).
 
 ## Webhooks (outbound)
 
@@ -3347,7 +3496,7 @@ seen item stays listed, shown as seen.
 |---|---|---|
 | `decision` | a pending approvals-hub item this session may decide (`decidable`), except skill reviews and native reviews | login sessions only |
 | `verify` | a Task in Review whose Verifier is the caller or an identity under it; or an active native review that names one of them; or a Task in Review with no usable Verifier, which goes to the Task's account owner. There is one item per Task, and its `reasons` say why. | every caller |
-| `stuck` | the Task's status is `stuck`; or it is in progress and the stuck sweep announced an episode that is still open on the sweep's own activity clock (new linked-Report activity ends the episode). It goes to the shepherd, else the creator, else the Assignee. | every caller |
+| `stuck` | the Task's status is `stuck`; or it is in progress and the stuck sweep announced an episode that is still open on the sweep's own activity clock (new linked-Report activity ends the episode). It goes to the Shepherd, else the effective Owner (the Task's account owner, else its Project's owner, when active), else a Project admin or manager, else a platform admin or operator; never a creator who is none of these (TRM v1.4 Q6 B). | every caller |
 | `skill` | a Skill version waits for review, and this human `skills:admin` session may publish it and did not write it | login sessions only |
 
 The answer is `{ success, items, counts { decision, verify, stuck, skill,

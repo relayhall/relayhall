@@ -44,6 +44,14 @@ export const TOKEN_ENV_VAR = 'RELAYHALL_TOKEN';
 export const CONNECTOR_READ_BOUNDARY = "Read only the board, through this MCP server, and this connector's own folders (its MCP entry, its local connection skill and its state folder); never the owner's private working set, other sessions' scratchpads or other hosts.";
 
 /**
+ * Card 008d6ef1 slice C (Verifier V-196 K2): the pairing prompt never tells the
+ * agent to approve its own device. The person approves it on the RelayHall page,
+ * after checking the three words the installer prints.
+ */
+export const PAIRING_PERSON_APPROVES =
+  'The installer then prints three words and waits for approval. Show me the three words. I approve this device myself on the RelayHall page; never approve it yourself.';
+
+/**
  * The copyable bootstrap prompt. It names the configured MCP origin, what the
  * session may read, and the steps, and nothing else: the signature takes no
  * credential, so the prompt is identical before and after a token is minted
@@ -173,5 +181,162 @@ export function composeOnboardingPack(input: {
     previewPath: '/principals/me/effective-access',
     ...(input.brief ? { brief: input.brief } : {}),
     ...(input.briefUnavailableReason ? { briefUnavailableReason: input.briefUnavailableReason } : {}),
+  };
+}
+
+export type PairingComputerOs = 'windows' | 'macos' | 'linux';
+export type ClientBundlePlatform = 'windows-x64' | 'darwin-arm64' | 'darwin-x64' | 'linux-x64' | 'linux-arm64';
+
+export interface ComposePairingBootstrapPromptInput {
+  origin: string;
+  harness: 'claude-code' | 'codex' | 'vscode' | 'antigravity';
+  harnessLabel: string;
+  platform: ClientBundlePlatform;
+  archiveFilename: string;
+  archiveSha256: string;
+  sourceDigest: string;
+  instanceKeyFingerprint: string;
+  pairingCode: string;
+  connectorName?: string;
+}
+
+export interface BrowserDownloadGuideSection {
+  title: string;
+  summary: string;
+  steps: string[];
+  noWarningStatement: string;
+}
+
+export const NO_WARNING_DOES_NOT_MEAN_SAFE = 'No warning does not mean safe.';
+
+export function composeBrowserDownloadGuide(input: {
+  origin: string;
+  platform: ClientBundlePlatform;
+  archiveFilename: string;
+  archiveSha256: string;
+}): BrowserDownloadGuideSection {
+  const origin = input.origin.replace(/\/+$/, '');
+  const downloadUrl = `${origin}/connectors/client/${input.platform}/${input.archiveFilename}`;
+  const isWindows = input.platform.startsWith('windows');
+  const isMac = input.platform.startsWith('darwin');
+  const hashCmd = isWindows
+    ? `Get-FileHash -Algorithm SHA256 "$HOME\\Downloads\\${input.archiveFilename}"`
+    : isMac
+      ? `shasum -a 256 ~/Downloads/${input.archiveFilename}`
+      : `sha256sum ~/Downloads/${input.archiveFilename}`;
+  const clickThrough = isWindows
+    ? 'If Windows SmartScreen shows "Windows protected your PC" after the SHA-256 hash matches, choose "More info" and then "Run anyway".'
+    : isMac
+      ? 'If macOS Gatekeeper warns on first launch after the SHA-256 hash matches, open System Settings -> Privacy & Security and allow the verified RelayHall launcher.'
+      : 'After the SHA-256 hash matches, mark the launcher executable if required (`chmod +x relayhall`).';
+  return {
+    title: 'Browser download & OS warning guide',
+    summary: `If you downloaded ${input.archiveFilename} in a browser (${downloadUrl}), verify its SHA-256 checksum BEFORE extracting or clicking through any OS warning.`,
+    steps: [
+      `1. Check the SHA-256 hash FIRST in a terminal: ${hashCmd}`,
+      `2. Confirm it equals ${input.archiveSha256} (stop and delete the file if it differs).`,
+      `3. ${clickThrough}`,
+    ],
+    noWarningStatement: `${NO_WARNING_DOES_NOT_MEAN_SAFE} A missing OS warning does not replace verifying the SHA-256 checksum and the board's signed manifest.`,
+  };
+}
+
+/**
+ * E1324 §3.4 single-copyable bootstrap prompt for downloadable client + pairing code setup.
+ * Never carries a bearer token (`rh_*`); pipes only the short-lived pairing code on stdin.
+ * Card 008d6ef1 slice B (design step 0): before installing, the agent runs `connector status`
+ * from the downloaded client and stops if this computer already has a connector for this
+ * harness on this board. Byte-bound with the frontend and CLI copies by the shared fixture
+ * backend/src/__tests__/fixtures/pairing-bootstrap-prompt/.
+ */
+const VALID_BOARD_HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$/;
+const VALID_IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
+export function assertValidBoardOrigin(origin: string): string {
+  const trimmed = String(origin || '').trim().replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Board origin must be a valid http(s) origin URL');
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || (parsed.pathname !== '' && parsed.pathname !== '/')
+    || parsed.search !== ''
+    || parsed.hash !== ''
+    || !parsed.hostname
+  ) {
+    throw new Error('Board origin must be an http(s) origin only without path, query, fragment, or userinfo');
+  }
+  const host = parsed.hostname;
+  const isIpv6 = host.startsWith('[') && host.endsWith(']') && /^[0-9a-fA-F:]+$/.test(host.slice(1, -1));
+  if (!isIpv6 && !VALID_IPV4_RE.test(host) && !VALID_BOARD_HOSTNAME_RE.test(host)) {
+    throw new Error('Board origin host is not a valid hostname or IP address');
+  }
+  if (parsed.origin !== trimmed) {
+    throw new Error('Board origin contains disallowed or unnormalized characters');
+  }
+  return parsed.origin;
+}
+
+export function composePairingBootstrapPrompt(input: ComposePairingBootstrapPromptInput): string {
+  const origin = assertValidBoardOrigin(input.origin);
+  const downloadUrl = `${origin}/connectors/client/${input.platform}/${input.archiveFilename}`;
+  const nameFlag = input.connectorName ? ` --name "${input.connectorName}"` : '';
+  const installArgs = `connector install --harness ${input.harness} --board ${origin} --pair-stdin --instance-key ${input.instanceKeyFingerprint}${nameFlag}`;
+  const isWindows = input.platform.startsWith('windows');
+  const isMac = input.platform.startsWith('darwin');
+
+  const downloadStep = isWindows
+    ? `Download the RelayHall client from ${downloadUrl}, verify its SHA-256 checksum with Get-FileHash -Algorithm SHA256 equals ${input.archiveSha256}, and extract it with Expand-Archive into a folder.`
+    : `Download the RelayHall client from ${downloadUrl}, verify its SHA-256 checksum with ${isMac ? 'shasum -a 256' : 'sha256sum'} equals ${input.archiveSha256}, and extract the archive into a folder.`;
+
+  const runCmd = isWindows
+    ? `'${input.pairingCode}' | & '<folder>\\relayhall.cmd' ${installArgs}`
+    : `printf '%s\\n' '${input.pairingCode}' | <folder>/relayhall ${installArgs}`;
+
+  const statusCmd = isWindows
+    ? `& '<folder>\\relayhall.cmd' connector status`
+    : `<folder>/relayhall connector status`;
+
+  return [
+    `Set up my RelayHall ${input.harnessLabel} connection to ${origin} and verify it is working:`,
+    CONNECTOR_READ_BOUNDARY,
+    `1. ${downloadStep}`,
+    `2. Before installing, run: ${statusCmd}. If it lists a connector with harness ${input.harness} and board ${origin}, stop here, change nothing, and ask me what to do.`,
+    `3. Run (piping the pairing code via stdin only, never as a command argument): ${runCmd}`,
+    `4. ${PAIRING_PERSON_APPROVES}`,
+    `5. Confirm setup with: relayhall connector check`,
+    `6. Open the "${MCP_SERVER_ALIAS}" MCP server, call relayhall_brief_compile with {"session": true}, and give me a compact readiness matrix with real ids and any remaining gaps.`,
+    `Do not arm or claim unrelated work.`,
+  ].join('\n');
+}
+
+export function composePairingTechnicalDetails(input: {
+  origin: string;
+  harness: string;
+  platform: ClientBundlePlatform;
+  archiveFilename: string;
+  archiveSha256: string;
+  sourceDigest: string;
+  instanceKeyFingerprint: string;
+  reservationId: string;
+  connectorPrincipalId: string;
+}): Record<string, string> {
+  const origin = assertValidBoardOrigin(input.origin);
+  return {
+    boardOrigin: origin,
+    harness: input.harness,
+    platform: input.platform,
+    downloadUrl: `${origin}/connectors/client/${input.platform}/${input.archiveFilename}`,
+    archiveFilename: input.archiveFilename,
+    archiveSha256: input.archiveSha256,
+    sourceDigest: input.sourceDigest,
+    instanceKeyFingerprint: input.instanceKeyFingerprint,
+    connectorPrincipalId: input.connectorPrincipalId,
+    reservationId: input.reservationId,
   };
 }

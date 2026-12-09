@@ -21,8 +21,11 @@ import {
   gatewayClearanceRefusedBody,
   redactVerifyConfigJson,
 } from '../services/gateway/GatewaySecurity';
+import { gatewayBrokerAudienceService } from '../services/gateway/GatewayBrokerAudienceService';
+import { gatewayConfirmationService } from '../services/gateway/GatewayConfirmationService';
 import { gatewayVenueService } from '../services/gateway/GatewayVenueService';
 import { gatewayVerificationService } from '../services/gateway/GatewayVerificationService';
+import { webhookDeliveryWorker } from '../services/WebhookDeliveryWorker';
 import { StepUpError, stepUpChallengeBody, stepUpService } from '../services/StepUpService';
 import {
   administratorBearerOf,
@@ -727,6 +730,403 @@ router.delete('/venues/:id', async (req: AuthRequest, res: Response): Promise<vo
     if (sendGatewayError(res, e)) return;
     const errorId = logCaughtFailure('[Gateway API] revoke gateway venue clearance failed:', e);
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to revoke gateway venue clearance', undefined, { errorId });
+  }
+});
+
+// ── Watchdog, Confirmations & Broker Introspection (F8 v1.1 §5.1) ──────────
+
+router.post('/venues/watchdog-report', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    assertGatewayBorderEnabled();
+    if (!requireGatewayBearer(req, res)) return;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const watchdog = await gatewayVenueService.reportWatchdogWithin(
+        client,
+        req.gatewayServiceId!,
+        callerAudit(req),
+        (req.body ?? {}) as any,
+      );
+      await client.query('COMMIT');
+      res.json({ success: true, watchdog });
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    if (sendGatewayError(res, e)) return;
+    const errorId = logCaughtFailure('[Gateway API] watchdog report failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to record venue watchdog report', undefined, { errorId });
+  }
+});
+
+router.post('/venues/ack-reset', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    assertGatewayBorderEnabled();
+    if (!requireGatewayBearer(req, res)) return;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const watchdog = await gatewayVenueService.ackResetWithin(
+        client,
+        req.gatewayServiceId!,
+        callerAudit(req),
+        (req.body ?? {}) as any,
+      );
+      await client.query('COMMIT');
+      res.json({ success: true, watchdog });
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    if (sendGatewayError(res, e)) return;
+    const errorId = logCaughtFailure('[Gateway API] ack-reset failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to acknowledge venue epoch reset', undefined, { errorId });
+  }
+});
+
+router.post('/confirmations', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    assertGatewayBorderEnabled();
+    if (!requireGatewayBearer(req, res)) return;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const confirmation = await gatewayConfirmationService.recordConfirmationWithin(
+        client,
+        req.gatewayServiceId!,
+        req.principal!.id,
+        req.credentialId!,
+        (req.body ?? {}) as any,
+      );
+      await client.query('COMMIT');
+      res.status(201).json({ success: true, confirmation });
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    if (sendGatewayError(res, e)) return;
+    const errorId = logCaughtFailure('[Gateway API] record operation confirmation failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to record operation confirmation', undefined, { errorId });
+  }
+});
+
+router.post('/introspect', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    assertGatewayBorderEnabled();
+    if (req.authMethod === 'gateway_obo' || !isBearerCredentialKind(req.authMethod) || !req.principal?.id || req.isGatewayService) {
+      sendApiError(res, 403, 'CONNECTOR_REQUIRED', 'Gateway introspection requires an active Connector credential');
+      return;
+    }
+    const svcRes = await pool.query(
+      "SELECT id FROM services WHERE principal_id = $1 AND kind = 'connector' AND status <> 'retired' AND retired_at IS NULL LIMIT 1",
+      [req.principal.id],
+    );
+    const connectorSvc = svcRes.rows[0];
+    if (!connectorSvc) {
+      sendApiError(res, 403, 'CONNECTOR_REQUIRED', 'Gateway introspection requires an active Connector service credential');
+      return;
+    }
+    const token = typeof (req.body as any)?.token === 'string' ? String((req.body as any).token).trim() : '';
+    if (!token) {
+      sendApiError(res, 400, 'INVALID_REQUEST', 'token is required');
+      return;
+    }
+    const out = await gatewayOboService.introspectOboToken(token, String(connectorSvc.id), callerAudit(req));
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.json(out);
+  } catch (e) {
+    if (sendGatewayError(res, e)) return;
+    const errorId = logCaughtFailure('[Gateway API] introspect OBO token failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to introspect OBO token', undefined, { errorId });
+  }
+});
+
+router.get('/venues/watchdog', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    assertGatewayBorderEnabled();
+    if (!(await requireAdminRead(req, res))) return;
+    const venues = await gatewayVenueService.listWatchdogStates({
+      installationId: typeof req.query.installationId === 'string' ? req.query.installationId : undefined,
+    });
+    res.json({ success: true, venues });
+  } catch (e) {
+    if (sendGatewayError(res, e)) return;
+    const errorId = logCaughtFailure('[Gateway API] list venue watchdog states failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to list venue watchdog states', undefined, { errorId });
+  }
+});
+
+router.post('/venues/:id/watchdog-override', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    assertGatewayBorderEnabled();
+    const venueBindingId = req.params.id.toLowerCase();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (isBearerCredentialKind(req.authMethod)) {
+      refuseHumanAct(req, res, 'GW8', {
+        status: 403,
+        code: 'BEARER_ACT_REQUIRES_SESSION',
+        error: 'Overriding a venue watchdog mute requires a root human login session or a gateway.watchdog_override change request',
+        targetId: venueBindingId,
+        targetType: 'gateway.watchdog_override',
+        change: {
+          operation: 'override',
+          venueBindingId,
+          overrideUntil: body.overrideUntil,
+          reason: body.reason,
+        },
+      });
+      return;
+    }
+    if (!isStoredLoginSessionKind(req.authMethod) || !req.principal?.id) {
+      sendApiError(res, 403, 'SESSION_ONLY', 'Overriding a venue watchdog mute requires a stored login session');
+      return;
+    }
+    if (!req.scopes?.includes(ROOT_SCOPE)) {
+      sendApiError(res, 403, 'ROOT_REQUIRED', 'Overriding a venue watchdog mute is a root-only act');
+      return;
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const stepUp = await stepUpService.consume(client, {
+        token: readStepUpToken(req),
+        principalId: req.principal.id,
+        action: 'gateway.watchdog.override',
+        targetId: venueBindingId,
+      });
+      const watchdog = await gatewayVenueService.setWatchdogOverrideWithin(
+        client,
+        { venueBindingId, overrideUntil: body.overrideUntil, reason: body.reason },
+        req.principal.id,
+        callerAudit(req),
+        { stepUp, seam: 'direct' },
+      );
+      await client.query('COMMIT');
+      res.json({ success: true, watchdog });
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    if (sendGatewayError(res, e)) return;
+    const errorId = logCaughtFailure('[Gateway API] watchdog override failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to set venue watchdog override', undefined, { errorId });
+  }
+});
+
+router.get('/audiences', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    assertGatewayBorderEnabled();
+    if (!(await requireAdminRead(req, res))) return;
+    const includeRevoked = req.query.includeRevoked === 'true';
+    const audiences = await gatewayBrokerAudienceService.listAudiences({ includeRevoked });
+    res.json({ success: true, audiences });
+  } catch (e) {
+    if (sendGatewayError(res, e)) return;
+    const errorId = logCaughtFailure('[Gateway API] list broker audiences failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to list broker audiences', undefined, { errorId });
+  }
+});
+
+router.post('/audiences', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    assertGatewayBorderEnabled();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (isBearerCredentialKind(req.authMethod)) {
+      refuseHumanAct(req, res, 'GW7', {
+        status: 403,
+        code: 'BEARER_ACT_REQUIRES_SESSION',
+        error: 'Binding a gateway broker audience requires a root human login session or a gateway.broker_audience change request',
+        targetId: typeof body.installationId === 'string' ? body.installationId : undefined,
+        targetType: 'gateway.broker_audience',
+        change: {
+          operation: 'bind',
+          brokerServiceId: body.brokerServiceId,
+          introspectorServiceId: body.introspectorServiceId,
+          gatewayServiceId: body.gatewayServiceId,
+          installationId: body.installationId,
+          relevantGroupIds: body.relevantGroupIds,
+          venueSelectorMap: body.venueSelectorMap,
+          gatewaySelectorMap: body.gatewaySelectorMap,
+          subjectSelectorMode: body.subjectSelectorMode,
+        },
+      });
+      return;
+    }
+    if (!isStoredLoginSessionKind(req.authMethod) || !req.principal?.id) {
+      sendApiError(res, 403, 'SESSION_ONLY', 'Binding a gateway broker audience requires a stored login session');
+      return;
+    }
+    if (!req.scopes?.includes(ROOT_SCOPE)) {
+      sendApiError(res, 403, 'ROOT_REQUIRED', 'Binding a gateway broker audience is a root-only act');
+      return;
+    }
+    const instId = typeof body.installationId === 'string' ? body.installationId.trim().toLowerCase() : '';
+    if (!UUID_PATTERN.test(instId)) {
+      sendApiError(res, 422, 'INVALID_INSTALLATION_ID', 'installationId must be a valid UUID');
+      return;
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const stepUp = await stepUpService.consume(client, {
+        token: readStepUpToken(req),
+        principalId: req.principal.id,
+        action: 'gateway.broker_audience.bind',
+        targetId: instId,
+      });
+      const audience = await gatewayBrokerAudienceService.bindAudienceWithin(
+        client,
+        body as any,
+        req.principal.id,
+        callerAudit(req),
+        { stepUp, seam: 'direct' },
+      );
+      await client.query('COMMIT');
+      res.status(201).json({ success: true, audience });
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    if (sendGatewayError(res, e)) return;
+    const errorId = logCaughtFailure('[Gateway API] bind broker audience failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to bind broker audience', undefined, { errorId });
+  }
+});
+
+router.delete('/audiences/:id', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    assertGatewayBorderEnabled();
+    const audienceId = req.params.id.toLowerCase();
+    const reason = (req.body as any)?.reason ?? req.query.reason;
+    if (isBearerCredentialKind(req.authMethod)) {
+      refuseHumanAct(req, res, 'GW7b', {
+        status: 403,
+        code: 'BEARER_ACT_REQUIRES_SESSION',
+        error: 'Revoking a gateway broker audience requires a root human login session or a gateway.broker_audience change request',
+        targetId: audienceId,
+        targetType: 'gateway.broker_audience',
+        change: { operation: 'revoke', audienceId, reason: reason ?? 'revoked' },
+      });
+      return;
+    }
+    if (!isStoredLoginSessionKind(req.authMethod) || !req.principal?.id) {
+      sendApiError(res, 403, 'SESSION_ONLY', 'Revoking a gateway broker audience requires a stored login session');
+      return;
+    }
+    if (!req.scopes?.includes(ROOT_SCOPE)) {
+      sendApiError(res, 403, 'ROOT_REQUIRED', 'Revoking a gateway broker audience is a root-only act');
+      return;
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const stepUp = await stepUpService.consume(client, {
+        token: readStepUpToken(req),
+        principalId: req.principal.id,
+        action: 'gateway.broker_audience.revoke',
+        targetId: audienceId,
+      });
+      const audience = await gatewayBrokerAudienceService.revokeAudienceWithin(
+        client,
+        audienceId,
+        reason,
+        req.principal.id,
+        callerAudit(req),
+        { stepUp, seam: 'direct' },
+      );
+      await client.query('COMMIT');
+      res.json({ success: true, audience });
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw e;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    if (sendGatewayError(res, e)) return;
+    const errorId = logCaughtFailure('[Gateway API] revoke broker audience failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to revoke broker audience', undefined, { errorId });
+  }
+});
+
+router.get('/dead-letters', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!(await requireAdminRead(req, res))) return;
+    const includeReplayed = req.query.includeReplayed === 'true';
+    const limit = req.query.limit ? Number(req.query.limit) : 50;
+    const deadLetters = await webhookDeliveryWorker.listDeadLetters({ includeReplayed, limit });
+    res.json({ success: true, deadLetters });
+  } catch (e) {
+    if (sendGatewayError(res, e)) return;
+    const errorId = logCaughtFailure('[Gateway API] list outbound dead letters failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to list outbound dead letters', undefined, { errorId });
+  }
+});
+
+router.post('/dead-letters/:id/replay', async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const deadLetterId = req.params.id.toLowerCase();
+    if (!isStoredLoginSessionKind(req.authMethod) || !req.principal?.id) {
+      sendApiError(res, 403, 'SESSION_ONLY', 'Replaying a dead-letter delivery requires a stored login session');
+      return;
+    }
+    if (!req.scopes?.includes(ROOT_SCOPE)) {
+      sendApiError(res, 403, 'ROOT_REQUIRED', 'Replaying a dead-letter delivery is a root-only act');
+      return;
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const stepUp = await stepUpService.consume(client, {
+        token: readStepUpToken(req),
+        principalId: req.principal.id,
+        action: 'webhook.dead_letter.replay',
+        targetId: deadLetterId,
+      });
+      const result = await webhookDeliveryWorker.replayDeadLetterWithin(
+        client,
+        deadLetterId,
+        req.principal.id,
+        callerAudit(req),
+        { stepUpTokenId: stepUp.tokenId, stepUpMethod: stepUp.method },
+      );
+      await client.query('COMMIT');
+      res.json({ success: true, ...result });
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      if (e instanceof Error && e.message === 'DEAD_LETTER_NOT_FOUND') {
+        sendApiError(res, 404, 'DEAD_LETTER_NOT_FOUND', 'Dead-letter record not found');
+        return;
+      }
+      if (e instanceof Error && e.message === 'DEAD_LETTER_ALREADY_REPLAYED') {
+        sendApiError(res, 409, 'DEAD_LETTER_ALREADY_REPLAYED', 'Dead-letter record was already replayed');
+        return;
+      }
+      throw e;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    if (sendGatewayError(res, e)) return;
+    const errorId = logCaughtFailure('[Gateway API] replay dead letter failed:', e);
+    sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to replay outbound dead letter', undefined, { errorId });
   }
 });
 

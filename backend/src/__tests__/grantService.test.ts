@@ -196,7 +196,7 @@ describe('create', () => {
     // weakening. `078_grants_substrate.sql` declares this list is where future
     // object types land, and `surface` is stricter than any of the eight - see
     // the closure controls below.
-    expect(GRANT_RESOURCE_TYPES).toEqual(['task', 'phase', 'project', 'report', 'skill', 'personality', 'service', 'plugin', 'surface', 'blueprint']);
+    expect(GRANT_RESOURCE_TYPES).toEqual(['task', 'phase', 'project', 'report', 'skill', 'personality', 'service', 'plugin', 'surface', 'blueprint', 'tool']);
     expect(GRANT_VERBS).toEqual(['read', 'write', 'use', 'invoke', 'admin']);
   });
 

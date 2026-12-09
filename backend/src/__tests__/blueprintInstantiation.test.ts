@@ -38,7 +38,7 @@ function fixture(options: { replay?: boolean; archived?: boolean; hidden?: boole
   (pool.connect as jest.Mock).mockResolvedValue(client);
   const registry = { bodyConfiguration: { limit: 102400 }, resolve: jest.fn(async () => { events.push('resolve blueprint'); return { id: 'blueprint', key: 'minimal-project', published_version_id: options.retired ? null : 'version-1' }; }) };
   const resolve = jest.fn(); const authorize = jest.fn(async () => !options.noWriteAuthority);
-  const context = jest.fn(() => ({ target: { mode: 'new-project' as const }, resolve, authorize }));
+  const context = jest.fn(() => ({ target: { mode: 'new-project' as const }, resolve, authorize, executionChoicesEnforced: async () => false }));
   const service = new BlueprintInstantiationService(registry as unknown as BlueprintRegistryService, context);
   return { service, registry, client, request, snapshot, events, context, resolve, authorize, doc };
 }
@@ -56,7 +56,8 @@ describe('ordered Blueprint instantiation boundary', () => {
     const f = fixture(); f.doc.tasks = [{ key: 'bounded-task', title: 'Bounded task', defaults: { maxRetries } }];
     (taskManagerDB.createTask as jest.Mock).mockResolvedValue({ id: 'task' });
     await f.service.instantiate('minimal-project', f.request, key, caller);
-    expect(taskManagerDB.createTask).toHaveBeenCalledWith(expect.objectContaining({ maxRetries }), caller.taskActor, expect.any(Function), expect.objectContaining({ client: f.client }));
+    // Runner identity S1 (card 7ad3f3f0): the instantiation id now rides the internal argument (A-1 Blueprint row).
+    expect(taskManagerDB.createTask).toHaveBeenCalledWith(expect.objectContaining({ maxRetries }), caller.taskActor, expect.any(Function), expect.objectContaining({ client: f.client }), { warnings: [] }, { blueprintInstantiationId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
     expect(f.events.at(-1)).toBe('COMMIT');
   });
   test.each([[0, 10], [1, 11], [0, 100]])('legacy retry placeholder %s..%s refuses even with an in-range answer', async (min, max) => {
@@ -92,7 +93,8 @@ describe('ordered Blueprint instantiation boundary', () => {
     f.doc.tasks = [{ key: 'bounded-task', title: 'Bounded task', defaults: { maxRetries: '{{retry_limit}}' } }];
     (taskManagerDB.createTask as jest.Mock).mockResolvedValue({ id: 'task' });
     await f.service.instantiate('minimal-project', { ...f.request, parameterValues: { retry_limit: maxRetries } }, key, caller);
-    expect(taskManagerDB.createTask).toHaveBeenCalledWith(expect.objectContaining({ maxRetries }), caller.taskActor, expect.any(Function), expect.objectContaining({ client: f.client }));
+    // Runner identity S1 (card 7ad3f3f0): the instantiation id now rides the internal argument (A-1 Blueprint row).
+    expect(taskManagerDB.createTask).toHaveBeenCalledWith(expect.objectContaining({ maxRetries }), caller.taskActor, expect.any(Function), expect.objectContaining({ client: f.client }), { warnings: [] }, { blueprintInstantiationId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
     expect(f.events.at(-1)).toBe('COMMIT');
   });
   test.each([undefined, '', 'short', 'x'.repeat(129)])('invalid key refuses before connection acquisition', async key => {

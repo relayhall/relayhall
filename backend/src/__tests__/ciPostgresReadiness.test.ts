@@ -114,10 +114,25 @@ it('sets driver bounds and safely captures an asynchronous client error', async 
 const root = path.resolve(__dirname, '../../..');
 const fullSources = ['.gitea/workflows/ci-full.yml', '.github/workflows/ci-full.yml'].map(p => fs.readFileSync(path.join(root, p), 'utf8'));
 const full = () => yaml.load(fullSources[0]);
+// E1230 (drill cadence N2): the mutation drills moved to a third workflow that
+// runs nightly; its jobs keep every readiness rule below.
+const drillSources = ['.gitea/workflows/ci-drills.yml', '.github/workflows/ci-drills.yml'].map(p => fs.readFileSync(path.join(root, p), 'utf8'));
+const drills = () => yaml.load(drillSources[0]);
+const FULL_JOBS = [
+  'live_gates_a', 'live_gates_b', 'live_gates_targets', 'compiled_process_drills', 'authority_edit_controls',
+  'blueprint_controls', 'assignment_coupling_controls', 'scale_load', 'completion_reference_lifecycle',
+];
+const DRILL_JOBS = [
+  'drill_controls', 'drill_controls_connector', 'connector_ring_controls', 'change_request_target_drill', 'mutation_controls_authority',
+  'board_drill_controls', 'knowledge_console_controls', 'change_request_drills', 'mutation_controls_knowledge',
+  'mutation_controls_interface', 'live_gates_drills', 'authority_edit_drills', 'assignment_coupling_drills',
+  'blueprint_drills', 'feata_drills', 'carriage_controls',
+];
 const ownedName = 'completion_reference_lifecycle';
 const ownedPreparation = 'node scripts/wait-for-postgres.js && node scripts/load-base-schema.js && npx ts-node --transpile-only src/db/migrate.ts';
 const { assertCompletionReferenceEndpoint } = require('../../scripts/completion-reference-endpoint');
-function assertFullReadiness(workflow: any): void {
+const NO_DURABILITY = '--no-sync -c fsync=off -c synchronous_commit=off -c full_page_writes=off';
+function assertFullReadiness(workflow: any, jobs: string[] = FULL_JOBS): void {
   // Card 1a38270d adds authority_edit_controls (the AZ-A13 live suite and its
   // mutation drill, about 45 minutes, in a job of its own so it lengthens no
   // other job's budget). It is an ordinary job: the wait-before-schema rules
@@ -127,18 +142,42 @@ function assertFullReadiness(workflow: any): void {
   // (the two drills that bring their own databases, moved out so neither job
   // comes near its budget), ordinary too. knowledge_console_controls (the
   // Knowledge search console drill, moved out of mutation_controls for the
-  // same reason) follows mutation_controls and is ordinary as well.
-  expect(Object.keys(workflow.jobs)).toEqual([
-    'carriage_controls', 'mutation_controls', 'knowledge_console_controls', 'drill_controls', 'board_drill_controls', 'authority_edit_controls', 'blueprint_controls',
-    'assignment_coupling_controls', 'live_gates_targets', 'live_gates', 'feata_drills', 'scale_load', ownedName,
-  ]);
+  // same reason) follows mutation_controls and is ordinary as well. E1227
+  // splits mutation_controls into three ordinary parts (authority, knowledge,
+  // interface) and moves the Connector ring drill out of blueprint_controls
+  // into connector_ring_controls, defined first: ordinary jobs all. E1230
+  // moves every mutation drill to ci-drills.yml (DRILL_JOBS) and splits the
+  // live chain in two (live_gates_a, live_gates_b); the compiled-process
+  // drills keep a per-sha job of their own. Ordinary jobs all, in both files.
+  expect(Object.keys(workflow.jobs)).toEqual(jobs);
   function unconditional(value: any): void {
     if (!value || typeof value !== 'object') return;
     expect(value.if).toBeUndefined();
     expect(value['continue-on-error'] ?? value.continueOnError).toBeUndefined();
     for (const child of Object.values(value)) unconditional(child);
   }
-  unconditional(workflow.jobs);
+  // E1169 (scripts/check-workflow-shape.py rule 12): the only conditions are a
+  // gate's, which runs it after a red gate and skips it after a red setup step,
+  // and the verdict step's. A setup step is never conditional, and nothing
+  // anywhere continues on error.
+  function allowedCondition(job: any, step: any): string | undefined {
+    const setup = job.steps.map((s: any) => s.id).filter((id: any) => typeof id === 'string' && id.startsWith('setup_'));
+    if (typeof step.id === 'string' && step.id.startsWith('gate_')) {
+      return `\${{ !cancelled() && ${setup.map((id: string) => `steps.${id}.outcome == 'success'`).join(' && ')} }}`;
+    }
+    return step.id === 'verdict' ? '${{ !cancelled() }}' : undefined;
+  }
+  for (const job of Object.values(workflow.jobs) as any[]) {
+    const rest = { ...job };
+    delete rest.steps;
+    unconditional(rest);
+    for (const step of job.steps) {
+      expect(step.if).toBe(allowedCondition(job, step));
+      const body = { ...step };
+      delete body.if;
+      unconditional(body);
+    }
+  }
   for (const [name, job] of Object.entries(workflow.jobs) as [string, any][]) {
     expect(job.defaults.run['working-directory']).toBe('backend');
     expect(job.services.postgres.image).toBe('postgres:16');
@@ -147,7 +186,8 @@ function assertFullReadiness(workflow: any): void {
       // and NOT the later Jest entry wrapper. Exact && order fails closed:
       // readiness failure cannot reach schema or migration.
       expect(job.container).toBe('node:22.23.4-bookworm@sha256:63538dfe497cc29dfafdda25ada09b46db68a3f4cc205abf1f5d6bf0913f3384');
-      expect(job['timeout-minutes']).toBe(10);
+      // E1225: 30 minutes (measured 0.5-1.1) -- a hang detector, not a speed bound.
+      expect(job['timeout-minutes']).toBe(30);
       const prepare = job.steps.filter((step: any) => step.run === ownedPreparation);
       expect(prepare).toHaveLength(1);
       const schemaSteps = job.steps.filter((step: any) => step.run?.includes('load-base-schema'));
@@ -177,10 +217,17 @@ function assertFullReadiness(workflow: any): void {
       expect(job.services.postgres.options).toContain('pg_isready -h 127.0.0.1 -U relayhall_ci -d relayhall_ci');
       expect(job.services.postgres.options).toContain('--health-start-period 120s');
       expect(job.services.postgres.options).toContain('--health-interval 10s --health-timeout 5s --health-retries 10');
+      // E1227: every disposable relayhall_ci service runs without durability,
+      // written into postgresql.conf by initdb (PostgreSQL 16 `initdb -c`).
+      expect(job.services.postgres.env.POSTGRES_INITDB_ARGS).toBe(NO_DURABILITY);
     }
   }
 }
-it('both full workflows wait before schema in all thirteen unconditional jobs', () => {
+it('the drill tier waits before schema in all fifteen unconditional jobs, on both forges', () => {
+  expect(drillSources[0]).toBe(drillSources[1]);
+  assertFullReadiness(drills(), DRILL_JOBS);
+});
+it('both full workflows wait before schema in all nine unconditional jobs', () => {
   expect(fullSources[0]).toBe(fullSources[1]);
   expect(fullSources[0]).not.toContain('for (let attempt = 1; attempt <= 45');
   assertFullReadiness(full());
@@ -200,6 +247,24 @@ it.each([
   ['extra schema before readiness', (j: any) => { j.steps.unshift({run: 'node scripts/load-base-schema.js'}); }],
 ] as [string, (job: any) => void][])('rejects owned workflow drift: %s', (_name, mutate) => {
   const workflow = full(); mutate(workflow.jobs[ownedName]);
+  expect(() => assertFullReadiness(workflow)).toThrow();
+});
+it.each([
+  ['durable service', (w: any) => { w.jobs.mutation_controls_knowledge.services.postgres.env.POSTGRES_INITDB_ARGS = '--no-sync'; }],
+  ['one setting dropped', (w: any) => { w.jobs.connector_ring_controls.services.postgres.env.POSTGRES_INITDB_ARGS = '--no-sync -c fsync=off -c synchronous_commit=off'; }],
+  ['ring drill folded back', (w: any) => { delete w.jobs.connector_ring_controls; }],
+  ['parts merged back', (w: any) => { w.jobs.mutation_controls = w.jobs.mutation_controls_authority; delete w.jobs.mutation_controls_authority; }],
+  ['drill job without a readiness wait', (w: any) => { w.jobs.live_gates_drills.steps = w.jobs.live_gates_drills.steps.filter((s: any) => s.run !== 'node scripts/wait-for-postgres.js'); }],
+] as [string, (workflow: any) => void][])('rejects E1227/E1230 drill-tier drift: %s', (_name, mutate) => {
+  const workflow = drills(); mutate(workflow);
+  expect(() => assertFullReadiness(workflow, DRILL_JOBS)).toThrow();
+});
+it.each([
+  ['durable live service', (w: any) => { w.jobs.live_gates_b.services.postgres.env.POSTGRES_INITDB_ARGS = '--no-sync'; }],
+  ['live chain merged back', (w: any) => { w.jobs.live_gates = w.jobs.live_gates_a; delete w.jobs.live_gates_a; }],
+  ['a drill job back in the per-sha tier', (w: any) => { w.jobs.connector_ring_controls = drills().jobs.connector_ring_controls; }],
+] as [string, (workflow: any) => void][])('rejects E1230 per-sha drift: %s', (_name, mutate) => {
+  const workflow = full(); mutate(workflow);
   expect(() => assertFullReadiness(workflow)).toThrow();
 });
 it('enumerates rather than counting jobs and retains classic direct-helper order', () => {

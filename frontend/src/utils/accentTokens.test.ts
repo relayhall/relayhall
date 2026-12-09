@@ -208,4 +208,23 @@ describe('the dashboard writes the whole family (E803 item 2)', () => {
     setDeploymentAccentOverride(null);
     for (const token of DERIVED_ACCENT_TOKENS) expect(root.getPropertyValue(token), token).toBe('');
   });
+
+  test.each(Object.keys(THEME_BLOCKS) as OverrideTheme[])('%s: extreme custom accents yield >= 4.5:1 text/on-fill and >= 3:1 UI borders', (theme) => {
+    const ground = groundOf(theme);
+    const extremes = ['ffe066', 'ffff00', '0a192f', '001f3f', '22d3ee', '00ffff'].map(hex);
+    for (const accent of extremes) {
+      const family = deriveAccentTokens(accent, ground)!;
+      expect(family).not.toBeNull();
+      expect(contrastOf(family['--text-on-fill'], accent)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastOf(family['--text-on-fill'], family['--accent-hover'])).toBeGreaterThanOrEqual(4.5);
+      expect(contrastOf(family['--text-on-fill'], family['--accent-active'])).toBeGreaterThanOrEqual(4.5);
+      const soft = compositeOver(family['--accent-soft'], ground.bgSurface);
+      for (const bg of [ground.bgApp, ground.bgSurface, ground.bgElevated, soft]) {
+        expect(contrastOf(family['--text-accent'], bg)).toBeGreaterThanOrEqual(4.5);
+      }
+      for (const bg of [ground.bgApp, ground.bgSurface, ground.bgElevated]) {
+        expect(contrastOf(family['--border-accent'], bg)).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
 });

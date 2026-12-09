@@ -132,6 +132,22 @@ def test_grant_list_refuses_an_unknown_origin_before_any_request(rest):
     assert rest == []
 
 
+def test_grant_list_json_envelope_preserves_pagination_and_made_counts(monkeypatch):
+    def fake(method, path, data=None, headers=None):
+        return 200, json.dumps({
+            "success": True,
+            "grants": [sample_grant()],
+            "pagination": {"limit": 1, "sort": "-created", "returned": 1, "total": 4, "hasMore": True, "nextCursor": "gc1.p2"},
+            "madeCounts": {"hand": 2, "system": 1, "unknown": 1},
+        })
+    monkeypatch.setattr(cli, "resource_api", fake)
+    out, err, code = run_main(["grant", "list", "--limit", "1", "--json"])
+    assert code in (None, 0), err
+    payload = json.loads(out)
+    assert payload["pagination"]["nextCursor"] == "gc1.p2"
+    assert payload["madeCounts"] == {"hand": 2, "system": 1, "unknown": 1}
+
+
 def test_grant_add_wildcard(rest):
     out, err, code = run_main(["grant", "add", PRINCIPAL, "report", "read"])
     assert code in (None, 0), err

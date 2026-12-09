@@ -1,5 +1,5 @@
 import { AlertTriangle, Radio } from 'lucide-react';
-import type { TaskSessionActivity } from '../../hooks/useTaskSessionActivity';
+import { activeWorkSessionCount, type TaskSessionActivity } from '../../hooks/useTaskSessionActivity';
 import { formatElapsed } from '../../utils/dateFormat';
 import './TaskSessionLine.css';
 
@@ -19,7 +19,8 @@ export function formatTokenSpend(tokens: number): string {
  * names are the ingest grammar's slugs, rendered as text only.
  */
 export function sessionProducts(activity: TaskSessionActivity): string[] {
-  const live = activity.sessions.filter(session => session.state === 'active');
+  const activeWrites = activity.sessions.filter(session => session.state === 'active' && session.linkSource === 'mcp_write');
+  const live = activeWrites.length > 0 ? activeWrites : activity.sessions.filter(session => session.state === 'active');
   const from = live.length > 0 ? live : activity.sessions;
   return [...new Set(from.map(session => session.sourceProduct))];
 }
@@ -49,8 +50,13 @@ export function sessionActivityWords(activity: TaskSessionActivity, now = Date.n
   if (activity.sessions.length === 0 || activity.state === 'none') return null;
   const products = sessionProducts(activity).join(', ');
   const tokens = activity.totals.allTokens === null ? null : `${formatTokenSpend(activity.totals.allTokens)} tok`;
+  const workActive = activeWorkSessionCount(activity);
+  if (workActive > 0) {
+    return { tone: 'active', sentence: [`${workActive} active`, products, tokens].filter(Boolean).join(' · ') };
+  }
   if (activity.activeCount > 0) {
-    return { tone: 'active', sentence: [`${activity.activeCount} active`, products, tokens].filter(Boolean).join(' · ') };
+    const refText = `Referenced by ${activity.activeCount} session${activity.activeCount === 1 ? '' : 's'} (read/reported — no task write)`;
+    return { tone: 'quiet', sentence: [refText, products, tokens].filter(Boolean).join(' · ') };
   }
   if (activity.needsAttention) {
     const since = sinceLastSeen(activity, now);

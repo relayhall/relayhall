@@ -25,6 +25,8 @@ export const BUILT_IN_WORKFLOW_GUIDANCE = [
   'search is background, not live status. Do not turn a finite Task or Report into a permanent',
   'project message board.',
   '',
+  'Shepherd: arm, park, re-arm (within run retries), change the implementer model or effort, or post guidance without implementing or approving.',
+  '',
   'A missing credential or an unresolvable dependency is a stop-and-report gate for the affected',
   'Task action. Record the blocker on that Task and continue unrelated ready work.',
   '',

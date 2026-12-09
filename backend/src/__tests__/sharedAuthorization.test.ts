@@ -4,6 +4,7 @@ import {
 import { authorizationRepository } from '../services/AuthorizationRepository';
 import { authorizationService } from '../services/AuthorizationService';
 import { accessSurfaceService } from '../services/AccessSurfaceService';
+import { toolRegistryService } from '../services/ToolRegistryService';
 import { requiredScopeFor, scopesNamedByDenial } from '../utils/scopeMap';
 
 describe('pointAuthorizationTarget', () => {
@@ -88,10 +89,11 @@ describe('pointAuthorizationTarget', () => {
     // with them. Left case-sensitive, `/tasks/FILTER-OPTIONS` was classified
     // as a Task id and answered 404 where the canonical spelling worked.
     for (const word of ['filter-options', 'ids', 'batch', 'auto-archive',
-      'operating-contract', 'aggregates', 'graph', 'bulk-archive']) {
+      'operating-contract', 'aggregates', 'graph', 'bulk-archive', 'bulk-unarchive']) {
       expect(pointAuthorizationTarget('GET', `/tasks/${word}`)).toBeNull();
       expect(pointAuthorizationTarget('GET', `/tasks/${word.toUpperCase()}`)).toBeNull();
     }
+    expect(pointAuthorizationTarget('POST', '/tasks/bulk-unarchive')).toBeNull();
     expect(pointAuthorizationTarget('GET', '/projects/STATS/distribution')).toBeNull();
     expect(pointAuthorizationTarget('GET', '/projects/stats/distribution')).toBeNull();
   });
@@ -159,6 +161,7 @@ describe('pointAuthorizationTarget', () => {
 describe('the route ceiling names the scope it checked, and only when the scope is the reason', () => {
   const BARE = 'This identity is not authorized for the requested operation';
 
+  beforeEach(() => { jest.spyOn(toolRegistryService, 'isAreaAllowedForActor').mockResolvedValue(true); });
   afterEach(() => jest.restoreAllMocks());
 
   function reply() {

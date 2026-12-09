@@ -18,16 +18,26 @@ export interface TaskSessionBy { kind: TaskSessionByKind; label: string | null }
 /** Money stays a string end to end, as on Stats; the basis is always shown. */
 export interface TaskSessionCost { currency: string | null; basis: string; amount: string; events: number }
 
+/** TRM Shepherd execution delta v2 section 6: the Task role a run's Agent was minted for. */
+export type TaskSessionAgentRole = 'implementer' | 'verifier' | 'shepherd';
+const AGENT_ROLES: readonly string[] = ['implementer', 'verifier', 'shepherd'];
+
 export interface TaskLinkedSession {
   sessionRef: string | null;
   connectorId: string | null;
   sourceProduct: string;
   state: TaskSessionState;
   by: TaskSessionBy;
+  /** Absent from an older board's answer; null for a Connector's own session or a read without detail. */
+  agentRole?: TaskSessionAgentRole | null;
   linkSource: string;
   startedAt: string;
   lastSeenAt: string;
   lastWriteAt: string | null;
+  /** Task-local last event timestamp (ISO-8601); omitted on older boards. */
+  lastTaskActivityAt?: string;
+  /** False once a focused session moves to another Task >3s later; omitted on older boards. */
+  isFocusedTask?: boolean;
   durationMs: number;
   models: string[];
   efforts: string[];
@@ -95,11 +105,22 @@ export function sessionActivityApplies(task: { status: Task['status'] | string }
   return task.status === 'in-progress' || task.status === 'review' || task.status === 'stuck';
 }
 
+/** Number of linked sessions actively writing to this Task over MCP (`mcp_write`). */
+export function activeWorkSessionCount(activity: TaskSessionActivity | undefined | null): number {
+  if (!activity) return 0;
+  return activity.sessions.filter(session => session.state === 'active' && session.linkSource === 'mcp_write').length;
+}
+
+/** True only when at least one active session wrote directly to this Task (`linkSource === 'mcp_write'`). */
+export function hasActiveWorkSession(activity: TaskSessionActivity | undefined | null): boolean {
+  return activeWorkSessionCount(activity) > 0;
+}
+
 /** Whether a card of this status shows the session line for this row (otherwise the agent-write line). */
 export function sessionLineApplies(status: string, activity: TaskSessionActivity | undefined | null): activity is TaskSessionActivity {
   if (!activity || activity.sessions.length === 0) return false;
   if (status === 'in-progress') return true;
-  return (status === 'review' || status === 'stuck') && activity.activeCount > 0;
+  return (status === 'review' || status === 'stuck') && hasActiveWorkSession(activity);
 }
 
 /** Scope = the viewer and the id set, nothing else (as for agent writes). */
@@ -140,6 +161,8 @@ function parseSession(raw: unknown, observedAt: number, requestedAt: number): Ta
     || typeof row.sourceProduct !== 'string' || typeof row.state !== 'string' || !SESSION_STATES.includes(row.state)
     || !validBy(row.by) || typeof row.linkSource !== 'string'
     || !isTime(row.startedAt) || !isTime(row.lastSeenAt) || !(row.lastWriteAt === null || isTime(row.lastWriteAt))
+    || !(row.lastTaskActivityAt === undefined || isTime(row.lastTaskActivityAt))
+    || !(row.isFocusedTask === undefined || typeof row.isFocusedTask === 'boolean')
     || !(typeof row.durationMs === 'number' && Number.isFinite(row.durationMs) && row.durationMs >= 0)
     || !isStrings(row.models) || !isStrings(row.efforts)
     || !isTokens(row.allTokens) || !isTokens(row.allTokensUnknownConvention) || !validCost(row.cost)
@@ -154,10 +177,14 @@ function parseSession(raw: unknown, observedAt: number, requestedAt: number): Ta
     sourceProduct: row.sourceProduct,
     state,
     by: { kind: by.kind, label: by.label },
+    agentRole: typeof row.agentRole === 'string' && AGENT_ROLES.includes(row.agentRole)
+      ? row.agentRole as TaskSessionAgentRole : null,
     linkSource: row.linkSource,
     startedAt: row.startedAt,
     lastSeenAt: row.lastSeenAt,
     lastWriteAt: row.lastWriteAt as string | null,
+    ...(typeof row.lastTaskActivityAt === 'string' ? { lastTaskActivityAt: row.lastTaskActivityAt } : {}),
+    ...(typeof row.isFocusedTask === 'boolean' ? { isFocusedTask: row.isFocusedTask } : {}),
     durationMs: row.durationMs as number,
     models: [...row.models],
     efforts: [...row.efforts],
@@ -357,10 +384,16 @@ const EMPTY: Snapshot = { scope: '', viewer: null, rows: new Map() };
  * failed read (the fixed 503, a timeout, a malformed answer) shows nothing
  * rather than an earlier answer, and the loop carries on.
  */
-export function useTaskSessionActivity(ids: string[], viewer: string | null): Map<string, TaskSessionActivity> {
+export function useTaskSessionActivity(
+  ids: string[],
+  viewer: string | null,
+  refreshEpoch = 0,
+): Map<string, TaskSessionActivity> {
   const scope = sessionActivityScope(ids, viewer);
   const [snapshot, setSnapshot] = useState<Snapshot>(EMPTY);
   const latest = useRef<Snapshot>(EMPTY);
+  const refreshRef = useRef<() => void>(() => {});
+  const lastRefreshEpochRef = useRef(refreshEpoch);
   useEffect(() => {
     const [scopeViewer, scopeIds] = JSON.parse(scope) as [string | null, string[]];
     let disposed = false; let generation = 0;
@@ -392,6 +425,8 @@ export function useTaskSessionActivity(ids: string[], viewer: string | null): Ma
     };
     const refresh = async () => {
       if (disposed || document.hidden || scopeIds.length === 0) return;
+      clearTimeout(timer);
+      controller?.abort();
       const current = ++generation; controller = new AbortController();
       const requestController = controller;
       const deadline = setTimeout(() => requestController.abort(), SESSION_ACTIVITY_DEADLINE_MS);
@@ -423,9 +458,21 @@ export function useTaskSessionActivity(ids: string[], viewer: string | null): Ma
       const kept = new Map([...latest.current.rows].filter(([id]) => wanted.has(id)));
       if (kept.size > 0) publish(kept);
     }
+    refreshRef.current = () => { void refresh(); };
     void refresh();
-    return () => { disposed = true; stop(); document.removeEventListener('visibilitychange', visibility); };
+    return () => {
+      disposed = true;
+      refreshRef.current = () => {};
+      stop();
+      document.removeEventListener('visibilitychange', visibility);
+    };
   }, [scope]);
+  useEffect(() => {
+    if (refreshEpoch !== lastRefreshEpochRef.current) {
+      lastRefreshEpochRef.current = refreshEpoch;
+      if (refreshEpoch > 0) refreshRef.current();
+    }
+  }, [refreshEpoch]);
   return useMemo(() => {
     if (snapshot.scope === scope) return snapshot.rows;
     // Before the effect for a new scope commits: only rows of the same viewer

@@ -6,7 +6,7 @@
  * edge (the Charter showed its numbers on the card border) unless the
  * container restores a list indent. This census derives both sides from the
  * source: the sinks are every element that renders `renderMarkdownSafe(...)`
- * through dangerouslySetInnerHTML, found by reading the components, and the
+ * through dangerouslySetInnerHTML or through MarkdownHtml (E1185), found by reading the components, and the
  * indent is a rule in the stylesheets that gives `<sink-class> ol` and
  * `<sink-class> ul` a non-zero padding-left. A new sink without its indent
  * fails here.
@@ -44,6 +44,12 @@ function sinks(): Array<{ file: string; classes: string[] }> {
       const open = source.lastIndexOf('<', match.index!);
       const tag = source.slice(open, match.index!);
       const className = /className="([^"]+)"/.exec(tag);
+      expect(className, `${path.relative(SRC, file)}: a Markdown sink without a static className`).not.toBeNull();
+      found.push({ file: path.relative(SRC, file), classes: className![1].split(/\s+/) });
+    }
+    // E1185: the same sink through MarkdownHtml (tables get the Expand control); its tag carries className and html.
+    for (const match of source.matchAll(/<MarkdownHtml\b[^>]*?\bhtml=\{renderMarkdownSafe\(/g)) {
+      const className = /className="([^"]+)"/.exec(match[0]);
       expect(className, `${path.relative(SRC, file)}: a Markdown sink without a static className`).not.toBeNull();
       found.push({ file: path.relative(SRC, file), classes: className![1].split(/\s+/) });
     }

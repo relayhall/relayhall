@@ -18,6 +18,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { SharedWritersPanel, SHARED_WRITER_STEP_UP_ACTIONS } from './SharedWritersPanel';
 import type { StepUpRequest } from './accessShared';
 import type { Principal } from '../../types/task';
+import { chooseIdentityValue, identityRowTexts } from '../principals/identityPickerTestUtils';
 
 const fetchMock = vi.fn();
 vi.mock('../../utils/auth', () => ({
@@ -149,8 +150,7 @@ describe('what it offers', () => {
     fetchMock.mockResolvedValue(listAnswer());
     renderPanel();
     await screen.findByText('Ada Lovelace');
-    const offered = Array.from((screen.getByLabelText('Account') as HTMLSelectElement).options)
-      .map((option) => option.textContent || '').join(' | ');
+    const offered = identityRowTexts(screen.getByLabelText('Account')).join(' | ');
     expect(offered).toContain('Grace Hopper (grace)');
     for (const absent of ['ada', 'system', 'dora', 'connector-laptop', 'service-account', 'agent-7', 'team']) {
       expect(offered).not.toContain(absent);
@@ -162,7 +162,7 @@ describe('what it offers', () => {
     const user = userEvent.setup();
     renderPanel();
     await screen.findByText('Ada Lovelace');
-    await user.selectOptions(screen.getByLabelText('Account'), GRACE);
+    chooseIdentityValue(screen.getByLabelText('Account'), GRACE);
     await user.type(screen.getByLabelText('Why can this Account write the shared area?'), 'too short');
     expect(screen.getByText('A reason is at least 20 characters.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Add with step-up' })).toBeDisabled();
@@ -178,7 +178,7 @@ describe('what it sends', () => {
     const user = userEvent.setup();
     renderPanel();
     await screen.findByText('Ada Lovelace');
-    await user.selectOptions(screen.getByLabelText('Account'), GRACE);
+    chooseIdentityValue(screen.getByLabelText('Account'), GRACE);
     await user.type(screen.getByLabelText('Why can this Account write the shared area?'), 'Writes the release runbook for everyone.');
     const before = fetchMock.mock.calls.length;
     await user.click(screen.getByRole('button', { name: 'Add with step-up' }));
@@ -228,7 +228,7 @@ describe('what it sends', () => {
     const user = userEvent.setup();
     renderPanel();
     await screen.findByText('Ada Lovelace');
-    await user.selectOptions(screen.getByLabelText('Account'), GRACE);
+    chooseIdentityValue(screen.getByLabelText('Account'), GRACE);
     await user.type(screen.getByLabelText('Why can this Account write the shared area?'), 'Writes the release runbook for everyone.');
     await user.click(screen.getByRole('button', { name: 'Add with step-up' }));
     fetchMock.mockResolvedValueOnce(refused(403, { success: false, code: 'STEP_UP_REQUIRED', message: 'This act requires a live single-use step-up token' }));
@@ -268,7 +268,7 @@ describe('what it sends', () => {
     expect(screen.queryByText(/GQ3/)).toBeNull();
 
     const newGroupId = '99999999-9999-4999-8999-999999999999';
-    await user.type(screen.getByLabelText('Group ID'), newGroupId);
+    await user.type(screen.getByLabelText('Group id'), newGroupId);
     await user.type(
       screen.getByLabelText('Why can this Group write the public and shared area?'),
       'Security engineering group publishes organisation advisories.',

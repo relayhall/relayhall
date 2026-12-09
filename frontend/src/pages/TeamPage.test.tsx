@@ -76,6 +76,7 @@ vi.mock('../utils/auth', () => ({
 }));
 
 import { TeamPage } from './TeamPage';
+import { chooseIdentityValue } from '../components/principals/identityPickerTestUtils';
 
 beforeEach(() => {
   role = 'owner';
@@ -118,7 +119,7 @@ describe('gate (iii): an owner appoints and removes managers, with a step-up', (
     const select = await screen.findByLabelText('Member');
     // A member who already holds a role is not offered.
     expect(within(select).queryByText('marco')).not.toBeInTheDocument();
-    await userEvent.selectOptions(select, MEMBER_ID);
+    chooseIdentityValue(select, MEMBER_ID);
     await userEvent.click(screen.getByRole('button', { name: 'Appoint manager' }));
     await confirmInDialog();
     await waitFor(() => expect(acts).toHaveLength(1));
@@ -145,7 +146,7 @@ describe('gate (iii): an owner appoints and removes managers, with a step-up', (
   test("a refusal is shown in the board's words, and nothing else is claimed", async () => {
     actStatus = 422;
     renderPage();
-    await userEvent.selectOptions(await screen.findByLabelText('Member'), MEMBER_ID);
+    chooseIdentityValue(await screen.findByLabelText('Member'), MEMBER_ID);
     await userEvent.click(screen.getByRole('button', { name: 'Appoint manager' }));
     await confirmInDialog();
     expect(await screen.findByRole('alert')).toHaveTextContent('That Account is not an active member');
@@ -170,7 +171,7 @@ describe('group knowledge space & writers (GQ2 A)', () => {
     renderPage();
     const writerSelect = (await screen.findByLabelText('Delegate knowledge writer')) as HTMLSelectElement;
     const reasonInput = screen.getByLabelText('Reason for knowledge write access') as HTMLInputElement;
-    await userEvent.selectOptions(writerSelect, MEMBER_ID);
+    chooseIdentityValue(writerSelect, MEMBER_ID);
     await userEvent.type(reasonInput, 'Maintains Platform team runbooks');
     await userEvent.click(screen.getByRole('button', { name: 'Grant writer access' }));
     await confirmInDialog();
@@ -197,7 +198,7 @@ describe('group knowledge space & writers (GQ2 A)', () => {
     renderPage();
     const writerSelect = (await screen.findByLabelText('Delegate knowledge writer')) as HTMLSelectElement;
     const reasonInput = screen.getByLabelText('Reason for knowledge write access') as HTMLInputElement;
-    await userEvent.selectOptions(writerSelect, MEMBER_ID);
+    chooseIdentityValue(writerSelect, MEMBER_ID);
     await userEvent.type(reasonInput, 'Maintains Platform team runbooks');
     await userEvent.click(screen.getByRole('button', { name: 'Grant writer access' }));
     await confirmInDialog();

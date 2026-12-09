@@ -19,6 +19,9 @@ export const HANDOFF_RENDERERS = [
   'grant-bulk-revoke',
   'knowledge-source-registration',
   'knowledge-shared-writer',
+  'knowledge-repository-rebuild',
+  'knowledge-repository-attach',
+  'knowledge-repository-unregister',
   'approvals-read',
 ] as const;
 export type HandoffRendererKey = (typeof HANDOFF_RENDERERS)[number];
@@ -42,6 +45,8 @@ export const RENDERABLE_CHANGE_TARGET_TYPES = [
   'project.default_verifier', 'phase.default_verifier',
   'task.roles', 'charter.revision', 'phase.goal', 'task.access', 'phase.access', 'report.visibility',
   'plugin.capability', 'knowledge.compartment', 'knowledge.shared_writer',
+  'knowledge.repository_register', 'knowledge.repository_update', 'knowledge.repository_attach',
+  'knowledge.repository_detach', 'knowledge.repository_unregister', 'knowledge.repository_rebuild',
 ] as const;
 
 /** The approve fields the dashboard drawer sends, which a CLI approval may carry (section 6.1). */
@@ -146,6 +151,9 @@ export const HANDOFF_ACT_WORDS: Record<string, string> = {
   'knowledge.source.register': 'Register a knowledge source',
   'knowledge.shared-writer.add': 'Add a shared writer to a knowledge source',
   'knowledge.shared-writer.remove': 'Remove a shared writer from a knowledge source',
+  'knowledge.repository.rebuild': 'Rebuild a knowledge repository CodeMap',
+  'knowledge.repository.attach': 'Attach a knowledge repository to a Group or Project',
+  'knowledge.repository.unregister': 'Unregister a knowledge repository',
   [READ_HANDOFF_ACT]: 'Let the program read your approvals inbox for five minutes',
 };
 

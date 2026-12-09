@@ -1,0 +1,110 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/relayhall/relayhall-backend
+  tag: "1.0.0-beta.241"
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  name: ""
+  automountServiceAccountToken: false
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 3001
+  sessionAffinity: None
+
+ingress:
+  enabled: false
+  className: ""
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  hosts:
+    - host: relayhall.example.internal
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+networkPolicy:
+  enabled: true
+  ingressFrom: []
+  postgresCidrs: []
+  egressHttpsCidrs: []
+
+database:
+  poolMax: 10
+  telemetryPoolMax: 2
+  directPort: 5432
+  pooledPort: 6432
+  existingSecretName: relayhall-db-credentials
+  hostKey: DB_HOST
+  portKey: DB_PORT
+  nameKey: DB_NAME
+  userKey: DB_USER
+  passwordKey: DB_PASSWORD
+  urlKey: DATABASE_URL
+  directHostKey: DB_DIRECT_HOST
+
+realtime:
+  transport: postgres
+
+lifecycle:
+  migrateOnBoot: false
+  strictSchemaReadiness: true
+
+shutdown:
+  drainMs: 15000
+  preStopSleepSeconds: 5
+  terminationGracePeriodSeconds: 45
+
+probes:
+  livenessPath: /livez
+  readinessPath: /readiness
+
+pdb:
+  enabled: true
+  minAvailable: 1
+  maxUnavailable: null
+
+hpa:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 75
+  targetMemoryUtilizationPercentage: 80
+  scaleDownStabilizationWindowSeconds: 300
+  scaleUpStabilizationWindowSeconds: 60
+
+topologySpreadConstraints: []
+affinity: {}
+
+relaybrainRemote:
+  enabled: false
+  port: 8765
+  podSelectorLabels:
+    app.kubernetes.io/name: relaybrain-api
+  egressCidrs: []
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: 1000m
+    memory: 1Gi

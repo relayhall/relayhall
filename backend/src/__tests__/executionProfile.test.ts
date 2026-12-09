@@ -67,7 +67,7 @@ function armPool(): void {
 
 async function expectRefusal(input: unknown, status: number, code: string): Promise<void> {
   try {
-    await validateConnectorProfile(input);
+    await validateConnectorProfile(input, null, false);
     throw new Error(`expected ProfileValidationError ${code}, got success`);
   } catch (e) {
     if (e instanceof ProfileValidationError) {
@@ -95,7 +95,7 @@ describe('valid profiles', () => {
       serviceId: 'my-runner',
       options: { template: 'patch-fleet' },
       parameters: { template: { inventoryLimit: 'web*', deployKey: 'semaphore-deploy-key' } },
-    });
+    }, null, false);
     expect(profile.serviceId).toBe(SERVICE_ID);
     expect(profile.descriptorVersion).toBe(1);
     expect(profile.options.template).toBe('patch-fleet');
@@ -109,7 +109,7 @@ describe('valid profiles', () => {
       serviceId: 'my-runner',
       descriptorVersion: 2,
       options: { model: 'claude-fable-5' },
-    });
+    }, null, false);
     expect(profile.descriptorVersion).toBe(2);
   });
 });

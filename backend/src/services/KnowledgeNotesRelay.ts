@@ -36,7 +36,8 @@ import { pool } from '../db/connection';
 import type { AuthRequest } from '../middleware/auth';
 import { dialKnowledgeSource } from './KnowledgeDialClient';
 import { dialTrustFor, type EndpointTrustRow } from './KnowledgeEndpointTrust';
-import { evaluateKnowledgeArms, isBoardSource, type KnowledgeSourceArmRow } from './KnowledgeArmEvaluator';
+import { evaluateKnowledgeArms, isBoardSource, type KnowledgeArmEvaluation, type KnowledgeSourceArmRow } from './KnowledgeArmEvaluator';
+import { knowledgeProjectNarrowing, narrowingAdmitsUnplacedRead, type KnowledgeProjectNarrowing } from './KnowledgeProjectNarrowing';
 import { signKnowledgeAssertion } from './KnowledgeAssertionSigner';
 import type { KnowledgeHandlePayload } from './KnowledgeHandleSealer';
 import { resolveChannelCredential, channelAuthDialOptions } from './KnowledgeChannelAuth';
@@ -95,6 +96,12 @@ export type KnowledgeNotesRelayResult =
     answer: Record<string, unknown>;
     /** The categories the source's CURRENT descriptor declares. */
     declaredCategories: readonly string[];
+    /**
+     * S0a (card 029705b4): the Project-coverage allow-list for this read. The
+     * executor validates the answer first, then releases only the notes this
+     * narrowing admits by placement (a start note it refuses conceals the read).
+     */
+    narrowing: KnowledgeProjectNarrowing;
     /** Records the read's outcome in the get audit (`<read>:<outcome>`). */
     audit: (outcome: string) => Promise<void>;
   };
@@ -145,7 +152,7 @@ export async function relayKnowledgeNotesList(
   req: AuthRequest,
   input: {
     sourceId: string;
-    prepare: (current: KnowledgeSourceBlock, descriptorVersion: number) => KnowledgeNotesListPrepared;
+    prepare: (current: KnowledgeSourceBlock, descriptorVersion: number, arms: KnowledgeArmEvaluation) => KnowledgeNotesListPrepared;
     auditCompartment: string;
     auditRef?: string;
   },
@@ -156,8 +163,8 @@ export async function relayKnowledgeNotesList(
     read: 'list',
     sourceId: input.sourceId,
     version: (row) => row.current_descriptor_version,
-    prepare: (current, descriptorVersion) => {
-      const outcome = input.prepare(current, descriptorVersion);
+    prepare: (current, descriptorVersion, arms) => {
+      const outcome = input.prepare(current, descriptorVersion, arms);
       if (!outcome.ok) return outcome;
       prepared = { filter: outcome.filter, descriptorVersion };
       return { ok: true, body: { filter: outcome.filter, ...outcome.body } };
@@ -190,7 +197,11 @@ export async function relayKnowledgeNotesEdges(
     read: 'edges',
     sourceId: input.sourceId,
     version: () => input.descriptorVersion,
-    prepare: () => ({ ok: true, body: input.body }),
+    // S0a (card 029705b4): an edges answer names no compartment, so nothing in it can be
+    // placed in a matched Project; a Project-only caller is refused before the dial.
+    prepare: (_current, _dv, arms) => (narrowingAdmitsUnplacedRead(knowledgeProjectNarrowing(req, input.sourceId, arms))
+      ? { ok: true, body: input.body }
+      : { ok: false, refused: 'not_authorized' }),
     auditCompartment: '*',
     auditRef: 'edges',
     ...(input.auditRef ? { auditId: input.auditRef } : {}),
@@ -203,7 +214,7 @@ interface RelayInput {
   /** The descriptor version whose compartment mode is checked: the handle's pinned one, or (list) the current one. */
   version: (row: SourceRow) => number | null;
   /** The read's request fields beside protocol_version and assertion, decided against the CURRENT block; or a refusal. */
-  prepare: (current: KnowledgeSourceBlock, descriptorVersion: number) => { ok: true; body: Record<string, unknown> } | { ok: false; refused: string };
+  prepare: (current: KnowledgeSourceBlock, descriptorVersion: number, arms: KnowledgeArmEvaluation) => { ok: true; body: Record<string, unknown> } | { ok: false; refused: string };
   auditCompartment: string;
   /** The raw ref the audit hashes (a list read hashes the word `list`: it addresses no note). */
   auditRef: string;
@@ -272,7 +283,7 @@ async function relay(
     return refuse('not_supported');
   }
   // ── THE READ'S OWN FIELDS, decided against that block before anything is signed or sent ──
-  const prepared = input.prepare(current, version as number);
+  const prepared = input.prepare(current, version as number, arms);
   if (!prepared.ok) {
     await audit(prepared.refused);
     return { ok: false, refused: prepared.refused };
@@ -329,5 +340,8 @@ async function relay(
     await audit('source_refused');
     return refuse('source_refused');
   }
-  return { ok: true, answer, declaredCategories: current.categories ?? [], audit };
+  const declaredCategories = current.categories ?? [];
+  // The board never reaches here (refused above), so every read here is relayed.
+  const narrowing = knowledgeProjectNarrowing(req, row.id, arms);
+  return { ok: true, answer, declaredCategories, narrowing, audit };
 }

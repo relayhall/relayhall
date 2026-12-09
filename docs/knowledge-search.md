@@ -37,12 +37,79 @@ for the knowledge compartment; nothing is granted until it is approved.
   an archive search it too. Your choice is remembered in this browser for
   your Account only.
 
+On the dashboard these choices sit under the search box in one row labelled
+**Filters:**; each pill opens its list.
+
 ## Results
 
 Results are grouped by source, in each source's own order. Each result shows
 its content kind, category and compartment, its source, and its **score**: the
 source's own relevance figure, kept between 0 and 1 by the core. The core
 never re-ranks results across sources.
+
+A count line above the results says how many there are and from how many
+sources ("11 results from 2 sources"). The MCP answer prints the same line
+under `# Results`, and `relayhall knowledge search --explain` prints it first.
+
+Each source is asked for its first 8 results. When a source returns all 8,
+**Show more from <source>** asks that one source again, with the same search,
+for up to 25 (the most `limitPerSource` allows; the search contract has no
+cursor) and puts its answer in place of the first 8, in the source's own
+order. At 25 the page says that this is the most one search returns per
+source; if the source does not answer, the first results stay and the page
+says so. On REST and MCP the same reach is `limitPerSource` (1 to 25); on the
+CLI it is `--limit-per-source`.
+
+### No close match
+
+Search by meaning always finds nearest neighbours, so even a nonsense query
+returns results. A source can rate each result `strong` or `weak`
+(`match.strength`, selector amendment v1.5); the core keeps any other value
+out of the answer, so such a result counts as unrated. RelayBrain rates results
+once its `rating_thresholds` setting (`meaning` Tm, `words` Tw) is configured:
+a result is weak when its meaning is below Tm **and** its word share is below
+Tw.
+
+The dashboard shows **No close match. Nearest results by meaning:** above the
+results, and the MCP answer and `--explain` print the same sentence, when there
+is at least one result and every source that returned results rated at least
+one of them and rated none of them `strong`. Unrated results inside such a
+source do not change that. A source that returned results but rated none of
+them makes the core say nothing about closeness; a source that returned no
+results is not considered. The results stay as the sources sent them: the core
+drops and re-orders nothing.
+
+**Choosing Tm and Tw.** Measure them on the embedding model, query and
+document prompts and distance your search actually uses, over a local corpus,
+never a live store. One measurement on this repository's `docs/` (55 files cut
+into 1,195 chunks of at most 1,200 characters, a file scoring its best chunk)
+used 48 answer-bearing queries (40 English, 8 Polish, each labelled with the
+file or files that answer it) and 40 no-answer queries (emoji, gibberish such
+as `qa_nonexistent_xyz_9988` and `asdfghjkl`, punctuation, and
+out-of-domain questions in English and Polish). A query counts as flagged when
+all of its top 8 results are weak.
+
+| | Top-1 meaning, min / median / max |
+|---|---|
+| answer-bearing | 0.72 / 0.78 / 0.84 |
+| no-answer | 0.56 / 0.63 / 0.74 |
+
+| Tm, Tw | no-answer flagged | answer-bearing wrongly flagged | answer-bearing top hit strong |
+|---|---|---|---|
+| 0.72, 0.6 | 32 / 40 | 0 / 48 | 48 / 48 |
+| 0.73, 0.6 | 36 / 40 | 1 / 48 | 46 / 48 |
+| 0.74, 0.6 | 38 / 40 | 2 / 48 | 45 / 48 |
+| 0.75, 0.6 | 39 / 40 | 3 / 48 | 44 / 48 |
+| 0.73, 0.25 | 26 / 40 | 1 / 48 | 47 / 48 |
+
+In that measurement the meaning scores of the two kinds overlapped between
+0.72 and 0.74 (gibberish and punctuation-only queries reached 0.74; Polish
+questions against English text bottomed out at 0.72), so no meaning floor alone
+separated them, and the word share did the rest at Tw = 0.6 (a result is strong
+when at least 60% of the query's words appear in it). At 0.73 / 0.6 the one
+wrongly flagged query was Polish against an English-only corpus; 0.72 / 0.6
+flagged no answer-bearing query. The values are a setting of the source
+(`rating_thresholds`), not of the core.
 
 **Why this matched** opens the explain view for one result. It is built only
 from what the answer already carries: the source, the score and position, the
@@ -96,11 +163,35 @@ An empty result list says which kind of empty it is: nothing matched in the
 sources that answered, no source answered, or no source was searched with
 this selection.
 
+## Overview
+
+The **Overview** tab (`?tab=overview`) shows per-source **Second Brain** content
+and document digestion statistics fetched on demand from
+`GET /knowledge-source-content-statistics/{id}` (MCP
+`relayhall_knowledge_content_statistics_get`, CLI
+`relayhall knowledge-content-statistics <source-id>`). The core routes the
+request through the same audience check it applies everywhere:
+
+- **`estate` (root, administrator login session, or administrator credential):**
+  shows broker/native health status, vault note counts by tier and source,
+  vector index counts and active embedding generation details, ingestion and
+  document digestion pipelines, vault health counters, and time-series vault
+  growth (`day` or `week` granularity over `30`, `90`, or `365` days, with
+  compartment, note-type, and author scope filters).
+- **`own` (every other caller holding `knowledge-contents:read`):** shows only
+  the caller's own readable note, map-of-content, document, wikilink, and orphan
+  counts by tier or note type, the caller's own document digestion counters, and
+  the caller's own readable growth series — never estate totals, filenames, or
+  unshared compartment labels.
+- **Built-in board source:** answers `supported: false` (`404` on absent or
+  unauthorized source ids; `503` when an external source is unreachable).
+
 ## Sources
 
-The **Sources** tab (the Knowledge page has two tabs, **Search** and
-**Sources**; the search state is kept while you look at the other tab) lists the
-knowledge sources you may search. For each: its name, kind, protocol version,
+The **Sources** tab (alongside **Overview**, **Search**, **Repositories**, and —
+when permitted or declared by a source — **Access**, **Notes**, and **Graph**;
+search state is preserved while visiting other tabs) lists the knowledge
+sources you may search. For each: its name, kind, protocol version,
 categories and compartments, and its **reachability** over the last seven days:
 how many searches and reads reached it, how many failed at the source (a
 timeout, an outage, an answer the core had to drop as invalid), when it last
@@ -220,8 +311,35 @@ answer, made for you.
 - **Before the link index update.** A source whose link index does not carry
   the update the list needs answers `not_available_yet`, shown as "Available
   after the link index update", never as an empty list.
-- **Clusters** (a grouped list) are not part of Browse; they come with the
-  graph view.
+- **Clusters** (a grouped list by compartment, category, or topic map) live on
+  the **Graph** tab rather than in Browse.
+
+## Graph
+
+<a id="graph"></a>
+
+The **Graph** tab (`?tab=graph`, shown when at least one readable source
+declares `notes.list: true` or both `neighbourhood` and `edges`) and the
+standalone local view (`/knowledge/graph`) render an interactive, strictly
+reader-scoped relationship map using the same protocol-2 endpoints:
+
+- **Galaxy overview (`?tab=graph`):** groups up to 60 readable clusters by
+  `Compartment` (`project`, `group`, `repository`, `shared`, `base`, `personal`),
+  `Category`, or `Topic maps / MOC`, draws up to 240 cross-cluster links, tracks
+  unlinked items via an `unlinked` badge, and expands hubs in bounded
+  `+50` / `+100` / `+200` / `Load all` batches (capped at 1,000 canvas nodes)
+  with bounded `POST /knowledge-contents/edges` checks (`<= 25` handles per
+  batch).
+- **Local relationship map (`/knowledge/graph` or `Focus node map`):** walks
+  `GET /knowledge-contents/neighbourhood` to depth 1 or 2 (`<= 24` neighbours per
+  page, `<= 150` nodes / `400` edges) with directional edge encoding
+  (outgoing, backlink, bidirectional) and clickable Task/Report provenance
+  chips (unreadable Tasks and Reports are omitted silently).
+- **Filters and Node Viewer:** client-side node-kind and edge-layer filters
+  narrow already-loaded map elements without bypassing server scope filters; the
+  docked node viewer loads paged `Outgoing` links (with `raw` anchor text where
+  allowed), `Backlinks`, and `Tasks & Reports` references alongside an inline
+  **Quick peek** reader, full keyboard navigation, and a `List view` mode.
 
 ### Maps and links
 
@@ -291,12 +409,13 @@ answer, made for the reader. No note is read per link.
   read, and nothing else of the note. Otherwise the page shows the usual
   refusal.
 
-### Backlinks and the links among notes (reads only)
+### Backlinks and the links among notes
 
-Two more reads follow their own `notes` flags, `backlinks: true` and
-`edges: true`. The core relays them for any source that declares them; the
-dashboard panels that use them come later, and until a source declares a flag
-its read answers `not_supported`.
+Two additional read flags, `backlinks: true` and `edges: true`, follow the same
+per-source `notes` capability declaration. The **Graph** tab, **Maps and links**
+explorer, and full-page reader inspect them whenever a source declares them;
+until a source declares a flag, its read answers `not_supported`, and until its
+link index is populated, it answers `not_available_yet`.
 
 - **Backlinks.** `GET /knowledge-contents/backlinks?handle=…&after=…` (MCP
   `relayhall_knowledge_note_links` with `view: "backlinks"`, CLI
@@ -357,8 +476,25 @@ page starts it again) and counts nothing from sources you cannot read.
   Account's, unless it is an administrator credential (owner ruling E612), which
   sees the estate as a signed-in administrator does.
 
-Some figures are counted inside the knowledge service and never reach the
-core: index and storage size, items and chunks per collection, items by
-source, ingestion pipeline status, retrieval quality, content health, items
-over time and the service's own health checks. The panel names them under
-**Not shown here** instead of estimating them.
+The **Source status** panel counts only searches and reads dialled through the
+core. Index size, vector counts per collection, items by source, ingestion and
+digestion pipeline state, vault health checks, and growth over time live inside
+each external knowledge source and appear on the **Overview** tab via
+`GET /knowledge-source-content-statistics/{id}` (and for administrators on
+**Stats > Work**).
+
+## Knowledge Fabric parity inventory (2085210)
+
+This table tracks legacy Knowledge Fabric Second Brain dashboard and curation
+features (`SB-Dashboard 0–5` / `SB-CURATE 1–3`) against RelayHall core
+protocol-2, Native PostgreSQL note storage, and the Knowledge views:
+
+| Legacy Knowledge Fabric item | Legacy behavior | Current RelayHall status | Notes / boundary |
+|---|---|---|---|
+| `SB-DASH-0` / `SB-DASH-1`: stats & vector counts | Read-only `/v0/stats` (`KF_CRED` stats-only audience, per-collection Qdrant counts, user collapse) + `/mcp` read tools | **Shipped & superseded (`KV-S8`)** | `GET /knowledge-source-content-statistics/{id}` (`stats_version: 3`), **Overview** tab (`KnowledgeOverviewTab`), MCP `relayhall_knowledge_content_statistics_get`, CLI `knowledge-content-statistics`, split into server-decided `estate` vs `own` views. |
+| `SB-DASH`: linkgraph overview (`600s` cache) | Broker `/v0/stats/linkgraph` in-memory graph rebuild | **Shipped & superseded (`KV-G6b`..`G10`)** | Indexed live cluster/galaxy reads (`<= 60` clusters across Compartments/Groups/Repositories/Categories/MOCs, `<= 240` cross-cluster links), strictly reader-scoped per query with no stale cache. |
+| `SB-DASH`: pipelines, vault health & growth | Static `/v0/health-report` & broker notes-over-time | **Shipped (`KV-S8` + `E1526`)** | `KnowledgeOverviewTab` + `KnowledgeOverviewGrowthCard` (`day`/`week` over `30`/`90`/`365` days, compartment/type/author facets) + **Repositories** tab (`KnowledgeRepositoriesTab`). |
+| `SB-CURATE-1`: semantic similarity edges | `GET /v0/stats/semantic-edges` Qdrant `search-matrix` pairs (zero vault writes) | **Deferred / not ported** | Core protocol-2 relays author wikilinks (`links`, `backlinks`, `edges`, `neighbourhood`); computed similarity edges are not exposed on core routes yet. |
+| `SB-CURATE-2`: curator hub note writes | Dedicated curator credential writing `shared/hubs` notes | **Superseded by write door** | `POST /knowledge-writes/propose\|preview\|commit` governs note/document writes and reserves `moc-`/`hub-` stems (`reserved_name`), while Native PG maintains cluster/MOC navigation server-side. |
+| `SB-CURATE-3`: hub `summary` & `members` metadata | Hub node tooltip metadata attached to `/v0/stats/linkgraph` | **Shipped / superseded (`KV-G6b+` / Line 6)** | Replaced by live cluster `noteCount`/`docCount`/`mocCount` badges and `<KnowledgeNodeViewer />` (`Outgoing`, `Backlinks`, `Tasks & Reports`, `Quick peek`). |
+| Unbounded graph export | Full-vault unsealed node/edge JSON download | **Intentional non-goal (`E836`)** | Replaced by bounded caps (`60` clusters, `150` local / `1,000` galaxy nodes, `24`/page cursors) and opaque per-principal sealed handles. |

@@ -111,6 +111,30 @@ Claude Code and Codex, which runs a harness binary only after it passes
 publisher trust) in
 [connector-onboarding.md](connector-onboarding.md#the-local-connector).
 
+## Where to run each setup step
+
+The last step of Connect your agent labels every block with where it runs, in
+what, and what it changes, and its first line names the path it took and why.
+Which blocks you get depends on the client and the computer:
+
+| Client and computer | Path | You do | The agent or the installer does |
+| --- | --- | --- | --- |
+| Claude Code, Codex, VS Code or Antigravity on Windows, when the board serves a signed Windows client and **Confirm each new device** is on | Agent-first (pairing) | Paste the setup prompt into the agent's chat on that computer. When the page shows **Confirm this device**, check that its three words match the ones the installer printed, then click **Approve** | Downloads and checks the client, stops and asks you if that computer already has a connector for this harness and board, installs the connector (the token in Windows protected storage, the agent's MCP entry, a sign-in task, telemetry), then runs `relayhall connector check` and opens its board session |
+| The same harnesses on Windows, otherwise | Manual: the installer, in a terminal | Run the install line in a terminal on that computer, not in the agent's chat. Paste the token, shown once, only at the installer's hidden prompt. Then paste the bootstrap prompt into the agent's chat | The same install; the token passes through your clipboard once |
+| The same harnesses on macOS or Linux | Manual: the client's settings | Put the token in the client's settings or environment with the block for that client, then paste the bootstrap prompt into the agent's chat | Nothing is installed: the installer keeps tokens only in Windows protected storage in this version |
+| Gemini CLI, or any other MCP client (the Generic MCP client template) | Manual: the client's settings | As above | Nothing is installed: there is no installer for it |
+| A script, a CI job or a server (the API script template) | Manual: your CI or server secret store | Store the token as a secret for the job, never in a repository | Nothing is installed; the connection is pinned to the REST API, so the MCP bootstrap prompt does not apply |
+
+On macOS and Linux the wizard does not offer the agent-first path, even when
+the board serves a signed client for that system: the installer refuses there
+before it reads the pairing code, so the wizard takes the manual path and says
+why. To add a computer to a harness connection you already have, use My
+connections > *connection* > **Pair a computer**, or
+`relayhall connectors pair` in your own terminal. Tier B clients that sign in
+with OAuth (above) get their token from that sign-in and need none of these
+steps. Details:
+[Agent-first setup (pairing)](connector-onboarding.md#agent-first-setup-pairing).
+
 ## Being woken: the connector's ring
 
 For Claude Code and Codex CLI the local connector is also what wakes the

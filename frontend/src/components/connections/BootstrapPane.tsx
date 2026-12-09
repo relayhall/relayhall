@@ -5,6 +5,10 @@ import type { SegmentedOption } from '../ui/SegmentedControl';
 import {
   BootstrapTab, ConnectionTransport, TAB_LABELS, tabAppliesToTransport,
 } from '../../types/connections';
+import {
+  INSTALLER_OTHER_OS_NOTE, INSTALLER_TOKEN_RULE, SetupPlace, WHERE,
+} from '../../types/connectionSteps';
+import { SetupStep } from './StepWhere';
 import './connections.css';
 
 /**
@@ -58,6 +62,16 @@ import './connections.css';
  * credential, and they are the same in the one-time pack and on re-show. They
  * are MCP instructions, so an `api`-pinned connection says so instead of
  * offering a prompt its credential would be refused for.
+ *
+ * NUMBERED, AND EVERY BLOCK SAYS WHERE (card 008d6ef1, slice A). The pane is a
+ * short run of numbered blocks, each with a strip naming the machine it runs
+ * on, what it runs in and what it changes, and one block marked "Start here".
+ * For a harness on Windows the order is install line, then the token beside
+ * "paste it only at the installer's hidden prompt", then the bootstrap prompt
+ * for the agent's chat; the setup line moves under Technical details. A
+ * harness on macOS or Linux, and every other template, is set up by hand, so
+ * the manual blocks are step 1 there, "In: the client's settings" (or the CI
+ * or server secret store for an API script).
  */
 
 export interface BootstrapPaneProps {
@@ -101,6 +115,12 @@ export interface BootstrapPaneProps {
   installLine?: string | null;
   /** What the installer does not do for this harness yet (`installNoteFor`). */
   installNote?: string | null;
+  /**
+   * Where the token arm is used (`setupPlaceFor`). Absent, it follows from the
+   * pane's own inputs: an install line means a harness on Windows, an `api`
+   * pin means a script, anything else is a client set up by hand.
+   */
+  place?: SetupPlace;
 }
 
 const TAB_ORDER: BootstrapTab[] = ['claudeCode', 'codex', 'generic', 'cli'];
@@ -173,8 +193,11 @@ const FILE_HINT: Record<BootstrapTab, string> = {
 export const BootstrapPane: React.FC<BootstrapPaneProps> = ({
   mcpConfig, cliEnv, bootstrapLine, boardEndpoint, transport,
   initialTab = 'claudeCode', carriesSecret, footer, recovery,
-  bootstrapPrompt, configurationGuidance, installLine, installNote,
+  bootstrapPrompt, configurationGuidance, installLine, installNote, place,
 }) => {
+  const where: SetupPlace = place ?? (installLine ? 'harness-windows' : transport === 'api' ? 'script' : 'client');
+  /** The installer runs on Windows only in this version, so only that place leads with it. */
+  const leadsWithInstaller = Boolean(installLine) && where === 'harness-windows';
   const admits = useMemo(
     () => TAB_ORDER.filter((tab) => tabAppliesToTransport(tab, transport)),
     [transport],
@@ -287,71 +310,124 @@ export const BootstrapPane: React.FC<BootstrapPaneProps> = ({
     </>
   );
 
+  const promptBlock = bootstrapPrompt && mcpAdmitted ? (
+    <div className="conn-copyblock conn-bootstrap-prompt">
+      <div className="conn-copyblock-head">
+        <span className="conn-copyblock-title">
+          <MessageSquareText size={16} aria-hidden="true" /> Bootstrap prompt
+        </span>
+        <button
+          type="button"
+          className="conn-copybtn"
+          onClick={() => copy('prompt', bootstrapPrompt)}
+          aria-label="Copy the bootstrap prompt"
+        >
+          {copied === 'prompt'
+            ? <><Check size={16} aria-hidden="true" /> Copied</>
+            : <><Copy size={16} aria-hidden="true" /> Copy</>}
+        </button>
+      </div>
+      <pre className="conn-copyblock-body conn-copyblock-body--wrap" data-testid="bootstrap-prompt"><code>{bootstrapPrompt}</code></pre>
+    </div>
+  ) : null;
+
+  const promptNotApplicable = bootstrapPrompt && !mcpAdmitted ? (
+    <p className="conn-note">
+      This connection is pinned to the {transport} transport, so the MCP bootstrap prompt does not
+      apply to it. Use the block above.
+    </p>
+  ) : null;
+
+  const setupLine = (
+    <div className="conn-bootstrap-line">
+      <span className="conn-bootstrap-line-label">Setup line</span>
+      <p className="conn-bootstrap-line-text">{bootstrapLine}</p>
+    </div>
+  );
+
+  const showsInstallerToken = carriesSecret && Boolean(tokenValue);
+
   return (
     <div className="conn-bootstrap">
-      {installLine && (
+      {leadsWithInstaller && installLine && (
         <section className="conn-install" aria-labelledby="conn-install-title">
-          <div className="conn-copyblock">
-            <div className="conn-copyblock-head">
-              <span id="conn-install-title" className="conn-copyblock-title">
-                <Terminal size={16} aria-hidden="true" /> Install the connector
-              </span>
-              <button
-                type="button"
-                className="conn-copybtn"
-                onClick={() => copy('install', installLine)}
-                aria-label="Copy the install line"
-              >
-                {copied === 'install'
-                  ? <><Check size={16} aria-hidden="true" /> Copied</>
-                  : <><Copy size={16} aria-hidden="true" /> Copy</>}
-              </button>
-            </div>
-            <pre className="conn-install-body" data-testid="install-line"><code>{installLine}</code></pre>
-          </div>
-          {carriesSecret && tokenValue && (
+          <SetupStep number={1} title="Run the install line in a terminal" where={WHERE.installLine} startHere>
             <div className="conn-copyblock">
               <div className="conn-copyblock-head">
-                <span className="conn-copyblock-title">
-                  <Terminal size={16} aria-hidden="true" /> Token for the installer
+                <span id="conn-install-title" className="conn-copyblock-title">
+                  <Terminal size={16} aria-hidden="true" /> Install the connector
                 </span>
                 <button
                   type="button"
                   className="conn-copybtn"
-                  onClick={() => copy('installer-token', tokenValue)}
-                  aria-label="Copy the token for the installer"
+                  onClick={() => copy('install', installLine)}
+                  aria-label="Copy the install line"
                 >
-                  {copied === 'installer-token'
+                  {copied === 'install'
                     ? <><Check size={16} aria-hidden="true" /> Copied</>
                     : <><Copy size={16} aria-hidden="true" /> Copy</>}
                 </button>
               </div>
-              <pre className="conn-install-body" data-testid="installer-token"><code>{tokenValue}</code></pre>
+              <pre className="conn-install-body" data-testid="install-line"><code>{installLine}</code></pre>
             </div>
+            <p className="conn-bootstrap-hint">
+              It needs the RelayHall CLI
+              (<code className="conn-inline-code">cli/relayhall</code> from the RelayHall repository) and
+              Python 3.10 or newer. It asks for the token at a hidden prompt: paste it there, never on the
+              command line.
+              {carriesSecret ? '' : ' The token was shown once, when the connection was made.'}
+            </p>
+            <p className="conn-bootstrap-hint" data-testid="install-what">
+              On Windows the installer keeps the token in Windows&rsquo; per-user protected storage (DPAPI),
+              points the client&rsquo;s MCP entry at the connector&rsquo;s local proxy so the client&rsquo;s
+              configuration never holds the token, and registers a task that starts the connector when you
+              sign in, without administrator rights. Then run{' '}
+              <code className="conn-inline-code">relayhall connector check</code>;{' '}
+              <code className="conn-inline-code">relayhall connector uninstall</code> removes what it added.
+            </p>
+            {installNote && <p className="conn-bootstrap-hint" data-testid="install-note">{installNote}</p>}
+            <p className="conn-bootstrap-hint">
+              The installer does not run on macOS or Linux yet. There, set the client up by hand below.
+            </p>
+          </SetupStep>
+          {showsInstallerToken && tokenValue && (
+            <SetupStep number={2} title="Give the installer its token" where={WHERE.installerToken}>
+              <div className="conn-copyblock">
+                <div className="conn-copyblock-head">
+                  <span className="conn-copyblock-title">
+                    <Terminal size={16} aria-hidden="true" /> Token for the installer
+                  </span>
+                  <button
+                    type="button"
+                    className="conn-copybtn"
+                    onClick={() => copy('installer-token', tokenValue)}
+                    aria-label="Copy the token for the installer"
+                  >
+                    {copied === 'installer-token'
+                      ? <><Check size={16} aria-hidden="true" /> Copied</>
+                      : <><Copy size={16} aria-hidden="true" /> Copy</>}
+                  </button>
+                </div>
+                <pre className="conn-install-body" data-testid="installer-token"><code>{tokenValue}</code></pre>
+              </div>
+              <p className="conn-bootstrap-hint">{INSTALLER_TOKEN_RULE}</p>
+            </SetupStep>
           )}
-          <p className="conn-bootstrap-hint">
-            Run the line on the machine where this client runs, with the RelayHall CLI
-            (<code className="conn-inline-code">cli/relayhall</code> from the RelayHall repository) and
-            Python 3.10 or newer. It asks for the token at a hidden prompt: paste it there, never on the
-            command line.
-            {carriesSecret ? '' : ' The token was shown once, when the connection was made.'}
-          </p>
-          <p className="conn-bootstrap-hint" data-testid="install-what">
-            On Windows the installer keeps the token in Windows&rsquo; per-user protected storage (DPAPI),
-            points the client&rsquo;s MCP entry at the connector&rsquo;s local proxy so the client&rsquo;s
-            configuration never holds the token, and registers a task that starts the connector when you
-            sign in, without administrator rights. Then run{' '}
-            <code className="conn-inline-code">relayhall connector check</code>;{' '}
-            <code className="conn-inline-code">relayhall connector uninstall</code> removes what it added.
-          </p>
-          {installNote && <p className="conn-bootstrap-hint" data-testid="install-note">{installNote}</p>}
-          <p className="conn-bootstrap-hint">
-            The installer does not run on macOS or Linux yet. There, set the client up by hand below.
-          </p>
         </section>
       )}
 
-      {installLine ? (
+      {leadsWithInstaller && promptBlock && (
+        <SetupStep
+          number={showsInstallerToken ? 3 : 2}
+          title="Start the agent's board session"
+          where={WHERE.bootstrapAfterInstall}
+        >
+          {promptBlock}
+        </SetupStep>
+      )}
+      {leadsWithInstaller && promptNotApplicable}
+
+      {leadsWithInstaller ? (
         <details className="conn-manual" data-testid="manual-setup">
           <summary className="conn-manual-summary">Set up by hand instead</summary>
           <p className="conn-warn" role="note">
@@ -363,40 +439,32 @@ export const BootstrapPane: React.FC<BootstrapPaneProps> = ({
           </p>
           {manualSetup}
         </details>
-      ) : manualSetup}
-
-      {bootstrapPrompt && mcpAdmitted && (
-        <div className="conn-copyblock conn-bootstrap-prompt">
-          <div className="conn-copyblock-head">
-            <span className="conn-copyblock-title">
-              <MessageSquareText size={16} aria-hidden="true" /> Bootstrap prompt
-            </span>
-            <button
-              type="button"
-              className="conn-copybtn"
-              onClick={() => copy('prompt', bootstrapPrompt)}
-              aria-label="Copy the bootstrap prompt"
-            >
-              {copied === 'prompt'
-                ? <><Check size={16} aria-hidden="true" /> Copied</>
-                : <><Copy size={16} aria-hidden="true" /> Copy</>}
-            </button>
-          </div>
-          <pre className="conn-copyblock-body conn-copyblock-body--wrap" data-testid="bootstrap-prompt"><code>{bootstrapPrompt}</code></pre>
-        </div>
+      ) : (
+        <>
+          {where === 'harness-other-os' && <p className="conn-bootstrap-hint">{INSTALLER_OTHER_OS_NOTE}</p>}
+          <SetupStep
+            number={1}
+            title={where === 'script' ? 'Store the token where the script runs' : 'Set up the client'}
+            where={where === 'script' ? WHERE.manualScript : WHERE.manualClient}
+            startHere
+          >
+            {manualSetup}
+          </SetupStep>
+          {promptBlock && (
+            <SetupStep number={2} title="Start the agent's board session" where={WHERE.bootstrapAfterManual}>
+              {promptBlock}
+            </SetupStep>
+          )}
+          {promptNotApplicable}
+        </>
       )}
 
-      {bootstrapPrompt && !mcpAdmitted && (
-        <p className="conn-note">
-          This connection is pinned to the {transport} transport, so the MCP bootstrap prompt does not
-          apply to it. Use the block above.
-        </p>
-      )}
-
-      <div className="conn-bootstrap-line">
-        <span className="conn-bootstrap-line-label">Setup line</span>
-        <p className="conn-bootstrap-line-text">{bootstrapLine}</p>
-      </div>
+      {leadsWithInstaller ? (
+        <details className="conn-manual" data-testid="token-technical-details">
+          <summary className="conn-manual-summary">Technical details</summary>
+          {setupLine}
+        </details>
+      ) : setupLine}
 
       {copied === 'blocked' && (
         <p className="conn-warn" role="status">

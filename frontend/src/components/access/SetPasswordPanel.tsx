@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { KeyRound } from 'lucide-react';
 import { Button } from '../Button';
-import { Select } from '../ui/Select';
+import { IdentityPicker } from '../principals/IdentityPicker';
 import { authenticatedFetch } from '../../utils/auth';
 import { mayManagePasswordFor } from '../../utils/administratorSession';
 import type { Principal } from '../../types/task';
@@ -52,8 +52,9 @@ export const SetPasswordPanel: React.FC<{
   principals: Principal[];
   issuerRole: string | null;
   ownPrincipalId: string | null;
+  onSearchTargets?: (query: string) => void;
   surface: (kind: 'notice' | 'error', message: string) => void;
-}> = ({ principals, issuerRole, ownPrincipalId, surface }) => {
+}> = ({ principals, issuerRole, ownPrincipalId, onSearchTargets, surface }) => {
   const [principalId, setPrincipalId] = useState('');
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
@@ -134,20 +135,17 @@ export const SetPasswordPanel: React.FC<{
         <div className="axm-editor-grid">
           <div className="form-group">
             <label htmlFor="axm-password-principal">Account</label>
-            <Select
+            <IdentityPicker
               id="axm-password-principal"
               required
               value={principalId}
-              onChange={(event) => { setPrincipalId(event.target.value); setOutcome(null); }}
-            >
-              <option value="">Choose an Account&hellip;</option>
-              {targets.map((candidate) => (
-                <option key={candidate.id} value={candidate.id}>
-                  {candidate.displayName ? `${candidate.displayName} (${candidate.handle})` : candidate.handle}
-                  {' '}&middot; {candidate.role || 'no role'}
-                </option>
-              ))}
-            </Select>
+              onChange={(next) => { setPrincipalId(next); setOutcome(null); }}
+              leadingOptions={[{ value: '', label: 'Choose an Account…' }]}
+              candidates={targets}
+              context={principals}
+              onSearchChange={onSearchTargets}
+              labelFor={(candidate) => `${candidate.displayName ? `${candidate.displayName} (${candidate.handle})` : candidate.handle} · ${candidate.role || 'no role'}`}
+            />
           </div>
           <div className="form-group">
             <label htmlFor="axm-password-value">

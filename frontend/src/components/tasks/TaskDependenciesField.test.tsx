@@ -14,6 +14,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, test, vi } from 'vitest';
 import { authenticatedFetch } from '../../utils/auth';
+import type { Task } from '../../types/task';
 import { TaskDependenciesField, TaskDependentsList, dependencyRefusalMessage, type DependencyAccess } from './TaskDependenciesField';
 
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
@@ -27,11 +28,23 @@ const both = (add: boolean, remove: boolean): DependencyAccess => ({
   remove: { allowed: remove, reason: remove ? null : 'TASK_ADMIN_REQUIRED' },
 });
 
-function mount(access: DependencyAccess | undefined, dependencies = [{ id: DEP, title: 'Ship the door', status: 'stuck' }]) {
+function mount(
+  access: DependencyAccess | undefined,
+  dependencies: Array<{ id: string; title: string; status?: string }> = [{ id: DEP, title: 'Ship the door', status: 'stuck' }],
+  options: { blocked?: boolean; blockingTasks?: Task['blockingTasks']; loading?: boolean; failed?: boolean } = {},
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const invalidate = vi.spyOn(client, 'invalidateQueries');
   const view = render(<QueryClientProvider client={client}><MemoryRouter>
-    <TaskDependenciesField taskId={SELF} access={access} dependencies={dependencies} loading={false} failed={false} />
+    <TaskDependenciesField
+      taskId={SELF}
+      access={access}
+      dependencies={dependencies}
+      blocked={options.blocked}
+      blockingTasks={options.blockingTasks}
+      loading={options.loading ?? false}
+      failed={options.failed ?? false}
+    />
   </MemoryRouter></QueryClientProvider>);
   return { ...view, invalidate };
 }
@@ -41,8 +54,11 @@ function answer(routes: (url: string, init?: RequestInit) => Response | undefine
     ?? new Response(JSON.stringify({ success: false, error: 'unexpected' }), { status: 500 }));
 }
 
+// E1237: the picker reads the board's admitted-before-limit search, one column per status.
 const search = (tasks: Array<{ id: string; title: string }>) => (url: string) =>
-  url.startsWith('/api/tasks?') ? new Response(JSON.stringify({ success: true, tasks })) : undefined;
+  url.startsWith('/api/tasks/board?')
+    ? new Response(JSON.stringify({ success: true, columns: { todo: { items: tasks.map((task) => ({ ...task, status: 'todo' })), total: tasks.length } } }))
+    : undefined;
 
 async function openPickerAndSearch(term = 'door') {
   fireEvent.click(screen.getByRole('button', { name: 'Add Dependency' }));
@@ -78,8 +94,10 @@ test('the picker searches the board for readable Tasks and sends the same reques
   const { invalidate } = mount(both(true, false));
   const results = await openPickerAndSearch();
   const searchUrl = new URL(String(vi.mocked(authenticatedFetch).mock.calls[0][0]), 'http://x');
-  expect(searchUrl.pathname).toBe('/api/tasks');
-  expect(Object.fromEntries(searchUrl.searchParams)).toEqual({ q: 'door', excludeTaskId: SELF, limit: '20' });
+  expect(searchUrl.pathname).toBe('/api/tasks/board');
+  expect(Object.fromEntries(searchUrl.searchParams)).toEqual({
+    q: 'door', statuses: 'todo,in-progress,review,stuck,ideas,completed', perColumn: '8',
+  });
   // Neither the Task itself nor a listed Dependency is offered.
   expect(within(results).getAllByRole('listitem')).toHaveLength(1);
   fireEvent.click(within(results).getByRole('button', { name: 'Add dependency on Open the door' }));
@@ -234,4 +252,49 @@ test('E939: long 140+ char existing and candidate Dependency titles wrap in thei
   } finally {
     style.remove();
   }
+});
+
+test('E1244: unblocked Task with no dependencies shows No Dependencies and omits hidden-blocker marker', () => {
+  mount(both(false, false), [], { blocked: false, blockingTasks: [] });
+  expect(screen.getByText('No Dependencies')).toBeInTheDocument();
+  expect(screen.queryByText('Blocked by work you cannot see.')).not.toBeInTheDocument();
+});
+
+test('E1244: blocked Task with no visible dependencies shows plain marker instead of No Dependencies and discloses identical DOM for 1 vs N hidden blockers', () => {
+  const oneHidden = mount(both(false, false), [], { blocked: true, blockingTasks: [] });
+  const oneHtml = oneHidden.container.innerHTML;
+  expect(screen.getByText('Blocked by work you cannot see.')).toBeInTheDocument();
+  expect(screen.queryByText('No Dependencies')).not.toBeInTheDocument();
+  cleanup();
+
+  // Server compresses N hidden blockers to the same single bit (`blocked: true, blockingTasks: []`).
+  const manyHidden = mount(both(false, false), [], { blocked: true, blockingTasks: [] });
+  expect(manyHidden.container.innerHTML).toBe(oneHtml);
+});
+
+test('E1244: blocked Task with only completed visible dependencies still renders those links plus the hidden-blocker marker', () => {
+  mount(both(false, false), [{ id: DEP, title: 'Finished public work', status: 'completed' }], { blocked: true, blockingTasks: [] });
+  expect(screen.getByRole('link', { name: 'Finished public work' })).toHaveAttribute('href', `/tasks/${DEP}`);
+  expect(screen.getByText('Blocked by work you cannot see.')).toBeInTheDocument();
+});
+
+test('E1244: blocked Task with a visible open blocker omits the hidden-blocker marker (single-bit concealment)', () => {
+  mount(
+    both(false, false),
+    [{ id: DEP, title: 'Ship the door', status: 'stuck' }],
+    { blocked: true, blockingTasks: [{ id: DEP, title: 'Ship the door' }] },
+  );
+  expect(screen.getByRole('link', { name: 'Ship the door' })).toHaveAttribute('href', `/tasks/${DEP}`);
+  expect(screen.queryByText('Blocked by work you cannot see.')).not.toBeInTheDocument();
+});
+
+test('E1244: loading or failed dependency fetch never prematurely shows the hidden-blocker marker', () => {
+  mount(both(false, false), [], { blocked: true, blockingTasks: [], loading: true });
+  expect(screen.getByText('Loading…')).toBeInTheDocument();
+  expect(screen.queryByText('Blocked by work you cannot see.')).not.toBeInTheDocument();
+  cleanup();
+
+  mount(both(false, false), [], { blocked: true, blockingTasks: [], failed: true });
+  expect(screen.getByRole('alert')).toHaveTextContent('Dependencies could not be loaded.');
+  expect(screen.queryByText('Blocked by work you cannot see.')).not.toBeInTheDocument();
 });

@@ -290,7 +290,7 @@ describe('every filter the route allows: in the bar, in the URL, at the server',
     const types = screen.getByRole('group', { name: 'Type: Every type' });
     expect(within(types).getAllByRole('checkbox').map((box) => box.parentElement!.textContent)).toEqual([
       'Task created or archived', 'Status moved', 'Task updated', 'Stuck', 'Review requested', 'Report', 'Phase',
-      'Project', 'Skill', 'Skill version decided', 'Approval', 'Connector hold',
+      'Project', 'Skill', 'Skill version decided', 'Approval', 'Connector hold', 'Connector disclosure',
     ]);
     await userEvent.click(within(types).getByRole('checkbox', { name: 'Report' }));
     await userEvent.click(within(types).getByRole('checkbox', { name: 'Status moved' }));
@@ -298,6 +298,25 @@ describe('every filter the route allows: in the bar, in the URL, at the server',
     await waitFor(() => expect(lastQuery().get('type')).toBe('status,report'));
     await waitFor(() => expect(rowTitles()).toEqual(['Task 30', 'Night report']));
     expect(screen.getByRole('group', { name: 'Type: 2 types' })).toBeInTheDocument();
+  });
+
+  test('E1436: the Scope control is the shared segmented control on its own full row, sized to its content; the filters are toggle chips that stay checkboxes', async () => {
+    renderAt();
+    await screen.findByRole('link', { name: 'Task 30' });
+    await unfold();
+    const scope = screen.getByRole('radiogroup', { name: 'Whose activity' });
+    // The shared recipe, plus the class that lets it keep its content width and wrap inside its shell.
+    expect(scope).toHaveClass('segmented-control', 'timeline-panel-scope');
+    expect(within(scope).getAllByRole('radio').map((option) => option.textContent)).toEqual(['Everything I can see', 'My work']);
+    // Its own full row: the grid never squeezes it into one narrow column.
+    expect(scope.closest('fieldset')).toHaveClass('timeline-panel-group', 'timeline-panel-group--wide');
+    const types = screen.getByRole('group', { name: 'Type: Every type' });
+    const boxes = within(types).getAllByRole('checkbox');
+    expect(boxes).toHaveLength(13);
+    for (const box of boxes) expect(box.closest('label')).toHaveClass('timeline-panel-toggle');
+    const access = screen.getByRole('checkbox', { name: 'Access changes' });
+    expect(access.closest('label')).toHaveClass('timeline-panel-toggle');
+    expect(document.querySelector('.timeline-panel-check')).toBeNull();
   });
 
   test('project, then its current phase, person, days, My work and Access changes each write the URL and reach the server', async () => {
@@ -318,7 +337,7 @@ describe('every filter the route allows: in the bar, in the URL, at the server',
     await waitFor(() => expect(lastQuery().get('phase')).toBe(PHASE));
     await user.click(screen.getByLabelText('Person'));
     await user.type(screen.getByRole('searchbox', { name: 'Search Person' }), 'owner');
-    await user.click(screen.getByRole('option', { name: 'owner-one' }));
+    await user.click(screen.getByRole('treeitem', { name: /^owner-one/ }));
     await waitFor(() => expect(lastQuery().get('person')).toBe(PERSON));
     fireEvent.change(screen.getByLabelText('From'), { target: { value: '2026-10-01' } });
     await waitFor(() => expect(lastQuery().get('since')).toBe(new Date(2026, 9, 1).toISOString()));
@@ -671,6 +690,30 @@ describe('the folded filter bar, its chips and the text search (owner ruling E45
     await userEvent.clear(box);
     await userEvent.type(box, 'nothing like this{Enter}');
     expect(await screen.findByText('Nothing on the timeline matches these filters.')).toBeInTheDocument();
+  });
+
+  test('D-61: a service invoker-disclosure notice row renders Connector disclosure, readable diff, and links to /settings/services', async () => {
+    const noticeRow = {
+      key: 'feed:service-1',
+      at: '2026-10-28T10:00:00.000Z',
+      kind: 'service' as const,
+      label: 'Connector disclosure',
+      actor: { id: 'admin-1', name: 'admin-one' },
+      object: { type: 'service' as const, id: 'svc-1', title: 'github-ops' },
+      project: null,
+      detail: {
+        disclosureDoor: 'direct',
+        widens: ['allGroups'],
+        narrows: [],
+        groupAddedCount: 1,
+        groupRemovedCount: 0,
+      },
+    };
+    scripted = { '': { items: [noticeRow as unknown as TimelineItem], nextCursor: null } };
+    renderAt('/action-center?tab=timeline&type=service');
+    expect(await screen.findByRole('link', { name: 'github-ops' })).toHaveAttribute('href', '/settings/services');
+    expect(screen.getByText('Connector disclosure')).toBeInTheDocument();
+    expect(screen.getByText(/Disclosure widened/)).toBeInTheDocument();
   });
 
   test('a searched view never marks the Timeline seen, and a link\'s overlong search is cut to the maximum', async () => {

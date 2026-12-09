@@ -185,6 +185,18 @@ vi.mock('./utils/auth', () => ({
       if (url.includes('/knowledge-sources')) return ok({ success: true, sources: [] });
       if (url.includes('/projects')) return ok({ success: true, projects: [{ id: CHANGE_PROJECT, name: 'Garden notes' }] });
       if (url.includes('/approvals?view=hub')) return ok({ success: true, view: 'hub', approvals: [changeItem(url.includes('kind=change') ? 'requester' : 'decider')] });
+      // My requests reads view=mine (design v0.2, cards aa3f2a58 / 86bdd138): the requester's own row.
+      if (url.includes('/approvals?view=mine')) {
+        return ok({ success: true, view: 'mine', limit: 50, nextCursor: null, approvals: [{
+          id: CHANGE_ID, kind: 'change', targetType: 'knowledge.compartment', summary: 'Read access to the notes of Garden notes for reader-one',
+          filedBy: { principalId: 'p1', handle: 'owner-account', layer: 'account' }, forWhom: { principalId: 'p-reader', handle: 'reader-one' },
+          status: 'pending', statusReason: null, reason: 'My assistant needs my project notes.', requestedAt: new Date().toISOString(),
+          lapsesAt: new Date(Date.now() + 86400000 * 14).toISOString(), decidedAt: null,
+          deciders: { rule: 'Root, an administrator signed in to the dashboard, or the owner of every object it names, with step-up.' },
+          decidableByYou: false, needsSomeoneElse: true, collect: null, refs: { task: null, phase: null, project: null },
+          fieldDiff: changeItem('requester').fieldDiff, withdrawable: true, openIn: null,
+        }] });
+      }
     }
     if (url.endsWith(`/approvals/${APPROVAL_ID}`)) {
       return ok({ success: true, approval: APPROVALS[0], events: [

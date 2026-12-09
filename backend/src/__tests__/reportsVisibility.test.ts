@@ -27,6 +27,7 @@ jest.mock('../services/WebhookService', () => ({
 
 import reportsRoutes from '../routes/reports';
 import { reportManager } from '../services/ReportManager';
+import * as reportVisibility from '../services/ReportVisibility';
 
 const manager = reportManager as jest.Mocked<typeof reportManager>;
 const { ReportManager } = jest.requireActual('../services/ReportManager');
@@ -99,6 +100,34 @@ describe('report visibility plumbing (no enforcement)', () => {
       const opts = manager.list.mock.calls[0][0] as Record<string, unknown>;
       expect('visibility' in opts).toBe(false);
     });
+  });
+
+  it('GET /reports?fields=summary and GET /reports/:id return visibility from ReportManager', async () => {
+    const row = { id: RID, title: 'T', visibility: 'private', task_ids: [] };
+    const filterList = jest.spyOn(reportVisibility, 'filterVisibleReports').mockResolvedValueOnce([row] as never);
+    const filterPromo = jest.spyOn(reportVisibility, 'filterVisiblePromotions').mockResolvedValueOnce([{ ...row, content: 'C' }] as never);
+    manager.list.mockResolvedValueOnce({
+      reports: [row as never],
+      total: 1,
+      hasMore: false,
+    });
+    manager.getById.mockResolvedValueOnce({ ...row, content: 'C' } as never);
+    try {
+      await withServer(async base => {
+        const listRes = await fetch(`${base}/reports?fields=summary`);
+        expect(listRes.status).toBe(200);
+        const listBody = (await listRes.json()) as { reports: Array<{ visibility: string }> };
+        expect(listBody.reports[0].visibility).toBe('private');
+
+        const getRes = await fetch(`${base}/reports/${RID}`);
+        expect(getRes.status).toBe(200);
+        const getBody = (await getRes.json()) as { report: { visibility: string } };
+        expect(getBody.report.visibility).toBe('private');
+      });
+    } finally {
+      filterList.mockRestore();
+      filterPromo.mockRestore();
+    }
   });
 });
 

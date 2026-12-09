@@ -73,6 +73,7 @@ import type { McpCallContext } from './rest';
 import { RELAYHALL_VERSION } from '../version';
 import { BUILT_IN_WORKFLOW_GUIDANCE } from '../utils/workflowGuidance';
 import { runInGatewayOboContext } from '../utils/gatewayOboContext';
+import { toolRegistryService } from '../services/ToolRegistryService';
 
 /**
  * The protocol revision this server speaks: read from the pinned SDK, and
@@ -200,6 +201,13 @@ async function runMcpToolExecution(
   let errorCode: McpActionErrorCode | null = null;
   const startedAt = performance.now();
   try {
+    const areaCheck = await toolRegistryService.isMcpToolAreaAllowed(tool.name, caller, args);
+    if (!areaCheck.allowed) {
+      throw new McpToolError(
+        `TOOL_AREA_RESTRICTED: Access to the '${areaCheck.area ?? 'unknown'}' tool area is restricted to its configured audience`,
+        403,
+      );
+    }
     const invoke = async () => await tool.handler(args, ctx);
     const text = caller?.gatewayOboContext
       ? await runInGatewayOboContext(caller.gatewayOboContext, invoke)

@@ -626,6 +626,11 @@ class RingRoutes:
             return 401, {"error": "Unauthorized"}
         query = dict(_urlparse.parse_qsl(parsed.query))
         if method == "GET" and route == "/api/tasks":
+            # TRM Shepherd execution delta v2 section 2 (catch-up): the To Do Tasks a Shepherd shepherds.
+            if query.get("shepherdPrincipalId") and query.get("status") == "todo" and "unassigned" not in query:
+                rows = [json.loads(json.dumps(t)) for t in reversed(list(self.tasks.values()))
+                        if t["status"] == "todo" and t.get("shepherdPrincipalId") == query["shepherdPrincipalId"]]
+                return 200, {"success": True, "tasks": rows[:min(int(query.get("limit", "100")), 100)]}
             # The list route's rows (TaskManagerDB.queryTasks, LIMIT capped at 100, OFFSET), for the waiting-work
             # read: status=todo, no Assignee, newest first (ORDER BY created_at DESC: the Task added last is the
             # newest). The board's list carries no lifecycleAccess.

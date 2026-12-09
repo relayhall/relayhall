@@ -87,6 +87,12 @@ function renderAs(me: unknown, scopes: string[] | null) {
   render(<MemoryRouter initialEntries={['/admin/identities']}><PrincipalsPage /></MemoryRouter>);
 }
 
+async function renderAdminRolesTab() {
+  renderAs(ME_ADMIN, ['root']);
+  await userEvent.click(await screen.findByRole('tab', { name: 'Roles & passwords' }));
+  await screen.findByRole('heading', { name: /^Roles$/ });
+}
+
 const rolesSection = () => screen.getByRole('heading', { name: /^Roles$/ }).closest('section')!;
 
 afterEach(() => { cleanup(); vi.clearAllMocks(); fetchCalls.length = 0; responses.role = null; });
@@ -97,7 +103,7 @@ const entryOf = (role: string) => CATALOGUE.find((entry) => entry.role === role)
 async function pickTessa(section: HTMLElement) {
   await userEvent.click(within(section).getByLabelText('Account'));
   await userEvent.type(screen.getByRole('searchbox', { name: 'Search Account' }), 'tessa');
-  await userEvent.click(within(screen.getByRole('listbox', { name: 'Account' })).getByRole('option', { name: /Tessa/ }));
+  await userEvent.click(within(screen.getByRole('tree', { name: 'Account' })).getByRole('treeitem', { name: /Tessa/ }));
 }
 
 /** Choose an Account and a role, press Change role, and return the dialog. */
@@ -112,6 +118,8 @@ async function openConfirmation(role: string) {
 describe('who is offered the control', () => {
   test('an admin session', async () => {
     renderAs(ME_ADMIN, ['root']);
+    expect(screen.queryByRole('heading', { name: /^Roles$/ })).not.toBeInTheDocument();
+    await userEvent.click(await screen.findByRole('tab', { name: 'Roles & passwords' }));
     expect(await screen.findByRole('heading', { name: /^Roles$/ })).toBeInTheDocument();
   });
 
@@ -133,8 +141,7 @@ describe('who is offered the control', () => {
 
 describe('what the control offers', () => {
   test('an admin is offered every assignable role', async () => {
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     const options = within(rolesSection()).getByLabelText(/New role/).querySelectorAll('option');
     const values = Array.from(options).map((option) => option.getAttribute('value')).filter(Boolean);
     expect(values).toContain('admin');
@@ -155,11 +162,10 @@ describe('what the control offers', () => {
   });
 
   test('the target list leaves out the caller, `system` and the break-glass identity', async () => {
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     await userEvent.click(within(rolesSection()).getByLabelText('Account'));
-    const labels = within(screen.getByRole('listbox', { name: 'Account' })).getAllByRole('option').map((option) => option.textContent);
-    expect(labels).toEqual(['Choose an identity…', 'Tessa (tessa) · human · viewer']);
+    const labels = within(screen.getByRole('tree', { name: 'Account' })).getAllByRole('treeitem').map((option) => option.textContent);
+    expect(labels).toEqual(['Choose an identity…', 'Tessa (tessa) · human · viewer · Person']);
     await userEvent.keyboard('{Escape}');
   });
 });
@@ -168,8 +174,7 @@ describe('the control is reachable', () => {
   test('axe finds no structural violation in the Roles section', async () => {
     // The colour-contrast rule needs a layout engine jsdom does not have; the
     // pairing matrix owns that, per Theme, in scripts/check-design-contrast.py.
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     const results = await axe.run(rolesSection(), {
       rules: { 'color-contrast': { enabled: false } },
       resultTypes: ['violations'],
@@ -178,8 +183,7 @@ describe('the control is reachable', () => {
   });
 
   test('both controls are labelled, and the section is named by its heading', async () => {
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     const section = rolesSection();
     expect(within(section).getByLabelText('Account')).toBeInTheDocument();
     expect(within(section).getByLabelText(/New role/)).toBeInTheDocument();
@@ -189,8 +193,7 @@ describe('the control is reachable', () => {
 
 describe('what the control does', () => {
   test('POSTs the role to the act and reports what the server said', async () => {
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     const dialog = await openConfirmation('editor');
     await userEvent.click(within(dialog).getByRole('button', { name: 'Change role' }));
 
@@ -210,16 +213,14 @@ describe('what the control does', () => {
         message: "Cannot assign role 'admin' — it is above your own authority ('operator').",
       },
     };
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     const dialog = await openConfirmation('editor');
     await userEvent.click(within(dialog).getByRole('button', { name: 'Change role' }));
     expect(await screen.findByText(/above your own authority/)).toBeInTheDocument();
   });
 
   test('the act cannot fire before both fields are chosen', async () => {
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     const section = rolesSection();
     expect(within(section).getByRole('button', { name: 'Change role' })).toBeDisabled();
     await pickTessa(section);
@@ -228,8 +229,7 @@ describe('what the control does', () => {
   });
 
   test('pressing Change role asks first, and Cancel sends nothing', async () => {
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     const dialog = await openConfirmation('editor');
     await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -239,14 +239,12 @@ describe('what the control does', () => {
 
 describe('every role is explained from the catalogue (card a2d1e317)', () => {
   test('the catalogue is read from the board, once', async () => {
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     await waitFor(() => expect(fetchCalls.filter((call) => call.url.endsWith('/principals/roles'))).toHaveLength(1));
   });
 
   test('the role list in the Roles section equals the catalogue', async () => {
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     const list = await within(rolesSection()).findByRole('list', { name: 'Role catalogue' });
     const items = within(list).getAllByRole('listitem');
     expect(items.map((item) => item.querySelector('.role-cat-name')?.textContent)).toEqual(CATALOGUE.map((entry) => entry.role));
@@ -260,8 +258,7 @@ describe('every role is explained from the catalogue (card a2d1e317)', () => {
   });
 
   test('every role the selector offers has its entry under the selector', async () => {
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     await within(rolesSection()).findByRole('list', { name: 'Role catalogue' });
     const section = rolesSection();
     await pickTessa(section);
@@ -277,8 +274,7 @@ describe('every role is explained from the catalogue (card a2d1e317)', () => {
   });
 
   test('the confirmation names the Account and both roles, and shows the same entry as the list', async () => {
-    renderAs(ME_ADMIN, ['root']);
-    await screen.findByRole('heading', { name: /^Roles$/ });
+    await renderAdminRolesTab();
     await within(rolesSection()).findByRole('list', { name: 'Role catalogue' });
     const dialog = await openConfirmation('editor');
     expect(dialog).toHaveTextContent(/carries the role viewer now/);

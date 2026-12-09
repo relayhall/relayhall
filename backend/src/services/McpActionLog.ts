@@ -149,6 +149,11 @@ export const MCP_ACTION_TARGET_ARGUMENTS: Readonly<Record<string, ReadonlyArray<
     relayhall_task_native_review: [['task', 'task']],
     relayhall_review_run: [['task', 'task']],
     relayhall_review_reject: [['task', 'task']],
+    relayhall_review_escalate: [['task', 'task']],
+    relayhall_subtask_escalate: [['task', 'task']],
+    relayhall_task_roles_set: [['task', 'task']],
+    relayhall_task_rearm: [['task', 'task']],
+    relayhall_task_guide: [['task', 'task']],
     relayhall_lease_claim: [['task', 'task']],
     relayhall_lease_renew: [['task', 'task']],
     relayhall_lease_release: [['task', 'task']],
@@ -157,6 +162,7 @@ export const MCP_ACTION_TARGET_ARGUMENTS: Readonly<Record<string, ReadonlyArray<
     // Report
     relayhall_report_get: [['reportId', 'report']],
     relayhall_report_update: [['reportId', 'report']],
+    relayhall_report_restore: [['reportId', 'report']],
     // Phase
     relayhall_phase_get: [['phaseId', 'phase']],
     relayhall_phase_update: [['phaseId', 'phase']],

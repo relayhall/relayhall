@@ -17,6 +17,25 @@ import {
   normalizeVenueClearanceScopes,
 } from './GatewaySecurity';
 
+export interface GatewayVenueWatchdogRecord {
+  venueBindingId: string;
+  installationId: string;
+  platformProvider: string;
+  workspaceId: string;
+  venueKind: GatewayVenueKind;
+  venueExternalId: string;
+  venueNameHint: string | null;
+  clearanceEpoch: number;
+  lastCheckedAt: string | null;
+  lastAcknowledgedEpoch: number;
+  surplusMemberCount: number;
+  mutedReason: 'surplus_membership' | 'stale_check' | 'epoch_unacked' | null;
+  overrideUntil: string | null;
+  overrideByPrincipalId: string | null;
+  overrideReason: string | null;
+  effectiveMuted: boolean;
+}
+
 export interface GatewayVenueRecord {
   id: string;
   installationId: string;
@@ -162,6 +181,13 @@ export class GatewayVenueService {
         [bindingId, clearanceScopes, projectFilterIds, inheritToThreads, venueNameHint, parentVenueExternalId],
       );
       const record = mapVenue(updated.rows[0]);
+      await client.query(
+        `UPDATE gateway_venue_watchdog_state
+            SET muted_reason = CASE WHEN muted_reason IS NULL AND last_acknowledged_epoch < $2 THEN 'epoch_unacked' ELSE muted_reason END,
+                updated_at = NOW()
+          WHERE venue_binding_id = $1`,
+        [record.id, record.clearanceEpoch],
+      );
       await auditService.record({
         action: 'gateway.venue.override',
         actor: auditActor,
@@ -384,6 +410,13 @@ export class GatewayVenueService {
       [current.id, nextScopes, nextProjectFilterIds, nextInherit],
     );
     const record = mapVenue(updated.rows[0]);
+    await client.query(
+      `UPDATE gateway_venue_watchdog_state
+          SET muted_reason = CASE WHEN muted_reason IS NULL AND last_acknowledged_epoch < $2 THEN 'epoch_unacked' ELSE muted_reason END,
+              updated_at = NOW()
+        WHERE venue_binding_id = $1`,
+      [record.id, record.clearanceEpoch],
+    );
     await auditService.record({
       action: 'gateway.venue.narrow',
       actor: auditActor,
@@ -466,6 +499,359 @@ export class GatewayVenueService {
       clearanceScopes: [] as GatewayWorkPlaneScope[],
       projectFilterIds: null,
       venueEpoch: 0,
+    };
+  }
+
+  async listWatchdogStates(filters: { installationId?: string } = {}): Promise<GatewayVenueWatchdogRecord[]> {
+    const params: unknown[] = [];
+    let extra = '';
+    if (filters.installationId) {
+      if (!UUID_PATTERN.test(filters.installationId)) {
+        throw new GatewayError(400, 'INVALID_ID', 'installationId must be a valid UUID');
+      }
+      params.push(filters.installationId.toLowerCase());
+      extra = ` AND gvb.installation_id = $${params.length}`;
+    }
+    const r = await pool.query(
+      `SELECT gvb.id AS venue_binding_id, gvb.installation_id, gvb.platform_provider, gvb.workspace_id,
+              gvb.venue_kind, gvb.venue_external_id, gvb.venue_name_hint, gvb.clearance_epoch,
+              w.last_checked_at, w.last_acknowledged_epoch, w.surplus_member_count,
+              w.muted_reason, w.override_until, w.override_by_principal_id, w.override_reason
+         FROM gateway_venue_bindings gvb
+         LEFT JOIN gateway_venue_watchdog_state w ON w.venue_binding_id = gvb.id
+        WHERE gvb.revoked_at IS NULL${extra}
+        ORDER BY gvb.bound_at DESC`,
+      params,
+    );
+    const now = Date.now();
+    return r.rows.map((row) => {
+      const overrideActive = row.override_until && new Date(row.override_until).getTime() > now;
+      const clearanceEpoch = Number(row.clearance_epoch);
+      const lastAcked = row.last_acknowledged_epoch === null || row.last_acknowledged_epoch === undefined
+        ? clearanceEpoch
+        : Number(row.last_acknowledged_epoch);
+      const surplus = Number(row.surplus_member_count ?? 0);
+      const mutedReason = row.muted_reason ? String(row.muted_reason) as GatewayVenueWatchdogRecord['mutedReason'] : null;
+      const effectiveMuted = !overrideActive && (mutedReason !== null || surplus > 0 || lastAcked < clearanceEpoch);
+      return {
+        venueBindingId: String(row.venue_binding_id),
+        installationId: String(row.installation_id),
+        platformProvider: String(row.platform_provider),
+        workspaceId: String(row.workspace_id),
+        venueKind: String(row.venue_kind) as GatewayVenueKind,
+        venueExternalId: String(row.venue_external_id),
+        venueNameHint: row.venue_name_hint ? String(row.venue_name_hint) : null,
+        clearanceEpoch,
+        lastCheckedAt: row.last_checked_at ? new Date(row.last_checked_at).toISOString() : null,
+        lastAcknowledgedEpoch: lastAcked,
+        surplusMemberCount: surplus,
+        mutedReason,
+        overrideUntil: row.override_until ? new Date(row.override_until).toISOString() : null,
+        overrideByPrincipalId: row.override_by_principal_id ? String(row.override_by_principal_id) : null,
+        overrideReason: row.override_reason ? String(row.override_reason) : null,
+        effectiveMuted,
+      };
+    });
+  }
+
+  private async resolveGatewayOwnedVenueWithin(
+    client: PoolClient,
+    gatewayServiceId: string,
+    input: {
+      venueBindingId?: unknown;
+      platformProvider?: unknown;
+      workspaceId?: unknown;
+      venueKind?: unknown;
+      venueExternalId?: unknown;
+    },
+  ) {
+    if (typeof input.venueBindingId === 'string' && input.venueBindingId.trim()) {
+      const id = input.venueBindingId.trim().toLowerCase();
+      if (!UUID_PATTERN.test(id)) throw new GatewayError(400, 'INVALID_ID', 'venueBindingId must be a valid UUID');
+      const r = await client.query(
+        `SELECT gvb.*, gi.gateway_service_id
+           FROM gateway_venue_bindings gvb
+           JOIN gateway_installations gi ON gi.id = gvb.installation_id
+          WHERE gvb.id = $1 AND gvb.revoked_at IS NULL AND gi.revoked_at IS NULL
+          FOR UPDATE OF gvb`,
+        [id],
+      );
+      const row = r.rows[0];
+      if (!row || String(row.gateway_service_id).toLowerCase() !== gatewayServiceId.toLowerCase()) {
+        throw new GatewayError(403, 'GATEWAY_INSTALLATION_NOT_BOUND', 'Venue binding does not belong to calling gateway');
+      }
+      return mapVenue(row);
+    }
+
+    const platformProvider = typeof input.platformProvider === 'string' ? input.platformProvider.trim().toLowerCase() : '';
+    const workspaceId = typeof input.workspaceId === 'string' ? input.workspaceId.trim() : '';
+    const venueKind = typeof input.venueKind === 'string' ? input.venueKind.trim() : '';
+    const venueExternalId = typeof input.venueExternalId === 'string' ? input.venueExternalId.trim() : '';
+    if (!platformProvider || !workspaceId || !venueKind || !venueExternalId) {
+      throw new GatewayError(422, 'INVALID_VENUE', 'venueBindingId or (platformProvider, workspaceId, venueKind, venueExternalId) required');
+    }
+    const r = await client.query(
+      `SELECT gvb.*, gi.gateway_service_id
+         FROM gateway_venue_bindings gvb
+         JOIN gateway_installations gi ON gi.id = gvb.installation_id
+        WHERE gvb.platform_provider = $1 AND gvb.workspace_id = $2
+          AND gvb.venue_kind = $3 AND gvb.venue_external_id = $4
+          AND gvb.revoked_at IS NULL AND gi.revoked_at IS NULL
+        FOR UPDATE OF gvb`,
+      [platformProvider, workspaceId, venueKind, venueExternalId],
+    );
+    const row = r.rows[0];
+    if (!row || String(row.gateway_service_id).toLowerCase() !== gatewayServiceId.toLowerCase()) {
+      throw new GatewayError(403, 'GATEWAY_INSTALLATION_NOT_BOUND', 'Venue binding does not belong to calling gateway');
+    }
+    return mapVenue(row);
+  }
+
+  async reportWatchdogWithin(
+    client: PoolClient,
+    gatewayServiceId: string,
+    auditActor: AuditActor,
+    input: {
+      venueBindingId?: unknown;
+      platformProvider?: unknown;
+      workspaceId?: unknown;
+      venueKind?: unknown;
+      venueExternalId?: unknown;
+      surplusMemberCount?: unknown;
+    },
+  ): Promise<GatewayVenueWatchdogRecord> {
+    const venue = await this.resolveGatewayOwnedVenueWithin(client, gatewayServiceId, input);
+    const count = Number(input.surplusMemberCount);
+    if (!Number.isInteger(count) || count < 0) {
+      throw new GatewayError(422, 'INVALID_SURPLUS_COUNT', 'surplusMemberCount must be an integer >= 0');
+    }
+
+    const res = await client.query(
+      `INSERT INTO gateway_venue_watchdog_state (
+         venue_binding_id, last_checked_at, last_acknowledged_epoch, surplus_member_count, muted_reason, updated_at
+       ) VALUES ($1, NOW(), $2, $3, CASE WHEN $3 > 0 THEN 'surplus_membership' ELSE NULL END, NOW())
+       ON CONFLICT (venue_binding_id) DO UPDATE
+         SET last_checked_at = NOW(),
+             surplus_member_count = $3,
+             muted_reason = CASE
+               WHEN $3 > 0 THEN 'surplus_membership'
+               WHEN gateway_venue_watchdog_state.muted_reason IN ('surplus_membership', 'stale_check') THEN NULL
+               ELSE gateway_venue_watchdog_state.muted_reason
+             END,
+             updated_at = NOW()
+       RETURNING *`,
+      [venue.id, venue.clearanceEpoch, count],
+    );
+
+    if (count > 0) {
+      await gatewayOboService.revokeActiveOboByVenueWithin(client, {
+        venueBindingId: venue.id,
+        platformProvider: venue.platformProvider,
+        workspaceId: venue.workspaceId,
+        venueExternalId: venue.venueExternalId,
+      }, 'venue auto-muted due to surplus membership');
+    }
+
+    const row = res.rows[0];
+    await auditService.record({
+      action: 'gateway.venue.watchdog_report',
+      actor: auditActor,
+      resourceType: 'gateway_venue_binding',
+      resourceId: venue.id,
+      metadata: {
+        gatewayServiceId,
+        surplusMemberCount: count,
+        mutedReason: row.muted_reason ?? null,
+        clearanceEpoch: venue.clearanceEpoch,
+      },
+    }, client);
+
+    const overrideActive = row.override_until && new Date(row.override_until).getTime() > Date.now();
+    const lastAcked = Number(row.last_acknowledged_epoch);
+    const mutedReason = row.muted_reason ? String(row.muted_reason) as GatewayVenueWatchdogRecord['mutedReason'] : null;
+    return {
+      venueBindingId: venue.id,
+      installationId: venue.installationId,
+      platformProvider: venue.platformProvider,
+      workspaceId: venue.workspaceId,
+      venueKind: venue.venueKind,
+      venueExternalId: venue.venueExternalId,
+      venueNameHint: venue.venueNameHint,
+      clearanceEpoch: venue.clearanceEpoch,
+      lastCheckedAt: new Date(row.last_checked_at).toISOString(),
+      lastAcknowledgedEpoch: lastAcked,
+      surplusMemberCount: Number(row.surplus_member_count),
+      mutedReason,
+      overrideUntil: row.override_until ? new Date(row.override_until).toISOString() : null,
+      overrideByPrincipalId: row.override_by_principal_id ? String(row.override_by_principal_id) : null,
+      overrideReason: row.override_reason ? String(row.override_reason) : null,
+      effectiveMuted: !overrideActive && (mutedReason !== null || count > 0 || lastAcked < venue.clearanceEpoch),
+    };
+  }
+
+  async ackResetWithin(
+    client: PoolClient,
+    gatewayServiceId: string,
+    auditActor: AuditActor,
+    input: {
+      venueBindingId?: unknown;
+      platformProvider?: unknown;
+      workspaceId?: unknown;
+      venueKind?: unknown;
+      venueExternalId?: unknown;
+      clearanceEpoch?: unknown;
+    },
+  ): Promise<GatewayVenueWatchdogRecord> {
+    const venue = await this.resolveGatewayOwnedVenueWithin(client, gatewayServiceId, input);
+    const epoch = Number(input.clearanceEpoch);
+    if (!Number.isInteger(epoch) || epoch < 0) {
+      throw new GatewayError(422, 'INVALID_EPOCH', 'clearanceEpoch must be an integer >= 0');
+    }
+    if (epoch < venue.clearanceEpoch) {
+      throw new GatewayError(409, 'GATEWAY_EPOCH_STALE',
+        `Acked clearanceEpoch (${epoch}) lags current venue clearanceEpoch (${venue.clearanceEpoch})`);
+    }
+    const res = await client.query(
+      `INSERT INTO gateway_venue_watchdog_state (
+         venue_binding_id, last_checked_at, last_acknowledged_epoch, surplus_member_count, muted_reason, updated_at
+       ) VALUES ($1, NOW(), $2, 0, NULL, NOW())
+       ON CONFLICT (venue_binding_id) DO UPDATE
+         SET last_acknowledged_epoch = GREATEST(gateway_venue_watchdog_state.last_acknowledged_epoch, $2),
+             muted_reason = CASE
+               WHEN gateway_venue_watchdog_state.muted_reason = 'epoch_unacked' THEN NULL
+               ELSE gateway_venue_watchdog_state.muted_reason
+             END,
+             updated_at = NOW()
+       RETURNING *`,
+      [venue.id, epoch],
+    );
+    const row = res.rows[0];
+    await auditService.record({
+      action: 'gateway.venue.ack_reset',
+      actor: auditActor,
+      resourceType: 'gateway_venue_binding',
+      resourceId: venue.id,
+      metadata: { gatewayServiceId, acknowledgedEpoch: epoch, venueEpoch: venue.clearanceEpoch },
+    }, client);
+
+    const overrideActive = row.override_until && new Date(row.override_until).getTime() > Date.now();
+    const lastAcked = Number(row.last_acknowledged_epoch);
+    const mutedReason = row.muted_reason ? String(row.muted_reason) as GatewayVenueWatchdogRecord['mutedReason'] : null;
+    return {
+      venueBindingId: venue.id,
+      installationId: venue.installationId,
+      platformProvider: venue.platformProvider,
+      workspaceId: venue.workspaceId,
+      venueKind: venue.venueKind,
+      venueExternalId: venue.venueExternalId,
+      venueNameHint: venue.venueNameHint,
+      clearanceEpoch: venue.clearanceEpoch,
+      lastCheckedAt: new Date(row.last_checked_at).toISOString(),
+      lastAcknowledgedEpoch: lastAcked,
+      surplusMemberCount: Number(row.surplus_member_count),
+      mutedReason,
+      overrideUntil: row.override_until ? new Date(row.override_until).toISOString() : null,
+      overrideByPrincipalId: row.override_by_principal_id ? String(row.override_by_principal_id) : null,
+      overrideReason: row.override_reason ? String(row.override_reason) : null,
+      effectiveMuted: !overrideActive && (mutedReason !== null || Number(row.surplus_member_count) > 0 || lastAcked < venue.clearanceEpoch),
+    };
+  }
+
+  async setWatchdogOverrideWithin(
+    client: PoolClient,
+    input: { venueBindingId?: unknown; overrideUntil?: unknown; reason?: unknown },
+    actorPrincipalId: string,
+    auditActor: AuditActor,
+    within: WithinActOptions = {},
+  ): Promise<GatewayVenueWatchdogRecord> {
+    await requireRootAccountWithin(client, actorPrincipalId);
+    const venueBindingId = typeof input.venueBindingId === 'string' ? input.venueBindingId.trim().toLowerCase() : '';
+    if (!UUID_PATTERN.test(venueBindingId)) {
+      throw new GatewayError(400, 'INVALID_ID', 'venueBindingId must be a valid UUID');
+    }
+    const overrideDate = typeof input.overrideUntil === 'string' || input.overrideUntil instanceof Date
+      ? new Date(String(input.overrideUntil))
+      : null;
+    const now = Date.now();
+    if (!overrideDate || !Number.isFinite(overrideDate.getTime()) || overrideDate.getTime() <= now) {
+      throw new GatewayError(422, 'INVALID_OVERRIDE_UNTIL', 'overrideUntil must be a valid future ISO timestamp');
+    }
+    if (overrideDate.getTime() - now > 7 * 24 * 3600 * 1000) {
+      throw new GatewayError(422, 'INVALID_OVERRIDE_UNTIL', 'overrideUntil cannot exceed 7 days from now');
+    }
+    const cleanReason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim().slice(0, 500) : '';
+    if (!cleanReason) {
+      throw new GatewayError(422, 'REASON_REQUIRED', 'reason is required for watchdog override');
+    }
+
+    const locked = await client.query(
+      'SELECT * FROM gateway_venue_bindings WHERE id = $1 AND revoked_at IS NULL FOR UPDATE',
+      [venueBindingId],
+    );
+    if (!locked.rows[0]) {
+      throw new GatewayError(404, 'GATEWAY_VENUE_NOT_FOUND', 'Active gateway venue binding not found');
+    }
+
+    const bumped = await client.query(
+      'UPDATE gateway_venue_bindings SET clearance_epoch = clearance_epoch + 1, updated_at = NOW() WHERE id = $1 RETURNING *',
+      [venueBindingId],
+    );
+    const venue = mapVenue(bumped.rows[0]);
+
+    await gatewayOboService.revokeActiveOboByVenueWithin(client, {
+      venueBindingId: venue.id,
+      platformProvider: venue.platformProvider,
+      workspaceId: venue.workspaceId,
+      venueExternalId: venue.venueExternalId,
+    }, `watchdog override granted: ${cleanReason}`);
+
+    const res = await client.query(
+      `INSERT INTO gateway_venue_watchdog_state (
+         venue_binding_id, last_checked_at, last_acknowledged_epoch, surplus_member_count,
+         muted_reason, override_until, override_by_principal_id, override_reason, updated_at
+       ) VALUES ($1, NOW(), $2, 0, NULL, $3, $4, $5, NOW())
+       ON CONFLICT (venue_binding_id) DO UPDATE
+         SET override_until = EXCLUDED.override_until,
+             override_by_principal_id = EXCLUDED.override_by_principal_id,
+             override_reason = EXCLUDED.override_reason,
+             last_acknowledged_epoch = GREATEST(gateway_venue_watchdog_state.last_acknowledged_epoch, $2),
+             updated_at = NOW()
+       RETURNING *`,
+      [venueBindingId, venue.clearanceEpoch, overrideDate.toISOString(), actorPrincipalId, cleanReason],
+    );
+    const row = res.rows[0];
+    await auditService.record({
+      action: 'gateway.venue.watchdog_override',
+      actor: auditActor,
+      resourceType: 'gateway_venue_binding',
+      resourceId: venue.id,
+      metadata: {
+        overrideUntil: overrideDate.toISOString(),
+        reason: cleanReason,
+        clearanceEpoch: venue.clearanceEpoch,
+        seam: within.seam ?? 'direct',
+        ...(within.stepUp ? { stepUpTokenId: within.stepUp.tokenId, stepUpMethod: within.stepUp.method } : {}),
+        ...(within.approvalId ? { approvalId: within.approvalId } : {}),
+      },
+    }, client);
+
+    return {
+      venueBindingId: venue.id,
+      installationId: venue.installationId,
+      platformProvider: venue.platformProvider,
+      workspaceId: venue.workspaceId,
+      venueKind: venue.venueKind,
+      venueExternalId: venue.venueExternalId,
+      venueNameHint: venue.venueNameHint,
+      clearanceEpoch: venue.clearanceEpoch,
+      lastCheckedAt: new Date(row.last_checked_at).toISOString(),
+      lastAcknowledgedEpoch: Number(row.last_acknowledged_epoch),
+      surplusMemberCount: Number(row.surplus_member_count),
+      mutedReason: row.muted_reason ? String(row.muted_reason) as GatewayVenueWatchdogRecord['mutedReason'] : null,
+      overrideUntil: new Date(row.override_until).toISOString(),
+      overrideByPrincipalId: String(row.override_by_principal_id),
+      overrideReason: String(row.override_reason),
+      effectiveMuted: false,
     };
   }
 }

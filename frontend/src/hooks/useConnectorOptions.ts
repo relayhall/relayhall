@@ -11,16 +11,30 @@ import { authenticatedFetch } from '../utils/auth';
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 const CACHE_TTL_MS = 60_000;
 
+export type ConnectorSelectability = 'personal' | 'on_approval' | 'shared';
+
 export interface ConnectorSummary {
   id: string;
   slug: string;
   name: string;
+  principalId?: string | null;
+  ownerPrincipalId?: string | null;
+  ownerHandle?: string | null;
+  ownerDisplayName?: string | null;
+  selectability?: ConnectorSelectability;
+  automationMarked?: boolean;
   currentDescriptorVersion: number | null;
+}
+
+export interface DescriptorAvailabilityCondition {
+  setting: string;
+  in: Array<string | boolean>;
 }
 
 export interface DescriptorEnumValue {
   value: string;
   label?: string;
+  availableWhen?: DescriptorAvailabilityCondition[];
 }
 
 export interface DescriptorField {
@@ -33,13 +47,32 @@ export interface DescriptorField {
   values?: DescriptorEnumValue[];
   allowedReferences?: string[];
   parameters?: DescriptorField[];
+  availableWhen?: DescriptorAvailabilityCondition[];
+}
+
+export type DescriptorUnitRole = 'implementer' | 'shepherd' | 'verifier';
+
+export interface DescriptorUnit {
+  unitRef: string;
+  title?: string;
+  label?: string;
+  kind?: string;
+  summary?: string;
+  description?: string;
+  version?: string;
+  tags?: string[];
+  roles?: readonly (DescriptorUnitRole | string)[];
+  inputs?: DescriptorField[];
+  schemaOrigin?: string;
 }
 
 export interface ConnectorDescriptor {
   version: number;
   contentHash?: string;
   retired: boolean;
+  personality?: 'ignored';
   options: DescriptorField[];
+  units?: DescriptorUnit[];
 }
 
 let connectorCache: { at: number; list: ConnectorSummary[] } | null = null;
@@ -60,7 +93,15 @@ async function fetchConnectors(): Promise<ConnectorSummary[]> {
     id: service.id,
     slug: service.slug,
     name: service.name,
+    principalId: service.principalId ?? null,
+    ...(service.ownerPrincipalId !== undefined ? { ownerPrincipalId: service.ownerPrincipalId ?? null } : {}),
+    ...(service.ownerHandle !== undefined ? { ownerHandle: service.ownerHandle ?? null } : {}),
+    ...(service.ownerDisplayName !== undefined ? { ownerDisplayName: service.ownerDisplayName ?? null } : {}),
+    ...(service.selectability === 'personal' || service.selectability === 'on_approval' || service.selectability === 'shared'
+      ? { selectability: service.selectability }
+      : {}),
     currentDescriptorVersion: service.currentDescriptorVersion ?? null,
+    selectability: service.selectability,
   }));
   connectorCache = { at: Date.now(), list };
   return list;
@@ -73,11 +114,16 @@ async function fetchDescriptor(serviceId: string): Promise<ConnectorDescriptor> 
   if (!response.ok) throw new Error(`descriptor read failed (${response.status})`);
   const data = await response.json();
   const versionRecord = data?.descriptorVersion || {};
+  const units = Array.isArray(versionRecord.descriptor?.units)
+    ? (versionRecord.descriptor.units as DescriptorUnit[])
+    : undefined;
   const descriptor: ConnectorDescriptor = {
     version: versionRecord.version ?? 0,
     ...(typeof versionRecord.contentHash === 'string' ? { contentHash: versionRecord.contentHash } : {}),
     retired: Boolean(versionRecord.retiredAt),
+    ...(versionRecord.descriptor?.personality === 'ignored' ? { personality: 'ignored' as const } : {}),
     options: versionRecord.descriptor?.options || [],
+    ...(units ? { units } : {}),
   };
   descriptorCache.set(serviceId, { at: Date.now(), descriptor });
   return descriptor;

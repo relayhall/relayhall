@@ -99,8 +99,8 @@ CONTROLS = [
          "  if (!chain.alive && chain.links.length < 0) return { usable: false, failedArm: 'chain' };"),
     ], {ARM_CHAIN, TASK_READ, PARITY}),
     ('Part 4 arm 3: tasks:write is not required', [
-        (VERIFIER, "    if (scopesSatisfy(effective, VERIFIER_REQUIRED_SCOPE)) return { usable: true };",
-         "    if (scopesSatisfy(effective, VERIFIER_REQUIRED_SCOPE) || effective.length >= 0) return { usable: true };"),
+        (VERIFIER, "    if (hasVerifierScope(effective)) return { usable: true };",
+         "    if (hasVerifierScope(effective) || effective.length >= 0) return { usable: true };"),
     ], {ARM_SCOPE, PARITY, BOARD, MCP_UNUSABLE, GATE_VALUES, CANDIDATES}),
     ('Part 5 / E284 (brief: turn the warning into a refusal): the Review move refuses without a usable Verifier', [
         (ROUTE, "    const verifierWarnings = updates.status === 'review' && priorStatus !== 'review'\n"
@@ -132,8 +132,15 @@ CONTROLS = [
          "  if (!isLoginSessionKind(authReq.authMethod) && String(authReq.authMethod) === 'never') {"),
     ], {GATE_BEARER}),
     ('Part 2 / Q3 (a): write authority that is not ownership sets the default', [
-        (DEFAULT_ROUTE, "  if (owner.kind === 'human' && owner.id && facts.principalId && owner.id === facts.principalId) return 'owner';\n  return null;",
-         "  if (owner.kind === 'human' && owner.id && facts.principalId && owner.id === facts.principalId) return 'owner';\n  return 'owner';"),
+        (DEFAULT_ROUTE,
+         "  if (owner.kind === 'human' && owner.id && facts.principalId && owner.id === facts.principalId && roleCeiling(actorRole) >= 2) {\n"
+         "    return 'owner';\n"
+         "  }\n"
+         "  return null;",
+         "  if (owner.kind === 'human' && owner.id && facts.principalId && owner.id === facts.principalId && roleCeiling(actorRole) >= 2) {\n"
+         "    return 'owner';\n"
+         "  }\n"
+         "  return 'owner';"),
     ], {GATE_GRANT, GATE_GROUP_OWNED, GATE_READABLE}),
     ('E311 (card 5216d735): the Phase route conceals a readable non-owner again', [
         (POINT_STAGE, "    if (!point.allowed && point.exists && req.method.toUpperCase() === 'PUT'",

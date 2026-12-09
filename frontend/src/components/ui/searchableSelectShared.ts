@@ -1,4 +1,5 @@
 import type React from 'react';
+import { useId, useLayoutEffect, useState } from 'react';
 
 export interface SearchableSelectOption {
   value: string;
@@ -83,4 +84,49 @@ export function computePopoverGeometry(
     width,
     maxHeight: Math.min(maxHeight, Math.max(160, spaceAbove)),
   };
+}
+
+/**
+ * Pair a popover trigger with its field label: an associated
+ * `<label htmlFor={controlId}>` or a wrapping `<label>`. Returns the label's
+ * id (assigning one when it has none) and its text without the control's own
+ * content, so the trigger can expose BOTH the field label and its value.
+ * `skip` is true when the caller already has an aria-label/labelledby.
+ */
+export function usePairedFieldLabel(
+  triggerRef: React.RefObject<HTMLElement>,
+  controlId: string,
+  skip: boolean,
+): { id: string; text: string } | null {
+  const autoLabelId = useId();
+  const [paired, setPaired] = useState<{ id: string; text: string } | null>(null);
+  useLayoutEffect(() => {
+    if (skip || typeof document === 'undefined') {
+      setPaired(null);
+      return undefined;
+    }
+    const labels = Array.from(document.querySelectorAll('label'));
+    const external = labels.find((lbl) => lbl.htmlFor === controlId);
+    const wrapping = triggerRef.current?.closest('label') ?? null;
+    const targetLabel = external ?? wrapping;
+    if (!targetLabel) {
+      setPaired(null);
+      return undefined;
+    }
+    let assignedId = false;
+    if (!targetLabel.id) {
+      targetLabel.id = autoLabelId;
+      assignedId = true;
+    }
+    const clone = targetLabel.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('.form-searchable-select').forEach((node) => node.remove());
+    const text = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+    setPaired({ id: targetLabel.id, text });
+    return () => {
+      if (assignedId && targetLabel.id === autoLabelId) {
+        targetLabel.removeAttribute('id');
+      }
+    };
+  }, [skip, autoLabelId, controlId, triggerRef]);
+  return paired;
 }

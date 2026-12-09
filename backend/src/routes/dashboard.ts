@@ -14,6 +14,7 @@
 // the scope fails to compile. Counts are disclosures; there is no narrowing
 // that can be applied to a number after it has been counted.
 import { Router, Response } from 'express';
+import { pollReadCache } from '../middleware/pollCache';
 import type { AuthRequest } from '../middleware/auth';
 import { authorizedListScope, filterAuthorizedResources } from '../middleware/sharedAuthorization';
 import { taskManagerDB } from '../services/TaskManagerDB';
@@ -26,7 +27,7 @@ const router = Router();
  * GET /dashboard/summary
  * Aggregated stats for the dashboard cards, over the caller\'s own population.
  */
-router.get('/summary', async (req: AuthRequest, res: Response): Promise<void> => {
+router.get('/summary', pollReadCache('dashboard-summary', { groups: ['board'] }), async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const summary = await taskManagerDB.getDashboardSummary(
       authorizedListScope(req, 'task', 'read'),
@@ -58,7 +59,7 @@ router.get('/summary', async (req: AuthRequest, res: Response): Promise<void> =>
  * GET /dashboard/active
  * In-progress tasks with subtask breakdown, narrowed to the caller.
  */
-router.get('/active', async (req: AuthRequest, res: Response): Promise<void> => {
+router.get('/active', pollReadCache('dashboard-active', { groups: ['board'] }), async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     // DB-backed (P1.3 A19: the fs-based legacy TaskManager was retired).
     const queried = await taskManagerDB.queryTasks({ status: 'in-progress' });

@@ -42,7 +42,8 @@ vi.mock('./utils/auth', () => ({
   auth: { getToken: () => 't', clearToken: () => {}, isAuthenticated: () => true, logout: () => {} },
   authenticatedFetch: vi.fn(async (url: string) => {
     const path = String(url).replace(/^\/api/, '');
-    if (path in replies) return { ok: true, status: 200, json: async () => replies[path] };
+    const key = path in replies ? path : path.split('?')[0];
+    if (key in replies) return { ok: true, status: 200, json: async () => replies[key] };
     return { ok: true, status: 200, json: async () => ({}) };
   }),
 }));

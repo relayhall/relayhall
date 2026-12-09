@@ -20,9 +20,9 @@ import { V2_QUERY_KEYS, RETRIEVAL_REASONS, DEADLINE_FIRED } from '../services/Kn
 import { KNOWLEDGE_AUTHORITY_CLASSES, KNOWLEDGE_MATCH_STRENGTHS, KNOWLEDGE_RETRIEVERS, KNOWLEDGE_SCORE_KINDS } from '../services/KnowledgeResultValidator';
 
 const SCHEMA = path.join(__dirname, '..', '..', '..', 'docs', 'contracts', 'knowledge-v2', 'selector-v2.schema.json');
-// MOVED with CodeMap v2 RM-1b (amendment v1.7: the `"codemap"` token in query.sources and the
-// sourceSearchRequest flags include_codemap / codemap_only; the source's copy moved first in CM-2a).
-const AMENDMENT = path.join(__dirname, '..', '..', '..', 'docs', 'contracts', 'knowledge-v2', 'selector-amendment-v1.7.md');
+// MOVED with RelayBrain S0b (card 029705b4, amendment v1.8: $defs.compartment.kind / .project and the rules
+// tying them; the source's copy moved first in S0b). Before that with CodeMap v2 RM-1b (amendment v1.7).
+const AMENDMENT = path.join(__dirname, '..', '..', '..', 'docs', 'contracts', 'knowledge-v2', 'selector-amendment-v1.8.md');
 
 // MOVED with card 40e0e542 (selector amendment v1.2: $defs.query.includeArchive
 // and $defs.descriptor.archiveCategories), then with card 3e0ae06e (amendment
@@ -38,7 +38,8 @@ const AMENDMENT = path.join(__dirname, '..', '..', '..', 'docs', 'contracts', 'k
 // MOVED again with card 44f6f690 (amendment v1.5, SR-S1 + SR-S2: $defs.result.match
 // and $defs.sourceSearchResponse.reading; v1.4 was fbde2a3f35f5dd7f68efc28b543991b287cd5342d8fe82c561de6e2fbfe025cc).
 // MOVED again with CodeMap v2 RM-1b (amendment v1.7; v1.6 was 0b2aff22c784bdc8e35c9c0fc8a33fc933106dfe4063b2093649a3b39ea2d704).
-const SELECTOR_V2_SCHEMA_SHA256 = 'ce96989a324cbd5f2fd89ede55191a89d0f586cb9e13c54bfcf7f69984b27ecd';
+// MOVED again with RelayBrain S0b (amendment v1.8; v1.7 was ce96989a324cbd5f2fd89ede55191a89d0f586cb9e13c54bfcf7f69984b27ecd).
+const SELECTOR_V2_SCHEMA_SHA256 = '6fc2835f4e96ff8832cb59c40dd1546a43e78cadf2a6aa9a6266d4c76e22b563';
 
 const raw = fs.readFileSync(SCHEMA);
 const schema = JSON.parse(raw.toString('utf8')) as { $defs: Record<string, { properties?: Record<string, unknown>; additionalProperties?: boolean }> };

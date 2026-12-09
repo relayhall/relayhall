@@ -36,4 +36,14 @@
 .ksr-default-pill { align-self: flex-start; margin: 0; padding: 0 var(--space-2); border: 1px solid var(--border-accent); border-radius: var(--radius-control); color: var(--text-accent); font-size: var(--text-xs); }
 .ksr-default-warning { margin: 0; padding: var(--space-2) var(--space-3); border-left: 3px solid var(--status-warning-strong); background: var(--status-warning-soft); color: var(--text-primary); font-size: var(--text-sm); }
 .ksr-default-steps { margin: 0; padding-left: var(--space-5); color: var(--text-primary); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.ksr-default-legacy { margin: 0; color: var(--text-primary); font-size: var(--text-sm); }
+.ksr-default-note { display: block; margin-top: var(--space-1); color: var(--text-secondary); font-size: var(--text-xs); }
 .ksr-default-mark { display: inline-flex; vertical-align: middle; margin-right: var(--space-1); color: var(--text-accent); }
+
+.ksr-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}

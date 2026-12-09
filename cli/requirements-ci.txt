@@ -1,0 +1,6 @@
+# RelayHall CLI Python dependency inventory (audited by scripts/check-licenses.py).
+# Runtime cli/relayhall requires Python stdlib only.
+# Optional runtime YAML support: PyYAML (MIT)
+# CI unit test runner: pytest (MIT)
+pytest>=8.0,<10.0
+PyYAML>=6.0,<7.0

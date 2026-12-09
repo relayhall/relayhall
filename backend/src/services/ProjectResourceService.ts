@@ -15,13 +15,22 @@ import { lifecyclePolicyService } from './LifecyclePolicyService';
 // validator has already removed unknown fields and materialised every default,
 // so this stays a semantic request identity rather than caller JSON formatting.
 import { stableJson } from '../utils/stableJson';
+import type { AuthRequest } from '../middleware/auth';
+import {
+  DocumentLinkForbiddenError,
+  serializeDocumentAttachmentForReader,
+  UNAVAILABLE_DOCUMENT_MESSAGE,
+  verifyDocumentReadableForLink,
+  type DocumentAttachmentPresentation,
+  type ServerDocumentAddress,
+} from './DocumentAttachmentSerializer';
 
-export type ResourceKind = 'repository' | 'environment' | 'workspace' | 'reference';
+export type ResourceKind = 'repository' | 'environment' | 'workspace' | 'reference' | 'document';
 export type ResourceState = 'active' | 'archived';
 export type AgentVisibility = 'hidden' | 'available';
 export type ExportPolicy = 'installation-only' | 'portable';
 
-export const RESOURCE_KINDS: ResourceKind[] = ['repository', 'environment', 'workspace', 'reference'];
+export const RESOURCE_KINDS: ResourceKind[] = ['repository', 'environment', 'workspace', 'reference', 'document'];
 
 export interface ProjectResource {
   id: string;
@@ -89,6 +98,7 @@ const KIND_DETAIL_KEYS: Record<ResourceKind, string[]> = {
   environment: ['url', 'stage'],
   workspace: ['path', 'purpose'],
   reference: ['url', 'category'],
+  document: ['handle'],
 };
 
 const ENVIRONMENT_STAGES = ['development', 'test', 'staging', 'production', 'other'];
@@ -219,6 +229,10 @@ export function validateDetails(kind: ResourceKind, details: unknown): Record<st
       const category = validateEnum(d.category, REFERENCE_CATEGORIES, 'details.category');
       return { url, category };
     }
+    case 'document': {
+      const handle = requireLocator(d.handle, 'details.handle', 4096);
+      return { handle };
+    }
   }
 }
 
@@ -237,7 +251,32 @@ function validateCommon(input: CreateResourceInput): {
   details: Record<string, unknown>;
 } {
   if (!RESOURCE_KINDS.includes(input.kind)) {
-    throw err(422, 'INVALID_RESOURCE_VALUE', 'kind must be repository, environment, workspace or reference', 'kind');
+    throw err(422, 'INVALID_RESOURCE_VALUE', 'kind must be repository, environment, workspace, reference or document', 'kind');
+  }
+  const agentVisibility = (input.agentVisibility ?? 'hidden') as AgentVisibility;
+  if (!['hidden', 'available'].includes(agentVisibility)) {
+    throw err(422, 'INVALID_RESOURCE_VALUE', 'agentVisibility must be hidden or available', 'agentVisibility');
+  }
+  const exportPolicy = (input.exportPolicy ?? 'installation-only') as ExportPolicy;
+  if (!['installation-only', 'portable'].includes(exportPolicy)) {
+    throw err(422, 'INVALID_RESOURCE_VALUE', 'exportPolicy must be installation-only or portable', 'exportPolicy');
+  }
+  if (input.kind === 'document') {
+    if (exportPolicy === 'portable') {
+      throw err(422, 'DOCUMENT_MUST_BE_INSTALLATION_ONLY', 'Document resources are always installation-only', 'exportPolicy');
+    }
+    if (input.description !== undefined && input.description !== null && input.description !== '') {
+      throw err(422, 'INVALID_RESOURCE_VALUE', 'Document resources must not store a description', 'description');
+    }
+    const details = validateDetails('document', input.details);
+    return {
+      name: 'document:pending',
+      normalizedName: 'document:pending',
+      description: null,
+      agentVisibility,
+      exportPolicy: 'installation-only',
+      details,
+    };
   }
   const name = requireText(input.name, 'name', 120);
   const normalizedName = normalizeResourceName(name);
@@ -247,14 +286,6 @@ function validateCommon(input: CreateResourceInput): {
   let description: string | null = null;
   if (input.description !== undefined && input.description !== null && input.description !== '') {
     description = requireText(input.description, 'description', 1000);
-  }
-  const agentVisibility = (input.agentVisibility ?? 'hidden') as AgentVisibility;
-  if (!['hidden', 'available'].includes(agentVisibility)) {
-    throw err(422, 'INVALID_RESOURCE_VALUE', 'agentVisibility must be hidden or available', 'agentVisibility');
-  }
-  const exportPolicy = (input.exportPolicy ?? 'installation-only') as ExportPolicy;
-  if (!['installation-only', 'portable'].includes(exportPolicy)) {
-    throw err(422, 'INVALID_RESOURCE_VALUE', 'exportPolicy must be installation-only or portable', 'exportPolicy');
   }
   if (input.kind === 'workspace' && exportPolicy === 'portable') {
     throw err(422, 'WORKSPACE_MUST_BE_INSTALLATION_ONLY', 'Workspace resources are always installation-only', 'exportPolicy');
@@ -333,9 +364,36 @@ export class ProjectResourceService {
    * archived, kind, case-folded name, then id. Cursor is an opaque
    * base64url of the last row's sort key.
    */
+  private addressFromRow(row: any): ServerDocumentAddress | null {
+    if (!row?.document_source_id) return null;
+    return {
+      sourceId: String(row.document_source_id),
+      descriptorVersion: Number(row.document_descriptor_version),
+      compartmentId: String(row.document_compartment_id ?? ''),
+      ref: String(row.document_ref ?? ''),
+    };
+  }
+
+  private async serializeResourceRow(
+    row: any,
+    caller?: AuthRequest | null,
+    preverified?: DocumentAttachmentPresentation,
+  ): Promise<ProjectResource> {
+    const mapped = mapRow(row);
+    if (mapped.kind !== 'document') return mapped;
+    const pres = preverified ?? await serializeDocumentAttachmentForReader(caller ?? null, this.addressFromRow(row));
+    return {
+      ...mapped,
+      name: pres.status === 'readable' ? pres.name : UNAVAILABLE_DOCUMENT_MESSAGE,
+      description: null,
+      details: pres,
+    };
+  }
+
   async list(
     projectId: string,
     options: { includeArchived?: boolean; kind?: ResourceKind; limit?: number; cursor?: string } = {},
+    caller?: AuthRequest | null,
   ): Promise<{ resources: ProjectResource[]; nextCursor: string | null }> {
     await this.requireProject(projectId);
     const params: any[] = [projectId];
@@ -382,12 +440,13 @@ export class ProjectResourceService {
         state: last.state, kind: last.kind, name: last.normalized_name, id: last.id,
       })).toString('base64url');
     }
-    return { resources: rows.map(mapRow), nextCursor };
+    const resources = await Promise.all(rows.map((row: any) => this.serializeResourceRow(row, caller)));
+    return { resources, nextCursor };
   }
 
   /** Child-bound read: the storage predicate binds BOTH ids, so a resource
    * belonging to another Project is indistinguishable from absence. */
-  async get(projectId: string, resourceId: string): Promise<ProjectResource> {
+  async get(projectId: string, resourceId: string, caller?: AuthRequest | null): Promise<ProjectResource> {
     await this.requireProject(projectId);
     const result = await pool.query(
       'SELECT * FROM project_resources WHERE id = $1 AND project_id = $2',
@@ -396,10 +455,21 @@ export class ProjectResourceService {
     if (result.rows.length === 0) {
       throw err(404, 'RESOURCE_NOT_FOUND', 'Resource not found');
     }
-    return mapRow(result.rows[0]);
+    return this.serializeResourceRow(result.rows[0], caller);
   }
 
-  async create(projectId: string, input: CreateResourceInput): Promise<ProjectResource> {
+  private async verifyDocumentForResource(caller: AuthRequest | null | undefined, handle: unknown) {
+    try {
+      return await verifyDocumentReadableForLink(caller ?? null, handle, 'details.handle');
+    } catch (e) {
+      if (e instanceof DocumentLinkForbiddenError) {
+        throw err(e.status, e.code, e.message, e.field);
+      }
+      throw e;
+    }
+  }
+
+  async create(projectId: string, input: CreateResourceInput, caller?: AuthRequest | null): Promise<ProjectResource> {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -408,7 +478,13 @@ export class ProjectResourceService {
       // or body validity would disclose Project existence.
       await lockProject(client, projectId, true);
       const validated = validateCommon(input);
+      const verifiedDoc = input.kind === 'document'
+        ? await this.verifyDocumentForResource(caller, validated.details.handle)
+        : null;
       const id = uuidv4();
+      const storedName = verifiedDoc ? `document:${id}` : validated.name;
+      const storedNormName = verifiedDoc ? `document:${id}` : validated.normalizedName;
+      const storedDetails = verifiedDoc ? {} : validated.details;
       await lifecyclePolicyService.evaluate(client, {
         action: 'project-resource.create',
         subject: { kind: 'project-resource', id },
@@ -416,20 +492,33 @@ export class ProjectResourceService {
       });
       let result;
       try {
-        result = await client.query(
-          `INSERT INTO project_resources
-             (id, project_id, kind, name, normalized_name, description, agent_visibility, export_policy, details)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-           RETURNING *`,
-          [id, projectId, input.kind, validated.name, validated.normalizedName,
-           validated.description, validated.agentVisibility, validated.exportPolicy,
-           JSON.stringify(validated.details)],
-        );
+        result = verifiedDoc
+          ? await client.query(
+            `INSERT INTO project_resources
+               (id, project_id, kind, name, normalized_name, description, agent_visibility, export_policy, details,
+                document_source_id, document_descriptor_version, document_compartment_id, document_ref)
+             VALUES ($1, $2, 'document', $3, $4, NULL, $5, 'installation-only', '{}'::jsonb, $6, $7, $8, $9)
+             RETURNING *`,
+            [id, projectId, storedName, storedNormName, validated.agentVisibility,
+             verifiedDoc.address.sourceId, verifiedDoc.address.descriptorVersion,
+             verifiedDoc.address.compartmentId, verifiedDoc.address.ref],
+          )
+          : await client.query(
+            `INSERT INTO project_resources
+               (id, project_id, kind, name, normalized_name, description, agent_visibility, export_policy, details)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             RETURNING *`,
+            [id, projectId, input.kind, storedName, storedNormName,
+             validated.description, validated.agentVisibility, validated.exportPolicy,
+             JSON.stringify(storedDetails)],
+          );
       } catch (e) {
         mapUniqueViolation(e);
       }
       await client.query('COMMIT');
-      return mapRow(result.rows[0]);
+      return verifiedDoc
+        ? this.serializeResourceRow(result.rows[0], caller, verifiedDoc.presentation)
+        : mapRow(result.rows[0]);
     } catch (e) {
       await client.query('ROLLBACK');
       throw e;
@@ -442,7 +531,7 @@ export class ProjectResourceService {
    * JSON-merge-patch of common fields and same-kind details. The complete
    * resulting entity is validated before commit; kind is immutable.
    */
-  async patch(projectId: string, resourceId: string, revision: string, patch: PatchResourceInput): Promise<ProjectResource> {
+  async patch(projectId: string, resourceId: string, revision: string, patch: PatchResourceInput, caller?: AuthRequest | null): Promise<ProjectResource> {
     rejectUnknownKeys(patch as Record<string, unknown>,
       ['name', 'description', 'agentVisibility', 'exportPolicy', 'details'], 'resource patch');
     const client = await pool.connect();
@@ -457,6 +546,33 @@ export class ProjectResourceService {
         throw err(409, 'RESOURCE_ARCHIVED', 'Resource is archived; restore it before editing');
       }
       this.checkRevision(existing, revision);
+      if (existing.kind === 'document') {
+        if (patch.name !== undefined || patch.description !== undefined || patch.details !== undefined) {
+          throw err(422, 'INVALID_RESOURCE_VALUE', 'Document resource identity and details are immutable; use replace', 'details');
+        }
+        if (patch.exportPolicy !== undefined && patch.exportPolicy !== 'installation-only') {
+          throw err(422, 'DOCUMENT_MUST_BE_INSTALLATION_ONLY', 'Document resources are always installation-only', 'exportPolicy');
+        }
+        const agentVisibility = (patch.agentVisibility ?? existing.agentVisibility) as AgentVisibility;
+        if (!['hidden', 'available'].includes(agentVisibility)) {
+          throw err(422, 'INVALID_RESOURCE_VALUE', 'agentVisibility must be hidden or available', 'agentVisibility');
+        }
+        await lifecyclePolicyService.evaluate(client, {
+          action: 'project-resource.update',
+          subject: { kind: 'project-resource', id: resourceId, revision: existing.revision },
+          current: { projectId, kind: existing.kind, state: existing.state },
+          proposed: { projectId, kind: existing.kind, state: existing.state },
+        });
+        const result = await client.query(
+          `UPDATE project_resources
+           SET agent_visibility = $1, revision = gen_random_uuid(), updated_at = NOW()
+           WHERE id = $2 AND project_id = $3
+           RETURNING *`,
+          [agentVisibility, resourceId, projectId],
+        );
+        await client.query('COMMIT');
+        return this.serializeResourceRow(result.rows[0], caller);
+      }
       const merged: CreateResourceInput = {
         kind: existing.kind,
         name: patch.name !== undefined ? patch.name : existing.name,
@@ -499,12 +615,13 @@ export class ProjectResourceService {
     }
   }
 
-  async archive(projectId: string, resourceId: string, revision: string): Promise<ProjectResource> {
+  async archive(projectId: string, resourceId: string, revision: string, caller?: AuthRequest | null): Promise<ProjectResource> {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
       const project = await lockProject(client, projectId, false);
-      const existing = await this.lockResource(client, projectId, resourceId);
+      const existingRow = (await this.lockResourceRow(client, projectId, resourceId));
+      const existing = mapRow(existingRow);
       if (project.status === 'archived') {
         throw err(409, 'PROJECT_ARCHIVED', 'Project is archived and read-only; restore it first');
       }
@@ -512,7 +629,7 @@ export class ProjectResourceService {
       if (existing.state === 'archived') {
         // Idempotent no-op only under a matching revision precondition.
         await client.query('COMMIT');
-        return existing;
+        return this.serializeResourceRow(existingRow, caller);
       }
       await lifecyclePolicyService.evaluate(client, {
         action: 'project-resource.archive',
@@ -528,7 +645,7 @@ export class ProjectResourceService {
         [resourceId, projectId],
       );
       await client.query('COMMIT');
-      return mapRow(result.rows[0]);
+      return this.serializeResourceRow(result.rows[0], caller);
     } catch (e) {
       await client.query('ROLLBACK');
       throw e;
@@ -537,19 +654,20 @@ export class ProjectResourceService {
     }
   }
 
-  async restore(projectId: string, resourceId: string, revision: string): Promise<ProjectResource> {
+  async restore(projectId: string, resourceId: string, revision: string, caller?: AuthRequest | null): Promise<ProjectResource> {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
       const project = await lockProject(client, projectId, false);
-      const existing = await this.lockResource(client, projectId, resourceId);
+      const existingRow = await this.lockResourceRow(client, projectId, resourceId);
+      const existing = mapRow(existingRow);
       if (project.status === 'archived') {
         throw err(409, 'PROJECT_ARCHIVED', 'Project is archived and read-only; restore it first');
       }
       this.checkRevision(existing, revision);
       if (existing.state === 'active') {
         await client.query('COMMIT');
-        return existing;
+        return this.serializeResourceRow(existingRow, caller);
       }
       await lifecyclePolicyService.evaluate(client, {
         action: 'project-resource.restore',
@@ -570,7 +688,7 @@ export class ProjectResourceService {
         mapUniqueViolation(e);
       }
       await client.query('COMMIT');
-      return mapRow(result.rows[0]);
+      return this.serializeResourceRow(result.rows[0], caller);
     } catch (e) {
       await client.query('ROLLBACK');
       throw e;
@@ -601,6 +719,7 @@ export class ProjectResourceService {
     idempotencyKey: string,
     caller: string,
     input: CreateResourceInput,
+    callerReq?: AuthRequest | null,
   ): Promise<{ replacement: ProjectResource; replaced: ProjectResource; requestId: string }> {
     if (typeof idempotencyKey !== 'string' || idempotencyKey.length < 16 || idempotencyKey.length > 128) {
       throw err(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Idempotency-Key header of 16..128 characters is required');
@@ -650,8 +769,23 @@ export class ProjectResourceService {
         const snapshot = typeof record.response_snapshot === 'string'
           ? JSON.parse(record.response_snapshot)
           : record.response_snapshot;
+        let replacement = snapshot.replacement as ProjectResource;
+        let replaced = snapshot.replaced as ProjectResource;
+        if (replacement.kind === 'document' || replaced.kind === 'document') {
+          const rowsRes = await client.query(
+            'SELECT * FROM project_resources WHERE id = ANY($1::uuid[]) AND project_id = $2',
+            [[replacement.id, replaced.id], projectId],
+          );
+          const byId = new Map(rowsRes.rows.map((r: any) => [String(r.id), r]));
+          if (replacement.kind === 'document' && byId.has(replacement.id)) {
+            replacement = await this.serializeResourceRow(byId.get(replacement.id), callerReq);
+          }
+          if (replaced.kind === 'document' && byId.has(replaced.id)) {
+            replaced = await this.serializeResourceRow(byId.get(replaced.id), callerReq);
+          }
+        }
         await client.query('COMMIT');
-        return { replacement: snapshot.replacement, replaced: snapshot.replaced, requestId: record.request_id };
+        return { replacement, replaced, requestId: record.request_id };
       }
 
       if (existing.state !== 'active') {
@@ -664,6 +798,10 @@ export class ProjectResourceService {
       if (input.kind === existing.kind) {
         throw err(409, 'RESOURCE_REPLACEMENT_KIND_UNCHANGED', 'Replacement kind equals the old kind; use PATCH instead');
       }
+
+      const verifiedDoc = input.kind === 'document'
+        ? await this.verifyDocumentForResource(callerReq, validated.details.handle)
+        : null;
 
       // (5) archive old, insert new, record idempotency — one commit
       await lifecyclePolicyService.evaluate(client, {
@@ -681,30 +819,47 @@ export class ProjectResourceService {
       );
       const newId = uuidv4();
       const requestId = uuidv4();
+      const storedName = verifiedDoc ? `document:${newId}` : validated.name;
+      const storedNormName = verifiedDoc ? `document:${newId}` : validated.normalizedName;
       let inserted;
       try {
-        inserted = await client.query(
-          `INSERT INTO project_resources
-             (id, project_id, kind, name, normalized_name, description, agent_visibility, export_policy, details)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-           RETURNING *`,
-          [newId, projectId, input.kind, validated.name, validated.normalizedName,
-           validated.description, validated.agentVisibility, validated.exportPolicy,
-           JSON.stringify(validated.details)],
-        );
+        inserted = verifiedDoc
+          ? await client.query(
+            `INSERT INTO project_resources
+               (id, project_id, kind, name, normalized_name, description, agent_visibility, export_policy, details,
+                document_source_id, document_descriptor_version, document_compartment_id, document_ref)
+             VALUES ($1, $2, 'document', $3, $4, NULL, $5, 'installation-only', '{}'::jsonb, $6, $7, $8, $9)
+             RETURNING *`,
+            [newId, projectId, storedName, storedNormName, validated.agentVisibility,
+             verifiedDoc.address.sourceId, verifiedDoc.address.descriptorVersion,
+             verifiedDoc.address.compartmentId, verifiedDoc.address.ref],
+          )
+          : await client.query(
+            `INSERT INTO project_resources
+               (id, project_id, kind, name, normalized_name, description, agent_visibility, export_policy, details)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             RETURNING *`,
+            [newId, projectId, input.kind, storedName, storedNormName,
+             validated.description, validated.agentVisibility, validated.exportPolicy,
+             JSON.stringify(validated.details)],
+          );
       } catch (e) {
         mapUniqueViolation(e);
       }
-      const replacement = mapRow(inserted.rows[0]);
-      const replaced = mapRow(archivedOld.rows[0]);
+      const rawReplacement = mapRow(inserted.rows[0]);
+      const rawReplaced = mapRow(archivedOld.rows[0]);
       await client.query(
         `INSERT INTO project_resource_replacements
            (caller, project_id, idempotency_key, request_hash, replaced_resource_id, replacement_resource_id, response_snapshot, request_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
         [caller, projectId, idempotencyKey, requestHash, resourceId, newId,
-         JSON.stringify({ replacement, replaced }), requestId],
+         JSON.stringify({ replacement: rawReplacement, replaced: rawReplaced }), requestId],
       );
       await client.query('COMMIT');
+      const replacement = verifiedDoc
+        ? await this.serializeResourceRow(inserted.rows[0], callerReq, verifiedDoc.presentation)
+        : rawReplacement;
+      const replaced = await this.serializeResourceRow(archivedOld.rows[0], callerReq);
       return { replacement, replaced, requestId };
     } catch (e) {
       await client.query('ROLLBACK');
@@ -718,7 +873,7 @@ export class ProjectResourceService {
    * as context(), but includes the description of available resources only.
    * Round-robin by kind keeps a primary repository and an environment in the
    * first window even when one kind has many alphabetically earlier rows. */
-  async awarenessContext(projectId: string): Promise<{
+  async awarenessContext(projectId: string, caller?: AuthRequest | null): Promise<{
     resources: Array<{ id: string; kind: ResourceKind; name: string; description: string | null; details: Record<string, unknown> }>;
     availableTotal: number;
   }> {
@@ -744,10 +899,10 @@ export class ProjectResourceService {
         ORDER BY awareness_kind_rank,
           CASE kind WHEN 'repository' THEN 0 WHEN 'environment' THEN 1 WHEN 'workspace' THEN 2 ELSE 3 END,
           normalized_name, id LIMIT 6`, [projectId]);
-      const resources = rows.rows.map((row: any) => {
-        const resource = mapRow(row);
+      const resources = await Promise.all(rows.rows.map(async (row: any) => {
+        const resource = await this.serializeResourceRow(row, caller);
         return { id: resource.id, kind: resource.kind, name: resource.name, description: resource.description, details: this.projectDetails(resource) };
-      });
+      }));
       await client.query('COMMIT');
       return { resources, availableTotal: Number(count.rows[0]?.count ?? 0) };
     } catch (error) {
@@ -762,7 +917,7 @@ export class ProjectResourceService {
    * allowlist; descriptions, ids, lifecycle, export policy and legacy data
    * are excluded. Archived Projects yield PROJECT_ARCHIVED with no payload.
    */
-  async context(projectId: string): Promise<{
+  async context(projectId: string, caller?: AuthRequest | null): Promise<{
     project: { name: string };
     resources: Array<{ kind: ResourceKind; name: string; details: Record<string, unknown> }>;
     omitted: { hidden: number; archived: number; incompatible: number };
@@ -802,7 +957,7 @@ export class ProjectResourceService {
     for (const row of ordered) {
       if (row.state === 'archived') { archived += 1; continue; }
       if (row.agent_visibility !== 'available') { hidden += 1; continue; }
-      const resource = mapRow(row);
+      const resource = await this.serializeResourceRow(row, caller);
       projected.push({ kind: resource.kind, name: resource.name, details: this.projectDetails(resource) });
     }
     return {
@@ -825,6 +980,8 @@ export class ProjectResourceService {
         return { path: d.path, purpose: d.purpose };
       case 'reference':
         return { url: d.url, category: d.category };
+      case 'document':
+        return { ...d };
     }
   }
 
@@ -874,7 +1031,7 @@ export class ProjectResourceService {
     }
   }
 
-  private async lockResource(executor: Queryable, projectId: string, resourceId: string): Promise<ProjectResource> {
+  private async lockResourceRow(executor: Queryable, projectId: string, resourceId: string): Promise<any> {
     const result = await executor.query(
       'SELECT * FROM project_resources WHERE id = $1 AND project_id = $2 FOR UPDATE',
       [resourceId, projectId],
@@ -882,7 +1039,11 @@ export class ProjectResourceService {
     if (result.rows.length === 0) {
       throw err(404, 'RESOURCE_NOT_FOUND', 'Resource not found');
     }
-    return mapRow(result.rows[0]);
+    return result.rows[0];
+  }
+
+  private async lockResource(executor: Queryable, projectId: string, resourceId: string): Promise<ProjectResource> {
+    return mapRow(await this.lockResourceRow(executor, projectId, resourceId));
   }
 
   private checkRevision(existing: ProjectResource, revision: string): void {

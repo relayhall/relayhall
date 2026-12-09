@@ -1,5 +1,5 @@
 /**
- * TS-9 RETENTION for RH-TW1a candidate C (card `beac9c79`).
+ * TS-9 RETENTION for RH-TW1a candidate C (card `beac9c79`) + E1202 session-day freeze (card `bfdb4229`).
  *
  * The ratification sitting `7e7eeca3` ruled: identity-bound Tier 0/1 metadata
  * is retained at EVENT GRAIN for a 90-day default; aggregates beyond that carry
@@ -20,7 +20,8 @@
  * they are ever recovered from a backup, which is what makes it evidence rather
  * than a receipt number.
  *
- * ORDER IS LOAD-BEARING: events first, then blobs. `session_events.raw_ref` is
+ * ORDER IS LOAD-BEARING: step 0 freezes closed session-days before class 1
+ * deletes events (C1/C2); events first, then blobs. `session_events.raw_ref` is
  * `ON DELETE SET NULL`, so a blob outlives its events by design — the metadata
  * must not be mutated by the erasure of a payload. Sweeping events first lets
  * the blob pass its own "nothing references me" test in the same run, so a
@@ -34,7 +35,10 @@
  */
 import { Pool } from 'pg';
 import { pool as defaultPool } from '../db/connection';
-import { telemetryEventRetentionDays } from '../utils/telemetryRetention';
+import {
+  telemetryEventRetentionDays,
+  telemetrySessionFreezeMaxFailures,
+} from '../utils/telemetryRetention';
 
 /** Stamped on every receipt this sweep writes. */
 export const TELEMETRY_RETENTION_POLICY_VERSION = 'rh.telemetry.ts9/1';
@@ -58,9 +62,64 @@ export interface TelemetryRetentionReceipt {
   evidenceHash: string;
 }
 
+export type TelemetrySessionFreezeStatus =
+  | 'frozen'
+  | 'skipped_backfill_pending'
+  | 'failed_clamped'
+  | 'failed_uncovered'
+  | 'forced_expiry'
+  | 'forced_expiry_gap_write_failed';
+
+export interface TelemetrySessionFreezeOutcome {
+  status: TelemetrySessionFreezeStatus;
+  frozenThrough: string | null;
+  recordedFrom: string | null;
+  consecutiveFailures: number;
+  clampedCutoff: boolean;
+  gapRange: { from: string; to: string } | null;
+}
+
 export interface TelemetryRetentionOutcome {
   cutoff: Date;
+  effectiveEventCutoff: Date;
   receipts: TelemetryRetentionReceipt[];
+  sessionFreeze: TelemetrySessionFreezeOutcome;
+}
+
+export interface TelemetryRetentionOptions {
+  emitAlarm?: (line: string) => void;
+  /** Test seam for D4/D4b fault-injection drills. */
+  freezeHook?: {
+    beforeFreeze?: () => Promise<void>;
+    beforeCounterUpdate?: () => Promise<void>;
+    beforeGapInsert?: () => Promise<void>;
+  };
+}
+
+const DAY_MS = 86_400_000;
+
+function utcDayStart(date: Date): Date {
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+}
+
+function addUtcDays(utcMidnight: Date, days: number): Date {
+  return new Date(utcMidnight.getTime() + days * DAY_MS);
+}
+
+function formatUtcDate(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function parseUtcDate(yyyyMmDd: string): Date {
+  return new Date(`${yyyyMmDd}T00:00:00.000Z`);
+}
+
+function normalizeDateText(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : formatUtcDate(value);
+  const str = String(value).trim();
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(str);
+  return m ? m[1] : null;
 }
 
 /**
@@ -77,17 +136,28 @@ const RECEIPT_COLUMNS = `
    copies_examined, copies_removed, evidence_hash)`;
 
 export class TelemetryRetentionService {
-  constructor(private readonly pool: Pool = defaultPool) {}
+  private readonly emitAlarm: (line: string) => void;
+  private readonly freezeHook?: TelemetryRetentionOptions['freezeHook'];
+
+  constructor(
+    private readonly pool: Pool = defaultPool,
+    options: TelemetryRetentionOptions = {},
+  ) {
+    this.emitAlarm = options.emitAlarm ?? ((line: string) => { console.warn(line); });
+    this.freezeHook = options.freezeHook;
+  }
 
   /**
-   * Expire everything past its bound and write one receipt per governed class.
+   * Freeze closed UTC session-days (step 0) under C1/C2, then expire everything
+   * past its bound and write one receipt per governed class.
    *
    * Returns one receipt per class, always — including for a class that removed
    * nothing, because an unbroken receipt series is what lets an auditor tell
    * "nothing was due" from "the sweep did not run".
    */
   async sweep(now: Date = new Date()): Promise<TelemetryRetentionOutcome> {
-    const cutoff = new Date(now.getTime() - telemetryEventRetentionDays() * 86_400_000);
+    const cutoff = new Date(now.getTime() - telemetryEventRetentionDays() * DAY_MS);
+    const { eventCutoff, sessionFreeze } = await this.freezeSessionDays(now, cutoff);
     const receipts: TelemetryRetentionReceipt[] = [];
 
     // 1 — EVENT-GRAIN METADATA (TS-9). Envelope rows only; 055's own rows have
@@ -106,7 +176,7 @@ export class TelemetryRetentionService {
       SELECT $2, NULL, 'telemetry_event_metadata', NULL, 'expired',
              examined.n, evidence.n, evidence.hash
         FROM examined, evidence
-      RETURNING receipt_id, copies_examined, copies_removed, evidence_hash`, [cutoff]));
+      RETURNING receipt_id, copies_examined, copies_removed, evidence_hash`, [eventCutoff]));
 
     // 2 — THE GOVERNED RAW BLOBS (§6.5.1: "retention receipts cover raw
     // blobs"). Past its own expiry AND unreferenced: a blob a surviving event
@@ -203,7 +273,300 @@ export class TelemetryRetentionService {
              examined.n, evidence.n, evidence.hash
         FROM examined, evidence
       RETURNING receipt_id, copies_examined, copies_removed, evidence_hash`, [cutoff]));
-    return { cutoff, receipts };
+    return { cutoff, effectiveEventCutoff: eventCutoff, receipts, sessionFreeze };
+  }
+
+  private async freezeSessionDays(
+    now: Date,
+    cutoff: Date,
+  ): Promise<{ eventCutoff: Date; sessionFreeze: TelemetrySessionFreezeOutcome }> {
+    const todayStart = utcDayStart(now);
+    const cutoffDay = utcDayStart(cutoff);
+    const cutoffDayStr = formatUtcDate(cutoffDay);
+
+    let priorFrozenThrough: string | null = null;
+    let priorRecordedFrom: string | null = null;
+    let priorFailures = 0;
+
+    // C1 (binding): freeze runs ONLY when telemetry_rollup_state.backfill_status
+    // is 'complete' or 'not_needed'. Use to_regclass() first so pre-224 schema
+    // probes (e.g., 113 governance drill running inside an open tx) never abort.
+    try {
+      const regRes = await this.pool.query(
+        "SELECT to_regclass('telemetry_rollup_state')::text AS rollup_tbl, to_regclass('telemetry_session_days_state')::text AS state_tbl",
+      );
+      const regRow = regRes.rows?.[0] as Record<string, unknown> | undefined;
+      if (!regRow?.rollup_tbl || !regRow?.state_tbl) {
+        return {
+          eventCutoff: cutoff,
+          sessionFreeze: {
+            status: 'skipped_backfill_pending',
+            frozenThrough: null,
+            recordedFrom: null,
+            consecutiveFailures: 0,
+            clampedCutoff: false,
+            gapRange: null,
+          },
+        };
+      }
+
+      const rollupRes = await this.pool.query(
+        'SELECT backfill_status FROM telemetry_rollup_state WHERE id = 1 LIMIT 1',
+      );
+      const backfillStatus = rollupRes.rows?.[0]?.backfill_status as string | undefined;
+
+      const stateRes = await this.pool.query(
+        `SELECT frozen_through::text AS frozen_through,
+                recorded_from::text AS recorded_from,
+                consecutive_failures
+           FROM telemetry_session_days_state
+          WHERE id = 1 LIMIT 1`,
+      );
+      const stateRow = stateRes.rows?.[0] as Record<string, unknown> | undefined;
+      priorFrozenThrough = normalizeDateText(stateRow?.frozen_through);
+      priorRecordedFrom = normalizeDateText(stateRow?.recorded_from);
+      priorFailures = Number(stateRow?.consecutive_failures ?? 0) || 0;
+
+      if (backfillStatus !== 'complete' && backfillStatus !== 'not_needed') {
+        return {
+          eventCutoff: cutoff,
+          sessionFreeze: {
+            status: 'skipped_backfill_pending',
+            frozenThrough: priorFrozenThrough,
+            recordedFrom: priorRecordedFrom,
+            consecutiveFailures: priorFailures,
+            clampedCutoff: false,
+            gapRange: null,
+          },
+        };
+      }
+    } catch {
+      // Fall into failure isolation below so retention still wins if pre-check failed.
+      return this.handleFreezeFailure(cutoff, cutoffDay, cutoffDayStr, priorFrozenThrough, priorRecordedFrom, priorFailures);
+    }
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("SET LOCAL statement_timeout = '30s'");
+      if (this.freezeHook?.beforeFreeze) {
+        await this.freezeHook.beforeFreeze();
+      }
+      // High-water mark with a 1-day boundary overlap so already-frozen older
+      // closed days are skipped while boundary/recent closed days capture any
+      // late-committing midnight events without ever shrinking frozen counts.
+      const freezeFrom = priorFrozenThrough
+        ? addUtcDays(parseUtcDate(priorFrozenThrough), -1)
+        : null;
+      if (freezeFrom) {
+        await client.query(
+          `INSERT INTO telemetry_session_days (usage_day, account_id, connector_id, source_product, sessions)
+           SELECT (b.bucket_hour AT TIME ZONE 'UTC')::date, b.account_id, b.connector_id, b.source_product,
+                  COUNT(DISTINCT b.session_ref)
+             FROM telemetry_session_account_hourly_buckets b
+            WHERE b.bucket_hour >= $1
+              AND b.bucket_hour < $2
+            GROUP BY 1, 2, 3, 4
+           ON CONFLICT (usage_day, account_id, connector_id, source_product)
+           DO UPDATE SET sessions = EXCLUDED.sessions, updated_at = NOW()
+            WHERE EXCLUDED.sessions > telemetry_session_days.sessions`,
+          [freezeFrom, todayStart],
+        );
+      } else {
+        await client.query(
+          `INSERT INTO telemetry_session_days (usage_day, account_id, connector_id, source_product, sessions)
+           SELECT (b.bucket_hour AT TIME ZONE 'UTC')::date, b.account_id, b.connector_id, b.source_product,
+                  COUNT(DISTINCT b.session_ref)
+             FROM telemetry_session_account_hourly_buckets b
+            WHERE b.bucket_hour < $1
+            GROUP BY 1, 2, 3, 4
+           ON CONFLICT (usage_day, account_id, connector_id, source_product)
+           DO UPDATE SET sessions = EXCLUDED.sessions, updated_at = NOW()
+            WHERE EXCLUDED.sessions > telemetry_session_days.sessions`,
+          [todayStart],
+        );
+      }
+
+      const updated = await client.query(
+        `UPDATE telemetry_session_days_state
+            SET recorded_from        = COALESCE(recorded_from, ($2::timestamptz AT TIME ZONE 'UTC')::date + 1),
+                frozen_through       = ($1::timestamptz AT TIME ZONE 'UTC')::date - 1,
+                consecutive_failures = 0,
+                last_success_at      = NOW()
+          WHERE id = 1
+         RETURNING recorded_from::text AS recorded_from, frozen_through::text AS frozen_through`,
+        [todayStart, cutoff],
+      );
+      await client.query('COMMIT');
+      const row = updated.rows?.[0] as Record<string, unknown> | undefined;
+      return {
+        eventCutoff: cutoff,
+        sessionFreeze: {
+          status: 'frozen',
+          frozenThrough: normalizeDateText(row?.frozen_through),
+          recordedFrom: normalizeDateText(row?.recorded_from),
+          consecutiveFailures: 0,
+          clampedCutoff: false,
+          gapRange: null,
+        },
+      };
+    } catch {
+      await client.query('ROLLBACK').catch(() => {});
+      return this.handleFreezeFailure(cutoff, cutoffDay, cutoffDayStr, priorFrozenThrough, priorRecordedFrom, priorFailures);
+    } finally {
+      client.release();
+    }
+  }
+
+  private async handleFreezeFailure(
+    cutoff: Date,
+    cutoffDay: Date,
+    cutoffDayStr: string,
+    priorFrozenThrough: string | null,
+    priorRecordedFrom: string | null,
+    priorFailures: number,
+  ): Promise<{ eventCutoff: Date; sessionFreeze: TelemetrySessionFreezeOutcome }> {
+    const maxFailures = telemetrySessionFreezeMaxFailures();
+
+    // C2 (binding — retention wins): increment failure counter independently.
+    let failures = priorFailures + 1;
+    let frozenThrough = priorFrozenThrough;
+    let recordedFrom = priorRecordedFrom;
+    try {
+      if (this.freezeHook?.beforeCounterUpdate) {
+        await this.freezeHook.beforeCounterUpdate();
+      }
+      const res = await this.pool.query(
+        `UPDATE telemetry_session_days_state
+            SET consecutive_failures = consecutive_failures + 1,
+                last_failure_at      = NOW()
+          WHERE id = 1
+         RETURNING consecutive_failures,
+                   frozen_through::text AS frozen_through,
+                   recorded_from::text AS recorded_from`,
+      );
+      const row = res.rows?.[0] as Record<string, unknown> | undefined;
+      if (row) {
+        failures = Number(row.consecutive_failures);
+        frozenThrough = normalizeDateText(row.frozen_through) ?? priorFrozenThrough;
+        recordedFrom = normalizeDateText(row.recorded_from) ?? priorRecordedFrom;
+      }
+    } catch {
+      // Counter write failed (D4b): TS-9 event delete MUST still proceed with normal cutoff!
+      if (frozenThrough && parseUtcDate(frozenThrough).getTime() < cutoffDay.getTime()) {
+        const gapFromStr = formatUtcDate(addUtcDays(parseUtcDate(frozenThrough), 1));
+        this.emitAlarm(
+          `[Telemetry] session-day freeze and failure counter FAILED; forced expiry, unrecorded days ${gapFromStr}..${cutoffDayStr}`,
+        );
+        return {
+          eventCutoff: cutoff,
+          sessionFreeze: {
+            status: 'forced_expiry_gap_write_failed',
+            frozenThrough,
+            recordedFrom,
+            consecutiveFailures: failures,
+            clampedCutoff: false,
+            gapRange: { from: gapFromStr, to: cutoffDayStr },
+          },
+        };
+      }
+      this.emitAlarm(
+        `[Telemetry] session-day freeze and failure counter FAILED; forced expiry, unrecorded days unknown..${cutoffDayStr}`,
+      );
+      return {
+        eventCutoff: cutoff,
+        sessionFreeze: {
+          status: 'failed_uncovered',
+          frozenThrough,
+          recordedFrom,
+          consecutiveFailures: failures,
+          clampedCutoff: false,
+          gapRange: null,
+        },
+      };
+    }
+
+    // N-failure hold & gap rows apply ONLY when frozen_through is older than cutoffDay.
+    if (frozenThrough !== null && parseUtcDate(frozenThrough).getTime() < cutoffDay.getTime()) {
+      const clampTarget = addUtcDays(parseUtcDate(frozenThrough), 1);
+      const gapFromStr = formatUtcDate(clampTarget);
+      if (failures >= maxFailures) {
+        try {
+          if (this.freezeHook?.beforeGapInsert) {
+            await this.freezeHook.beforeGapInsert();
+          }
+          await this.pool.query(
+            `INSERT INTO telemetry_session_day_gaps (usage_day, reason)
+             SELECT d::date, 'forced_expiry'
+               FROM generate_series($1::date + 1, $2::date, INTERVAL '1 day') AS d
+             ON CONFLICT (usage_day) DO NOTHING`,
+            [frozenThrough, cutoffDayStr],
+          );
+          this.emitAlarm(
+            `[Telemetry] session-day freeze FAILED ${failures} times; forced expiry, days ${gapFromStr}..${cutoffDayStr} marked not recorded`,
+          );
+          return {
+            eventCutoff: cutoff,
+            sessionFreeze: {
+              status: 'forced_expiry',
+              frozenThrough,
+              recordedFrom,
+              consecutiveFailures: failures,
+              clampedCutoff: false,
+              gapRange: { from: gapFromStr, to: cutoffDayStr },
+            },
+          };
+        } catch {
+          // Gap insert failed (D4b): TS-9 retention wins; event delete proceeds at normal cutoff!
+          this.emitAlarm(
+            `[Telemetry] session-day freeze FAILED ${failures} times and gap write FAILED; forced expiry without gap rows, unrecorded days ${gapFromStr}..${cutoffDayStr}`,
+          );
+          return {
+            eventCutoff: cutoff,
+            sessionFreeze: {
+              status: 'forced_expiry_gap_write_failed',
+              frozenThrough,
+              recordedFrom,
+              consecutiveFailures: failures,
+              clampedCutoff: false,
+              gapRange: { from: gapFromStr, to: cutoffDayStr },
+            },
+          };
+        }
+      }
+
+      const eventCutoff = cutoff.getTime() <= clampTarget.getTime() ? cutoff : clampTarget;
+      this.emitAlarm(
+        `[Telemetry] session-day freeze FAILED (consecutive=${failures} of max ${maxFailures}); event expiry clamped to ${gapFromStr}T00:00:00Z`,
+      );
+      return {
+        eventCutoff,
+        sessionFreeze: {
+          status: 'failed_clamped',
+          frozenThrough,
+          recordedFrom,
+          consecutiveFailures: failures,
+          clampedCutoff: eventCutoff.getTime() < cutoff.getTime(),
+          gapRange: null,
+        },
+      };
+    }
+
+    // frozen_through is NULL or >= cutoffDay: no hold and no gap rows apply; normal cutoff runs.
+    this.emitAlarm(
+      `[Telemetry] session-day freeze FAILED (consecutive=${failures} of max ${maxFailures}); retention cutoff unaffected`,
+    );
+    return {
+      eventCutoff: cutoff,
+      sessionFreeze: {
+        status: 'failed_uncovered',
+        frozenThrough,
+        recordedFrom,
+        consecutiveFailures: failures,
+        clampedCutoff: false,
+        gapRange: null,
+      },
+    };
   }
 
   private async run(

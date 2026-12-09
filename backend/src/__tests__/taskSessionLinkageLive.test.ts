@@ -23,7 +23,10 @@
  *  retention       the sweep removes expired links with its own receipt class;
  *  health          (M-FRAME-1) a collector refusal and an undeclared product
  *                  degrade adapter health; GET /telemetry/adapter-health lists a
- *                  registry Connector that has written nothing.
+ *                  registry Connector that has written nothing; a declared
+ *                  not-configured collector reads not-collected and degrades
+ *                  nothing, and a silent collector and an old quota error age
+ *                  out (card 802d42a3, E1216).
  *
  * NEVER SKIPS. Without RELAYHALL_TEST_DB_URL it throws, and it refuses a
  * deployment database: this suite writes. Load database/init.sql into a
@@ -479,6 +482,70 @@ describe('M-LINK-2 / M-LINK-3: the two read gates', () => {
     expect((await call(A.reader, 'GET', `/tasks/session-activity?ids=${many}`)).status).toBe(400);
     expect((await call(A.reader, 'GET', '/tasks/session-activity?ids=not-a-uuid')).status).toBe(400);
   });
+
+  it('lastTaskActivityAt & isFocusedTask: single-session handoff flips >3s, envelope_correlation keeps parallel focus, and TQ5 isolates other Accounts', async () => {
+    const taskA = await makeTask(A, `Focus A ${tag()}`);
+    const taskB = await makeTask(A, `Focus B ${tag()}`);
+    const taskC = await makeTask(A, `Corr C ${tag()}`);
+    const taskD = await makeTask(A, `Corr D ${tag()}`);
+
+    const sessionHandoff = telemetrySessionReference('claude-code', { conversation_id: `handoff-${tag()}` });
+    const sessionCorr = telemetrySessionReference('codex', { conversation_id: `corr-${tag()}` });
+    const t0 = new Date(Date.now() - 20_000);
+    const t1 = new Date(t0.getTime() + 10_000);
+
+    const bindingA = { accountId: A.accountId, connectorId: ALPHA.principalId, agentId: null };
+    await sessionTaskLinkService.linkMcp({
+      binding: bindingA, sourceProduct: 'claude-code', sessionRef: sessionHandoff, taskId: taskA, write: true, observedAt: t0,
+    });
+    await sessionTaskLinkService.linkMcp({
+      binding: bindingA, sourceProduct: 'claude-code', sessionRef: sessionHandoff, taskId: taskB, write: true, observedAt: t1,
+    });
+
+    // Multi-task envelope_correlation keeps parallel focus on both taskC & taskD even when taskD has a later event.
+    await sessionTaskLinkService.linkEnvelope({
+      binding: bindingA, sourceProduct: 'codex', sessionRef: sessionCorr, taskIds: [taskC, taskD], observedAt: t0,
+    });
+    await sessionTaskLinkService.linkEnvelope({
+      binding: bindingA, sourceProduct: 'codex', sessionRef: sessionCorr, taskIds: [taskD], observedAt: t1,
+    });
+
+    // TQ5 isolation: Account B touching a shared task later with the same sessionRef must NOT defocus A's taskB.
+    await sessionTaskLinkService.linkMcp({
+      binding: { accountId: B.accountId, connectorId: ALPHA.principalId, agentId: null },
+      sourceProduct: 'claude-code', sessionRef: sessionHandoff, taskId: shared, write: true, observedAt: new Date(t1.getTime() + 10_000),
+    });
+
+    const act = await call(A.reader, 'GET', `/tasks/session-activity?ids=${taskA},${taskB},${taskC},${taskD}`);
+    expect(act.status).toBe(200);
+    expect(act.json.staleAfterMs).toBe(540_000);
+    const byId = new Map<string, any>(act.json.activity.map((r: any) => [r.taskId, r]));
+    expect(byId.get(taskA).sessions[0]).toMatchObject({
+      lastTaskActivityAt: t0.toISOString(),
+      isFocusedTask: false,
+    });
+    expect(byId.get(taskB).sessions[0]).toMatchObject({
+      lastTaskActivityAt: t1.toISOString(),
+      isFocusedTask: true,
+    });
+    expect(byId.get(taskC).sessions[0]).toMatchObject({
+      linkSource: 'envelope_correlation',
+      lastTaskActivityAt: t0.toISOString(),
+      isFocusedTask: true,
+    });
+    expect(byId.get(taskD).sessions[0]).toMatchObject({
+      linkSource: 'envelope_correlation',
+      lastTaskActivityAt: t1.toISOString(),
+      isFocusedTask: true,
+    });
+
+    const detailA = await call(A.reader, 'GET', `/tasks/${taskA}/sessions`);
+    expect(detailA.status).toBe(200);
+    expect(detailA.json.sessions[0]).toMatchObject({
+      lastTaskActivityAt: t0.toISOString(),
+      isFocusedTask: false,
+    });
+  });
 });
 
 // ═══════════════════════════════ re-parenting ════════════════════════════════
@@ -583,6 +650,90 @@ describe('M-FRAME-1: adapter and collector health are honest', () => {
     const healed = (await call(A.reader, 'GET', '/telemetry/adapter-health')).json.connectors
       .find((c: any) => c.connectorId === collector.principalId).adapters.find((a: any) => a.source === 'collector');
     expect([healed.status, healed.reasonCode, healed.products.codex.lastErrorCode]).toEqual(['healthy', null, 'BINARY_UNAVAILABLE']);
+  });
+
+  // Card 802d42a3 (E1216): the declared "quota not collected" state, and stale collector rows ageing out.
+  const collectorHealth = (product: string, outcome: Record<string, string>) => ({
+    schema_version: 'rh.ai.telemetry/1.0',
+    event_id: `collector:${product}:${tag()}`,
+    occurred_at: new Date().toISOString(),
+    source: { product, adapter: 'relayhall-connector', adapter_version: '1.0.0', mechanism: 'push' },
+    kind: 'health',
+    phase: outcome.status === 'ok' ? 'completed' : 'failed',
+    outcome,
+  });
+  const NOT_CONFIGURED = { status: 'ok', error_type: 'connector.collector.not_configured' };
+  const REFUSED = { status: 'error', error_type: 'connector.collector.refused.QUOTA_WINDOWS_UNAVAILABLE' };
+  const connectorHealth = async (id: string) => (await call(A.reader, 'GET', '/telemetry/adapter-health')).json.connectors
+    .find((c: any) => c.connectorId === id);
+  const insertQuotaError = (connectorId: string, checkedAt: Date) => pool.query(
+    `INSERT INTO usage_quota_snapshots (account_id, connector_id, provider, provider_account_id, observed_at, snapshot)
+     VALUES ($1, $2, 'claude-code', $3, $4, $5::jsonb)`,
+    [A.accountId, connectorId, `acct-${tag()}`, checkedAt,
+      JSON.stringify({ status: 'reported', errorCode: 'quota-windows-unavailable', checkedAt: checkedAt.toISOString() })]);
+
+  it('a declared not-configured collector reads not-collected, degrades nothing, and its old quota error stops counting', async () => {
+    const off = await makeConnector(A.accountId, `Linkage Quota Off ${tag()}`,
+      { tier: 'full', products: ['claude-code'], scopes: ['telemetry:write'], transport: 'api' });
+    expect((await postEvent(off, collectorHealth('claude-code', REFUSED))).status).toBe(200);
+    await insertQuotaError(off.principalId, new Date());
+    const before = await connectorHealth(off.principalId);
+    expect([before.status, before.quotaCollection]).toEqual(['degraded', 'collected']);
+    expect(before.quotas).toHaveLength(1);
+
+    expect((await postEvent(off, collectorHealth('claude-code', NOT_CONFIGURED))).status).toBe(200);
+    const after = await connectorHealth(off.principalId);
+    const row = after.adapters.find((a: any) => a.source === 'collector');
+    expect([row.status, row.reasonCode]).toEqual(['not-collected', 'COLLECTOR_NOT_CONFIGURED']);
+    expect(row.products['claude-code']).toMatchObject({ status: 'not-collected', reasonCode: 'COLLECTOR_NOT_CONFIGURED' });
+    expect(row.counts['collector.not_configured']).toBe(1);
+    expect([after.status, after.quotaCollection, after.quotas]).toEqual(['healthy', 'not-collected', []]);
+    // Stored as the schema's 'unavailable' with its reason; never degraded.
+    const stored = await pool.query(
+      `SELECT status, reason_code FROM session_adapter_health WHERE source = 'collector' AND source_instance = $1`,
+      [off.principalId]);
+    expect(stored.rows[0]).toEqual({ status: 'unavailable', reason_code: 'COLLECTOR_NOT_CONFIGURED' });
+
+    // Configured again: a refusal degrades it again (the declared state is not sticky).
+    expect((await postEvent(off, collectorHealth('claude-code', REFUSED))).status).toBe(200);
+    const again = await connectorHealth(off.principalId);
+    expect([again.status, again.quotaCollection]).toEqual(['degraded', 'collected']);
+  });
+
+  it('a collector that stopped reporting ages out to stale, and an old quota error no longer degrades', async () => {
+    const silent = await makeConnector(A.accountId, `Linkage Quota Silent ${tag()}`,
+      { tier: 'full', products: ['claude-code'], scopes: ['telemetry:write'], transport: 'api' });
+    expect((await postEvent(silent, collectorHealth('claude-code', REFUSED))).status).toBe(200);
+    const old = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    await insertQuotaError(silent.principalId, old);
+    await pool.query(
+      `UPDATE session_adapter_health SET checked_at = $2 WHERE source = 'collector' AND source_instance = $1`,
+      [silent.principalId, old]);
+    const aged = await connectorHealth(silent.principalId);
+    const row = aged.adapters.find((a: any) => a.source === 'collector');
+    expect([row.status, row.reasonCode]).toEqual(['stale', null]);
+    // Its native-envelope row (the health envelope's own ingest) is still live and healthy: not degraded.
+    expect(aged.adapters.find((a: any) => a.source === 'native-envelope').status).toBe('healthy');
+    expect([aged.status, aged.quotaCollection, aged.quotas]).toEqual(['healthy', 'stale', []]);
+    // With only the aged collector row left, nothing live is said: unknown, as a Connector that never reported.
+    await pool.query(`DELETE FROM session_adapter_health WHERE source = 'native-envelope' AND source_instance = $1`,
+      [silent.principalId]);
+    expect((await connectorHealth(silent.principalId)).status).toBe('unknown');
+  });
+
+  it('a quota error snapshot without checkedAt is dated by received_at: shown while fresh, aged out after two hours', async () => {
+    const plain = await makeConnector(A.accountId, `Linkage Quota Undated ${tag()}`,
+      { tier: 'full', products: ['claude-code'], scopes: ['telemetry:write'], transport: 'api' });
+    await pool.query(
+      `INSERT INTO usage_quota_snapshots (account_id, connector_id, provider, provider_account_id, observed_at, snapshot)
+       VALUES ($1, $2, 'claude-code', $3, NOW(), $4::jsonb)`,
+      [A.accountId, plain.principalId, `acct-${tag()}`, JSON.stringify({ status: 'reported', errorCode: 'unavailable' })]);
+    const fresh = await connectorHealth(plain.principalId);
+    expect([fresh.status, fresh.quotas.length, fresh.quotas[0].checkedAt]).toEqual(['degraded', 1, null]);
+    await pool.query(`UPDATE usage_quota_snapshots SET received_at = NOW() - INTERVAL '3 hours' WHERE connector_id = $1`,
+      [plain.principalId]);
+    const aged = await connectorHealth(plain.principalId);
+    expect([aged.status, aged.quotas]).toEqual(['unknown', []]);
   });
 
   it('lists a registry Connector that has written NOTHING, and never another Account\'s Connector', async () => {

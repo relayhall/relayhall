@@ -1219,4 +1219,153 @@ describe('planes (E537): MCP and REST over the same router', () => {
     const preG6aRest = await viaRest({ sourceId: SOURCE, group: 'compartment' });
     expect([preG6aRest.status, JSON.parse(preG6aRest.text).code]).toEqual([403, 'source_protocol_error']);
   });
+
+  it('56688033: relays Stage 1 cluster paging (clustersOnly, clusterOrder, clusterKind, clusterQuery), seals clusterAfter, validates totalClusters/compartmentKind/lastUpdatedAt, and blocks cross-cursor replay', async () => {
+    const rawClusterAfter = 'cluster-page-2:84:RelayBrain';
+    sourceAnswers(listPage({
+      clusters: [{
+        clusterId: `cluster:compartment:${SHARED}`,
+        kind: 'compartment',
+        label: 'RelayHall Core',
+        category: null,
+        compartment: SHARED,
+        noteCount: 78,
+        documentCount: 12,
+        mocCount: 4,
+        compartmentKind: 'project',
+        lastUpdatedAt: '2026-12-08',
+      }],
+      truncatedClusters: true,
+      totalClusters: 84,
+      clusterAfter: rawClusterAfter,
+      notes: [],
+    }));
+    const page1 = await viaRest({
+      sourceId: SOURCE,
+      group: 'compartment',
+      clustersOnly: 'true',
+      clusterOrder: 'count_desc',
+      clusterKind: 'project',
+      clusterQuery: 'Relay',
+    });
+    expect(page1.status).toBe(200);
+    const parsed1 = JSON.parse(page1.text);
+    expect(parsed1.totalClusters).toBe(84);
+    expect(parsed1.truncatedClusters).toBe(true);
+    expect(parsed1.clusters[0].compartmentKind).toBe('project');
+    expect(parsed1.clusters[0].lastUpdatedAt).toBe('2026-12-08');
+    expect(typeof parsed1.clusterAfter).toBe('string');
+    expect(parsed1.clusterAfter).not.toContain(rawClusterAfter);
+
+    const reqBody1 = JSON.parse((dialKnowledgeSource as jest.Mock).mock.calls[0][0].body);
+    expect(reqBody1).toMatchObject({
+      group: 'compartment',
+      clustersOnly: true,
+      clusterOrder: 'count_desc',
+      clusterKind: 'project',
+      clusterQuery: 'Relay',
+    });
+
+    // Cross-cursor replay refused BEFORE dialing: using clusterAfter as note after, or under mismatched clusterQuery
+    (dialKnowledgeSource as jest.Mock).mockClear();
+    const crossReplay = await viaRest({
+      sourceId: SOURCE,
+      group: 'compartment',
+      after: parsed1.clusterAfter,
+    });
+    expect([crossReplay.status, JSON.parse(crossReplay.text).code]).toEqual([403, 'invalid_cursor']);
+    const queryMismatch = await viaRest({
+      sourceId: SOURCE,
+      group: 'compartment',
+      clustersOnly: 'true',
+      clusterOrder: 'count_desc',
+      clusterKind: 'project',
+      clusterQuery: 'Other',
+      clusterAfter: parsed1.clusterAfter,
+    });
+    expect([queryMismatch.status, JSON.parse(queryMismatch.text).code]).toEqual([403, 'invalid_cursor']);
+    expect(dialKnowledgeSource as jest.Mock).not.toHaveBeenCalled();
+
+    // Continuing with exact clusterAfter unseals and relays raw cursor to source
+    sourceAnswers(listPage({
+      clusters: [{
+        clusterId: `cluster:compartment:${PROJECT}`,
+        kind: 'compartment',
+        label: 'RelayBrain PG',
+        category: null,
+        compartment: PROJECT,
+        noteCount: 44,
+      }],
+      truncatedClusters: false,
+      totalClusters: 84,
+      notes: [],
+    }));
+    const page2 = await viaRest({
+      sourceId: SOURCE,
+      group: 'compartment',
+      clustersOnly: 'true',
+      clusterOrder: 'count_desc',
+      clusterKind: 'project',
+      clusterQuery: 'Relay',
+      clusterAfter: parsed1.clusterAfter,
+    });
+    expect(page2.status).toBe(200);
+    const reqBody2 = JSON.parse((dialKnowledgeSource as jest.Mock).mock.calls[0][0].body);
+    expect(reqBody2.clusterAfter).toBe(rawClusterAfter);
+    expect(JSON.parse(page2.text).clusterAfter).toBeUndefined();
+
+    // Invalid inputs refused cleanly before dialling
+    (dialKnowledgeSource as jest.Mock).mockClear();
+    const badOrder = await viaRest({ sourceId: SOURCE, group: 'compartment', clusterOrder: 'bad' });
+    const badKind = await viaRest({ sourceId: SOURCE, group: 'category', clusterKind: 'project' });
+    const badOnly = await viaRest({ sourceId: SOURCE, clustersOnly: 'true' });
+    const badQuery = await viaRest({ sourceId: SOURCE, group: 'compartment', clusterQuery: 'a'.repeat(81) });
+    expect(JSON.parse(badOrder.text).code).toBe('invalid_cluster_order');
+    expect(JSON.parse(badKind.text).code).toBe('invalid_cluster_kind');
+    expect(JSON.parse(badOnly.text).code).toBe('invalid_clusters_only');
+    expect(JSON.parse(badQuery.text).code).toBe('invalid_cluster_query');
+    expect(dialKnowledgeSource as jest.Mock).not.toHaveBeenCalled();
+  });
+
+  it('56688033 (#717): falls back cleanly to legacy group query when pre-0036 RelayBrain returns HTTP 400 on 0036 cluster keys, and preserves pre-G6a source_protocol_error when group itself is rejected', async () => {
+    const legacyClusters = listPage({
+      clusters: [{ clusterId: `cluster:compartment:${SHARED}`, kind: 'compartment', label: 'Legacy Shared', category: null, compartment: SHARED }],
+      truncatedClusters: false,
+      notes: [],
+    });
+    // 1. Pre-0036 source rejects clustersOnly/clusterOrder (400), then succeeds on legacy retry without 0036 keys
+    (dialKnowledgeSource as jest.Mock).mockReset()
+      .mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: JSON.stringify({ error: 'invalid_request' }) })
+      .mockResolvedValueOnce({ ok: true, status: 200, headers: {}, body: JSON.stringify(legacyClusters) });
+    const okFallback = await viaRest({
+      sourceId: SOURCE,
+      group: 'compartment',
+      clustersOnly: 'true',
+      clusterOrder: 'count_desc',
+    });
+    expect(okFallback.status).toBe(200);
+    expect(JSON.parse(okFallback.text).clusters[0].label).toBe('Legacy Shared');
+    expect(dialKnowledgeSource as jest.Mock).toHaveBeenCalledTimes(2);
+    const body1 = JSON.parse((dialKnowledgeSource as jest.Mock).mock.calls[0][0].body);
+    const body2 = JSON.parse((dialKnowledgeSource as jest.Mock).mock.calls[1][0].body);
+    expect(body1).toMatchObject({ group: 'compartment', clustersOnly: true, clusterOrder: 'count_desc' });
+    expect(body2).toMatchObject({ group: 'compartment', order: 'title' });
+    expect(body2.clustersOnly).toBeUndefined();
+    expect(body2.clusterOrder).toBeUndefined();
+    expect(body2.clusterKind).toBeUndefined();
+    expect(body2.clusterQuery).toBeUndefined();
+
+    // 2. Pre-G6a source that rejects `group` on both dials still answers source_protocol_error cleanly
+    (dialKnowledgeSource as jest.Mock).mockReset()
+      .mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: JSON.stringify({ error: 'invalid_request' }) })
+      .mockResolvedValueOnce({ ok: true, status: 400, headers: {}, body: JSON.stringify({ error: 'invalid_request' }) });
+    const preG6a = await viaRest({
+      sourceId: SOURCE,
+      group: 'compartment',
+      clustersOnly: 'true',
+      clusterOrder: 'count_desc',
+    });
+    expect([preG6a.status, JSON.parse(preG6a.text).code]).toEqual([403, 'source_protocol_error']);
+    expect(dialKnowledgeSource as jest.Mock).toHaveBeenCalledTimes(2);
+  });
 });

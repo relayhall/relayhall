@@ -18,6 +18,7 @@
 import { skillManager } from '../services/SkillManager';
 import { principalService, type Principal, type PrincipalCredential } from '../services/PrincipalService';
 import { authorizationRepository } from '../services/AuthorizationRepository';
+import { toolRegistryService } from '../services/ToolRegistryService';
 import { dispatchInProcess } from '../mcp/inProcess';
 
 const SKILL = '55555555-5555-4555-8555-555555555555';
@@ -47,6 +48,7 @@ const contentPath = `/skills/${SKILL}/versions/${VERSION}/content`;
 beforeEach(() => {
   jest.restoreAllMocks();
   jest.spyOn(principalService, 'bumpLastSeen').mockImplementation(() => undefined as never);
+  jest.spyOn(toolRegistryService, 'isAreaAllowedForActor').mockResolvedValue(true);
   // The per-row grant check needs a database; the route ceiling above it is
   // what this suite is about, so the row is granted and the scope gate is not.
   jest.spyOn(authorizationRepository, 'authorizePoint').mockResolvedValue({ exists: true, allowed: true } as never);

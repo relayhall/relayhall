@@ -1,64 +1,36 @@
 import { Suspense, lazy, memo, useEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, useLocation } from 'react-router-dom';
 import './App.css';
 import { Sidebar } from './components/Sidebar';
 import { useWebSocket } from './hooks/useWebSocket';
 import { DashboardPage } from './pages/DashboardPage';
 import { TasksPage } from './pages/TasksPage';
-import { TaskDetailPage } from './pages/TaskDetailPage';
-import { TaskCreatePage } from './pages/TaskCreatePage';
-import { ProjectsPage } from './pages/ProjectsPage';
 import { projectDetailRoute } from './pages/ProjectDetailPage';
 import { routeTransitionKey } from './utils/projectRoutes';
-import { AuditPage } from './pages/AuditPage';
-import { StatsPage } from './pages/StatsPage';
-import { SkillsPage } from './pages/SkillsPage';
 import { skillDetailRoute } from './pages/SkillDetailPage';
-import { SkillCreatePage } from './pages/SkillCreatePage';
-import { BlueprintsPage } from './pages/BlueprintsPage';
-import { BlueprintBuilderPage } from './pages/BlueprintBuilderPage';
-import { ToolsPage } from './pages/ToolsPage';
-import { PersonalitiesPage } from './pages/PersonalitiesPage';
-import { PersonalityDetailPage } from './pages/PersonalityDetailPage';
-import { PrincipalsPage } from './pages/PrincipalsPage';
-import { KnowledgePage } from './pages/KnowledgePage';
+
 // The full-page knowledge reader (card d1063d31, slice S1) loads on first visit, off the main chunk.
 const KnowledgeReadPage = lazy(() => import('./pages/KnowledgeReadPage'));
 // Seeded local knowledge graph (slice G5, design v1 §3.7) loads on first visit, off the main chunk.
 const KnowledgeGraphPage = lazy(() => import('./pages/KnowledgeGraphPage'));
-import { ReportsPage } from './pages/ReportsPage';
-import { ReportDetailPage } from './pages/ReportDetailPage';
 import { LoginPage } from './pages/LoginPage';
 import { BreakGlassBanner } from './components/BreakGlassBanner';
-import { PreferencesPage } from './pages/PreferencesPage';
-import { AppearancePage } from './pages/AppearancePage';
-import { ServicesPage } from './pages/ServicesPage';
 import { SettingsPage } from './pages/SettingsPage';
-import { GrantsPage } from './pages/GrantsPage';
-import { AgentsAndWarrantsPage } from './pages/AccessManagerPage';
-import { AccessReviewPage } from './pages/AccessReviewPage';
-import { AccessMapPage } from './pages/AccessMapPage';
-import { AdminPluginsPage } from './pages/AdminPluginsPage';
-import { MyConnectionsPage } from './pages/MyConnectionsPage';
-import { AboutPage } from './pages/AboutPage';
-import { OAuthConsentPage } from './pages/OAuthConsentPage';
-import { CliHandoffPage, CLI_HANDOFF_ROUTE } from './pages/CliHandoffPage';
-import { GatewayVerifyPage, GATEWAY_VERIFY_ROUTE } from './pages/GatewayVerifyPage';
-import { ApprovalsBatchReviewPage, APPROVALS_BATCH_REVIEW_ROUTE } from './pages/ApprovalsBatchReviewPage';
-import { ApprovalsPage } from './pages/ApprovalsPage';
-import { ActionCenterAlias, NotificationsPage } from './pages/NotificationsPage';
-import { DirectoryPage } from './pages/DirectoryPage';
-import { GroupsPage } from './pages/GroupsPage';
-import { TeamPage } from './pages/TeamPage';
+import { CLI_HANDOFF_ROUTE, GATEWAY_VERIFY_ROUTE } from './config/linkOnlyRoutes';
+import { APPROVALS_BATCH_REVIEW_ROUTE } from './utils/approvalBatch';
+import { ActionCenterAlias } from './pages/actionCenterAlias';
 import { ToastProvider } from './contexts/ToastContext';
+import { InsideMainLandmarkProvider } from './contexts/MainLandmarkContext';
 import { RelayHallConfigProvider, useRelayHallConfig } from './contexts/RelayHallConfigContext';
 import { PluginProvider, usePlugins } from './contexts/PluginContext';
 import { ThemeProvider } from './contexts/ThemeContext';
-import { PluginSettingsPage } from './pages/PluginSettingsPage';
 import { PluginFrame } from './components/PluginFrame';
 import { RouteUnavailablePage } from './pages/RouteUnavailablePage';
+import { RouteChunkBoundary } from './components/RouteChunkBoundary';
 import { auth } from './utils/auth';
+import { useMyPrincipal } from './hooks/usePrincipals';
+import { AccessMapLinkScopeProvider } from './components/accessMap/OpenInAccessMapLink';
 import { SettingsIndexRedirect, SettingsRouteAlias } from './pages/SettingsPage';
 import { SETTINGS_ROUTE_ALIASES } from './config/settingsRouteAliases';
 import { settingsChildRoutes } from './config/settingsRoutes';
@@ -66,7 +38,64 @@ import type { SettingsNavEntryId } from './config/settingsNavigation';
 import { AdminOverview, AdminShell } from './pages/AdminPage';
 import { AdminUnavailable, adminChildRoutes } from './config/adminRoutes';
 import type { AdminPageId } from './config/adminNavigation';
-import type { ReactNode } from 'react';
+import type { ComponentType, ReactNode } from 'react';
+
+/**
+ * ROUTE CHUNKS (E1191, S-PERF-EDGE). Every page below loads on its first visit,
+ * off the main chunk: the main bundle had grown to 3.1 MB with 36 of 38 routes
+ * eager. The shell (Sidebar, banners, the catch-all), the login page, the
+ * dashboard home and the task board stay eager, as do the modules App.tsx also
+ * needs for a route helper (Project and Skill detail, the Settings and
+ * Administration shells). Route shapes and the Action Center alias live in
+ * small modules of their own so their pages can load late. One
+ * <Suspense> around the routed area waits for a chunk; the element names stay
+ * the same, so every source pin on this route table still reads the same.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- any props: the page keeps its own
+const lazyPage = <K extends string, M extends Record<K, ComponentType<any>>>(load: () => Promise<M>, name: K) =>
+  lazy(async () => ({ default: (await load())[name] }));
+const TaskDetailPage = lazyPage(() => import('./pages/TaskDetailPage'), 'TaskDetailPage');
+const TaskCreatePage = lazyPage(() => import('./pages/TaskCreatePage'), 'TaskCreatePage');
+const ProjectsPage = lazyPage(() => import('./pages/ProjectsPage'), 'ProjectsPage');
+const AuditPage = lazyPage(() => import('./pages/AuditPage'), 'AuditPage');
+const StatsPage = lazyPage(() => import('./pages/StatsPage'), 'StatsPage');
+const SkillsPage = lazyPage(() => import('./pages/SkillsPage'), 'SkillsPage');
+const SkillCreatePage = lazyPage(() => import('./pages/SkillCreatePage'), 'SkillCreatePage');
+const BlueprintsPage = lazyPage(() => import('./pages/BlueprintsPage'), 'BlueprintsPage');
+const BlueprintBuilderPage = lazyPage(() => import('./pages/BlueprintBuilderPage'), 'BlueprintBuilderPage');
+const ToolsPage = lazyPage(() => import('./pages/ToolsPage'), 'ToolsPage');
+const ToolDetailPage = lazyPage(() => import('./pages/ToolDetailPage'), 'ToolDetailPage');
+const AdminToolsPage = lazyPage(() => import('./pages/AdminToolsPage'), 'AdminToolsPage');
+const AdminForgePage = lazyPage(() => import('./pages/AdminForgePage'), 'AdminForgePage');
+const KnowledgeDigestionAdminPage = lazyPage(() => import('./pages/KnowledgeDigestionAdminPage'), 'KnowledgeDigestionAdminPage');
+const PersonalitiesPage = lazyPage(() => import('./pages/PersonalitiesPage'), 'PersonalitiesPage');
+const PersonalityDetailPage = lazyPage(() => import('./pages/PersonalityDetailPage'), 'PersonalityDetailPage');
+const PrincipalsPage = lazyPage(() => import('./pages/PrincipalsPage'), 'PrincipalsPage');
+const KnowledgePage = lazyPage(() => import('./pages/KnowledgePage'), 'KnowledgePage');
+const ReportsPage = lazyPage(() => import('./pages/ReportsPage'), 'ReportsPage');
+const ReportDetailPage = lazyPage(() => import('./pages/ReportDetailPage'), 'ReportDetailPage');
+const ReportCreatePage = lazyPage(() => import('./pages/ReportCreatePage'), 'ReportCreatePage');
+const PreferencesPage = lazyPage(() => import('./pages/PreferencesPage'), 'PreferencesPage');
+const AppearancePage = lazyPage(() => import('./pages/AppearancePage'), 'AppearancePage');
+const ServicesPage = lazyPage(() => import('./pages/ServicesPage'), 'ServicesPage');
+const GrantsPage = lazyPage(() => import('./pages/GrantsPage'), 'GrantsPage');
+const AgentsAndWarrantsPage = lazyPage(() => import('./pages/AccessManagerPage'), 'AgentsAndWarrantsPage');
+const AccessReviewPage = lazyPage(() => import('./pages/AccessReviewPage'), 'AccessReviewPage');
+const AccessMapPage = lazyPage(() => import('./pages/AccessMapPage'), 'AccessMapPage');
+const AdminPluginsPage = lazyPage(() => import('./pages/AdminPluginsPage'), 'AdminPluginsPage');
+const MyConnectionsPage = lazyPage(() => import('./pages/MyConnectionsPage'), 'MyConnectionsPage');
+const AboutPage = lazyPage(() => import('./pages/AboutPage'), 'AboutPage');
+const OAuthConsentPage = lazyPage(() => import('./pages/OAuthConsentPage'), 'OAuthConsentPage');
+const ApprovalsPage = lazyPage(() => import('./pages/ApprovalsPage'), 'ApprovalsPage');
+const DirectoryPage = lazyPage(() => import('./pages/DirectoryPage'), 'DirectoryPage');
+const GroupsPage = lazyPage(() => import('./pages/GroupsPage'), 'GroupsPage');
+const TeamPage = lazyPage(() => import('./pages/TeamPage'), 'TeamPage');
+const PluginSettingsPage = lazyPage(() => import('./pages/PluginSettingsPage'), 'PluginSettingsPage');
+const CliHandoffPage = lazyPage(() => import('./pages/CliHandoffPage'), 'CliHandoffPage');
+const GatewayVerifyPage = lazyPage(() => import('./pages/GatewayVerifyPage'), 'GatewayVerifyPage');
+const ApprovalsBatchReviewPage = lazyPage(() => import('./pages/ApprovalsBatchReviewPage'), 'ApprovalsBatchReviewPage');
+const NotificationsPage = lazyPage(() => import('./pages/NotificationsPage'), 'NotificationsPage');
+
 
 /**
  * THE PAGE BEHIND EACH SETTINGS ENTRY — the only per-entry thing App.tsx still
@@ -113,10 +142,13 @@ const ADMIN_PAGES: Record<AdminPageId, ReactNode> = {
   'access-map': <AccessMapPage />,
   // Card 08792425 (member N6): knowledge source registration.
   services: <ServicesPage />,
+  tools: <AdminToolsPage />,
+  forge: <AdminForgePage />,
   // Card 94e78d19 (slice ADM-S4): plugin administration and, for a session at
   // the floor, the deployment plugin settings (design Q-C option A).
   plugins: <AdminPluginsPage />,
   appearance: <AppearancePage />,
+  digestion: <KnowledgeDigestionAdminPage />,
 };
 
 function App() {
@@ -194,9 +226,15 @@ function AuthenticatedApp() {
               about the SESSION, not about whatever page it is on. */}
           <BreakGlassBanner />
           <main id="main-content" className="main-content">
-            <RouteTransition>
-              <MemoizedAppRoutes config={config} />
-            </RouteTransition>
+            <InsideMainLandmarkProvider>
+              <RouteTransition>
+                <RouteChunkBoundary>
+                  <AccessMapLinkScopeProvider>
+                    <MemoizedAppRoutes config={config} />
+                  </AccessMapLinkScopeProvider>
+                </RouteChunkBoundary>
+              </RouteTransition>
+            </InsideMainLandmarkProvider>
           </main>
 
         </div>
@@ -245,11 +283,13 @@ function AppRoutes({ config }: { config: ReturnType<typeof useRelayHallConfig>['
           the old path replaces itself with that tab, keeping a session link. */}
       <Route path="/sessions" element={<ActionCenterAlias from="sessions" />} />
       {config.features.auditLog && <Route path="/audit" element={<AuditPage />} />}
-      <Route path="/knowledge" element={<KnowledgePage />} />
+      <Route path="/knowledge/repos/:repositoryId" element={<KnowledgePage />} />
+          <Route path="/knowledge" element={<KnowledgePage />} />
       {/* Card d1063d31 (design v5 S1, Q2 A, Q11 A): a note at its own link; the link carries the sealed handle. */}
       <Route path="/knowledge/read" element={<Suspense fallback={null}><KnowledgeReadPage /></Suspense>} />
       <Route path="/knowledge/graph" element={<Suspense fallback={null}><KnowledgeGraphPage /></Suspense>} />
       <Route path="/reports" element={<ReportsPage />} />
+      <Route path="/reports/new" element={<ReportCreatePage />} />
       <Route path="/reports/:id" element={<ReportDetailPage />} />
       {config.features.skills && <Route path="/skills" element={<SkillsPage />} />}
       {/* Design SK-S2: create registers BEFORE the :id matcher; a Skill is a
@@ -262,6 +302,7 @@ function AppRoutes({ config }: { config: ReturnType<typeof useRelayHallConfig>['
       <Route path="/blueprints/:id/versions/:n/build/gates/:key" element={<BlueprintBuilderPage />} />
       <Route path="/blueprints/:id/versions/:n/build/settings" element={<BlueprintBuilderPage />} />
       <Route path="/tools" element={<ToolsPage />} />
+      <Route path="/tools/:idOrSlug" element={<ToolDetailPage />} />
       <Route path="/personalities" element={<PersonalitiesPage />} />
       <Route path="/personalities/:id" element={<PersonalityDetailPage />} />
       <Route path="/stats" element={<StatsPage />} />
@@ -353,7 +394,7 @@ function AppRoutes({ config }: { config: ReturnType<typeof useRelayHallConfig>['
         {adminChildRoutes((entry) => ADMIN_PAGES[entry.id])}
         <Route path="*" element={<AdminUnavailable />} />
       </Route>
-      <Route path="/access-map" element={<AccessMapAlias />} />
+      <Route path="/access-map" element={<AccessMapRoute />} />
 
       {/* The compatibility aliases, from `config/settingsRouteAliases`. Each
           replaces itself in history and carries the query string and the
@@ -391,9 +432,15 @@ function AppRoutes({ config }: { config: ReturnType<typeof useRelayHallConfig>['
   );
 }
 
-function AccessMapAlias() {
-  const location = useLocation();
-  return <Navigate to={`/admin/access-map${location.search}${location.hash}`} replace />;
+function AccessMapRoute() {
+  const { scopes, loading, failed } = useMyPrincipal();
+  if (loading) {
+    return <div className="page-loading" role="status"><span>Loading…</span></div>;
+  }
+  if (failed || !Array.isArray(scopes) || (!scopes.includes('root') && !scopes.includes('principals:read'))) {
+    return <RouteUnavailablePage pluginsLoading={false} />;
+  }
+  return <AccessMapPage />;
 }
 
 const MemoizedAppRoutes = memo(AppRoutes);

@@ -85,6 +85,10 @@ export interface StoredDocumentStatus {
   byteLength: number;
   sha256: string;
   status: 'pending' | 'running' | 'published' | 'skipped' | 'failed' | 'paused';
+  originalFilename?: string | null;
+  retired?: boolean;
+  erased?: boolean;
+  allowedSubjects?: string[];
   derivedRef?: string;
   failureCode?: string;
   pauseReason?: string;
@@ -521,6 +525,7 @@ export class KnowledgeWriteStubSource {
   private handle(verb: string, body: Record<string, unknown> | null, path = ''): { status: number; body: string; header: Record<string, unknown> | null; claims: Record<string, unknown> | null; refusal: string | null } {
     if (verb === 'get') return this.handleGet(body);
     if (verb === 'status' && path.endsWith('/document/status')) return this.handleDocumentStatus(body);
+    if (verb === 'resolve' && path.endsWith('/documents/resolve')) return this.handleDocumentsResolve(body);
     if (verb === 'search') return this.handleSearch(body);
     if (!['propose', 'preview', 'commit'].includes(verb)) {
       return { status: 404, body: '{"error":"no such verb"}', header: null, claims: null, refusal: 'verb' };
@@ -659,6 +664,7 @@ export class KnowledgeWriteStubSource {
             byteLength: proposal.bytes.length,
             sha256: proposal.sha256,
             status: 'published',
+            originalFilename: proposal.originalFilename ?? null,
             derivedRef,
           });
         } else if (proposal.documentAction === 'review-release' && this.documents.has(ref)) {
@@ -693,8 +699,10 @@ export class KnowledgeWriteStubSource {
       return { status: 403, body: JSON.stringify({ protocol_version: 2, status: 'refused', code: 'refused' }), header: verified.header, claims: null, refusal: verified.refusal };
     }
     const doc = this.documents.get(String(body?.ref));
-    if (!doc || body?.compartment_id !== doc.compartment) {
-      return { status: 404, body: JSON.stringify({ protocol_version: 2, status: 'refused', code: 'not_found' }), header: verified.header, claims: verified.claims, refusal: 'unknown doc' };
+    const sub = String(verified.claims.sub ?? '');
+    if (!doc || body?.compartment_id !== doc.compartment || doc.retired || doc.erased
+      || (doc.allowedSubjects && !doc.allowedSubjects.includes(sub))) {
+      return { status: 404, body: JSON.stringify({ protocol_version: 2, status: 'refused', code: 'not_found' }), header: verified.header, claims: verified.claims, refusal: 'unknown or unreadable doc' };
     }
     // DD-5 §9.3 (N9), the administrator half: `review_paused` and `quarantined`
     // go only to administrators (`adm: true`); any other reader sees a paused
@@ -719,8 +727,51 @@ export class KnowledgeWriteStubSource {
         media_type: doc.mediaType,
         byte_length: doc.byteLength,
         sha256: doc.sha256,
+        ...(doc.originalFilename ? { original_filename: doc.originalFilename } : {}),
         ...(doc.status === 'published' && doc.derivedRef ? { derived_ref: doc.derivedRef } : {}),
         ...(administrator && doc.status === 'paused' && doc.pauseReason ? { quarantine_reason: doc.pauseReason } : {}),
+      }),
+    };
+  }
+
+  private handleDocumentsResolve(body: Record<string, unknown> | null): { status: number; body: string; header: Record<string, unknown> | null; claims: Record<string, unknown> | null; refusal: string | null } {
+    const verified = this.verify(body?.assertion, STUB_READ_TYP, null);
+    if (!verified.claims) {
+      return { status: 403, body: JSON.stringify({ protocol_version: 2, status: 'refused', code: 'refused' }), header: verified.header, claims: null, refusal: verified.refusal };
+    }
+    const targetSha = typeof body?.sha256 === 'string' ? body.sha256.trim().toLowerCase() : '';
+    const sub = String(verified.claims.sub ?? '');
+    let match: StoredDocumentStatus | undefined;
+    for (const doc of this.documents.values()) {
+      if (doc.sha256 !== targetSha) continue;
+      if (doc.retired || doc.erased || doc.status === 'paused') continue;
+      if (doc.allowedSubjects && !doc.allowedSubjects.includes(sub)) continue;
+      match = doc;
+      break;
+    }
+    if (!match) {
+      return {
+        status: 404,
+        header: verified.header,
+        claims: verified.claims,
+        refusal: 'not_found',
+        body: JSON.stringify({ protocol_version: 2, status: 'refused', code: 'not_found' }),
+      };
+    }
+    return {
+      status: 200,
+      header: verified.header,
+      claims: verified.claims,
+      refusal: null,
+      body: JSON.stringify({
+        protocol_version: 2,
+        status: 'ok',
+        ref: match.ref,
+        compartment_id: match.compartment,
+        sha256: match.sha256,
+        byte_length: match.byteLength,
+        media_type: match.mediaType,
+        ...(match.originalFilename ? { original_filename: match.originalFilename } : {}),
       }),
     };
   }

@@ -4,6 +4,7 @@ import { authenticatedFetch } from '../utils/auth';
 import type { Project } from '../types/project';
 import type { PersonalitySummary } from '../types/personality';
 import type { DirectoryPrincipal } from '../components/principals/principalDirectory';
+import { useMyPrincipal } from './usePrincipals';
 import { inboxPhaseInForce, usePhaseOptions, type PhaseOption } from '../components/tasks/PhaseSelect';
 import {
   useConnectors,
@@ -32,6 +33,7 @@ export interface TaskFormOptions {
   phases: ReadonlyArray<PhaseOption>;
   personalities: ReadonlyArray<PersonalitySummary>;
   principals: ReadonlyArray<DirectoryPrincipal>;
+  viewerPrincipal?: DirectoryPrincipal | null;
   connectors: ConnectorSummary[];
   connectorsLoading: boolean;
   connectorsError: string | null;
@@ -102,6 +104,7 @@ export function useTaskFormOptions(
     },
   });
 
+  const { me: viewerPrincipal } = useMyPrincipal();
   const principalsQuery = useQuery({
     queryKey: ['task-form-principals'],
     staleTime: 60_000,
@@ -182,6 +185,7 @@ export function useTaskFormOptions(
     phases,
     personalities: personalitiesQuery.data || [],
     principals: principalsQuery.data || [],
+    viewerPrincipal: (viewerPrincipal as DirectoryPrincipal | null) ?? null,
     connectors,
     connectorsLoading,
     connectorsError,

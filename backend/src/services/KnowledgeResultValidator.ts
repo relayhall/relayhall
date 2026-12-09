@@ -51,6 +51,7 @@
  * surfaces).
  */
 import { OPAQUE_COMPARTMENT_PATTERN } from './KnowledgeV2';
+import { readCompartmentPlacement, type KnowledgeCompartmentPlacement } from './KnowledgeProjectNarrowing';
 import { KNOWLEDGE_CONTENT_KINDS, type KnowledgeContentKind } from '../utils/serviceDescriptor';
 
 /** §7.2: `ref`/`parentRef` ≤512 printable-ASCII, no backticks/angle brackets. */
@@ -112,7 +113,7 @@ export interface KnowledgeExplain {
   scoreKind?: typeof KNOWLEDGE_SCORE_KINDS[number];
 }
 export interface ValidatedSuperseded {
-  by?: { ref: string; compartment: string; compartmentLabel?: string };
+  by?: { ref: string; compartment: string; compartmentLabel?: string; placement?: KnowledgeCompartmentPlacement };
 }
 export interface KnowledgeMatch {
   meaning?: number;
@@ -169,7 +170,10 @@ export function validateSuperseded(value: unknown): ValidatedSuperseded | undefi
     || (by.compartment.label !== undefined && (typeof by.compartment.label !== 'string' || Array.from(by.compartment.label).length > 128))) {
     return {};
   }
-  return { by: { ref: by.ref, compartment: by.compartment.id, ...(typeof by.compartment.label === 'string' ? { compartmentLabel: by.compartment.label } : {}) } };
+  // S0a (029705b4): the optional placement keys; a malformed one drops `by` like any malformed `by`.
+  const placement = readCompartmentPlacement(by.compartment);
+  if (placement === null) return {};
+  return { by: { ref: by.ref, compartment: by.compartment.id, ...(typeof by.compartment.label === 'string' ? { compartmentLabel: by.compartment.label } : {}), ...(placement ? { placement } : {}) } };
 }
 
 function validBoundedString(value: unknown, maxCodePoints: number): value is string {
@@ -241,6 +245,12 @@ export interface ValidatedKnowledgeResult {
   superseded?: ValidatedSuperseded;
   /** SR-S1/S3 (v2 only): see `validateMatch`. */
   match?: KnowledgeMatch;
+  /**
+   * S0a (card 029705b4, v2 only): the source's `compartment.kind` /
+   * `compartment.project`, for the Project-coverage allow-list. Internal:
+   * `emit` never forwards it.
+   */
+  placement?: KnowledgeCompartmentPlacement;
 }
 
 export interface ValidationInput {
@@ -371,7 +381,8 @@ export function validateSourceResults(input: ValidationInput): ValidationOutcome
       || typeof row.category !== 'string' || !(input.declaredCategories ?? []).includes(row.category)
       || (input.categories !== undefined && !input.categories.includes(row.category))
       || Array.from(row.title).length > 512 || typeof row.snippet !== 'string' || Array.from(row.snippet).length > 500
-      || typeof row.score !== 'number' || !Number.isFinite(row.score))
+      || typeof row.score !== 'number' || !Number.isFinite(row.score)
+      || readCompartmentPlacement(opaque) === null)
       : (typeof row.compartment !== 'string' || !declared.has(row.compartment))) {
       invalidCount += 1; continue;
     }
@@ -415,7 +426,9 @@ export function validateSourceResults(input: ValidationInput): ValidationOutcome
     bytes += Buffer.byteLength(JSON.stringify(validated), 'utf8');
     if (bytes > KNOWLEDGE_RESPONSE_MAX_BYTES) { stoppedForVolume = true; break; }
 
-    results.push(validated);
+    // S0a: the placement rides beside the result, outside the byte budget, because it is never emitted.
+    const placement = input.protocolVersion === 2 ? readCompartmentPlacement(opaque) : undefined;
+    results.push(placement ? { ...validated, placement } : validated);
   }
 
   // §7.3, review R1-5/R2-4: "all-dropped ⇒ answered + invalidResults with an

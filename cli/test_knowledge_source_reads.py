@@ -296,3 +296,42 @@ def test_without_a_description_the_lists_print_as_before(monkeypatch, capsys):
     monkeypatch.setattr(cli, "resource_api", answering([], 200, ADMINISTRATION))
     assert run(cli.cmd_knowledge_sources, Args()) == 0
     assert "Default connector" not in capsys.readouterr().out
+
+
+def _legacy_envelope():
+    return {
+        "success": True, "registrations": [], "sources": [],
+        "defaultConnector": {
+            "slug": "relaybrain", "name": "RelayBrain", "status": "by-hand",
+            "setupSteps": [
+                {"id": "register-bundle", "title": "Register", "command": "relayhall knowledge source register", "done": True,
+                 "hostOnly": False, "note": "Registered by hand before registration bundles existed. Do not register it again."},
+                {"id": "grant-read-access", "title": "Grant", "command": "grant it", "done": False, "hostOnly": False, "note": None},
+            ],
+            "legacySource": {"registeredBeforeBundles": True, "serviceSlug": "relaybrain-example", "serviceName": "RelayBrain Example",
+                             "working": True, "lastGoodRenewalAt": "2026-11-30T09:00:00.000Z", "lastReachedAt": None,
+                             "summary": "RelayBrain Example (relaybrain-example) was registered by hand before registration bundles existed and is working."},
+        },
+    }
+
+
+def test_e1186_a_legacy_registered_source_prints_its_real_state(capsys):
+
+    cli._render_knowledge_registrations(_legacy_envelope())
+    out = capsys.readouterr().out
+    assert "Default connector: RelayBrain (slug: relaybrain) [by-hand]" in out
+    assert "RelayBrain Example (relaybrain-example) was registered by hand before registration bundles existed and is working." in out
+    assert "last lifecycle renewal: 2026-11-30T09:00:00.000Z  last reached: none in 7 days" in out
+    assert "note: Registered by hand before registration bundles existed. Do not register it again." in out
+    cli._render_knowledge_administration(_legacy_envelope())
+    out = capsys.readouterr().out
+    assert "was registered by hand before registration bundles existed" in out
+    assert "next: grant it" in out
+
+
+def test_e1186_without_a_legacy_source_no_legacy_lines(capsys):
+
+    envelope = _legacy_envelope()
+    envelope["defaultConnector"].pop("legacySource")
+    cli._render_knowledge_registrations(envelope)
+    assert "registered by hand before" not in capsys.readouterr().out

@@ -318,13 +318,13 @@ first; each is `experimental` on the certification ladder:
 
 | translation | applies to | becomes |
 |---|---|---|
-| `otlp.claude-code` | Claude Code's log events (`service.name = claude-code`) | `api_request` → `model_call` with tokens, cost and duration; `tool_result` → `tool_call`; `api_error` → `error`; `user_prompt`, `assistant_response` → `turn`; `tool_decision` → `audit`; `mcp_server_connection` → `health` |
+| `otlp.claude-code` | Claude Code's log events (`service.name = claude-code`; the Claude desktop app's bundled Claude Code sends `claude-code-desktop`, and `cowork` for its virtual-machine sessions, both stored as `claude-code`) | `api_request` → `model_call` with tokens, cost and duration; `tool_result` → `tool_call`; `api_error` → `error`; `user_prompt`, `assistant_response` → `turn`; `tool_decision` → `audit`; `mcp_server_connection` → `health` |
 | `otlp.openinference` | spans with `openinference.span.kind` | `LLM`, `EMBEDDING`, `RERANKER` → `model_call`; `TOOL` → `tool_call`; `AGENT`, `CHAIN`, `RETRIEVER`, `GUARDRAIL`, `EVALUATOR` → `agent_step` |
 | `otlp.genai` | spans with GenAI semantic-convention attributes (`gen_ai.*`), and the DELTA `gen_ai.client.token.usage` histogram | `chat` and friends → `model_call`; `execute_tool` → `tool_call`; `invoke_agent` → `agent_step`; token-usage points → `usage` |
 | `otlp.codex` | Codex's log events (product `codex`; `codex exec` sends `service.name = codex_exec`, stored as `codex`). Proven against Codex 0.167.0-alpha.3.2 (the CLI bundled with the Codex desktop app), `exec` and `exec resume` | `codex.conversation_starts` → `session` started, provider `openai`, model, reasoning effort; `codex.user_prompt` → `turn` (never the prompt); each counted `codex.sse_event` `response.completed` → `model_call` with input, output, cached, cache-write and reasoning tokens and `requests: 1` |
 
-**Codex specifics.** The alias list is closed and holds one entry, `codex_exec`
-→ `codex`; it is applied where the product is first read, so the
+**Codex specifics.** The alias list is closed: `codex_exec` → `codex`, and
+`claude-code-desktop` and `cowork` → `claude-code`; it is applied where the product is first read, so the
 descriptor declares `codex`, and the stored product, the dedupe key and every
 read say `codex`, the same key the connector ring's own Codex usage uses.
 `codex.api_request` is a lookup of the model list (`/models`) in every
@@ -617,19 +617,42 @@ replays the whole spool through the production route, and compares.
 
 | Route | Answers |
 | --- | --- |
-| `GET /telemetry/presence` | one row per telemetry source, with its state |
-| `GET /telemetry/sessions?includeShort=&connectorId=&sourceProduct=&limit=&offset=&windowDays=` | one page of sessions, Tier-0 metadata only; short sessions hidden and counted unless `includeShort=true` (see [Short sessions, filters and paging](#short-sessions-filters-and-paging)) |
+| `GET /telemetry/presence?whose=` | one row per telemetry source, with its state |
+| `GET /telemetry/sessions?whose=&includeShort=&connectorId=&sourceProduct=&limit=&offset=&windowDays=` | one page of sessions, Tier-0 metadata only; short sessions hidden and counted unless `includeShort=true` (see [Short sessions, filters and paging](#short-sessions-filters-and-paging)) |
 | `GET /telemetry/sessions/:sessionRef?connectorId=&sourceProduct=` | that session plus its bounded timeline |
 | `GET /telemetry/stats` | usage / model / cost rollups and adapter coverage |
+| `GET /telemetry/stats/series?range=&by=` | time-bucketed usage, tokens, sessions/session-days, and cost over rollup tables only |
+| `GET /stats/subjects?q=&limit=` | administrator-only searchable Accounts and Groups subject picker |
+| `GET /stats/work?range=&by=&...` | W1–W12 board work totals, daily series (frozen, backfilled, live, or `null` gap), tool and Project tables |
+| `GET /stats/compare?subject=&range=` | administrator-only side-by-side AI usage and W1–W12 comparison for 2 to 6 Accounts or Groups |
 
-**On every plane (slice S-D2, owner rule E537).** The four routes are listed in
+**On every plane (slice S-D2, owner rule E537; E1202 S2 for series).** The routes are listed in
 OpenAPI, read by the MCP tools `relayhall_telemetry_presence_list`,
-`relayhall_telemetry_sessions_list`, `relayhall_telemetry_session_get` and
-`relayhall_telemetry_stats_get` (introspection plane, each one in-process `GET`
+`relayhall_telemetry_sessions_list`, `relayhall_telemetry_session_get`,
+`relayhall_telemetry_stats_get` and `relayhall_telemetry_series_get` (introspection plane, each one in-process `GET`
 of its route), and by the CLI verbs `relayhall telemetry presence | sessions |
-session REF --connector ID --product P | stats`. All three ride these routes, so
+session REF --connector ID --product P | stats | series`. Historical Claude Code (`1fa0fd4b`) and Codex (`4b5f4bcb`) session transcripts are imported via `relayhall telemetry backfill` -> `POST /telemetry/events/batch?mode=backfill` using each event's original `occurred_at` timestamp (`observedAt` override) with idempotent `idempotency_key` deduplication. All three ride these routes, so
 the ceiling, the narrowing and the concealment below are the same on every
 plane: the same credential gets the same rows and the same refusals.
+
+**Whose sessions: "My agents" or "All I can see" (card 89796bca, owner ruling E1432).** The
+Sessions list, its counts and the presence read take `whose=mine|all`. `mine`, the default on
+every plane, is the sessions of the Account at the head of the caller's own chain: the viewer's
+Account, every Connector of it and every Agent under those Connectors. `all` is everything the
+caller's narrowing below already reaches, so it is more than `mine` only for root: a dashboard
+or `relayhall login` session of an `admin` or `orchestrator` Account. For an `operator`, any
+other role, and every bearer (an Account's own credential, a Connector such as a Main, an
+Agent, every MCP client), `all` equals `mine`; credentials are never issued with root, which is
+a rule of issuing, not of reading. The choice only narrows: a root caller in `mine` reads its
+own Account, and nothing produces a scope wider than the caller's. Answers add `whose` (the
+effective value) and `canWiden` (true only for root), and `scope` names the effective
+narrowing. In `all` each session and presence row adds `account: { id, displayName, own }`;
+in `mine` the key is absent. Another value is `400 INVALID_SESSION_WHOSE`, a refusal about the
+request. The point route takes no `whose` and keeps the caller's full narrowing, so a root
+viewer's deep link to another Account's session still opens. The dashboard shows the switch
+("My agents" / "All I can see", URL `whose=all`) only when the answer says `canWiden`; the
+Stats page's reporting-source health asks for `whose=all`, so it covers the same sources as
+its coverage table.
 
 **Reasoning effort and All tokens in the reads (slices S-D2 and S-D3).**
 Sessions rows carry `efforts` (the distinct `model.reasoning_effort` values the
@@ -1147,7 +1170,17 @@ than the frame by more than the stale window, shows none. A collector's
 for that product only, so a clean cycle of one product never hides another's
 refusal; an undeclared product (`TELEMETRY_PRODUCT_NOT_DECLARED`) or a refused
 schema major degrades the native row even beside accepted records, and the last
-refusal stays named for 24 hours after a recovery.
+refusal stays named for 24 hours after a recovery. A connector whose collector
+is not configured declares it hourly (`outcome.error_type`
+`connector.collector.not_configured`): its `collector` row reads
+`not-collected` ("quota not collected"), never degraded, and its plan-quota
+snapshot errors stop counting. A collector row, or a quota snapshot error, that
+is more than two hours old reads `stale` ("no recent report") and degrades
+nothing. `GET /telemetry/adapter-health` names the result per connector as
+`quotaCollection` (`collected`, `not-collected`, `stale` or `none`), and the
+plugin bridge's `telemetryStats.adapterHealth` carries it too. Health rows are
+kept per connector, so every product row of one connector shows the same
+health.
 
 ## What was removed, and why the pages are empty
 
@@ -1165,6 +1198,35 @@ rendered as a refusal, never as the empty state.
 The DB tables the canonical pipeline writes to (`sessions`, the canonical
 attempt/event/health tables) stay in the schema, dormant — they are the
 landing zone for Phase-3 reporter ingest.
+
+## Scale protections & database health
+
+To keep concurrent dashboard sessions and reporters from exhausting Postgres
+connections or saturating the backend:
+
+- **Short-TTL single-flight polled-read cache** (`backend/src/middleware/pollCache.ts`):
+  coalesces identical concurrent `GET` polls and caches `200` JSON responses
+  for a short TTL (`RELAYHALL_POLL_CACHE_TTL_MS`, capped at 10 s; default 5 s
+  on `/plugin-host/:name/bridge`, 2 s on other polled endpoints). Keys include
+  the full authorization context (principal, Account, scopes, credential,
+  session, delegation chain); unauthenticated calls bypass caching, errors are
+  never cached, and HTTP writes immediately bump generation counters.
+- **Hidden-tab polling pause** (`frontend/src/utils/visibilityPolling.ts`):
+  frontend polling timers pause while `document.hidden` is true and perform
+  one immediate refresh when returning visible.
+- **Dedicated small telemetry read pool & bounded statement timeouts**
+  (`backend/src/db/connection.ts`): telemetry projection, stats, sessions,
+  presence, adapter health, and task session-activity reads use a separate
+  `pg.Pool` (`RELAYHALL_TELEMETRY_DB_POOL_MAX`, bounded 1–8, default 4;
+  `RELAYHALL_TELEMETRY_DB_STATEMENT_TIMEOUT_MS`, default 15 s) while the main
+  pool enforces `RELAYHALL_DB_STATEMENT_TIMEOUT_MS` (default 30 s) as a
+  server-side startup parameter on every connection.
+- **Prometheus metrics & immediate alerting** (`backend/src/db/poolMetrics.ts`,
+  `monitoring/prometheus/relayhall-db-alerts.yml`,
+  `monitoring/alertmanager/relayhall-db-routing.yml`): `GET /api/metrics`
+  exports `relayhall_db_*` and `relayhall_poll_cache_*` families to `root`-role
+  collectors so queries reaching 30 s, `statement_timeout` cancellations, and
+  pool exhaustion/waiters fire critical alerts immediately (`group_wait: 0s`).
 
 ## Related
 

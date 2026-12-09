@@ -298,3 +298,33 @@ describe('the closed mobile state', () => {
     expect(container.querySelector('.sidebar-mobile-account')).toBeInTheDocument();
   });
 });
+
+describe('the footer wordmark is the one About link (E1275)', () => {
+  test('the labelled About button is removed; only the footer RelayHall link points to /about', async () => {
+    for (const session of [
+      { me: { id: 'p1', role: 'user', handle: OWNER_HANDLE }, scopes: ['tasks:read'], loading: false },
+      { me: null, scopes: null, loading: false },
+    ]) {
+      useMyPrincipal.mockReturnValue(session);
+      const { container } = render(<MemoryRouter><Sidebar connected /></MemoryRouter>);
+      expect(screen.queryByRole('link', { name: 'About' })).not.toBeInTheDocument();
+      expect(container.querySelector('[title="About RelayHall and this release"]')).toBeNull();
+      const aboutLinks = screen.getAllByRole('link', { name: 'About RelayHall' });
+      expect(aboutLinks).toHaveLength(1);
+      const wordmarkLink = aboutLinks[0];
+      expect(wordmarkLink).toHaveAttribute('href', '/about');
+      expect(wordmarkLink).toHaveClass('sidebar-product-link');
+      expect(wordmarkLink).not.toHaveAttribute('tabindex');
+      expect(wordmarkLink.closest('.sidebar-product-line')).toBe(container.querySelector('.sidebar-product-line'));
+      const logout = screen.getByRole('button', { name: 'Logout' });
+      expect(logout.compareDocumentPosition(wordmarkLink) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      const { default: userEvent } = await import('@testing-library/user-event');
+      const user = userEvent.setup();
+      logout.focus();
+      expect(logout).toHaveFocus();
+      await user.tab();
+      expect(wordmarkLink).toHaveFocus();
+      cleanup();
+    }
+  });
+});

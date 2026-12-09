@@ -55,17 +55,18 @@ MANAGER = 'backend/src/services/TaskManagerDB.ts'
 ELEMENT = 'backend/src/services/TaskElementService.ts'
 CLAIM = 'backend/src/services/AssignedClaimAuthority.ts'
 AUTHZ = 'backend/src/services/AuthorizationService.ts'
+CAP = 'backend/src/services/ExplicitTaskActionCaps.ts'
 USABLE = 'backend/src/services/VerifierUsability.ts'
 WAKE = 'backend/src/services/ConnectorWakeService.ts'
 TIMELINE = 'backend/src/services/UnifiedTaskTimeline.ts'
-SOURCES = [MODES, GUARD, MANAGER, ELEMENT, CLAIM, AUTHZ, USABLE, WAKE, TIMELINE]
+SOURCES = [MODES, GUARD, MANAGER, ELEMENT, CLAIM, AUTHZ, CAP, USABLE, WAKE, TIMELINE]
 
 # Tests, by title.
 MIGRATION = 'S4b migration 170: none never beside a Verifier, a setter is always named, once cleared never again'
 CREATE = 'S4b create with verificationNone: the creator (its Shepherd) sets it; the Task reads mode none with an audit row and a Timeline entry'
 DISPLACED = 'S4b create with verificationNone displaces the inherited Project default Verifier and audits it'
 CREATE_REFUSES = 'S4b create refuses verificationNone beside verifierPrincipalId, and a non-boolean'
-SHEPHERD_SETS = 'S4b the Shepherd sets none on a To-Do Task; its Verifier is cleared and audited as displaced'
+SHEPHERD_SETS = 'S4b the Account/Project Owner sets none on a To-Do Task (E977); a pure Shepherd is refused'
 AGENT = 'S4b an Agent never sets none, even as the Shepherd of the Task'
 CHAIN_SETTER = 'S4b the execution connector (in G(Task)) never waives its own verification, even as Shepherd'
 NO_AUTHORITY = 'S4b a principal without the roles authority cannot set none'
@@ -93,6 +94,12 @@ G_ACCOUNT = 'S4b a Main connector in G(Task) never sets none, even on the Accoun
 ALL_TESTS = [MIGRATION, CREATE, DISPLACED, CREATE_REFUSES, SHEPHERD_SETS, AGENT, CHAIN_SETTER, NO_AUTHORITY, STARTED,
              CLEARED, FINISH, FINISH_CONTROL, NO_REVIEW, SELF_SET, ACCOUNT, ASSIGNED_CLAIM, AGENT_ARM, ARM_NEGATIVES,
              IMPLEMENTING, HUMAN, SIBLING, REJECT, LEGACY, WAKE_G, G_MEMORY, PROTOCOL, IDEAS_CREATE, IDEAS_ROLES, G_ACCOUNT]
+# Tests the suite also carries that no control aims at, by exact title. Card 0e8d333e (0f9a6dcc, beta.221) added the
+# first; before it was named here the baseline census (green == the S4b tests) failed (ci-drills run 9803, job 33310).
+REVIEW_SLICE = ('0e8d333e: POST /tasks/reviewer/:id/run and /reject answer 409 REVIEW_SLICE_INVALID (never 500) on '
+                'subtasks lacking a review slice or evidence')
+OTHER_TESTS = [REVIEW_SLICE]
+SUITE_TESTS = ALL_TESTS + OTHER_TESTS
 
 # (name, file, anchor, replacement, the exact set of tests that must fail).
 # Replacements keep every local read, so each mutant compiles (noUnusedLocals).
@@ -104,7 +111,7 @@ CONTROLS = [
     ('the Account-control path is not recognised', MODES,
      "  if (await taskAccountControl(client, taskId, actor)) return 'account-control';",
      "  if ((await taskAccountControl(client, taskId, actor)) && taskId === '') return 'account-control';",
-     {ACCOUNT, CREATE, G_ACCOUNT}),
+     {ACCOUNT, CREATE, G_ACCOUNT, SHEPHERD_SETS, CHAIN_SETTER, STARTED, CLEARED, IDEAS_CREATE, IDEAS_ROLES}),
     ('a principal in G(Task) may set none', MODES,
      'if ((await guardedPrincipalIds(client, taskId)).has(actor.principalId)) {',
      "if ((await guardedPrincipalIds(client, taskId)).has(actor.principalId) && taskId === '') {",
@@ -176,10 +183,19 @@ CONTROLS = [
     ('the verifier-agent arm ignores the parent', GUARD,
      '        AND va_a.parent_principal_id = va_t.verifier_principal_id\n', '',
      {ARM_NEGATIVES}),
-    ('the verifier-agent arm ignores the bound role', GUARD,
-     "        AND va_a.bound_task_id = va_t.id AND va_a.bound_task_role = 'verifier'\n",
-     '        AND va_a.bound_task_id = va_t.id\n',
-     {ARM_NEGATIVES}),
+    ('the verifier-agent arm ignores the bound role', [
+        (GUARD,
+         "        AND va_a.bound_task_id = va_t.id AND va_a.bound_task_role = 'verifier'\n",
+         '        AND va_a.bound_task_id = va_t.id\n'),
+        (AUTHZ,
+         "  if (boundTaskRole === 'shepherd') return action === 'read' || action === 'shepherd';",
+         "  if (boundTaskRole === 'shepherd') return action === 'read' || action === 'shepherd' || action === 'verify';"),
+        # TRM Shepherd execution delta v2 section 3.4: a shepherd-bound Agent's acts now also meet the Shepherd run
+        # act cap before the point stage, so the wrong-role Agent reaches this arm only with the cap withdrawn too.
+        (CAP,
+         "  return acting?.kind === 'agent' && acting.boundTaskRole === 'shepherd';",
+         "  return Boolean(acting) && false;"),
+    ], '', '', {ARM_NEGATIVES, AGENT}),
     ('the verifier-agent arm takes a dead Warrant', GUARD,
      "        AND va_w.status = 'active' AND (va_w.expires_at IS NULL OR va_w.expires_at > clock_timestamp())\n", '',
      {ARM_NEGATIVES}),
@@ -191,7 +207,9 @@ CONTROLS = [
      "        AND va_s.status = 'active'\n",
      {ARM_NEGATIVES}),
     ('the verifier-agent arm ignores G(Task)', GUARD,
-     '        AND va_s.id NOT IN ${guardedPrincipalsSql(taskId)}\n        AND va_a.id NOT IN ${guardedPrincipalsSql(taskId)})`;',
+     '        AND va_a.id NOT IN ${guardedPrincipalsSql(taskId)}\n'
+     '        AND (va_s.id NOT IN ${guardedPrincipalsSql(taskId)}\n'
+     '             OR ${b1SameConnectorRoundSql(\'va_t\', \'va_a.id\')}))`;',
      ')`;',
      {IMPLEMENTING}),
     ('the exact service Verifier in G(Task) still judges', MODES,
@@ -218,8 +236,8 @@ CONTROLS = [
      "     WHERE g_m.kind <> 'human')`;",
      "     WHERE g_m.kind <> 'human' OR TRUE)`;",
      # G is checked before the Account-control path, so a person in G is also refused as setter:
-     # the human Account control and the claimed-Task case answer CHAIN_GUARDED instead.
-     {HUMAN, G_MEMORY, G_ACCOUNT, STARTED}),
+     # the human Account control, CHAIN_SETTER's owner check, and the claimed-Task case answer CHAIN_GUARDED instead.
+     {HUMAN, G_MEMORY, G_ACCOUNT, STARTED, CHAIN_SETTER}),
     ('the legacy qa arm judges a none Task', AUTHZ,
      '? `(${resource.verifier} IS NULL AND NOT ${resource.verificationNone})`',
      '? `(${resource.verifier} IS NULL)`',
@@ -229,13 +247,13 @@ CONTROLS = [
      '  return `(TRUE AND (${task}.verifier_principal_id IS NULL',
      {LEGACY}),
     # Both arms go: in that test the connector is also the exact Verifier, so either arm alone keeps the guard.
-    ('the verify wake ignores G(Task)', WAKE,
-     "($2::uuid IN ${guardedPrincipalsSql('t.id')} OR ${exactVerifierGuardedSql('t.id')}) AS own_work",
-     "(($2::uuid IN ${guardedPrincipalsSql('t.id')} OR ${exactVerifierGuardedSql('t.id')}) AND FALSE) AS own_work",
+    ('the verify wake ignores G(Task)', GUARD,
+     "    (${principalExpr} IN ${guardedPrincipalsSql(`${taskAlias}.id`)} OR ${exactVerifierGuardedSql(`${taskAlias}.id`)})\n",
+     "    ((${principalExpr} IN ${guardedPrincipalsSql(`${taskAlias}.id`)} OR ${exactVerifierGuardedSql(`${taskAlias}.id`)}) AND FALSE)\n",
      {WAKE_G}),
     ('the endpoint protocol is the most recent subscription', WAKE,
-     '    const kinds = speaksProtocol2(endpoint)\n',
-     '    const kinds = speaksProtocol2(endpoint) && [...endpoint.sockets.values()].pop() === 2\n',
+     '    const maxProto: WakeProtocol = speaksProtocol3(endpoint) ? 3 : speaksProtocol2(endpoint) ? 2 : 1;\n',
+     '    const maxProto: WakeProtocol = [...endpoint.sockets.values()].pop() === 1 ? 1 : (speaksProtocol3(endpoint) ? 3 : speaksProtocol2(endpoint) ? 2 : 1);\n',
      {PROTOCOL}),
     ('the verification-mode entry is not a known System type', TIMELINE,
      "  'task.verification_mode',\n", '',
@@ -254,13 +272,18 @@ def fingerprint() -> dict:
     return {str(p.relative_to(ROOT)): sha(p) for p in (ROOT / 'backend/src').rglob('*') if p.is_file()}
 
 
+def edits_of(rel, old, new):
+    return rel if isinstance(rel, list) else [(rel, old, new)]
+
+
 def check_anchors(base: Path) -> None:
     for name, rel, old, new, expected in CONTROLS:
-        text = (base / rel).read_text(encoding='utf-8')
-        if text.count(old) != 1:
-            raise RuntimeError(f'anchor for {name!r} occurs {text.count(old)} times in {rel}')
-        if old == new:
-            raise RuntimeError(f'control {name!r} changes nothing')
+        for f_rel, f_old, f_new in edits_of(rel, old, new):
+            text = (base / f_rel).read_text(encoding='utf-8')
+            if text.count(f_old) != 1:
+                raise RuntimeError(f'anchor for {name!r} occurs {text.count(f_old)} times in {f_rel}')
+            if f_old == f_new:
+                raise RuntimeError(f'control {name!r} changes nothing')
         unknown = expected - set(ALL_TESTS)
         if unknown or not expected:
             raise RuntimeError(f'control {name!r} names tests the suite does not have: {sorted(unknown)}')
@@ -269,6 +292,9 @@ def check_anchors(base: Path) -> None:
     names = [title for _q, title in titles]
     if sorted(names) != sorted(ALL_TESTS):
         raise RuntimeError(f'the suite titles and the drill disagree: {sorted(set(names) ^ set(ALL_TESTS))}')
+    every = [title for _q, title in re.findall(r"^test\((['\"])(.*?)\1, async", suite, flags=re.M)]
+    if sorted(every) != sorted(SUITE_TESTS):
+        raise RuntimeError(f'the suite has tests the drill does not name: {sorted(set(every) ^ set(SUITE_TESTS))}')
 
 
 def disposable(raw: str) -> None:
@@ -340,21 +366,26 @@ def main() -> int:
     try:
         baseline = outcomes(run_suite(copy, out, 'baseline', env))
         green = sorted(t for t, (status, _m) in baseline.items() if status == 'passed')
-        if green != sorted(ALL_TESTS):
-            raise RuntimeError(f'baseline is not green: {sorted(set(ALL_TESTS) - set(green))}')
+        if green != sorted(SUITE_TESTS):
+            raise RuntimeError(f'baseline is not green: {sorted(set(SUITE_TESTS) ^ set(green))}')
         for index, (name, rel, old, new, expected) in enumerate(CONTROLS, start=1):
-            path = copy / rel
-            original = path.read_bytes()
-            path.write_bytes(original.decode('utf-8').replace(old, new, 1).encode('utf-8'))
+            edits = edits_of(rel, old, new)
+            originals = {}
+            for f_rel, f_old, f_new in edits:
+                path = copy / f_rel
+                if path not in originals:
+                    originals[path] = path.read_bytes()
+                path.write_bytes(path.read_text(encoding='utf-8').replace(f_old, f_new, 1).encode('utf-8'))
             try:
                 found = outcomes(run_suite(copy, out, f'control-{index:02d}', env))
             finally:
-                path.write_bytes(original)
+                for path, orig in originals.items():
+                    path.write_bytes(orig)
             failed = {t for t, (status, _m) in found.items() if status == 'failed'}
             passed = {t for t, (status, _m) in found.items() if status == 'passed'}
             bad = [t for t in failed if NOT_AN_ASSERTION.search(found[t][1])]
-            exact = failed == expected and passed == set(ALL_TESTS) - expected and not bad
-            receipts.append({'control': name, 'file': rel, 'expected': sorted(expected), 'failed': sorted(failed),
+            exact = failed == expected and passed == set(SUITE_TESTS) - expected and not bad
+            receipts.append({'control': name, 'file': [e[0] for e in edits] if isinstance(rel, list) else rel, 'expected': sorted(expected), 'failed': sorted(failed),
                              'notAnAssertion': sorted(bad), 'exact': exact})
             (out / 'receipts.json').write_text(json.dumps(receipts, indent=2), encoding='utf-8')
             print(('EXACT ' if exact else 'MISMATCH ') + name, flush=True)
@@ -362,7 +393,7 @@ def main() -> int:
                 raise RuntimeError(f'control {name!r}: expected {sorted(expected)}, failed {sorted(failed)}, '
                                    f'not an assertion {sorted(bad)}')
         restored = outcomes(run_suite(copy, out, 'restored', env))
-        if sorted(t for t, (s, _m) in restored.items() if s == 'passed') != sorted(ALL_TESTS):
+        if sorted(t for t, (s, _m) in restored.items() if s == 'passed') != sorted(SUITE_TESTS):
             raise RuntimeError('the restored copy is not green')
     finally:
         shutil.rmtree(copy, ignore_errors=True)

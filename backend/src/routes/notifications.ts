@@ -21,6 +21,7 @@
  * seen marks stay off MCP.
  */
 import { Router, Response } from 'express';
+import { pollReadCache } from '../middleware/pollCache';
 import type { AuthRequest } from '../middleware/auth';
 import { actorFromRequest, authorizedListScope } from '../middleware/sharedAuthorization';
 import { sendApiError } from '../utils/apiErrors';
@@ -158,7 +159,7 @@ export async function owningAccountViewer(req: AuthRequest): Promise<ActionsView
  * cannot read is kind, id, wait and link only. Route ceiling `tasks:read`, as
  * the list. It marks nothing seen and decides nothing.
  */
-router.get('/actions/owner', async (req: AuthRequest, res: Response): Promise<void> => {
+router.get('/actions/owner', pollReadCache('notification-actions-owner', { groups: ['board'] }), async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const caller = ownerQueueCaller(req);
     if (!caller) { sendPrincipalRequired(res); return; }
@@ -175,7 +176,7 @@ router.get('/actions/owner', async (req: AuthRequest, res: Response): Promise<vo
  * Not paged; each kind is capped at 200 rows. Each item carries `seen` (E455);
  * the bell counts `counts.unseen`.
  */
-router.get('/actions', async (req: AuthRequest, res: Response): Promise<void> => {
+router.get('/actions', pollReadCache('notification-actions', { groups: ['board'] }), async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const viewer = actionsViewer(req);
     if (!viewer) { sendPrincipalRequired(res); return; }
@@ -245,8 +246,8 @@ export function parseTimelineFilters(source: Record<string, unknown>): TimelineF
     if (unknown.length > 0) return { error: `Unknown timeline type: ${unknown.join(', ')} (one of ${TIMELINE_TYPES.join(', ')})` };
     types = [...new Set(parts)] as TimelineType[];
   }
-  const ids: Record<'project' | 'phase' | 'person', string | null> = { project: null, phase: null, person: null };
-  for (const name of ['project', 'phase', 'person'] as const) {
+  const ids: Record<'project' | 'phase' | 'person' | 'batch', string | null> = { project: null, phase: null, person: null, batch: null };
+  for (const name of ['project', 'phase', 'person', 'batch'] as const) {
     const value = one(name);
     if (value !== null && typeof value === 'object') return value;
     if (value !== null && !UUID.test(value)) return { error: `${name} must be a UUID` };
@@ -276,7 +277,7 @@ export function parseTimelineFilters(source: Record<string, unknown>): TimelineF
     q: q === '' ? null : q,
     types,
     acl: acl === 'true' || acl === '1',
-    project: ids.project, phase: ids.phase, person: ids.person,
+    project: ids.project, phase: ids.phase, person: ids.person, batch: ids.batch,
     since: dates.since, until: dates.until,
     // Choice C7: the default scope is "Everything I can see".
     scope: scope === 'mine' ? 'mine' : 'all',
@@ -287,7 +288,7 @@ export function parseTimelineFilters(source: Record<string, unknown>): TimelineF
  * GET /notifications/timeline?before&limit&type&project&phase&person&since&until&scope&acl&q
  * — `{ items[], nextCursor, hasMore, headCursor, lastSeen }`, newest first.
  */
-router.get('/timeline', async (req: AuthRequest, res: Response): Promise<void> => {
+router.get('/timeline', pollReadCache('notification-timeline', { groups: ['board'] }), async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const filters = parseTimelineFilters(req.query as Record<string, unknown>);
     if ('error' in filters) { sendApiError(res, 400, 'INVALID_TIMELINE_FILTER', filters.error); return; }

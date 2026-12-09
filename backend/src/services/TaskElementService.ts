@@ -25,7 +25,20 @@ import { SUPERSEDES_REPORT_METADATA_KEY, isSupersessionLinkBody } from '../utils
 import { taskAccountControl } from './AccountControlService';
 import { supersessionLinkWriteBasis } from './VerificationModes';
 import { TASK_REFERENCE_PUBLIC_COLUMNS } from '../utils/taskReferenceColumns';
+import type { AuthRequest } from '../middleware/auth';
+import {
+  DocumentLinkForbiddenError,
+  serializeDocumentAttachmentForReader,
+  UNAVAILABLE_DOCUMENT_MESSAGE,
+  verifyDocumentReadableForLink,
+  type DocumentAttachmentPresentation,
+  type ServerDocumentAddress,
+} from './DocumentAttachmentSerializer';
 import { currentGatewayOboContext, applyGatewayStreamMetadata, gatewayViaSummary } from '../utils/gatewayOboContext';
+import { computeOperationDigest, gatewayConfirmationService } from './gateway/GatewayConfirmationService';
+import { shepherdAcknowledgeService } from './ShepherdAcknowledgeService';
+import { isGuidanceStreamBody } from '../utils/taskRoleActShapes';
+import { taskContentConsentService } from './TaskContentConsentService';
 
 /**
  * The LINKER's authorization identity for the AZ-S7 R3/R8 cap (review
@@ -49,12 +62,24 @@ function linkerAuthorization(actor: TaskElementActor): AuthorizationActor {
 export const TASK_STREAM_ENTRY_LIMIT = 8192;
 export const TASK_REFERENCE_BASE_KINDS = [
   'repository', 'environment', 'workspace', 'reference', 'report',
-  'task', 'skill', 'phase', 'session',
+  'task', 'skill', 'phase', 'session', 'knowledge-document',
 ] as const;
 
 const PLUGIN_KIND = /^plugin:[a-z0-9][a-z0-9._-]{1,63}:[a-z0-9][a-z0-9._-]{1,63}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFETY_EVENTS = new Set(['safety.abort', 'safety.secret', 'safety.policy']);
+export const RESERVED_SERVER_STREAM_EVENTS = new Set([
+  'task.claimed',
+  'handover.finish',
+  'task.transitioned',
+  'task.verification_mode',
+  'task.released',
+  'shepherd.override',
+  'task.connector_settings_cleared',
+  'task.agent_role_cleared_on_reopen',
+  // Card e8abb985 OL-2 (design §4.1): written only by ExecutionDriftService.
+  'task.execution_needs_adjustment',
+]);
 
 export const TASK_ELEMENT_INPUT_SCHEMA = Object.freeze({
   version: 1,
@@ -149,6 +174,7 @@ export interface TaskElementActor {
    * cannot read is never conferred on the assignee.
    */
   authorization?: import('./AuthorizationService').AuthorizationActor;
+  acknowledgeShepherd?: boolean;
 }
 
 export interface AppendTaskEntryInput {
@@ -182,7 +208,8 @@ export interface CreateTaskReferenceInput {
   kind: string;
   targetId?: string;
   targetUri?: string;
-  label: string;
+  label?: string;
+  handle?: string;
   metadata?: Record<string, unknown>;
   dryRun?: boolean;
 }
@@ -249,6 +276,20 @@ function lockTimedOut(error: unknown): boolean {
   return !!error && typeof error === 'object' && (error as { code?: unknown }).code === '55P03';
 }
 
+/**
+ * A whole Report row as the Task progress-Report routes read it (`SELECT r.*`).
+ * Typed so that the answer census (card 1528ae7b, V-78 B2) sees `task_ids`:
+ * every route that answers with one narrows it through `narrowReportAnswer`.
+ */
+export interface TaskReportRow { id: string; task_ids: string[] | null; content_hash: string | null; [column: string]: unknown }
+/** The Task progress-Report save / operation-replay answer. */
+export interface TaskReportAnswer {
+  success: boolean;
+  taskId: string;
+  report: TaskReportRow;
+  operation?: { key: string; requestHash: string; contentHash: string | null };
+}
+
 export class TaskElementService {
   constructor(private readonly pool: Pool = defaultPool) {}
 
@@ -277,11 +318,33 @@ export class TaskElementService {
     return 'other';
   }
 
+  /**
+   * The stream row's `author_role`. TRM Shepherd execution delta v2 section
+   * 3.5: a Shepherd run (a live shepherd-bound Agent of THIS Task whose parent
+   * is the Task's current Shepherd) writes as `shepherd`, not `other`. Read in
+   * the appending transaction; it decides only the label, never authority.
+   */
+  private async streamAuthorRole(
+    client: { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> },
+    task: TaskContext,
+    principalId: string,
+  ): Promise<'claimant' | 'shepherd' | 'verifier' | 'other'> {
+    const direct = this.authorRole(task, principalId);
+    if (direct !== 'other' || !task.shepherd_principal_id) return direct;
+    const run = await client.query(
+      `SELECT 1 FROM principals
+        WHERE id = $1 AND kind = 'agent' AND NOT legacy_identity AND status = 'active'
+          AND bound_task_id = $2 AND bound_task_role = 'shepherd' AND parent_principal_id = $3`,
+      [principalId, task.id, task.shepherd_principal_id],
+    );
+    return run.rows.length > 0 ? 'shepherd' : 'other';
+  }
+
   private maskingEnabled(task: TaskContext): boolean {
     return process.env.TASK_STREAM_MASKING_ENABLED !== 'false' && task.masking_enabled !== false;
   }
 
-  private validateAppend(input: AppendTaskEntryInput): void {
+  private validateAppend(input: AppendTaskEntryInput, options?: { allowServerReserved?: boolean }): void {
     if (typeof input.content !== 'string' || input.content.trim().length === 0) {
       throw new TaskElementError(400, 'INVALID_STREAM_CONTENT', 'content must be a non-empty string', 'content');
     }
@@ -292,6 +355,12 @@ export class TaskElementService {
       throw new TaskElementError(400, 'INVALID_REPORT_ID', 'reportId must be a Report UUID', 'reportId');
     }
     const provenance = input.provenance || 'authored';
+    if (!options?.allowServerReserved && (provenance as string) === 'system') {
+      throw new TaskElementError(400, 'INVALID_STREAM_PROVENANCE', "provenance 'system' is reserved for server-written entries", 'provenance');
+    }
+    if (!options?.allowServerReserved && input.eventType && RESERVED_SERVER_STREAM_EVENTS.has(input.eventType)) {
+      throw new TaskElementError(400, 'SERVER_WRITTEN_EVENT_TYPE', `eventType '${input.eventType}' is reserved for server-written entries`, 'eventType');
+    }
     if (provenance === 'reported' && !input.outpostServiceId) {
       throw new TaskElementError(400, 'OUTPOST_REQUIRED', 'reported entries require outpostServiceId', 'outpostServiceId');
     }
@@ -550,8 +619,10 @@ export class TaskElementService {
     task: TaskContext,
     input: AppendTaskEntryInput,
     actor: TaskElementActor,
+    options?: { serverWritten?: boolean; allowServerReserved?: boolean },
   ): Promise<{ entry: any; reportId?: string; quarantineId?: string }> {
-    this.validateAppend(input);
+    this.validateAppend(input, options);
+    const isServerWritten = options?.serverWritten === true;
     const provenance = input.provenance || 'authored';
     let outpostTier: string | null = null;
     if (provenance === 'reported') {
@@ -602,23 +673,56 @@ export class TaskElementService {
       }
     }
 
-    const role = this.authorRole(task, actor.principalId);
+    const role = await this.streamAuthorRole(client, task, actor.principalId);
     const gwCtx = currentGatewayOboContext();
+    const resolvedEventType = input.eventType || (provenance === 'reported' ? 'outpost.reported' : 'handover.note');
+    let streamAuthorPrincipalId = actor.principalId;
+    let streamAuthorHandle = actor.handle;
+    let streamAuthorRole: string | null = role;
+    let streamConfirmationId: string | null = null;
+    if (gwCtx) {
+      const digest = computeOperationDigest('task.stream.append', {
+        taskId: task.id,
+        eventType: resolvedEventType,
+        content: streamContent,
+      });
+      const confirmed = await gatewayConfirmationService.consumeMatchingConfirmation(
+        client,
+        gwCtx,
+        'task.stream.append',
+        digest,
+      );
+      if (confirmed) {
+        streamConfirmationId = confirmed.confirmationId;
+      } else {
+        streamAuthorPrincipalId = gwCtx.gatewayPrincipalId;
+        streamAuthorHandle = `gateway:${gwCtx.gatewaySlug}`;
+        streamAuthorRole = 'other';
+      }
+    }
+    const streamMeta = applyGatewayStreamMetadata(
+      { ...(input.metadata || {}), ...(masked.masked ? { inboundMaskedCount: masked.masked } : {}) },
+      gwCtx,
+    );
+    if (gwCtx && streamMeta.viaGateway && typeof streamMeta.viaGateway === 'object') {
+      (streamMeta.viaGateway as Record<string, unknown>).confirmationId = streamConfirmationId;
+    }
     const inserted = await client.query(
       `INSERT INTO task_stream_entries (
          task_id, provenance, event_type, content, author_principal_id,
          author_handle, author_role, outpost_service_id, outpost_visibility_tier,
-         referenced_entry_id, report_id, quarantine_id, auto_promoted, safety_signal, via_gateway_service_id, metadata
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+         referenced_entry_id, report_id, quarantine_id, auto_promoted, safety_signal, via_gateway_service_id, metadata, server_written
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
        RETURNING *`,
       [
-        task.id, provenance, input.eventType || (provenance === 'reported' ? 'outpost.reported' : 'handover.note'),
-        streamContent, actor.principalId, actor.handle, role,
+        task.id, provenance, resolvedEventType,
+        streamContent, streamAuthorPrincipalId, streamAuthorHandle, streamAuthorRole,
         provenance === 'reported' ? input.outpostServiceId : null, outpostTier,
         input.referencedEntryId || null, reportId || null, quarantineId || null, autoPromoted,
         provenance === 'reported' && SAFETY_EVENTS.has(input.eventType || ''),
         gwCtx?.gatewayServiceId ?? null,
-        applyGatewayStreamMetadata({ ...(input.metadata || {}), ...(masked.masked ? { inboundMaskedCount: masked.masked } : {}) }, gwCtx),
+        streamMeta,
+        isServerWritten,
       ],
     );
     const entry = inserted.rows[0];
@@ -647,8 +751,8 @@ export class TaskElementService {
     if (provenance === 'reported' && SAFETY_EVENTS.has(input.eventType || '')) {
       await client.query(
         `INSERT INTO task_stream_entries (
-           task_id, provenance, event_type, content, safety_signal, metadata
-         ) VALUES ($1,'system',$2,$3,TRUE,$4)`,
+           task_id, provenance, event_type, content, safety_signal, metadata, server_written
+         ) VALUES ($1,'system',$2,$3,TRUE,$4,TRUE)`,
         [task.id, input.eventType, streamContent, { mirroredReportedEntryId: entry.id }],
       );
     }
@@ -662,6 +766,15 @@ export class TaskElementService {
     try {
       await client.query('BEGIN');
       const task = await this.taskContext(client, taskId);
+      if (isGuidanceStreamBody(input as any)) {
+        await shepherdAcknowledgeService.enforceByTaskId(client, taskId, {
+          ...actor,
+          authMethod: actor.requestAuthMethod,
+        }, {
+          act: 'guide',
+          category: 'shepherd_act',
+        });
+      }
       const result = await this.appendWithClient(client, task, input, actor);
       // Card 5854f0d6 (design section 4.2, choice C6): the PUBLIC append
       // announces an authored, non-restricted entry as ONE task.updated naming
@@ -736,6 +849,13 @@ export class TaskElementService {
         await client.query('ROLLBACK');
         return { valid: true, dryRun: true, targetStatus: task.verification_none === true ? 'completed' : 'review' };
       }
+      await shepherdAcknowledgeService.enforceByTaskId(client, taskId, {
+        ...actor,
+        authMethod: actor.requestAuthMethod,
+      }, {
+        act: 'finish',
+        category: 'work',
+      });
       // Feed lock last (card 5752ccb0): a `none` Task's finish completes it and
       // reaps its related requests, so they are locked now, under the Task row
       // taskContext holds, before the Report link and the stream emit feed rows.
@@ -757,6 +877,7 @@ export class TaskElementService {
           reportId,
         },
         actor,
+        { serverWritten: true, allowServerReserved: true },
       );
       reportId = reportId || appended.reportId;
       if (!reportId) throw new TaskElementError(500, 'REPORT_LINK_MISSING', REPORT_LINK_MISSING_MESSAGE);
@@ -767,10 +888,12 @@ export class TaskElementService {
         throw error;
       }
       await this.linkReport(client, task, reportId, actor);
+      await taskContentConsentService.endRunFingerprintsWithin(client, { taskId: task.id });
       if (task.verification_none === true) {
         const completed = await this.completeWithoutVerification(client, task, actor, reportId, appended.entry);
         if (input.nativeGeneration) await this.assertNativeGenerationFinal(client, task.id, input.nativeGeneration.generationId);
         await client.query('COMMIT');
+        await this.emitTaskUpdated(task.id);
         return { success: true, taskId: task.id, status: 'completed', reportId, entry: appended.entry,
           verification: 'none', subtasksCompleted: completed.subtasksCompleted };
       }
@@ -798,18 +921,30 @@ export class TaskElementService {
         },
       });
       await client.query(
-        `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, report_id, metadata)
-         VALUES ($1,'system','task.transitioned','in-progress -> review',$2,$3)`,
-        [task.id, reportId, { from: 'in-progress', to: 'review', authoredEntryId: appended.entry.id }],
+        `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, report_id, author_principal_id, metadata, server_written)
+         VALUES ($1,'system','task.transitioned','in-progress -> review',$2,$3,$4,TRUE)`,
+        [task.id, reportId, actor.principalId ?? null, { from: 'in-progress', to: 'review', authoredEntryId: appended.entry.id }],
       );
       if (input.nativeGeneration) await this.assertNativeGenerationFinal(client, task.id, input.nativeGeneration.generationId);
       await client.query('COMMIT');
+      await this.emitTaskUpdated(task.id);
       return { success: true, taskId: task.id, status: 'review', reportId, entry: appended.entry };
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
     } finally {
       client.release();
+    }
+  }
+
+  private async emitTaskUpdated(taskId: string): Promise<void> {
+    if (this.pool !== defaultPool) return;
+    try {
+      const { taskManagerDB } = await import('./TaskManagerDB');
+      const updated = await taskManagerDB.getTask(taskId);
+      if (updated) taskManagerDB.emit('task.updated', updated);
+    } catch {
+      // Best-effort realtime notification after the transaction committed.
     }
   }
 
@@ -870,9 +1005,9 @@ export class TaskElementService {
       },
     });
     await client.query(
-      `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, report_id, metadata)
-       VALUES ($1,'system','task.transitioned','in-progress -> completed (verification: none)',$2,$3)`,
-      [task.id, reportId, { from: 'in-progress', to: 'completed', authoredEntryId: entry.id,
+      `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, report_id, author_principal_id, metadata, server_written)
+       VALUES ($1,'system','task.transitioned','in-progress -> completed (verification: none)',$2,$3,$4,TRUE)`,
+      [task.id, reportId, actor.principalId ?? null, { from: 'in-progress', to: 'completed', authoredEntryId: entry.id,
         reason: VERIFICATION_NONE_REASON, subtasksCompleted }],
     );
     await auditService.record({
@@ -915,18 +1050,13 @@ export class TaskElementService {
       // that must judge the work could hand it to itself for judgment. That
       // is the same doctrine failing that the orchestration claim plane
       // shows at claim time, one altitude later.
-      if (this.authorRole(task, actor.principalId) === 'other') {
-        throw new TaskElementError(403, 'TASK_ROLE_REQUIRED', 'Only the Task claimant or shepherd may finish this Task');
-      }
-      // Asked of the FIELD, not of authorRole's first match. authorRole
-      // resolves claimant -> shepherd -> verifier and returns the first hit,
-      // so a principal holding the shepherd role AS WELL AS the verifier
-      // role answers "shepherd" and would walk past this refusal — which is
-      // exactly what live QA on DEV caught. `tasks_claimant_verifier_separation`
-      // makes claimant+verifier unrepresentable; shepherd+verifier is not,
-      // and that identity finishing the Task is self-review just the same.
+      // Asked of the FIELD first, before authorRole / claimant check: a
+      // Verifier (even if also Shepherd) is refused with CLAIMANT_VERIFIER_CONFLICT.
       if (task.verifier_principal_id && task.verifier_principal_id === actor.principalId) {
         throw new TaskElementError(403, 'CLAIMANT_VERIFIER_CONFLICT', 'The assigned Verifier cannot finish the Task it must judge');
+      }
+      if (this.authorRole(task, actor.principalId) !== 'claimant' || task.claimant_principal_id !== actor.principalId) {
+        throw new TaskElementError(403, 'TASK_ROLE_REQUIRED', 'Only the Task claimant may finish this Task');
       }
       if (task.status !== 'in-progress') {
         throw new TaskElementError(409, 'TASK_NOT_FINISHABLE', `Task must be in-progress before finish (current: ${task.status})`);
@@ -1098,7 +1228,7 @@ export class TaskElementService {
     return taskReportRequestHash(input);
   }
 
-  private async operationResult(client: PoolClient, taskId: string, key: string, actor: TaskElementActor, expectedHash?: string): Promise<any | null> {
+  private async operationResult(client: PoolClient, taskId: string, key: string, actor: TaskElementActor, expectedHash?: string): Promise<TaskReportAnswer | null> {
     const operation=(await client.query('SELECT * FROM task_report_operations WHERE task_id=$1 AND author_principal_id=$2 AND operation_key=$3',[taskId,actor.principalId,key])).rows[0];
     if (!operation) return null;
     if (expectedHash && operation.request_hash!==expectedHash) throw new TaskElementError(409,'TASK_REPORT_OPERATION_CHANGED','The logical operation names different input');
@@ -1107,7 +1237,7 @@ export class TaskElementService {
     return {success:true,taskId,report,operation:{key,requestHash:operation.request_hash,contentHash:operation.content_hash}};
   }
 
-  async readTaskReportOperation(taskId: string, key: string, actor: TaskElementActor, expectedHash: string): Promise<any> {
+  async readTaskReportOperation(taskId: string, key: string, actor: TaskElementActor, expectedHash: string): Promise<TaskReportAnswer> {
     const client=await this.pool.connect();
     try {
       await client.query('BEGIN');const task=await this.taskContext(client,taskId);
@@ -1122,7 +1252,7 @@ export class TaskElementService {
 
   /** A claimant's mutable progress Report; finish freezes it by moving the Task to Review.
    * Authority and assignment are checked again under the same Task row lock as finish. */
-  async saveTaskReport(taskId: string, input: SaveTaskReportInput, actor: TaskElementActor, operationKey?: string): Promise<any> {
+  async saveTaskReport(taskId: string, input: SaveTaskReportInput, actor: TaskElementActor, operationKey?: string): Promise<TaskReportAnswer> {
     const allowed = new Set(['reportId', 'title', 'content', 'summary', 'expectedContentHash']);
     if (!input || typeof input !== 'object' || Array.isArray(input)
       || Object.keys(input).some(key => !allowed.has(key))
@@ -1144,25 +1274,57 @@ export class TaskElementService {
         const known=await this.operationResult(client,taskId,operationKey,actor,requestHash);
         if (known) {await client.query('COMMIT');return known;}
       }
+      await shepherdAcknowledgeService.enforceByTaskId(client, taskId, {
+        ...actor,
+        authMethod: actor.requestAuthMethod,
+      }, {
+        act: 'report',
+        category: 'work',
+      });
       const content = this.maskingEnabled(task) ? maskUnambiguousSecrets(input.content).content : input.content;
       // Source binding is server-written; task_ids is never used as editing authority.
       const gwCtx = currentGatewayOboContext();
+      let taskReportConfirmationId: string | null = null;
+      if (gwCtx) {
+        const digest = computeOperationDigest('task.report.save', {
+          taskId: task.id,
+          ...(input.reportId ? { reportId: input.reportId } : {}),
+          title: input.title.trim(),
+          content,
+        });
+        const confirmed = await gatewayConfirmationService.consumeMatchingConfirmation(
+          client,
+          gwCtx,
+          'task.report.save',
+          digest,
+        );
+        taskReportConfirmationId = confirmed?.confirmationId ?? null;
+      }
       let reportId = input.reportId;
       if (reportId) {
         const updated = await client.query(
-          `UPDATE reports SET title=$3, content=$4, content_hash=$5, summary=$6, last_updated_via_gateway_service_id=$9, updated_at=NOW()
-             WHERE id=$1 AND source_task_id=$2 AND origin='task-report'
-               AND author_principal_id=$7 AND status='active' AND deleted_at IS NULL
-               AND content_hash=$8 RETURNING id`,
-          [reportId, task.id, input.title.trim(), content, sha256(content), input.summary || summarize(content), actor.principalId, input.expectedContentHash, gwCtx?.gatewayServiceId ?? null],
+          `UPDATE reports SET title=$3, content=$4, content_hash=$5, summary=$6, last_updated_via_gateway_service_id=$9, operation_confirmation_id = COALESCE($10, operation_confirmation_id), updated_at=NOW() WHERE id=$1 AND source_task_id=$2 AND origin='task-report' AND author_principal_id=$7 AND status='active' AND deleted_at IS NULL AND content_hash=$8 RETURNING id`,
+          [
+            reportId, task.id, input.title.trim(), content, sha256(content),
+            input.summary || summarize(content), actor.principalId, input.expectedContentHash,
+            gwCtx?.gatewayServiceId ?? null, taskReportConfirmationId,
+          ],
         );
         if (!updated.rows.length) throw new TaskElementError(409, 'TASK_REPORT_CONFLICT', 'The Report is foreign, frozen, or changed; read it before editing');
       } else {
         reportId = await this.createReport(client, task, actor, input.title.trim(), content, input.summary, false, null);
+        const createdBy = gwCtx ? (taskReportConfirmationId ? gwCtx.subjectAccountId : gwCtx.gatewayPrincipalId) : actor.principalId;
+        const reqSource = gwCtx ? gwCtx.subjectAccountId : null;
         await client.query(
-          "UPDATE reports SET origin='task-report', visibility='private', via_gateway_service_id = COALESCE(via_gateway_service_id, $2) WHERE id=$1",
+          `UPDATE reports SET origin='task-report', visibility='private', via_gateway_service_id = COALESCE(via_gateway_service_id, $2) WHERE id=$1`,
           [reportId, gwCtx?.gatewayServiceId ?? null],
         );
+        if (gwCtx || taskReportConfirmationId) {
+          await client.query(
+            `UPDATE reports SET created_by_principal_id = $2, request_source_principal_id = $3, operation_confirmation_id = COALESCE($4, operation_confirmation_id) WHERE id = $1`,
+            [reportId, createdBy, reqSource, taskReportConfirmationId],
+          );
+        }
       }
       await this.linkReport(client, task, reportId!, actor);
       if (gwCtx) {
@@ -1208,7 +1370,7 @@ export class TaskElementService {
    * `TaskReportContext.readTaskProgressReport` decides first whether the
    * caller may read it (card 50b5e9c4 round-1 B1).
    */
-  async taskProgressReport(taskId: string, reportId: string): Promise<Record<string, unknown> | null> {
+  async taskProgressReport(taskId: string, reportId: string): Promise<TaskReportRow | null> {
     const result = await this.pool.query(
       `SELECT r.* FROM reports r WHERE r.id=$2 AND r.source_task_id=$1 AND r.origin='task-report'
          AND r.deleted_at IS NULL AND EXISTS (SELECT 1 FROM task_references tr
@@ -1275,9 +1437,30 @@ export class TaskElementService {
       || readable.has(String(row.metadata?.reportId ?? '').toLowerCase()));
   }
 
+  private extractDocumentHandle(input: CreateTaskReferenceInput): string | undefined {
+    if (typeof input.handle === 'string') return input.handle;
+    if (input.metadata && typeof input.metadata === 'object' && typeof input.metadata.handle === 'string') {
+      return input.metadata.handle;
+    }
+    return undefined;
+  }
+
   private validateReference(input: CreateTaskReferenceInput): void {
     if (!TASK_REFERENCE_BASE_KINDS.includes(input.kind as any) && !PLUGIN_KIND.test(input.kind || '')) {
       throw new TaskElementError(400, 'INVALID_REFERENCE_KIND', 'kind must be a base Task Reference kind or a namespaced plugin kind', 'kind');
+    }
+    if (input.kind === 'knowledge-document') {
+      if (input.targetId !== undefined && input.targetId !== null && String(input.targetId).trim() !== '') {
+        throw new TaskElementError(400, 'INVALID_REFERENCE_TARGET', 'knowledge-document reference must not set targetId', 'targetId');
+      }
+      if (input.targetUri !== undefined && input.targetUri !== null && String(input.targetUri).trim() !== '') {
+        throw new TaskElementError(400, 'INVALID_REFERENCE_TARGET', 'knowledge-document reference must not set targetUri', 'targetUri');
+      }
+      const handle = this.extractDocumentHandle(input);
+      if (typeof handle !== 'string' || !handle.trim()) {
+        throw new TaskElementError(400, 'INVALID_DOCUMENT_HANDLE', 'handle is required for knowledge-document reference', 'handle');
+      }
+      return;
     }
     if (!input.targetId && !input.targetUri?.trim()) {
       throw new TaskElementError(400, 'REFERENCE_TARGET_REQUIRED', 'targetId or targetUri is required', 'targetId');
@@ -1391,7 +1574,30 @@ export class TaskElementService {
     finally { client.release(); }
   }
 
-  async createReference(taskId: string, input: CreateTaskReferenceInput, actor: TaskElementActor, transaction?: CreationTransaction): Promise<any> {
+  private serializeDocumentReferenceRow(row: any, presentation: DocumentAttachmentPresentation): any {
+    const clean = {
+      id: row.id,
+      task_id: row.task_id,
+      kind: row.kind,
+      target_id: null,
+      target_uri: null,
+      label: presentation.status === 'readable' ? presentation.name : UNAVAILABLE_DOCUMENT_MESSAGE,
+      metadata: {},
+      created_by_principal_id: row.created_by_principal_id ?? null,
+      original_task_link_id: row.original_task_link_id ?? null,
+      created_at: row.created_at,
+      document: presentation,
+    };
+    return clean;
+  }
+
+  async createReference(
+    taskId: string,
+    input: CreateTaskReferenceInput,
+    actor: TaskElementActor,
+    transaction?: CreationTransaction,
+    request?: AuthRequest | null,
+  ): Promise<any> {
     if (transaction && actor.principalId !== transaction.actor.principalId) throw new Error('Creation actor mismatch');
     this.validateReference(input);
     // Card f3322b25 (E767, design section 2.1 W2 and W7): a Reference of kind
@@ -1400,6 +1606,17 @@ export class TaskElementService {
     if (input.kind === 'report' && input.targetId
       && !(await reportLinkDoor().taskReportLinkService.reportReadable(actor, input.targetId, transaction?.client ?? this.pool))) {
       throw new TaskElementError(404, 'REPORT_NOT_FOUND', reportLinkDoor().REPORT_NOT_FOUND_MESSAGE, 'targetId');
+    }
+    let verifiedDoc: Awaited<ReturnType<typeof verifyDocumentReadableForLink>> | null = null;
+    if (input.kind === 'knowledge-document') {
+      try {
+        verifiedDoc = await verifyDocumentReadableForLink(request ?? null, this.extractDocumentHandle(input), 'handle');
+      } catch (e) {
+        if (e instanceof DocumentLinkForbiddenError) {
+          throw new TaskElementError(e.status, e.code, e.message, e.field);
+        }
+        throw e;
+      }
     }
     if (input.dryRun) {
       if (transaction) await this.validateSupersessionLink(transaction.client, taskId, input, actor);
@@ -1420,16 +1637,34 @@ export class TaskElementService {
       await this.validateSupersessionLink(client, taskId, input, actor);
       const reportLink = input.kind === 'report' && Boolean(input.targetId);
       const linkTask = reportLink ? await this.reportReferenceTask(client, taskId, input, actor) : null;
+      if (!transaction) {
+        await shepherdAcknowledgeService.enforceByTaskId(client, taskId, {
+          ...actor,
+          authMethod: actor.requestAuthMethod,
+        }, {
+          act: 'reference',
+          category: 'work',
+        });
+      }
       const result = await client.query(
         `INSERT INTO task_references (
-           task_id, kind, target_id, target_uri, label, metadata, created_by_principal_id
-         ) SELECT $1,$2,$3,$4,$5,$6,$7
+           task_id, kind, target_id, target_uri, label, metadata, created_by_principal_id,
+           document_source_id, document_descriptor_version, document_compartment_id, document_ref
+         ) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11
             WHERE EXISTS (SELECT 1 FROM tasks WHERE id = $1)
          RETURNING ${TASK_REFERENCE_PUBLIC_COLUMNS}`,
         [
-          taskId, input.kind, input.targetId || null, input.targetUri?.trim() || null,
-          input.label.trim(), { ...(input.metadata || {}), ...(PLUGIN_KIND.test(input.kind) ? { inertUntilPluginAvailable: true } : {}) },
+          taskId,
+          verifiedDoc ? 'knowledge-document' : input.kind,
+          verifiedDoc ? null : (input.targetId || null),
+          verifiedDoc ? null : (input.targetUri?.trim() || null),
+          verifiedDoc ? '' : (input.label ?? '').trim(),
+          verifiedDoc ? {} : { ...(input.metadata || {}), ...(PLUGIN_KIND.test(input.kind) ? { inertUntilPluginAvailable: true } : {}) },
           actor.principalId,
+          verifiedDoc?.address.sourceId ?? null,
+          verifiedDoc?.address.descriptorVersion ?? null,
+          verifiedDoc?.address.compartmentId ?? null,
+          verifiedDoc?.address.ref ?? null,
         ],
       );
       if (result.rows.length === 0) throw new TaskElementError(404, 'TASK_NOT_FOUND', 'Task not found');
@@ -1446,7 +1681,9 @@ export class TaskElementService {
       );
       if (reportLink && linkTask) await reportLinkDoor().taskReportLinkService.recordReferenceLink(client, linkTask, actor, result.rows[0]);
       if (!transaction) await client.query('COMMIT');
-      return result.rows[0];
+      return verifiedDoc
+        ? this.serializeDocumentReferenceRow(result.rows[0], verifiedDoc.presentation)
+        : result.rows[0];
     } catch (e) {
       if (!transaction) await client.query('ROLLBACK').catch(() => undefined);
       throw e;
@@ -1478,14 +1715,53 @@ export class TaskElementService {
    * The Task's References: fixed columns, live rows only (card f3322b25, E767,
    * design section 3). An unlinked report row and its reason are read only
    * through GET /tasks/{id}/report-links, which applies the Report read filter.
+   *
+   * Card 1528ae7b: a `report` row names a Report (its id, and a label that is
+   * the Report's title), so it is returned only when THIS caller may read
+   * that Report, decided by the link door's own `readableReportIds` (the
+   * report-links list's filter). A Report the caller cannot read is ABSENT:
+   * no row, no label, no id. `actor` null (no resolved principal) proves no
+   * Report readable, so every such row is dropped.
    */
-  async listReferences(taskId: string): Promise<any[]> {
+  async listReferences(taskId: string, actor: TaskElementActor | null, request?: AuthRequest | null): Promise<any[]> {
     const result = await this.pool.query(
-      `SELECT ${TASK_REFERENCE_PUBLIC_COLUMNS} FROM task_references
+      `SELECT ${TASK_REFERENCE_PUBLIC_COLUMNS},
+              document_source_id, document_descriptor_version, document_compartment_id, document_ref
+         FROM task_references
         WHERE task_id = $1 AND unlinked_at IS NULL ORDER BY created_at, id`,
       [taskId],
     );
-    return result.rows;
+    const named = result.rows.filter((row) => row.kind === 'report' && row.target_id);
+    const readable = named.length > 0 && actor
+      ? await reportLinkDoor().taskReportLinkService.readableReportIds(actor, named.map((row) => String(row.target_id)))
+      : new Set<string>();
+    const visibleRows = result.rows.filter((row) => !(row.kind === 'report' && row.target_id)
+      || readable.has(String(row.target_id).toLowerCase()));
+    const out: any[] = [];
+    for (const row of visibleRows) {
+      if (row.kind === 'knowledge-document') {
+        const addr: ServerDocumentAddress | null = row.document_source_id
+          ? {
+            sourceId: String(row.document_source_id),
+            descriptorVersion: Number(row.document_descriptor_version),
+            compartmentId: String(row.document_compartment_id ?? ''),
+            ref: String(row.document_ref ?? ''),
+          }
+          : null;
+        const pres = await serializeDocumentAttachmentForReader(request ?? null, addr);
+        out.push(this.serializeDocumentReferenceRow(row, pres));
+      } else {
+        const {
+          document_source_id: _s,
+          document_descriptor_version: _dv,
+          document_compartment_id: _c,
+          document_ref: _r,
+          ...publicRow
+        } = row;
+        out.push(publicRow);
+      }
+    }
+    return out;
   }
 
   /** Additional R4 intersection filter applied after ordinary Report access. */
@@ -1570,8 +1846,18 @@ export class TaskElementService {
     let authorHandle = entry.author_handle;
     let authorRole = entry.author_role;
     const destroyed: string[] = [];
+    if (input.mode === 'span' && !content.includes(input.target!)) {
+      throw new TaskElementError(400, 'REDACTION_TARGET_NOT_FOUND', 'target does not occur in the stream entry', 'target');
+    }
+    await shepherdAcknowledgeService.enforceByTaskId(client, taskId, {
+      ...actor,
+      authMethod: actor.requestAuthMethod,
+    }, {
+      act: options?.decisionLedger ? 'change_request_apply' : 'redact',
+      category: 'work',
+      recordOnly: Boolean(options?.decisionLedger),
+    });
     if (input.mode === 'span') {
-      if (!content.includes(input.target!)) throw new TaskElementError(400, 'REDACTION_TARGET_NOT_FOUND', 'target does not occur in the stream entry', 'target');
       const occurrenceCount = content.split(input.target!).length - 1;
       destroyed.push(...Array(occurrenceCount).fill(input.target!));
       content = content.split(input.target!).join('[REDACTED]');
@@ -1661,6 +1947,13 @@ export class TaskElementService {
       RETURNING *`,
       [entryId, taskId, content, authorPrincipalId, authorHandle, authorRole],
     );
+    await taskContentConsentService.clearKeptTextOnRedactionWithin(client, {
+      taskId,
+      mode: input.mode,
+      target: input.target ?? null,
+      originalEntryContent: entry.content ?? null,
+      erasedPrincipalId: entry.author_principal_id ? String(entry.author_principal_id) : null,
+    });
     if (options?.decisionLedger) {
       await auditService.record(
         {

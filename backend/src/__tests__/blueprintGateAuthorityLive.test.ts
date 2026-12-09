@@ -43,8 +43,10 @@ async function account(role='admin'):Promise<Caller> {
   const { token } = await loginSessionService.mint({principalId:id});
   return {id,headers:{Cookie:`${SESSION_COOKIE_NAME}=${token}`}};
 }
-async function narrow(scopes:string[],role='user',parentRole='user'):Promise<Caller> {
-  const accountId=(await pool.query("INSERT INTO principals(kind,handle,display_name,status,role,purpose) VALUES('service',$1,$1,'active',$2,'Blueprint live fixture') RETURNING id",[`blueprint-account-${tag()}`,parentRole])).rows[0].id;
+// parentKind 'human' makes a person-owned (unmarked) Connector. The default 'service' parent makes a Connector
+// whose owner is not a person, which v3.8 §2.1 (E1399, slice X3) always treats as an Automation Connector.
+async function narrow(scopes:string[],role='user',parentRole='user',parentKind:'service'|'human'='service'):Promise<Caller> {
+  const accountId=(await pool.query("INSERT INTO principals(kind,handle,display_name,status,role,purpose) VALUES($3,$1,$1,'active',$2,'Blueprint live fixture') RETURNING id",[`blueprint-account-${tag()}`,parentRole,parentKind])).rows[0].id;
   const id=(await pool.query("INSERT INTO principals(kind,handle,display_name,status,parent_principal_id,purpose,own_expression) VALUES('service',$1,$1,'active',$2,'Blueprint connector fixture',$3::jsonb) RETURNING id",[`blueprint-connector-${tag()}`,accountId,JSON.stringify({scopes:'parent',objects:'parent'})])).rows[0].id;
   const key=await principalService.issueCredential({principalId:id,scopes,transport:'any'},{principalId:author.id,handle:'blueprint-live',authMethod:'system'});
   await pool.query('UPDATE principals SET role=$2 WHERE id=$1',[id,role]);
@@ -96,8 +98,8 @@ function gates(existing=false):any {
   doc.humanGates=[{key:'decision',title:'Decision',decider:'{{decider}}',decisionPrompt:'Choose a response',arms:[{key:'yes',label:'Yes',tasks:['chosen','shared']},{key:'no',label:'No',tasks:['unchosen','shared']}]}];
   return doc;
 }
-async function gateFixture(role='user') {
-  const decider=await narrow(['tasks:read','tasks:write','principals:read'],role);
+async function gateFixture(role='user',parentKind:'service'|'human'='service') {
+  const decider=await narrow(['tasks:read','tasks:write','principals:read'],role,'user',parentKind);
   const doc=gates();const blueprintId=await publish(doc);
   const result=ok(await call(user,'POST',`/blueprints/${blueprintId}/instantiations`,request(undefined,{decider:decider.id}),tag()),201);
   return {decider,blueprintId,result};
@@ -134,22 +136,22 @@ async function completeGate(fixture:any) {
   // Approval still requires the parent to enter Review; no arm authority is added.
   const {decider,result}=fixture;await grant(decider,'task',result.tasks.decision,['write']);
   const subtasks=(await pool.query('SELECT id FROM subtasks WHERE task_id=$1 ORDER BY index',[result.tasks.decision])).rows;
-  for(const row of subtasks){
-    ok(await call(user,'PATCH',`/tasks/${result.tasks.decision}/subtasks/by-id/${row.id}/status`,{status:'review'}));
-    ok(await call(decider,'POST',`/tasks/${result.tasks.decision}/subtasks/by-id/${row.id}/approve`,{}));
-  }
   const gate=()=>pool.query('SELECT status,owner_principal_id,verifier_principal_id,auto_start FROM tasks WHERE id=$1',[result.tasks.decision]).then((value:any)=>value.rows[0]);
   const history=()=>pool.query('SELECT * FROM task_history WHERE task_id=$1 ORDER BY id',[result.tasks.decision]).then((value:any)=>value.rows);
   const before=await gate(), historyBefore=await history();
   expect(before).toMatchObject({status:'todo',verifier_principal_id:decider.id,auto_start:false});
   expect(before.owner_principal_id).not.toBe(decider.id);
-  // Even with completed children and the exact Verifier, Todo cannot skip Review.
+  // Even with the exact Verifier, Todo cannot skip Review.
   expect(await call(decider,'PATCH',`/tasks/${result.tasks.decision}`,{status:'completed'}))
     .toMatchObject({status:403,body:{code:'TASK_COMPLETION_FORBIDDEN'}});
   expect(await gate()).toEqual(before);expect(await history()).toEqual(historyBefore);
   const reviewed=ok(await call(user,'PATCH',`/tasks/${result.tasks.decision}`,{status:'review'})).task;
   expect(reviewed.status).toBe('review');
   expect(await gate()).toEqual({...before,status:'review'});
+  for(const row of subtasks){
+    ok(await call(user,'PATCH',`/tasks/${result.tasks.decision}/subtasks/by-id/${row.id}/status`,{status:'review'}));
+    ok(await call(decider,'POST',`/tasks/${result.tasks.decision}/subtasks/by-id/${row.id}/approve`,{}));
+  }
   ok(await call(decider,'PATCH',`/tasks/${result.tasks.decision}`,{status:'completed'}));
 }
 async function publishedConnector() {
@@ -163,6 +165,40 @@ async function publishedConnector() {
 }
 
 describe('Blueprint gate authority and concealment on disposable PostgreSQL',()=>{
+ test('E1190 S3 D3/C6/C7: a human gate never inherits a Connector Verifier profile, its warning reaches the result, and without the internal option the instantiation is refused by code',async()=>{
+  const conn=await publishedConnector();
+  const decider=await narrow(['tasks:read','tasks:write','principals:read']);
+  const project=await target();
+  // Tasks need an effective owner (Q9 A): the instantiating administrator owns the existing Project.
+  await pool.query('UPDATE projects SET owner_principal_id=$2 WHERE id=$1',[project,user.id]);
+  await pool.query('UPDATE projects SET default_verifier_principal_id=$2 WHERE id=$1',[project,conn.principalId]);
+  await pool.query("INSERT INTO scope_default_role_profiles(scope_type,scope_id,role,service_id,descriptor_version,model,effort) VALUES('project',$1,'verifier',$2,1,'gate-model','high')",[project,conn.serviceId]);
+  // C6: a Blueprint document key cannot set the internal option (refused at drafting, or inert).
+  const keyed=gates(true);keyed.tasks[0].skipInheritedVerifierConnector=true;
+  const keyedDraft=await call(author,'POST','/blueprints',keyed);
+  // The document schema refuses the key outright: no document path reaches createTask with it.
+  expect([keyedDraft.status,keyedDraft.body?.code]).toEqual([422,'BLUEPRINT_DOCUMENT_REFUSED']);
+  const id=await publish(gates(true));
+  const result=ok(await call(user,'POST',`/blueprints/${id}/instantiations`,request(project,{decider:decider.id}),tag()),201);
+  const gate=(await pool.query("SELECT t.verifier_principal_id::text AS v, p.service_id::text AS s, p.model, p.effort FROM tasks t LEFT JOIN task_role_profiles p ON p.task_id=t.id AND p.role='verifier' WHERE t.id=$1",[result.tasks.decision])).rows[0];
+  expect(gate).toEqual({v:decider.id,s:null,model:'gate-model',effort:'high'});
+  expect(result.warnings).toEqual(expect.arrayContaining([expect.objectContaining({code:'DEFAULT_VERIFIER_PROFILE_MISMATCH',taskKey:'decision'})]));
+  // Every created Task holds the invariant: a Connector-naming Verifier profile only beside that Connector.
+  for(const taskId of Object.values(result.tasks) as string[]){
+   const row=(await pool.query("SELECT t.verifier_principal_id::text AS v, s.principal_id::text AS sp FROM tasks t JOIN task_role_profiles p ON p.task_id=t.id AND p.role='verifier' LEFT JOIN services s ON s.id=p.service_id WHERE t.id=$1",[taskId])).rows[0];
+   if(row&&row.sp)expect(row.sp).toBe(row.v);
+  }
+  // D3 off (B2 per caller): the human gate's Verifier change meets the inherited Connector and the instantiation
+  // answers the code, with nothing created.
+  const real=taskManagerDB.createTask.bind(taskManagerDB);
+  const spy=jest.spyOn(taskManagerDB,'createTask').mockImplementation((...args:any[])=>real(args[0],args[1],args[2],args[3],args[4],undefined));
+  const before=await population();
+  try{
+   const refused=await call(user,'POST',`/blueprints/${id}/instantiations`,request(project,{decider:decider.id}),tag());
+   expect([refused.status,refused.body?.code]).toEqual([422,'VERIFIER_PROFILE_CONNECTOR_MISMATCH']);
+  }finally{spy.mockRestore();}
+  expect(await population()).toEqual(before);
+ });
  test('D6 invisible Skill and genuinely absent Skill give byte-identical preview/refusal; A resolves the positive control',async()=>{
   const name=`incident-triage-${tag()}`;const skillId=crypto.randomUUID();const a=await narrow(['blueprints:use','skills:read','skills:use','projects:write']);const b=await narrow(['blueprints:use','skills:read','skills:use','projects:write']);
   const doc=document(true);doc.references=[{kind:'skill',name,requirement:'required'}];doc.tasks[0].references=[name];const id=await publish(doc);const project=await target();
@@ -220,20 +256,22 @@ describe('Blueprint gate authority and concealment on disposable PostgreSQL',()=
   expect({before:before.body.code,after:after.body.code}).toEqual({before:'TASK_DEPENDENCY_BLOCKED',after:'TASK_NOT_ARMED'});
  });
  test('D7c-e-f completion arms nothing; ordinary writer can arm chosen tasks while role-only decider cannot',async()=>{
-  const fixture=await incidentGateFixture();const {result,decider}=fixture;await completeGate(fixture);
+  const fixture=await incidentGateFixture();const {result}=fixture;await completeGate(fixture);
   const ids=[result.tasks.chosen,result.tasks.unchosen,result.tasks.shared];for(const row of await armed(ids))expect(row.armed).toBe(false);
-  const denied=await call(decider,'PATCH',`/tasks/${result.tasks.chosen}`,{autoStart:true});expect([403,404]).toContain(denied.status);expect((await armed([result.tasks.chosen]))[0].armed).toBe(false);
+  const nonShepherd=await narrow(['tasks:read']);await grant(nonShepherd,'task',result.tasks.chosen,['read']);
+  const denied=await call(nonShepherd,'PATCH',`/tasks/${result.tasks.chosen}`,{autoStart:true});expect([403,404]).toContain(denied.status);expect((await armed([result.tasks.chosen]))[0].armed).toBe(false);
   const writer=await narrow(['tasks:read','tasks:write']);for(const id of ids)await grant(writer,'task',id,['read','write']);
   expect((await call(writer,'POST',`/tasks/${result.tasks.chosen}/claim`,{})).body.code).toBe('TASK_NOT_ARMED');
-  for(const id of [result.tasks.chosen,result.tasks.shared])ok(await call(writer,'PATCH',`/tasks/${id}`,{autoStart:true}));
+  for(const id of [result.tasks.chosen,result.tasks.shared])ok(await call(writer,'PATCH',`/tasks/${id}`,{autoStart:true,acknowledgeShepherd:true}));
   const audit=(await pool.query("SELECT actor_principal_id,metadata FROM audit_events WHERE action='task.arm' AND resource_id=ANY($1::text[])",[[result.tasks.chosen,result.tasks.shared]])).rows;
   expect(audit).toHaveLength(2);for(const row of audit){expect(row.actor_principal_id).toBe(writer.id);expect(row.metadata.source).toBe('update')}
   expect((await armed([result.tasks.chosen,result.tasks.shared])).every((row:any)=>row.armed===true)).toBe(true);
-  ok(await call(writer,'POST',`/tasks/${result.tasks.chosen}/claim`,{}));expect((await call(writer,'POST',`/tasks/${result.tasks.unchosen}/claim`,{})).body.code).toBe('TASK_NOT_ARMED');
+  ok(await call(writer,'POST',`/tasks/${result.tasks.chosen}/claim`,{acknowledgeShepherd:true}));expect((await call(writer,'POST',`/tasks/${result.tasks.unchosen}/claim`,{})).body.code).toBe('TASK_NOT_ARMED');
  });
  test('D24b role-bound decider approves its gate subtask; unrelated principal cannot',async()=>{
   const {decider,result}=await gateFixture();const outsider=await narrow(['tasks:read','tasks:write']);await grant(outsider,'task',result.tasks.decision,['read']);
   const subtask=(await pool.query('SELECT id FROM subtasks WHERE task_id=$1 ORDER BY index LIMIT 1',[result.tasks.decision])).rows[0].id;
+  ok(await call(user,'PATCH',`/tasks/${result.tasks.decision}`,{status:'review'}));
   ok(await call(user,'PATCH',`/tasks/${result.tasks.decision}/subtasks/by-id/${subtask}/status`,{status:'review'}));
   const denied=await call(outsider,'POST',`/tasks/${result.tasks.decision}/subtasks/by-id/${subtask}/approve`,{});expect([403,404]).toContain(denied.status);
   // No qa/orchestrator role is added to make this ratified role-only act pass.
@@ -246,7 +284,7 @@ describe('Blueprint gate authority and concealment on disposable PostgreSQL',()=
   // confers no authority. An ordinary writer arms; SQL sets the claimant only
   // for force-release, since the incomplete gate prevents ordinary claiming.
   const writer=await narrow(['tasks:read','tasks:write']);await grant(writer,'task',task,['read','write']);
-  ok(await call(writer,'PATCH',`/tasks/${task}`,{autoStart:true}));
+  ok(await call(writer,'PATCH',`/tasks/${task}`,{autoStart:true,acknowledgeShepherd:true}));
   if(act==='force-release'){
     await pool.query('UPDATE tasks SET owner_principal_id=$2 WHERE id=$1',[task,writer.id]);
     const otherWriter=await narrow(['tasks:read','tasks:write']);await grant(otherWriter,'task',task,['read','write']);
@@ -258,17 +296,28 @@ describe('Blueprint gate authority and concealment on disposable PostgreSQL',()=
   if(act==='park')expect((await armed([task]))[0].armed).toBe(false);else expect((await pool.query('SELECT owner_principal_id FROM tasks WHERE id=$1',[task])).rows[0].owner_principal_id).toBeNull();
  });
  test('D24c role-bound Shepherd reassigns execution only inside its own write cap and Service invoke',async()=>{
-  const {decider,result}=await gateFixture();const service=await publishedConnector();
+  // Card 9b761f09: the role-bound Shepherd is a person's Connector, so this test measures the write cap and
+  // Service invoke alone; a Connector whose owner is not a person is an Automation Connector (v3.8 §2.1).
+  const {decider,result}=await gateFixture('user','human');const service=await publishedConnector();
   expect([403,404]).toContain((await call(decider,'PATCH',`/tasks/${result.tasks.chosen}`,{executionProfile:{serviceId:service.serviceId,options:{}}})).status);
-  const writer=await narrow(['tasks:read','tasks:write','services:invoke']);const outsider=await narrow(['tasks:read','tasks:write','services:invoke']);
+  // Card 9b761f09 (full tier on beta.226): the ordinary writer is a person's Connector. v3.8 §2.1 (E1399, slice
+  // X3) always treats a Connector whose owner is not a person as an Automation Connector, and an Automation
+  // Connector with no role on this Task may not edit its implementer execution profile (ROLE_PROFILE_OTHER_ROLE),
+  // so the same writer under a service-owned parent is refused below with nothing written.
+  const writer=await narrow(['tasks:read','tasks:write','services:invoke'],'user','user','human');const outsider=await narrow(['tasks:read','tasks:write','services:invoke']);
+  const automationWriter=await narrow(['tasks:read','tasks:write','services:invoke']);
   // A separate credential with invoke is issued to the SAME role-bound decider;
   // no write grant is added to its Task. Service invoke remains an ordinary prerequisite.
   const issued=await principalService.issueCredential({principalId:decider.id,scopes:['tasks:read','tasks:write','services:invoke'],transport:'any'},{principalId:author.id,handle:'fixture',authMethod:'system'});
   const shepherd={...decider,headers:{Authorization:`Bearer ${issued.fullKey}`}};
-  for(const who of [writer,outsider,shepherd])await grant(who,'service',service.serviceId,['invoke']);
+  for(const who of [writer,outsider,shepherd,automationWriter])await grant(who,'service',service.serviceId,['invoke']);
   await grant(writer,'task',result.tasks.shared,['read','write']);await grant(outsider,'task',result.tasks.chosen,['read']);
+  await grant(automationWriter,'task',result.tasks.shared,['read','write']);
   const body={executionProfile:{serviceId:service.serviceId,options:{}}};
-  ok(await call(writer,'PATCH',`/tasks/${result.tasks.shared}`,body));
+  const automationRefused=await call(automationWriter,'PATCH',`/tasks/${result.tasks.shared}`,{...body,acknowledgeShepherd:true});
+  expect([automationRefused.status,automationRefused.body.code]).toEqual([403,'ROLE_PROFILE_OTHER_ROLE']);
+  expect((await pool.query('SELECT execution_service_id FROM tasks WHERE id=$1',[result.tasks.shared])).rows[0].execution_service_id).toBeNull();
+  ok(await call(writer,'PATCH',`/tasks/${result.tasks.shared}`,{...body,acknowledgeShepherd:true}));
   expect((await pool.query('SELECT execution_service_id FROM tasks WHERE id=$1',[result.tasks.shared])).rows[0].execution_service_id).toBe(service.serviceId);
   // AZ-A10 lands the execution role on its Connector principal, never on
   // the registering Account that may also own unrelated sibling services.
@@ -297,7 +346,7 @@ describe('Blueprint gate authority and concealment on disposable PostgreSQL',()=
  });
  test('D24 bounded Shepherd authority does not allow arm, archive, title, mixed updates or a missing route ceiling',async()=>{
   const {decider,result}=await gateFixture();const task=result.tasks.chosen;
-  for(const body of [{autoStart:true},{status:'archived'},{title:'Unauthorized rename'},
+  for(const body of [{status:'archived'},{title:'Unauthorized rename'},
     {autoStart:false,title:'Mixed park rename'},{executionProfile:null,title:'Mixed reassignment rename'}]){
     expect([403,404]).toContain((await call(decider,'PATCH',`/tasks/${task}`,body)).status);
   }

@@ -14,16 +14,17 @@ import { AdminNavAudience, adminAudienceFrom, offersDeploymentPluginSetting } fr
  * admitted, and any other outcome (401, 403, a server error, no network) means
  * not (design 5.1 rule 6, fail closed).
  */
-export function usePluginAdminProbe(): { admitted: boolean; loading: boolean } {
+export function usePluginAdminProbe(enabled = true): { admitted: boolean; loading: boolean } {
   const [state, setState] = useState<{ admitted: boolean; loading: boolean }>({ admitted: false, loading: true });
   useEffect(() => {
+    if (!enabled) return undefined;
     let cancelled = false;
     fetchAdministeredPlugins().then(
       () => { if (!cancelled) setState({ admitted: true, loading: false }); },
       () => { if (!cancelled) setState({ admitted: false, loading: false }); },
     );
     return () => { cancelled = true; };
-  }, []);
+  }, [enabled]);
   return state;
 }
 
@@ -77,16 +78,26 @@ function useBoundedIdentityRetry(failed: boolean, reload: () => void, retryAfter
  * the shell uses the flag only to say the read failed and offer a retry.
  */
 export function useAdminAudience(): { audience: AdminNavAudience; loading: boolean; failed: boolean; reload: () => void } {
-  const { me, scopes, settingsSurfaces, loading: principalLoading, failed, reload, retryAfterMs } = useMyPrincipal();
-  const probe = usePluginAdminProbe();
+  const { me, scopes, settingsSurfaces, pluginAdministrator, loading: principalLoading, failed, reload, retryAfterMs } = useMyPrincipal();
+  // E1191 (R-10): a board that answers `pluginAdministrator` on
+  // `GET /principals/me` (the same predicate `GET /plugin-admin` applies) is
+  // not asked again, so a member's console no longer shows a red 403 on every
+  // page. Only a board without the field (or an identity read that found no
+  // principal) is probed, once the identity read has settled. A FAILED identity
+  // read is not probed: its audience stays empty and every guard closed, and
+  // the re-ask below probes, if it must, after the identity answers.
+  const answered = typeof pluginAdministrator === 'boolean';
+  const probe = usePluginAdminProbe(!principalLoading && !failed && !answered);
+  const pluginAdmin = answered ? pluginAdministrator : (!failed && probe.admitted);
+  const pluginAdminLoading = answered || failed ? false : (Boolean(principalLoading) || probe.loading);
   const { plugins, loading: pluginsLoading } = usePlugins();
   const ask = reload ?? NO_RELOAD;
   useBoundedIdentityRetry(Boolean(failed), ask, typeof retryAfterMs === 'number' ? retryAfterMs : null);
   return {
     // Slice ADM-S4: "a deployment plugin setting offered" (design Q-C, D),
     // read from the registry the server filters per Account.
-    audience: adminAudienceFrom({ me, scopes, settingsSurfaces }, probe.admitted, offersDeploymentPluginSetting(plugins ?? [])),
-    loading: Boolean(principalLoading) || probe.loading || Boolean(pluginsLoading),
+    audience: adminAudienceFrom({ me, scopes, settingsSurfaces }, pluginAdmin, offersDeploymentPluginSetting(plugins ?? [])),
+    loading: Boolean(principalLoading) || pluginAdminLoading || Boolean(pluginsLoading),
     failed: Boolean(failed),
     reload: ask,
   };

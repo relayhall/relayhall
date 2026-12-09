@@ -102,7 +102,15 @@ const FILE_190 = path.join(MIGRATIONS, '190_knowledge_document_erase_target.sql'
 const FILE_198 = path.join(MIGRATIONS, '198_connector_object_cap_target.sql');
 const FILE_200 = path.join(MIGRATIONS, '200_gateway_change_targets.sql');
 // CodeMap v2 RM-1b (E961(b)): 202 restates 200's vocabulary plus knowledge.repository_rebuild; it is now the newest.
-const FILE_202 = path.join(MIGRATIONS, '202_codemap_cq2_cq3_contract.sql');
+const FILE_202 = path.join(MIGRATIONS, '215_f8_messaging_gateway_completion.sql');
+const FILE_207 = path.join(MIGRATIONS, '207_tool_registry.sql');
+const FILE_216 = path.join(MIGRATIONS, '216_rc_approvals_target_type_union.sql');
+const FILE_219 = path.join(MIGRATIONS, '219_connector_selectability.sql');
+const FILE_228 = path.join(MIGRATIONS, '228_execution_setting_change_requests.sql');
+// F7-QUOTA S2 (card 5908f92c) - reserved slot 232 (230-231 held in RESERVED): principal.quota appended.
+const FILE_232 = path.join(MIGRATIONS, '232_principal_quota_overrides.sql');
+// Runner identity S1 (card 7ad3f3f0) - reserved slot 234 (233 held in RESERVED): connector.invoker_disclosure appended.
+const FILE_234 = path.join(MIGRATIONS, '234_invoker_provenance_and_disclosure.sql');
 const CLI_PATH = path.resolve(__dirname, '../../../cli/relayhall');
 const CONFIGURATION = 'knowledge.source_configuration';
 const REASON = 'Knowledge-source drill: this source should answer under the new channel credential reference.';
@@ -380,8 +388,14 @@ describe('(M) migration 179', () => {
     const live = [...def.matchAll(/'([a-z_.]+)'::text/g)].map((m) => m[1]);
     expect(live).toEqual([...CHANGE_TARGET_TYPES]);
     expect(vocabularyOf(FILE_198)).toEqual([...vocabularyOf(FILE_190), 'connector.object_cap']);
-    expect(live).toEqual(vocabularyOf(FILE_202));
-    expect(vocabularyOf(FILE_202)).toEqual([...vocabularyOf(FILE_200), 'knowledge.repository_rebuild']);
+    expect(live).toEqual(vocabularyOf(FILE_234));
+    expect(vocabularyOf(FILE_228)).toEqual([...vocabularyOf(FILE_219), 'task.execution_settings']);
+    expect(vocabularyOf(FILE_232)).toEqual([...vocabularyOf(FILE_228), 'principal.quota']);
+    expect(vocabularyOf(FILE_234)).toEqual([...vocabularyOf(FILE_232), 'connector.invoker_disclosure']);
+    expect(vocabularyOf(FILE_219)).toEqual([...vocabularyOf(FILE_216), 'task.connector_selection', 'service.selectability_share']);
+    expect(vocabularyOf(FILE_216)).toEqual([...vocabularyOf(FILE_207), 'gateway.broker_audience', 'gateway.watchdog_override']);
+    expect(vocabularyOf(FILE_219)).toEqual([...vocabularyOf(FILE_216), 'task.connector_selection', 'service.selectability_share']);
+    expect(vocabularyOf(FILE_202)).toEqual([...vocabularyOf(FILE_200), 'knowledge.repository_rebuild', 'gateway.broker_audience', 'gateway.watchdog_override']);
     expect(vocabularyOf(FILE_200)).toEqual([...vocabularyOf(FILE_198), 'gateway.installation_bind', 'gateway.venue_override', 'gateway.venue_bind', 'identity.platform_link_revoke']);
     // DD-7 (migration 190): 189's vocabulary with exactly one type appended.
     expect(vocabularyOf(FILE_190)).toEqual([...vocabularyOf(FILE_189), 'knowledge.document_erase']);
@@ -494,18 +508,33 @@ describe('(F) filing: anyone the door admits prepares; filing changes nothing an
     const serviceId = await knowledgeService('f2');
     const filer = await connectorOf('f2', MEMBER.principalId);
     const count = async (): Promise<number> => (await pool.query('SELECT COUNT(*)::int AS n FROM approvals WHERE target_id = $1', [serviceId])).rows[0].n;
-    const changes: Array<Record<string, unknown>> = [
-      { before: { deliverySecret: null }, after: { deliverySecret: crypto.randomBytes(12).toString('hex') } },
-      { before: { knowledgeSubjectMode: 'direct', deliverySecret: 'x' }, after: { knowledgeSubjectMode: 'pairwise' } },
-      { before: { knowledgeSubjectMode: 'direct' }, after: { knowledgeSubjectMode: 'pairwise' }, deliverySecret: 'x' },
-      { before: { knowledgeQueryEndpoint: 'https://source.invalid/knowledge/search' },
-        after: { knowledgeQueryEndpoint: `https://drill:${crypto.randomBytes(6).toString('hex')}@source.invalid/knowledge/search` } },
+    const secretAfter = `ka3-after-${crypto.randomBytes(12).toString('hex')}`;
+    const secretBefore = `ka3-before-${crypto.randomBytes(12).toString('hex')}`;
+    const secretTop = `ka3-top-${crypto.randomBytes(12).toString('hex')}`;
+    const endpointUser = `drilluser-${crypto.randomBytes(4).toString('hex')}`;
+    const endpointSecret = `ka3-url-${crypto.randomBytes(8).toString('hex')}`;
+    const cases: Array<{ change: Record<string, unknown>; noEchoSentinels: string[] }> = [
+      { change: { before: { deliverySecret: null }, after: { deliverySecret: secretAfter } }, noEchoSentinels: [secretAfter] },
+      { change: { before: { knowledgeSubjectMode: 'direct', deliverySecret: secretBefore }, after: { knowledgeSubjectMode: 'pairwise' } }, noEchoSentinels: [secretBefore] },
+      { change: { before: { knowledgeSubjectMode: 'direct' }, after: { knowledgeSubjectMode: 'pairwise' }, deliverySecret: secretTop }, noEchoSentinels: [secretTop] },
+      {
+        change: {
+          before: { knowledgeQueryEndpoint: 'https://source.invalid/knowledge/search' },
+          after: { knowledgeQueryEndpoint: `https://${endpointUser}:${endpointSecret}@source.invalid/knowledge/search` },
+        },
+        noEchoSentinels: [endpointUser, endpointSecret, `${endpointUser}:${endpointSecret}`],
+      },
     ];
-    for (const change of changes) {
+    for (const { change, noEchoSentinels } of cases) {
       const refused = await fileRest(filer, { targetType: CONFIGURATION, targetId: serviceId, change });
       expect(refused.ok ? 'filed' : [refused.status, refused.code]).toEqual([422, 'SECRET_VALUE_REFUSED']);
-      // The refusal never echoes the value it refused.
-      if (!refused.ok) expect(JSON.stringify(refused.body)).not.toContain(String((change.after as any)?.deliverySecret ?? '@@none@@'));
+      // The refusal never echoes any refused secret value or embedded URL userinfo.
+      if (!refused.ok) {
+        const serialized = JSON.stringify(refused.body);
+        for (const sentinel of noEchoSentinels) {
+          expect(serialized).not.toContain(sentinel);
+        }
+      }
     }
     expect(await count()).toBe(0);
   });
@@ -530,6 +559,11 @@ describe('(F) filing: anyone the door admits prepares; filing changes nothing an
     }
     const out = await fileRest(filer, { targetType: 'service.owner_plane', targetId: serviceId, change: subjectAndRef('ka3-drill/x') });
     expect(out.ok ? 'filed' : out.code).toBe('TARGET_NOT_REQUESTABLE');
+    const boardRow = await pool.query(`SELECT id FROM services WHERE slug = 'board'`);
+    if (boardRow.rows[0]) {
+      const onBoard = await fileRest(filer, { targetType: CONFIGURATION, targetId: String(boardRow.rows[0].id), change: subjectAndRef('ka3-drill/board') });
+      expect(onBoard.ok ? 'filed' : onBoard.code).toBe('TARGET_NOT_REQUESTABLE');
+    }
     const noTarget = await fileRest(filer, { targetType: CONFIGURATION, change: subjectAndRef('ka3-drill/x') });
     expect(noTarget.ok ? 'filed' : noTarget.code).toBe('INVALID_ACCESS_REQUEST');
     expect((await pool.query('SELECT COUNT(*)::int AS n FROM approvals WHERE target_id = ANY($1::text[])', [[serviceId, plain]])).rows[0].n).toBe(0);
@@ -619,6 +653,20 @@ describe('(D) deciding: a root session only, one step-up, applied as filed', () 
       expect(JSON.stringify(row)).not.toContain('DECIDER_CEILING_EXCEEDED');
       const repeat = await decide(ADMIN, id, 'approve');
       expect([repeat.status, repeat.json?.code]).toEqual([409, 'APPROVAL_NOT_PENDING']);
+
+      // When another administrator files, root decides and applies strictly as the root decider (never the filer).
+      const service2 = await knowledgeService('d2-op');
+      const byOp = await fileSession(OPERATOR, { targetType: CONFIGURATION, targetId: service2, change: subjectAndRef('ka3-drill/d2') });
+      if (!byOp.ok) throw new Error(`operator filing failed: ${byOp.code}`);
+      const rootDecides = await decide(ADMIN, byOp.id, 'approve');
+      expect([rootDecides.status, rootDecides.json?.approval?.status]).toEqual([200, 'approved']);
+      const updated2 = await serviceRow(service2);
+      expect(String(updated2.updated_by_principal_id)).toBe(ADMIN.principalId);
+      expect(String(updated2.updated_by_principal_id)).not.toBe(OPERATOR.principalId);
+      const audit2 = (await pool.query(
+        `SELECT actor_principal_id FROM audit_events WHERE action = 'subscription.configuration.update' AND resource_id = $1`, [service2])).rows;
+      expect(audit2).toHaveLength(1);
+      expect(String(audit2[0].actor_principal_id)).toBe(ADMIN.principalId);
     } finally {
       delete process.env[CREDENTIAL_ENV];
     }

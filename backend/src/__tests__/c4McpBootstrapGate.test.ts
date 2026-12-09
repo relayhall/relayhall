@@ -299,9 +299,13 @@ const EXPECTED_EXEMPT_TOOLS = [
   'relayhall_task_account_owner_get', // Pure authorized ownership read; transfer stays bootstrap-gated.
   'relayhall_access_object_get',
   'relayhall_access_preview',
+  'relayhall_access_map_categories',
   'relayhall_access_map_neighbours',
   'relayhall_access_map_why',
+  'relayhall_access_map_path',
+  'relayhall_access_map_requirements',
   'relayhall_access_map_simulate',
+  'relayhall_access_map_search',
   'relayhall_action_items_list', // E467: the read-only Action Center queue; no write tool exists.
   'relayhall_brief_compile',
   'relayhall_charter_get',
@@ -314,6 +318,8 @@ const EXPECTED_EXEMPT_TOOLS = [
   'relayhall_phase_get',
   'relayhall_phase_list',
   'relayhall_principal_list',
+  'relayhall_tool_list',
+  'relayhall_tool_get',
   'relayhall_principal_whoami',
   'relayhall_project_context_get',
   'relayhall_project_get',
@@ -323,12 +329,25 @@ const EXPECTED_EXEMPT_TOOLS = [
   'relayhall_report_get',
   'relayhall_report_search',
   'relayhall_reports_access_dry_run',
+  'relayhall_service_descriptor_get',
+  // Card e8abb985 OL-1: read-only option history and version diff.
+  'relayhall_service_descriptor_history',
+  'relayhall_service_descriptor_diff',
+  // Card e8abb985 OL-3: the read-only Affected assignments queue.
+  'relayhall_connector_drift_list',
+  // Card e8abb985 OL-4: the bulk remap's dry run (read only; the apply is not on MCP).
+  'relayhall_connector_drift_remap_preview',
   'relayhall_service_get',
   'relayhall_service_list',
+  'relayhall_service_execution_choices_settings_get',
+  'relayhall_service_invoker_disclosure_get',
+  'relayhall_service_selectability_settings_get',
+  'relayhall_skill_file_get',
   'relayhall_skill_get',
   'relayhall_skill_list',
   // Card 62fc7bef (task-activity contract v2): a pure GET /tasks/agent-writes read under tasks:read.
   'relayhall_task_agent_writes_list',
+  'relayhall_task_content_consent_get',
   // Cards dac2ca71 / 5854f0d6 (E961): pure GET /tasks/session-activity and GET /tasks/{id}/sessions reads under tasks:read.
   'relayhall_task_session_activity_list',
   'relayhall_task_sessions_get',
@@ -337,18 +356,28 @@ const EXPECTED_EXEMPT_TOOLS = [
   'relayhall_task_list',
   'relayhall_task_stream_list', // Governed read; no board state change.
   'relayhall_task_timeline_get', // Governed read; no board state change.
+  'relayhall_task_invoker_assertion_get', // Runner identity S2: read-only pull of signed invoker statement.
   'relayhall_task_reference_list',
   // 50b5e9c4 round-1 B1: a pure GET /tasks/:id/reports/:reportId read.
   'relayhall_task_report_get',
   'relayhall_task_report_list',
   'relayhall_task_report_reconcile',
-  // Slice S-D2 (design E888 section 3.3): the four telemetry reads, each a pure GET of its REST read route under services:read; no telemetry write tool exists.
+  // Slice S-D2 (design E888 section 3.3): the four telemetry reads, each a pure GET of its REST read route under services:read.
+  // The one telemetry write, relayhall_usage_quota_report (F7-QUOTA S1), is work plane and stays gated: it is NOT listed here.
   'relayhall_telemetry_presence_list',
   'relayhall_telemetry_session_get',
   'relayhall_telemetry_sessions_list',
   'relayhall_telemetry_stats_get',
+  'relayhall_telemetry_series_get',
+  // Stats & Analytics v2 S1 (card 529a9c61): the readable stats subjects, a pure GET /stats/subjects read.
+  'relayhall_stats_subjects_list',
+  'relayhall_stats_work_get',
+  'relayhall_stats_compare_get',
+  'relayhall_connector_client_get',
   'relayhall_usage_hold_get', // E492/E553: the read-only connector hold read; no hold write tool exists.
   'relayhall_usage_hold_list', // E603: the read-only holds list, GET /connector-holds under services:read; no hold write tool exists.
+  'relayhall_usage_quota_list', // F7-QUOTA S1: the read-only usage-quota list, GET /telemetry/quotas under services:read.
+  'relayhall_quota_get', // F7-QUOTA S2: effective limits and headroom, ONE GET /principals/{me|id}/quotas; no limit is written over MCP (V-F7Q-1).
   'relayhall_warrant_list',
 ];
 

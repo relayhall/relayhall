@@ -287,7 +287,7 @@ describe('v1 proxy authorization and assertion transport',()=>{
    script.request.emit('error',new Error('connect refused at a private address'));
    const response=await pending;
    expect(response.status).toBe(502);
-   expect(await response.json()).toEqual({error:'Plugin unavailable',plugin:'sample-plugin'});
+   expect(await response.json()).toEqual({error:'Plugin unavailable',plugin:'sample-plugin',errorId:expect.any(String)});
   });
  });
  it('rejects task correlation after task permission revocation' ,async()=>{

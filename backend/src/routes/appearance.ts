@@ -32,6 +32,7 @@
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { Router, Request, Response } from 'express';
 import { appearanceService, isAssetKind } from '../services/AppearanceService';
+import { loadHostBrandDirSeed } from '../services/AppearanceEnterprise';
 
 const router = Router();
 
@@ -96,7 +97,25 @@ router.get('/assets/:kind/:sha', async (req: Request, res: Response) => {
   }
 
   try {
-    const asset = await appearanceService.getActiveAsset(kind);
+    let asset = await appearanceService.getActiveAsset(kind);
+    if (!asset && (kind === 'font-body' || kind === 'font-mono')) {
+      const seedFont = loadHostBrandDirSeed().fonts[kind];
+      if (seedFont && seedFont.sha256 === sha) {
+        asset = {
+          id: `brand-dir:${kind}`,
+          kind,
+          bytes: seedFont.bytes,
+          mime: 'font/woff2',
+          width: null,
+          height: null,
+          byteSize: seedFont.byteSize,
+          sha256: seedFont.sha256,
+          active: true,
+          uploadedBy: null,
+          createdAt: '',
+        };
+      }
+    }
     if (!asset || asset.sha256 !== sha) {
       // Deliberately the same answer for "nothing set", "superseded" and
       // "never existed": the public surface discloses no history.

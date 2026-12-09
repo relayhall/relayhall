@@ -284,6 +284,7 @@ async function searched(callerId: string, source: string, times: number): Promis
 
 // ── fixtures ──
 
+let S_BOARD: string | null = null;
 let S_GRANT: string;
 let S_SELECTOR: string;
 let S_OUTSIDE: string;
@@ -323,6 +324,8 @@ beforeAll(async () => {
   const adminId = await makeAccount('admin', 'admin');
   const filerId = await makeAccount('filer', 'user');
 
+  const boardRow = await pool.query(`SELECT id::text AS id FROM services WHERE slug = 'board' AND status = 'published' LIMIT 1`);
+  S_BOARD = boardRow.rows[0]?.id ? String(boardRow.rows[0].id) : null;
   S_GRANT = await makeSource(`ksu-grant-${tag()}`);
   S_SELECTOR = await makeSource(`ksu-selector-${tag()}`);
   S_OUTSIDE = await makeSource(`ksu-outside-${tag()}`);
@@ -411,7 +414,7 @@ describe('(S) the set is the caller\'s own GET /knowledge-sources set', () => {
   it('lists the reader\'s two sources and never the outside one', async () => {
     const listed = await call(READER, '/knowledge-sources');
     expect(listed.status).toBe(200);
-    expect(ids(listed)).toEqual([S_GRANT, S_SELECTOR].sort());
+    expect(ids(listed)).toEqual([S_GRANT, S_SELECTOR, ...(S_BOARD ? [S_BOARD] : [])].sort());
     expect(listed.text).not.toContain(S_OUTSIDE);
   });
 
@@ -462,19 +465,20 @@ describe('(W) each source says why it is usable', () => {
     const listed = await call(READER, '/knowledge-sources');
     expect(why(listed, S_GRANT)).toEqual([
       { basis: 'grant' },
+      expect.objectContaining({ basis: 'project', projectId: P_OTHER }),
+      expect.objectContaining({ basis: 'project', projectId: P_OWN }),
       expect.objectContaining({ basis: 'compartment', projectId: P_OWN, operation: 'read', via: 'account' }),
       expect.objectContaining({ basis: 'compartment', projectId: P_OWN, operation: 'read', via: 'group' }),
     ]);
     expect(why(listed, S_SELECTOR)).toEqual([{ basis: 'selector' }]);
     expect(listed.text).not.toContain(P_HIDDEN);
     expect(listed.text).not.toContain(P_HIDDEN_NAME);
-    expect(listed.text).not.toContain(P_OTHER);
   });
 
   it('gives the Connector the reasons of its own chain', async () => {
     const listed = await call(READER_CONNECTOR, '/knowledge-sources');
-    expect(ids(listed)).toEqual([S_GRANT, S_SELECTOR].sort());
-    expect((why(listed, S_GRANT) as any[]).map((reason) => reason.basis)).toEqual(['grant', 'compartment', 'compartment']);
+    expect(ids(listed)).toEqual([S_GRANT, S_SELECTOR, ...(S_BOARD ? [S_BOARD] : [])].sort());
+    expect((why(listed, S_GRANT) as any[]).map((reason) => reason.basis)).toEqual(['grant', 'project', 'project', 'compartment', 'compartment']);
     expect(why(listed, S_SELECTOR)).toEqual([{ basis: 'selector' }]);
   });
 

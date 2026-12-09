@@ -56,7 +56,9 @@ from relayhall_connector_mcp import TRANSPORT_ERRORS
 PRODUCT = "antigravity"
 PROVIDER = "antigravity"
 ADAPTER = "antigravity-transcript"
-ADAPTER_VERSION = "1.0.0"
+import relayhall_connector_identity as _identity_module
+
+ADAPTER_VERSION = _identity_module.client_identity()["collectorVersion"]
 WATERMARK_FILE = "antigravity-watermarks.json"
 WATERMARK_SCHEMA = 1
 SCHEMA_1_0 = "rh.ai.telemetry/1.0"
@@ -86,7 +88,9 @@ relayhall_task_finish relayhall_task_reference_list relayhall_task_reference_cre
 relayhall_task_report_unlink relayhall_task_report_links_list relayhall_task_success_criteria_set
 relayhall_task_arm relayhall_task_park relayhall_task_claim relayhall_task_release relayhall_task_recover
 relayhall_task_native_generation relayhall_task_native_execution relayhall_task_native_review relayhall_review_run
-relayhall_review_reject relayhall_lease_claim relayhall_lease_renew relayhall_lease_release relayhall_brief_compile
+relayhall_review_reject relayhall_review_escalate relayhall_subtask_escalate relayhall_task_guide
+relayhall_task_rearm relayhall_task_roles_set relayhall_lease_claim relayhall_lease_renew
+relayhall_lease_release relayhall_brief_compile
 """.split())
 # Antigravity cuts an oversized `Arguments` string mid-JSON (`<truncated N bytes>`). The Task ids of such a
 # string are read ONLY as an allowlisted key followed by a UUID, never by parsing the rest.

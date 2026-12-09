@@ -7,6 +7,7 @@ import { formatSessionCost } from '../utils/sessionCost';
 import { Button } from '../components/Button';
 import { ConfirmationModal } from '../components/ConfirmationModal';
 import { RequestChangeDrawerButton } from '../components/approvals/RequestChangeDrawer';
+import { OpenInAccessMapLink } from '../components/accessMap/OpenInAccessMapLink';
 import './PersonalityDetailPage.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -147,6 +148,7 @@ export const PersonalityDetailPage: React.FC = () => {
             <Lock size={16} /> {readOnlyLabel}
           </span>
         )}
+        <OpenInAccessMapLink nodeId={`personality:${detail.id}`} />
         <RequestChangeDrawerButton target={{ kind: 'personality', personalityId: detail.id, personalityName: detail.name }} />
       </div>
 
@@ -265,7 +267,7 @@ export const PersonalityDetailPage: React.FC = () => {
         <div className="personality-detail-sidebar">
           {/* Linked Tasks */}
           <div className="personality-sidebar-section">
-            <h3>Linked Tasks <span className="personality-count-badge">{detail.linkedTasks.length}</span></h3>
+            <h2>Linked Tasks <span className="personality-count-badge">{detail.linkedTasks.length}</span></h2>
             {detail.linkedTasks.length === 0 ? (
               <p className="personality-sidebar-empty">No tasks yet</p>
             ) : (
@@ -285,7 +287,7 @@ export const PersonalityDetailPage: React.FC = () => {
 
           {/* Linked Sessions */}
           <div className="personality-sidebar-section">
-            <h3>Linked agent sessions <span className="personality-count-badge">{detail.linkedSessions.length}</span></h3>
+            <h2>Linked agent sessions <span className="personality-count-badge">{detail.linkedSessions.length}</span></h2>
             {detail.linkedSessions.length === 0 ? (
               <p className="personality-sidebar-empty">No sessions yet</p>
             ) : (

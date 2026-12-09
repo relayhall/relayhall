@@ -1,8 +1,9 @@
-import { BlueprintError, BlueprintBodyConfiguration, validateBlueprintDocument,
+import { BLUEPRINT_UNIT_INPUT_SCHEMAS, BlueprintError, BlueprintBodyConfiguration, validateBlueprintDocument,
   validateBlueprintValues, substituteBlueprint, substituteBlueprintText, expandedDependencies, blueprintDigest } from '../utils/blueprintDocument';
 
 import { normalizeConnectorProfileOptions, ProfileValidationError } from '../utils/executionProfile';
-import type { ServiceDescriptor } from '../utils/serviceDescriptor';
+import type { ServiceDescriptor, UnitRole } from '../utils/serviceDescriptor';
+import { validateBlueprintUnitAndInputs, type BlueprintUnitInputSource, type BlueprintUnitMisfit } from '../utils/blueprintUnitValidation';
 
 type Row = Record<string, any>;
 export interface BlueprintResolution {
@@ -11,12 +12,15 @@ export interface BlueprintResolution {
 }
 export interface BlueprintAuthorityRequirement {
   operation: 'project.create' | 'project.write' | 'project.read' | 'phase.create' | 'task.create' | 'task.roles' | 'task.verification-none' | 'report.create' | 'service.invoke' | 'skill.use' | 'personality.use';
-  scope: string; localKey?: string; resourceId?: string; principalIds?: string[]; shepherdPrincipalId?: string;
+  scope: string; localKey?: string; resourceId?: string; principalIds?: string[]; shepherdPrincipalId?: string; accountOwnerPrincipalId?: string; intendedAssigneePrincipalId?: string;
 }
 export interface BlueprintPlanContext {
   target: { mode: 'new-project' | 'existing-project'; projectId?: string };
   resolve(kind: string, name: string, minimumVersion?: number | string, service?: string): Promise<BlueprintResolution | null>;
   authorize(requirement: BlueprintAuthorityRequirement): Promise<boolean>;
+  isDefaultVerifier?(projectId: string | undefined, verifierPrincipalId: string): Promise<boolean>;
+  /** Card ad038133 round 2 (B5, design C4): the owner's switch, read from the database by the context's transaction. */
+  executionChoicesEnforced(): Promise<boolean>;
 }
 export interface BlueprintPlan {
   target: BlueprintPlanContext['target']; project: Row | null; phases: Row[]; tasks: Row[]; reports: Row[];
@@ -25,6 +29,7 @@ export interface BlueprintPlan {
   authority: Array<BlueprintAuthorityRequirement & { allowed: boolean }>;
   humanGates: Row[]; counts: Row; parameterValues: Row;
   refusals: Array<{ code: string; error: string; field: string }>;
+  unitMisfits?: Array<BlueprintUnitMisfit & { taskKey: string }>;
   /** Section 6.8 (E462 S4b): present only when every Task is `verification: none`. */
   warnings?: Array<{ code: string; message: string }>;
 }
@@ -50,17 +55,31 @@ export async function buildBlueprintPlan(documentInput: unknown, parameterInput:
   const resolved = new Map<string, BlueprintResolution | null>();
   // Descriptors never enter the safe resolution DTO, preview references or ledger.
   const descriptors = new Map<string, { descriptor: ServiceDescriptor; kind: string | undefined }>();
+  // When descriptorSha256 mismatches on a visible+invocable service reference,
+  // keep the current descriptor privately so v1.2 preview can show per-Task unit/input misfits (§6.5).
+  const mismatchedServiceDescriptors = new Map<string, { id: string; version?: number | string; descriptor: ServiceDescriptor; kind: string | undefined }>();
+  const allUnitMisfits: Array<BlueprintUnitMisfit & { taskKey: string }> = [];
   for (const reference of document.references) {
     let value = await context.resolve(reference.kind, reference.name, reference.minVersion, reference.service);
     let reason: string | undefined;
+    let mismatchedService: { id: string; version?: number | string; descriptor: ServiceDescriptor; kind: string | undefined } | null = null;
     if (value && reference.kind.startsWith('plugin:') && (reference.pluginVersion !== value.pluginVersion || reference.tool !== value.tool)) {
       value = null; reason = 'The plugin function descriptor changed; review the portable reference again';
     }
     if (value && reference.descriptorSha256 && (!value.descriptor || blueprintDigest(value.descriptor) !== reference.descriptorSha256)) {
+      if (reference.kind === 'service' && value.descriptor) {
+        mismatchedService = { id: value.id, version: value.version, descriptor: value.descriptor, kind: value.serviceKind };
+      }
       value = null; reason = 'The Connector descriptor changed; review the portable reference again';
     }
     if (value && (['service','tool'].includes(reference.kind) || reference.kind.startsWith('plugin:')) && !await context.authorize({operation:'service.invoke',scope:'services:invoke',resourceId:value.id})) {
       value = null; reason = 'Service invoke access is required';
+      mismatchedService = null;
+    }
+    if (mismatchedService) {
+      if (await context.authorize({ operation: 'service.invoke', scope: 'services:invoke', resourceId: mismatchedService.id })) {
+        mismatchedServiceDescriptors.set(reference.name, mismatchedService);
+      }
     }
     if (value && ['skill','personality'].includes(reference.kind) && !await context.authorize({
       operation:reference.kind === 'skill' ? 'skill.use' : 'personality.use',
@@ -100,9 +119,47 @@ export async function buildBlueprintPlan(documentInput: unknown, parameterInput:
     }
     const shepherd = await bind('principal', task.roles?.shepherd, `tasks.${task.key}.roles.shepherd`);
     const verifier = await bind('principal', task.roles?.verifier, `tasks.${task.key}.roles.verifier`);
+    if (verifier && context.isDefaultVerifier) {
+      const okDefault = await context.isDefaultVerifier(context.target.mode === 'existing-project' ? context.target.projectId : undefined, verifier.id);
+      if (!okDefault) {
+        throw new BlueprintError(422, 'VERIFIER_NOT_ALLOWED', 'verifierPrincipalId at creation must match the Project or a non-archived Phase default Verifier', `tasks.${task.key}.roles.verifier`);
+      }
+    }
+    const accountOwner = await bind('principal', task.roles?.accountOwner, `tasks.${task.key}.roles.accountOwner`);
+    const intendedAssignee = await bind('principal', task.roles?.intendedAssignee, `tasks.${task.key}.roles.intendedAssignee`);
     const personality = await bind('personality', task.defaults?.personality, `tasks.${task.key}.defaults.personality`);
     const service = await bind('service', task.defaults?.executionProfile?.service, `tasks.${task.key}.defaults.executionProfile.service`);
+    const taskMisfits: BlueprintUnitMisfit[] = [];
     let executionProfile = null;
+    let workerUnitInputSources: Record<string, BlueprintUnitInputSource> | undefined;
+    const isV1_2 = BLUEPRINT_UNIT_INPUT_SCHEMAS.includes(document.schemaVersion);
+    const epServiceRefName = task.defaults?.executionProfile?.service;
+    const mismatchedWorker = !service && typeof epServiceRefName === 'string' && !parameterKey(epServiceRefName)
+      ? mismatchedServiceDescriptors.get(epServiceRefName)
+      : undefined;
+    if (mismatchedWorker && (isV1_2 || task.defaults?.executionProfile?.unitRef || task.defaults?.executionProfile?.unitInputs)) {
+      const check = validateBlueprintUnitAndInputs({
+        role: 'implementer',
+        fieldPrefix: `tasks.${task.key}.defaults.executionProfile`,
+        descriptor: mismatchedWorker.descriptor,
+        unitRef: task.defaults?.executionProfile?.unitRef,
+        rawUnitInputs: task.defaults?.executionProfile?.unitInputs,
+        parameterValues: values,
+        substituteText: substituteBlueprintText,
+      });
+      if (check.misfits.length > 0) {
+        taskMisfits.push(...check.misfits);
+      } else {
+        taskMisfits.push({
+          code: 'BLUEPRINT_REFERENCE_DESCRIPTOR_CHANGED',
+          kind: 'descriptor_changed',
+          role: 'implementer',
+          ...(task.defaults?.executionProfile?.unitRef ? { unitRef: task.defaults.executionProfile.unitRef } : {}),
+          field: `tasks.${task.key}.defaults.executionProfile`,
+          message: 'The Connector descriptor changed since the Blueprint was written',
+        });
+      }
+    }
     if (service) {
       const resolvedDescriptor = descriptors.get(descriptorKey(service.id, service.version));
       if (resolvedDescriptor && resolvedDescriptor.kind !== 'connector') throw new BlueprintError(422, 'PROFILE_SERVICE_NOT_CONNECTOR', 'Execution assignment requires a Connector', `tasks.${task.key}.defaults.executionProfile.service`);
@@ -128,17 +185,169 @@ export async function buildBlueprintPlan(documentInput: unknown, parameterInput:
           } else parameters[optionKey][key]=value;
         }
       }
-      try { executionProfile = normalizeConnectorProfileOptions({ options, parameters }, service.id, service.version, descriptor); }
-      catch (error) {
-        if (error instanceof ProfileValidationError) throw new BlueprintError(error.status, error.code, error.message, `tasks.${task.key}.defaults.${error.field || 'executionProfile'}`);
-        throw error;
+      const workerUnitRef = task.defaults.executionProfile.unitRef;
+      const rawWorkerUnitInputs = task.defaults.executionProfile.unitInputs as Record<string, unknown> | undefined;
+      let validatedUnitInputs: Record<string, string | number | boolean> = {};
+      if (isV1_2 || workerUnitRef !== undefined || rawWorkerUnitInputs !== undefined) {
+        const unitCheck = validateBlueprintUnitAndInputs({
+          role: 'implementer',
+          fieldPrefix: `tasks.${task.key}.defaults.executionProfile`,
+          descriptor,
+          unitRef: workerUnitRef,
+          rawUnitInputs: rawWorkerUnitInputs,
+          parameterValues: values,
+          substituteText: substituteBlueprintText,
+        });
+        validatedUnitInputs = unitCheck.unitInputs;
+        if (Object.keys(unitCheck.unitInputSources).length > 0) {
+          workerUnitInputSources = unitCheck.unitInputSources;
+        }
+        if (unitCheck.misfits.length > 0) {
+          taskMisfits.push(...unitCheck.misfits);
+        }
+      }
+      if (taskMisfits.length === 0) {
+        try {
+          executionProfile = normalizeConnectorProfileOptions({
+            options,
+            parameters,
+            ...(workerUnitRef ? { unitRef: workerUnitRef } : {}),
+            ...(Object.keys(validatedUnitInputs).length > 0 ? { unitInputs: validatedUnitInputs } : {}),
+          }, service.id, service.version, descriptor, { executionChoicesEnforced: await context.executionChoicesEnforced() });
+        }
+        catch (error) {
+          if (error instanceof ProfileValidationError) throw new BlueprintError(error.status, error.code, error.message, `tasks.${task.key}.defaults.${error.field || 'executionProfile'}`);
+          throw error;
+        }
       }
     }
+    const roleProfiles: Record<string, Row> = {};
+    for (const roleKey of ['implementer', 'shepherd', 'verifier'] as const) {
+      const rp = task.roleProfiles?.[roleKey];
+      if (!rp) continue;
+      const rpServiceRefName = rp.executionProfile?.service ?? rp.service;
+      const rpService = await bind('service', rpServiceRefName, `tasks.${task.key}.roleProfiles.${roleKey}.service`);
+      const rpPersonality = await bind('personality', rp.personality, `tasks.${task.key}.roleProfiles.${roleKey}.personality`);
+      const rpUnitRef = typeof (rp.executionProfile?.unitRef ?? rp.unitRef) === 'string' && String(rp.executionProfile?.unitRef ?? rp.unitRef).trim()
+        ? String(rp.executionProfile?.unitRef ?? rp.unitRef).trim()
+        : undefined;
+      const rawRpUnitInputs = (rp.executionProfile?.unitInputs ?? rp.unitInputs) as Record<string, unknown> | undefined;
+      if (rpUnitRef && !rpService) {
+        const mismatchedRp = typeof rpServiceRefName === 'string' && !parameterKey(rpServiceRefName)
+          ? mismatchedServiceDescriptors.get(rpServiceRefName)
+          : undefined;
+        if (mismatchedRp && (isV1_2 || rawRpUnitInputs !== undefined)) {
+          const unitCheck = validateBlueprintUnitAndInputs({
+            role: roleKey as UnitRole,
+            fieldPrefix: `tasks.${task.key}.roleProfiles.${roleKey}`,
+            descriptor: mismatchedRp.descriptor,
+            unitRef: rpUnitRef,
+            rawUnitInputs: rawRpUnitInputs,
+            parameterValues: values,
+            substituteText: substituteBlueprintText,
+          });
+          if (unitCheck.misfits.length > 0) taskMisfits.push(...unitCheck.misfits);
+          else {
+            taskMisfits.push({
+              code: 'BLUEPRINT_REFERENCE_DESCRIPTOR_CHANGED',
+              kind: 'descriptor_changed',
+              role: roleKey as UnitRole,
+              unitRef: rpUnitRef,
+              field: `tasks.${task.key}.roleProfiles.${roleKey}`,
+              message: 'The Connector descriptor changed since the Blueprint was written',
+            });
+          }
+          continue;
+        }
+        throw new BlueprintError(422, 'INVALID_UNIT_REF', `roleProfiles.${roleKey}.unitRef requires a connector service`, `tasks.${task.key}.roleProfiles.${roleKey}.unitRef`);
+      }
+      if (rawRpUnitInputs && Object.keys(rawRpUnitInputs).length > 0 && !rpService) {
+        throw new BlueprintError(422, 'INVALID_UNIT_REF', `roleProfiles.${roleKey}.unitInputs requires a connector service`, `tasks.${task.key}.roleProfiles.${roleKey}.unitInputs`);
+      }
+      let rpEp: Row | null = null;
+      let rpValidatedUnitInputs: Record<string, string | number | boolean> | undefined;
+      if (rpService && (rp.executionProfile || rpUnitRef || rawRpUnitInputs)) {
+        const resolvedDesc = descriptors.get(descriptorKey(rpService.id, rpService.version));
+        if (resolvedDesc && resolvedDesc.kind !== 'connector') throw new BlueprintError(422, 'PROFILE_SERVICE_NOT_CONNECTOR', 'Execution assignment requires a Connector', `tasks.${task.key}.roleProfiles.${roleKey}`);
+        const desc = resolvedDesc?.descriptor;
+        if (!desc || typeof rpService.version !== 'number') return missing(`tasks.${task.key}.roleProfiles.${roleKey}.executionProfile`);
+        const rpOptions: Row = {};
+        for (const [key, value] of Object.entries(rp.executionProfile?.options || {})) {
+          if (typeof value === 'string' && /\{\{[a-z][a-z0-9_]*\}\}/.test(value)) {
+            const declared = desc.options.find(option => option.key === key);
+            if (declared?.type !== 'string') throw new BlueprintError(422, 'BLUEPRINT_INVALID', 'Substitution requires a descriptor string option', `tasks.${task.key}.roleProfiles.${roleKey}.executionProfile.options.${key}`);
+            rpOptions[key] = substituteBlueprintText(value, values);
+          } else rpOptions[key] = value;
+        }
+        const rpParameters: Row = {};
+        for (const [optionKey, map] of Object.entries(rp.executionProfile?.parameters || {})) {
+          rpParameters[optionKey] = {};
+          for (const [key, value] of Object.entries(map as Row)) {
+            if (typeof value === 'string' && /\{\{[a-z][a-z0-9_]*\}\}/.test(value)) {
+              const declared = desc.options.find(option => option.key === optionKey)?.parameters?.find(parameter => parameter.key === key);
+              if (declared?.type !== 'string') throw new BlueprintError(422, 'BLUEPRINT_INVALID', 'Substitution requires a descriptor string parameter', `tasks.${task.key}.roleProfiles.${roleKey}.executionProfile.parameters.${optionKey}.${key}`);
+              rpParameters[optionKey][key] = substituteBlueprintText(value, values);
+            } else rpParameters[optionKey][key] = value;
+          }
+        }
+        let hasRpUnitMisfit = false;
+        if (isV1_2 || rawRpUnitInputs !== undefined) {
+          const rpCheck = validateBlueprintUnitAndInputs({
+            role: roleKey as UnitRole,
+            fieldPrefix: `tasks.${task.key}.roleProfiles.${roleKey}${rp.executionProfile ? '.executionProfile' : ''}`,
+            descriptor: desc,
+            unitRef: rpUnitRef,
+            rawUnitInputs: rawRpUnitInputs,
+            parameterValues: values,
+            substituteText: substituteBlueprintText,
+          });
+          if (Object.keys(rpCheck.unitInputs).length > 0) rpValidatedUnitInputs = rpCheck.unitInputs;
+          if (rpCheck.misfits.length > 0) {
+            hasRpUnitMisfit = true;
+            taskMisfits.push(...rpCheck.misfits);
+          }
+        }
+        if (!hasRpUnitMisfit) {
+          try {
+            rpEp = normalizeConnectorProfileOptions(
+              {
+                options: rpOptions,
+                parameters: rpParameters,
+                ...(rpUnitRef ? { unitRef: rpUnitRef } : {}),
+                ...(rpValidatedUnitInputs ? { unitInputs: rpValidatedUnitInputs } : {}),
+              },
+              rpService.id,
+              rpService.version,
+              desc,
+              { role: roleKey as UnitRole, executionChoicesEnforced: await context.executionChoicesEnforced() },
+            );
+          } catch (error) {
+            if (error instanceof ProfileValidationError) throw new BlueprintError(error.status, error.code, error.message, `tasks.${task.key}.roleProfiles.${roleKey}.${error.field || 'executionProfile'}`);
+            throw error;
+          }
+        }
+      }
+      roleProfiles[roleKey] = {
+        ...(rpService ? { serviceId: rpService.id, ...(typeof rpService.version === 'number' ? { descriptorVersion: rpService.version } : {}) } : {}),
+        ...(rpEp?.unitRef ? { unitRef: rpEp.unitRef } : rpUnitRef ? { unitRef: rpUnitRef } : {}),
+        ...(rpValidatedUnitInputs ? { unitInputs: rpValidatedUnitInputs } : {}),
+        ...(rpEp ? { options: rpEp.options, ...(rpEp.parameters ? { parameters: rpEp.parameters } : {}) } : {}),
+        ...(rp.model !== undefined ? { model: rp.model } : {}),
+        ...(rp.effort !== undefined ? { effort: rp.effort } : {}),
+        ...(rpPersonality ? { personalityId: rpPersonality.id } : {}),
+      };
+    }
+    for (const m of taskMisfits) {
+      allUnitMisfits.push({ ...m, taskKey: task.key });
+    }
     const references = outcomes.filter(ref => (task.references || []).includes(ref.name) && ref.resolved).map(ref => ref.resolved);
-    tasks.push({ ...task, ...(executionProfile ? { defaults: { ...task.defaults, executionProfile: { ...task.defaults.executionProfile, options: executionProfile.options } } } : {}), autoStart: false, phaseKey: parameterKey(task.phase) ? null : task.phase ?? null, phaseId,
-      roles: { shepherdPrincipalId: shepherd?.id ?? null, verifierPrincipalId: verifier?.id ?? null, shepherdHandle: shepherd?.handle ?? null, verifierHandle: verifier?.handle ?? null },
+    tasks.push({ ...task, ...(executionProfile ? { defaults: { ...task.defaults, executionProfile: { ...task.defaults.executionProfile, ...(executionProfile.unitRef ? { unitRef: executionProfile.unitRef } : {}), ...(executionProfile.unitInputs ? { unitInputs: executionProfile.unitInputs } : {}), options: executionProfile.options, ...(executionProfile.parameters ? { parameters: executionProfile.parameters } : {}) } } } : {}), autoStart: Boolean(task.defaults?.autoStart), phaseKey: parameterKey(task.phase) ? null : task.phase ?? null, phaseId,
+      roles: { shepherdPrincipalId: shepherd?.id ?? null, verifierPrincipalId: verifier?.id ?? null, accountOwnerPrincipalId: accountOwner?.id ?? null, intendedAssigneePrincipalId: intendedAssignee?.id ?? null, shepherdHandle: shepherd?.handle ?? null, verifierHandle: verifier?.handle ?? null, accountOwnerHandle: accountOwner?.handle ?? null, intendedAssigneeHandle: intendedAssignee?.handle ?? null },
+      ...(Object.keys(roleProfiles).length ? { roleProfiles } : {}),
       // Section 6.8 (E462 S4b): shown per Task in the preview (the author is not the instantiator).
       ...(task.verification === 'none' ? { verificationNone: true } : {}),
+      ...(taskMisfits.length > 0 ? { unitMisfits: taskMisfits } : {}),
+      ...(workerUnitInputSources ? { _unitInputSources: workerUnitInputSources } : {}),
       personalityId: personality?.id ?? null, service, references,
       executionProfile });
   }
@@ -148,7 +357,7 @@ export async function buildBlueprintPlan(documentInput: unknown, parameterInput:
     if (!decider) return missing(`humanGates.${gate.key}.decider`);
     const armList = gate.arms.map((arm: Row) => `${arm.label}: ${arm.tasks.join(', ')}`).join('\n');
     const disposition = 'All tasks begin parked. After the decision, a caller with ordinary task write authority may arm the chosen tasks. Unchosen tasks remain parked. Role assignment does not confer arming authority.';
-    tasks.push({ key: gate.key, title: gate.title, status: 'todo', priority: 'normal', autoStart: false,
+    tasks.push({ key: gate.key, isHumanGate: true, title: gate.title, status: 'todo', priority: 'normal', autoStart: false,
       phaseKey: gate.phase ?? null, phaseId: null, definitionOfDone: `${gate.decisionPrompt}\n\n${armList}\n\n${disposition}`,
       description: `${armList}\n\n${disposition}`, subtasks: gate.arms.map((arm: Row) => ({ text: arm.label })),
       tags: ['gate', 'sop-decision'], roles: { shepherdPrincipalId: null, verifierPrincipalId: decider.id, shepherdHandle: null, verifierHandle: decider.handle ?? null }, references: [] });
@@ -208,14 +417,33 @@ export async function buildBlueprintPlan(documentInput: unknown, parameterInput:
       ? { warnings: [{ code: 'BLUEPRINT_CHAIN_UNVERIFIED', message: 'No Task in this chain is verified' }] } : {}),
     // Owner-approved A: resolving execution defaults does not assign Tasks.
     // Ordinary access effects belong to a later explicit setup transaction.
-    refusals: outcomes.filter(reference=>reference.outcome !== 'resolved').map(reference=>({
-      code:'BLUEPRINT_REFERENCE_ACCESS_REQUIRED',error:'Access is required for ' + reference.name + ' (' + reference.kind + '): ' + reference.requiredAccess,field:'references',
-    })),
+    refusals: [
+      ...outcomes.filter(reference=>reference.outcome !== 'resolved').map(reference=>({
+        code:'BLUEPRINT_REFERENCE_ACCESS_REQUIRED',error:'Access is required for ' + reference.name + ' (' + reference.kind + '): ' + reference.requiredAccess,field:'references',
+      })),
+      ...allUnitMisfits.map(misfit => ({
+        code: misfit.code,
+        error: `${misfit.taskKey} (${misfit.role}): ${misfit.message}`,
+        field: misfit.field,
+      })),
+    ],
+    ...(allUnitMisfits.length > 0 ? { unitMisfits: allUnitMisfits } : {}),
     counts: { projects: context.target.mode === 'new-project' ? 1 : 0, phases: materialized.phases.length, tasks: tasks.length,
       subtasks: tasks.reduce((sum, task) => sum + (task.subtasks?.length || 0), 0), reports: materialized.reports.length,
       dependencies: dependencies.length, humanGates: gates.length } };
 }
 export function enforceBlueprintPlan(plan: BlueprintPlan): void {
+  if (plan.unitMisfits && plan.unitMisfits.length > 0) {
+    const first = plan.unitMisfits[0];
+    throw new BlueprintError(
+      422,
+      first.code,
+      `Blueprint unit/input configuration does not fit the Connector descriptor: ${first.taskKey} (${first.role}): ${first.message}`,
+      first.field,
+      undefined,
+      { taskMisfits: plan.unitMisfits },
+    );
+  }
   if (plan.references.some(reference => reference.outcome === 'missing-required')) missing('references');
   const refusal = plan.refusals[0];
   if (refusal) throw new BlueprintError(422, refusal.code, refusal.error, refusal.field);

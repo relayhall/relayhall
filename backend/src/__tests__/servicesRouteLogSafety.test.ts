@@ -42,6 +42,7 @@ jest.mock('../services/ServiceRegistry', () => {
     serviceRegistry: {
       list: jest.fn(reject),
       getByIdOrSlug: jest.fn(reject),
+      getWithOwnerByIdOrSlug: jest.fn(reject),
       register: jest.fn(reject),
       update: jest.fn(reject),
       updateOwnerPlane: jest.fn(reject),

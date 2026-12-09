@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto';
 import { Client, type ClientConfig, type Notification } from 'pg';
-import { pool } from '../db/connection';
+import { assertDatabaseTargetAllowed, pool } from '../db/connection';
 import { logCaughtFailure, logCaughtWarning } from '../utils/secretSafeLog';
 
 export const REALTIME_CHANNEL = 'relayhall_realtime';
@@ -128,10 +128,22 @@ export function resolveDirectPgConfig(env: NodeJS.ProcessEnv = process.env): Cli
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`Invalid direct PostgreSQL port for LISTEN/NOTIFY: ${portRaw}`);
   }
+  const database = (env.DB_NAME ?? '').trim() || 'relayhall_dev';
+  // Apply D11 containment to direct LISTEN/NOTIFY host/database overrides too so
+  // DB_DIRECT_HOST or DB_NAME cannot target a refused foreign database server.
+  // Guarded on function presence because pure unit tests may mock `../db/connection`
+  // with `{ pool }` only.
+  if (typeof assertDatabaseTargetAllowed === 'function') {
+    assertDatabaseTargetAllowed({
+      ...env,
+      DB_HOST: host,
+      DB_NAME: database,
+    });
+  }
   return {
     host,
     port,
-    database: env.DB_NAME || 'relayhall_dev',
+    database,
     user: env.DB_USER || 'relayhall_dev',
     password: env.DB_PASSWORD || 'dev_password_change_me',
   };

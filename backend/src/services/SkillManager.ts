@@ -2,7 +2,14 @@
 import { PoolClient } from 'pg';
 import { pool } from '../db/connection';
 import { v4 as uuidv4 } from 'uuid';
+import crypto from 'node:crypto';
 import { buildSkillDocument, parseSkillDocument, SkillDocumentError } from '../utils/skillDocument';
+import {
+  MAX_SKILL_FILES_PER_VERSION, MAX_SKILL_TOTAL_FILE_BYTES,
+  SKILL_BLOB_STAGING_MAX_BYTES, SKILL_BLOB_STAGING_MAX_COUNT,
+  computeSkillBundleSha256, formatSkillSha256Sums,
+  isValidSha256Hex, normalizeSkillRelPath, sortSkillBundleFiles, validateSkillBlob,
+} from '../utils/skillFiles';
 import { auditService, type AuditActor } from './AuditService';
 import { feedEventService, feedActorFields } from './FeedEventService';
 import { lifecyclePolicyService } from './LifecyclePolicyService';
@@ -38,12 +45,54 @@ const PROVENANCE_REQUIREMENT: Readonly<Record<SkillProvenance, string>> = {
   imported: 'any Principal',
 };
 
+export interface SkillAttachedFileSpec {
+  path: string;
+  sha256: string;
+  executable?: boolean;
+}
+
+export interface SkillVersionFileEntry {
+  path: string;
+  sha256: string;
+  byteSize: number;
+  mime: string;
+  executable: boolean;
+}
+
+export interface StagedSkillBlob {
+  sha256: string;
+  byteSize: number;
+  mime: string;
+}
+
+export interface SkillVersionFilesManifest {
+  skillId: string;
+  version: number;
+  versionId: string;
+  bundleSha256: string;
+  fileCount: number;
+  totalFileBytes: number;
+  files: SkillVersionFileEntry[];
+}
+
+export interface SkillVersionFileContent extends SkillVersionFileEntry {
+  skillId: string;
+  version: number;
+  versionId: string;
+  bundleSha256: string;
+  bytes: Buffer;
+}
+
 export interface SkillVersion {
   id: string;
   skill_id: string;
   version: number;
   skill_md?: string;
   content_sha256: string;
+  bundle_sha256?: string;
+  file_count?: number;
+  total_file_bytes?: number;
+  files?: SkillVersionFileEntry[];
   description: string;
   category: string | null;
   tags: string[];
@@ -162,6 +211,7 @@ export interface CreateSkillInput {
   provenance?: SkillProvenance;
   source_uri?: string;
   is_global?: boolean;
+  files?: SkillAttachedFileSpec[];
 }
 
 export interface UpdateSkillInput {
@@ -173,6 +223,7 @@ export interface UpdateSkillInput {
   config?: Record<string, unknown>;
   provenance?: SkillProvenance;
   source_uri?: string;
+  files?: SkillAttachedFileSpec[];
 }
 
 export interface ProjectSkillLink {
@@ -239,6 +290,12 @@ export class SkillManager {
       await client.query('BEGIN');
       const provenance = input.provenance || 'human-authored';
       await this.assertProvenanceForCreator(client, actor, provenance);
+      const resolvedFiles = input.files?.length
+        ? await this.resolveAttachedFiles(client, input.files)
+        : [];
+      const contentSha256 = crypto.createHash('sha256').update(payload.skillMd, 'utf8').digest('hex');
+      const bundleSha256 = computeSkillBundleSha256(contentSha256, payload.skillMd, resolvedFiles);
+      const totalFileBytes = resolvedFiles.reduce((acc, f) => acc + f.byteSize, 0);
       const skillId = uuidv4();
       const owner = await client.query(
         `INSERT INTO skills (id, name, is_global, owner_principal_id)
@@ -258,6 +315,7 @@ export class SkillManager {
           input.tags || [], JSON.stringify(input.config || {}), provenance,
           input.source_uri || null, actor],
       );
+      await this.persistVersionBundleAndFiles(client, versionId, bundleSha256, totalFileBytes, resolvedFiles);
       await client.query(
         `INSERT INTO skill_version_events (skill_version_id, status, actor_principal_id, note)
          VALUES ($1, 'draft', $2, 'Initial immutable Skill Version')`,
@@ -265,7 +323,7 @@ export class SkillManager {
       );
       // RH-P3.C1: same-transaction feed emission.
       await auditService.record({ action: 'skill.create', actor: skillAuditActor(actor, audit), resourceType: 'skill', resourceId: skillId,
-        metadata: { skillVersionId: versionId, version: 1, provenance, ownerPrincipalId } }, client);
+        metadata: { skillVersionId: versionId, version: 1, provenance, ownerPrincipalId, bundleSha256, fileCount: resolvedFiles.length } }, client);
       await feedEventService.emit(client, {
         name: 'skill.created', objectType: 'skill', objectId: skillId,
         actorPrincipalId: actor ?? null, payload: {},
@@ -368,6 +426,23 @@ export class SkillManager {
       if (!previous.rows[0]) throw new SkillContractError(409, 'SKILL_HISTORY_MISSING', 'Skill has no base Version');
       const base = previous.rows[0];
       const payload = this.prepareDocument(catalog.rows[0].name, input, base);
+      const baseFiles = base.id ? await this.loadVersionFilesWithClient(client, String(base.id)) : [];
+      const resolvedFiles = input.files !== undefined
+        ? await this.resolveAttachedFiles(client, input.files)
+        : baseFiles;
+      if (
+        input.files !== undefined
+        && input.skill_md === undefined && input.usage_instructions === undefined
+        && input.description === undefined && input.category === undefined
+        && input.tags === undefined && input.config === undefined
+        && this.fileManifestsMatch(resolvedFiles, baseFiles)
+      ) {
+        throw new SkillContractError(422, 'SKILL_VERSION_UNCHANGED',
+          'No SKILL.md, metadata, or attached file changes detected');
+      }
+      const contentSha256 = crypto.createHash('sha256').update(payload.skillMd, 'utf8').digest('hex');
+      const bundleSha256 = computeSkillBundleSha256(contentSha256, payload.skillMd, resolvedFiles);
+      const totalFileBytes = resolvedFiles.reduce((acc, f) => acc + f.byteSize, 0);
       const versionId = uuidv4();
       await client.query(
         `INSERT INTO skill_versions
@@ -380,6 +455,7 @@ export class SkillManager {
           JSON.stringify(input.config !== undefined ? input.config : (base.config || {})),
           provenance, input.source_uri || null, actor],
       );
+      await this.persistVersionBundleAndFiles(client, versionId, bundleSha256, totalFileBytes, resolvedFiles);
       await client.query(
         `INSERT INTO skill_version_events (skill_version_id, status, actor_principal_id, note)
          VALUES ($1, 'draft', $2, 'Created as next immutable Skill Version')`,
@@ -390,7 +466,7 @@ export class SkillManager {
          WHERE id = $1 AND revision = $2::uuid`, [id, expectedRevision],
       );
       await auditService.record({ action: 'skill.create_version', actor: skillAuditActor(actor, audit), resourceType: 'skill', resourceId: id,
-        metadata: { skillVersionId: versionId, version: Number(base.version) + 1, provenance } }, client);
+        metadata: { skillVersionId: versionId, version: Number(base.version) + 1, provenance, bundleSha256, fileCount: resolvedFiles.length } }, client);
       await feedEventService.emit(client, {
         name: 'skill.updated', objectType: 'skill', objectId: id,
         actorPrincipalId: actor ?? null, payload: {},
@@ -410,8 +486,12 @@ export class SkillManager {
     await this.assertSkillExists(skillId);
     const includeUnpublished = await this.viewerSeesDrafts(skillId, viewer);
     const result = await pool.query(
-      `SELECT * FROM skill_version_state WHERE skill_id = $1
-       ${includeUnpublished ? '' : "AND status = 'published'"} ORDER BY version DESC`, [skillId],
+      `SELECT sv.*, svb.bundle_sha256, COALESCE(svb.file_count, 0) AS file_count,
+              COALESCE(svb.total_file_bytes, 0) AS total_file_bytes
+       FROM skill_version_state sv
+       LEFT JOIN skill_version_bundles svb ON svb.skill_version_id = sv.id
+       WHERE sv.skill_id = $1
+       ${includeUnpublished ? '' : "AND sv.status = 'published'"} ORDER BY sv.version DESC`, [skillId],
     );
     return result.rows.map(row => this.mapVersionRow(row, false));
   }
@@ -421,15 +501,140 @@ export class SkillManager {
     const includeUnpublished = await this.viewerSeesDrafts(skillId, viewer);
     const byNumber = /^\d+$/.test(versionRef);
     const result = await pool.query(
-      `SELECT * FROM skill_version_state
-       WHERE skill_id = $1 AND ${byNumber ? 'version = $2::integer' : 'id = $2::uuid'}
-       ${includeUnpublished ? '' : "AND status = 'published'"}`,
+      `SELECT sv.*, svb.bundle_sha256, COALESCE(svb.file_count, 0) AS file_count,
+              COALESCE(svb.total_file_bytes, 0) AS total_file_bytes
+       FROM skill_version_state sv
+       LEFT JOIN skill_version_bundles svb ON svb.skill_version_id = sv.id
+       WHERE sv.skill_id = $1 AND ${byNumber ? 'sv.version = $2::integer' : 'sv.id = $2::uuid'}
+       ${includeUnpublished ? '' : "AND sv.status = 'published'"}`,
       [skillId, versionRef],
     );
     if (!result.rows[0]) {
       throw new SkillContractError(404, 'SKILL_VERSION_NOT_FOUND', `Skill Version not found: ${versionRef}`);
     }
-    return this.mapVersionRow(result.rows[0], includeContent);
+    const row = result.rows[0];
+    const files = Number(row.file_count ?? 0) > 0
+      ? await this.loadVersionFilesWithPool(String(row.id))
+      : [];
+    const mapped = this.mapVersionRow(row, includeContent);
+    if (!mapped.bundle_sha256 && typeof row.skill_md === 'string') {
+      mapped.bundle_sha256 = computeSkillBundleSha256(String(row.content_sha256), row.skill_md, files);
+    }
+    mapped.file_count = files.length;
+    mapped.total_file_bytes = files.reduce((acc, f) => acc + f.byteSize, 0);
+    mapped.files = files;
+    return mapped;
+  }
+
+  async assertCanStageBlob(skillId: string, viewer: boolean | SkillViewer): Promise<void> {
+    await this.assertSkillExists(skillId);
+    const allowed = await this.viewerSeesDrafts(skillId, viewer);
+    if (!allowed) {
+      throw new SkillContractError(403, 'SKILL_WRITE_FORBIDDEN',
+        'Staging attached files requires write ownership or registry admin access on this Skill');
+    }
+  }
+
+  async stageBlob(
+    skillId: string,
+    bytes: Buffer,
+    opts: { filename?: string; declaredMime?: string },
+    viewer: boolean | SkillViewer,
+    actorPrincipalId?: string,
+  ): Promise<StagedSkillBlob> {
+    const actor = requireActor(actorPrincipalId);
+    await this.assertCanStageBlob(skillId, viewer);
+    const validated = validateSkillBlob(bytes, opts);
+    const client = await pool.connect();
+    try {
+      const existing = await client.query(
+        'SELECT sha256, byte_size, declared_mime FROM skill_blobs WHERE sha256 = $1',
+        [validated.sha256],
+      );
+      if (existing.rows[0]) {
+        return {
+          sha256: String(existing.rows[0].sha256),
+          byteSize: Number(existing.rows[0].byte_size),
+          mime: String(existing.rows[0].declared_mime),
+        };
+      }
+      await client.query(
+        `DELETE FROM skill_blobs b
+         WHERE b.created_at < now() - interval '24 hours'
+           AND NOT EXISTS (SELECT 1 FROM skill_version_files f WHERE f.blob_sha256 = b.sha256)`,
+      );
+      const quota = await client.query(
+        `SELECT count(*)::integer AS cnt, COALESCE(sum(byte_size), 0)::bigint AS total
+         FROM skill_blobs b
+         WHERE b.uploaded_by_principal_id = $1
+           AND NOT EXISTS (SELECT 1 FROM skill_version_files f WHERE f.blob_sha256 = b.sha256)`,
+        [actor],
+      );
+      const count = Number(quota.rows[0]?.cnt ?? 0);
+      const totalBytes = Number(quota.rows[0]?.total ?? 0);
+      if (count >= SKILL_BLOB_STAGING_MAX_COUNT || totalBytes + validated.byteSize > SKILL_BLOB_STAGING_MAX_BYTES) {
+        throw new SkillContractError(429, 'SKILL_BLOB_STAGING_QUOTA_EXCEEDED',
+          'Uncommitted Skill file staging quota exceeded; commit or wait for expired blobs to prune');
+      }
+      await client.query(
+        `INSERT INTO skill_blobs (sha256, bytes, byte_size, declared_mime, uploaded_by_principal_id)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (sha256) DO NOTHING`,
+        [validated.sha256, bytes, validated.byteSize, validated.mime, actor],
+      );
+      return validated;
+    } finally {
+      client.release();
+    }
+  }
+
+  async listVersionFiles(skillId: string, versionRef: string,
+      viewer: boolean | SkillViewer = false): Promise<SkillVersionFilesManifest> {
+    const version = await this.getVersion(skillId, versionRef, false, viewer);
+    return {
+      skillId,
+      version: version.version,
+      versionId: version.id,
+      bundleSha256: version.bundle_sha256 || '',
+      fileCount: version.file_count ?? 0,
+      totalFileBytes: version.total_file_bytes ?? 0,
+      files: version.files ?? [],
+    };
+  }
+
+  async getVersionSha256Sums(skillId: string, versionRef: string,
+      viewer: boolean | SkillViewer = false): Promise<{ bundleSha256: string; text: string }> {
+    const manifest = await this.listVersionFiles(skillId, versionRef, viewer);
+    return { bundleSha256: manifest.bundleSha256, text: formatSkillSha256Sums(manifest.files) };
+  }
+
+  async getVersionFile(skillId: string, versionRef: string, rawPath: string,
+      viewer: boolean | SkillViewer = false): Promise<SkillVersionFileContent> {
+    const relPath = normalizeSkillRelPath(rawPath);
+    const version = await this.getVersion(skillId, versionRef, false, viewer);
+    const result = await pool.query(
+      `SELECT f.rel_path, f.blob_sha256, f.executable, b.bytes, b.byte_size, b.declared_mime
+       FROM skill_version_files f
+       JOIN skill_blobs b ON b.sha256 = f.blob_sha256
+       WHERE f.skill_version_id = $1 AND f.rel_path = $2`,
+      [version.id, relPath],
+    );
+    const row = result.rows[0];
+    if (!row) {
+      throw new SkillContractError(404, 'SKILL_FILE_NOT_FOUND', `File not found in Skill Version: ${relPath}`);
+    }
+    return {
+      skillId,
+      version: version.version,
+      versionId: version.id,
+      bundleSha256: version.bundle_sha256 || '',
+      path: String(row.rel_path),
+      sha256: String(row.blob_sha256),
+      byteSize: Number(row.byte_size),
+      mime: String(row.declared_mime),
+      executable: row.executable === true,
+      bytes: Buffer.isBuffer(row.bytes) ? row.bytes : Buffer.from(row.bytes),
+    };
   }
 
   /**
@@ -480,6 +685,13 @@ export class SkillManager {
        VALUES ($1, $2, $3, $4)`, [version.id, status, actor, note || null],
     );
     if (status === 'published') {
+      const bundleRow = await client.query(
+        'SELECT bundle_sha256, file_count FROM skill_version_bundles WHERE skill_version_id = $1',
+        [version.id],
+      );
+      const bundleSha256 = bundleRow.rows[0]?.bundle_sha256
+        ?? computeSkillBundleSha256(String(version.content_sha256), String(version.skill_md ?? ''), []);
+      const fileCount = Number(bundleRow.rows[0]?.file_count ?? 0);
       const recordedBy: AuditActor = audit ?? { handle: publisherHandle, authMethod: 'unknown' };
       await auditService.record({
         action: 'skill.publish',
@@ -493,6 +705,8 @@ export class SkillManager {
           status,
           previousPublishedVersionId: catalog.rows[0].current_published_version_id ?? null,
           contentSha256: version.content_sha256,
+          bundleSha256,
+          fileCount,
           ...(decisionLedger ? { decisionLedger } : {}),
         },
       }, client);
@@ -636,6 +850,13 @@ export class SkillManager {
          VALUES ($1, $2, $3, $4)`, [version.id, status, actor, note || null],
       );
       if (status === 'published') {
+        const bundleRow = await client.query(
+          'SELECT bundle_sha256, file_count FROM skill_version_bundles WHERE skill_version_id = $1',
+          [version.id],
+        );
+        const bundleSha256 = bundleRow.rows[0]?.bundle_sha256
+          ?? computeSkillBundleSha256(String(version.content_sha256), String(version.skill_md ?? ''), []);
+        const fileCount = Number(bundleRow.rows[0]?.file_count ?? 0);
         const recordedBy: AuditActor = audit ?? { handle: publisherHandle, authMethod: 'unknown' };
         await auditService.record({
           action: 'skill.publish',
@@ -649,6 +870,8 @@ export class SkillManager {
             status,
             previousPublishedVersionId: catalog.rows[0].current_published_version_id ?? null,
             contentSha256: version.content_sha256,
+            bundleSha256,
+            fileCount,
           },
         }, client);
       } else {
@@ -1006,8 +1229,10 @@ export class SkillManager {
       ? input.description : (base?.description || name);
     const skillMd = input.skill_md !== undefined
       ? input.skill_md
-      : buildSkillDocument(name, description || name,
-        input.usage_instructions !== undefined ? input.usage_instructions : (this.markdownBody(base?.skill_md) || ''));
+      : (input.usage_instructions === undefined && input.description === undefined && typeof base?.skill_md === 'string')
+        ? base.skill_md
+        : buildSkillDocument(name, description || name,
+          input.usage_instructions !== undefined ? input.usage_instructions : (this.markdownBody(base?.skill_md) || ''));
     try {
       const parsed = parseSkillDocument(skillMd, name);
       return { skillMd, description: parsed.description };
@@ -1037,11 +1262,19 @@ export class SkillManager {
                    v.category, v.tags, v.config, v.provenance, v.source_uri,
                    v.created_by_principal_id, v.created_at AS version_created_at,
                    v.status, v.status_actor_principal_id, v.status_note, v.status_changed_at,
-                   to_jsonb(pv) AS published_version_data,
+                   vb.bundle_sha256, COALESCE(vb.file_count, 0) AS file_count,
+                   COALESCE(vb.total_file_bytes, 0) AS total_file_bytes,
+                   CASE WHEN pv.id IS NULL THEN NULL ELSE to_jsonb(pv) || jsonb_build_object(
+                     'bundle_sha256', pvb.bundle_sha256,
+                     'file_count', COALESCE(pvb.file_count, 0),
+                     'total_file_bytes', COALESCE(pvb.total_file_bytes, 0)
+                   ) END AS published_version_data,
                    skill_owner.kind AS owner_kind,
                    COALESCE(skill_owner.display_name, skill_owner.handle) AS owner_display_name
             FROM skills s ${join}
+            LEFT JOIN skill_version_bundles vb ON vb.skill_version_id = v.id
             LEFT JOIN skill_version_state pv ON pv.id = s.current_published_version_id
+            LEFT JOIN skill_version_bundles pvb ON pvb.skill_version_id = pv.id
             LEFT JOIN principals skill_owner ON skill_owner.id = s.owner_principal_id`;
   }
 
@@ -1069,7 +1302,11 @@ export class SkillManager {
     return {
       id: row.id, skill_id: row.skill_id, version: Number(row.version),
       ...(includeContent ? { skill_md: row.skill_md } : {}),
-      content_sha256: row.content_sha256, description: row.description, category: row.category,
+      content_sha256: row.content_sha256,
+      ...(row.bundle_sha256 ? { bundle_sha256: String(row.bundle_sha256) } : {}),
+      file_count: Number(row.file_count ?? 0),
+      total_file_bytes: Number(row.total_file_bytes ?? 0),
+      description: row.description, category: row.category,
       tags: row.tags || [], config: typeof row.config === 'string' ? JSON.parse(row.config) : (row.config || {}),
       provenance: row.provenance, source_uri: row.source_uri, created_by_principal_id: row.created_by_principal_id,
       created_at: row.created_at, status: row.status, status_actor_principal_id: row.status_actor_principal_id,
@@ -1097,6 +1334,119 @@ export class SkillManager {
   private async assertSkillExists(id: string): Promise<void> {
     const result = await pool.query('SELECT 1 FROM skills WHERE id = $1', [id]);
     if (!result.rows[0]) throw new SkillContractError(404, 'SKILL_NOT_FOUND', `Skill not found: ${id}`);
+  }
+
+  private async loadVersionFilesWithPool(versionId: string): Promise<SkillVersionFileEntry[]> {
+    const result = await pool.query(
+      `SELECT f.rel_path, f.blob_sha256, f.executable, b.byte_size, b.declared_mime
+       FROM skill_version_files f
+       JOIN skill_blobs b ON b.sha256 = f.blob_sha256
+       WHERE f.skill_version_id = $1
+       ORDER BY f.rel_path COLLATE "C" ASC`,
+      [versionId],
+    );
+    return result.rows.map((r) => ({
+      path: String(r.rel_path),
+      sha256: String(r.blob_sha256),
+      byteSize: Number(r.byte_size),
+      mime: String(r.declared_mime),
+      executable: r.executable === true,
+    }));
+  }
+
+  private async loadVersionFilesWithClient(client: PoolClient, versionId: string): Promise<SkillVersionFileEntry[]> {
+    const result = await client.query(
+      `SELECT f.rel_path, f.blob_sha256, f.executable, b.byte_size, b.declared_mime
+       FROM skill_version_files f
+       JOIN skill_blobs b ON b.sha256 = f.blob_sha256
+       WHERE f.skill_version_id = $1
+       ORDER BY f.rel_path COLLATE "C" ASC`,
+      [versionId],
+    );
+    return (result.rows ?? []).map((r: any) => ({
+      path: String(r.rel_path),
+      sha256: String(r.blob_sha256),
+      byteSize: Number(r.byte_size),
+      mime: String(r.declared_mime),
+      executable: r.executable === true,
+    }));
+  }
+
+  private async resolveAttachedFiles(client: PoolClient, files: SkillAttachedFileSpec[]): Promise<SkillVersionFileEntry[]> {
+    if (files.length > MAX_SKILL_FILES_PER_VERSION) {
+      throw new SkillContractError(422, 'TOO_MANY_SKILL_FILES',
+        `A Skill Version may contain at most ${MAX_SKILL_FILES_PER_VERSION} attached files`);
+    }
+    const normalized: Array<{ path: string; sha256: string; executable: boolean }> = [];
+    const lowerSeen = new Set<string>();
+    for (const item of files) {
+      const relPath = normalizeSkillRelPath(item.path);
+      const lowered = relPath.toLowerCase();
+      if (lowerSeen.has(lowered)) {
+        throw new SkillContractError(422, 'DUPLICATE_SKILL_FILE_PATH',
+          `Duplicate attached file path (case-insensitive): ${relPath}`, { field: 'files' });
+      }
+      lowerSeen.add(lowered);
+      if (!isValidSha256Hex(item.sha256)) {
+        throw new SkillContractError(422, 'INVALID_SKILL_BLOB_SHA256',
+          `Attached file '${relPath}' sha256 must be 64 lowercase hex characters`, { field: 'files' });
+      }
+      normalized.push({ path: relPath, sha256: item.sha256, executable: item.executable === true });
+    }
+    if (normalized.length === 0) return [];
+    const shas = [...new Set(normalized.map((f) => f.sha256))];
+    const blobs = await client.query(
+      'SELECT sha256, byte_size, declared_mime FROM skill_blobs WHERE sha256 = ANY($1::text[])',
+      [shas],
+    );
+    const bySha = new Map<string, { byteSize: number; mime: string }>(
+      blobs.rows.map((r: any) => [String(r.sha256), { byteSize: Number(r.byte_size), mime: String(r.declared_mime) }]),
+    );
+    let totalBytes = 0;
+    const resolved: SkillVersionFileEntry[] = [];
+    for (const f of normalized) {
+      const blob = bySha.get(f.sha256);
+      if (!blob) {
+        throw new SkillContractError(422, 'UNKNOWN_SKILL_BLOB',
+          `Staged blob '${f.sha256}' for '${f.path}' was not found; upload it first via POST /skills/:id/blobs`,
+          { field: 'files', path: f.path, sha256: f.sha256 });
+      }
+      totalBytes += blob.byteSize;
+      resolved.push({ path: f.path, sha256: f.sha256, byteSize: blob.byteSize, mime: blob.mime, executable: f.executable });
+    }
+    if (totalBytes > MAX_SKILL_TOTAL_FILE_BYTES) {
+      throw new SkillContractError(413, 'SKILL_BUNDLE_TOO_LARGE',
+        `Total attached files per Version must not exceed ${MAX_SKILL_TOTAL_FILE_BYTES} bytes (8 MiB)`);
+    }
+    return sortSkillBundleFiles(resolved);
+  }
+
+  private fileManifestsMatch(a: SkillVersionFileEntry[], b: SkillVersionFileEntry[]): boolean {
+    if (a.length !== b.length) return false;
+    const sa = sortSkillBundleFiles(a);
+    const sb = sortSkillBundleFiles(b);
+    return sa.every((x, i) => x.path === sb[i].path && x.sha256 === sb[i].sha256 && x.executable === sb[i].executable);
+  }
+
+  private async persistVersionBundleAndFiles(
+    client: PoolClient,
+    versionId: string,
+    bundleSha256: string,
+    totalFileBytes: number,
+    files: SkillVersionFileEntry[],
+  ): Promise<void> {
+    await client.query(
+      `INSERT INTO skill_version_bundles (skill_version_id, bundle_sha256, file_count, total_file_bytes)
+       VALUES ($1, $2, $3, $4)`,
+      [versionId, bundleSha256, files.length, totalFileBytes],
+    );
+    for (const file of files) {
+      await client.query(
+        `INSERT INTO skill_version_files (skill_version_id, rel_path, blob_sha256, executable)
+         VALUES ($1, $2, $3, $4)`,
+        [versionId, file.path, file.sha256, file.executable],
+      );
+    }
   }
 
   private async findVersionForUpdate(client: PoolClient, skillId: string, ref: string): Promise<any> {

@@ -420,6 +420,40 @@ export function buildUseGateDetails(
   };
 }
 
+export function isRawPrincipalUuid(value: string | null | undefined): boolean {
+  return typeof value === 'string' && UUID_RE.test(value.trim());
+}
+
+/**
+ * Resolves a friendly principal label from directory candidates without ever
+ * leaking a raw UUID. Non-UUID identifiers (such as legacy test handles) pass
+ * through only when `allowNonUuidRawFallback` is true.
+ */
+export function resolvePrincipalDisplayLabel(
+  principalId: string | null | undefined,
+  principals?: ReadonlyArray<PrincipalLabelCandidate>,
+  options?: { fallback?: string; allowNonUuidRawFallback?: boolean },
+): string {
+  const fallback = options?.fallback ?? 'Owner undisclosed';
+  if (typeof principalId !== 'string') return fallback;
+  const trimmedId = principalId.trim();
+  if (!trimmedId) return fallback;
+  const targetId = trimmedId.toLowerCase();
+  if (principals && principals.length > 0) {
+    const found = principals.find(p => p.id.toLowerCase() === targetId);
+    if (found) {
+      const label = (found.displayName || found.handle || '').trim();
+      if (label && !UUID_RE.test(label)) {
+        return found.kind === 'group' ? `${label} (Group)` : label;
+      }
+    }
+  }
+  if (options?.allowNonUuidRawFallback && !UUID_RE.test(trimmedId)) {
+    return trimmedId;
+  }
+  return fallback;
+}
+
 /**
  * Resolves a human-readable Blueprint owner name without ever exposing a raw UUID.
  */
@@ -434,17 +468,9 @@ export function resolveBlueprintOwnerDisplayName(
     }
   }
 
-  if (principals && principals.length > 0 && typeof blueprint.authorPrincipalId === 'string') {
-    const targetId = blueprint.authorPrincipalId.trim().toLowerCase();
-    if (targetId) {
-      const found = principals.find(p => p.id.toLowerCase() === targetId);
-      if (found) {
-        const label = (found.displayName || found.handle || '').trim();
-        if (label && !UUID_RE.test(label)) {
-          return found.kind === 'group' ? `${label} (Group)` : label;
-        }
-      }
-    }
+  for (const candidateId of [blueprint.authorPrincipalId, blueprint.ownerPrincipalId]) {
+    const resolved = resolvePrincipalDisplayLabel(candidateId, principals, { fallback: '' });
+    if (resolved) return resolved;
   }
 
   return 'Owner undisclosed';

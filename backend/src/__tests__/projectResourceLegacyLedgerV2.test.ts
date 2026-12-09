@@ -232,6 +232,53 @@ describe('089 forward-ledger position and immutable history', () => {
       // Card a4ee4a62 (amendment E1006, Part 2) - reserved slot 206: the reports.visibility default and the
       // trigger production carries; no row is rewritten.
       '206_private_report_defaults.sql',
+      '207_tool_registry.sql',
+      '208_bulk_change_requests.sql',
+      '209_decision_wake.sql',
+      '210_telemetry_rollups.sql',
+      '211_connector_decision_wake_unflag_retire.sql',
+      '212_tools_page_v1_6.sql',
+      // E1137 (UI/knowledge RC) - reserved slot 213: board search ordering + pg_trgm + evidence-audience indexes.
+      '213_knowledge_board_search_indexes.sql',
+      // Card f069a303 (Task Role Model v1.4, E1113) - reserved slot 214 (207-213 held for parallel lanes in RESERVED).
+      '214_task_role_model.sql',
+      '215_f8_messaging_gateway_completion.sql',
+      '216_rc_approvals_target_type_union.sql',
+      '217_telemetry_model_session_rollups.sql',
+      '218_connector_pairing.sql',
+      '219_connector_selectability.sql',
+      // Card 430db0a2 (CC-1, D-S3 E1384) - reserved slot 220 (218 held in RESERVED): consent records & run fingerprints.
+      '220_content_consent_records.sql',
+      '221_access_map_authority_epoch.sql',
+      '222_connector_client_state.sql',
+      // ATT-B3 (9b30eb36) - reserved slot 223 (218-222 held for parallel lanes in RESERVED).
+      '223_knowledge_document_attachments.sql',
+      // Card bfdb4229 (E1202 S1) - reserved slot 224 (218-223 held in RESERVED): additive telemetry_session_days tables only.
+      '224_telemetry_stats_series.sql',
+      '225_task_list_read_indexes.sql',
+      '226_execution_choices_and_automation_mark.sql',
+      '227_role_profile_unit_inputs.sql',
+      '228_execution_setting_change_requests.sql',
+      '229_role_profile_warrants.sql',
+      // Connector option lifecycle OL-3 (card e8abb985) - reserved slot 230: the Action Center seen mark admits `adjust`.
+      '230_action_seen_adjust_kind.sql',
+      '231_work_metric_rollups.sql',
+      // F7-QUOTA S2 (card 5908f92c) - reserved slot 232 (230-231 held in RESERVED): principal_quota_overrides, warrants.agent_quota, principal.quota.
+      '232_principal_quota_overrides.sql',
+      // My requests S5 (cards aa3f2a58, 86bdd138; E1425) - reserved slot 233: step_up_tokens.manifest_hash only; no grants row.
+      '233_step_up_token_manifest_hash.sql',
+      // Runner identity S1 (card 7ad3f3f0) - reserved slot 234 (233 held in RESERVED): invoker provenance, disclosure, connector.invoker_disclosure.
+      '234_invoker_provenance_and_disclosure.sql',
+      // Connector option lifecycle OL-4 (card e8abb985; D-69, Amendment 1 A1) - reserved slot 235: the closed idempotency
+      // operation set gains connector.drift.remap (CHECKs restated from 203); no grants row.
+      '235_connector_drift_remap_retry.sql',
+      '236_connector_device_names.sql',
+      '237_bulk_archive_batch_id.sql',
+      '238_skill_attached_files.sql',
+      '239_appearance_v2_enterprise.sql',
+      '240_appearance_orb_branding.sql',
+      '241_drop_dead_notification_tables.sql',
+      '242_task_batch_idempotency.sql',
     ]);
     expect(fs.readFileSync(path.join(MIGRATIONS_DIR, 'BASELINE'), 'utf8')).not.toContain(FILE);
     expect(fs.readFileSync(path.join(MIGRATIONS_DIR, 'RETIRED'), 'utf8')).not.toContain(FILE);

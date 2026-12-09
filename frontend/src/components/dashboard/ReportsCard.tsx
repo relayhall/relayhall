@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { RequestStatus } from '../RequestStatus';
 import { ChevronRight, ClipboardList } from 'lucide-react';
 import { authenticatedFetch } from '../../utils/auth';
+import { formatDateTime } from '../../utils/dateFormat';
 import './ReportsCard.css';
 import { isIntentionalAbort } from '../../utils/fetchAbort';
 
@@ -44,7 +45,7 @@ export const ReportsCard: React.FC = () => {
     if (pending.current) return;
     pending.current = true; setLoading(true); setError(null);
     try {
-      const response = await authenticatedFetch(`${API_BASE_URL}/reports?limit=3&offset=0`);
+      const response = await authenticatedFetch(`${API_BASE_URL}/reports?limit=3&offset=0&fields=summary`);
       if (!response.ok) throw new Error('Reports could not be loaded.');
       const data = await response.json();
       if (data.reports) {
@@ -76,7 +77,14 @@ export const ReportsCard: React.FC = () => {
           <div className="reports-card-row-content">
             <span className="reports-card-row-title">{report.title}</span>
             <div className="reports-card-row-meta">
-              <span className="reports-card-row-date">{timeAgo(report.created_at)}</span>
+              <time
+                className="reports-card-row-date"
+                dateTime={report.created_at}
+                title={formatDateTime(report.created_at, report.created_at)}
+                aria-label={`${timeAgo(report.created_at)}, ${formatDateTime(report.created_at, report.created_at)}`}
+              >
+                {timeAgo(report.created_at)}
+              </time>
               {report.tags.slice(0, 3).map(tag => <span key={tag} className="reports-card-tag">{tag}</span>)}
             </div>
           </div>

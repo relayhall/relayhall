@@ -54,8 +54,11 @@ describe('dashboard task summary', () => {
     // Card 72258a60: the counts are computed over the scope's FROM under the
     // scope's predicate. Both come from `AuthorizationRepository.listScope`,
     // so this asserts the SHIPPED shape rather than a string this file owns.
-    expect(sql).toContain(`FROM ${WIDEST_SCOPE.from}`);
-    expect(sql).toContain(`WHERE ${WIDEST_SCOPE.render(1).sql}`);
+    const widestSpec = WIDEST_SCOPE.renderWithCtes
+      ? WIDEST_SCOPE.renderWithCtes(1)
+      : { from: WIDEST_SCOPE.from, ...WIDEST_SCOPE.render(1) };
+    expect(sql).toContain(`FROM ${widestSpec.from}`);
+    expect(sql).toContain(`WHERE ${widestSpec.sql}`);
     // …and never the unnarrowed table the defect counted.
     expect(sql).not.toMatch(/FROM\s+tasks\s*$/m);
   });
@@ -73,7 +76,7 @@ describe('dashboard task summary', () => {
       'task',
       'read',
     );
-    const rendered = scoped.render(1);
+    const rendered = scoped.renderWithCtes ? scoped.renderWithCtes(1) : scoped.render(1);
     expect(rendered.sql).not.toBe('TRUE');
     expect(rendered.params.length).toBeGreaterThan(0);
 

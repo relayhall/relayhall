@@ -125,6 +125,9 @@ export const GrantCleanup: React.FC<GrantCleanupProps> = ({ pageUrl, onFinished 
       });
       const data = await readJson(response);
       if (!response.ok || !data.success) throw new Error(failure(data, 'The batch was not run'));
+      if (typeof data.idSetHash === 'string' && batch.redundantIdSetHash && data.idSetHash !== batch.redundantIdSetHash) {
+        throw new Error('The revoked grant set hash did not match the confirmation.');
+      }
       const outcome: RunOutcome = {
         batch: index, removed: Number(data.removed ?? 0), rolledBack: data.rolledBack === true,
         kept: Array.isArray(data.results) ? data.results.filter((r: CleanupResult & { removed?: boolean }) => !r.removed).length : 0,

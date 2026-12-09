@@ -130,7 +130,24 @@ const MUTATIONS: Mutation[] = [
       .query('UPDATE auth_sessions SET last_seen_at = now() WHERE id = $1', [sessionId])
       .catch(() => undefined);
     return true;`,
-    expects: ['never exceeds the shipped bound'],
+    // WHAT M1 CAN AND CANNOT SHOW (machinery queue 9b761f09, nightly drill run
+    // 9367). Every drill database runs without durability (fsync,
+    // synchronous_commit and full_page_writes off), so this unbounded write is
+    // INSTANT: each UPDATE commits before the next pg_stat_activity sample, the
+    // convoy never piles up where the gate can see it, and "never exceeds the
+    // shipped bound" reddens only when a sample happens to land on an overlap
+    // (measured on such a database: first-burst peaks of 2, 7 and 7 against a
+    // bound of 4, so one run in three stayed green). An instant write cannot
+    // show the bound. M8 runs the SAME unbounded write with explicit latency and
+    // owns that proof (peak 20, the whole pool, over thousands of samples). M1
+    // declares only what it reddens on every run, whatever the timing: the
+    // writer is bypassed, so the burst is no longer coalesced (the writer
+    // counters see no submission), and the census finds a write the register
+    // names as bounded outside presenceWriter.submit.
+    expects: [
+      'coalesces the burst into a handful of writes',
+      'routes every write registered as bounded through the shared writer',
+    ],
   },
   {
     id: 'M8-unbounded-touch-on-a-busy-database',
@@ -138,8 +155,9 @@ const MUTATIONS: Mutation[] = [
       'the SAME unbounded write, on a database where that write is not instant. The card '
       + 'observed the convoy holding connections long enough for unrelated requests to time out '
       + 'and answer 503 AUTHORIZATION_UNAVAILABLE. At this suite fixture size an INSTANT write '
-      + 'convoys and disperses well inside the 2s acquisition timeout, so M1 reddens every '
-      + 'occupancy assertion without ever reaching the refusal. Supplying the missing condition '
+      + 'convoys and disperses well inside the acquisition timeout, so M1 never reaches the '
+      + 'refusal, and on a drill database without durability it does not reliably reach the '
+      + 'occupancy bound either: M8 owns both. Supplying the missing condition '
       + 'here — rather than growing the burst until it starves — shows the 503 assertion has '
       + 'teeth while keeping the gate a contention test rather than a load test. THE DELAY WAS '
       + 'MEASURED, not guessed: at 0.2s the refusal appeared in 2 runs of 3, which is a flaky '
@@ -158,7 +176,9 @@ const MUTATIONS: Mutation[] = [
       .query('UPDATE auth_sessions SET last_seen_at = (SELECT now() FROM pg_sleep(${M8_SLEEP_SECONDS})) WHERE id = $1', [sessionId])
       .catch(() => undefined);
     return true;`,
-    expects: ['answers every request'],
+    // M8 also owns the bound proof that M1 cannot give on an instant write: with
+    // the explicit latency every unbounded write is still running when sampled.
+    expects: ['answers every request', 'never exceeds the shipped bound'],
   },
   {
     id: 'M9-a-fourth-write-goes-direct-to-the-pool',

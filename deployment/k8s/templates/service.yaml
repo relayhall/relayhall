@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "relayhall.fullname" . }}
+  labels:
+    app.kubernetes.io/name: relayhall-backend
+spec:
+  type: {{ .Values.service.type }}
+  sessionAffinity: {{ .Values.service.sessionAffinity }}
+  selector:
+    app.kubernetes.io/name: relayhall-backend
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http

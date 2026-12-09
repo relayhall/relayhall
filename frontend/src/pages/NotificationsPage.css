@@ -101,7 +101,7 @@
    the top of every route; the page starts below it. */
 @media (max-width: 1279px) {
   .notifications-page {
-    padding-top: var(--space-12);
+    padding-top: calc(14px + 44px + var(--space-3));
   }
 }
 

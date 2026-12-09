@@ -71,7 +71,8 @@ test('authority edit names its object and diff, requires a lifetime before step-
   expect(within(row).getByText('Connector configuration')).toBeInTheDocument();
   await userEvent.click(within(row).getByRole('button', { name: 'Review' }));
   expect(within(row).getByText('scopes')).toBeInTheDocument();
-  expect(within(row).getByText(/\["tasks:read"\] → \["tasks:read","phases:write"\]/)).toBeInTheDocument();
+  expect(within(row).getByText('tasks:read')).toBeInTheDocument();
+  expect(within(row).getAllByText('tasks:read, phases:write').length).toBeGreaterThanOrEqual(1);
   const approve = within(row).getByRole('button', { name: 'Approve' });
   expect(approve).toBeDisabled();
   expect(calls.some(({ url }) => url.includes('/auth/step-up'))).toBe(false);

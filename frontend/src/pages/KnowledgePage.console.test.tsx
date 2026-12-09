@@ -119,6 +119,7 @@ describe('results: every row the core returned, with its source and score, in th
     render(<KnowledgePage />);
     await ready();
     await searchFor('release gate');
+    fireEvent.click(screen.getByRole('radio', { name: 'By source' }));
     const group = screen.getByRole('region', { name: 'Team notes' });
     const items = within(group).getAllByRole('listitem');
     expect(items.map((item) => within(item).getByRole('heading', { level: 3 }).textContent)).toEqual(['Release gate decision', 'Unrelated']);
@@ -292,6 +293,22 @@ describe('honest states', () => {
     expect(within(alert).getByRole('button', { name: 'Retry' })).toBeTruthy();
   });
 
+  test('F14: 503 AUTHORIZATION_UNAVAILABLE says unavailable right now and coded 400 outside REQUEST_CODES hides Retry', async () => {
+    serve({ query: { status: 503, body: { success: false, code: 'AUTHORIZATION_UNAVAILABLE', message: 'PDP unreachable' } } });
+    render(<KnowledgePage />);
+    await ready();
+    fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: 'needle' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    const unavailableAlert = await screen.findByRole('alert');
+    expect(unavailableAlert).toHaveTextContent('The knowledge service is unavailable right now. Try again.');
+    expect(within(unavailableAlert).getByRole('button', { name: 'Retry' })).toBeTruthy();
+
+    serve({ query: { status: 400, body: { success: false, code: 'UNLISTED_VALIDATION_ERROR', message: 'Invalid date filter.' } } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Invalid date filter.'));
+    expect(within(screen.getByRole('alert')).queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
   test('an unreachable knowledge service is said so, not shown as a parse error', async () => {
     serve({ query: { status: 502, raw: '<html>Bad gateway</html>' } });
     render(<KnowledgePage />);
@@ -350,12 +367,13 @@ describe('source and answer text in the console is shown as text (review round 3
       contentKind: MARK('kind'), category: MARK('category'), compartment: { id: 'c-1', label: MARK('compartment') }, score: 0.5 }] }],
     auditRef: MARK('audit'),
   };
-  type Setup = 'search' | 'sources-chip' | 'categories-chip';
+  type Setup = 'search' | 'search-by-source' | 'sources-chip' | 'categories-chip';
   async function shown(setup: Setup) {
     serve({ sources: { body: { success: true, sources: MARKED_SOURCES } }, query: { body: MARKED_ANSWER } });
     render(<KnowledgePage />);
     await ready();
     if (setup === 'search') { await searchFor('marked'); return; }
+    if (setup === 'search-by-source') { await searchFor('marked'); fireEvent.click(screen.getByRole('radio', { name: 'By source' })); return; }
     fireEvent.click(screen.getByRole('button', { name: setup === 'sources-chip' ? /^Sources:/ : /^Categories:/ }));
     fireEvent.click(screen.getByLabelText('All authorized'));
   }
@@ -366,7 +384,7 @@ describe('source and answer text in the console is shown as text (review round 3
     ['the searched sources are named as text', 'search', () => document.querySelector('.knowledge-disclosure span'), ['source-a', 'source-b']],
     ['a coverage line names its source as text', 'search', () => document.querySelector('.knowledge-source-states'), ['source-b']],
     ['the search audit reference is shown as text', 'search', () => document.querySelector('section[aria-label="Search coverage"] small'), ['audit']],
-    ['a result group heading names its source as text', 'search', () => document.querySelector('.knowledge-group h2'), ['source-a']],
+    ['a result group heading names its source as text', 'search-by-source', () => document.querySelector('.knowledge-group h2'), ['source-a']],
     ['a result tag line is shown as text', 'search', () => document.querySelector('.knowledge-tags'), ['kind', 'category', 'compartment']],
     ['a result title is shown as text', 'search', () => document.querySelector('.knowledge-title'), ['title']],
     ['a result snippet is shown as text', 'search', () => document.querySelector('.knowledge-snippet'), ['snippet']],
@@ -385,5 +403,88 @@ describe('source and answer text in the console is shown as text (review round 3
     fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: 'marked' } });
     fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     shownAsText((await screen.findByRole('alert')).querySelector('p'), 'error');
+  });
+});
+
+describe('Combined vs By source results view (E1163)', () => {
+  test('Combined view (default) interleaves hits strictly by per-source rank with source pills and group summaries', async () => {
+    serve({
+      query: {
+        body: {
+          success: true,
+          coverage: coverage({ consulted: [NOTES, FILES], answered: [NOTES, FILES] }),
+          groups: [
+            {
+              sourceId: NOTES,
+              sourceSlug: 'team-notes',
+              reading: { kinds: ['lexical', 'semantic'], rules: ['no_strong_match'], hint: 'Narrow query' },
+              results: [
+                { handle: 'kh.n1', title: 'Notes Rank 1', snippet: 'n1', contentKind: 'docs', compartment: { id: 'c-1', label: 'Shared' }, score: 0.2, match: { meaning: 0.4, words: 0.1, strength: 'weak' } },
+                { handle: 'kh.n2', title: 'Notes Rank 2', snippet: 'n2', contentKind: 'docs', compartment: { id: 'c-1', label: 'Shared' }, score: 0.1, match: { meaning: 0.3, words: 0.1, strength: 'weak' } },
+              ],
+            },
+            {
+              sourceId: FILES,
+              sourceSlug: 'design-files',
+              results: [
+                { handle: 'kh.f1', title: 'Files Rank 1', snippet: 'f1', contentKind: 'docs', compartment: 'design', score: 0.99 },
+                { handle: 'kh.f2', title: 'Files Rank 2', snippet: 'f2', contentKind: 'docs', compartment: 'design', score: 0.88 },
+              ],
+            },
+          ],
+          auditRef: 'ka_' + 'b'.repeat(32),
+        },
+      },
+    });
+    render(<KnowledgePage />);
+    await ready();
+    await searchFor('gate');
+
+    expect(screen.getByRole('radio', { name: 'Combined' })).toHaveAttribute('aria-checked', 'true');
+    const resultsRegion = screen.getByRole('region', { name: 'Results' });
+    const items = within(resultsRegion).getAllByRole('listitem');
+    expect(items.map((el) => within(el).getByRole('heading', { level: 3 }).textContent)).toEqual([
+      'Notes Rank 1',
+      'Files Rank 1',
+      'Notes Rank 2',
+      'Files Rank 2',
+    ]);
+    expect(items.map((el) => el.querySelector('.knowledge-source-pill')?.textContent)).toEqual([
+      'Team notes',
+      'Design files',
+      'Team notes',
+      'Design files',
+    ]);
+    expect(within(resultsRegion).getByText('No strong match')).toBeInTheDocument();
+    expect(within(resultsRegion).getByText('Narrow query')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('radio', { name: 'By source' }));
+    expect(screen.getByRole('region', { name: 'Team notes' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Design files' })).toBeInTheDocument();
+  });
+
+  test('2085695: AUTHORIZATION_UNAVAILABLE (503) offers Retry, coded 400 omits Retry, and Retry replays the original failed query even if inputs are edited', async () => {
+    serve({ query: { status: 400, body: { success: false, code: 'UNLISTED_BAD_FILTER', message: 'Malformed query filter.' } } });
+    render(<KnowledgePage />);
+    await ready();
+    fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: 'needle' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    const codedAlert = await screen.findByRole('alert');
+    expect(codedAlert.querySelector('p')?.textContent).toBe('Malformed query filter.');
+    expect(within(codedAlert).queryByRole('button', { name: 'Retry' })).toBeNull();
+
+    serve({ query: { status: 503, body: { success: false, code: 'AUTHORIZATION_UNAVAILABLE', message: 'Authorization could not be evaluated' } } });
+    fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: 'original failed query' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    const transientAlert = await screen.findByRole('alert');
+    expect(transientAlert.querySelector('p')?.textContent).toBe('The knowledge service is unavailable right now. Try again.');
+
+    // Edit input after failure without submitting — Retry must replay the original failed snapshot
+    fireEvent.change(screen.getByLabelText('Search knowledge'), { target: { value: 'edited draft query' } });
+    serve();
+    fireEvent.click(within(transientAlert).getByRole('button', { name: 'Retry' }));
+    await screen.findByLabelText('Search coverage');
+    const queryBodies = calls('/knowledge-queries').map((c) => JSON.parse(String(c[1]?.body ?? '{}')));
+    expect(queryBodies.at(-1)?.q).toBe('original failed query');
   });
 });

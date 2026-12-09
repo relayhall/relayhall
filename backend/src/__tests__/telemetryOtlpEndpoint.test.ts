@@ -401,4 +401,16 @@ describe('adapter health for an accepted export (§8.3)', () => {
     expect(typeof row.details.lastClockSkewMs).toBe('number');
     expect(JSON.stringify(row)).not.toContain('secret');
   });
+
+  it('keeps otlp-http healthy when an export only contains untranslated Tier-0 OTLP skips', async () => {
+    const f = fixture('claude-code-protobuf/005-metrics.json');
+    const res = await post('/telemetry/otlp/v1/metrics', f.contentType, f.body);
+    expect(res.status).toBe(200);
+    expect(db.health).toEqual([expect.objectContaining({
+      source: 'otlp-http', instance: CONNECTOR, status: 'healthy', reason: null,
+      details: expect.objectContaining({
+        counts: expect.objectContaining({ 'rejected.OTLP_CHANNEL_NOT_TRANSLATED': expect.any(Number) }),
+      }),
+    })]);
+  });
 });

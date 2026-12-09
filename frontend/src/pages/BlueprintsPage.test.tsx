@@ -148,6 +148,20 @@ describe('Blueprint audience and complete preview', () => {
     expect(screen.getByLabelText('Blueprint JSON')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Save draft' })).toBeTruthy();
   });
+  // Triage row 9b: a search that hides every visible Blueprint says so.
+  test('a search with no match names the query; clearing it brings the list back', async () => {
+    mount(); await screen.findByRole('button', { name: 'Describe Incident investigation' });
+    expect(screen.queryByText(/No match for/)).toBeNull();
+    fireEvent.change(screen.getByLabelText('Find a Blueprint'), { target: { value: '  zebra  ' } });
+    expect(screen.getByText('0 visible Blueprints')).toBeInTheDocument();
+    expect(screen.getByText(/^No match for "zebra"\. Search looks at the name, key, summary and tags of the 1 visible Blueprints\.$/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Find a Blueprint'), { target: { value: 'incident' } });
+    expect(screen.queryByText(/No match for/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Describe Incident investigation' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Find a Blueprint'), { target: { value: '' } });
+    fireEvent.change(screen.getByDisplayValue('All statuses'), { target: { value: 'retired' } });
+    expect(screen.getByText(/^No match for these filters\./)).toBeInTheDocument();
+  });
   test('registry opens the listed draft version even when no published version exists', async () => {
     current.status = 'draft'; current.version = 3; current.availableActions = ['edit'];
     extra = path => path === '/blueprints/blueprint-one' ? Promise.resolve(json({ success: false, code: 'BLUEPRINT_NOT_FOUND', error: 'Blueprint not found' }, 404)) : undefined;
@@ -442,5 +456,92 @@ describe('Blueprint delete UI flow, confirmation dialog, and blocked feedback', 
     const detailBtn = await screen.findByRole('button', { name: 'Delete Blueprint' });
     expect(detailBtn).toBeDisabled();
     expect(screen.getByText('Cannot delete: 2 instantiations exist.')).toBeInTheDocument();
+  });
+});
+
+describe('Blueprint detail UI polish', () => {
+  test('renders Back to registry in page header, standard-sized Share button, hero card with metrics, and structured disclosure tables', async () => {
+    const user = userEvent.setup();
+    session.scopes = ['blueprints:read', 'blueprints:write'];
+    current.status = 'published';
+    current.availableActions = ['instantiate', 'new-version', 'history', 'export'];
+    current.references = [
+      { kind: 'service', name: 'claude-connector', requirement: 'required', minVersion: 2, usedBy: ['triage'] },
+      { kind: 'skill', name: 'triage-guide', requirement: 'optional' },
+    ];
+    current.document.phases = [{ key: 'investigate', name: 'Investigate' }];
+    current.document.tasks = [{ key: 'triage', title: 'Triage incident', phaseKey: 'investigate', priority: 'high' }];
+    current.document.reports = [{ key: 'summary', title: 'Incident summary', task: 'triage' }];
+    current.document.humanGates = [{ key: 'approve', question: 'Proceed to remediation?', arms: [{ key: 'yes', label: 'Proceed' }] }];
+    current.document.dependencies = [{ task: 'triage', dependsOn: 'collect' }];
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+
+    const view = mount(`/blueprints?blueprint=${current.id}&version=2`);
+    const header = view.container.querySelector('.blueprint-page-header') as HTMLElement;
+    expect(header).not.toBeNull();
+    const backBtn = await within(header).findByRole('button', { name: 'Back to registry' });
+    expect(within(header).getByRole('button', { name: 'Import JSON' })).toBeInTheDocument();
+    expect(within(header).getByRole('button', { name: 'New Blueprint' })).toBeInTheDocument();
+
+    const shareBtn = screen.getByRole('button', { name: 'Share' });
+    expect(shareBtn).not.toHaveClass('btn-compact');
+
+    const hero = view.container.querySelector('.blueprint-detail-hero') as HTMLElement;
+    expect(hero).not.toBeNull();
+    expect(within(hero).getByText('v2')).toBeInTheDocument();
+    expect(within(hero).getByText('published')).toBeInTheDocument();
+    expect(within(hero).getByText('Target: New Project')).toBeInTheDocument();
+    expect(within(hero).getByText('incident')).toBeInTheDocument();
+    expect(within(hero).getByText('Phases')).toBeInTheDocument();
+    expect(within(hero).getByText('Human Gates')).toBeInTheDocument();
+
+    const paramsDetails = screen.getByText('Parameters and references').closest('details')!;
+    await user.click(screen.getByText('Parameters and references'));
+    expect(within(paramsDetails).getByRole('columnheader', { name: 'Key' })).toBeInTheDocument();
+    expect(within(paramsDetails).getAllByRole('columnheader', { name: 'Requirement' })).toHaveLength(2);
+    expect(within(paramsDetails).getAllByText('Required')).toHaveLength(2);
+    expect(within(paramsDetails).getByText('Optional')).toBeInTheDocument();
+    expect(within(paramsDetails).getByText('Connector')).toBeInTheDocument();
+
+    const docDetails = screen.getByText('Portable document').closest('details')!;
+    await user.click(screen.getByText('Portable document'));
+    expect(within(docDetails).getByRole('columnheader', { name: 'Field' })).toBeInTheDocument();
+    expect(within(docDetails).getByText('Triage incident')).toBeInTheDocument();
+    await user.click(within(docDetails).getByRole('button', { name: 'Copy JSON' }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText.mock.calls[0][0]).toContain('"schemaVersion": "rh.blueprint/1.0"');
+
+    const axeConfig = { rules: { 'color-contrast': { enabled: false }, region: { enabled: false } } };
+    expect((await axe.run(view.container, axeConfig)).violations).toEqual([]);
+
+    await user.click(backBtn);
+    await screen.findByRole('heading', { name: 'Blueprints' });
+    expect(screen.getByLabelText('Find a Blueprint')).toBeInTheDocument();
+  });
+
+  test('shows Waiting for independent review callout and disabled Export JSON tooltip when in review without publish/export', async () => {
+    session.scopes = ['blueprints:read', 'blueprints:write'];
+    current.status = 'review';
+    current.availableActions = ['withdraw', 'history'];
+
+    mount(`/blueprints?blueprint=${current.id}&version=2`);
+    await screen.findByText('Waiting for independent review');
+    expect(screen.getByText(/grant/i)).toBeInTheDocument();
+
+    const exportBtn = screen.getByRole('button', { name: 'Export JSON' });
+    expect(exportBtn).toBeDisabled();
+    expect(exportBtn).toHaveAttribute('title', 'Export JSON is available once this version is published');
+  });
+
+  test('does not show review callout when caller can publish or Export JSON for use-only discovery', async () => {
+    session.scopes = ['blueprints:admin'];
+    current.status = 'review';
+    current.availableActions = ['publish', 'reject', 'history'];
+
+    mount(`/blueprints?blueprint=${current.id}&version=2`);
+    await screen.findByRole('button', { name: 'Publish version' });
+    expect(screen.queryByText('Waiting for independent review')).toBeNull();
   });
 });

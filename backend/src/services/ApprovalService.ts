@@ -69,6 +69,9 @@ import {
 } from '../utils/stepUpGrace';
 import { auditService, type AuditActor } from './AuditService';
 import { auditChainFor } from '../utils/auditChain';
+import {
+  QUOTA_CONFIG, recordQuotaRefusal, requestQuotaRefusalDetail, requestQuotaStanding,
+} from './QuotaResolver';
 import { principalService } from './PrincipalService';
 import { authorizationRepository } from './AuthorizationRepository';
 import type { AuthorizationActor } from './AuthorizationService';
@@ -80,6 +83,7 @@ import {
   agentMintService, AgentMintError, validateRequestedScopes, normalizeMintRole,
   type MintedAgentPack,
 } from './AgentMintService';
+import { connectorSelectabilityService } from './ConnectorSelectabilityService';
 import { delegationService, isAppointedMainConnector, type ChainLink } from './DelegationService';
 import { grantService, GrantError, GRANT_RESOURCE_TYPES, type GrantResourceType, type GrantVerb } from './GrantService';
 import {
@@ -87,7 +91,7 @@ import {
 } from '../utils/authorityContainment';
 import { invalidateApprovalsForCredentials } from '../utils/approvalInvalidation';
 import { APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR, ROLE_ACT_ISSUER_ROLES } from '../utils/administratorSession';
-import { notificationEndpointService } from './NotificationEndpointService';
+import { emitDecisionWakeSignal } from '../utils/decisionWakeSignal';
 import { logCaughtWarning } from '../utils/secretSafeLog';
 import { scopesForRole } from '../utils/identityScopes';
 import { resolveActorRole } from '../utils/taskAutomationRole';
@@ -103,7 +107,15 @@ import {
 import type {
   ChangeDeciderRequest, ChangeDeciderViewer, ChangeFields, ChangeFilingInput, ChangePreview, ChangePreviewInput, ChangeRequestService,
 } from './ChangeRequestService';
-import { liveStewardRows } from '../utils/liveStewardCondition';
+import {
+  APPROVAL_KINDS,
+  ADMINISTRATOR_DECIDED_KINDS,
+  approvalSelfScopeCondition,
+  approvalSubtreeCondition,
+  changeOwnerScopeCondition,
+  toolManagerScopeCondition,
+  type ApprovalKind,
+} from '../utils/approvalSelfScope';
 import { ownerFactsOf, ownerFactsSql } from '../utils/ownerFacts';
 
 /** The change-request service, loaded at call time: it imports this module's
@@ -122,10 +134,13 @@ export const APPROVAL_COLLECT_TTL_MS = 24 * 60 * 60 * 1000;       // 24h post-ap
 // filed request is quota-bound per requester, every kind together (agent-mint,
 // grant, credential, authority-edit and change); an owner-plane one-act edit
 // is not a filed request and is not counted (AZ-A13 N14).
-export const APPROVAL_QUOTA_PENDING = Number(process.env.RELAYHALL_APPROVAL_QUOTA_PENDING || 5);
-export const APPROVAL_QUOTA_DAILY = Number(process.env.RELAYHALL_APPROVAL_QUOTA_DAILY || 20);
-// Notification coalescing window per requesting Connector.
-const APPROVAL_NOTICE_COALESCE_MS = 15 * 60 * 1000;
+// F7-QUOTA S2 (design v1.1 section 3.1): these are the DEPLOYMENT DEFAULTS
+// only. Every door asks `requestQuotaStanding` (services/QuotaResolver.ts) for
+// the principal's effective limit: its own override, then its Warrant's
+// agent_quota, then these defaults.
+export const APPROVAL_QUOTA_PENDING = QUOTA_CONFIG.defaults.request_pending as number;
+export const APPROVAL_QUOTA_DAILY = QUOTA_CONFIG.defaults.request_daily as number;
+
 
 // ── AZ-A9 (ratified 2026-10-10, E43): request kinds and their bounds ───────
 
@@ -133,12 +148,7 @@ const APPROVAL_NOTICE_COALESCE_MS = 15 * 60 * 1000;
  * widens this list and the CHECK in its own migration: `authority-edit` is
  * AZ-A13's (migration 148), `change` the universal change request's
  * (migration 158, E325; ChangeRequestService). */
-export const APPROVAL_KINDS = ['agent-mint', 'grant', 'credential', 'authority-edit', 'change'] as const;
-export type ApprovalKind = (typeof APPROVAL_KINDS)[number];
-/** The kinds an administrator session decides and sees in full (clause 6).
- * E43 Q1 extended the administrator arm to EVERY kind decided on /approvals,
- * agent-mint included (D-01); §6.1's deciders for agent-mint stay beside it. */
-export const ADMINISTRATOR_DECIDED_KINDS: readonly ApprovalKind[] = [...APPROVAL_KINDS];
+export { APPROVAL_KINDS, ADMINISTRATOR_DECIDED_KINDS, approvalSelfScopeCondition, changeOwnerScopeCondition, toolManagerScopeCondition, type ApprovalKind };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** E15: "default 14 days, at most 90". */
@@ -372,6 +382,16 @@ export interface ApprovalRecord {
   change?: ChangeFields;
 }
 
+/** The filer's layer facts a chain list row carries (My requests, card aa3f2a58). */
+export interface ChainRequester {
+  requesterKind: string;
+  requesterParentId: string | null;
+  requesterParentHandle: string | null;
+  /** The keyset values at full precision, UTC, for an opaque cursor. */
+  chainRequestedAtText: string;
+  chainPendingExpiresAtText: string;
+}
+
 /**
  * AZ-A13 clause 6h: every authority-edit item names, in words, the kind of
  * object amended and the object, and, once decided, the lifetime chosen; the
@@ -546,21 +566,27 @@ const APPROVAL_SELECT = `
   SELECT a.*, rp.handle AS requester_handle, t.title AS target_task_title,
          gp.handle AS grantee_handle, rt.title AS related_task_title, rt.status AS related_task_status,
          rph.name AS related_phase_name,
-         rpj.id AS related_project_id, rpj.name AS related_project_title
+         rpj.id AS related_project_id, rpj.name AS related_project_title,
+         abr.id AS bulk_run_id, abr.status AS bulk_run_status, abr.total_items AS bulk_run_total_items,
+         abr.applied_count AS bulk_run_applied_count, abr.skipped_count AS bulk_run_skipped_count,
+         abr.failed_count AS bulk_run_failed_count, abr.attempt_count AS bulk_run_attempt_count,
+         abr.started_at AS bulk_run_started_at, abr.finished_at AS bulk_run_finished_at,
+         abr.last_error AS bulk_run_last_error
     FROM approvals a
     JOIN principals rp ON rp.id = a.requester_principal_id
     LEFT JOIN tasks t ON t.id = a.target_task_id
     LEFT JOIN principals gp ON gp.id = a.grantee_principal_id
     LEFT JOIN tasks rt ON rt.id = a.related_task_id
     LEFT JOIN phases rph ON rph.id = a.related_phase_id
-    LEFT JOIN projects rpj ON rpj.id = COALESCE(rt.project_id, rph.project_id)`;
+    LEFT JOIN projects rpj ON rpj.id = COALESCE(rt.project_id, rph.project_id)
+    LEFT JOIN approval_bulk_runs abr ON abr.approval_id = a.id`;
 
 /** The object tables a requested `exact` id resolves against, for the
  * decide-time existence check (clause 12: never a grant on no object).
  * `plugin` has no registry table yet; `surface` is never admissible. */
 const OBJECT_TABLES: Partial<Record<GrantResourceType, string>> = {
   task: 'tasks', phase: 'phases', project: 'projects', report: 'reports', skill: 'skills',
-  personality: 'personalities', service: 'services', blueprint: 'blueprints',
+  personality: 'personalities', service: 'services', blueprint: 'blueprints', tool: 'services',
 };
 
 /** D-02 (E43 Q1): who decided an agent-mint item, for its decision AUDIT row
@@ -600,48 +626,7 @@ async function writeApprovalEvent(
  * Parameters are appended to `params`, and numbered after `offset` existing
  * ones, so the conjunct composes into a larger statement.
  */
-export function approvalSelfScopeCondition(
-  viewer: { principalId: string; isRoot: boolean; isAdministrator?: boolean },
-  params: unknown[],
-  alias = 'a',
-  offset = 0,
-): string | null {
-  if (viewer.isRoot) return null;
-  params.push(viewer.principalId);
-  const viewerParam = `$${offset + params.length}`;
-  const subtree = `${alias}.requester_principal_id IN (
-        WITH RECURSIVE subtree AS (
-          SELECT id FROM principals WHERE id = ${viewerParam}
-          UNION ALL
-          SELECT p.id FROM principals p JOIN subtree s ON p.parent_principal_id = s.id
-        ) SELECT id FROM subtree)`;
-  if (viewer.isAdministrator) {
-    params.push([...ADMINISTRATOR_DECIDED_KINDS]);
-    return `(${subtree} OR ${alias}.kind = ANY($${offset + params.length}::text[]))`;
-  }
-  return `(${subtree} OR ${changeOwnerScopeCondition(alias, viewerParam)})`;
-}
-
-/**
- * THE SCOPED-DECIDER ARM (change-request design section 5.6, B1; card
- * 502fb19e S2), by CONTAINMENT so that no object outside the viewer's scope is
- * disclosed: a `change` item is visible iff it has a child row and EVERY child
- * row's stored owner value (`owner_ids`, the value the evaluator's owner arm
- * reads, derived at filing) overlaps the viewer's own id or a Group in which
- * the viewer holds a LIVE owner or manager row (`liveStewardRows`, the
- * fragment the Group edit tier composes). A child row with `owner_ids = '{}'`
- * hides the item from every scoped viewer; the three scope arrays are display
- * coordinates and are not read here. The same text drives `list`, the
- * route's 404-concealment and the notification history's approval arm.
- */
-export function changeOwnerScopeCondition(alias: string, viewerParam: string): string {
-  const live = liveStewardRows({ group: null, account: `${viewerParam}::uuid`, roles: "ARRAY['owner', 'manager']::text[]" });
-  return `(${alias}.kind = 'change'
-        AND EXISTS (SELECT 1 FROM approval_change_objects scope_object WHERE scope_object.approval_id = ${alias}.id)
-        AND NOT EXISTS (SELECT 1 FROM approval_change_objects scope_object WHERE scope_object.approval_id = ${alias}.id
-          AND NOT (scope_object.owner_ids && (ARRAY[${viewerParam}::uuid] || (SELECT coalesce(array_agg(scope_live.group_id), '{}'::uuid[])
-            FROM (${live}) scope_live)))))`;
-}
+// approvalSelfScopeCondition, changeOwnerScopeCondition and toolManagerScopeCondition live in ../utils/approvalSelfScope.
 
 /** Deep-link path into the Access manager approval queue (T8: the link
  * carries NO authority — it lands on the login wall, then the board's
@@ -732,7 +717,6 @@ export function accessRequestRequesterView(record: ApprovalRecord): Record<strin
  * replaced). */
 export type CreatedGrantState = 'live' | 'expired' | 'revoked' | 'handed-over';
 
-interface CoalesceState { windowStart: number; suppressed: number }
 
 /** The decide act's input. The edit fields after `editedRules` are AZ-A9's
  * (clause 8) and are read for kinds `grant`/`credential` only; an agent-mint
@@ -765,6 +749,10 @@ export interface DecideInput {
    * fingerprint confirmation of a knowledge-source item, {mode, value}. The
    * route has checked it before the step-up; the apply checks it again. */
   fingerprintConfirmation?: unknown;
+  /** Bulk v1.3: mandatory decisionDigest for bulk approvals. */
+  shownDigest?: unknown;
+  /** CC-2: mandatory 11-field SHA-256 digests when approving a Task task.connector_selection. */
+  consentDigests?: unknown;
   /** E325 section 5.1 (kind change): the deciding session, which the ordered
    * predicate reads on the locked row (root, administrator or owner tier). */
   deciderViewer?: ChangeDeciderViewer;
@@ -781,6 +769,7 @@ export interface DecideInput {
    * approved scopes must lie within what it may put on a credential; absent
    * reads as empty, which refuses (fail closed). */
   deciderScopes?: string[];
+  authorizationActor?: AuthorizationActor | null;
   /** W95 round-1 N1: the deciding request's stored session and device key, re-checked against a derived token's row. */
   deciderSession?: { sessionId: string | null; deviceKey: string | null };
   /** D-02 (E43 Q1): for an agent-mint item, who decided — root, the owning
@@ -920,7 +909,6 @@ async function auditRefusal(
 }
 
 export class ApprovalService {
-  private noticeWindows = new Map<string, CoalesceState>();
 
   async get(approvalId: string): Promise<ApprovalRecord> {
     if (!UUID_PATTERN.test(approvalId)) throw err(404, 'APPROVAL_NOT_FOUND', 'No such approval');
@@ -942,6 +930,7 @@ export class ApprovalService {
     viewer: { principalId: string; isRoot: boolean; isAdministrator?: boolean },
     statusFilter?: string,
     kindFilter?: ApprovalKind,
+    opts?: { limit?: number | null },
   ): Promise<ApprovalRecord[]> {
     const params: unknown[] = [];
     const clauses: string[] = [];
@@ -956,7 +945,10 @@ export class ApprovalService {
       clauses.push(`a.kind = $${params.length}`);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const result = await pool.query(`${APPROVAL_SELECT} ${where} ORDER BY a.requested_at DESC LIMIT 500`, params);
+    const limitClause = opts?.limit === null
+      ? ''
+      : ` LIMIT ${Math.max(1, Math.min(Number(opts?.limit ?? 500), 10000))}`;
+    const result = await pool.query(`${APPROVAL_SELECT} ${where} ORDER BY a.requested_at DESC${limitClause}`, params);
     return result.rows.map(mapApproval);
   }
 
@@ -986,6 +978,7 @@ export class ApprovalService {
     requestedScopes: unknown;
     requestedRole?: unknown;
     requestedRules?: unknown;
+    authorizationActor?: AuthorizationActor | null;
   }, actor: AuditActor): Promise<ApprovalRecord> {
     const requester = await principalService.getPrincipalById(input.requesterPrincipalId);
     if (!requester) throw err(404, 'REQUESTER_NOT_FOUND', 'requester resolves to no principal');
@@ -1009,7 +1002,8 @@ export class ApprovalService {
       throw err(422, 'INVALID_MINT_REQUEST', 'targetTaskId must be a full UUID');
     }
     const scopes = validateRequestedScopes(input.requestedScopes);
-    const requestedRole = normalizeMintRole(input.requestedRole, scopes);
+    normalizeMintRole(input.requestedRole, scopes);
+    const requestedRole = input.requestedRole !== undefined && input.requestedRole !== null ? normalizeMintRole(input.requestedRole, scopes) : null;
     const rules = input.requestedRules === undefined || input.requestedRules === null
       ? []
       : validateRules(input.requestedRules);
@@ -1019,7 +1013,18 @@ export class ApprovalService {
     // these refusals audit durably with the requester chain.
     try {
       await agentMintService.assertRequesterLive(input.requesterPrincipalId, input.requestingCredentialId);
-      await agentMintService.assertTaskMintable(pool, input.targetTaskId);
+      // 7d42837f: conceal unreadable target Tasks identically to absent UUIDs
+      // BEFORE assertTaskMintable inspects task status or role-warrant state.
+      if (input.authorizationActor) {
+        const canonicalTargetId = String(input.targetTaskId).toLowerCase();
+        const authorizedTargets = await authorizationRepository.authorizedIds(
+          input.authorizationActor, 'task', [canonicalTargetId], 'read',
+        );
+        if (![...authorizedTargets].some((id) => id.toLowerCase() === canonicalTargetId)) {
+          throw err(404, 'TASK_NOT_FOUND', 'target task resolves to no row');
+        }
+      }
+      await agentMintService.assertTaskMintable(pool, input.targetTaskId, { role: requestedRole, actor: input.authorizationActor ?? null });
       // T2 at FILING (card 785e1eed P1-C; census 82804ddf gap 3). Decide,
       // collect, the session mint and the warrant mint all ran the mint-time
       // ⊆ check and filing did not, so a request no approver could ever
@@ -1041,28 +1046,23 @@ export class ApprovalService {
       throw e;
     }
 
-    // T21: per-Connector quota, refused loudly and audited.
-    const quota = await pool.query(
-      `SELECT
-         COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
-         COUNT(*) FILTER (WHERE requested_at > NOW() - INTERVAL '24 hours')::int AS daily
-       FROM approvals WHERE requester_principal_id = $1
-         AND NOT (kind = 'authority-edit' AND COALESCE(session_evidence->>'door', '') = 'one-act')`,
-      [input.requesterPrincipalId],
-    );
-    const { pending, daily } = quota.rows[0];
-    if (Number(pending) >= APPROVAL_QUOTA_PENDING || Number(daily) >= APPROVAL_QUOTA_DAILY) {
+    // T21: per-requester quota, refused loudly and audited. F7-QUOTA S2: the
+    // limits are the requester's effective ones (QuotaResolver).
+    const standing = await requestQuotaStanding(input.requesterPrincipalId, pool);
+    if (standing.exceeded) {
+      const detail = requestQuotaRefusalDetail(standing);
+      recordQuotaRefusal(standing.exceeded, 'MINT_QUOTA_EXCEEDED');
       await auditService.record({
         action: 'approval.request', actor, outcome: 'denied',
         resourceType: 'principal', resourceId: input.requesterPrincipalId,
         metadata: {
-          refusal: 'MINT_QUOTA_EXCEEDED', pending: Number(pending), daily: Number(daily),
-          quotaPending: APPROVAL_QUOTA_PENDING, quotaDaily: APPROVAL_QUOTA_DAILY,
+          refusal: 'MINT_QUOTA_EXCEEDED', ...detail,
           chain: await auditChainFor(pool, input.requesterPrincipalId),
         },
       }).catch(() => undefined);
-      throw err(429, 'MINT_QUOTA_EXCEEDED',
-        `mint-request quota exceeded (AZ-21a: ${APPROVAL_QUOTA_PENDING} pending / ${APPROVAL_QUOTA_DAILY} per day) — excess refuses loudly (T21)`);
+      throw new ApprovalError(429, 'MINT_QUOTA_EXCEEDED',
+        `mint-request quota exceeded (AZ-21a: ${String(detail.quotaPending)} pending / ${String(detail.quotaDaily)} per day) — excess refuses loudly (T21)`,
+        { rule: 'one quota across kinds, per requester (T21)', subject: 'requester', clause: 'AZ-21a', ...detail });
     }
 
     const client = await pool.connect();
@@ -1106,38 +1106,18 @@ export class ApprovalService {
     }
   }
 
-  /** T21 coalescing: at most one endpoint alert per Connector per window;
-   * suppressed requests ride the next alert as a count. Fire-and-forget —
-   * the Access manager queue is the authoritative surface. */
+  /**
+   * E1058 / E1085: outbound webhooks NEVER receive any approval event.
+   * Instead, filing an approval wakes the in-process ConnectorWakeService
+   * scanner to derive kind:"decision" frames from NotificationActionsService.listForOwner.
+   */
   dispatchApprovalNotice(
-    approvalId: string, requesterPrincipalId: string, requesterHandle: string,
-    // AZ-A9 clause 14: the notice names the kind it asks about. The default
-    // keeps the agent-mint text exactly as it was; the deep link is the same
-    // for every kind and carries no authority (T8).
-    kind: ApprovalKind = 'agent-mint',
-    // AZ-A13 clause 6h: an edit request's notice names, in words, the kind of
-    // object amended and the object.
-    subject: string | null = null,
+    _approvalId: string, _requesterPrincipalId: string, _requesterHandle: string,
+    _kind: ApprovalKind = 'agent-mint',
+    _subject: string | null = null,
   ): void {
-    const now = Date.now();
-    const state = this.noticeWindows.get(requesterPrincipalId);
-    if (state && now - state.windowStart < APPROVAL_NOTICE_COALESCE_MS) {
-      state.suppressed += 1;
-      return;
-    }
-    const suppressed = state?.suppressed ?? 0;
-    this.noticeWindows.set(requesterPrincipalId, { windowStart: now, suppressed: 0 });
-    notificationEndpointService
-      .dispatchException({
-        name: 'approval.requested',
-        objectType: 'approval',
-        objectId: approvalId,
-        reason: suppressed > 0
-          ? `${kind} approval requested by ${requesterHandle}${subject ? ` (${subject})` : ''} (+${suppressed} coalesced); decide on the board: ${approvalDeepLinkPath(approvalId)}`
-          : `${kind} approval requested by ${requesterHandle}${subject ? ` (${subject})` : ''}; decide on the board: ${approvalDeepLinkPath(approvalId)}`,
-        occurredAt: new Date().toISOString(),
-      })
-      .catch((e) => logCaughtWarning('[ApprovalService] approval notice dispatch failed:', e));
+    // E1085 / E1058: outbound webhooks NEVER receive any approval event.
+    emitDecisionWakeSignal();
   }
 
   /**
@@ -1227,7 +1207,7 @@ export class ApprovalService {
       // BOUND credential live and un-graced, task mintable, authority ⊆
       // the requester's CURRENT effective set. Refuse loudly; stay pending.
       await agentMintService.assertRequesterLive(String(row.requester_principal_id), row.requesting_credential_id ? String(row.requesting_credential_id) : null);
-      await agentMintService.assertTaskMintable(client, String(row.target_task_id));
+      await agentMintService.assertTaskMintable(client, String(row.target_task_id), { role: normalizeMintRole(row.requested_role, approvedScopes), actor: decidedInput.authorizationActor ?? null });
       const credential = await client.query('SELECT scopes, narrowed_scopes, metadata FROM principal_credentials WHERE id = $1', [row.requesting_credential_id]);
       // Review 1897c959 B2 (§6.1/T27): the decision compares against the
       // requester's CURRENT effective set — the production chain evaluator
@@ -1261,6 +1241,7 @@ export class ApprovalService {
         },
       }, client);
       await client.query('COMMIT');
+      emitDecisionWakeSignal();
       return this.get(String(row.id));
     } catch (e) {
       await client.query('ROLLBACK').catch(() => undefined);
@@ -1284,6 +1265,7 @@ export class ApprovalService {
     presentingCredentialId: string;
     presentingPrincipalId: string;
     presentingEffectiveScopes: string[];
+    authorizationActor?: AuthorizationActor | null;
   }, actor: AuditActor): Promise<MintedAgentPack> {
     const client = await pool.connect();
     try {
@@ -1341,8 +1323,9 @@ export class ApprovalService {
         // The COMPLETE mint validation, NOW (§6.1): requester live and
         // un-graced, current authority, task mintable, writer slot free.
         await agentMintService.assertRequesterLive(String(row.requester_principal_id), String(row.requesting_credential_id));
-        await agentMintService.assertTaskMintable(client, String(row.target_task_id));
-        await agentMintService.assertWriterSlotFree(client, String(row.target_task_id), mintScopes, row.requested_role);
+        const mintRole = normalizeMintRole(row.requested_role, mintScopes);
+        await agentMintService.assertTaskMintable(client, String(row.target_task_id), { role: mintRole, actor: input.authorizationActor ?? null });
+        await agentMintService.assertWriterSlotFree(client, String(row.target_task_id), mintScopes, row.requested_role ?? null);
         agentMintService.assertScopesWithinEffective(input.presentingEffectiveScopes, mintScopes);
         await agentMintService.assertObjectAuthorityCovers(String(row.requester_principal_id), approvedRules, client);
       } catch (validation) {
@@ -1359,7 +1342,7 @@ export class ApprovalService {
       const pack = await agentMintService.executeMint(client, {
         targetTaskId: String(row.target_task_id),
         authority: { scopes: mintScopes, rules: approvedRules },
-        role: row.requested_role,
+        role: row.requested_role ?? null,
         parentPrincipalId: input.presentingPrincipalId,
         mintedUnderWarrantId: null,
         label: null,
@@ -1426,6 +1409,7 @@ export class ApprovalService {
     }
     const scopes = validateRequestedScopes(input.requestedScopes);
     const requestedRole = normalizeMintRole(input.requestedRole, scopes);
+    const explicitRequestedRole = input.requestedRole !== undefined && input.requestedRole !== null ? requestedRole : null;
     const rules = input.requestedRules === undefined || input.requestedRules === null
       ? []
       : validateRules(input.requestedRules);
@@ -1465,8 +1449,8 @@ export class ApprovalService {
         // is one answer with one meaning wherever it is raised.
         throw err(404, 'TASK_NOT_FOUND', 'target task resolves to no row');
       }
-      await agentMintService.assertTaskMintable(client, input.targetTaskId);
-      await agentMintService.assertWriterSlotFree(client, input.targetTaskId, scopes, requestedRole);
+      await agentMintService.assertTaskMintable(client, input.targetTaskId, { role: normalizeMintRole(explicitRequestedRole, scopes), actor: input.authorizationActor });
+      await agentMintService.assertWriterSlotFree(client, input.targetTaskId, scopes, explicitRequestedRole);
       // §5.2 rule 1: base = the Account's OWN effective authority; step-up
       // authorized the ACT and never widened the ceiling.
       agentMintService.assertScopesWithinEffective(input.sessionScopes, scopes);
@@ -1491,7 +1475,7 @@ export class ApprovalService {
       const pack = await agentMintService.executeMint(client, {
         targetTaskId: input.targetTaskId,
         authority: { scopes, rules },
-        role: requestedRole,
+        role: explicitRequestedRole,
         // §6.1a: the Account is the parent — the only legal producer of
         // the Account→Agent chain shape.
         parentPrincipalId: input.accountPrincipalId,
@@ -1984,6 +1968,84 @@ export class ApprovalService {
     return record;
   }
 
+  /**
+   * THE CHAIN LIST (My requests design v0.2 sections 2 and 3; card aa3f2a58):
+   * the approvals filed by `chainRootId` or any principal under it (its
+   * Connectors and their Agents), read live through `approvalSubtreeCondition`
+   * and NOTHING else: no administrator, root, scoped-decider or Tool-manager arm.
+   * Every filter narrows that set; none widens it. `order` 'requested' is newest
+   * first (requested_at DESC, id DESC); 'lapses' is the nearest lapse first
+   * (pending_expires_at ASC, id ASC). `after` is the keyset of the last row of
+   * the previous page in the same order.
+   */
+  async listChain(chainRootId: string, query: {
+    status: 'open' | 'all' | ApprovalRecord['status'];
+    kind?: ApprovalKind;
+    targetType?: string;
+    filedBy?: 'me' | 'connectors' | 'agents' | { principalId: string };
+    order: 'requested' | 'lapses';
+    after?: { at: string; id: string } | null;
+    limit: number;
+  }): Promise<Array<ApprovalRecord & ChainRequester>> {
+    if (!UUID_PATTERN.test(chainRootId ?? '')) return [];
+    const params: unknown[] = [chainRootId];
+    const clauses = [approvalSubtreeCondition('a', '$1')];
+    if (query.status === 'open') {
+      clauses.push(`(a.status = 'pending' OR (a.status = 'approved' AND a.collect_expires_at IS NOT NULL AND a.collected_at IS NULL))`);
+    } else if (query.status !== 'all') {
+      params.push(query.status);
+      clauses.push(`a.status = $${params.length}`);
+    }
+    if (query.kind) {
+      params.push(query.kind);
+      clauses.push(`COALESCE(a.kind, 'agent-mint') = $${params.length}`);
+    }
+    if (query.targetType) {
+      params.push(query.targetType);
+      clauses.push(`a.kind = 'change' AND a.target_type = $${params.length}`);
+    }
+    if (query.filedBy === 'me') {
+      clauses.push('a.requester_principal_id = $1');
+    } else if (query.filedBy === 'connectors') {
+      clauses.push(`a.requester_principal_id <> $1 AND rp.kind = 'service'`);
+    } else if (query.filedBy === 'agents') {
+      clauses.push(`a.requester_principal_id <> $1 AND rp.kind = 'agent'`);
+    } else if (query.filedBy && typeof query.filedBy === 'object') {
+      params.push(query.filedBy.principalId);
+      clauses.push(`a.requester_principal_id = $${params.length}::uuid`);
+    }
+    const lapses = query.order === 'lapses';
+    if (query.after) {
+      params.push(query.after.at, query.after.id);
+      const at = `$${params.length - 1}::timestamptz`;
+      const id = `$${params.length}::uuid`;
+      clauses.push(lapses
+        ? `(a.pending_expires_at, a.id) > (${at}, ${id})`
+        : `(a.requested_at, a.id) < (${at}, ${id})`);
+    }
+    params.push(Math.max(1, Math.min(Math.trunc(query.limit), 201)));
+    const inner = lapses ? 'a.pending_expires_at ASC, a.id ASC' : 'a.requested_at DESC, a.id DESC';
+    const outer = lapses ? 'listed.pending_expires_at ASC, listed.id ASC' : 'listed.requested_at DESC, listed.id DESC';
+    const listed = await pool.query(
+      `SELECT listed.*, rk.kind AS chain_requester_kind, parent.id::text AS chain_parent_id, parent.handle AS chain_parent_handle,
+              to_char(listed.requested_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS chain_requested_at_text,
+              to_char(listed.pending_expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS chain_pending_expires_at_text
+         FROM (${APPROVAL_SELECT} WHERE ${clauses.join(' AND ')} ORDER BY ${inner} LIMIT $${params.length}) listed
+         JOIN principals rk ON rk.id = listed.requester_principal_id
+         LEFT JOIN principals parent ON parent.id = rk.parent_principal_id
+        ORDER BY ${outer}`,
+      params,
+    );
+    return listed.rows.map((row) => ({
+      ...mapApproval(row),
+      requesterKind: String(row.chain_requester_kind ?? 'human'),
+      requesterParentId: row.chain_parent_id ? String(row.chain_parent_id) : null,
+      requesterParentHandle: row.chain_parent_handle ? String(row.chain_parent_handle) : null,
+      chainRequestedAtText: String(row.chain_requested_at_text),
+      chainPendingExpiresAtText: String(row.chain_pending_expires_at_text),
+    }));
+  }
+
   /** The requester-plane list of the caller's OWN requests: every kind but
    * agent-mint by default; with kindFilter `agent-mint`, its own mint
    * requests (change-request design section 9.1: `status` lists every kind). */
@@ -2006,16 +2068,42 @@ export class ApprovalService {
     return result.rows.map(mapApproval);
   }
 
-  /** WITHDRAW (clause 9): the requester lapses its own pending request,
+  /** WITHDRAW (clause 9): the requester (or Task/Project owner/admin for
+   * task.connector_selection per §3(c) item 5) lapses a pending request with
    * reason WITHDRAWN. Foreign and agent-mint items are 404-concealed. */
-  async withdrawAccessRequest(input: { approvalId: string; requesterPrincipalId: string }, actor: AuditActor): Promise<ApprovalRecord> {
+  async withdrawAccessRequest(
+    input: { approvalId: string; requesterPrincipalId: string; viewerActor?: AuthorizationActor | null },
+    actor: AuditActor,
+  ): Promise<ApprovalRecord> {
     if (!UUID_PATTERN.test(input.approvalId ?? '')) throw err(404, 'APPROVAL_NOT_FOUND', 'No such approval');
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
       const locked = await client.query(`SELECT * FROM approvals WHERE id = $1 FOR UPDATE`, [input.approvalId]);
       const row = locked.rows[0];
-      if (!row || !row.kind || row.kind === 'agent-mint' || String(row.requester_principal_id) !== input.requesterPrincipalId) {
+      let canWithdraw = Boolean(row && row.kind && row.kind !== 'agent-mint' && String(row.requester_principal_id) === input.requesterPrincipalId);
+      if (!canWithdraw && row?.target_type === 'task.connector_selection' && input.viewerActor) {
+        const spec = parseJson<Record<string, any>>(row.change_spec, {});
+        const targetType = String(spec?.requested?.targetType ?? '');
+        const targetId = String(spec?.requested?.targetId ?? '');
+        if ((targetType === 'task' || targetType === 'project' || targetType === 'phase') && UUID_PATTERN.test(targetId)) {
+          const authObjType = targetType;
+          const allowed = await authorizationRepository.authorizedIds(input.viewerActor, authObjType, [targetId], 'admin', client);
+          if (allowed.has(targetId) || allowed.has(targetId.toLowerCase())) {
+            canWithdraw = true;
+          } else if (targetType === 'task') {
+            const tRow = (await client.query(
+              `SELECT t.owner_principal_id::text AS o1, t.account_owner_principal_id::text AS o2, p.owner_principal_id::text AS o3
+                 FROM tasks t LEFT JOIN projects p ON p.id = t.project_id WHERE t.id = $1::uuid`,
+              [targetId],
+            )).rows[0];
+            if ([tRow?.o1, tRow?.o2, tRow?.o3].some((v) => v && String(v).toLowerCase() === input.requesterPrincipalId.toLowerCase())) {
+              canWithdraw = true;
+            }
+          }
+        }
+      }
+      if (!row || !row.kind || row.kind === 'agent-mint' || !canWithdraw) {
         throw err(404, 'APPROVAL_NOT_FOUND', 'No such approval');
       }
       if (row.status !== 'pending') {
@@ -2024,6 +2112,7 @@ export class ApprovalService {
       }
       await this.lapse(client, String(row.id), 'WITHDRAWN', actor, String(row.kind));
       await client.query('COMMIT');
+      emitDecisionWakeSignal();
       return this.get(String(row.id));
     } catch (e) {
       await client.query('ROLLBACK').catch(() => undefined);
@@ -2042,8 +2131,14 @@ export class ApprovalService {
    * event), each created grant row's state, and the issued credential's own
    * lifecycle. Never the decider's identity or step-up, never a secret column.
    */
-  async requesterView(record: ApprovalRecord): Promise<Record<string, unknown>> {
-    const view = accessRequestRequesterView(record);
+  async requesterView(record: ApprovalRecord, viewerActor?: AuthorizationActor): Promise<Record<string, unknown>> {
+    let targetRecord = record;
+    if (viewerActor && record.kind === 'change' && record.change?.bulkMode) {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { bulkChangeRequestService } = require('./BulkChangeRequestService') as typeof import('./BulkChangeRequestService');
+      targetRecord = await bulkChangeRequestService.redactApprovalRecord(viewerActor, record);
+    }
+    const view = accessRequestRequesterView(targetRecord);
     const fields = record.accessRequest;
     if (!fields) return view;
     const revokedEvents = await pool.query(
@@ -2589,14 +2684,7 @@ export class ApprovalService {
         .catch((e) => (e instanceof ApprovalError
           ? { ok: false, code: e.code, message: e.message, ...(e.refusal ?? {}) }
           : Promise.reject(e)));
-    const quota = await pool.query(
-      `SELECT
-         COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
-         COUNT(*) FILTER (WHERE requested_at > NOW() - INTERVAL '24 hours')::int AS daily
-       FROM approvals WHERE requester_principal_id = $1
-         AND NOT (kind = 'authority-edit' AND COALESCE(session_evidence->>'door', '') = 'one-act')`,
-      [record.requesterPrincipalId],
-    );
+    const quota = await requestQuotaStanding(record.requesterPrincipalId, pool);
 
     return {
       kind: record.kind,
@@ -2635,8 +2723,9 @@ export class ApprovalService {
       ...(credentialBlock ? { credential: credentialBlock.view } : {}),
       ...(editBlock ? { authorityEdit: editBlock.view } : {}),
       quota: {
-        pending: Number(quota.rows[0].pending), daily: Number(quota.rows[0].daily),
-        quotaPending: APPROVAL_QUOTA_PENDING, quotaDaily: APPROVAL_QUOTA_DAILY,
+        pending: quota.pending, daily: quota.daily,
+        quotaPending: quota.limits.request_pending.limit, quotaDaily: quota.limits.request_daily.limit,
+        sourcePending: quota.limits.request_pending.source, sourceDaily: quota.limits.request_daily.source,
       },
       pendingTtl: {
         pendingExpiresAt: record.pendingExpiresAt,
@@ -2852,6 +2941,8 @@ export class ApprovalService {
         viewer: input.deciderViewer ?? { principalId: input.deciderPrincipalId, isRoot: false, administratorOk: false },
         deciderScopes: input.deciderScopes, stepUp: input.stepUp, editedChange: input.editedChange, denialReason: input.denialReason,
         deciderRequest: input.deciderRequest, lifetime: input.lifetime, fingerprintConfirmation: input.fingerprintConfirmation,
+        shownDigest: input.shownDigest,
+        consentDigests: input.consentDigests,
       }, actor);
       await client.query('COMMIT');
       // Card 9ce0b0b0 (S4): a decision that changed a principal publishes it to
@@ -2901,6 +2992,7 @@ export class ApprovalService {
         metadata: { ...metadata, chain: await auditChainFor(client, requesterId) },
       }, client);
       await client.query('COMMIT');
+      emitDecisionWakeSignal();
       return this.get(approvalId);
     }
 
@@ -2963,6 +3055,7 @@ export class ApprovalService {
       metadata: { ...metadata, chain: await auditChainFor(client, requesterId) },
     }, client);
     await client.query('COMMIT');
+      emitDecisionWakeSignal();
     return this.get(approvalId);
   }
 
@@ -3004,6 +3097,7 @@ export class ApprovalService {
         metadata: { ...metadata, chain: await auditChainFor(client, requesterId) },
       }, client);
       await client.query('COMMIT');
+      emitDecisionWakeSignal();
       return this.get(approvalId);
     }
     if (row.requesting_credential_id) {
@@ -3045,6 +3139,7 @@ export class ApprovalService {
       metadata: { ...ledger, chain: await auditChainFor(client, requesterId) },
     }, client);
     await client.query('COMMIT');
+      emitDecisionWakeSignal();
     return this.get(approvalId);
   }
 
@@ -3095,6 +3190,7 @@ export class ApprovalService {
       metadata: { ...metadata, chain: await auditChainFor(client, requesterId) },
     }, client);
     await client.query('COMMIT');
+      emitDecisionWakeSignal();
     return this.get(approvalId);
   }
 
@@ -3588,21 +3684,15 @@ export class ApprovalService {
   /** clause 11: ONE queue and ONE quota across kinds — the per-requester
    * count the mint request uses (5 pending, 20 per day), counting every kind. */
   private async assertRequestQuota(requesterId: string, kind: string): Promise<void> {
-    const quota = await pool.query(
-      `SELECT
-         COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
-         COUNT(*) FILTER (WHERE requested_at > NOW() - INTERVAL '24 hours')::int AS daily
-       FROM approvals WHERE requester_principal_id = $1
-         AND NOT (kind = 'authority-edit' AND COALESCE(session_evidence->>'door', '') = 'one-act')`,
-      [requesterId],
-    );
-    const pending = Number(quota.rows[0].pending);
-    const daily = Number(quota.rows[0].daily);
-    if (pending >= APPROVAL_QUOTA_PENDING || daily >= APPROVAL_QUOTA_DAILY) {
+    // F7-QUOTA S2: the one count and the requester's effective limits (QuotaResolver).
+    const standing = await requestQuotaStanding(requesterId, pool);
+    if (standing.exceeded) {
+      const detail = requestQuotaRefusalDetail(standing);
+      recordQuotaRefusal(standing.exceeded, 'REQUEST_QUOTA_EXCEEDED');
       throw refuse(429, 'REQUEST_QUOTA_EXCEEDED',
-        `request quota exceeded (${APPROVAL_QUOTA_PENDING} pending / ${APPROVAL_QUOTA_DAILY} per day, shared by every kind) — excess refuses loudly`,
-        'requester', 11, 'one quota across kinds: 5 pending, 20 per day',
-        { kind, pending, daily, quotaPending: APPROVAL_QUOTA_PENDING, quotaDaily: APPROVAL_QUOTA_DAILY });
+        `request quota exceeded (${String(detail.quotaPending)} pending / ${String(detail.quotaDaily)} per day, shared by every kind) — excess refuses loudly`,
+        'requester', 11, 'one quota across kinds: 5 pending, 20 per day by default; an override or a Warrant sets another',
+        { kind, ...detail });
     }
   }
 
@@ -3695,7 +3785,8 @@ export class ApprovalService {
     for (const rule of rules) {
       const table = OBJECT_TABLES[rule.resourceType];
       if (rule.selectorForm !== 'exact' || !table) continue;
-      const found = await client.query(`SELECT id::text AS id FROM ${table} WHERE id = ANY($1::uuid[])`, [rule.selectorIds]);
+      const kindClause = rule.resourceType === 'tool' ? " AND kind = 'connector'" : '';
+      const found = await client.query(`SELECT id::text AS id FROM ${table} WHERE id = ANY($1::uuid[])${kindClause}`, [rule.selectorIds]);
       const have = new Set(found.rows.map((row) => String(row.id)));
       const missing = rule.selectorIds.filter((id) => !have.has(id.toLowerCase()));
       if (missing.length > 0) {
@@ -3716,12 +3807,17 @@ export class ApprovalService {
     kind: string = 'agent-mint',
   ): Promise<void> {
     const metadata = kind === 'agent-mint' ? { reason } : { reason, kind };
-    await queryable.query(
+    const lapsedRow = await queryable.query(
       `UPDATE approvals SET status = 'lapsed', lapse_reason = $2, updated_at = NOW()
-        WHERE id = $1 AND status IN ('pending', 'approved')`,
+        WHERE id = $1 AND status IN ('pending', 'approved')
+        RETURNING id::text AS id, target_type, target_id, requester_principal_id::text AS requester_principal_id, change_spec`,
       [approvalId, reason],
     );
     await writeApprovalEvent(queryable, { approvalId, action: 'approval.lapsed', actor, metadata });
+    const row = lapsedRow.rows[0];
+    if (reason === 'PENDING_EXPIRED' && row?.target_type === 'task.connector_selection') {
+      await connectorSelectabilityService.onSelectionProposalExpired(queryable as any, row, actor);
+    }
     await auditService.record({
       action: 'approval.lapse', actor, resourceType: 'approval', resourceId: approvalId,
       metadata,
@@ -3751,6 +3847,7 @@ export class ApprovalService {
     // AZ-31c: a bound credential that died OUTSIDE the hooked paths (natural
     // expiry above all) still invalidates its outstanding approvals — the
     // sweep persists the flip; decide/collect refuse live regardless.
+    if (due.rows.length > 0) emitDecisionWakeSignal();
     const deadBound = await pool.query(
       `SELECT DISTINCT a.requesting_credential_id AS id
          FROM approvals a JOIN principal_credentials c ON c.id = a.requesting_credential_id

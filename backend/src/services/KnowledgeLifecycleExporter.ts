@@ -11,22 +11,15 @@ import { auditService } from './AuditService';
 import { liveStewardCondition } from '../utils/liveStewardCondition';
 import { isObjectRoleSharingEnabled } from '../utils/objectRoleCondition';
 import { ROLE_ACT_ISSUER_ROLES } from '../utils/administratorSession';
+import { lifecycleSelectionFor, recordLifecycleSelection, type LifecycleConsent, type LifecycleExportConfig, type LifecycleGrant, type LifecycleSelection } from './KnowledgeLifecycleSelection';
 import {
   EXPORTED, LIFECYCLE_REPOSITORY_BYTE_BUDGET, OMITTED, REPOSITORY_EXPORT_AUDIT_ACTION, buildRepositorySection, commitRepositoryStatuses,
   readRepositoryExportRows, type RepositoryExportRows, type RepositorySection,
 } from './KnowledgeRepositoryExport';
 
-type Grant = { subject_type: 'user'|'group'; subject_id: string; operation: 'read'|'write'; consent_ref: string };
-type Consent = { owner_id: string; reader_id: string; consent_ref: string };
-export interface LifecycleExportConfig {
-  accountSelection?: 'explicit'|'all-human'; projectSelection?: 'explicit'|'all-projects';
-  enabled: boolean; sourceId: string; sourceConfigVersion: string;
-  expectedServiceRevision?: string;
-  acceptedServiceStates?: string[];
-  issuer: string; actorRef: string; accountIds: string[]; projectIds: string[];
-  projectGrants: { projectId: string; grants: Grant[] }[]; personalConsents: Consent[];
-  keyRef: string; kid: string; outputPath: string; generationPath: string;
-}
+type Grant = LifecycleGrant;
+type Consent = LifecycleConsent;
+export type { LifecycleExportConfig };
 export interface LifecycleRows {
   source: {
     id:string; slug:string; status:string; retired_at:unknown; descriptor_retired_at?:unknown;
@@ -1037,30 +1030,7 @@ export function lifecycleImportReadBack(fromConfig: LifecyclePayload, fromTables
  * exporter would carry. A process that exports nothing has no record, and a
  * knowledge change is then refused: nothing it could approve would be exported.
  */
-export interface LifecycleSelection {
-  sourceId: string;
-  accountSelection: 'explicit' | 'all-human';
-  projectSelection: 'explicit' | 'all-projects';
-  accountIds: ReadonlySet<string>;
-  projectIds: ReadonlySet<string>;
-  recordedAt: string;
-}
-const selections = new Map<string, LifecycleSelection>();
-export function recordLifecycleSelection(c: LifecycleExportConfig, at: Date = new Date()): LifecycleSelection {
-  const selection: LifecycleSelection = {
-    sourceId: c.sourceId,
-    accountSelection: c.accountSelection ?? 'explicit',
-    projectSelection: c.projectSelection ?? 'explicit',
-    accountIds: new Set(c.accountIds.map((id) => id.toLowerCase())),
-    projectIds: new Set(c.projectIds.map((id) => id.toLowerCase())),
-    recordedAt: at.toISOString(),
-  };
-  selections.set(c.sourceId.toLowerCase(), selection);
-  return selection;
-}
-export function lifecycleSelectionFor(sourceId: string): LifecycleSelection | null {
-  return selections.get(String(sourceId).toLowerCase()) ?? null;
-}
+export { lifecycleSelectionFor, recordLifecycleSelection, type LifecycleSelection };
 
 /**
  * Card 4ab89a3c (PIN S1, owner ruling E901): in-process pin status recorded per

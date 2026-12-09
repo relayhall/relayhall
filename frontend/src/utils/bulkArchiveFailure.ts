@@ -31,8 +31,9 @@ export function bulkArchiveOutcome(id: string, result: { archived?: unknown; cod
   return { id, archived, confirmed: typeof result.archived === 'boolean', code: archived ? (result.code === 'ALREADY_ARCHIVED' ? 'ALREADY_ARCHIVED' : 'ARCHIVED') : bulkArchiveReason(result.code).code,
     references: [...new Set([result.errorId, ...extraReferences].map(bulkArchiveReference).filter((ref): ref is string => ref !== null))] };
 }
-export function copyBulkArchiveOutcomes(outcomes: BulkArchiveOutcome[]): string {
-  return outcomes.map(row => `${row.id}\t${bulkArchiveOutcomeLabel(row)}\t${row.code}\t${row.references.join(', ')}`).join('\n');
+/** One tab-separated line per Task; the title leads when the page knew it (card 861605b5). */
+export function copyBulkArchiveOutcomes(outcomes: BulkArchiveOutcome[], titles: Record<string, string> = {}): string {
+  return outcomes.map(row => `${titles[row.id] ? `${titles[row.id]}\t` : ''}${row.id}\t${bulkArchiveOutcomeLabel(row)}\t${row.code}\t${row.references.join(', ')}`).join('\n');
 }
 /** Card 2bc7b303 (E960 item 3): one retry token per batch; the board keeps the
  * per-Task answer under it, so a same-key retry archives only what is left. */
@@ -42,11 +43,18 @@ export function bulkArchiveRetryKey(): string {
     : `dashboard-bulk-archive-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 const RETRYABLE = new Set(['ERROR', 'ASSIGNMENT_REFERENCE_BUSY', 'TASK_REVIEW_EVIDENCE_BUSY']);
-/** A batch answer worth one same-key retry: a Task failed for a passing reason. */
-export function bulkArchiveShouldRetry(data: unknown): boolean {
+function hasRetryableBulkFailure(data: unknown, doneKey: 'archived' | 'restored'): boolean {
   const results = data && typeof data === 'object' ? (data as { results?: unknown }).results : undefined;
   return Array.isArray(results) && results.some(row => row !== null && typeof row === 'object'
-    && (row as { archived?: unknown }).archived !== true && RETRYABLE.has(String((row as { code?: unknown }).code)));
+    && (row as Record<string, unknown>)[doneKey] !== true && RETRYABLE.has(String((row as { code?: unknown }).code)));
+}
+/** A batch answer worth one same-key retry: a Task failed for a passing reason. */
+export function bulkArchiveShouldRetry(data: unknown): boolean {
+  return hasRetryableBulkFailure(data, 'archived');
+}
+/** A bulk-unarchive answer worth one same-key retry: a Task failed for a passing reason. */
+export function bulkUnarchiveShouldRetry(data: unknown): boolean {
+  return hasRetryableBulkFailure(data, 'restored');
 }
 /** The expected-vs-actual read-back of one batch answer, as display lines (E537). */
 export function bulkArchiveDriftLines(data: unknown): string[] {

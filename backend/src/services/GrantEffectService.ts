@@ -47,6 +47,7 @@
 // predicate), and anything the engine throws on.
 import crypto from 'crypto';
 import { authorizationRepository } from './AuthorizationRepository';
+import { KNOWLEDGE_BOARD_SOURCE_SLUG } from './KnowledgeSourcePolicy';
 import {
   ADMINISTRATOR_ROLES, AUTHORIZATION_ACTIONS, grantAllows,
   type AuthorizationAction, type AuthorizationActor, type DelegationActorLink,
@@ -60,7 +61,7 @@ export type Queryable = { query: (text: string, params?: any[]) => Promise<{ row
 
 /** The resource types the engine renders (`AuthorizationRepository.sqlResource`). */
 export const GRANT_EFFECT_EVALUABLE_TYPES: ReadonlySet<string> = new Set<GrantResourceType>([
-  'task', 'phase', 'project', 'report', 'skill', 'personality', 'service', 'blueprint',
+  'task', 'phase', 'project', 'report', 'skill', 'personality', 'service', 'blueprint', 'tool',
 ]);
 
 /** The grant tuple the questions are asked about. */
@@ -82,6 +83,7 @@ export interface GrantQuestions {
   probes: Probe[];
   actions: AuthorizationAction[];
   targets: Target[];
+  knowledgeSourceIds?: string[];
   /**
    * The DELEGATION question: is the grant's own selector contained in the
    * grantee's grant-and-profile inventory? Three non-escalation checks read
@@ -209,7 +211,28 @@ export class GrantEffectService {
       resourceType: type, selectorForm: grant.resourceId ? 'exact' : 'all-of-type',
       selectorIds: grant.resourceId ? [grant.resourceId.toLowerCase()] : [], verbs: [grant.verb],
     };
-    return { granteeId: grant.granteeId, probes, actions, targets, containment: { rule, bypassed } };
+    let knowledgeSourceIds: string[] | undefined;
+    if (type === 'project') {
+      const ksRows = await queryable.query(
+        `SELECT id::text AS id
+           FROM services
+          WHERE retired_at IS NULL
+            AND status IN ('published', 'active')
+            AND (slug = $1 OR knowledge_query_endpoint IS NOT NULL)`,
+        [KNOWLEDGE_BOARD_SOURCE_SLUG],
+      );
+      if (ksRows.rows.length > 0) {
+        knowledgeSourceIds = ksRows.rows.map((r) => String(r.id));
+      }
+    }
+    return {
+      granteeId: grant.granteeId,
+      probes,
+      actions,
+      targets,
+      ...(knowledgeSourceIds ? { knowledgeSourceIds } : {}),
+      containment: { rule, bypassed },
+    };
   }
 
   /** The engine's answer to every question, in the state `queryable` sees. */
@@ -241,6 +264,17 @@ export class GrantEffectService {
             out[`${probe.label}|${action}|selector|${target.type}|${target.label}`] = fingerprint(selector.get(action)!);
           }
         }
+      }
+      if (questions.knowledgeSourceIds && questions.knowledgeSourceIds.length > 0) {
+        const projectKnowledge = await authorizationRepository.selectorCoveredIds(
+          probe.actor,
+          'service',
+          questions.knowledgeSourceIds,
+          'read',
+          queryable,
+          { projectArm: true },
+        );
+        out[`${probe.label}|read|project-knowledge|service`] = fingerprint(projectKnowledge);
       }
     }
     return out;

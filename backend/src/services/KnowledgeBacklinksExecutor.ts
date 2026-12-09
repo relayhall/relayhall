@@ -50,6 +50,7 @@ import {
 } from './KnowledgeHandleSealer';
 import { knowledgeNoteIdReader } from './KnowledgeNoteId';
 import { relayKnowledgeNotesRead, type KnowledgeNotesRelayRefusal } from './KnowledgeNotesRelay';
+import { admitKnowledgeItem, admitKnowledgeItems } from './KnowledgeProjectNarrowing';
 import {
   KNOWLEDGE_HANDLE_REFUSALS, sealSourceNote, validateSourceNote, type SourceNote,
 } from './KnowledgeNeighbourhoodExecutor';
@@ -148,6 +149,13 @@ async function inner(
     return refuse('source_protocol_error');
   }
 
+  // ── 2b. S0a (card 029705b4): THE PROJECT-COVERAGE ALLOW-LIST, after validation and before sealing ──
+  if (!(await admitKnowledgeItem(relayed.narrowing, page.start.placement))) {
+    await relayed.audit('not_authorized');
+    return refuse('not_authorized');
+  }
+  const admittedBacklinks = await admitKnowledgeItems(relayed.narrowing, page.backlinks, (note) => note.placement);
+
   // ── 3. SEAL every note (with its id for this reader), and the cursor (with its page counter) ──
   await relayed.audit('ok');
   const reader = knowledgeNoteIdReader(req);
@@ -157,7 +165,7 @@ async function inner(
     status: 'backlinks',
     sourceId: payload.s,
     start: sealSourceNote(payload, page.start, reader),
-    backlinks: page.backlinks.map((note) => sealSourceNote(payload, note, reader)),
+    backlinks: admittedBacklinks.map((note) => sealSourceNote(payload, note, reader)),
     truncated: page.truncated,
     ...(page.after ? {
       after: sealKnowledgeHandle({

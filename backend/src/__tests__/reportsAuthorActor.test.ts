@@ -375,6 +375,14 @@ describe('both author_actor_id spellings, and the owner column', () => {
     const insert = queries.find((q) => /INSERT INTO reports/i.test(q.text))!;
     expect(insert.text).toContain('author_principal_id');
     expect(insert.params).toContain(UUID);
+    // created_by_principal_id defaults to the same value, so the bare toContain above
+    // cannot tell the OWNER column from it: read the parameter bound to the column itself.
+    const columns = insert.text.match(/INSERT INTO reports\s*\(([^)]*)\)/i)![1].split(',').map((c) => c.trim());
+    const values = insert.text.match(/VALUES\s*\(([^)]*)\)/i)![1].split(',').map((v) => v.trim());
+    const at = columns.indexOf('author_principal_id');
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(values[at]).toBe(`$${at + 1}`);
+    expect(insert.params[at]).toBe(UUID);
   });
 
   it('the task-finish writer records it too, from the acting principal', () => {

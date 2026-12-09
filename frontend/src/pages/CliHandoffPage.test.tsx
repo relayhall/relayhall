@@ -321,6 +321,20 @@ describe('the other renderers', () => {
     expect(await audit(container)).toBe('');
   });
 
+  test('cs3: bulk revoke disables Approve and alerts when live idSetHash disagrees with stepUp.targetId', async () => {
+    serve({
+      [PAGE]: () => page(
+        handoff({ act: 'grant.bulk_revoke', route: '/grants/bulk-revoke', request: { ids: [GRANT_A, GRANT_B], dryRun: false }, stepUp: { action: 'grant.bulk_revoke', targetId: 'grant-ids-v1:old' } }),
+        { status: 'found', renderer: 'grant-bulk-revoke', view: {
+          idSetHash: 'grant-ids-v1:new', wouldRollBack: false,
+          results: [{ id: GRANT_A, verdict: 'redundant', reason: 'covered', grant: { granteeId: CONNECTOR_ID, resourceType: 'task', resourceId: GRANT_B, verb: 'read' } }],
+        } }),
+    });
+    renderPage();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/grant-ids-v1:new vs grant-ids-v1:old/);
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+  });
+
   test('a registration needs the fingerprint confirmed in the browser, and the approval carries it (section 6.4)', async () => {
     serve({
       [PAGE]: () => page(
@@ -346,6 +360,46 @@ describe('the other renderers', () => {
     await screen.findByText('C0DE1234');
     const sent = calls.find((call) => `${call.method} ${call.url}` === APPROVE)!;
     expect(sent.body).toEqual({ password: 'pw', confirmation: 'checked', confirmedFingerprint: FINGERPRINT });
+  });
+
+  test('cs4: registration view renders schema, description, endpoints, bundle slug, descriptor, and pinned certificate indicator', async () => {
+    serve({
+      [PAGE]: () => page(
+        handoff({ act: 'knowledge.source.register', route: '/knowledge-source-registrations', request: { bundle: { name: 'Notes' } }, stepUp: { action: 'knowledge.source.register', targetId: FINGERPRINT } }),
+        {
+          status: 'found',
+          renderer: 'knowledge-source-registration',
+          view: {
+            bundle: {
+              schema: 'rh.knowledge-source.registration/2',
+              name: 'Team Wiki',
+              slug: 'team-wiki',
+              description: 'Private team handbook',
+              endpoint: 'https://wiki.example.test/search',
+              getEndpoint: 'https://wiki.example.test/get',
+              writeEndpoint: 'https://wiki.example.test/write',
+              descriptor: { name: 'Team Wiki', knowledgeSource: { protocolVersion: 2, compartmentMode: 'declared', categories: ['docs'] } },
+              certificateSha256: FINGERPRINT,
+              certificatePem: '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----',
+            },
+            endpoint: 'https://wiki.example.test/search',
+            certificateSha256: FINGERPRINT,
+            allowedNetworks: ['192.0.2.0/24'],
+            slug: 'wiki-custom',
+          },
+        },
+      ),
+    });
+    renderPage();
+    expect(await screen.findByText('Team Wiki')).toBeInTheDocument();
+    expect(screen.getByText('rh.knowledge-source.registration/2')).toBeInTheDocument();
+    expect(screen.getByText('Private team handbook')).toBeInTheDocument();
+    expect(screen.getByText('https://wiki.example.test/get')).toBeInTheDocument();
+    expect(screen.getByText('https://wiki.example.test/write')).toBeInTheDocument();
+    expect(screen.getByText('team-wiki')).toBeInTheDocument();
+    expect(screen.getByText(/Pinned certificate attached/)).toBeInTheDocument();
+    expect(screen.getByText(/protocol v2/)).toBeInTheDocument();
+    expect(screen.queryByText(/BEGIN CERTIFICATE/)).toBeNull();
   });
 
   test('the read hand-off is allowed without a step-up (C2b)', async () => {

@@ -89,6 +89,7 @@ function utcTime(date: Date): Buffer {
 // ── the certificate ──────────────────────────────────────────────────────
 
 const OID_ED25519 = '1.3.101.112';
+const OID_SHA256_WITH_RSA = '1.2.840.113549.1.1.11';
 const OID_COMMON_NAME = '2.5.4.3';
 const OID_BASIC_CONSTRAINTS = '2.5.29.19';
 const OID_KEY_USAGE = '2.5.29.15';
@@ -137,11 +138,20 @@ export function generateSelfSignedCertificate(options: {
    * serverAuth. What an installer's gateway certificate usually looks like.
    */
   serverLeaf?: boolean;
+  /**
+   * `'rsa'` mints an RSA-2048 key signed sha256WithRSAEncryption instead of
+   * Ed25519 — for a consumer that signs with RS256 (the SSO `private_key_jwt`
+   * client assertion). Self-signed only: not combined with `issuer`.
+   */
+  keyType?: 'ed25519' | 'rsa';
 }): SelfSignedCertificate {
-  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const rsa = options.keyType === 'rsa';
+  const { publicKey, privateKey } = rsa
+    ? crypto.generateKeyPairSync('rsa', { modulusLength: 2048 })
+    : crypto.generateKeyPairSync('ed25519');
   const spki = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
 
-  const algorithm = seq(oid(OID_ED25519));
+  const algorithm = rsa ? seq(oid(OID_SHA256_WITH_RSA), tlv(0x05, Buffer.alloc(0))) : seq(oid(OID_ED25519));
   const name = seq(set(seq(oid(OID_COMMON_NAME), utf8(options.commonName))));
   const issuerName = options.issuer
     ? seq(set(seq(oid(OID_COMMON_NAME), utf8(options.issuer.commonName))))
@@ -178,7 +188,7 @@ export function generateSelfSignedCertificate(options: {
     extensions,
   );
 
-  const signature = crypto.sign(null, tbs, signingKey);
+  const signature = crypto.sign(rsa ? 'sha256' : null, tbs, signingKey);
   const certificate = seq(tbs, algorithm, bitString(signature));
 
   const pem = (label: string, der: Buffer) =>

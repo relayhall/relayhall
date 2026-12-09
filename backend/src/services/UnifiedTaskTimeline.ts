@@ -97,10 +97,19 @@ const KNOWN_SYSTEM_TYPES = new Set([
   // Section 6.8 (E462 S4b): `verification: none` set or cleared
   // (VerificationModes.recordVerificationNone / recordVerificationNoneCleared).
   'task.verification_mode',
+  // TRM delta SD-A1: non-Shepherd override acknowledgement
+  'shepherd.override',
+  // Runner identity S2 (A-3, A-9): signed statement issue & armed snapshot staleness
+  'invoker.assertion.issued', 'invoker.stale',
   // 086 legacy-backfill field names
   'status', 'priority', 'notes', 'title', 'subtask', 'created', 'autoStart',
   'archived', 'claimed', 'released',
 ]);
+// E1198.1: the link door's own entries (TaskReportLinkService.recordAct,
+// TASK_REPORT_LINK_STREAM_EVENTS) are Report events, so they belong to
+// Handovers & reports. Only the server writes them (system provenance); an
+// entry of that type under another provenance is not classified as one.
+const REPORT_LINK_SYSTEM_TYPES = new Set(['task.report_linked', 'task.report_unlinked']);
 // Known outpost telemetry shapes (reported provenance → System & ownership).
 const KNOWN_REPORTED_TYPE = /^(outpost|session|telemetry|progress|safety)(\.|$)/;
 
@@ -114,6 +123,7 @@ export function timelineView(event: Pick<UnifiedTimelineEvent, 'source' | 'prove
       // Report created/linked/auto-promoted and atomic handbacks belong to
       // Handovers & reports regardless of provenance (§3.6 rows 4, 7).
       if (HANDOVER_TYPE.test(type)) return 'handover';
+      if (event.provenance === 'system' && REPORT_LINK_SYSTEM_TYPES.has(type)) return 'handover';
       if (event.provenance === 'authored') return 'handover';
       if (event.provenance === 'reported') {
         return KNOWN_REPORTED_TYPE.test(type) ? 'system' : null;
@@ -183,6 +193,11 @@ function humanizeStreamType(eventType: string): string {
     case 'task.claimed': return 'Task claimed';
     case 'task.released': return 'Task released';
     case 'task.verification_mode': return 'Verification mode changed';
+    case 'shepherd.override': return 'Override of Shepherd';
+    case 'invoker.assertion.issued': return 'Invoker statement issued';
+    case 'invoker.stale': return 'Execution profile changed since armed';
+    case 'task.report_linked': return 'Report linked';
+    case 'task.report_unlinked': return 'Report unlinked';
     case 'status': return 'Status changed';
     default: return eventType.replace(/[._]/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
   }

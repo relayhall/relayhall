@@ -656,8 +656,9 @@ function deciderRepositoryActor(input: {
 export async function applyRepositoryTarget(client: Queryable, input: {
   targetType: string; targetId: string | null; approved: Record<string, any>; deciderPrincipalId: string;
   actor: AuditActor; evidence: { tokenId: string; method: string; approvalId: string };
-  deciderScopes?: string[]; deciderRequest?: { authorization?: AuthorizationActor | null } | null; deciderStanding?: string | null;
-}): Promise<{ after: Record<string, unknown>; effect: Record<string, unknown> }> {
+  deciderScopes?: string[]; deciderRequest?: { authorization?: AuthorizationActor | null; assertionIssuer?: string } | null; deciderStanding?: string | null;
+  erasureApplyContext?: import('./KnowledgeErasureApplyContext').KnowledgeErasureApplyContext;
+}): Promise<{ after: Record<string, unknown>; effect: Record<string, unknown>; signedOrder?: string }> {
   try {
     const evidence = { stepUp: { tokenId: input.evidence.tokenId, method: input.evidence.method }, approvalId: input.evidence.approvalId };
     if (input.targetType === REPOSITORY_REGISTER_TARGET) {
@@ -732,11 +733,50 @@ export async function applyRepositoryTarget(client: Queryable, input: {
       return { after: { state: 'unregistered' }, effect: { repositoryId: record.id, serviceId: record.service_id, detached } };
     }
     if (record.state !== 'unregistered') throw new KnowledgeRepositoryError(409, 'REPOSITORY_NOT_UNREGISTERED', 'The repository is not unregistered');
-    // Section 9.2: the approved ORDER names (request id, source, repository compartment id); the operator runs it on the Service's host.
-    return {
-      after: { erased: false, ordered: true },
-      effect: { order: { requestId: input.evidence.approvalId, sourceId: record.service_id, repositoryId: record.id } },
+    // Section 9.2 + RM-4 Q4=A, as note erase does it (KnowledgeNoteEraseChangeTargets.applyNoteEraseTarget): the
+    // order is signed for the deployment issuer the decide route derived, refused when that issuer or the keyset
+    // is missing (never an unsigned order), and recorded by its own audit row. The returned effect carries the
+    // order's ids and NOT the token: the shared decide path writes the token into
+    // applied_effect.order.signedOrder only after its ledger is built, so no event or audit row carries it.
+    const issuer = input.deciderRequest?.assertionIssuer;
+    if (typeof issuer !== 'string' || issuer.length === 0) {
+      throw refuse(503, 'KNOWLEDGE_ASSERTION_ISSUER_MISSING', 'the deciding session carries no assertion issuer, so no order can be signed; nothing was written',
+        'decider', '9.2', 'the order carries the deployment issuer');
+    }
+    const cryptoMod = await import('crypto');
+    const { signKnowledgeErasureOrder, KnowledgeAssertionError } = await import('./KnowledgeAssertionSigner');
+    const refSha256 = cryptoMod.createHash('sha256').update(`repo:${record.id}`).digest('hex');
+    let signed;
+    try {
+      signed = await signKnowledgeErasureOrder({
+        applyContext: input.erasureApplyContext as import('./KnowledgeErasureApplyContext').KnowledgeErasureApplyContext,
+        issuer, sourceId: record.service_id, refSha256,
+      });
+    } catch (e) {
+      if (e instanceof KnowledgeAssertionError) {
+        const keyset = e.code === 'KNOWLEDGE_ASSERTION_KEYSET_MISSING' || e.code === 'KNOWLEDGE_ASSERTION_KEYSET_INVALID';
+        const kid = e.code === 'ERASURE_ORDER_KID_INVALID';
+        throw refuse(keyset || kid ? 503 : 500, e.code, kid
+          ? 'the active knowledge assertion key id is not 1-64 characters of letters, digits, dot, underscore or hyphen, so no erasure order can be signed; nothing was written'
+          : keyset
+            ? 'the knowledge assertion keyset is not configured, so no erasure order can be signed; nothing was written'
+            : `the erasure order could not be signed (${e.code}); nothing was written`, 'decider', '9.2', 'there is never an unsigned order');
+      }
+      throw e;
+    }
+    const order = {
+      requestId: input.evidence.approvalId, sourceId: record.service_id, repositoryId: record.id, refSha256,
+      kid: signed.kid, jti: signed.jti, iat: signed.claims.iat, exp: signed.claims.exp,
     };
+    await auditService.record({
+      action: KNOWLEDGE_REPOSITORY_AUDIT.eraseOrder, actor: input.actor, resourceType: KNOWLEDGE_REPOSITORY_RESOURCE_TYPE, resourceId: record.id,
+      metadata: {
+        approvalId: input.evidence.approvalId, sourceId: record.service_id, repositoryId: record.id, refSha256,
+        kid: signed.kid, jti: signed.jti, exp: signed.claims.exp,
+        stepUp: { tokenId: input.evidence.tokenId, method: input.evidence.method },
+      },
+    }, client as any);
+    return { after: { erased: false, ordered: true }, effect: { order }, signedOrder: signed.token };
   } catch (e) {
     throw asRepositoryRefusal(e, 'decider', '3.4');
   }

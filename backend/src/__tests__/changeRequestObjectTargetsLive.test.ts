@@ -541,6 +541,69 @@ describe('(V) Verifier and role targets (slice S5)', () => {
     expect([refused.status, refused.json?.code, await tokenConsumed(refused.tokenId)]).toEqual([422, 'TASK_ROLE_PRINCIPAL_UNAVAILABLE', false]);
     expect(await column('tasks', 'verifier_principal_id', T)).toBe(null);
   });
+
+  it('V5 (E1190 S3, delta v2 B2/B3): task.roles is judged by the Verifier role profile Connector rule at filing and at decide, and a race-only refusal keeps its code', async () => {
+    const P = await project(OWNER);
+    // Connector C (a Service with a principal) is the Task's Verifier; the Verifier profile names C.
+    const connectorPrincipal = String((await pool.query(
+      `INSERT INTO principals (kind, handle, display_name, status, role, parent_principal_id, purpose, own_expression)
+       VALUES ('service', $1, $1, 'active', 'user', $2, 'S3 change-request drill', $3::jsonb) RETURNING id`,
+      [`s3-cr-conn-${tag()}`, OWNER.principalId, JSON.stringify({ scopes: 'parent', objects: 'parent' })])).rows[0].id);
+    const serviceId = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO services (id, slug, name, kind, status, principal_id, current_descriptor_version)
+       VALUES ($1, $2, $2, 'connector', 'published', $3, 1)`, [serviceId, `s3-cr-${tag()}`, connectorPrincipal]);
+    await pool.query(`INSERT INTO service_descriptor_versions (service_id, version, descriptor, content_hash) VALUES ($1, 1, '{"options":[]}'::jsonb, $2)`,
+      [serviceId, 'd'.repeat(64)]);
+    const fixture = async (withProfile: boolean): Promise<string> => {
+      const T = await task(OWNER, P);
+      await pool.query('UPDATE tasks SET verifier_principal_id = $2 WHERE id = $1', [T, connectorPrincipal]);
+      if (withProfile) {
+        await pool.query(`INSERT INTO task_role_profiles (task_id, role, service_id, descriptor_version) VALUES ($1, 'verifier', $2, 1)`, [T, serviceId]);
+      }
+      return T;
+    };
+    const CODE = 'VERIFIER_PROFILE_CONNECTOR_MISMATCH';
+
+    // Filing (requester side): refused by name, nothing filed.
+    const T1 = await fixture(true);
+    const before = await approvalCount();
+    expect(codeOf(await fileSession(OWNER, { targetType: 'task.roles', targetId: T1, change: { verifierPrincipalId: OTHER.principalId } })))
+      .toEqual([422, CODE]);
+    expect(codeOf(await fileSession(OWNER, { targetType: 'task.roles', targetId: T1, change: { verificationNone: true } })))
+      .toEqual([422, CODE]);
+    expect(await approvalCount()).toBe(before);
+
+    // Decide: the profile appeared after filing; the decision is refused with the same code and nothing is applied.
+    const T2 = await fixture(false);
+    const id2 = await filedId(fileSession(OWNER, { targetType: 'task.roles', targetId: T2, change: { verifierPrincipalId: OTHER.principalId } }));
+    await pool.query(`INSERT INTO task_role_profiles (task_id, role, service_id, descriptor_version) VALUES ($1, 'verifier', $2, 1)`, [T2, serviceId]);
+    const refused = await decide(OPERATOR, id2);
+    expect([refused.status, refused.json?.code]).toEqual([422, CODE]);
+    expect(await column('tasks', 'verifier_principal_id', T2)).toBe(connectorPrincipal);
+
+    // Race-only path: taskRoleProblem saw nothing at decide (simulated), so assignTaskRoles itself refuses; the
+    // decision answers the code (EXECUTOR_REFUSALS), never 503 TASK_ROLE_ASSIGNMENT_UNAVAILABLE.
+    const T3 = await fixture(false);
+    const id3 = await filedId(fileSession(OWNER, { targetType: 'task.roles', targetId: T3, change: { verifierPrincipalId: OTHER.principalId } }));
+    await pool.query(`INSERT INTO task_role_profiles (task_id, role, service_id, descriptor_version) VALUES ($1, 'verifier', $2, 1)`, [T3, serviceId]);
+    const { changeRequestService } = require('../services/ChangeRequestService');
+    const spy = jest.spyOn(changeRequestService, 'taskRoleProblem').mockResolvedValue(null);
+    try {
+      const raced = await decide(OPERATOR, id3);
+      expect([raced.status, raced.json?.code]).toEqual([422, CODE]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await column('tasks', 'verifier_principal_id', T3)).toBe(connectorPrincipal);
+
+    // Clean-up: the two refused decisions left id2 and id3 pending on the shared OWNER;
+    // OWNER withdraws them, so OWNER's 5-pending quota is back where this test found it.
+    for (const pending of [id2, id3]) {
+      const withdrawn = await call(OWNER, 'POST', `/approvals/${pending}/withdraw`, {});
+      expect([withdrawn.status, (await approvalRow(pending)).status]).toEqual([200, 'lapsed']);
+    }
+  });
 });
 
 // ════════════════════════ (G) Charter and Phase goal ═════════════════════════
@@ -652,12 +715,16 @@ describe('(A) access and visibility targets (slice S5)', () => {
   it('A3: report.visibility requests only the opening transition; a closed Report opened by request is read by every authenticated principal', async () => {
     const R = await report(OWNER, 'private');
     expect((await call(OTHER, 'GET', `/reports/${R}`)).status).toBe(404);
-    expect(codeOf(await fileSession(OWNER, { targetType: 'report.visibility', targetId: R, change: { visibility: 'team' } })))
+    // The two refused transitions are filed by a fresh requester (as R10 does): a
+    // mutant that lets one through leaves it pending on A3_FILER, never on the
+    // shared OWNER, whose 5-pending quota the later tests (R8, R9) still need.
+    const A3_FILER = await filer('a3-filer');
+    expect(codeOf(await fileSession(A3_FILER, { targetType: 'report.visibility', targetId: R, change: { visibility: 'team' } })))
       .toEqual([422, 'VISIBILITY_NOT_OPENING']);
     // Migration 206 (amendment E1006, Part 2) stores `default` as `private`;
     // `shared` is what `default` meant here (an already-open Report).
     const open = await report(OWNER, 'shared');
-    expect(codeOf(await fileSession(OWNER, { targetType: 'report.visibility', targetId: open, change: { visibility: 'public' } })))
+    expect(codeOf(await fileSession(A3_FILER, { targetType: 'report.visibility', targetId: open, change: { visibility: 'public' } })))
       .toEqual([422, 'VISIBILITY_NOT_OPENING']);
     const id = await filedId(fileSession(OWNER, { targetType: 'report.visibility', targetId: R, change: { visibility: 'shared' } }));
     const approved = await decide(OPERATOR, id);

@@ -5,7 +5,9 @@
  * GET /api/plugins/theme.css — shared CSS variables for plugin theming
  */
 import { Router, Request, Response } from 'express';
+import { pollReadCache } from '../middleware/pollCache';
 import { generateThemeCss } from '../services/pluginTheme';
+import { appearanceService } from '../services/AppearanceService';
 import { PluginLoader } from '../services/PluginLoader';
 import type { AuthRequest } from '../middleware/auth';
 import { activePluginAccount } from '../services/PluginAccountScope';
@@ -29,12 +31,27 @@ export const publicPluginThemeRoutes = Router();
  * `?theme=` accepts a built-in Theme name; anything else resolves to the
  * deployment default through the closed enum in services/pluginTheme.ts.
  */
-publicPluginThemeRoutes.get('/theme.css', (req: Request, res: Response) => {
+publicPluginThemeRoutes.get('/theme.css', async (req: Request, res: Response) => {
   const theme = typeof req.query.theme === 'string' ? req.query.theme : undefined;
+  let css: string;
+  try {
+    const appearance = await appearanceService.get();
+    const themeOpts = {
+      theme: theme ?? appearance.effective.defaultTheme,
+      accent: appearance.overrides.accentColor,
+      themeTokens: appearance.effective.themeTokens,
+      radiusDensity: appearance.effective.radiusDensity,
+      hasBodyFont: Boolean(appearance.assets['font-body']),
+      hasMonoFont: Boolean(appearance.assets['font-mono']),
+    };
+    css = pluginLoader ? pluginLoader.getThemeCSS(themeOpts) : generateThemeCss(themeOpts);
+  } catch {
+    css = pluginLoader ? pluginLoader.getThemeCSS({ theme }) : generateThemeCss({ theme });
+  }
   res
     .type('text/css')
     .set('Cache-Control', 'no-cache')
-    .send(pluginLoader ? pluginLoader.getThemeCSS({ theme }) : generateThemeCss({ theme }));
+    .send(css);
 });
 let pluginLoader: PluginLoader | null = null;
 
@@ -48,7 +65,7 @@ export function setPluginLoader(loader: PluginLoader) {
 /**
  * GET /plugins — list all registered plugins
  */
-router.get('/', async (req: Request, res: Response) => {
+router.get('/', pollReadCache('plugins', { groups: ['board'] }), async (req: Request, res: Response) => {
   if (!pluginLoader) {
     res.json({ plugins: [] });
     return;

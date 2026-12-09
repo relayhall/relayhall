@@ -53,6 +53,8 @@ export interface KnowledgeArmEvaluation {
   readonly subjectMode: 'pairwise' | 'direct';
   readonly relevantGroups: readonly string[];
   readonly accountPrincipalId: string;
+  /** Whether coverage held at the service selector level or solely via Project-derived access (K2). */
+  readonly coverageBasis?: 'service' | 'project';
   /** Evaluated at, seconds. The signer refuses a stale evaluation. */
   readonly at: number;
 }
@@ -175,9 +177,21 @@ export async function evaluateKnowledgeArms(
   // caller that skips the selector.
   const visible = await authorizationRepository.authorizedIds(actor, 'service', [row.id], 'read');
   if (!visible.has(row.id)) return null;
+  let coverageBasis: 'service' | 'project' = 'service';
   if (!(actor.scopes ?? []).includes(ROOT_SCOPE)) {
     const covered = await authorizationRepository.selectorCoveredIds(actor, 'service', [row.id]);
-    if (!covered.has(row.id)) return null;
+    if (!covered.has(row.id)) {
+      const projectCovered = await authorizationRepository.selectorCoveredIds(
+        actor,
+        'service',
+        [row.id],
+        'read',
+        undefined,
+        { projectArm: true },
+      );
+      if (!projectCovered.has(row.id)) return null;
+      coverageBasis = 'project';
+    }
   }
 
   const evaluation: KnowledgeArmEvaluation = Object.freeze({
@@ -187,6 +201,7 @@ export async function evaluateKnowledgeArms(
     subjectMode: row.knowledge_subject_mode,
     relevantGroups: Object.freeze([...(row.knowledge_relevant_groups ?? [])]),
     accountPrincipalId,
+    coverageBasis,
     at: Math.floor(Date.now() / 1000),
   });
   ARM_EVALUATIONS.add(evaluation);
@@ -253,6 +268,12 @@ export interface KnowledgeWriteArmEvaluation {
   readonly kind?: KnowledgeWriteKind;
   /** `tsk` / `prj` of the assertion, or null for no task context. */
   readonly taskContext: KnowledgeTaskContext | null;
+  /**
+   * S0a (card 029705b4): present, as `project`, only when the source was reached
+   * solely through Project-derived coverage; the write door then admits only a
+   * resolved target in a matched Project (KnowledgeProjectNarrowing).
+   */
+  readonly coverageBasis?: 'project';
   readonly at: number;
 }
 
@@ -293,6 +314,7 @@ export async function evaluateKnowledgeWriteArms(
   op: KnowledgeWriteOp,
   taskContext: KnowledgeTaskContext | null,
   kind: KnowledgeWriteKind = 'note',
+  options?: { allowProjectCoverage?: boolean },
 ): Promise<KnowledgeWriteArmEvaluation | KnowledgeWriteArmRefusal> {
   const actor: AuthorizationActor = req.authorizationActor ?? actorFromRequest(req);
   if (!(KNOWLEDGE_WRITE_OPS as readonly string[]).includes(op)) return 'arms';
@@ -324,11 +346,30 @@ export async function evaluateKnowledgeWriteArms(
   // ARMS 3 AND 4 — visibility and selector coverage over THIS source,
   // composed exactly as the read evaluator composes them (the `read` action,
   // the administrator arm suppressed, `root` alone exempt).
+  const isAgentPrincipal = actingIsAgent(
+    req.delegationLinks ?? actor.delegation?.links ?? (req.principal ? [req.principal] : null)
+  );
   const visible = await authorizationRepository.authorizedIds(actor, 'service', [row.id], 'read');
   if (!visible.has(row.id)) return 'arms';
+  let viaProjectCoverage = false;
   if (!(actor.scopes ?? []).includes(ROOT_SCOPE)) {
     const covered = await authorizationRepository.selectorCoveredIds(actor, 'service', [row.id]);
-    if (!covered.has(row.id)) return 'arms';
+    if (!covered.has(row.id)) {
+      if (!isAgentPrincipal && options?.allowProjectCoverage) {
+        const projectCovered = await authorizationRepository.selectorCoveredIds(
+          actor,
+          'service',
+          [row.id],
+          'read',
+          undefined,
+          { projectArm: true },
+        );
+        if (!projectCovered.has(row.id)) return 'arms';
+        viaProjectCoverage = true;
+      } else {
+        return 'arms';
+      }
+    }
   }
 
   // WRITE CAPABILITY — the ONE write predicate (KnowledgeSourcePolicy).
@@ -346,9 +387,6 @@ export async function evaluateKnowledgeWriteArms(
   }
 
   const isSessionAuth = isLoginSessionKind(req.authMethod) && req.authMethod !== 'cli_session';
-  const isAgentPrincipal = actingIsAgent(
-    req.delegationLinks ?? actor.delegation?.links ?? (req.principal ? [req.principal] : null)
-  );
   const via: KnowledgeWriteVia = isSessionAuth ? 'session' : isAgentPrincipal ? 'agent' : 'connector';
 
   const evaluation: KnowledgeWriteArmEvaluation = Object.freeze({
@@ -363,6 +401,7 @@ export async function evaluateKnowledgeWriteArms(
     d2Door: speaksKnowledgeWriteDoorD2(block),
     ...(kind === 'document' ? { kind: 'document' as const } : {}),
     taskContext: taskContext === null ? null : Object.freeze({ taskId: taskContext.taskId, projectId: taskContext.projectId }),
+    ...(viaProjectCoverage ? { coverageBasis: 'project' as const } : {}),
     at: Math.floor(Date.now() / 1000),
   });
   WRITE_ARM_EVALUATIONS.add(evaluation);

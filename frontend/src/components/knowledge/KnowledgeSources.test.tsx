@@ -44,7 +44,7 @@ const status = (audience: 'estate' | 'own', extra: Record<string, unknown> = {})
 });
 
 const step = (id: string, title: string, extra: Record<string, unknown> = {}) => ({
-  id, title, plane: 'host', command: `${id} --estate <estate>`, done: false, hostOnly: false, ...extra,
+  id, title, plane: 'host', command: `${id} --estate <estate>`, done: false, hostOnly: false, note: null, ...extra,
 });
 /** The built-in default connector's description, as the core sends it (E543). */
 const connector = (extra: Record<string, unknown> = {}) => ({
@@ -52,7 +52,7 @@ const connector = (extra: Record<string, unknown> = {}) => ({
   credentialReference: 'knowledge-source/relaybrain',
   defaultEndpoints: { queryEndpoint: 'https://relaybrain-gateway:8443/knowledge/search', getEndpoint: 'https://relaybrain-gateway:8443/knowledge/get', writeEndpoint: null },
   status: 'available', serviceId: null, origin: 'unregistered', trustMode: null, pinnedCertificate: null,
-  credentialResolves: false, credentialEntryConflict: false, lifecycleExport: { configured: false, keyRecorded: false },
+  credentialResolves: false, credentialEntryConflict: false, lifecycleExport: { configured: false, keyRecorded: false }, legacySource: null,
   setupSteps: [
     step('install-init-and-clock-soak', 'Install RelayBrain and run the clock soak'),
     step('register-bundle', 'Print the registration bundle and register it', { plane: 'dashboard-or-cli' }),
@@ -101,9 +101,9 @@ const REAL_SOURCE_KEYS = [
 const REAL_ADMINISTRATION_KEYS = ['defaultConnector', 'schemaVersion', 'sources', 'success'];
 const REAL_DEFAULT_CONNECTOR_KEYS = [
   'builtInDefault', 'credentialEntryConflict', 'credentialReference', 'credentialResolves', 'defaultEndpoints', 'defaultProfile',
-  'lifecycleExport', 'name', 'origin', 'pinnedCertificate', 'pluginName', 'serviceId', 'setupSteps', 'slug', 'status', 'trustMode',
+  'legacySource', 'lifecycleExport', 'name', 'origin', 'pinnedCertificate', 'pluginName', 'serviceId', 'setupSteps', 'slug', 'status', 'trustMode', // legacySource: E1186
 ];
-const REAL_SETUP_STEP_KEYS = ['command', 'done', 'hostOnly', 'id', 'plane', 'title'];
+const REAL_SETUP_STEP_KEYS = ['command', 'done', 'hostOnly', 'id', 'note', 'plane', 'title'];
 const REAL_OWNER_PLANE_KEYS = [
   'allowedNetworks', 'claimsMode', 'credentialReference', 'credentialResolves', 'getEndpoint', 'queryEndpoint', 'relevantGroups',
   'subjectMode', 'writeEndpoint',
@@ -312,7 +312,7 @@ test('a person who is not an administrator sees "Sources I can use", each with w
       viewerSource(HAND, 'hand-made', [{ basis: 'grant' }, {
         basis: 'compartment', projectId: 'p-1', projectName: 'Launch plan', operation: 'read', expiresAt: null, via: 'group',
       }]),
-      viewerSource(REGISTERED, 'registered', [{ basis: 'selector' }]),
+      viewerSource(REGISTERED, 'registered', [{ basis: 'selector' }, { basis: 'project', projectId: 'p-1', projectName: 'Launch plan' }]),
       viewerSource(BOARD, 'board', [{ basis: 'root' }, { basis: 'administrator' }]),
     ] } },
     status: () => ({ status: 200, body: status('own') }),
@@ -325,6 +325,7 @@ test('a person who is not an administrator sees "Sources I can use", each with w
   expect(within(hand).getByText('Compartment read on Project Launch plan, through a Group; no expiry')).toBeInTheDocument();
   const registered = screen.getByRole('heading', { name: 'Source registered' }).closest('li')!;
   expect(within(registered).getByText('An access profile whose selector covers this source')).toBeInTheDocument();
+  expect(within(registered).getByText('Read access on Project Launch plan')).toBeInTheDocument();
   const board = screen.getByRole('heading', { name: 'Source board' }).closest('li')!;
   expect(within(board).getByText('Root: every source')).toBeInTheDocument();
   expect(within(board).getByText('Your Account is an administrator')).toBeInTheDocument();
@@ -447,4 +448,61 @@ test('a person who is not an administrator never sees the default connector card
   view();
   await screen.findByText('No knowledge sources are available to you.');
   expect(screen.queryByTestId('default-connector-card')).toBeNull();
+});
+
+test('shows honest digestion badges ("word search only", "not transcribed (off)", "sent to <provider>") and admin link', async () => {
+  const S1 = 'e1111111-1111-4111-8111-111111111111';
+  const S2 = 'e2222222-2222-4222-8222-222222222222';
+  serve({
+    admin: {
+      status: 200,
+      body: administration([
+        {
+          ...adminSource(S1, 'relaybrain'),
+          documents: {
+            maxBytes: 16 * 1024 * 1024,
+            mediaTypes: ['application/pdf'],
+            digestion: {
+              ocr: true,
+              ocrLanguages: ['eng', 'pol'],
+              captions: false,
+              layout: 'docling',
+              embeddings: 'off',
+              transcription: 'off',
+            },
+          },
+        },
+        {
+          ...adminSource(S2, 'cloud-kb'),
+          documents: {
+            maxBytes: 16 * 1024 * 1024,
+            mediaTypes: ['application/pdf'],
+            digestion: {
+              ocr: true,
+              captions: false,
+              layout: 'docling',
+              embeddings: 'multimodal',
+              embeddingsExternal: true,
+              embeddingsProvider: 'gemini-embedding-2',
+              transcription: 'external',
+              transcriptionExternal: true,
+              transcriptionProvider: 'openai',
+            },
+          },
+        },
+      ]),
+    },
+    status: () => ({ status: 200, body: status('estate') }),
+  });
+  view();
+  const s1Badges = await screen.findByTestId(`digestion-badges-${S1}`);
+  expect(s1Badges).toHaveTextContent('word search only');
+  expect(s1Badges).toHaveTextContent('not transcribed (off)');
+  const s2Badges = await screen.findByTestId(`digestion-badges-${S2}`);
+  expect(s2Badges).toHaveTextContent('sent to gemini-embedding-2');
+  expect(s2Badges).toHaveTextContent('sent to openai');
+  expect(screen.getAllByRole('link', { name: 'Configure digestion settings' })[0]).toHaveAttribute(
+    'href',
+    `/admin/digestion?source=${S1}`,
+  );
 });

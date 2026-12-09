@@ -225,7 +225,7 @@
   background: var(--bg-surface);
 }
 
-.personality-sidebar-section h3 {
+.personality-sidebar-section h2 {
   font-size: var(--text-sm);
   font-weight: var(--font-semibold);
   margin: 0 0 var(--space-3) 0;
@@ -305,13 +305,6 @@
   flex-shrink: 0;
 }
 
-@media (max-width: 1279px) {
-  .personality-detail-nav {
-    /* Space for the fixed hamburger (44px @ left:16px), house pattern. */
-    padding-left: 76px;
-  }
-}
-
 @media (max-width: 1023px) {
   .personality-detail-layout { grid-template-columns: 1fr; }
 }
@@ -338,5 +331,11 @@
   .personality-detail-editor .form-actions .btn-save {
     width: 100%;
     justify-content: center;
+  }
+}
+
+@media (max-width: 1279px) {
+  .personality-detail-page {
+    padding-top: calc(14px + 44px + var(--space-3));
   }
 }

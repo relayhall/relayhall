@@ -720,3 +720,80 @@ test('the Skill header actions sit in the object page actions row', async () => 
   expect(within(row as HTMLElement).getByRole('button', { name: 'View context' })).toBeInTheDocument();
   expect(within(row as HTMLElement).getByRole('link', { name: 'New draft' })).toBeInTheDocument();
 });
+
+test('SkillOverview displays linked tools and lets writers link and unlink tools (F9 Slice 2)', async () => {
+  const SVC_ID = 'aaaaaaaa-0000-4000-8000-000000000001';
+  let linkedToUnit = false;
+  const origImpl = vi.mocked(authenticatedFetch).getMockImplementation();
+  vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+    const url = String(input).replace(/^.*?\/api(?=\/)/, '');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url === '/tools') {
+      return reply({
+        success: true,
+        builtins: [{
+          origin: 'builtin_operation',
+          id: 'relayhall_task_list',
+          name: 'relayhall_task_list',
+          description: 'List tasks',
+          plane: 'introspection',
+          effect: 'read',
+          requiredScope: 'tasks:read',
+          inputSchema: { type: 'object' },
+          isEnabled: true,
+          linkedSkills: [{ linkId: 'l-b', skillId: SKILL_ID, skillName: 'terraform-review', relationNote: 'Always check', createdAt: '2026-11-27T00:00:00.000Z' }],
+        }],
+        connectors: [{
+          origin: 'connector_unit',
+          serviceId: SVC_ID,
+          slug: 'sem-prod',
+          name: 'Semaphore Prod',
+          description: 'Runs playbooks',
+          status: 'published',
+          visibilityTier: 'unrestricted',
+          currentDescriptorVersion: 1,
+          isEnabled: true,
+          hasSettingsRow: true,
+          ownerPrincipalId: null,
+          revision: 'r1',
+          units: [{
+            unitRef: 'deploy-web',
+            kind: 'template',
+            title: 'Deploy Web',
+            description: 'Web deploy',
+            version: null,
+            tags: [],
+            roles: ['implementer'],
+            inputs: [],
+            schemaOrigin: 'declared',
+            linkedSkills: linkedToUnit ? [{ linkId: 'l-u', skillId: SKILL_ID, skillName: 'terraform-review', relationNote: 'Pre-deploy', createdAt: '2026-11-27T00:00:00.000Z' }] : [],
+          }],
+          legacyListedTools: [],
+        }],
+      });
+    }
+    if (method === 'POST' && url === `/tools/connectors/${SVC_ID}/units/deploy-web/skills/${SKILL_ID}`) {
+      linkedToUnit = true;
+      return reply({ success: true, link: { id: 'l-u' } }, 201);
+    }
+    if (method === 'DELETE' && url === `/tools/connectors/${SVC_ID}/units/deploy-web/skills/${SKILL_ID}`) {
+      linkedToUnit = false;
+      return reply({ success: true });
+    }
+    return origImpl!(input, init);
+  });
+
+  const user = userEvent.setup();
+  session = 'editor';
+  renderAt(`/skills/${SKILL_ID}`);
+  expect(await screen.findByRole('link', { name: 'relayhall_task_list' })).toHaveAttribute('href', '/tools?detail=relayhall_task_list');
+
+  await user.click(screen.getByRole('button', { name: 'Link tool' }));
+  await user.selectOptions(screen.getByLabelText(/Tool or Connector unit/i), `unit:${SVC_ID}:deploy-web`);
+  await user.type(screen.getByLabelText(/Relation note/i), 'Pre-deploy');
+  await user.click(screen.getByRole('button', { name: /Save tool link/i }));
+  expect(await screen.findByRole('link', { name: /Semaphore Prod.*Deploy Web/i })).toHaveAttribute('href', '/tools?detail=connector%3Asem-prod%3Adeploy-web');
+
+  await user.click(screen.getByRole('button', { name: /Unlink tool Semaphore Prod/i }));
+  expect(screen.queryByRole('link', { name: /Semaphore Prod.*Deploy Web/i })).not.toBeInTheDocument();
+});

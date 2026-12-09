@@ -355,6 +355,36 @@ test('viewport change cancels a pending target without a stale organization comm
   expect(screen.getByText('View changed; select the layout again.')).toBeInTheDocument();
 });
 
+test('A8: renders transient statuses in floating .map-canvas overlay (not .map-toolbar) and omits 0-count suffix', async () => {
+  await mount();
+  const toolbar = document.querySelector('.map-toolbar')!;
+  const overlay = document.querySelector('.map-canvas .map-status-overlay.map-status-overlay--active')!;
+  expect(toolbar.querySelector('[role="status"]')).toBeNull();
+  expect(overlay).not.toBeNull();
+  expect(overlay.textContent).toContain('Updating layout… 2 tasks and 1 reports pending.');
+
+  await settle();
+  expect(toolbar.querySelector('[role="status"]')).toBeNull();
+});
+
+test('A8: omits 0 tasks and 0 reports pending suffix when pending counts are 0', async () => {
+  fetcher.mockResolvedValue({
+    nodes: [],
+    edges: [],
+    phases: [],
+    reports: [],
+    fullCount: 0,
+    generatedAt: '2026-10-07T00:05:00Z',
+  });
+  await mount();
+  const toolbar = document.querySelector('.map-toolbar')!;
+  const active = document.querySelector('.map-canvas .map-status-overlay--active [role="status"]');
+  expect(toolbar.querySelector('[role="status"]')).toBeNull();
+  expect(active).not.toBeNull();
+  expect(active?.textContent).toBe('Updating layout…');
+  await settle();
+});
+
 // E386: no layout record is written at all — not on a settled layout, not on
 // a timer, and not after authority loss — so nothing can outlive the session.
 test('no layout record is ever written, before or after authority loss (E386)', async () => {

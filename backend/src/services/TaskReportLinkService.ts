@@ -33,6 +33,7 @@ import { filterVisibleReports } from './ReportVisibility';
 import { SUPERSEDES_REPORT_METADATA_KEY } from '../utils/reportSupersession';
 import type { AuthRequest } from '../middleware/auth';
 import { LINK_ROUTE_REQUIRED_MESSAGE } from '../utils/taskReportLinks';
+import { shepherdAcknowledgeService } from './ShepherdAcknowledgeService';
 import { currentGatewayOboContext, applyGatewayStreamMetadata } from '../utils/gatewayOboContext';
 
 export { LINK_ROUTE_REQUIRED_MESSAGE, legacyReportLinkKey, TaskReportLinkRouteRequiredError } from '../utils/taskReportLinks';
@@ -348,8 +349,8 @@ export class TaskReportLinkService {
     // listStream drops it for a viewer who cannot read that Report.
     const gwCtx = currentGatewayOboContext();
     await client.query(
-      `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, author_principal_id, author_handle, via_gateway_service_id, metadata)
-       VALUES ($1, 'system', $2, $3, $4, $5, $6, $7)`,
+      `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, author_principal_id, author_handle, via_gateway_service_id, metadata, server_written)
+       VALUES ($1, 'system', $2, $3, $4, $5, $6, $7, TRUE)`,
       [task.id, name, unlink ? 'Report unlinked' : entry.act === 'relink' ? 'Report relinked' : 'Report linked',
         actor.principalId && UUID.test(actor.principalId) ? actor.principalId : null, actor.handle ?? null,
         gwCtx?.gatewayServiceId ?? null,
@@ -437,6 +438,13 @@ export class TaskReportLinkService {
       if (await this.liveLinked(client, task.id, id)) return { alreadyLinked: true };
       if (!(await this.linkStanding(client, task, actor))) throw new TaskElementError(403, 'TASK_REPORT_LINK_FORBIDDEN', MESSAGES.linkForbidden);
       if (task.status === 'archived') throw new TaskElementError(409, 'TASK_ARCHIVED', MESSAGES.archived);
+      await shepherdAcknowledgeService.enforceByTaskId(client, task.id, {
+        ...actor,
+        authMethod: actor.requestAuthMethod,
+      }, {
+        act: 'report_link',
+        category: 'work',
+      });
       const reference = await this.writeLink(client, task, id, actor, 'report-link');
       return { alreadyLinked: false, reference: this.publicReference(reference) };
     }));
@@ -459,6 +467,13 @@ export class TaskReportLinkService {
       }
       const decision = await this.unlinkDecision(client, task, id, actor);
       if (!decision.allowed) throw new TaskElementError(decision.status, decision.code, decision.message);
+      await shepherdAcknowledgeService.enforceByTaskId(client, task.id, {
+        ...actor,
+        authMethod: actor.requestAuthMethod,
+      }, {
+        act: 'report_unlink',
+        category: 'work',
+      });
       const marked = await client.query(
         `UPDATE task_references
             SET unlinked_at = clock_timestamp(), unlinked_by_principal_id = $3::uuid, unlink_basis = $4, unlink_reason = $5

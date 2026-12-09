@@ -533,7 +533,7 @@ export interface KnowledgeDescriptorBlock {
   compartment_mode?: string;
   categories?: string[];
   /** RB-11 Governor v0: the declared write surface (`serviceDescriptor.ts`). */
-  write?: { protocol_version: number; kinds: string[]; door_revision?: number; document?: { maxBytes: number; mediaTypes: string[]; digestion: { ocr: boolean; captions: boolean; layout: 'docling' | 'text' } } };
+  write?: { protocol_version: number; kinds: string[]; door_revision?: number; document?: { maxBytes: number; mediaTypes: string[]; digestion: { ocr: boolean; captions: boolean; layout: 'docling' | 'text' } }; media?: { maxBytes: number; mediaTypes: string[] } };
 }
 
 /**

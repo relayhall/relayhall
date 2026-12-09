@@ -51,6 +51,10 @@ import { rulesCovered, sourcesFromRules } from '../utils/authorityContainment';
 import { logCaughtWarning } from '../utils/secretSafeLog';
 import type { Scope } from '../utils/scopeMap';
 import { assertDecisionEvidence, type DecisionEvidence } from '../utils/decisionEvidence';
+import { QUOTA_KEYS, quotaResolver } from './QuotaResolver';
+import {
+  QuotaOverrideError, admissibleAgentQuota, agentQuotaRaises, quotaRaiseNeedsAdministrator, storedAgentQuota, type AgentQuota,
+} from './QuotaOverrideService';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -84,7 +88,7 @@ export const LIFETIME_LABELS: Record<'keep' | 'until-task', string> = {
  * warrant keep their existing path; nothing else is editable in v1. */
 export const EDITABLE_FIELDS: Record<EditObjectType, readonly string[]> = {
   credential: ['scopes', 'transport'],
-  warrant: ['ceilingProfileId', 'ceilingRules', 'ceilingScopes', 'maxConcurrent', 'maxTotal', 'expiresAt', 'transportPin'],
+  warrant: ['ceilingProfileId', 'ceilingRules', 'ceilingScopes', 'maxConcurrent', 'maxTotal', 'expiresAt', 'transportPin', 'agentQuota'],
   grant: ['verb', 'expiresAt', 'resourceId'],
 };
 /** The step-up action each object's one-act door binds to (D-10a). */
@@ -216,6 +220,8 @@ export interface WarrantState {
   maxTotal: number | null;
   expiresAt: string | null;
   transportPin: Transport;
+  /** F7-QUOTA S3: the Agents' limits (design 1.2 rung 2); canonical, keys in QUOTA_KEYS order. */
+  agentQuota: AgentQuota;
 }
 export interface GrantState { verb: GrantVerb; expiresAt: string | null; resourceId: string | null }
 export type EditState = CredentialState | WarrantState | GrantState;
@@ -272,7 +278,12 @@ function residualValue(field: string, value: unknown): string {
     if (field === 'expiresAt') return 'no expiry';
     if (field === 'ceilingScopes') return 'no scope cap';
     if (field === 'maxConcurrent' || field === 'maxTotal') return 'unlimited';
+    if (field === 'agentQuota') return 'the defaults';
     return 'none';
+  }
+  if (field === 'agentQuota' && typeof value === 'object' && !Array.isArray(value)) {
+    const pairs = Object.entries(value as Record<string, unknown>).map(([k, v]) => `${k} ${String(v)}`);
+    return pairs.length > 0 ? `{${pairs.join(', ')}}` : 'the defaults';
   }
   return Array.isArray(value) ? `[${value.join(', ')}]` : String(value);
 }
@@ -391,6 +402,22 @@ export function selectorMove(before: string | null, after: string | null): Field
   return 'up';
 }
 
+/**
+ * F7-QUOTA S3 (design 1.2 and 4): a Warrant's `agentQuota`, compared by the
+ * limit each key RESOLVES to (an absent key is the deployment default; null is
+ * unlimited). The same stored object is `same`; any key that resolves higher
+ * (or to unlimited) is `up`; otherwise the change narrows, including a change
+ * of representation only (naming the default explicitly).
+ */
+export function agentQuotaMove(before: AgentQuota | null | undefined, after: AgentQuota | null | undefined): FieldMove {
+  const b = before ?? {};
+  const a = after ?? {};
+  if (QUOTA_KEYS.every((key) => b[key] === a[key])) return 'same';
+  const defaults = quotaResolver.configuration.defaults;
+  const resolved = (q: AgentQuota, key: (typeof QUOTA_KEYS)[number]): number | null => (q[key] !== undefined ? q[key]! : defaults[key]);
+  return QUOTA_KEYS.some((key) => capMove(resolved(b, key), resolved(a, key)) === 'up') ? 'up' : 'down';
+}
+
 /** clause 3, the warrant ceiling: "narrowing when
  * rulesCovered(sourcesFromRules(before), after) holds". */
 export function ceilingMove(beforeVersion: string | null, afterVersion: string | null, beforeRules: ProfileRule[],
@@ -431,6 +458,7 @@ function classifyWarrant(before: WarrantState, after: WarrantTarget, beforeRules
     maxTotal: capMove(before.maxTotal, after.maxTotal),
     expiresAt: expiryMove(before.expiresAt, after.expiresAt),
     transportPin: transportMove(before.transportPin, after.transportPin),
+    agentQuota: agentQuotaMove(before.agentQuota, after.agentQuota),
   });
 }
 
@@ -447,7 +475,9 @@ export function statesEqual(type: EditObjectType, a: Record<string, unknown>, b:
       && (a.maxConcurrent ?? null) === (b.maxConcurrent ?? null)
       && (a.maxTotal ?? null) === (b.maxTotal ?? null)
       && expiryMove((a.expiresAt as string | null) ?? null, (b.expiresAt as string | null) ?? null) === 'same'
-      && a.transportPin === b.transportPin;
+      && a.transportPin === b.transportPin
+      // F7-QUOTA S3: a snapshot filed before the field existed reads as no values.
+      && agentQuotaMove(storedAgentQuota(a.agentQuota ?? {}), storedAgentQuota(b.agentQuota ?? {})) === 'same';
   }
   return a.verb === b.verb
     && expiryMove((a.expiresAt as string | null) ?? null, (b.expiresAt as string | null) ?? null) === 'same'
@@ -492,6 +522,7 @@ function snapshot(object: LockedObject, state: Record<string, unknown>, extra: R
     return {
       ceilingProfileVersionId: s.ceilingProfileVersionId, ceilingScopes: s.ceilingScopes ? [...s.ceilingScopes] : null,
       maxConcurrent: s.maxConcurrent, maxTotal: s.maxTotal, expiresAt: s.expiresAt, transportPin: s.transportPin,
+      agentQuota: { ...(s.agentQuota ?? {}) },
       releasedTaskIds: (extra.releasedTaskIds as string[] | undefined) ?? [],
     };
   }
@@ -587,6 +618,7 @@ function warrantState(row: any): WarrantState {
     maxTotal: row.max_total === null || row.max_total === undefined ? null : Number(row.max_total),
     expiresAt: iso(row.expires_at),
     transportPin: (row.transport_pin ?? 'any') as Transport,
+    agentQuota: storedAgentQuota(row.agent_quota),
   };
 }
 
@@ -799,8 +831,19 @@ export class AuthorityEditExecutor {
     } catch (e) {
       throw asEditRefusal(e, 'editor', '8b', 'the creation validators re-run on the state after the edit');
     }
+    // F7-QUOTA S3 (design 2.3, C1): the same bounds and keys as an override.
+    let agentQuota = before.agentQuota;
+    if (fields.agentQuota !== undefined) {
+      try {
+        agentQuota = admissibleAgentQuota(fields.agentQuota);
+      } catch (e) {
+        if (!(e instanceof QuotaOverrideError)) throw e;
+        throw refuse(e.status, e.code, e.message, 'editor', '8b', 'agentQuota names the counted quotas, each within the deployment bounds', e.detail);
+      }
+    }
     const republish = fields.ceilingRules !== undefined && fields.ceilingRules !== null;
     return {
+      agentQuota,
       ceilingProfileVersionId: republish ? null : prepared.ceilingProfileVersionId,
       ceilingScopes: prepared.ceilingScopes,
       maxConcurrent: prepared.maxConcurrent,
@@ -968,6 +1011,20 @@ export class AuthorityEditExecutor {
     }
     // Grants: root is the only editor (clause 4a), so the decider's ceiling
     // reduces to the closures, which ran while reading the target.
+  }
+
+  /**
+   * F7-QUOTA S3 (design 4, C1): a Warrant's agentQuota is raised above the
+   * deployment default by root or an administrator only, on every path (the
+   * direct edit, the one-act widening and a decided change). The owning Account
+   * may set values at or below the default, and may always lower.
+   */
+  private assertQuotaStanding(object: LockedObject, after: Record<string, unknown>, editor: EditorContext): void {
+    if (object.type !== 'warrant') return;
+    const raised = agentQuotaRaises((object.state as WarrantState).agentQuota ?? {}, (after as unknown as WarrantState).agentQuota ?? {});
+    if (raised.length === 0 || editor.standing === 'root' || editor.standing === 'administrator') return;
+    const e = quotaRaiseNeedsAdministrator(raised);
+    throw refuse(e.status, e.code, e.message, 'editor', '4b', 'a Warrant agentQuota above the deployment default is set by root or an administrator only (F7-QUOTA C1)', e.detail);
   }
 
   /** clause 9d: the transport pin is loosened by root or an administrator only. */
@@ -1211,13 +1268,14 @@ export class AuthorityEditExecutor {
       await client.query(
         `UPDATE warrants
             SET ceiling_profile_version_id = $2, ceiling_rules = $3::jsonb, ceiling_scopes = $4::jsonb,
-                max_concurrent = $5, max_total = $6, expires_at = $7, transport_pin = $8, updated_at = NOW()
+                max_concurrent = $5, max_total = $6, expires_at = $7, transport_pin = $8, agent_quota = $9::jsonb, updated_at = NOW()
           WHERE id = $1`,
         [
           object.id, versionId,
           versionId ? null : (object.row.ceiling_rules === null || object.row.ceiling_rules === undefined ? null : JSON.stringify(parseJson(object.row.ceiling_rules, null))),
           target.ceilingScopes ? JSON.stringify(target.ceilingScopes) : null,
           target.maxConcurrent, target.maxTotal, target.expiresAt, target.transportPin,
+          JSON.stringify(target.agentQuota ?? (object.state as WarrantState).agentQuota ?? {}),
         ],
       );
       if (ceilingMoves) {
@@ -1228,6 +1286,7 @@ export class AuthorityEditExecutor {
       finalState = {
         ceilingProfileVersionId: versionId, ceilingScopes: target.ceilingScopes, maxConcurrent: target.maxConcurrent,
         maxTotal: target.maxTotal, expiresAt: target.expiresAt, transportPin: target.transportPin,
+        agentQuota: target.agentQuota ?? (object.state as WarrantState).agentQuota ?? {},
       };
     } else {
       const target = input.after as unknown as GrantState;
@@ -1476,6 +1535,7 @@ export class AuthorityEditExecutor {
       }
       const reason = this.optionalReason(input.reason);
       this.assertTransportStanding(object, classification, input.editor);
+      this.assertQuotaStanding(object, after, input.editor);
       const acknowledgeDependents = input.acknowledgeDependents === true;
 
       if (classification.direction === 'narrowing') {
@@ -1756,6 +1816,7 @@ export class AuthorityEditExecutor {
         'decider', '6d', 'an approval applies at least one change');
     }
     this.assertTransportStanding(object, classification, input.decider);
+    this.assertQuotaStanding(object, after, input.decider);
     await this.assertCaps(client, object, after, classification,
       classification.direction === 'widening' ? input.decider : null, actor);
     return this.apply(client, object, {
@@ -1883,6 +1944,7 @@ export class AuthorityEditExecutor {
       field('maxTotal', capMove);
       field('expiresAt', expiryMove);
       field('transportPin', transportMove);
+      field('agentQuota', agentQuotaMove);
       return { next: statesEqual('warrant', next, current) ? null : next, residual, kept };
     }
     field('verb', verbMove);

@@ -3,8 +3,10 @@ import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
 import { FilePlus2, Loader2, X } from 'lucide-react';
 import { Button } from '../Button';
+import { TaskSearchPicker } from '../pickers/ObjectPickers';
 import { IconButton } from '../ui/IconButton';
 import { Select } from '../ui/Select';
+import { IdentityPicker } from '../principals/IdentityPicker';
 import { authenticatedFetch } from '../../utils/auth';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { useMyPrincipal, usePrincipals } from '../../hooks/usePrincipals';
@@ -357,10 +359,14 @@ export function RequestChangeDialog({ target, onClose }: { target: RequestChange
             {mayNameOthers && (
               <div className="form-group">
                 <label htmlFor={`${idBase}-grantee`}>For</label>
-                <Select id={`${idBase}-grantee`} value={grantee} onChange={(event) => setGrantee(event.target.value)}>
-                  <option value="">My own Account</option>
-                  {others.map((principal) => <option key={principal.id} value={principal.id}>{principal.displayName || principal.handle}</option>)}
-                </Select>
+                <IdentityPicker
+                  id={`${idBase}-grantee`}
+                  value={grantee}
+                  onChange={setGrantee}
+                  leadingOptions={[{ value: '', label: 'My own Account' }]}
+                  candidates={others}
+                  context={principals}
+                />
               </div>
             )}
             {target.kind === 'knowledge' && !noSources && (
@@ -414,9 +420,9 @@ export function RequestChangeDialog({ target, onClose }: { target: RequestChange
                 </Select>
                 {taskBound && (
                   <>
-                    <label htmlFor={`${idBase}-related`}>Related task id</label>
-                    <input id={`${idBase}-related`} className="form-input" type="text" value={relatedTaskId}
-                      aria-invalid={relatedOk ? undefined : true} onChange={(event) => setRelatedTaskId(event.target.value)} />
+                    <label htmlFor={`${idBase}-related`}>Related task</label>
+                    <TaskSearchPicker id={`${idBase}-related`} value={relatedTaskId} onChange={(next) => setRelatedTaskId(next)} />
+                    {relatedOk ? null : <span className="change-request-muted" role="status">Choose the related Task.</span>}
                   </>
                 )}
               </div>

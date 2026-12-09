@@ -17,6 +17,13 @@ chain sources. The current credential scope ceiling, live chain, own() caps
 where applicable and Agent bound-task final write cap remain. Acting role and
 context exceptions keep their existing semantics. Roles never inherit from
 an ancestor. Stored grants/profiles are bounded inventory, not permission promises.
+In the self preview the inventory is narrowed to what the caller may read: a
+grant row naming an object the caller's own read refuses (a deleted Report,
+say) is left out, a profile rule keeps only the selector ids the caller may
+read, and both happen before the 50-row cut, so neither the rows shown nor
+`inventoryTruncated` depend on rows the caller may not read. A grant naming no
+object (a typed wildcard) or a type with no object page (`plugin`, `surface`)
+is listed as stored. The root what-if lists the stored rows unchanged.
 
 `envelope` identifies the credential, transport pin, expiry, effective scopes,
 chain and cap modes. Transport, task state, step-up and handler conditions still

@@ -13,6 +13,7 @@ jest.mock('../db/connection', () => ({
 
 import { pool } from '../db/connection';
 import { KNOWLEDGE_OWNER_PLANE_FIELDS } from '../services/ServiceRegistry';
+import { validateDescriptor } from '../utils/serviceDescriptor';
 import { ERROR_CLASS_NAMES, identifyCaughtFailure } from '../utils/failureClassification';
 import {
   LIFECYCLE_MAX_ACCEPTED_STATES,
@@ -320,6 +321,255 @@ describe('PIN S1 (card 4ab89a3c): lifecycle state digest, offline helper parity,
           );
           expect(proc.status).not.toBe(0);
           expect(proc.stdout).toBe('');
+        }
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('digestion v10 fields parity (ocrLanguages, embeddings*, transcription*)', () => {
+    const baseV10Descriptor = () => ({
+      options: [],
+      knowledgeSource: {
+        notes: {
+          list: true,
+          edges: true,
+          links: true,
+          backlinks: true,
+          neighbourhood: true,
+          protocol_version: 1,
+        },
+        write: {
+          protocol_version: 1,
+          kinds: ['note', 'document'],
+          document: {
+            maxBytes: 16_777_216,
+            mediaTypes: [
+              'application/pdf',
+              'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+              'image/png',
+              'image/jpeg',
+              'image/webp',
+              'image/gif',
+              'text/markdown',
+              'text/plain',
+            ],
+            digestion: {
+              ocr: true,
+              ocrLanguages: ['eng', 'pol'],
+              captions: false,
+              layout: 'text',
+              embeddings: 'text',
+              embeddingsExternal: false,
+              embeddingsProvider: 'local',
+              transcription: 'local',
+              transcriptionExternal: false,
+              transcriptionProvider: 'speaches',
+              transcriptionModel: 'Systran/faster-whisper-small',
+              transcriptionMaxMinutesPerFile: 60,
+              transcriptionMaxMinutesPerDay: 240,
+            },
+          },
+          media: {
+            maxBytes: 268_435_456,
+            mediaTypes: [
+              'audio/mpeg',
+              'audio/mp3',
+              'audio/mp4',
+              'audio/x-m4a',
+              'audio/ogg',
+              'audio/opus',
+              'audio/wav',
+              'audio/x-wav',
+              'audio/wave',
+              'audio/webm',
+              'audio/flac',
+              'audio/x-flac',
+            ],
+          },
+        },
+        classes: [{ key: 'documents', content: 'mixed' }],
+        categories: [
+          'relaybrain:note',
+          'relaybrain:note-note',
+          'relaybrain:note-moc',
+          'relaybrain:note-architecture',
+          'relaybrain:note-decision',
+          'relaybrain:note-session',
+          'relaybrain:note-howto',
+          'relaybrain:note-canonical',
+          'relaybrain:note-hub',
+          'relaybrain:note-source',
+          'relaybrain:note-wrap-up',
+          'relaybrain:document',
+          'relaybrain:document-text',
+          'relaybrain:note-career-opportunity',
+          'relaybrain:note-clawboard-journal-snapshot',
+          'relaybrain:note-clawboard-report-deletion',
+          'relaybrain:note-clawboard-report-snapshot',
+          'relaybrain:note-content-engine-report-snapshot',
+          'relaybrain:note-document-import',
+          'relaybrain:note-handover',
+          'relaybrain:note-index',
+          'relaybrain:note-nim-archive-import',
+          'relaybrain:note-project',
+          'relaybrain:note-reference',
+          'relaybrain:note-relayhall-report-snapshot',
+          'relaybrain:note-relayhall-report-tombstone',
+          'relaybrain:note-release',
+          'relaybrain:note-research',
+          'relaybrain:note-side-note',
+          'relaybrain:note-sn-note',
+          'topic:general',
+        ],
+        compartments: [],
+        compartment_mode: 'dynamic-opaque',
+        protocol_version: 2,
+      },
+    });
+
+    test('validates descriptor-v10 payload without DigestInputError and matches TypeScript digest identically', () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pin-s1-v10-'));
+      try {
+        const desc = baseV10Descriptor();
+        const ownerPlane = {
+          knowledgeQueryEndpoint: 'https://relaybrain.internal/knowledge/query',
+          knowledgeGetEndpoint: 'https://relaybrain.internal/knowledge/get',
+          knowledgeWriteEndpoint: 'https://relaybrain.internal/knowledge/write',
+          knowledgeCoreCredentialRef: 'vault:relaybrain-prod',
+          knowledgeClaimsMode: 'asserted',
+          knowledgeSubjectMode: 'pairwise',
+          knowledgeRelevantGroups: null,
+          knowledgeAllowedNetworks: ['198.51.100.0/24'],
+        };
+        const serviceId = '9540495c-426d-4864-8d1c-fe54efa922aa';
+
+        const validated = validateDescriptor(desc);
+        expect(validated.knowledgeSource?.protocol_version).toBe(2);
+        const contentHash = computeDescriptorContentHash(validated);
+        expect(contentHash).toBe('186585ec77e0363c235b6186ac68a51fcaea2bcf0ec7ea281c0c21faa4e7d65c');
+        const tsDigest = computeLifecycleStateDigest({
+          serviceId,
+          descriptor: validated,
+          ownerPlane,
+        });
+
+        const descFile = path.join(tmpDir, 'descriptor-v10.json');
+        const ownerFile = path.join(tmpDir, 'owner-plane.json');
+        fs.writeFileSync(descFile, JSON.stringify(desc, null, 2), 'utf8');
+        fs.writeFileSync(ownerFile, JSON.stringify(ownerPlane, null, 2), 'utf8');
+
+        const pyOut = execFileSync(
+          'python3',
+          [DIGEST_SCRIPT_PATH, '--service-id', serviceId, '--descriptor', descFile, '--owner-plane', ownerFile],
+          { encoding: 'utf8' },
+        );
+        expect(pyOut).toBe(`${tsDigest}\n`);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    test('validates E1544 optional ocrProvider, visionProvider, and visionModel fields identically in TS and Python', () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pin-s1-e1544-'));
+      try {
+        const desc = baseV10Descriptor();
+        Object.assign(desc.knowledgeSource.write.document.digestion, {
+          ocrProvider: ' mistral-ocr ',
+          captions: true,
+          visionProvider: ' openai ',
+          visionModel: ' gpt-4o-mini ',
+        });
+        const ownerPlane = {
+          knowledgeQueryEndpoint: 'https://relaybrain.internal/knowledge/query',
+          knowledgeGetEndpoint: 'https://relaybrain.internal/knowledge/get',
+          knowledgeWriteEndpoint: 'https://relaybrain.internal/knowledge/write',
+          knowledgeCoreCredentialRef: 'vault:relaybrain-prod',
+          knowledgeClaimsMode: 'asserted',
+          knowledgeSubjectMode: 'pairwise',
+          knowledgeRelevantGroups: null,
+          knowledgeAllowedNetworks: ['198.51.100.0/24'],
+        };
+        const serviceId = '9540495c-426d-4864-8d1c-fe54efa922aa';
+
+        const validated = validateDescriptor(desc);
+        const normDig = validated.knowledgeSource?.write?.document?.digestion;
+        expect(normDig?.ocrProvider).toBe('mistral-ocr');
+        expect(normDig?.visionProvider).toBe('openai');
+        expect(normDig?.visionModel).toBe('gpt-4o-mini');
+
+        const tsDigest = computeLifecycleStateDigest({
+          serviceId,
+          descriptor: validated,
+          ownerPlane,
+        });
+
+        const descFile = path.join(tmpDir, 'descriptor-e1544.json');
+        const ownerFile = path.join(tmpDir, 'owner-plane.json');
+        fs.writeFileSync(descFile, JSON.stringify(desc, null, 2), 'utf8');
+        fs.writeFileSync(ownerFile, JSON.stringify(ownerPlane, null, 2), 'utf8');
+
+        const pyOut = execFileSync(
+          'python3',
+          [DIGEST_SCRIPT_PATH, '--service-id', serviceId, '--descriptor', descFile, '--owner-plane', ownerFile],
+          { encoding: 'utf8' },
+        );
+        expect(pyOut).toBe(`${tsDigest}\n`);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    test('rejects invalid digestion subfields identically in TypeScript and Python', () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pin-s1-v10-inv-'));
+      try {
+        const ownerPlane = { knowledgeClaimsMode: 'asserted', knowledgeSubjectMode: 'pairwise' };
+        const ownerFile = path.join(tmpDir, 'owner.json');
+        fs.writeFileSync(ownerFile, JSON.stringify(ownerPlane), 'utf8');
+        const serviceId = '9540495c-426d-4864-8d1c-fe54efa922aa';
+
+        const badPatches: Array<Record<string, unknown>> = [
+          { ocrLanguages: ['ENG'] },
+          { ocrLanguages: [] },
+          { ocr: false, ocrProvider: 'mistral-ocr' },
+          { ocrProvider: 'https://ocr.example.com/v1' },
+          { ocrProvider: 'secret-ref:ocr' },
+          { ocrProvider: 'rh_ocr_secret' },
+          { captions: false, visionProvider: 'openai' },
+          { captions: false, visionModel: 'gpt-4o-mini' },
+          { captions: true, visionProvider: 'http://127.0.0.1:8080/v1' },
+          { captions: true, visionModel: 'secret-ref:vision' },
+          { ocrEndpoint: 'https://ocr.example.com/v1' },
+          { embeddings: 'invalid' },
+          { embeddings: 'off', embeddingsExternal: true, embeddingsProvider: 'openai' },
+          { embeddings: 'text', embeddingsExternal: true, embeddingsProvider: undefined },
+          { embeddingsProvider: 'https://api.example.com' },
+          { embeddingsProvider: 'rh_leak' },
+          { transcription: 'remote' },
+          { transcription: 'local', transcriptionExternal: true, transcriptionProvider: 'deepgram' },
+          { transcription: 'external', transcriptionExternal: true, transcriptionProvider: undefined },
+          { transcriptionProvider: 'secret-ref:dg' },
+          { transcriptionMaxMinutesPerFile: 1441 },
+          { transcriptionMaxMinutesPerDay: 0 },
+        ];
+
+        for (const [idx, patch] of badPatches.entries()) {
+          const desc = baseV10Descriptor();
+          Object.assign(desc.knowledgeSource.write.document.digestion, patch);
+          for (const [k, v] of Object.entries(patch)) {
+            if (v === undefined) delete (desc.knowledgeSource.write.document.digestion as Record<string, unknown>)[k];
+          }
+          expect(() => validateDescriptor(desc)).toThrow();
+
+          const descFile = path.join(tmpDir, `bad-${idx}.json`);
+          fs.writeFileSync(descFile, JSON.stringify(desc), 'utf8');
+          const pyRes = spawnSync(
+            'python3',
+            [DIGEST_SCRIPT_PATH, '--service-id', serviceId, '--descriptor', descFile, '--owner-plane', ownerFile],
+            { encoding: 'utf8' },
+          );
+          expect(pyRes.status).not.toBe(0);
         }
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });

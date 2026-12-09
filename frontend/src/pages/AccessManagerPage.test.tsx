@@ -26,7 +26,7 @@
  * composed exactly as the page composed it.
  */
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
@@ -307,7 +307,7 @@ describe('AccessManagerPage', () => {
     await screen.findByRole('heading', { name: /Credential reveals/ });
     await userEvent.click(screen.getByLabelText('Identity whose credentials to list'));
     await userEvent.type(screen.getByRole('searchbox', { name: 'Search Identity whose credentials to list' }), 'conn-alpha');
-    await userEvent.click(screen.getByRole('option', { name: /conn-alpha/ }));
+    await userEvent.click(screen.getByRole('treeitem', { name: /conn-alpha/ }));
     await userEvent.click(await screen.findByRole('button', { name: /Reveal/ }));
     await userEvent.type(await screen.findByLabelText('Password'), 'hunter2');
     await userEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -347,11 +347,19 @@ describe('AccessManagerPage', () => {
     renderPage();
     await screen.findByRole('heading', { name: /Mint an agent/ });
     await userEvent.click(screen.getByRole('button', { name: 'New agent' }));
-    // Pasted, not typed: typing re-rendered the whole page once per character (36
-    // renders), which is what outgrew the 5 s default on a loaded runner. The field
-    // still receives a real input event and the mint below reads its value.
-    await userEvent.click(screen.getByLabelText('Task id'));
-    await userEvent.paste('cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+    // E1237: the Task is FOUND by title through the board's admitted-before-limit
+    // search, not typed as an id. Pasted, not typed: typing re-rendered the whole
+    // page once per character, which outgrew the 5 s default on a loaded runner.
+    routes.set('/tasks/board', {
+      success: true,
+      columns: { todo: { items: [{ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', title: 'Pack target', status: 'todo' }], total: 1, offset: 0, limit: 8, hasMore: false } },
+    });
+    await userEvent.click(screen.getByLabelText('Task'));
+    await userEvent.paste('Pack');
+    await userEvent.click(await screen.findByRole('button', { name: 'Choose Pack target' }));
+    const searched = fetchCalls.find((call) => call.url.includes('/tasks/board?'));
+    expect(searched?.url).toContain('q=Pack');
+    expect(fetchCalls.some((call) => /\/tasks\?/.test(call.url))).toBe(false);
     await userEvent.click(screen.getByRole('button', { name: 'Mint agent' }));
     await userEvent.type(await screen.findByLabelText('Password'), 'hunter2');
     await userEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -366,10 +374,29 @@ describe('AccessManagerPage', () => {
     expect(pack).toHaveTextContent('tasks:read');
     expect(pack).toHaveTextContent('/principals/me/effective-access');
     expect(pack).toHaveTextContent('THE COMPILED BRIEF BODY');
+    const minted = fetchCalls.find((call) => call.url.includes('/delegation/agent-mints'));
+    expect(JSON.parse(String(minted?.options?.body)).targetTaskId).toBe('cccccccc-cccc-4ccc-8ccc-cccccccccccc');
     await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByText('rh_dev_pack_secret')).not.toBeInTheDocument();
     expect(screen.queryByText('THE COMPILED BRIEF BODY')).not.toBeInTheDocument();
   }, STEP_UP_FLOW_TIMEOUT_MS);
+
+  test('review V-67 C1: Mint an agent with no Task chosen is refused in the form, before any step-up', async () => {
+    useMyPrincipal.mockReturnValue({ me: { id: 'p1', role: 'orchestrator' }, scopes: ['root'], loading: false });
+    usePrincipals.mockReturnValue({ principals: [] });
+    seedRoutes();
+    renderPage();
+    await screen.findByRole('heading', { name: /Mint an agent/ });
+    await userEvent.click(screen.getByRole('button', { name: 'New agent' }));
+    await userEvent.click(screen.getByLabelText('Task'));
+    await userEvent.paste('typed but not chosen');
+    await userEvent.click(screen.getByRole('button', { name: 'Mint agent' }));
+    const form = screen.getByRole('form', { name: 'Mint a task-bounded agent' });
+    expect(await within(form).findByRole('alert')).toHaveTextContent('Choose a Task from the search results.');
+    expect(screen.queryByLabelText('Password')).toBeNull();
+    expect(fetchCalls.some((call) => call.url.includes('/delegation/agent-mints'))).toBe(false);
+    expect(fetchCalls.some((call) => call.url.includes('/auth/step-up'))).toBe(false);
+  });
 
   test('a suspended warrant renders its loud suspension flag (AZ-31a)', async () => {
     useMyPrincipal.mockReturnValue({ me: { role: 'orchestrator' }, scopes: ['root'], loading: false });

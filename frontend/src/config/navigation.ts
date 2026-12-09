@@ -12,6 +12,7 @@ import {
   Bot,
   BookOpen,
   UsersRound,
+  GitFork,
   LucideIcon
 } from 'lucide-react';
 import { MEMBER_ONLY, type MyLenses } from '../types/lenses';
@@ -67,6 +68,8 @@ export interface NavItem {
   group: NavGroup;
   /** The lens that offers it; absent means `member`. */
   lens?: NavLens;
+  /** Permission scope required to render in sidebar (`root` always admits). */
+  requiredScope?: string;
 }
 
 /** Group metadata for rendering collapsible sections */
@@ -164,6 +167,17 @@ export const navigationItems: NavItem[] = [
     id: 'team', path: '/team', label: 'My team', icon: UsersRound,
     showInSidebar: true, showInHero: false, order: 6, group: 'main', lens: 'manager',
   },
+  {
+    id: 'access-map',
+    path: '/access-map',
+    label: 'Access map',
+    icon: GitFork,
+    showInSidebar: true,
+    showInHero: false,
+    order: 12,
+    group: 'workspace',
+    requiredScope: 'principals:read',
+  },
   // === Workspace group (collapsible) ===
   {
     id: 'skills',
@@ -236,6 +250,7 @@ export const navigationItems: NavItem[] = [
  */
 export interface NavAudience {
   lenses: MyLenses;
+  scopes?: readonly string[] | null;
 }
 
 export const MEMBER_AUDIENCE: NavAudience = {
@@ -248,6 +263,10 @@ export const MEMBER_AUDIENCE: NavAudience = {
  */
 export function navItemOffered(item: NavItem, audience: NavAudience = MEMBER_AUDIENCE): boolean {
   if (item.lens === 'manager' && !audience.lenses.lenses.includes('manager')) return false;
+  if (item.requiredScope) {
+    const scopes = Array.isArray(audience.scopes) ? audience.scopes : [];
+    if (!scopes.includes(item.requiredScope) && !scopes.includes('root')) return false;
+  }
   return true;
 }
 

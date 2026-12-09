@@ -480,4 +480,27 @@ describe('Subtask structure verbs over MCP and REST (card 2bc7b303, E374)', () =
     }
     expect((await rows(taskId)).map((row) => row.title)).toEqual(['one']);
   });
+
+  it('(j) moving a Task with zero subtasks to in-progress never injects template subtasks (d7d86d9f)', async () => {
+    const { taskAnalyzer } = require('../services/taskAnalyzer');
+    taskAnalyzer.initialize();
+
+    const taskId = String((await pool.query(
+      `INSERT INTO tasks (title, description, tags, status)
+       VALUES ($1, $2, $3::text[], 'todo') RETURNING id`,
+      [
+        `Fix broken component API route ${tag()}`,
+        'Should stay empty on move to in-progress',
+        ['api', 'component', 'fix'],
+      ],
+    )).rows[0].id);
+    await grant(writer, taskId, 'write');
+
+    const moved = await rest(writer.restToken, 'PATCH', `/tasks/${taskId}`, { status: 'in-progress' });
+    expect(moved.status).toBe(200);
+
+    // Wait briefly to verify no async task.updated listener injects template subtasks.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await rows(taskId)).toEqual([]);
+  });
 });

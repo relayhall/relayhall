@@ -3,7 +3,40 @@ import type { BuiltInTheme } from '../utils/theme';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 
-export type AssetKind = 'logo' | 'favicon' | 'mark';
+export type ImageAssetKind = 'logo' | 'favicon' | 'mark';
+export type UploadableAssetKind = ImageAssetKind | 'font-body' | 'font-mono';
+export type AssetKind = UploadableAssetKind | 'custom-css' | 'custom-js';
+export type RadiusDensity = 'compact' | 'standard' | 'rounded';
+export type SidebarFooterPosition = 'beside' | 'below';
+export type BrandingSource = 'database' | 'brand-dir' | 'built-in';
+export type OrbBrandingMode = 'default' | 'text' | 'svg';
+
+export interface OrbBranding {
+  mode: OrbBrandingMode;
+  text: string | null;
+  svg: string | null;
+  colors: string[] | null;
+}
+
+export const DEFAULT_ORB_BRANDING: OrbBranding = {
+  mode: 'default',
+  text: null,
+  svg: null,
+  colors: null,
+};
+
+export type ThemeTokenKey =
+  | 'bgApp'
+  | 'bgSurface'
+  | 'bgElevated'
+  | 'borderSubtle'
+  | 'borderDefault'
+  | 'borderStrong'
+  | 'textPrimary'
+  | 'textSecondary'
+  | 'accentColor';
+
+export type PerThemeTokenOverrides = Partial<Record<BuiltInTheme, Partial<Record<ThemeTokenKey, string>>>>;
 
 export const APPEARANCE_LINK_KINDS = ['support', 'contact', 'privacy', 'status', 'custom'] as const;
 export type AppearanceLinkKind = typeof APPEARANCE_LINK_KINDS[number];
@@ -49,6 +82,13 @@ export interface AppearanceOverrides {
   description: string | null;
   links: AppearanceLink[];
   teamMarkdown: string | null;
+  themeTokens?: PerThemeTokenOverrides;
+  radiusDensity?: RadiusDensity | null;
+  sidebarFooterText?: string | null;
+  sidebarFooterUrl?: string | null;
+  sidebarFooterPosition?: SidebarFooterPosition;
+  customJsOnLogin?: boolean;
+  orbBranding?: OrbBranding;
 }
 export interface EffectiveAppearance extends Omit<AppearanceOverrides, 'displayName' | 'loginTitle' | 'loginSubtitle' | 'defaultTheme' | 'accentColor' | 'description' | 'teamMarkdown'> {
   displayName: string;
@@ -63,8 +103,8 @@ export interface AppearanceAsset {
   id: string;
   kind: AssetKind;
   mime: string;
-  width: number;
-  height: number;
+  width: number | null;
+  height: number | null;
   byteSize: number;
   sha256: string;
   url: string;
@@ -74,13 +114,31 @@ export interface AppearanceView {
   effective: EffectiveAppearance;
   assets: Partial<Record<AssetKind, AppearanceAsset>>;
   updatedAt: string | null;
+  source?: BrandingSource;
+  customJsHostEnabled?: boolean;
+  allowedScriptOrigins?: string[];
+}
+export interface AppearanceRuntimeView {
+  themeTokens: PerThemeTokenOverrides;
+  radiusDensity: RadiusDensity | null;
+  sidebarFooterText: string | null;
+  sidebarFooterUrl: string | null;
+  sidebarFooterPosition: SidebarFooterPosition;
+  fonts: { bodyUrl: string | null; monoUrl: string | null };
+  customCssUrl: string | null;
+  customJsUrl: string | null;
+  customJsEnabled: boolean;
+  customJsOnLogin: boolean;
+  scriptOrigins: string[];
+  source: BrandingSource;
+  orbBranding?: OrbBranding;
 }
 export interface AppearanceVersion {
   id: string;
   versionNo: number;
   snapshot: AppearanceOverrides;
   assetRefs: Partial<Record<AssetKind, string>>;
-  reason: 'save' | 'revert' | 'reset';
+  reason: 'save' | 'revert' | 'reset' | 'advanced-save' | 'safe-disable';
   createdAt: string;
   createdBy: string | null;
 }
@@ -129,10 +187,49 @@ export async function revertAppearance(versionNo: number): Promise<AppearanceVie
   return result.appearance;
 }
 
-export async function uploadAppearanceAsset(kind: AssetKind, file: File): Promise<AppearanceAsset> {
+export async function uploadAppearanceAsset(kind: UploadableAssetKind, file: File): Promise<AppearanceAsset> {
   const form = new FormData();
   form.append('asset', file);
   return bodyOrError(await authenticatedFetch(`${API_BASE}/appearance/assets/${kind}`, {
     method: 'POST', body: form,
   }));
+}
+
+export async function clearAppearanceFont(kind: 'font-body' | 'font-mono'): Promise<AppearanceView> {
+  const result = await bodyOrError(await authenticatedFetch(`${API_BASE}/appearance/assets/${kind}`, {
+    method: 'DELETE',
+  }));
+  return result.appearance;
+}
+
+export async function loadAppearanceRuntime(): Promise<AppearanceRuntimeView | null> {
+  try {
+    return await bodyOrError(await authenticatedFetch(`${API_BASE}/appearance/runtime`, { cache: 'no-store' }));
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCustomCss(input: { cssText: string; stepUpToken: string }): Promise<{ appearance: AppearanceView }> {
+  return bodyOrError(await authenticatedFetch(`${API_BASE}/appearance/custom-css`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  }));
+}
+
+export async function clearCustomCss(): Promise<{ appearance: AppearanceView }> {
+  return bodyOrError(await authenticatedFetch(`${API_BASE}/appearance/custom-css`, { method: 'DELETE' }));
+}
+
+export async function saveCustomJs(input: { jsText: string; includeLogin: boolean; stepUpToken: string }): Promise<{ appearance: AppearanceView }> {
+  return bodyOrError(await authenticatedFetch(`${API_BASE}/appearance/custom-js`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  }));
+}
+
+export async function clearCustomJs(): Promise<{ appearance: AppearanceView }> {
+  return bodyOrError(await authenticatedFetch(`${API_BASE}/appearance/custom-js`, { method: 'DELETE' }));
 }

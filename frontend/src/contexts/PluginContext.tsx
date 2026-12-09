@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useState, useCallback, ReactNode,
 import { authenticatedFetch } from '../utils/auth';
 import { PluginInfo, PluginNavItem, PluginsResponse, PluginRoute } from '../types/plugin';
 import { isIntentionalAbort, markDocumentAlive } from '../utils/fetchAbort';
+import { createVisibilityAwareInterval } from '../utils/visibilityPolling';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 const REFRESH_INTERVAL_MS = 60000; // 60 seconds
@@ -104,7 +105,6 @@ export function PluginProvider({ children }: PluginProviderProps) {
       const nextPlugins = data.plugins || [];
       const nextSnapshot = JSON.stringify(nextPlugins);
       if (!activeRef.current) return;
-      console.log('Plugins loaded:', nextPlugins.length, nextPlugins.map(p => p.name));
 
       if (nextSnapshot !== lastPluginsSnapshotRef.current) {
         lastPluginsSnapshotRef.current = nextSnapshot;
@@ -149,12 +149,12 @@ export function PluginProvider({ children }: PluginProviderProps) {
 
     initialFetch();
 
-    // Set up polling interval
-    const intervalId = setInterval(() => fetchPlugins(controller.signal), REFRESH_INTERVAL_MS);
+    // Set up polling interval (paused while the tab is hidden; one read on return)
+    const stopPolling = createVisibilityAwareInterval(() => { void fetchPlugins(controller.signal); }, REFRESH_INTERVAL_MS);
 
     return () => {
       activeRef.current = false;
-      clearInterval(intervalId);
+      stopPolling();
       if (retryTimeout) clearTimeout(retryTimeout);
       controller.abort();
     };

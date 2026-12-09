@@ -340,7 +340,22 @@ CONTROLS = [
      '        if False:\n            return True',
      {OWN_SERVICE}),
     ('an Assignee in the subtree is not own work', RING,
-     'return owner is not None and (owner == self.principal_id or owner in self.state.agents)', 'return False',
+     '        if owner is not None and owner == self.principal_id:\n'
+     '            return True\n'
+     '        vu = task.get("verifierUsability")\n'
+     '        if isinstance(vu, dict) and vu.get("usable") is True and vu.get("principalId") == self.principal_id and task.get("status") == "review":\n'
+     '            return False\n'
+     '        if service is not None and task.get("executionServiceId") == service:\n'
+     '            return True\n'
+     '        return owner is not None and (owner in self.state.agents)',
+     '        if False:\n'
+     '            return True\n'
+     '        vu = task.get("verifierUsability")\n'
+     '        if isinstance(vu, dict) and vu.get("usable") is True and vu.get("principalId") == self.principal_id and task.get("status") == "review":\n'
+     '            return False\n'
+     '        if service is not None and task.get("executionServiceId") == service:\n'
+     '            return True\n'
+     '        return False',
      {OWN_AGENT, OWN_OWNER}),
     ('an unknown own service is read as not own', RING,
      '        if task.get("executionServiceId") and service is None:\n            raise RingError("OWN_SERVICE_UNKNOWN")',
@@ -353,7 +368,7 @@ CONTROLS = [
      '            if task.get("verificationMode") not in (None, "service"):', '            if False:',
      {NOT_SERVICE}),
     ('stuck may start a run', RING,
-     '"stuck": ("notify", "ignore")}', '"stuck": ("run", "notify", "ignore")}',
+     '"stuck": ("notify", "ignore"),\n', '"stuck": ("run", "notify", "ignore"),\n',
      {STUCK_POLICY}),
     ('a person is notified on every pass', RING,
      '        if key in self.state.notified and self.state.notified[key] == (candidate.since or "-"):\n            return',

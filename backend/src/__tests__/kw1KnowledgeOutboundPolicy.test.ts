@@ -601,6 +601,7 @@ describe('owner decision D7(a), as amended by D1-d: the seam stays a TEST seam; 
       'services/KnowledgeContentStatistics.ts',
       'services/KnowledgeDialClient.ts',
       'services/KnowledgeDocumentStatusExecutor.ts',
+      'services/KnowledgeDocumentsResolveExecutor.ts',
       'services/KnowledgeEdgesExecutor.ts',
       'services/KnowledgeFanoutExecutor.ts',
       'services/KnowledgeGetExecutor.ts',
@@ -613,7 +614,7 @@ describe('owner decision D7(a), as amended by D1-d: the seam stays a TEST seam; 
     // KnowledgeNotesRelay, which the three executors hand their own option to. Slice G3 adds the backlinks and edges
     // executors, which hand theirs to the same relay. KV-S8 adds KnowledgeContentStatistics.
     for (const executor of ['services/KnowledgeBacklinksExecutor.ts', 'services/KnowledgeContentStatistics.ts', 'services/KnowledgeEdgesExecutor.ts',
-      'services/KnowledgeDocumentStatusExecutor.ts', 'services/KnowledgeFanoutExecutor.ts', 'services/KnowledgeGetExecutor.ts',
+      'services/KnowledgeDocumentStatusExecutor.ts', 'services/KnowledgeDocumentsResolveExecutor.ts', 'services/KnowledgeFanoutExecutor.ts', 'services/KnowledgeGetExecutor.ts',
       'services/KnowledgeLinksExecutor.ts', 'services/KnowledgeNeighbourhoodExecutor.ts', 'services/KnowledgeNotesListExecutor.ts', 'services/KnowledgeNotesRelay.ts']) {
       const lines = readShippedSource(executor).split(NEWLINE).filter((line) => line.includes('trustAnchors'));
       expect(lines.length).toBeGreaterThan(0);
@@ -782,7 +783,7 @@ describe('owner decision D7(a), as amended by D1-d: the seam stays a TEST seam; 
     // And nothing else in the shipped tree dials a knowledge source.
     const dialing = shippedFiles().filter((file) => /dialKnowledgeSource\(/.test(readShippedSource(file)));
     expect(dialing).toEqual([
-      'services/KnowledgeContentStatistics.ts', 'services/KnowledgeDialClient.ts', 'services/KnowledgeDocumentStatusExecutor.ts', 'services/KnowledgeFanoutExecutor.ts',
+      'services/CodeMapRelayService.ts', 'services/KnowledgeContentStatistics.ts', 'services/KnowledgeDialClient.ts', 'services/KnowledgeDocumentStatusExecutor.ts', 'services/KnowledgeDocumentsResolveExecutor.ts', 'services/KnowledgeFanoutExecutor.ts',
       'services/KnowledgeGetExecutor.ts', 'services/KnowledgeNotesRelay.ts', 'services/KnowledgeWriteExecutor.ts',
     ]);
   });

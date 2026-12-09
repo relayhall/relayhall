@@ -2,14 +2,23 @@ import '../../pages/BlueprintsPage.css';
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '../Button';
+import type { BlueprintOmittedUnitInput } from '../../types/blueprint';
 import { blueprintRequest, blueprintJson, blueprintError } from './api';
 
 export function BlueprintCapture({ phaseId, projectId, phaseName, onClose }: { phaseId: string; projectId: string; phaseName: string; onClose: () => void }) {
   const [name,setName]=useState(phaseName);const [pending,setPending]=useState(false);const [error,setError]=useState('');
   const navigate=useNavigate();
   const save=async()=>{if(pending)return;setPending(true);setError('');
-    try { const result=await blueprintRequest<{blueprint:{id:string;version:number}}>('/blueprints/capture',blueprintJson({phaseId,projectId,name}));
-      navigate('/blueprints?blueprint='+encodeURIComponent(result.blueprint.id)+'&version='+result.blueprint.version);
+    try {
+      const result = await blueprintRequest<{
+        blueprint: { id: string; version: number; omittedUnitInputs?: BlueprintOmittedUnitInput[] };
+        omittedUnitInputs?: BlueprintOmittedUnitInput[];
+      }>('/blueprints/capture', blueprintJson({ phaseId, projectId, name }));
+      const omittedUnitInputs = result.omittedUnitInputs ?? result.blueprint.omittedUnitInputs ?? [];
+      navigate(
+        '/blueprints?blueprint=' + encodeURIComponent(result.blueprint.id) + '&version=' + result.blueprint.version,
+        omittedUnitInputs.length > 0 ? { state: { omittedUnitInputs } } : undefined,
+      );
     } catch(cause){setError(blueprintError(cause).message);} finally{setPending(false);}
   };
   return <section className="blueprints-page blueprint-lifecycle" aria-label="Save Phase as Blueprint">

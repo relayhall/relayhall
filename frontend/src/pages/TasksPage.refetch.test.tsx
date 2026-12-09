@@ -19,8 +19,9 @@ vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 vi.mock('../hooks/useWebSocket', () => ({
   useWebSocket: () => ({ subscribe: vi.fn(() => vi.fn()) }),
 }));
+const toastWarning = vi.hoisted(() => vi.fn());
 vi.mock('../hooks/useToast', () => ({
-  useToast: () => ({ toasts: [], success: vi.fn(), warning: vi.fn() }),
+  useToast: () => ({ toasts: [], success: vi.fn(), warning: toastWarning }),
 }));
 vi.mock('../hooks/usePrincipals', () => ({
   usePrincipals: () => ({ byId: new Map(), principals: [] }),
@@ -29,7 +30,7 @@ vi.mock('../hooks/usePrincipals', () => ({
 vi.mock('../components/tasks/TaskColumn', () => ({
   TaskColumn: ({ status, tasks, onRestoreArchived }: { status: string; tasks: Array<{id:string;title:string}>; onRestoreArchived?: (id:string) => void }) => <section data-status={status}>{tasks.map(task => <button key={task.id}>{task.title}</button>)}{onRestoreArchived && <button onClick={() => onRestoreArchived('old')}>Restore old task</button>}</section>,
 }));
-vi.mock('../components/Toast', () => ({ ToastContainer: () => null }));
+vi.mock('../components/Toast', () => ({ TOAST_UNTIL_CLOSED: Number.POSITIVE_INFINITY, ToastContainer: () => null }));
 
 const ALL_STATUSES = ['ideas', 'todo', 'in-progress', 'review', 'stuck', 'completed', 'archived'];
 const createBoardColumns = () => Object.fromEntries(
@@ -274,7 +275,12 @@ test('late bulk outcome stays attributed while current filter query remains cohe
  const before = vi.mocked(authenticatedFetch).mock.calls.length;
  await act(async () => resolve(new Response(JSON.stringify({success: true, results: [{id, archived: false, code: 'NOT_COMPLETED'}]}))));
  await flushRequests();
- expect(screen.getByText(id)).toBeInTheDocument(); expect(screen.getByText('NOT_COMPLETED')).toBeInTheDocument();
+ // Card 861605b5 (E1434): the outcome is a warning toast whose Details names the Task; no standing panel.
+ const call = toastWarning.mock.calls.find(([message]) => String(message).startsWith('1 task was not archived'));
+ expect(call).toBeDefined();
+ await act(async () => { (call![2] as Array<{ label: string; onClick: () => void }>).find(a => a.label === 'Details')!.onClick(); });
+ expect(screen.getByRole('link', {name: `Task ${id.slice(0, 8)}`})).toHaveAttribute('href', `/tasks/${id}`);
+ expect(screen.getByText(/Task is no longer completed/)).toBeInTheDocument();
  expect(checkbox).toBeChecked();
  for (const [url] of vi.mocked(authenticatedFetch).mock.calls.slice(before).filter(([url]) => String(url).includes('/tasks/board?')))
   expect(new URL(String(url), 'https://relayhall.local').searchParams.get('projects')).toBe('RelayHall');

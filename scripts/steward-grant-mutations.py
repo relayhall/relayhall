@@ -217,8 +217,8 @@ CONTROLS = [
      None),
     # ── clause 3 and the ceiling ──
     ('C1', 'clause 3(d)', 'the type set gains task, report, phase and personality',
-     [(ARM, "export const STEWARD_GRANT_RESOURCE_TYPES: readonly GrantResourceType[] = ['project', 'skill', 'service'];",
-       "export const STEWARD_GRANT_RESOURCE_TYPES: readonly GrantResourceType[] = ['project', 'skill', 'service', 'task', 'report', 'phase', 'personality'];")],
+     [(ARM, "export const STEWARD_GRANT_RESOURCE_TYPES: readonly GrantResourceType[] = ['project', 'skill', 'service', 'tool'];",
+       "export const STEWARD_GRANT_RESOURCE_TYPES: readonly GrantResourceType[] = ['project', 'skill', 'service', 'tool', 'task', 'report', 'phase', 'personality'];")],
      None),
     ('C2', 'clause 3(b)', 'a NULL resourceId is no longer the named wildcard refusal',
      [(ARM, "      if (input.resourceId === undefined || input.resourceId === null) {\n",

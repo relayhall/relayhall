@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Users, RefreshCw, Search, Plus, X } from 'lucide-react';
 import { usePrincipals, useMyPrincipal } from '../hooks/usePrincipals';
@@ -14,9 +14,12 @@ import { mayChangeRoles } from '../utils/administratorSession';
 import type { Principal, PrincipalKind } from '../types/task';
 import { authenticatedFetch } from '../utils/auth';
 import './PrincipalsPage.css';
+import { ScrollTable } from '../components/ui/ScrollTable';
+import { SegmentedControl, type SegmentedOption } from '../components/ui/SegmentedControl';
 
 const KIND_ORDER: PrincipalKind[] = ['human', 'service', 'agent'];
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
+const SEARCH_DEBOUNCE_MS = 250;
 
 /* Presentational mirror of the server rules in routes/principals.ts: the
    `system` principal backs internal writes and the owner (`dashboard_user`)
@@ -31,7 +34,16 @@ const PROTECTED_HANDLES: Record<string, string> = {
    but it no longer crowds the live directory: each kind folds its non-active
    rows into one collapsed section, with a count. Nothing is deleted. */
 type StatusFilter = 'all' | 'active' | 'non-active';
-type SortKey = 'handle' | 'last-seen';
+type SortKey = 'handle' | 'kind' | 'last-seen';
+type PrincipalsTab = 'directory' | 'roles';
+
+const principalsTabId = (tab: PrincipalsTab): string => `principals-tab-${tab}`;
+const principalsPanelId = (tab: PrincipalsTab): string => `principals-panel-${tab}`;
+const PRINCIPALS_TAB_IDS = { tabId: principalsTabId, panelId: principalsPanelId };
+const PRINCIPALS_TAB_OPTIONS: Array<SegmentedOption<PrincipalsTab>> = [
+  { value: 'directory', label: 'Identities' },
+  { value: 'roles', label: 'Roles & passwords' },
+];
 
 function lastSeenValue(principal: Principal): number {
   const seen = principal.lastSeenAt ? new Date(principal.lastSeenAt).getTime() : NaN;
@@ -65,37 +77,233 @@ function formatLastSeen(value?: string | null): string {
  * An operator therefore sees the role acts and none of the directory.
  */
 export const PrincipalsPage: React.FC = () => {
-  // Card 419b1909 (subtask 2085330): this page reads the directory through
-  // the server's pages (GET /principals?limit=200, then nextCursor), the same
-  // paging REST, MCP and the CLI expose; the count is the server's total of
-  // principals this session may list. The role acts pick their targets from
-  // the same read, as they did in the Access manager.
-  const { principals, total, loading, unavailable, failed, reload } = usePrincipals({ paged: true });
   const { me, scopes, settingsSurfaces, loading: identityLoading } = useMyPrincipal();
   const audience = adminAudienceFrom({ me, scopes, settingsSurfaces }, false);
   const directoryVisible = identitiesDirectoryVisible({ surfaces: audience.surfaces, canManage: audience.canManage });
   const roleActsVisible = mayChangeRoles(me?.role ?? null, scopes);
+
+  const [searchParams] = useSearchParams();
+  const openId = searchParams.get('identity');
+  const [activeTab, setActiveTab] = useState<PrincipalsTab>(() => (
+    searchParams.get('tab') === 'roles' ? 'roles' : 'directory'
+  ));
+  const [query, setQuery] = useState('');
+  const [serverQuery, setServerQuery] = useState('');
+  const [kindFilter, setKindFilter] = useState<PrincipalKind | 'all'>('all');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [sortBy, setSortBy] = useState<SortKey>('handle');
+  const [roleTargetSearch, setRoleTargetSearch] = useState('');
+  const [debouncedRoleSearch, setDebouncedRoleSearch] = useState('');
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setServerQuery('');
+      return;
+    }
+    const timer = window.setTimeout(() => setServerQuery(trimmed), SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  useEffect(() => {
+    const trimmed = roleTargetSearch.trim();
+    if (!trimmed) {
+      setDebouncedRoleSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedRoleSearch(trimmed), SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [roleTargetSearch]);
+
+  const effectiveTab: PrincipalsTab = !directoryVisible
+    ? 'roles'
+    : (activeTab === 'roles' && roleActsVisible ? 'roles' : 'directory');
+
+  const activeKinds = useMemo<PrincipalKind[]>(
+    () => (kindFilter === 'all' ? KIND_ORDER : [kindFilter]),
+    [kindFilter],
+  );
+  const dirEnabled = !identityLoading && directoryVisible && effectiveTab === 'directory';
+  const rolesEnabled = !identityLoading && roleActsVisible && effectiveTab === 'roles';
+
+  const dirHuman = usePrincipals({
+    paged: true,
+    enabled: dirEnabled && (kindFilter === 'all' || kindFilter === 'human'),
+    q: serverQuery,
+    kind: 'human',
+    status: statusFilter,
+    sort: sortBy,
+  });
+  const dirService = usePrincipals({
+    paged: true,
+    enabled: dirEnabled && (kindFilter === 'all' || kindFilter === 'service'),
+    q: serverQuery,
+    kind: 'service',
+    status: statusFilter,
+    sort: sortBy,
+  });
+  const dirAgent = usePrincipals({
+    paged: true,
+    enabled: dirEnabled && (kindFilter === 'all' || kindFilter === 'agent'),
+    q: serverQuery,
+    kind: 'agent',
+    status: statusFilter,
+    sort: sortBy,
+  });
+
+  // Query each eligible kind independently on Roles & passwords so large numbers
+  // of agents never crowd out humans or services on page 1.
+  const rolesHuman = usePrincipals({
+    paged: true,
+    enabled: rolesEnabled,
+    q: debouncedRoleSearch,
+    kind: 'human',
+    status: 'active',
+    sort: 'handle',
+  });
+  const rolesService = usePrincipals({
+    paged: true,
+    enabled: rolesEnabled,
+    q: debouncedRoleSearch,
+    kind: 'service',
+    status: 'active',
+    sort: 'handle',
+  });
+  const rolesAgent = usePrincipals({
+    paged: true,
+    enabled: rolesEnabled,
+    q: debouncedRoleSearch,
+    kind: 'agent',
+    status: 'active',
+    sort: 'handle',
+  });
+
+  const dirByKind = useMemo<Record<PrincipalKind, ReturnType<typeof usePrincipals>>>(
+    () => ({ human: dirHuman, service: dirService, agent: dirAgent }),
+    [dirHuman, dirService, dirAgent],
+  );
+
+  const principals = useMemo(() => {
+    const seen = new Set<string>();
+    const combined: Principal[] = [];
+    for (const kind of activeKinds) {
+      for (const row of dirByKind[kind].principals) {
+        if (row.kind === kind && !seen.has(row.id)) {
+          seen.add(row.id);
+          combined.push(row);
+        }
+      }
+    }
+    return combined;
+  }, [activeKinds, dirByKind]);
+
+  const rolesHumanPrincipals = useMemo(
+    () => rolesHuman.principals.filter((p) => p.kind === 'human'),
+    [rolesHuman.principals],
+  );
+  const rolePrincipals = useMemo(() => {
+    const seen = new Set<string>();
+    const combined: Principal[] = [];
+    const pairs: Array<[PrincipalKind, Principal[]]> = [
+      ['human', rolesHuman.principals],
+      ['service', rolesService.principals],
+      ['agent', rolesAgent.principals],
+    ];
+    for (const [kind, rows] of pairs) {
+      for (const row of rows) {
+        if (row.kind === kind && !seen.has(row.id)) {
+          seen.add(row.id);
+          combined.push(row);
+        }
+      }
+    }
+    return combined;
+  }, [rolesHuman.principals, rolesService.principals, rolesAgent.principals]);
+
+  const totalCount = useMemo(
+    () => activeKinds.reduce((sum, kind) => {
+      const qState = dirByKind[kind];
+      if (typeof qState.total === 'number') return sum + qState.total;
+      return sum + qState.principals.filter((p) => p.kind === kind).length;
+    }, 0),
+    [activeKinds, dirByKind],
+  );
+  const rolesTotalCount = useMemo(() => {
+    const entries: Array<[PrincipalKind, ReturnType<typeof usePrincipals>]> = [
+      ['human', rolesHuman],
+      ['service', rolesService],
+      ['agent', rolesAgent],
+    ];
+    return entries.reduce((sum, [kind, qState]) => {
+      if (typeof qState.total === 'number') return sum + qState.total;
+      return sum + qState.principals.filter((p) => p.kind === kind).length;
+    }, 0);
+  }, [rolesHuman, rolesService, rolesAgent]);
+
+  const loading = activeKinds.some((kind) => dirByKind[kind].loading);
+  const unavailable = activeKinds.every((kind) => dirByKind[kind].unavailable);
+  const failed = activeKinds.some((kind) => dirByKind[kind].failed);
+  const pageHasMore = activeKinds.some((kind) => Boolean(dirByKind[kind].hasMore));
+
+  const reload = useCallback(() => {
+    if (effectiveTab === 'roles') {
+      void rolesHuman.reload();
+      void rolesService.reload();
+      void rolesAgent.reload();
+      return;
+    }
+    for (const kind of activeKinds) {
+      void dirByKind[kind].reload();
+    }
+  }, [effectiveTab, activeKinds, dirByKind, rolesHuman, rolesService, rolesAgent]);
+
   const [panelNotice, setPanelNotice] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
   const surface = useCallback((kind: 'notice' | 'error', message: string) => {
     if (kind === 'notice') { setPanelNotice(message); setPanelError(null); }
     else { setPanelError(message); setPanelNotice(null); }
   }, []);
-  // Card caea70ef: `?identity=<id>` opens one identity's detail page inside
-  // this page, so it needs no route of its own. Since card 94e78d19 (ADM-S3)
-  // it is behind the directory's own guard, not only the page guard: a session
-  // that may not see the directory gets neither the detail view nor its
-  // not-found state. The id is only ever matched against the directory below;
-  // nothing is asked about an id the directory lacks.
-  const [searchParams] = useSearchParams();
-  const openId = searchParams.get('identity');
-  const [query, setQuery] = useState('');
-  const [kindFilter, setKindFilter] = useState<PrincipalKind | 'all'>('all');
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [sortBy, setSortBy] = useState<SortKey>('handle');
   const [showCreate, setShowCreate] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
+  const [lastDirectoryTotal, setLastDirectoryTotal] = useState<number | null>(null);
+  const hasDirectoryFilters = Boolean(query.trim() || serverQuery || kindFilter !== 'all' || statusFilter !== 'all');
+  useEffect(() => {
+    if (!identityLoading && directoryVisible && effectiveTab === 'directory' && !hasDirectoryFilters && !loading && !failed) {
+      setLastDirectoryTotal(totalCount);
+    }
+  }, [identityLoading, directoryVisible, effectiveTab, hasDirectoryFilters, loading, failed, totalCount]);
+
+  const [extraOpened, setExtraOpened] = useState<{ id: string; principal: Principal | null; loading: boolean; failed: boolean } | null>(null);
+  const openedInPage = openId ? principals.find((p) => p.id === openId) : undefined;
+
+  useEffect(() => {
+    if (!directoryVisible || !openId || openedInPage || loading || !pageHasMore) {
+      setExtraOpened(null);
+      return;
+    }
+    let cancelled = false;
+    setExtraOpened({ id: openId, principal: null, loading: true, failed: false });
+    (async () => {
+      try {
+        const res = await authenticatedFetch(`${API_BASE_URL}/principals/${encodeURIComponent(openId)}`);
+        if (cancelled) return;
+        if (res.status === 404) {
+          setExtraOpened({ id: openId, principal: null, loading: false, failed: false });
+          return;
+        }
+        if (!res.ok) {
+          setExtraOpened({ id: openId, principal: null, loading: false, failed: true });
+          return;
+        }
+        const data = await res.json();
+        setExtraOpened({ id: openId, principal: data?.principal ?? null, loading: false, failed: false });
+      } catch {
+        if (!cancelled) setExtraOpened({ id: openId, principal: null, loading: false, failed: true });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [directoryVisible, openId, openedInPage, loading, pageHasMore]);
 
   const togglePrincipal = async (principal: Principal) => {
     if (togglingId) return;
@@ -118,41 +326,51 @@ export const PrincipalsPage: React.FC = () => {
 
   const grouped = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    const matches = principals.filter(p => {
-      if (kindFilter !== 'all' && p.kind !== kindFilter) return false;
-      if (!needle) return true;
-      return (
-        p.handle.toLowerCase().includes(needle) ||
-        (p.displayName || '').toLowerCase().includes(needle) ||
-        (p.role || '').toLowerCase().includes(needle)
-      );
-    });
-
     const order = (a: Principal, b: Principal) => (sortBy === 'last-seen'
       ? lastSeenValue(b) - lastSeenValue(a) || a.handle.localeCompare(b.handle)
-      : a.handle.localeCompare(b.handle));
-    return KIND_ORDER.map(kind => {
-      const ofKind = matches.filter(p => p.kind === kind).sort(order);
+      : sortBy === 'kind'
+        ? a.kind.localeCompare(b.kind) || a.handle.localeCompare(b.handle)
+        : a.handle.localeCompare(b.handle));
+
+    return activeKinds.map((kind) => {
+      const qState = dirByKind[kind];
+      const kindPrincipals = qState.principals.filter((p) => p.kind === kind);
+      const matches = kindPrincipals.filter((p) => {
+        if (!needle) return true;
+        return (
+          p.handle.toLowerCase().includes(needle) ||
+          (p.displayName || '').toLowerCase().includes(needle) ||
+          (p.role || '').toLowerCase().includes(needle)
+        );
+      }).sort(order);
+      const kindTotal = typeof qState.total === 'number' ? qState.total : kindPrincipals.length;
       return {
         kind,
-        rows: statusFilter === 'non-active' ? [] : ofKind.filter(p => p.status === 'active'),
-        folded: statusFilter === 'active' ? [] : ofKind.filter(p => p.status !== 'active'),
+        loadedCount: kindPrincipals.length,
+        totalCount: kindTotal,
+        hasMore: Boolean(qState.hasMore),
+        loadingMore: Boolean(qState.loadingMore),
+        loadMore: qState.loadMore,
+        rows: statusFilter === 'non-active' ? [] : matches.filter((p) => p.status === 'active'),
+        folded: statusFilter === 'active' ? [] : matches.filter((p) => p.status !== 'active'),
       };
-    }).filter(group => group.rows.length + group.folded.length > 0);
-  }, [principals, query, kindFilter, statusFilter, sortBy]);
+    }).filter((group) => group.rows.length + group.folded.length > 0);
+  }, [activeKinds, dirByKind, query, statusFilter, sortBy]);
 
-  const counts = useMemo(() => {
-    const byKind = new Map<PrincipalKind, number>();
-    for (const p of principals) byKind.set(p.kind, (byKind.get(p.kind) || 0) + 1);
-    return byKind;
-  }, [principals]);
-
-  const filtersActive = Boolean(query.trim() || kindFilter !== 'all' || statusFilter !== 'all');
+  const filtersActive = Boolean(query.trim() || serverQuery || kindFilter !== 'all' || statusFilter !== 'all');
+  const clearFilters = () => {
+    setQuery('');
+    setServerQuery('');
+    setKindFilter('all');
+    setStatusFilter('all');
+  };
 
   const renderTable = (rows: Principal[], label: string) => (
-    /* Scrolls horizontally at narrow widths, so it is reachable from the
-       keyboard and named (walkthrough item R14). */
-    <div className="principals-table" role="table" aria-label={label} tabIndex={0}>
+    /* Scrolls horizontally at narrow widths inside the shared table frame,
+       whose scroll region is reachable from the keyboard and named
+       (walkthrough item R14, E1196). */
+    <ScrollTable caption={label}>
+    <div className="principals-table" role="table" aria-label={label}>
       <div className="principals-row principals-row--head" role="row">
         <span role="columnheader">Identity</span>
         <span role="columnheader">Role</span>
@@ -214,6 +432,7 @@ export const PrincipalsPage: React.FC = () => {
         </div>
       ))}
     </div>
+    </ScrollTable>
   );
 
   // Nothing is drawn until the identity read has answered, so no gate decides
@@ -234,16 +453,18 @@ export const PrincipalsPage: React.FC = () => {
       {panelError && <div className="principals-error" role="alert">{panelError}</div>}
       {panelNotice && <div className="axm-notice" role="status">{panelNotice}</div>}
       <RolePanel
-        principals={principals}
+        principals={rolePrincipals}
         issuerRole={me?.role ?? null}
         ownPrincipalId={me?.id ?? null}
         onChanged={reload}
+        onSearchTargets={setRoleTargetSearch}
         surface={surface}
       />
       <SetPasswordPanel
-        principals={principals}
+        principals={rolesHumanPrincipals}
         issuerRole={me?.role ?? null}
         ownPrincipalId={me?.id ?? null}
+        onSearchTargets={setRoleTargetSearch}
         surface={surface}
       />
     </>
@@ -251,7 +472,7 @@ export const PrincipalsPage: React.FC = () => {
 
   // THE DETAIL BRANCH, behind the directory's guard (design 5.1 rule 7).
   if (directoryVisible && openId) {
-    const opened = principals.find((p) => p.id === openId);
+    const opened = openedInPage ?? (extraOpened?.id === openId ? extraOpened.principal : null);
     if (opened) {
       return (
         <IdentityDetailPage
@@ -263,12 +484,14 @@ export const PrincipalsPage: React.FC = () => {
         />
       );
     }
+    const detailLoading = loading || (extraOpened?.id === openId && extraOpened.loading);
+    const detailFailed = failed || (extraOpened?.id === openId && extraOpened.failed);
     return (
       <div className="principals-page">
         <Link className="principals-back" to="/admin/identities">Back to Identities</Link>
-        {loading ? (
+        {detailLoading ? (
           <div className="principals-empty" role="status">Loading…</div>
-        ) : failed ? (
+        ) : detailFailed ? (
           <div className="principals-error" role="alert">
             Could not load principals. <button className="principals-inline-retry" onClick={reload}>Retry</button>
           </div>
@@ -297,25 +520,11 @@ export const PrincipalsPage: React.FC = () => {
     );
   }
 
-  return (
-    <div className="principals-page">
-      <div className="principals-header">
-        <div className="principals-title">
-          <Users size={20} />
-          <h1>Identities</h1>
-          <span className="principals-count">{total ?? principals.length}</span>
-        </div>
-        <div className="principals-header-actions">
-          <RequestChangeDrawerButton target={{ kind: 'identity', principals }} />
-          <Button variant="primary" icon={<Plus size={16} />} onClick={() => setShowCreate(value => !value)}>
-            Create identity
-          </Button>
-          <button className="principals-refresh" onClick={reload} aria-label="Refresh principals">
-            <RefreshCw size={16} />
-          </button>
-        </div>
-      </div>
-
+  const headerTotalCount = effectiveTab === 'roles'
+    ? (lastDirectoryTotal !== null ? lastDirectoryTotal : rolesTotalCount)
+    : totalCount;
+  const directoryPanel = (
+    <>
       {/* Card 66496447 (absorbed into a2d1e317): say when to use which. */}
       <p className="principals-intro">
         People, agents and services RelayHall can attribute work to. Use <strong>Create identity</strong>
@@ -340,17 +549,22 @@ export const PrincipalsPage: React.FC = () => {
           The identity substrate is not migrated on this environment yet, so there are no
           principals to show.
         </div>
-      ) : loading ? (
+      ) : loading && principals.length === 0 ? (
         <div className="principals-empty">Loading…</div>
-      ) : failed ? (
+      ) : failed && principals.length === 0 ? (
         // A failed lookup must not read as "there are no principals".
         <div className="principals-error" role="alert">
           Could not load principals. <button className="principals-inline-retry" onClick={reload}>Retry</button>
         </div>
-      ) : principals.length === 0 ? (
+      ) : principals.length === 0 && !filtersActive ? (
         <div className="principals-empty">No principals found.</div>
       ) : (
         <>
+          {failed && (
+            <div className="principals-error" role="alert">
+              Could not load all principals. <button className="principals-inline-retry" onClick={reload}>Retry</button>
+            </div>
+          )}
           <div className="principals-controls">
             <div className="principals-search">
               <Search size={16} />
@@ -366,7 +580,7 @@ export const PrincipalsPage: React.FC = () => {
                   type="button"
                   className="principals-search-clear"
                   aria-label="Clear search"
-                  onClick={() => setQuery('')}
+                  onClick={() => { setQuery(''); setServerQuery(''); }}
                 >
                   <X size={16} />
                 </button>
@@ -378,7 +592,7 @@ export const PrincipalsPage: React.FC = () => {
                 className={`principals-kind-filter ${kindFilter === 'all' ? 'principals-kind-filter--active' : ''}`}
                 onClick={() => setKindFilter('all')}
               >
-                All ({principals.length})
+                All
               </button>
               {KIND_ORDER.map(kind => (
                 <button
@@ -387,7 +601,7 @@ export const PrincipalsPage: React.FC = () => {
                   className={`principals-kind-filter ${kindFilter === kind ? 'principals-kind-filter--active' : ''}`}
                   onClick={() => setKindFilter(kind)}
                 >
-                  {kind} ({counts.get(kind) || 0})
+                  {kind}
                 </button>
               ))}
             </div>
@@ -401,6 +615,7 @@ export const PrincipalsPage: React.FC = () => {
             <label className="principals-select" htmlFor="principals-sort">Sort
               <select id="principals-sort" className="principals-select-control" value={sortBy} onChange={(e) => setSortBy(e.target.value as SortKey)}>
                 <option value="handle">Handle A to Z</option>
+                <option value="kind">Kind, then handle</option>
                 <option value="last-seen">Last seen, newest first</option>
               </select>
             </label>
@@ -409,10 +624,7 @@ export const PrincipalsPage: React.FC = () => {
           {grouped.length === 0 && filtersActive ? (
             <div className="principals-empty">
               No principals match the current filters.{' '}
-              <button
-                className="principals-inline-retry"
-                onClick={() => { setQuery(''); setKindFilter('all'); setStatusFilter('all'); }}
-              >
+              <button className="principals-inline-retry" onClick={clearFilters}>
                 Clear filters
               </button>
             </div>
@@ -420,7 +632,14 @@ export const PrincipalsPage: React.FC = () => {
 
           {grouped.map(group => (
             <section key={group.kind} className="principals-group">
-              <h2 className="principals-group-title">{group.kind}</h2>
+              <div className="principals-group-head">
+                <h2 className="principals-group-title">{group.kind}</h2>
+                <span className="principals-group-count">
+                  {group.hasMore
+                    ? `Showing ${group.loadedCount} of ${group.totalCount}`
+                    : String(group.totalCount)}
+                </span>
+              </div>
               {group.rows.length > 0 && renderTable(group.rows, 'Accounts')}
               {group.folded.length > 0 && (
                 <details className="principals-folded" open={statusFilter === 'non-active'}>
@@ -430,11 +649,85 @@ export const PrincipalsPage: React.FC = () => {
                   {renderTable(group.folded, `Non-active ${group.kind} identities`)}
                 </details>
               )}
+              {group.hasMore && (() => {
+                const remaining = Math.max(0, group.totalCount - group.loadedCount);
+                const kindLabel = `${group.kind} identities`;
+                const loadMoreLabel = group.loadingMore
+                  ? `Loading more ${kindLabel}…`
+                  : remaining > 0
+                    ? `Load more ${kindLabel} (showing ${group.loadedCount} of ${group.totalCount} — ${remaining} remaining)`
+                    : `Load more ${kindLabel} (showing ${group.loadedCount} of ${group.totalCount})`;
+                return (
+                  <div className="principals-group-pagination">
+                    <Button
+                      variant="secondary"
+                      size="standard"
+                      fullWidth
+                      ariaDisabled={group.loadingMore}
+                      onClick={() => {
+                        if (!group.loadingMore) void group.loadMore?.();
+                      }}
+                    >
+                      {loadMoreLabel}
+                    </Button>
+                  </div>
+                );
+              })()}
             </section>
           ))}
+
+          {(principals.length > 0 || totalCount > 0) && (
+            <div className="principals-pagination">
+              <span className="principals-pagination-status">
+                Showing {principals.length} of {totalCount} identities
+              </span>
+            </div>
+          )}
         </>
       )}
-      {roleActs}
+    </>
+  );
+
+  return (
+    <div className="principals-page">
+      <div className="principals-header">
+        <div className="principals-title">
+          <Users size={20} />
+          <h1>Identities</h1>
+          <span className="principals-count">{headerTotalCount}</span>
+        </div>
+        <div className="principals-header-actions">
+          <RequestChangeDrawerButton target={{ kind: 'identity', principals }} />
+          <Button variant="primary" icon={<Plus size={16} />} onClick={() => setShowCreate(value => !value)}>
+            Create identity
+          </Button>
+          <button className="principals-refresh" onClick={reload} aria-label="Refresh principals">
+            <RefreshCw size={16} />
+          </button>
+        </div>
+      </div>
+
+      {roleActsVisible ? (
+        <>
+          <SegmentedControl<PrincipalsTab>
+            ariaLabel="Identities sections"
+            className="principals-tabs"
+            options={PRINCIPALS_TAB_OPTIONS}
+            value={effectiveTab}
+            onChange={setActiveTab}
+            tabs={PRINCIPALS_TAB_IDS}
+          />
+          <div
+            role="tabpanel"
+            id={principalsPanelId(effectiveTab)}
+            aria-labelledby={principalsTabId(effectiveTab)}
+            tabIndex={0}
+            className="principals-panel"
+          >
+            {effectiveTab === 'roles' ? roleActs : directoryPanel}
+          </div>
+        </>
+      ) : directoryPanel}
     </div>
   );
 };

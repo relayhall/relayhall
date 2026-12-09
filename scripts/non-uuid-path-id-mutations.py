@@ -8,6 +8,7 @@ Receipts include exact failing test names and source SHA-256 before/after.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -32,8 +33,10 @@ def run(out, label, live=False, pattern=None):
         args += ['--testPathIgnorePatterns=/node_modules/']
     if pattern:
         args += ['--testNamePattern=' + pattern]
+    env = os.environ.copy()
+    env.setdefault('RELAYHALL_GATEWAY_BORDER_ENABLED', 'true')
     with (out / (label + '.log')).open('w', encoding='utf-8') as log:
-        result = subprocess.run(args, cwd=BACKEND, stdout=log, stderr=subprocess.STDOUT, timeout=180)
+        result = subprocess.run(args, cwd=BACKEND, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=180)
     data = json.loads(target.read_text(encoding='utf-8'))
     return result.returncode, data
 
@@ -60,7 +63,7 @@ def main():
     names = [case['fullName'] for case in assertions(base)]
     malformed = lambda family, param: rf'^{family} mocked route census .* :{param} malformed '
     mutations = [
-        ('project-id', 'middleware/sharedAuthorization.ts', 'if (await refuseMalformedProjectId(req, res, actor, mountedPath, required, ownerChange)) return;', 'if (false && await refuseMalformedProjectId(req, res, actor, mountedPath, required, ownerChange)) return;', 0, r'^projects mocked route census .* :id malformed |^projects mocked route census (POST /:id/brief|PUT /:id/owner|PUT /:id/default-verifier) :id route-specific|^a Project is addressed by its id: refused by shape before any read (root|an Account the owner-change)'),
+        ('project-id', 'middleware/sharedAuthorization.ts', 'if (await refuseMalformedProjectId(req, res, actor, mountedPath, required, ownerChange)) return;', 'if (false && await refuseMalformedProjectId(req, res, actor, mountedPath, required, ownerChange)) return;', 0, r'^projects mocked route census .* :id malformed |^projects mocked route census (POST /:id/brief|PUT /:id/owner|PUT /:id/default-verifier|PUT /:id/default-shepherd|PUT /:id/default-role-profiles/:role) :id route-specific|^a Project is addressed by its id: refused by shape before any read (root|an Account the owner-change)'),
         ('project-resource-id', 'routes/projects.ts', "router.param('resourceId', pathUuidParam('INVALID_RESOURCE_ID', 'resource'));", '', 0, malformed('projects', 'resourceId')),
         ('project-skill-id', 'routes/projects.ts', "router.param('skillId', pathUuidParam('INVALID_SKILL_ID', 'skill'));", '', 0, malformed('projects', 'skillId')),
         ('personality-id', 'middleware/sharedAuthorization.ts', 'if (!isFullUuid(personalityId)) {', 'if (false && !isFullUuid(personalityId)) {', 0, malformed('personalities', 'id') + r'|^R1 spelling variants personalities .* malformed |^R1 spelling variants personalities PATCH .* a family-scoped caller|^R1 reviewer reproduction (PATCH|DELETE) '),

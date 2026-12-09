@@ -23,6 +23,8 @@ import { ScimError } from '../services/identity/ScimProvisioningService';
 import {
   SCIM_GROUP_MAPPED_ATTRIBUTES,
   SCIM_GROUP_SCHEMA,
+  excludesMembers,
+  parseGroupFilter,
   parsePatchPath,
   readMembers,
   scimGroupProvisioningService,
@@ -291,5 +293,55 @@ describe('the negatives this rung refuses on purpose', () => {
     expect(thrown).toBeInstanceOf(ScimError);
     expect((thrown as ScimError).scimType).toBe('invalidValue');
     expect((thrown as ScimError).message).toContain('externalId');
+  });
+});
+
+// ── G2 — the Groups listing answers its filter (SSO recipe gap G2) ─────────
+//
+// The HTTP half (a filtered GET answers only the matching resource, and an
+// UNFILTERED answer fails the assertion) is in `directoryCarriageLive.test.ts`
+// against a real database; these are the parser's own boundaries.
+
+describe('G2: the Groups filter is two enumerated eq forms', () => {
+  it('parses displayName eq and externalId eq, case-insensitive in name and operator', () => {
+    expect(parseGroupFilter('displayName eq "Engineering"')).toEqual({ attribute: 'displayName', value: 'Engineering' });
+    expect(parseGroupFilter('DISPLAYNAME EQ "Engineering"')).toEqual({ attribute: 'displayName', value: 'Engineering' });
+    expect(parseGroupFilter('  externalId eq "0b5c-11"  ')).toEqual({ attribute: 'externalId', value: '0b5c-11' });
+    expect(parseGroupFilter('externalid Eq "0b5c-11"')).toEqual({ attribute: 'externalId', value: '0b5c-11' });
+    // An escaped quote is part of the value, not its end.
+    expect(parseGroupFilter('displayName eq "R\\"D"')).toEqual({ attribute: 'displayName', value: 'R"D' });
+    // The VALUE keeps its case: case folding is the comparison's job, per attribute.
+    expect(parseGroupFilter('displayName eq "MiXeD"').value).toBe('MiXeD');
+  });
+
+  it.each([
+    ['another attribute', 'id eq "x"'],
+    ['another operator', 'displayName co "Eng"'],
+    ['a compound expression', 'displayName eq "a" and externalId eq "b"'],
+    ['a members filter', 'members[value eq "x"]'],
+    ['an unquoted value', 'displayName eq Engineering'],
+    ['the empty expression', ''],
+  ])('refuses %s with 400 invalidFilter rather than answering everything', (_label, filter) => {
+    let thrown: unknown;
+    try { parseGroupFilter(filter); } catch (error) { thrown = error; }
+    expect(thrown).toBeInstanceOf(ScimError);
+    expect((thrown as ScimError).status).toBe(400);
+    expect((thrown as ScimError).scimType).toBe('invalidFilter');
+  });
+
+  it('excludedAttributes=members omits members; anything else keeps them', () => {
+    const record: any = {
+      id: 'r-1', externalGroupRef: 'ref', displayName: 'Eng', scimExternalId: 'ext',
+      members: ['a'], firstSeenAt: new Date(0), updatedAt: new Date(0),
+    };
+    expect(excludesMembers('members')).toBe(true);
+    expect(excludesMembers('Members')).toBe(true);
+    expect(excludesMembers('displayName,members')).toBe(true);
+    expect(excludesMembers(`${SCIM_GROUP_SCHEMA}:members`)).toBe(true);
+    expect(excludesMembers(['members'])).toBe(true);
+    expect(excludesMembers(undefined)).toBe(false);
+    expect(excludesMembers('displayName')).toBe(false);
+    expect(scimGroupResource(record, { excludeMembers: true }).members).toBeUndefined();
+    expect(scimGroupResource(record).members).toEqual([expect.objectContaining({ value: 'a' })]);
   });
 });

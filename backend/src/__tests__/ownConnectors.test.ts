@@ -31,7 +31,10 @@ jest.mock('../db/connection', () => ({
 import { pool } from '../db/connection';
 import principalsRouter from '../routes/principals';
 import { credentialState, summarizeObjectCap } from '../services/OwnConnectorsService';
+import { auditService } from '../services/AuditService';
+import { serviceRegistry, ServiceRegistryError } from '../services/ServiceRegistry';
 import { composeBootstrapPrompt, composeConfigurationGuidance } from '../utils/onboardingPack';
+import { requiredScopeFor } from '../utils/scopeMap';
 
 const ALICE = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const BOB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -147,6 +150,7 @@ beforeEach(() => {
     if (sql.includes(CREDENTIAL_QUERY)) {
       return { rows: [LIVE_CREDENTIAL, REVOKED_CREDENTIAL, AGENT_CREDENTIAL] };
     }
+    if (sql.includes('FROM telemetry_frames')) return { rows: [] };
     throw new Error(`unexpected sql: ${sql.slice(0, 120)}`);
   });
 });
@@ -190,6 +194,51 @@ describe('GET /principals/me/connectors — the caller own chain', () => {
     // Connector: the chain the page draws is the chain the read model built.
     expect(connector.agents[0].credentials.map((c: any) => c.id)).toEqual([AGENT_CREDENTIAL.id]);
     expect(connector.credentials.map((c: any) => c.id)).not.toContain(AGENT_CREDENTIAL.id);
+  });
+
+  it('RELAYHAL-33: queries and returns stored + derived automationMarked fields across GET /principals/me/connectors', async () => {
+    connectorRows = [
+      {
+        ...CONNECTOR_ROW,
+        account_kind: 'human',
+        service_kind: 'connector',
+        automation_marked: true,
+        automation_marked_by_principal_id: ALICE,
+        automation_marked_at: new Date('2026-12-08T10:00:00Z'),
+      },
+      {
+        ...CONNECTOR_ROW,
+        id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+        service_id: '88888888-8888-4888-8888-888888888888',
+        slug: 'derived-bot',
+        name: 'Derived Bot',
+        account_kind: 'service',
+        service_kind: 'connector',
+        automation_marked: false,
+        automation_marked_by_principal_id: null,
+        automation_marked_at: null,
+      },
+    ];
+    const response = await get();
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    const connectorQuery = statements.find((s) => s.sql.includes('JOIN services s ON s.principal_id = p.id'))!;
+    expect(connectorQuery.sql).toContain('s.automation_marked');
+    expect(connectorQuery.sql).toContain('acct.kind AS account_kind');
+    expect(body.connectors[0].service).toMatchObject({
+      automationMarked: true,
+      automationMarkStored: true,
+      automationMarkDerived: false,
+      automationMarkedByPrincipalId: ALICE,
+      automationMarkedAt: '2026-12-08T10:00:00.000Z',
+    });
+    expect(body.connectors[1].service).toMatchObject({
+      automationMarked: true,
+      automationMarkStored: false,
+      automationMarkDerived: true,
+      automationMarkedByPrincipalId: null,
+      automationMarkedAt: null,
+    });
   });
 
   it('anchors the query on the CALLER own principal id — the concealment is in the WHERE, not a post-filter', async () => {
@@ -374,5 +423,110 @@ describe('summarizeObjectCap (S2 canonical project vector parity)', () => {
     ];
     expect(summarizeObjectCap({ scopes: 'parent', objects: mixed }).mode).toBe('custom');
     expect(summarizeObjectCap({ scopes: 'parent', objects: mkRules(['read']) }).mode).toBe('custom');
+  });
+});
+
+describe('POST /principals/me/connectors/:id/retire — self-retire own connector (cc4f503e)', () => {
+  const SERVICE_ID = '99999999-9999-4999-8999-999999999999';
+  let retireSpy: jest.SpyInstance;
+  let auditSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    retireSpy = jest.spyOn(serviceRegistry, 'retireService').mockResolvedValue({
+      id: SERVICE_ID,
+      slug: 'laptop',
+      name: 'Laptop',
+      status: 'retired',
+      decisionWakeEnabled: false,
+    } as any);
+    auditSpy = jest.spyOn(auditService, 'record').mockResolvedValue({} as any);
+  });
+
+  afterEach(() => {
+    retireSpy.mockRestore();
+    auditSpy.mockRestore();
+  });
+
+  it('requires only authenticated scope ceiling at scopeMap while /services/:id/retire stays services:admin', () => {
+    expect(requiredScopeFor('POST', `/principals/me/connectors/${CONNECTOR}/retire`)).toBe('authenticated');
+    expect(requiredScopeFor('POST', `/services/${SERVICE_ID}/retire`)).toBe('services:admin');
+  });
+
+  it('allows an ordinary non-root human owner login session to retire its own direct registry connector', async () => {
+    actingPrincipalId = ALICE;
+    actingRole = 'user';
+    actingScopes = ['tasks:read', 'tasks:write'];
+    actingAuthMethod = 'session';
+
+    const response = await fetch(`${baseUrl}/principals/me/connectors/${CONNECTOR}/retire`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'If-Match': '"rev-123"' },
+      body: JSON.stringify({}),
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body.success).toBe(true);
+    expect(body.service.status).toBe('retired');
+
+    expect(retireSpy).toHaveBeenCalledTimes(1);
+    expect(retireSpy).toHaveBeenCalledWith(
+      SERVICE_ID,
+      'rev-123',
+      ALICE,
+      { dryRun: false },
+      expect.objectContaining({ principalId: ALICE }),
+    );
+    const ownershipLookup = statements.find((s) => s.sql.includes('JOIN services s ON s.principal_id = p.id'));
+    expect(ownershipLookup).toBeDefined();
+    expect(ownershipLookup?.params).toEqual([CONNECTOR, ALICE]);
+    expect(ownershipLookup?.sql).toContain('p.parent_principal_id = $2::uuid');
+    expect(ownershipLookup?.sql).toContain("p.kind = 'service'");
+    expect(ownershipLookup?.sql).toContain("s.kind = 'connector'");
+  });
+
+  it('conceals non-owned, missing, or non-registry connectors with 404 CONNECTOR_NOT_FOUND', async () => {
+    actingPrincipalId = BOB;
+    connectorRows = [];
+    const response = await fetch(`${baseUrl}/principals/me/connectors/${CONNECTOR}/retire`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(response.status).toBe(404);
+    const body = await response.json() as any;
+    expect(body.code).toBe('CONNECTOR_NOT_FOUND');
+    expect(retireSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses bearer credentials with 403 SESSION_ONLY and non-UUID ids with 400 INVALID_PRINCIPAL_ID', async () => {
+    actingAuthMethod = 'credential';
+    const bearerRes = await fetch(`${baseUrl}/principals/me/connectors/${CONNECTOR}/retire`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(bearerRes.status).toBe(403);
+    expect(((await bearerRes.json()) as any).code).toBe('SESSION_ONLY');
+
+    actingAuthMethod = 'session';
+    const badIdRes = await fetch(`${baseUrl}/principals/me/connectors/not-a-uuid/retire`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(badIdRes.status).toBe(400);
+    expect(((await badIdRes.json()) as any).code).toBe('INVALID_PRINCIPAL_ID');
+    expect(retireSpy).not.toHaveBeenCalled();
+  });
+
+  it('propagates ServiceRegistryError conflicts such as revision mismatch cleanly', async () => {
+    retireSpy.mockRejectedValueOnce(new ServiceRegistryError(409, 'REVISION_MISMATCH', 'Service has changed'));
+    const response = await fetch(`${baseUrl}/principals/me/connectors/${CONNECTOR}/retire`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'If-Match': 'stale-rev' },
+      body: JSON.stringify({}),
+    });
+    expect(response.status).toBe(409);
+    expect(((await response.json()) as any).code).toBe('REVISION_MISMATCH');
   });
 });

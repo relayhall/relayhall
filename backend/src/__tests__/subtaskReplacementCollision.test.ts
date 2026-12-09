@@ -134,8 +134,13 @@ class FakeDb {
     }
     if (/FROM task_tags/i.test(sql)
       || /FROM task_dependencies/i.test(sql)
-      || /FROM task_links/i.test(sql)) return { rows: [] };
+      || /FROM task_links/i.test(sql)
+      || /FROM task_role_profiles/i.test(sql)
+      || /COALESCE\(t\.account_owner_principal_id/i.test(sql)) return { rows: [] };
     if (/FROM projects WHERE id/i.test(sql)) return { rows: [] };
+    if (/FROM connector_selectability_settings/i.test(sql)) {
+      return { rows: [{ connector_selectability_enforced: false }] };
+    }
     // RH-P3.C1 feed emission rides the update transaction.
     if (/pg_advisory_xact_lock/i.test(sql)) return { rows: [] };
     if (/INSERT INTO feed_events/i.test(sql)) return { rows: [] };

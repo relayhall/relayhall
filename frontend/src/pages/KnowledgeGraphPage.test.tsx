@@ -889,9 +889,11 @@ describe('KnowledgeGraphPage levels, caps, N8 healing/reload, E899 A2 pairwise, 
     expect(textEl.textContent).toBe(truncateGraphLabel(hostileTitle, 60));
     expect(Array.from(textEl.textContent ?? '').length).toBe(60);
 
-    // Full untruncated title in SVG <title> tooltip
-    const tooltipEl = svg.querySelector('g.knowledge-graph-node > title')!;
-    expect(tooltipEl.textContent).toBe(hostileTitle);
+    // A12: no native SVG <title> tooltip on graph nodes or refs; aria-label keeps full title
+    expect(svg.querySelector('g.knowledge-graph-node > title')).toBeNull();
+    expect(svg.querySelector('g.knowledge-graph-ref-node > title')).toBeNull();
+    const nodeBtn = svg.querySelector('g.knowledge-graph-node');
+    expect(nodeBtn?.getAttribute('aria-label')).toContain(hostileTitle);
     // Zero leakage: no "hidden" count anywhere
     expect(container.textContent?.toLowerCase()).not.toContain('hidden');
 
@@ -1171,4 +1173,271 @@ describe('KnowledgeGraphPage levels, caps, N8 healing/reload, E899 A2 pairwise, 
     expect(screen.getByText('122%')).toBeInTheDocument();
   });
 
+  it('unwraps sentinels in seed heading, SVG aria-label, neighbour nodes, and inspector without executing HTML', async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://board.invalid');
+      if (url.pathname.endsWith('/knowledge-sources')) {
+        return respond(200, { sources: [GRAPH_CAPABLE_SOURCE] });
+      }
+      if (url.pathname.endsWith('/knowledge-contents/neighbourhood')) {
+        return respond(200, {
+          sourceId: SRC,
+          start: {
+            handle: 'kh.seed.sentinel',
+            title: 'BEGIN_UNTRUSTED_rb_0123456789abcdef Seed <script>alert(1)</script> END_UNTRUSTED_rb_0123456789abcdef',
+            contentKind: 'docs',
+            category: 'relaybrain:note-moc',
+            compartment: SHARED,
+          },
+          nodes: [
+            {
+              handle: 'kh.nbr.sentinel',
+              title: 'BEGIN_UNTRUSTED_DATA_fedcba9876543210 Neighbour Node END_UNTR',
+              contentKind: 'docs',
+              category: 'kf:shared',
+              compartment: SHARED,
+              depth: 1,
+              linked: true,
+              backlinked: false,
+            },
+          ],
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      if (url.pathname.endsWith('/knowledge-contents/edges')) {
+        return respond(200, {
+          sourceId: SRC,
+          edges: [{ from: 'kh.seed.sentinel', to: 'kh.nbr.sentinel' }],
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      throw new Error(`Unexpected: ${url.pathname}`);
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={[`/knowledge/graph?s=${SRC}&h=kh.seed.sentinel`]}>
+        <Routes>
+          <Route path="/knowledge/graph" element={<KnowledgeGraphPage createWorker={makeTestWorker} />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole('heading', { name: 'Seed <script>alert(1)</script>', level: 1 }),
+    ).toBeInTheDocument();
+    expect(
+      container.querySelector('svg[aria-label="Local graph centred on Seed <script>alert(1)</script>"]'),
+    ).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Neighbour Node (Note)' })).toBeInTheDocument();
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.textContent).not.toContain('BEGIN_UNTRUSTED_');
+    expect(container.textContent).not.toContain('END_UNTRUST');
+  });
+
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Card 5d588330 (E1235 / E1240, Dispatcher decision after V-109): the note
+// Canvas carries no text at rest. Only the seed, the selected note and the
+// hovered, focused or tapped note show a title, in full, in a fixed-size layer
+// above the graph; showing one never moves another. Dragging a note repels the
+// others. The viewBox follows the canvas element.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('E1240 note Canvas: titles only for seed, selection and the active note; drag repels', () => {
+  const COUNT = 24;
+  const titleOf = (i: number) => `Owner decisions E${300 + i} release gate and TST rehearsal notes`;
+
+  function mockDense() {
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://board.invalid');
+      if (url.pathname.endsWith('/knowledge-sources')) return respond(200, { sources: [GRAPH_CAPABLE_SOURCE] });
+      if (url.pathname.endsWith('/knowledge-contents/neighbourhood')) {
+        return respond(200, {
+          sourceId: SRC,
+          start: {
+            handle: 'kh.dense',
+            noteId: 'nid-dense',
+            title: 'RelayHall project overview 2026-09-07',
+            contentKind: 'docs',
+            category: 'kf:shared',
+            compartment: SHARED,
+          },
+          nodes: Array.from({ length: COUNT }, (_, i) => ({
+            handle: `kh.d${i}`,
+            noteId: `nid-d${i}`,
+            title: titleOf(i),
+            contentKind: 'docs',
+            category: 'kf:shared',
+            compartment: SHARED,
+            depth: 1,
+            linked: true,
+            backlinked: false,
+          })),
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      if (url.pathname.endsWith('/knowledge-contents/edges')) {
+        return respond(200, { sourceId: SRC, edges: [], retrieval: { status: 'complete', reasons: [] } });
+      }
+      throw new Error(`Unexpected request: ${url.pathname}${url.search}`);
+    });
+  }
+
+  async function renderDense() {
+    mockDense();
+    const view = render(
+      <MemoryRouter initialEntries={[`/knowledge/graph?s=${SRC}&h=kh.dense`]}>
+        <Routes>
+          <Route path="/knowledge/graph" element={<KnowledgeGraphPage createWorker={makeTestWorker} />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await screen.findByText(`${COUNT + 1} notes · ${COUNT} links shown`);
+    const svg = view.container.querySelector('svg.knowledge-graph-svg')!;
+    // Let the worker layout (a microtask in this test worker) land.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    return { ...view, svg };
+  }
+
+  const labelTexts = (svg: Element) =>
+    [...svg.querySelectorAll('text.knowledge-graph-node-label')].map((t) => t.textContent);
+  const labelGeometry = (svg: Element) =>
+    [...svg.querySelectorAll('text.knowledge-graph-node-label')].map(
+      (t) => `${t.getAttribute('data-node-id')}@${t.getAttribute('x')},${t.getAttribute('y')}`,
+    );
+  const nodeTransforms = (svg: Element) =>
+    [...svg.querySelectorAll('g.knowledge-graph-node')].map((g) => g.getAttribute('transform'));
+
+  it('at rest shows only the seed (selected) title; selecting adds one; hover and focus add exactly the active title, in full, and nothing else moves', async () => {
+    const { svg } = await renderDense();
+    expect(labelTexts(svg)).toEqual(['RelayHall project overview 2026-09-07']);
+
+    const n3 = screen.getByRole('button', { name: `${titleOf(3)} (Note)` });
+    fireEvent.click(n3);
+    await waitFor(() => expect(labelTexts(svg)).toEqual(['RelayHall project overview 2026-09-07', titleOf(3)]));
+
+    const restLabels = labelGeometry(svg);
+    const restNodes = nodeTransforms(svg);
+    const n9 = screen.getByRole('button', { name: `${titleOf(9)} (Note)` });
+    fireEvent.pointerEnter(n9, { pointerType: 'mouse' });
+    await waitFor(() => expect(labelTexts(svg)).toHaveLength(3));
+    expect(labelTexts(svg)[2]).toBe(titleOf(9));
+    expect(n9).toHaveClass('knowledge-graph-node-active');
+    // The two titles already shown and every node stay exactly where they were.
+    expect(labelGeometry(svg).slice(0, 2)).toEqual(restLabels);
+    expect(nodeTransforms(svg)).toEqual(restNodes);
+    fireEvent.pointerLeave(n9);
+    await waitFor(() => expect(labelTexts(svg)).toHaveLength(2));
+
+    // Keyboard focus shows the title too; the accessible name is the whole title.
+    const n11 = screen.getByRole('button', { name: `${titleOf(11)} (Note)` });
+    act(() => n11.focus());
+    await waitFor(() => expect(labelTexts(svg)).toContain(titleOf(11)));
+    expect(labelGeometry(svg).slice(0, 2)).toEqual(restLabels);
+    act(() => n11.blur());
+    await waitFor(() => expect(labelTexts(svg)).not.toContain(titleOf(11)));
+
+    // A tap selects the note, which shows its title.
+    const n15 = screen.getByRole('button', { name: `${titleOf(15)} (Note)` });
+    fireEvent.click(n15);
+    await waitFor(() => expect(labelTexts(svg)).toContain(titleOf(15)));
+
+    // The List view still lists every note in full.
+    fireEvent.click(screen.getByRole('radio', { name: 'List view' }));
+    const list = await screen.findByLabelText('Accessible graph list view');
+    expect(within(list).getByRole('heading', { name: titleOf(COUNT - 1) })).toBeInTheDocument();
+  });
+
+  it('draws titles in a fixed-size layer outside the zoomed plane, placed from the node and the camera', async () => {
+    const { svg } = await renderDense();
+    const label = svg.querySelector('text.knowledge-graph-node-label')!;
+    expect(label.closest('.knowledge-graph-plane')).toBeNull();
+    expect(label.closest('.knowledge-graph-label-layer')).not.toBeNull();
+    expect(label.hasAttribute('transform')).toBe(false);
+    expect(label.closest('[transform]')).toBeNull();
+    const before = Number(label.getAttribute('y'));
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    // The seed sits at the plane origin; its title moves with the node's drawn
+    // radius (constant on-screen text), not with a scaled font.
+    await waitFor(() => expect(Number(svg.querySelector('text.knowledge-graph-node-label')!.getAttribute('y'))).not.toBe(before));
+    expect(svg.querySelector('text.knowledge-graph-node-label')!.hasAttribute('transform')).toBe(false);
+  });
+
+  it('keeps the viewBox equal to the canvas element size (one unit is one CSS pixel)', async () => {
+    const observers: Array<() => void> = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(cb: () => void) {
+          observers.push(cb);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(640);
+    const height = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(480);
+    try {
+      const { svg } = await renderDense();
+      await waitFor(() => expect(svg.getAttribute('viewBox')).toBe('0 0 640 480'));
+    } finally {
+      width.mockRestore();
+      height.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('dragging a note repels the others (reduced motion: one static settle on release)', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('prefers-reduced-motion'),
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+    }));
+    try {
+      const parseXY = (el: Element): [number, number] => {
+        const m = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(el.getAttribute('transform') ?? '');
+        if (!m) throw new Error(`Missing translate: ${el.getAttribute('transform')}`);
+        return [Number(m[1]), Number(m[2])];
+      };
+      const { svg } = await renderDense();
+      const planeTransform = svg.querySelector('g.knowledge-graph-plane')?.getAttribute('transform') ?? '';
+      const scaleMatch = /scale\(([-\d.]+)\)/.exec(planeTransform);
+      const scale = scaleMatch ? Number(scaleMatch[1]) : 1;
+      const dragged = screen.getByRole('button', { name: `${titleOf(0)} (Note)` });
+      const victim = screen.getByRole('button', { name: `${titleOf(5)} (Note)` });
+      const [ox, oy] = parseXY(dragged);
+      const [vx, vy] = parseXY(victim);
+      const dx = Math.round((vx - ox) * scale);
+      const dy = Math.round((vy - oy) * scale);
+      const others = Array.from({ length: COUNT - 1 }, (_, i) =>
+        screen.getByRole('button', { name: `${titleOf(i + 1)} (Note)` }),
+      );
+      const before = others.map((g) => g.getAttribute('transform'));
+      const draggedBefore = dragged.getAttribute('transform');
+      dispatchPointer(dragged, 'pointerdown', { pointerId: 9, clientX: 100, clientY: 100 });
+      dispatchPointer(svg, 'pointermove', { pointerId: 9, clientX: 100 + Math.round(dx / 2), clientY: 100 + Math.round(dy / 2) });
+      dispatchPointer(svg, 'pointermove', { pointerId: 9, clientX: 100 + dx, clientY: 100 + dy });
+      // Reduced motion: no frames while dragging; only the dragged note moves.
+      expect(others.map((g) => g.getAttribute('transform'))).toEqual(before);
+      dispatchPointer(svg, 'pointerup', { pointerId: 9, clientX: 100 + dx, clientY: 100 + dy });
+      await waitFor(() => {
+        const moved = others.filter((g, i) => g.getAttribute('transform') !== before[i]).length;
+        expect(moved).toBeGreaterThan(COUNT / 2);
+      });
+      // The dropped note stays where it was put and pushes the note underneath it out of the way.
+      expect(dragged.getAttribute('transform')).not.toBe(draggedBefore);
+      const [dxAfter, dyAfter] = parseXY(dragged);
+      const [vxAfter, vyAfter] = parseXY(victim);
+      expect(Math.hypot(vxAfter - dxAfter, vyAfter - dyAfter)).toBeGreaterThan(40);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

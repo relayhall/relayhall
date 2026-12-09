@@ -40,10 +40,24 @@ describe('Active Projects: a long project name never runs past the card', () => 
     document.head.appendChild(style);
     authenticatedFetch.mockResolvedValue({
       ok: true,
-      json: async () => ({ success: true, tasks: [
-        { id: 't1', title: 'One', status: 'completed', project: LONG_NAME },
-        { id: 't2', title: 'Two', status: 'in-progress', project: LONG_NAME },
-      ] }),
+      json: async () => ({
+        success: true,
+        projects: [
+          {
+            id: 'p1',
+            name: LONG_NAME,
+            status: 'active',
+            stats: {
+              total_tasks: 2,
+              completed_tasks: 1,
+              in_progress_tasks: 1,
+              stuck_tasks: 0,
+              active_agents: 0,
+              last_activity: null,
+            },
+          },
+        ],
+      }),
     });
     render(<MemoryRouter><ProjectOverview /></MemoryRouter>);
 
@@ -60,5 +74,64 @@ describe('Active Projects: a long project name never runs past the card', () => 
     expect(getComputedStyle(name).overflowWrap).toBe('anywhere');
     // The percentage is never the item that gives way.
     expect(getComputedStyle(pct).flexShrink).toBe('0');
+  });
+
+  test('uses GET /api/projects?includeStats=true, includes archived completed progress, excludes hidden/archived/empty projects, and sorts by active then total', async () => {
+    authenticatedFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        success: true,
+        projects: [
+          {
+            id: 'p-hidden',
+            name: 'dream-job-switzerland',
+            status: 'active',
+            stats: { total_tasks: 10, completed_tasks: 5, in_progress_tasks: 5, stuck_tasks: 0, active_agents: 0, last_activity: null },
+          },
+          {
+            id: 'p-arch',
+            name: 'archived-project',
+            status: 'archived',
+            stats: { total_tasks: 10, completed_tasks: 10, in_progress_tasks: 0, stuck_tasks: 0, active_agents: 0, last_activity: null },
+          },
+          {
+            id: 'p-empty',
+            name: 'empty-project',
+            status: 'active',
+            stats: { total_tasks: 0, completed_tasks: 0, in_progress_tasks: 0, stuck_tasks: 0, active_agents: 0, last_activity: null },
+          },
+          {
+            id: 'p-mostly-archived',
+            name: 'relayhall',
+            status: 'active',
+            stats: { total_tasks: 253, completed_tasks: 204, in_progress_tasks: 3, stuck_tasks: 2, active_agents: 1, last_activity: null, archived_tasks: 200 },
+          },
+          {
+            id: 'p-busier',
+            name: 'busier-project',
+            status: 'active',
+            stats: { total_tasks: 20, completed_tasks: 10, in_progress_tasks: 5, stuck_tasks: 0, active_agents: 0, last_activity: null },
+          },
+        ],
+      }),
+    });
+
+    render(<MemoryRouter><ProjectOverview /></MemoryRouter>);
+
+    await screen.findByText('relayhall');
+    expect(authenticatedFetch).toHaveBeenCalledWith(expect.stringContaining('/projects?includeStats=true'));
+    expect(screen.queryByText('dream-job-switzerland')).toBeNull();
+    expect(screen.queryByText('archived-project')).toBeNull();
+    expect(screen.queryByText('empty-project')).toBeNull();
+
+    // relayhall: 204/253 = 81%
+    expect(screen.getByText('81%')).toBeInTheDocument();
+    expect(screen.getByText('253 tasks')).toBeInTheDocument();
+    expect(screen.getByText('3 active')).toBeInTheDocument();
+    expect(screen.getByText('2 stuck')).toBeInTheDocument();
+
+    // Sorted by in_progress_tasks desc: busier-project (5) before relayhall (3)
+    const names = Array.from(document.querySelectorAll('.project-overview-name')).map(el => el.textContent);
+    expect(names).toEqual(['busier-project', 'relayhall']);
   });
 });

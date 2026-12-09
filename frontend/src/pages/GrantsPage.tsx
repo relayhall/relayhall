@@ -7,14 +7,17 @@ import { ReportsAccessDryRun } from '../components/access/ReportsAccessDryRun';
 import { useStepUpRetry } from '../components/access/useStepUpRetry';
 import { sendWithStepUpRetry } from '../utils/stepUpChallenge';
 import { Button } from '../components/Button';
+import { IdentityPicker } from '../components/principals/IdentityPicker';
+import { ProjectPicker, TaskSearchPicker } from '../components/pickers/ObjectPickers';
 import { useMyPrincipal, usePrincipals } from '../hooks/usePrincipals';
 import type { Principal } from '../types/task';
 import { authenticatedFetch } from '../utils/auth';
 import './GrantsPage.css';
 import { formatDateTime, formatInstantForDateTimeLocal } from '../utils/dateFormat';
+import { ScrollTable } from '../components/ui/ScrollTable';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
-const RESOURCE_TYPES = ['task', 'phase', 'project', 'report', 'skill', 'personality', 'service', 'plugin'] as const;
+const RESOURCE_TYPES = ['task', 'phase', 'project', 'report', 'skill', 'personality', 'service', 'plugin', 'tool'] as const;
 const VERBS = ['read', 'write', 'use', 'invoke', 'admin'] as const;
 
 type ResourceType = typeof RESOURCE_TYPES[number];
@@ -499,14 +502,22 @@ export const GrantsPage: React.FC = () => {
         <div className="grants-editor-grid">
           <div className="form-group grants-span-two">
             <label htmlFor="grant-grantee">Identity</label>
-            <select id="grant-grantee" className="form-select" required value={draft.granteeId} onChange={event => setDraft({ ...draft, granteeId: event.target.value })} disabled={principalsLoading || principalsFailed}>
-              {activePrincipals.length === 0 && <option value="">No active identities available</option>}
-              {activePrincipals.map(principal => <option key={principal.id} value={principal.id}>{principalLabel(principal)} · {principal.kind}</option>)}
-            </select>
+            <IdentityPicker
+              id="grant-grantee"
+              size="standard"
+              required
+              value={draft.granteeId}
+              onChange={granteeId => setDraft({ ...draft, granteeId })}
+              disabled={principalsLoading || principalsFailed}
+              placeholder={activePrincipals.length === 0 ? 'No active identities available' : 'Choose an identity…'}
+              candidates={activePrincipals}
+              context={principals}
+              labelFor={principal => `${principalLabel(principal)} · ${principal.kind}`}
+            />
           </div>
           <div className="form-group">
             <label htmlFor="grant-resource-type">Resource type</label>
-            <select id="grant-resource-type" className="form-select" value={draft.resourceType} onChange={event => setDraft({ ...draft, resourceType: event.target.value as ResourceType })}>
+            <select id="grant-resource-type" className="form-select" value={draft.resourceType} onChange={event => setDraft({ ...draft, resourceType: event.target.value as ResourceType, resourceId: '' })}>
               {RESOURCE_TYPES.map(type => <option key={type} value={type}>{type}</option>)}
             </select>
           </div>
@@ -517,8 +528,12 @@ export const GrantsPage: React.FC = () => {
             </select>
           </div>
           <div className="form-group grants-span-two">
-            <label htmlFor="grant-resource-id">Specific resource ID <span className="grants-optional">optional</span></label>
-            <input id="grant-resource-id" className="form-input" type="text" pattern="[0-9a-fA-F-]{36}" placeholder="Leave blank to grant access to every resource of this type" value={draft.resourceId} onChange={event => setDraft({ ...draft, resourceId: event.target.value })} />
+            <label htmlFor="grant-resource-id">Specific {draft.resourceType === 'task' ? 'Task' : draft.resourceType === 'project' ? 'Project' : 'resource ID'} <span className="grants-optional">optional</span></label>
+            {draft.resourceType === 'task'
+              ? <TaskSearchPicker id="grant-resource-id" value={draft.resourceId} onChange={next => setDraft({ ...draft, resourceId: next })} />
+              : draft.resourceType === 'project'
+                ? <ProjectPicker id="grant-resource-id" value={draft.resourceId} emptyLabel="Every Project" onChange={next => setDraft({ ...draft, resourceId: next })} />
+                : <input id="grant-resource-id" className="form-input" type="text" pattern="[0-9a-fA-F-]{36}" placeholder="Leave blank to grant access to every resource of this type" value={draft.resourceId} onChange={event => setDraft({ ...draft, resourceId: event.target.value })} />}
           </div>
           <div className="form-group grants-span-two">
             <label htmlFor="grant-expires">Expires <span className="grants-optional">optional</span></label>
@@ -533,15 +548,19 @@ export const GrantsPage: React.FC = () => {
         <p>{editing.resourceType} · Identity and resource type stay fixed. Blank resource ID means every resource of this type.</p>
         <label htmlFor="grant-edit-verb">Edit permission</label>
         <select className="form-select" id="grant-edit-verb" value={editDraft.verb} onChange={event => setEditDraft({ ...editDraft, verb: event.target.value as GrantVerb })}>{VERBS.map(verb => <option key={verb}>{verb}</option>)}</select>
-        <label htmlFor="grant-edit-resource">Edit specific resource ID</label>
-        <input className="form-input" id="grant-edit-resource" pattern="[0-9a-fA-F-]{36}" value={editDraft.resourceId} onChange={event => setEditDraft({ ...editDraft, resourceId: event.target.value })} />
+        {editing.resourceType === 'task'
+          ? <><label htmlFor="grant-edit-resource">Edit specific Task</label><TaskSearchPicker id="grant-edit-resource" value={editDraft.resourceId} onChange={next => setEditDraft({ ...editDraft, resourceId: next })} /></>
+          : editing.resourceType === 'project'
+            ? <><label htmlFor="grant-edit-resource">Edit specific Project</label><ProjectPicker id="grant-edit-resource" value={editDraft.resourceId} emptyLabel="Every Project" onChange={next => setEditDraft({ ...editDraft, resourceId: next })} /></>
+            : <><label htmlFor="grant-edit-resource">Edit specific resource ID</label>
+              <input className="form-input" id="grant-edit-resource" pattern="[0-9a-fA-F-]{36}" value={editDraft.resourceId} onChange={event => setEditDraft({ ...editDraft, resourceId: event.target.value })} /></>}
         <label htmlFor="grant-edit-expiry">Edit expiry</label>
         <input className="form-input" id="grant-edit-expiry" type="datetime-local" value={editDraft.expiresAt} onChange={event => setEditDraft({ ...editDraft, expiresAt: event.target.value })} />
         {editWidens && <>
           <p>This edit widens access and requires confirmation.</p>
           <label htmlFor="grant-edit-lifetime">Lifetime for this edit</label>
           <select className="form-select" id="grant-edit-lifetime" required value={editLifetime} onChange={event => setEditLifetime(event.target.value as typeof editLifetime)}><option value="">Choose a lifetime</option><option value="keep">Keep (until narrowed)</option><option value="until-task">Until this task ends</option></select>
-          {editLifetime === 'until-task' && <><label htmlFor="grant-edit-task">Related task ID</label><input className="form-input" id="grant-edit-task" pattern="[0-9a-fA-F-]{36}" value={editTask} onChange={event => setEditTask(event.target.value)} /><label htmlFor="grant-edit-revert">Revert at (required without a task)</label><input className="form-input" id="grant-edit-revert" type="datetime-local" required={!editTask.trim()} value={editRevertAt} onChange={event => setEditRevertAt(event.target.value)} /></>}
+          {editLifetime === 'until-task' && <><label htmlFor="grant-edit-task">Related task</label><TaskSearchPicker id="grant-edit-task" value={editTask} onChange={next => setEditTask(next)} /><label htmlFor="grant-edit-revert">Revert at (required without a task)</label><input className="form-input" id="grant-edit-revert" type="datetime-local" required={!editTask.trim()} value={editRevertAt} onChange={event => setEditRevertAt(event.target.value)} /></>}
         </>}
         <div className="form-actions"><Button type="button" onClick={() => setEditing(null)} disabled={saving}>Cancel edit</Button><Button type="submit" disabled={saving || (editWidens && !editLifetime)}>Save grant edit</Button></div>
       </form>}
@@ -631,6 +650,7 @@ export const GrantsPage: React.FC = () => {
         ) : grants.length === 0 ? (
           <div className="grants-empty">No grants match this view.</div>
         ) : (
+          <ScrollTable caption="Current access grants">
           <div className="grants-table" role="table" aria-label="Current access grants">
             <div className="grants-row grants-row--head" role="row"><span role="columnheader">Identity</span><span role="columnheader">Access</span><span role="columnheader">Resource</span><span role="columnheader">Origin</span><span role="columnheader">Expiry</span><span role="columnheader">Actions</span></div>
             {grants.map(grant => {
@@ -664,6 +684,7 @@ export const GrantsPage: React.FC = () => {
               );
             })}
           </div>
+          </ScrollTable>
         )}
         {nextCursor && !loading && (
           <div className="grants-more">

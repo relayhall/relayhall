@@ -121,10 +121,11 @@
   transition: color var(--transition-fast) var(--ease-out), background-color var(--transition-fast) var(--ease-out), border-color var(--transition-fast) var(--ease-out), box-shadow var(--transition-fast) var(--ease-out), opacity var(--transition-fast) var(--ease-out), transform var(--transition-fast) var(--ease-out);
 }
 
-.skills-search .search-input:focus {
+.skills-search .search-input:focus,
+.skills-search .search-input:focus-visible {
   outline: none;
-  border-color: var(--accent-color);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-color: var(--border-accent);
+  box-shadow: var(--focus-ring);
 }
 
 .skills-search .search-input::placeholder {
@@ -391,7 +392,7 @@
   }
 
   .skills-page-header-actions .btn {
-    width: 100%;
+    width: auto;
   }
 
   .skills-view-toggle {

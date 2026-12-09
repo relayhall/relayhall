@@ -1,13 +1,27 @@
+import { randomUUID } from 'node:crypto';
 import { Router, Request, Response } from 'express';
+import { runWithBulkBatch } from '../utils/bulkBatchContext';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { taskManagerDB as taskManager } from '../services/TaskManagerDB';
 import { sendApiError } from '../utils/apiErrors';
 import { validateBody, UUID_RE } from '../middleware/validate';
+import { idempotent, resumedAnswer } from '../middleware/idempotency';
 import type { AuthRequest } from '../middleware/auth';
-import { authorizedProjectTarget, filterAuthorizedResources } from '../middleware/sharedAuthorization';
+import { actorFromRequest, authorizedProjectTarget, filterAuthorizedResources } from '../middleware/sharedAuthorization';
 import { resolveTaskLifecycleRole } from '../utils/taskAutomationRole';
 import { normalizeTaskNotesWrite, sendTaskFieldRefusal } from '../utils/taskWriteFields';
 import { RequestFaultError } from '../utils/httpErrors';
+import {
+  TaskTextLockedWhileClaimedError,
+  taskContentConsentService,
+  type ContentHoldWarning,
+  type SealedFieldKey,
+  type TaskTextLockedDetails,
+} from '../services/TaskContentConsentService';
+import { pool } from '../db/connection';
+import { consentCallerOf } from './tasks';
+import { shepherdAcknowledgeService, sendShepherdAcknowledgeError, type ShepherdTaskSnapshot } from '../services/ShepherdAcknowledgeService';
+import { isShepherdTaskPatch } from '../utils/taskRoleActShapes';
 
 /**
  * Batch task updates: PATCH /tasks/batch (task 3c7da35b).
@@ -27,7 +41,82 @@ const batchSchema = {
   updates: { type: 'object' as const, required: true },
 };
 
-router.patch('/batch', validateBody(batchSchema), async (req: Request, res: Response) => {
+async function assertBatchShepherdAcknowledge(
+  authorizedIds: string[],
+  updates: Record<string, unknown>,
+  actor: Parameters<typeof shepherdAcknowledgeService.enforceBatchInTransaction>[2],
+): Promise<void> {
+  if (authorizedIds.length === 0) return;
+  const checkClient = await pool.connect();
+  try {
+    const snapRes = await checkClient.query<ShepherdTaskSnapshot>(
+      `SELECT id::text AS id,
+              status,
+              project_id::text AS project_id,
+              shepherd_principal_id::text AS shepherd_principal_id,
+              shepherd_source,
+              owner_principal_id::text AS owner_principal_id,
+              execution_service_id::text AS execution_service_id,
+              intended_assignee_principal_id::text AS intended_assignee_principal_id,
+              verifier_principal_id::text AS verifier_principal_id,
+              archive_disposition
+         FROM tasks
+        WHERE id = ANY($1::uuid[])`,
+      [authorizedIds],
+    );
+    const shepherdShaped = isShepherdTaskPatch(updates);
+    await shepherdAcknowledgeService.enforceBatchInTransaction(checkClient, snapRes.rows, actor, {
+      act: shepherdShaped ? 'shepherd_patch' : 'batch',
+      category: shepherdShaped ? 'shepherd_act' : 'work',
+      checkOnly: true,
+    });
+  } finally {
+    checkClient.release();
+  }
+}
+
+
+interface BatchResultRow {
+  id: string;
+  success: boolean;
+  error?: string;
+  code?: string;
+  details?: TaskTextLockedDetails;
+  warnings?: ContentHoldWarning[];
+  errorId?: string;
+  carried?: boolean;
+}
+
+function carriedBatchUpdate(stored: string | undefined): Map<string, BatchResultRow> {
+  const out = new Map<string, BatchResultRow>();
+  if (stored === undefined) return out;
+  try {
+    const answer = JSON.parse(stored) as { results?: unknown };
+    if (!Array.isArray(answer.results)) return out;
+    for (const row of answer.results as Array<Partial<BatchResultRow>>) {
+      if (row && typeof row.id === 'string' && UUID_RE.test(row.id) && row.success === true) {
+        out.set(row.id, {
+          id: row.id,
+          success: true,
+          ...(Array.isArray(row.warnings) && row.warnings.length > 0 ? { warnings: row.warnings } : {}),
+        });
+      }
+    }
+  } catch { /* Unreadable stored answer carries nothing: every Task is updated afresh. */ }
+  return out;
+}
+
+function carriedBatchId(stored: string | undefined): string | null {
+  if (stored === undefined) return null;
+  try {
+    const answer = JSON.parse(stored) as { batchId?: unknown };
+    return typeof answer.batchId === 'string' && UUID_RE.test(answer.batchId) ? answer.batchId : null;
+  } catch {
+    return null;
+  }
+}
+
+router.patch('/batch', idempotent('task.batch.patch'), validateBody(batchSchema), async (req: Request, res: Response) => {
   const { ids, updates } = req.body as { ids: string[]; updates: Record<string, unknown> };
 
   if (ids.length === 0 || ids.length > 100) {
@@ -61,27 +150,26 @@ router.patch('/batch', validateBody(batchSchema), async (req: Request, res: Resp
   // Same operation as a single-task PATCH, so it must attribute identically —
   // otherwise history says 'user' for a batch edit and names the principal for
   // the individual one.
-  const authReq = req as AuthRequest;
-  const actor = {
-    principalId: authReq.principal?.id ?? null,
-    handle: authReq.userId || 'user',
-    role: resolveTaskLifecycleRole({
-      handle: authReq.userId || '',
-      principalRole: authReq.principal?.role ?? null,
-      sessionRole: authReq.sessionRole ?? null,
-      mainAccountRole: authReq.mainAccountRole ?? null,
-    }),
-    authMethod: authReq.authMethod,
-  };
 
   // Card 9c177e6a. `project` is a batch-updatable field, so this route is a
   // MOVE surface: without a target decision a caller could move a hundred
   // Tasks it owns INTO a Project it cannot read, one PATCH at a time. Built
   // ONCE for the request rather than per id - it closes over the actor, and
   // rebuilding it per row would suggest the decision differs per row.
+  const authReq = req as AuthRequest;
   const projectTarget = authorizedProjectTarget(authReq);
 
-  const results: Array<{ id: string; success: boolean; error?: string; code?: string; errorId?: string }> = [];
+  const sealedFieldsForBatch: SealedFieldKey[] = [];
+  if (updates.title !== undefined) sealedFieldsForBatch.push('title');
+  if (updates.description !== undefined) sealedFieldsForBatch.push('description');
+  if (updates.notes !== undefined) sealedFieldsForBatch.push('notes');
+  if (updates.tags !== undefined) sealedFieldsForBatch.push('tags');
+  if (updates.project !== undefined) sealedFieldsForBatch.push('projectId');
+  if (updates.phaseId !== undefined) sealedFieldsForBatch.push('phaseId');
+
+  const resumed = resumedAnswer(req);
+  const carried = carriedBatchUpdate(resumed);
+  const results: BatchResultRow[] = [];
   const existingTasks = (await Promise.all(ids.map((id) => taskManager.getTask(id))))
     .filter((task): task is NonNullable<typeof task> => Boolean(task));
   const authorizedTasks = await filterAuthorizedResources(
@@ -105,6 +193,36 @@ router.patch('/batch', validateBody(batchSchema), async (req: Request, res: Resp
   const existingIds = new Set(existingTasks.map((task) => task.id));
   const authorizedIds = new Set(authorizedTasks.map((task) => task.id));
   const readableIds = new Set(readableTasks.map((task) => task.id));
+
+  const actor = {
+    principalId: authReq.principal?.id ?? null,
+    handle: authReq.userId || 'user',
+    role: resolveTaskLifecycleRole({
+      handle: authReq.userId || '',
+      principalRole: authReq.principal?.role ?? null,
+      sessionRole: authReq.sessionRole ?? null,
+      mainAccountRole: authReq.mainAccountRole ?? null,
+    }),
+    authMethod: authReq.authMethod,
+    authorization: authReq.authorizationActor ?? actorFromRequest(authReq),
+    acknowledgeShepherd: authReq.acknowledgeShepherd === true,
+    consentCaller: consentCallerOf(req),
+  };
+  const writableIds = authorizedTasks.map((t) => t.id);
+  const pendingWritableIds = writableIds.filter((id) => !carried.has(id));
+  // §3(a) row 52 (T12): check remaining authorized writable Tasks BEFORE any write.
+  try {
+    await assertBatchShepherdAcknowledge(pendingWritableIds, updates, actor);
+  } catch (err) {
+    if (sendShepherdAcknowledgeError(res, err)) return;
+    throw err;
+  }
+  const before = await taskManager.batchUpdateSnapshot(writableIds);
+  const startedAt = new Date();
+  const batchId = carriedBatchId(resumed) ?? randomUUID();
+  const batchStatus = (updates as { status?: unknown }).status;
+  const batchEventNames = batchStatus === 'archived' ? ['task.archived'] : ['task.updated'];
+  await runWithBulkBatch(batchId, async () => {
   for (const id of ids) {
     if (!existingIds.has(id) || !readableIds.has(id)) {
       results.push({ id, success: false, error: 'TASK_NOT_FOUND' });
@@ -114,10 +232,36 @@ router.patch('/batch', validateBody(batchSchema), async (req: Request, res: Resp
       results.push({ id, success: false, error: 'FORBIDDEN' });
       continue;
     }
+    const prior = carried.get(id);
+    if (prior) {
+      results.push({ ...prior, carried: true });
+      continue;
+    }
     try {
       const updated = await taskManager.updateTask(id, updates as never, actor, projectTarget);
-      results.push(updated ? { id, success: true } : { id, success: false, error: 'TASK_NOT_FOUND' });
+      if (!updated) {
+        results.push({ id, success: false, error: 'TASK_NOT_FOUND' });
+      } else {
+        const rowWarnings = sealedFieldsForBatch.length > 0
+          ? await taskContentConsentService.warningsForSealedEdit(pool, { taskId: id, fields: sealedFieldsForBatch })
+          : [];
+        results.push({
+          id,
+          success: true,
+          ...(rowWarnings.length > 0 ? { warnings: rowWarnings } : {}),
+        });
+      }
     } catch (err) {
+      if (err instanceof TaskTextLockedWhileClaimedError) {
+        results.push({
+          id,
+          success: false,
+          code: err.code,
+          error: err.message,
+          details: err.details,
+        });
+        continue;
+      }
       const errorId = logCaughtFailure('[Tasks API] Batch update failed for a task:', err);
       // Card RF-5: the archive check's refusal keeps its code on the row, so
       // the standard block names the act (T11 archive, T15 restore).
@@ -125,8 +269,24 @@ router.patch('/batch', validateBody(batchSchema), async (req: Request, res: Resp
       results.push({ id, success: false, error: 'TASK_UPDATE_FAILED', ...(code ? { code } : {}), errorId });
     }
   }
+  }, batchEventNames);
   const succeeded = results.filter(r => r.success).length;
-  res.status(succeeded ? 200 : 422).json({ success: succeeded > 0, total: ids.length, succeeded, results });
+  let readBack: Record<string, unknown>;
+  try {
+    readBack = { ...(await taskManager.batchUpdateReadBack(results, updates, before, startedAt)) };
+  } catch (readBackError) {
+    const errorId = logCaughtFailure('[Tasks API] batch update read-back failed:', readBackError);
+    readBack = { checked: 0, clean: false, drift: [], unavailable: true, errorId };
+  }
+  res.status(succeeded ? 200 : 422).json({
+    success: succeeded > 0,
+    batchId,
+    total: ids.length,
+    succeeded,
+    results,
+    readBack,
+    ...(resumed !== undefined ? { retry: { resumed: true, carried: results.filter((r) => r.carried).length } } : {}),
+  });
 });
 
 export default router;

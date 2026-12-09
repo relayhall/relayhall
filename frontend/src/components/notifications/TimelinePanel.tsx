@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Loader2, RefreshCw, Search, SlidersHorizontal, X } from 'lucide-react';
+import { Check, Loader2, RefreshCw, Search, SlidersHorizontal, X } from 'lucide-react';
 import { Button } from '../Button';
+import { TimelineBatchRow } from './TimelineBatchRow';
 import { SearchableSelect } from '../ui/SearchableSelect';
+import { IdentityPicker } from '../principals/IdentityPicker';
 import { SegmentedControl } from '../ui/SegmentedControl';
 import { usePhaseOptions } from '../tasks/PhaseSelect';
 import { usePrincipals } from '../../hooks/usePrincipals';
@@ -11,6 +13,7 @@ import { authenticatedFetch } from '../../utils/auth';
 import { formatDateTime, formatDayLabel, formatTime } from '../../utils/dateFormat';
 import { isIntentionalAbort } from '../../utils/fetchAbort';
 import { POLL_INTERVAL_MS } from '../../utils/polledResource';
+import { createVisibilityAwareInterval } from '../../utils/visibilityPolling';
 import { TimelineIcon } from './NotificationIcon';
 import {
   NO_TIMELINE_FILTERS, TIMELINE_PAGE_SIZE, TIMELINE_SEARCH_MAX, TIMELINE_TYPE_OPTIONS, feedCursorOf, fetchTimelinePage,
@@ -68,7 +71,24 @@ export function filterChips(
   if (filters.since) chips.push({ key: 'since', label: `From ${filters.since}`, remove: { since: null } });
   if (filters.until) chips.push({ key: 'until', label: `To ${filters.until}`, remove: { until: null } });
   if (filters.acl) chips.push({ key: 'acl', label: 'Access changes', remove: { acl: false } });
+  if (filters.batch) chips.push({ key: 'batch', label: `Batch ${filters.batch.slice(0, 8)}`, remove: { batch: null } });
   return chips;
+}
+
+/** One filter choice as a toggle chip: a real checkbox, drawn as a chip (E1436). */
+function TimelineToggle({ label, checked, onChange }: { label: string; checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label className="timeline-panel-toggle">
+      <input
+        type="checkbox"
+        className="sr-only"
+        checked={checked}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      <Check size={16} aria-hidden="true" className="timeline-panel-toggle-mark" />
+      {label}
+    </label>
+  );
 }
 
 const SCOPE_OPTIONS: Array<{ value: TimelineFilters['scope']; label: string }> = [
@@ -146,7 +166,7 @@ const TimelineRow: React.FC<{ item: TimelineItem; boardName: string }> = ({ item
           : <span className="timeline-panel-item-subject">{subject}</span>}
         <span className="timeline-panel-item-what">{timelineWhat(item)}</span>
         <span className="timeline-panel-item-meta">
-          <time dateTime={item.at} title={formatDateTime(item.at, item.at)}>{formatTime(item.at, item.at)}</time>
+          <time dateTime={item.at} title={formatDateTime(item.at, item.at)}>{formatTime(item.at, item.at)}<span className="sr-only">, {formatDateTime(item.at, item.at)}</span></time>
           {actor && <span>by {actor}</span>}
           {item.project?.name && <span>{item.project.name}</span>}
         </span>
@@ -314,7 +334,7 @@ export const TimelinePanel: React.FC<{ headPollMs?: number }> = ({ headPollMs = 
     return () => observer.disconnect();
   }, [canAutoLoad, itemCount, loadMore]);
 
-  // C9: the head, every 30 s while the tab is open. A moved head is counted
+  // C9: the head, every 30 s while the tab is open and visible. A moved head is counted
   // against the head this list was read at.
   const head = list.status === 'ready' ? list.head : null;
   useEffect(() => {
@@ -335,8 +355,9 @@ export const TimelinePanel: React.FC<{ headPollMs?: number }> = ({ headPollMs = 
         // A failed poll changes nothing on screen; the next one tries again.
       }
     };
-    const timer = setInterval(() => { void poll(); }, headPollMs);
-    return () => { stopped = true; clearInterval(timer); controller?.abort(); };
+    // Paused while the tab is hidden; one poll straight away on return.
+    const stopPolling = createVisibilityAwareInterval(() => { void poll(); }, headPollMs);
+    return () => { stopped = true; stopPolling(); controller?.abort(); };
   }, [head, headPollMs]);
 
   const narrowed = timelineNarrowed(filters);
@@ -428,10 +449,15 @@ export const TimelinePanel: React.FC<{ headPollMs?: number }> = ({ headPollMs = 
 
         {unfolded && (
           <div id="timeline-panel-groups" className="timeline-panel-groups">
-            <fieldset className="timeline-panel-group">
+            {/* Card 4ce9c619 (owner E1436): the Scope row is its own full row
+                and the shared segmented control keeps its content width there,
+                wrapping inside its shell rather than clipping "My work" when a
+                column is narrower than both labels. */}
+            <fieldset className="timeline-panel-group timeline-panel-group--wide">
               <legend>Scope</legend>
               <SegmentedControl<TimelineFilters['scope']>
                 ariaLabel="Whose activity"
+                className="timeline-panel-scope"
                 options={SCOPE_OPTIONS}
                 value={filters.scope}
                 onChange={(scope) => setFilters({ scope })}
@@ -439,16 +465,17 @@ export const TimelinePanel: React.FC<{ headPollMs?: number }> = ({ headPollMs = 
             </fieldset>
             <fieldset className="timeline-panel-group timeline-panel-group--wide">
               <legend>Type: {typeSummary}</legend>
-              <div className="timeline-panel-type-grid">
+              {/* E1436: the types are toggle chips in the segmented control's
+                  look (a native checkbox inside each, so it stays a checkbox
+                  to assistive technology and the keyboard). */}
+              <div className="timeline-panel-toggles">
                 {TIMELINE_TYPE_OPTIONS.map((option) => (
-                  <label key={option.value} className="timeline-panel-check">
-                    <input
-                      type="checkbox"
-                      checked={filters.types.includes(option.value)}
-                      onChange={(event) => toggleType(option.value, event.target.checked)}
-                    />
-                    {option.label}
-                  </label>
+                  <TimelineToggle
+                    key={option.value}
+                    label={option.label}
+                    checked={filters.types.includes(option.value)}
+                    onChange={(checked) => toggleType(option.value, checked)}
+                  />
                 ))}
               </div>
             </fieldset>
@@ -487,18 +514,16 @@ export const TimelinePanel: React.FC<{ headPollMs?: number }> = ({ headPollMs = 
               <legend>Person</legend>
               <label className="timeline-panel-field">
                 Person
-                <SearchableSelect
+                <IdentityPicker
                   value={filters.person ?? ''}
                   searchPlaceholder="Search people…"
-                  options={[
+                  leadingOptions={[
                     { value: '', label: 'Everyone' },
                     ...(!personKnown ? [{ value: filters.person!, label: 'The linked person' }] : []),
-                    ...sortedPrincipals.map((principal) => ({
-                      value: principal.id.toLowerCase(),
-                      label: principal.handle,
-                      keywords: [principal.displayName ?? '', principal.kind ?? ''],
-                    })),
                   ]}
+                  candidates={sortedPrincipals}
+                  valueFor={(principal) => principal.id.toLowerCase()}
+                  labelFor={(principal) => principal.handle}
                   onChange={(nextValue) => setFilters({ person: nextValue || null })}
                 />
               </label>
@@ -528,10 +553,9 @@ export const TimelinePanel: React.FC<{ headPollMs?: number }> = ({ headPollMs = 
             </fieldset>
             <fieldset className="timeline-panel-group">
               <legend>Access changes</legend>
-              <label className="timeline-panel-check">
-                <input type="checkbox" checked={filters.acl} onChange={(event) => setFilters({ acl: event.target.checked })} />
-                Access changes
-              </label>
+              <div className="timeline-panel-toggles">
+                <TimelineToggle label="Access changes" checked={filters.acl} onChange={(acl) => setFilters({ acl })} />
+              </div>
             </fieldset>
           </div>
         )}
@@ -587,7 +611,16 @@ export const TimelinePanel: React.FC<{ headPollMs?: number }> = ({ headPollMs = 
                       {divider?.key === item.key && (
                         <li className="timeline-panel-divider"><span>Above this line: new since your last visit</span></li>
                       )}
-                      <TimelineRow item={item} boardName={boardName} />
+                      {item.batch ? (
+                        <TimelineBatchRow
+                          item={item}
+                          boardName={boardName}
+                          defaultExpanded={Boolean(filters.batch)}
+                          onRestored={() => reload()}
+                        />
+                      ) : (
+                        <TimelineRow item={item} boardName={boardName} />
+                      )}
                     </React.Fragment>
                   ))}
                 </ol>

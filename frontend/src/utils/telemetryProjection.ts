@@ -16,8 +16,8 @@
  * client the app already ships — no new transport, and the ingest contract is
  * untouched.
  */
-import { useEffect, useState } from 'react';
 import { authenticatedFetch } from './auth';
+import { useDocumentVisible as useSharedDocumentVisible } from './visibilityPolling';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -34,18 +34,11 @@ export const TELEMETRY_POLL_MS = 20_000;
 /**
  * Pause telemetry polling when the browser tab is hidden (`document.hidden` /
  * `visibilitychange`) so background tabs do not hammer the projection endpoints.
+ * The one implementation lives in `visibilityPolling`; this name stays for the
+ * pages that already import it from here.
  */
 export function useDocumentVisible(): boolean {
-  const [visible, setVisible] = useState<boolean>(() =>
-    typeof document === 'undefined' ? true : !document.hidden,
-  );
-  useEffect(() => {
-    if (typeof document === 'undefined') return undefined;
-    const onVisibilityChange = () => setVisible(!document.hidden);
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, []);
-  return visible;
+  return useSharedDocumentVisible();
 }
 
 /**
@@ -94,6 +87,13 @@ export interface TelemetryPresenceRow {
   connectorHandle: string | null;
   /** The Connector's display name, when its principal has one. */
   connectorDisplayName?: string | null;
+  /** Deployment device from connector/telemetry metadata (E1453). */
+  device?: string | null;
+  deviceSource?: 'manual' | 'reported' | null;
+  multipleHostnames?: boolean;
+  reportedHostnames?: string[];
+  /** Count of active/idle sessions currently in flight for this source (E1453). */
+  activeSessionCount?: number;
   accountId: string;
   sourceProduct: string;
   adapter: string | null;
@@ -118,6 +118,42 @@ export interface TelemetryPresenceRow {
    * by an older board still renders.
    */
   adapterHealth?: TelemetryAdapterHealthState[];
+  /** Card 89796bca: the owning Account, in the wide view only (absent in "My agents"). */
+  account?: TelemetryOwningAccount | null;
+}
+
+/**
+ * Whose sessions a list read covers (card 89796bca, owner ruling E1432):
+ * `mine` (the board's default, sent as no parameter) or `all` (everything the
+ * reader may see, which is more only for a root login session).
+ */
+export type TelemetryWhose = 'mine' | 'all';
+
+/** The URL parameter the Sessions tab keeps the wide choice in (absent = mine). */
+export const SESSIONS_WHOSE_PARAM = 'whose';
+
+/** `whose` from a URL value: exactly `all`, else mine. */
+export function parseWhoseParam(raw: string | null | undefined): TelemetryWhose {
+  return raw === 'all' ? 'all' : 'mine';
+}
+
+/** The owning Account of a row, as the board names it in the wide view. */
+export interface TelemetryOwningAccount {
+  id: string;
+  displayName: string | null;
+  /** True on the reader's own rows. */
+  own: boolean;
+}
+
+/** What a list read says about the set it answered: the effective `whose` and whether the reader may widen. */
+export interface TelemetryWhoseAnswer {
+  whose: TelemetryWhose;
+  canWiden: boolean;
+}
+
+/** The answer's whose fields, read defensively: an older board that names none answered mine. */
+function whoseAnswer(body: { whose?: unknown; canWiden?: unknown } | null | undefined): TelemetryWhoseAnswer {
+  return { whose: body?.whose === 'all' ? 'all' : 'mine', canWiden: body?.canWiden === true };
 }
 
 /** One adapter or collector health row as `GET /telemetry/presence` carries it. */
@@ -131,9 +167,13 @@ export interface TelemetryAdapterHealthState {
 /**
  * One health row in words: "collector: healthy", "otlp-http: degraded:
  * OTLP_PRODUCT_NOT_DECLARED". The codes are closed-vocabulary server values,
- * rendered as text only.
+ * rendered as text only. Card 802d42a3 (E1216): a collector the Connector
+ * declares off reads "quota not collected", and one that stopped reporting
+ * "no recent report" — neither is a degradation.
  */
 export function describeAdapterHealth(health: TelemetryAdapterHealthState): string {
+  if (health.status === 'not-collected') return `${health.source}: quota not collected`;
+  if (health.status === 'stale') return `${health.source}: no recent report`;
   return health.status === 'degraded' && health.reasonCode
     ? `${health.source}: degraded: ${health.reasonCode}`
     : `${health.source}: ${health.status}`;
@@ -142,6 +182,141 @@ export function describeAdapterHealth(health: TelemetryAdapterHealthState): stri
 /** The chip tone for a health status; anything unrecognised reads as unknown. */
 export function adapterHealthTone(status: string): 'healthy' | 'degraded' | 'unknown' {
   return status === 'healthy' || status === 'degraded' ? status : 'unknown';
+}
+
+/** Active sessions/subagents count for a compact Reporting source tile (E1453). */
+export function sourceActiveCount(
+  source: Pick<TelemetryPresenceRow, 'activeSessionCount' | 'state' | 'sessionCount'>,
+): number {
+  if (typeof source.activeSessionCount === 'number' && Number.isFinite(source.activeSessionCount)) {
+    return Math.max(0, source.activeSessionCount);
+  }
+  return source.state === 'stale' ? 0 : source.sessionCount;
+}
+
+/** Concise deployment device label for a Reporting source tile (E1453). */
+export function formatDeviceLabel(source: { device?: string | null }): string | null {
+  const raw = typeof source.device === 'string' ? source.device.trim() : '';
+  return raw.length > 0 ? raw : null;
+}
+
+/**
+ * One collapsed Reporting source tile per Connector (E1492/E1493): combines all
+ * reporting channels (`sourceProduct` rows sharing `connectorId`, e.g. `hermes`
+ * + `mcp` or `claude-code` + `mcp`) into a single Connector card while preserving
+ * per-channel metrics for chips and filter drilldown.
+ */
+export interface TelemetryConnectorTile {
+  connectorId: string;
+  connectorHandle: string | null;
+  connectorDisplayName: string | null;
+  device: string | null;
+  deviceSource?: 'manual' | 'reported' | null;
+  multipleHostnames?: boolean;
+  reportedHostnames?: string[];
+  accountId: string;
+  account: TelemetryOwningAccount | null;
+  primaryProduct: string;
+  state: TelemetryPresenceState;
+  lastSeenAt: string;
+  firstSeenAt: string;
+  activeSessionCount: number;
+  sessionCount: number;
+  eventCount: number;
+  errorCount: number;
+  channels: TelemetryPresenceRow[];
+  adapterHealth: TelemetryAdapterHealthState[];
+  connectorFrame: { state: TelemetryPresenceState; receivedAt: string; kind: string } | null;
+}
+
+const PRESENCE_STATE_RANK: Record<TelemetryPresenceState, number> = {
+  active: 0,
+  idle: 1,
+  stale: 2,
+};
+
+function compareConnectorChannels(a: TelemetryPresenceRow, b: TelemetryPresenceRow): number {
+  const aMcp = a.sourceProduct === MCP_ACTION_LOG_PRODUCT ? 1 : 0;
+  const bMcp = b.sourceProduct === MCP_ACTION_LOG_PRODUCT ? 1 : 0;
+  if (aMcp !== bMcp) return aMcp - bMcp;
+  const stateDiff = PRESENCE_STATE_RANK[a.state] - PRESENCE_STATE_RANK[b.state];
+  if (stateDiff !== 0) return stateDiff;
+  const activeDiff = sourceActiveCount(b) - sourceActiveCount(a);
+  if (activeDiff !== 0) return activeDiff;
+  const seenDiff = Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt);
+  if (seenDiff !== 0) return seenDiff;
+  const eventDiff = b.eventCount - a.eventCount;
+  if (eventDiff !== 0) return eventDiff;
+  return a.sourceProduct.localeCompare(b.sourceProduct);
+}
+
+export function collapsePresenceByConnector(sources: readonly TelemetryPresenceRow[]): TelemetryConnectorTile[] {
+  const byConnector = new Map<string, TelemetryPresenceRow[]>();
+  for (const row of sources) {
+    const existing = byConnector.get(row.connectorId);
+    if (existing) existing.push(row);
+    else byConnector.set(row.connectorId, [row]);
+  }
+  const tiles: TelemetryConnectorTile[] = [];
+  for (const [connectorId, rows] of byConnector.entries()) {
+    const channels = [...rows].sort(compareConnectorChannels);
+    const byRecency = [...rows].sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt));
+    const primary = channels[0];
+    let bestState: TelemetryPresenceState = 'stale';
+    let activeSessionCount = 0;
+    let sessionCount = 0;
+    let eventCount = 0;
+    let errorCount = 0;
+    let earliestSeenAt = primary.firstSeenAt;
+    let connectorFrame: TelemetryConnectorTile['connectorFrame'] = null;
+    for (const ch of channels) {
+      if (PRESENCE_STATE_RANK[ch.state] < PRESENCE_STATE_RANK[bestState]) {
+        bestState = ch.state;
+      }
+      activeSessionCount += sourceActiveCount(ch);
+      sessionCount += ch.sessionCount;
+      eventCount += ch.eventCount;
+      errorCount += ch.errorCount;
+      if (Date.parse(ch.firstSeenAt) < Date.parse(earliestSeenAt)) {
+        earliestSeenAt = ch.firstSeenAt;
+      }
+      if (ch.connectorFrame && (!connectorFrame || Date.parse(ch.connectorFrame.receivedAt) > Date.parse(connectorFrame.receivedAt))) {
+        connectorFrame = ch.connectorFrame;
+      }
+    }
+    const connectorDisplayName = rows.find((r) => r.connectorDisplayName)?.connectorDisplayName ?? null;
+    const connectorHandle = rows.find((r) => r.connectorHandle)?.connectorHandle ?? null;
+    const deviceRow = byRecency.find((r) => formatDeviceLabel(r) !== null);
+    const device = deviceRow ? formatDeviceLabel(deviceRow) : null;
+    const deviceSource = deviceRow?.deviceSource ?? rows.find((r) => r.deviceSource)?.deviceSource ?? null;
+    const multipleHostnames = rows.some((r) => r.multipleHostnames === true);
+    const reportedHostnames = [...new Set(rows.flatMap((r) => r.reportedHostnames ?? []))];
+    const account = rows.find((r) => r.account)?.account ?? null;
+    const adapterHealth = rows.find((r) => r.adapterHealth && r.adapterHealth.length > 0)?.adapterHealth ?? [];
+    tiles.push({
+      connectorId,
+      connectorHandle,
+      connectorDisplayName,
+      device,
+      deviceSource,
+      multipleHostnames,
+      reportedHostnames,
+      accountId: primary.accountId,
+      account,
+      primaryProduct: primary.sourceProduct,
+      state: bestState,
+      lastSeenAt: byRecency[0].lastSeenAt,
+      firstSeenAt: earliestSeenAt,
+      activeSessionCount,
+      sessionCount,
+      eventCount,
+      errorCount,
+      channels,
+      adapterHealth,
+      connectorFrame: bestState === 'active' ? null : connectorFrame,
+    });
+  }
+  return tiles;
 }
 
 export interface TelemetrySessionRow {
@@ -173,6 +348,8 @@ export interface TelemetrySessionRow {
    * older board still renders.
    */
   linkedTasks?: string[];
+  /** Card 89796bca: the owning Account, in the wide view only (absent in "My agents"). */
+  account?: TelemetryOwningAccount | null;
 }
 
 /**
@@ -219,6 +396,13 @@ export interface TelemetryShortSessionRule {
 }
 
 /** One page of the Sessions list. Page 1 carries the full-window counts; later pages omit them (null). */
+export interface TelemetrySessionCounts {
+  hiddenCount: number;
+  shortCount: number;
+  total: number;
+  shortSession: TelemetryShortSessionRule | null;
+}
+
 export interface TelemetrySessionPage {
   sessions: TelemetrySessionRow[];
   /** Short sessions withheld from this list (0 when they are shown), or null on offset > 0. */
@@ -228,17 +412,26 @@ export interface TelemetrySessionPage {
   /** Rows the list holds under the current filters and toggle, across every page (null on offset > 0). */
   total: number | null;
   offset: number;
-  /** The next page's offset, or null on the last page. */
+  /** The next page's offset, or null on the last page / cursor mode. */
   nextOffset: number | null;
+  /** Opaque keyset cursor for the next page, or null when on the last page / older board. */
+  nextCursor: string | null;
   /** The rule as the server applied it; null from a board that does not report one. */
   shortSession: TelemetryShortSessionRule | null;
+  /** Card 89796bca: the set the board answered, and whether this reader may widen it. */
+  whose: TelemetryWhose;
+  canWiden: boolean;
 }
 
 /** What the Sessions page asks for. Filters are omitted when unset. */
 export interface TelemetrySessionQuery {
+  /** Card 89796bca: sent only when `all`; mine is the board's default. */
+  whose?: TelemetryWhose;
+  cursor?: string;
   offset?: number;
   limit?: number;
   windowDays?: number;
+  includeTotals?: boolean;
   includeShort?: boolean;
   connectorId?: string;
   sourceProduct?: string;
@@ -299,6 +492,14 @@ export const MCP_ACTION_ERROR_LABELS: Record<string, string> = {
 
 /** The product whose sessions carry an action log: the board's own MCP server. */
 export const MCP_ACTION_LOG_PRODUCT = 'mcp';
+
+/**
+ * Card 8da753a7: an `mcp` session row is presence from the board's own MCP
+ * calls. It carries no model or tokens by design; those come from the
+ * harness's own telemetry source (for example `claude-code`).
+ */
+export const MCP_PRESENCE_NOTE =
+  'mcp rows are presence from board calls: models and tokens come from the harness source (for example claude-code).';
 
 /**
  * One MCP tool call in a session's action log (card `ab8f78e9`, owner ruling
@@ -380,21 +581,50 @@ export interface TelemetryStats {
  * documented empty state for a 403 would tell an operator their reporters had
  * stopped when the truth is that their credential cannot read them.
  */
+export class TelemetryApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+  readonly details: Record<string, unknown> | null;
+
+  constructor(
+    message: string,
+    status: number,
+    code: string | null = null,
+    details: Record<string, unknown> | null = null,
+  ) {
+    super(message);
+    this.name = 'TelemetryApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
 async function readProjection<T>(path: string): Promise<T> {
   const response = await authenticatedFetch(`${API_BASE_URL}${path}`);
   const body = await response.json().catch(() => null);
   if (!response.ok || !body?.success) {
-    throw new Error(
-      typeof body?.error === 'string' && body.error.length > 0
-        ? body.error
-        : `Telemetry read failed (${response.status})`,
-    );
+    const message = typeof body?.error === 'string' && body.error.length > 0
+      ? body.error
+      : `Telemetry read failed (${response.status})`;
+    const code = typeof body?.code === 'string' ? body.code : null;
+    const details = body && typeof body === 'object' ? (body as Record<string, unknown>) : null;
+    throw new TelemetryApiError(message, response.status, code, details);
   }
   return body as T;
 }
 
-export function fetchPresence(): Promise<{ sources: TelemetryPresenceRow[] }> {
-  return readProjection('/telemetry/presence');
+/**
+ * The reporting sources. `whose` (card 89796bca) is sent only when `all`: the
+ * Sessions page follows its switch, and the Stats page asks for `all` so its
+ * health column covers the same sources as its coverage table (V-164 C1).
+ */
+export async function fetchPresence(
+  query: { whose?: TelemetryWhose } = {},
+): Promise<{ sources: TelemetryPresenceRow[] } & TelemetryWhoseAnswer> {
+  const body = await readProjection<{ sources?: TelemetryPresenceRow[]; whose?: unknown; canWiden?: unknown }>(
+    query.whose === 'all' ? '/telemetry/presence?whose=all' : '/telemetry/presence');
+  return { sources: Array.isArray(body.sources) ? body.sources : [], ...whoseAnswer(body) };
 }
 
 function count(value: unknown): number {
@@ -413,16 +643,24 @@ function count(value: unknown): number {
  */
 export async function fetchSessions(query: TelemetrySessionQuery = {}): Promise<TelemetrySessionPage> {
   const params = new URLSearchParams({
-    offset: String(query.offset ?? 0),
     limit: String(query.limit ?? SESSIONS_PAGE_SIZE),
     windowDays: String(query.windowDays ?? SESSIONS_WINDOW_DAYS),
   });
+  if (query.cursor) {
+    params.set('cursor', query.cursor);
+  } else {
+    params.set('offset', String(query.offset ?? 0));
+  }
+  if (query.includeTotals === false) params.set('includeTotals', 'false');
+  else if (query.includeTotals === true) params.set('includeTotals', 'true');
   if (query.includeShort) params.set('includeShort', 'true');
   if (query.connectorId) params.set('connectorId', query.connectorId);
   if (query.sourceProduct) params.set('sourceProduct', query.sourceProduct);
+  if (query.whose === 'all') params.set('whose', 'all');
   const body = await readProjection<Partial<TelemetrySessionPage>>(`/telemetry/sessions?${params.toString()}`);
   const sessions = Array.isArray(body.sessions) ? body.sessions : [];
   const nextOffset = typeof body.nextOffset === 'number' && body.nextOffset > 0 ? body.nextOffset : null;
+  const nextCursor = typeof body.nextCursor === 'string' && body.nextCursor.length > 0 ? body.nextCursor : null;
   const countOrNull = (value: unknown): number | null =>
     typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
   return {
@@ -432,6 +670,31 @@ export async function fetchSessions(query: TelemetrySessionQuery = {}): Promise<
     total: countOrNull(body.total),
     offset: count(body.offset),
     nextOffset,
+    nextCursor,
+    shortSession: body.shortSession && typeof body.shortSession.maxEvents === 'number'
+      && typeof body.shortSession.minDurationMs === 'number'
+      ? body.shortSession
+      : null,
+    ...whoseAnswer(body),
+  };
+}
+
+/** Split lightweight session counts (`GET /api/telemetry/sessions/counts`). */
+export async function fetchSessionsCounts(
+  query: Pick<TelemetrySessionQuery, 'windowDays' | 'includeShort' | 'connectorId' | 'sourceProduct' | 'whose'> = {},
+): Promise<TelemetrySessionCounts> {
+  const params = new URLSearchParams({
+    windowDays: String(query.windowDays ?? SESSIONS_WINDOW_DAYS),
+  });
+  if (query.includeShort) params.set('includeShort', 'true');
+  if (query.connectorId) params.set('connectorId', query.connectorId);
+  if (query.sourceProduct) params.set('sourceProduct', query.sourceProduct);
+  if (query.whose === 'all') params.set('whose', 'all');
+  const body = await readProjection<Partial<TelemetrySessionCounts>>(`/telemetry/sessions/counts?${params.toString()}`);
+  return {
+    hiddenCount: count(body.hiddenCount),
+    shortCount: count(body.shortCount),
+    total: count(body.total),
     shortSession: body.shortSession && typeof body.shortSession.maxEvents === 'number'
       && typeof body.shortSession.minDurationMs === 'number'
       ? body.shortSession
@@ -455,9 +718,449 @@ export function fetchSession(key: {
     `/telemetry/sessions/${encodeURIComponent(key.sessionRef)}?${query.toString()}`);
 }
 
-export function fetchStats(windowDays?: number): Promise<TelemetryStats> {
-  const query = windowDays ? `?windowDays=${encodeURIComponent(String(windowDays))}` : '';
-  return readProjection(`/telemetry/stats${query}`);
+export interface StatsSliceFilterParams {
+  accounts?: string[];
+  groups?: string[];
+  connector?: string | null;
+  model?: string | null;
+  harness?: string | null;
+}
+
+function appendSliceFilters(params: URLSearchParams, filters?: StatsSliceFilterParams): void {
+  if (!filters) return;
+  if (filters.accounts && filters.accounts.length > 0) params.set('account', filters.accounts.join(','));
+  if (filters.groups && filters.groups.length > 0) params.set('group', filters.groups.join(','));
+  if (filters.connector) params.set('connector', filters.connector);
+  if (filters.model) params.set('model', filters.model);
+  if (filters.harness) params.set('harness', filters.harness);
+}
+
+export function fetchStats(windowDays?: number, filters?: StatsSliceFilterParams): Promise<TelemetryStats> {
+  const params = new URLSearchParams();
+  if (windowDays) params.set('windowDays', String(windowDays));
+  appendSliceFilters(params, filters);
+  const qs = params.toString();
+  return readProjection(`/telemetry/stats${qs ? `?${qs}` : ''}`);
+}
+
+export type TelemetrySeriesRange = '24h' | '7d' | '30d' | '90d' | '365d' | 'all';
+export type TelemetrySeriesBy = 'harness' | 'connector' | 'provider' | 'model' | 'account' | 'group';
+export type TelemetrySeriesGrain = 'hour' | '6h' | 'day' | 'week' | 'month';
+
+export interface TelemetrySeriesPoint {
+  bucket: string;
+  partial: boolean;
+  events: number;
+  errors: number;
+  inputTokens: number;
+  outputTokens: number;
+  allTokens: number;
+  allTokensUnknownConvention: number;
+}
+
+export interface TelemetrySeriesEntry {
+  key: string | null;
+  label: string;
+  unstated: boolean;
+  folded: boolean;
+  points: TelemetrySeriesPoint[];
+}
+
+export interface TelemetrySessionsSeriesPoint {
+  bucket: string;
+  value: number | null;
+}
+
+export interface TelemetrySessionsSeriesEntry {
+  key: string | null;
+  label: string;
+  folded: boolean;
+  points: TelemetrySessionsSeriesPoint[];
+}
+
+export interface TelemetryCostSeriesPoint {
+  bucket: string;
+  partial: boolean;
+  amount: string;
+  events: number;
+}
+
+export interface TelemetryCostSeriesEntry {
+  currency: string | null;
+  basis: string;
+  points: TelemetryCostSeriesPoint[];
+}
+
+export interface TelemetryStatsSeries {
+  success: true;
+  scope: string;
+  range: TelemetrySeriesRange;
+  by: TelemetrySeriesBy;
+  grain: TelemetrySeriesGrain;
+  from: string;
+  to: string;
+  buckets: string[];
+  series: TelemetrySeriesEntry[];
+  sessions: {
+    unit: 'active-sessions' | 'session-days' | null;
+    definition: string;
+    recordedFrom: string | null;
+    series: TelemetrySessionsSeriesEntry[];
+  };
+  cost: TelemetryCostSeriesEntry[];
+  costSeriesOmitted: number;
+}
+
+export const TELEMETRY_SERIES_RANGES: ReadonlyArray<{
+  value: TelemetrySeriesRange;
+  label: string;
+  announce: string;
+}> = [
+  { value: '24h', label: '24h', announce: '24 hours' },
+  { value: '7d', label: '7d', announce: '7 days' },
+  { value: '30d', label: '30d', announce: '30 days' },
+  { value: '90d', label: '90d', announce: '90 days' },
+  { value: '365d', label: 'Year', announce: '1 year' },
+  { value: 'all', label: 'All', announce: 'all time' },
+];
+
+export const TELEMETRY_SERIES_BY: ReadonlyArray<{
+  value: TelemetrySeriesBy;
+  label: string;
+  announce: string;
+}> = [
+  { value: 'harness', label: 'Harness', announce: 'harness' },
+  { value: 'connector', label: 'Connector', announce: 'connector' },
+  { value: 'provider', label: 'Provider', announce: 'provider' },
+  { value: 'model', label: 'Model', announce: 'model' },
+];
+
+export const TELEMETRY_SERIES_BY_ESTATE: ReadonlyArray<{
+  value: TelemetrySeriesBy;
+  label: string;
+  announce: string;
+}> = [
+  ...TELEMETRY_SERIES_BY,
+  { value: 'account', label: 'Account', announce: 'account' },
+  { value: 'group', label: 'Group', announce: 'group' },
+];
+
+const SERIES_RANGE_SET = new Set<string>(TELEMETRY_SERIES_RANGES.map((entry) => entry.value));
+const SERIES_BY_SET = new Set<string>(TELEMETRY_SERIES_BY.map((entry) => entry.value));
+const SERIES_BY_ESTATE_SET = new Set<string>(TELEMETRY_SERIES_BY_ESTATE.map((entry) => entry.value));
+
+export function parseSeriesRangeParam(raw: string | null | undefined): TelemetrySeriesRange {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  if (normalized === 'year') return '365d';
+  if (SERIES_RANGE_SET.has(normalized)) return normalized as TelemetrySeriesRange;
+  return '30d';
+}
+
+export function parseSeriesByParam(raw: string | null | undefined, isEstate = false): TelemetrySeriesBy {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  const allowed = isEstate ? SERIES_BY_ESTATE_SET : SERIES_BY_SET;
+  if (allowed.has(normalized)) return normalized as TelemetrySeriesBy;
+  return 'harness';
+}
+
+export function seriesStaleTimeMs(range: TelemetrySeriesRange): number {
+  if (range === '24h') return 60_000;
+  if (range === '7d') return 300_000;
+  return 900_000;
+}
+
+export function statsWindowDaysForRange(range: TelemetrySeriesRange): number {
+  if (range === '24h') return 1;
+  if (range === '7d') return 7;
+  if (range === '30d') return 30;
+  return 90;
+}
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+export function formatBucketLabel(
+  bucketIso: string,
+  grain: TelemetrySeriesGrain,
+  variant: 'short' | 'full' = 'short',
+): string {
+  const date = new Date(bucketIso);
+  if (Number.isNaN(date.getTime())) return bucketIso;
+  const month = SHORT_MONTHS[date.getUTCMonth()];
+  const day = date.getUTCDate();
+  const year = date.getUTCFullYear();
+  const hour = pad2(date.getUTCHours());
+  if (grain === 'hour') {
+    return variant === 'full' ? `${month} ${day} ${hour}:00 UTC` : `${hour}:00`;
+  }
+  if (grain === '6h') {
+    return variant === 'full' ? `${month} ${day} ${hour}:00 UTC` : `${month} ${day} ${hour}h`;
+  }
+  if (grain === 'month') {
+    return `${month} ${year}`;
+  }
+  return variant === 'full' ? `${month} ${day}, ${year}` : `${month} ${day}`;
+}
+
+export function formatSharePercent(part: number, total: number): string {
+  if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0 || part <= 0) return '0%';
+  return `${((part / total) * 100).toFixed(1)}%`;
+}
+
+export function fetchStatsSeries(
+  range: TelemetrySeriesRange,
+  by: TelemetrySeriesBy,
+  filters?: StatsSliceFilterParams,
+): Promise<TelemetryStatsSeries> {
+  const params = new URLSearchParams({ range, by });
+  appendSliceFilters(params, filters);
+  return readProjection(`/telemetry/stats/series?${params.toString()}`);
+}
+
+// ─────────────────────────────── Stats & Analytics v2 (S5/S6) ──────────────────────────────
+
+export interface StatsSubjectAccount {
+  id: string;
+  handle: string | null;
+  displayName: string | null;
+  kind: string;
+  homeGroupId: string | null;
+}
+
+export interface StatsSubjectGroup {
+  id: string;
+  name: string;
+  memberCount: number;
+}
+
+export interface StatsSubjectsResponse {
+  success: true;
+  audience: 'estate' | 'own';
+  accounts: StatsSubjectAccount[];
+  groups: StatsSubjectGroup[];
+  truncated: boolean;
+}
+
+export async function fetchStatsSubjects(): Promise<StatsSubjectsResponse> {
+  const body = await readProjection<Partial<StatsSubjectsResponse>>('/stats/subjects');
+  if (
+    (body?.audience !== 'estate' && body?.audience !== 'own')
+    || !Array.isArray(body.accounts)
+    || !Array.isArray(body.groups)
+  ) {
+    throw new TelemetryApiError('Unexpected /stats/subjects response', 500, 'INVALID_RESPONSE');
+  }
+  return body as StatsSubjectsResponse;
+}
+
+export type WorkStatsBy = 'metric' | 'account' | 'group' | 'connector' | 'project';
+
+export const WORK_STATS_BY_OWN: ReadonlyArray<{ value: WorkStatsBy; label: string }> = [
+  { value: 'metric', label: 'Metric' },
+  { value: 'connector', label: 'Connector' },
+  { value: 'project', label: 'Project' },
+];
+
+export const WORK_STATS_BY_ESTATE: ReadonlyArray<{ value: WorkStatsBy; label: string }> = [
+  { value: 'metric', label: 'Metric' },
+  { value: 'account', label: 'Account' },
+  { value: 'group', label: 'Group' },
+  { value: 'connector', label: 'Connector' },
+  { value: 'project', label: 'Project' },
+];
+
+export function parseWorkByParam(raw: string | null | undefined, isEstate = false): WorkStatsBy {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  const options = isEstate ? WORK_STATS_BY_ESTATE : WORK_STATS_BY_OWN;
+  const match = options.find((o) => o.value === normalized);
+  return match ? match.value : 'metric';
+}
+
+export interface WorkDayMeta {
+  day: string;
+  origin: 'live' | 'frozen' | 'backfilled' | 'unrecorded';
+  gap: boolean;
+}
+
+export interface WorkStatsSeriesPoint {
+  bucket: string;
+  partial: boolean;
+  value: number | null;
+}
+
+export interface WorkStatsSeriesLine {
+  key: string | null;
+  label: string;
+  unstated: boolean;
+  folded: boolean;
+  points: WorkStatsSeriesPoint[];
+}
+
+export interface WorkStatsTotals {
+  tasksCreated: number;
+  tasksCompleted: number;
+  reportsCreated: number;
+  reportsWithHandover: number;
+  comments: number;
+  handovers: number;
+  mcpActions: number | null;
+  mcpActionErrors: number | null;
+  knowledgeNotes: number;
+  knowledgeDocuments: number;
+  knowledgeSearches: number;
+  activeProjects: number;
+  openProjects: number;
+}
+
+export interface WorkActionByToolRow {
+  toolName: string;
+  actions: number;
+  errors: number;
+}
+
+export interface WorkProjectRow {
+  projectId: string | null;
+  name: string;
+  tasksCreated: number;
+  tasksCompleted: number;
+  reportsCreated: number;
+  reportsWithHandover: number;
+  comments: number;
+  handovers: number;
+  mcpActions: number;
+  knowledgeNotes: number;
+  knowledgeDocuments: number;
+  total: number;
+}
+
+export interface WorkStatsResponse {
+  success: true;
+  audience: 'estate' | 'own';
+  range: TelemetrySeriesRange;
+  by: WorkStatsBy;
+  grain: 'day' | 'week' | 'month';
+  from: string;
+  to: string;
+  recordedFrom: string | null;
+  frozenThrough: string | null;
+  backfilledThrough: string | null;
+  hasBackfilledDays: boolean;
+  hasGapDays: boolean;
+  buckets: string[];
+  days: WorkDayMeta[];
+  series: WorkStatsSeriesLine[];
+  totals: WorkStatsTotals;
+  actionsByTool: WorkActionByToolRow[];
+  projects: WorkProjectRow[];
+  unattributedCount: number;
+}
+
+export interface WorkQueryOptions {
+  range: TelemetrySeriesRange;
+  by: WorkStatsBy;
+  accounts?: string[];
+  groups?: string[];
+  connector?: string | null;
+  project?: string | null;
+  action?: string | null;
+}
+
+export async function fetchWorkStats(opts: WorkQueryOptions): Promise<WorkStatsResponse> {
+  const params = new URLSearchParams({ range: opts.range, by: opts.by });
+  if (opts.accounts && opts.accounts.length > 0) params.set('account', opts.accounts.join(','));
+  if (opts.groups && opts.groups.length > 0) params.set('group', opts.groups.join(','));
+  if (opts.connector) params.set('connector', opts.connector);
+  if (opts.project) params.set('project', opts.project);
+  if (opts.action) params.set('action', opts.action);
+  const body = await readProjection<Partial<WorkStatsResponse>>(`/stats/work?${params.toString()}`);
+  if (
+    !body?.totals
+    || typeof body.totals.tasksCreated !== 'number'
+    || !Array.isArray(body.series)
+    || !Array.isArray(body.buckets)
+  ) {
+    throw new TelemetryApiError('Unexpected /stats/work response', 500, 'INVALID_RESPONSE');
+  }
+  return body as WorkStatsResponse;
+}
+
+export interface CompareSubjectRow {
+  subject: string;
+  kind: 'account' | 'group';
+  id: string;
+  label: string;
+  memberCount: number | null;
+  ai: {
+    events: number;
+    errors: number;
+    requests: number;
+    sessions: number;
+    inputTokens: number;
+    outputTokens: number;
+    allTokens: number;
+    allTokensUnknownConvention: number;
+    cost: Array<{ currency: string | null; basis: string; amount: string; events: number }>;
+  };
+  work: WorkStatsTotals;
+}
+
+export interface CompareStatsResponse {
+  success: true;
+  audience: 'estate' | 'own';
+  range: TelemetrySeriesRange;
+  from: string;
+  to: string;
+  overlap: boolean;
+  overlapNote: string | null;
+  membershipNote: string;
+  hasBackfilledDays: boolean;
+  hasGapDays: boolean;
+  subjects: CompareSubjectRow[];
+}
+
+export function fetchCompareStats(subjects: string[], range: TelemetrySeriesRange): Promise<CompareStatsResponse> {
+  const params = new URLSearchParams({ range });
+  for (const s of subjects) params.append('subject', s);
+  return readProjection(`/stats/compare?${params.toString()}`);
+}
+
+const UUID_LIST_PARAM_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function parseUuidListParams(searchParams: URLSearchParams, key: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of searchParams.getAll(key)) {
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim().toLowerCase();
+      if (UUID_LIST_PARAM_RE.test(trimmed) && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+  }
+  return out;
+}
+
+const COMPARE_SUBJECT_PARAM_RE = /^(account|group):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+export function parseCompareSubjectsParam(searchParams: URLSearchParams): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of searchParams.getAll('compare')) {
+    for (const part of raw.split(',')) {
+      const m = COMPARE_SUBJECT_PARAM_RE.exec(part.trim());
+      if (!m) continue;
+      const normalized = `${m[1].toLowerCase()}:${m[2].toLowerCase()}`;
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        out.push(normalized);
+      }
+    }
+  }
+  return out.slice(0, 6);
 }
 
 /** Thousands separators only — never a locale-dependent date. */
@@ -496,4 +1199,19 @@ export function formatDuration(ms: number): string {
   if (hours < 24) return minutes % 60 === 0 ? `${hours} h` : `${hours} h ${minutes % 60} min`;
   const days = Math.floor(hours / 24);
   return hours % 24 === 0 ? `${days} d` : `${days} d ${hours % 24} h`;
+}
+
+/**
+ * Shared E1500 / 4.8 partial-history notice beside Work tiles when a longer
+ * range includes days before daily rollups began and without a backfill.
+ */
+export function formatWorkPartialHistoryNotice(workData: Pick<WorkStatsResponse, 'days' | 'recordedFrom'> | undefined): string | null {
+  if (!workData || !workData.days.some((d) => d.origin === 'unrecorded')) return null;
+  const raw = workData.recordedFrom;
+  let fromLabel = 'rollup start';
+  if (raw) {
+    const parsed = new Date(raw);
+    fromLabel = Number.isNaN(parsed.getTime()) ? raw : parsed.toISOString().slice(0, 10);
+  }
+  return `Partial history: daily rollups recorded from ${fromLabel} (plus last 7 days live); earlier unbackfilled days are excluded.`;
 }

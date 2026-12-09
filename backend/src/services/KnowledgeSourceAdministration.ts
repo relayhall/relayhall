@@ -83,6 +83,8 @@ export interface AdministrationSource {
   registration: RegistrationState | null;
   /** Who confirmed the fingerprint at registration, by the name people know them by; null without a registration. */
   confirmedByLabel: string | null;
+  /** ATT-B5 (§6.1): published document write and digestion flags when the source accepts documents. */
+  documents?: KnowledgeSourceSummary['documents'];
 }
 
 function originOf(source: KnowledgeSourceSummary, registered: boolean): RegistrationOrigin {
@@ -142,6 +144,7 @@ export async function listKnowledgeSourceAdministration(): Promise<Administratio
       },
       registration: registration ? registrationState(service, registration) : null,
       confirmedByLabel: registration ? (confirmers.get(String(registration.confirmed_by)) || null) : null,
+      ...(source.documents ? { documents: source.documents } : {}),
     });
   }
   return out;

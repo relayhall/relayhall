@@ -1,0 +1,71 @@
+/* Shared object pickers (card b9402baa, ruling E1237): find a Project, Group
+   or Task by its friendly name instead of typing its id. Theme tokens only. */
+
+.object-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+
+.object-picker-hint {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.object-picker-error {
+  margin: var(--space-0);
+  color: var(--text-error);
+  font-size: var(--text-sm);
+}
+
+.object-picker-results {
+  margin: var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+}
+
+.object-picker-results li,
+.object-picker-selected {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  padding-block: var(--space-1);
+}
+
+.object-picker-selected .form-input {
+  flex: 1 1 0%;
+  min-inline-size: 0;
+}
+
+.object-picker-result-text {
+  flex: 1 1 0%;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+}
+
+.object-picker-result-meta {
+  color: var(--text-secondary);
+}
+
+.object-picker-advanced {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.object-picker-advanced[open] {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.object-picker-advanced summary {
+  cursor: pointer;
+  inline-size: fit-content;
+}

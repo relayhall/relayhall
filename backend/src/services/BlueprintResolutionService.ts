@@ -6,6 +6,7 @@ import { grantService } from './GrantService';
 import { BlueprintCreationCaller } from './BlueprintInstantiationService';
 import { BlueprintPlanContext, BlueprintResolution, BlueprintAuthorityRequirement } from './BlueprintPlanService';
 import { requiredScopeFor, type RequiredScope } from '../utils/scopeMap';
+import { readExecutionChoicesEnforced } from '../utils/executionOptionsPolicy';
 import type { PluginRegistryEntry } from './PluginLoader';
 
 type Row = Record<string, any>;
@@ -142,7 +143,20 @@ export class BlueprintResolutionService {
       }
       return true;
     };
-    return { target, resolve, authorize };
+    const isDefaultVerifier = async (projectId: string | undefined, verifierPrincipalId: string): Promise<boolean> => {
+      if (!projectId) return false;
+      const rows = (await queryable.query(
+        `SELECT 1 FROM projects WHERE id = $1 AND default_verifier_principal_id = $2
+         UNION ALL
+         SELECT 1 FROM phases WHERE project_id = $1 AND status <> 'archived' AND default_verifier_principal_id = $2
+         LIMIT 1`,
+        [projectId, verifierPrincipalId],
+      )).rows;
+      return rows.length > 0;
+    };
+    // Card ad038133 round 2 (B5, design C4): the owner's switch, read in this context's transaction.
+    const executionChoicesEnforced = (): Promise<boolean> => readExecutionChoicesEnforced(queryable);
+    return { target, resolve, authorize, isDefaultVerifier, executionChoicesEnforced };
   }
   private semverAtLeast(actual: string, minimum: string): boolean {
     if (!/^\d+\.\d+\.\d+$/.test(actual) || !/^\d+\.\d+\.\d+$/.test(minimum)) return false;

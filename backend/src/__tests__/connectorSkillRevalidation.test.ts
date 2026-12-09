@@ -29,6 +29,7 @@ import path from 'path';
 
 import { toolByName } from '../mcp/registry';
 import { authorizationRepository } from '../services/AuthorizationRepository';
+import { toolRegistryService } from '../services/ToolRegistryService';
 import { principalService, type Principal, type PrincipalCredential } from '../services/PrincipalService';
 import { skillManager } from '../services/SkillManager';
 import { CONNECTOR_BOOTSTRAP_SKILL } from '../utils/onboardingPack';
@@ -77,6 +78,7 @@ async function revalidate(ifNoneMatch: string): Promise<string> {
 beforeEach(() => {
   jest.restoreAllMocks();
   jest.spyOn(principalService, 'bumpLastSeen').mockImplementation(() => undefined as never);
+  jest.spyOn(toolRegistryService, 'isAreaAllowedForActor').mockResolvedValue(true);
   jest.spyOn(authorizationRepository, 'authorizePoint').mockResolvedValue({ exists: true, allowed: true } as never);
   authenticateWith(['skills:read', 'skills:use']);
   jest.spyOn(skillManager, 'getById').mockResolvedValue({

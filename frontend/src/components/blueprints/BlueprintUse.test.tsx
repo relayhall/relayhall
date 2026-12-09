@@ -257,7 +257,7 @@ describe('BlueprintUse map, badges, focus highlight, overlays and read-only insp
     expect(within(preInspector).getByDisplayValue('Investigate {{incident_code}}')).toBeDisabled();
     expect((within(preInspector).getByLabelText('Shepherd') as HTMLSelectElement)).toBeDisabled();
     expect((within(preInspector).getByLabelText('Shepherd') as HTMLSelectElement).value).toBe('alice');
-    expect((within(preInspector).getByLabelText('Implementer') as HTMLSelectElement).value).toBe('deploy-bot');
+    expect((within(preInspector).getByLabelText('Assignee Connector') as HTMLSelectElement).value).toBe('deploy-bot');
     expect(fetcher).not.toHaveBeenCalled();
 
     // Fill answers and preview
@@ -313,5 +313,84 @@ describe('BlueprintUse map, badges, focus highlight, overlays and read-only insp
     await screen.findByRole('button', { name: 'Create' });
     fireEvent.click(screen.getByRole('button', { name: 'Open task Investigate INC-42' }));
     expect((await axe.run(container, axeConfig)).violations).toEqual([]);
+  });
+
+  test('v3.8 §6.5 (X6): preview surfaces per-Task changed-descriptor unitMisfits and blocks Create', async () => {
+    const bp = makeBlueprint();
+    fetcher.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/preview')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            blueprint: { id: bp.id, key: bp.key, version: bp.version },
+            targetArchived: false,
+            plan: {
+              target: { mode: 'new-project' },
+              project: { name: 'Outage' },
+              phases: [],
+              tasks: [
+                {
+                  key: 'investigate',
+                  title: 'Investigate INC-42',
+                  autoStart: false,
+                  unitMisfits: [
+                    {
+                      code: 'UNIT_NOT_IN_DESCRIPTOR',
+                      kind: 'unit_missing',
+                      role: 'implementer',
+                      unitRef: 'legacy-unit',
+                      field: 'defaults.executionProfile.unitRef',
+                      message: 'Unit legacy-unit is no longer declared by this Connector',
+                    },
+                  ],
+                },
+              ],
+              reports: [],
+              dependencies: [],
+              references: [],
+              authority: [{ operation: 'project.create', scope: 'projects:write', allowed: true }],
+              humanGates: [],
+              refusals: [
+                {
+                  code: 'UNIT_NOT_IN_DESCRIPTOR',
+                  error: 'Unit legacy-unit is no longer declared by this Connector',
+                  field: 'tasks[0].defaults.executionProfile.unitRef',
+                },
+              ],
+              unitMisfits: [
+                {
+                  taskKey: 'investigate',
+                  code: 'UNIT_NOT_IN_DESCRIPTOR',
+                  kind: 'unit_missing',
+                  role: 'implementer',
+                  unitRef: 'legacy-unit',
+                  field: 'defaults.executionProfile.unitRef',
+                  message: 'Unit legacy-unit is no longer declared by this Connector',
+                },
+              ],
+              counts: { phases: 1, tasks: 1, reports: 0, humanGates: 0 },
+              parameterValues: {},
+            },
+          }),
+        } as Response;
+      }
+      return { ok: true, status: 200, json: async () => ({}) } as Response;
+    });
+
+    render(
+      <MemoryRouter>
+        <BlueprintUse blueprint={bp} onClose={vi.fn()} />
+      </MemoryRouter>,
+    );
+    fireEvent.change(screen.getByLabelText('Incident code (required)'), { target: { value: 'INC-42' } });
+    fireEvent.change(screen.getByLabelText('Lead verifier (required)'), { target: { value: 'bob' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Preview plan' }));
+
+    const misfitsHeading = await screen.findByRole('heading', { name: 'Connector descriptor misfits' });
+    expect(misfitsHeading).toBeInTheDocument();
+    expect(screen.getAllByText(/Unit legacy-unit is no longer declared by this Connector/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
   });
 });

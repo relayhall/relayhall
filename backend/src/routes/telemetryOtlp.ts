@@ -38,6 +38,7 @@ import { auditService } from '../services/AuditService';
 import {
   telemetryAdapterHealthService,
   TELEMETRY_ADAPTER_SOURCES,
+  TELEMETRY_BENIGN_SKIP_CODES,
   TELEMETRY_OTLP_ACCEPTED_VERSIONS,
   type TelemetryAdapterSource,
 } from '../services/TelemetryAdapterHealthService';
@@ -209,7 +210,9 @@ async function receive(signal: OtlpSignal, req: Request, res: Response): Promise
       adapterVersion: OTLP_TRANSLATION_VERSION,
       counts,
       reasonCode: outcome.deploymentFailure ? 'DEPLOYMENT_UNAVAILABLE'
-        : Object.entries(outcome.rejectedBy).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null,
+        : Object.entries(outcome.rejectedBy)
+          .filter(([code]) => !TELEMETRY_BENIGN_SKIP_CODES.includes(code))
+          .sort((a, b) => b[1] - a[1])[0]?.[0] ?? null,
       accepted: outcome.accepted + outcome.duplicates,
       rejected: outcome.rejected + (outcome.deploymentFailure ? 1 : 0),
       lastSourceAt: latest === null ? null : new Date(Number(latest / 1_000_000n)),

@@ -37,7 +37,7 @@ export function RouteUnavailablePage({ pluginsLoading }: { pluginsLoading: boole
   return (
     <div className="route-unavailable">
       <Compass size={48} className="route-unavailable-icon" aria-hidden="true" />
-      <h2 className="route-unavailable-title">This page isn’t available</h2>
+      <h1 className="route-unavailable-title">This page isn’t available</h1>
       <p className="route-unavailable-body">
         It may not exist, or it may not be available to your account. If you expected
         something here, ask an administrator to check your access.

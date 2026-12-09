@@ -136,7 +136,9 @@ export function ObjectPageShell<K extends string>({
 
         {notices}
 
-        <div className={partClass(classPrefix, 'layout')}>
+        {/* With no sections there is no navigation column: the content takes the
+            whole width instead of the nav's 180-220px track (triage row 8b). */}
+        <div className={classNames(partClass(classPrefix, 'layout'), sections.length === 0 && 'object-page-layout--single')}>
           {sections.length > 0 && (
             // Every section has its own address under the object's link, so Back returns here.
             <nav className={partClass(classPrefix, 'nav')} aria-label={`${noun} sections`}>

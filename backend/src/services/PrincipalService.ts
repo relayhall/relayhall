@@ -17,6 +17,7 @@ type DelegationMod = typeof import('./DelegationService');
 function getDelegationMod(): DelegationMod { return require('./DelegationService') as DelegationMod; }
 import { delegableScopes, scopesForRole } from '../utils/identityScopes';
 import { carriedPromotionRecord, mainKeySeedNarrowing, mainRoleBase, SEEDED_STAMP_KEY } from '../utils/mainKeySeed';
+import { cancelOpenPairingReservationsForPrincipal } from '../utils/connectorPairingCancellation';
 
 /** A status change the account-status seam refuses (both doors). */
 export class AccountStatusError extends Error {
@@ -62,10 +63,15 @@ const EXCLUDE_GROUP_PRINCIPALS = "kind <> 'group'";
  * Group principals only when the caller asks for kind=group (AZ-A12 clause
  * 3(h)).
  */
-function directoryConditions(
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+export function directoryConditions(
   includeHidden: boolean, kind: PrincipalKind | undefined,
   within: { principalIds?: readonly string[]; parentPrincipalId?: string },
   params: unknown[],
+  filter: { q?: string; status?: PrincipalPageStatus } = {},
 ): string[] {
   const conditions: string[] = [];
   if (!includeHidden) {
@@ -86,6 +92,18 @@ function directoryConditions(
     params.push(within.parentPrincipalId);
     conditions.push(`parent_principal_id = $${params.length}::uuid`);
   }
+  if (filter.status === 'active') {
+    conditions.push(`status = 'active'`);
+  } else if (filter.status === 'non-active') {
+    conditions.push(`status <> 'active'`);
+  }
+  if (filter.q) {
+    params.push(`%${escapeLike(filter.q)}%`);
+    const needle = `$${params.length}`;
+    conditions.push(
+      `(handle ILIKE ${needle} ESCAPE '\\' OR COALESCE(display_name, '') ILIKE ${needle} ESCAPE '\\' OR COALESCE(role, '') ILIKE ${needle} ESCAPE '\\')`,
+    );
+  }
   return conditions;
 }
 
@@ -99,23 +117,37 @@ function directoryConditions(
 
 export const PRINCIPAL_PAGE_DEFAULT_LIMIT = 50;
 export const PRINCIPAL_PAGE_MAX_LIMIT = 200;
-/** The one order the directory has: kind, then handle. */
+/** Default directory order: kind, then handle. */
 export const PRINCIPAL_PAGE_SORT = 'kind';
+export const PRINCIPAL_PAGE_SORTS = ['kind', 'handle', 'last-seen'] as const;
+export type PrincipalPageSort = (typeof PRINCIPAL_PAGE_SORTS)[number];
+export const PRINCIPAL_PAGE_STATUSES = ['all', 'active', 'non-active'] as const;
+export type PrincipalPageStatus = (typeof PRINCIPAL_PAGE_STATUSES)[number];
+export const PRINCIPAL_QUERY_MAX_LENGTH = 200;
 const PRINCIPAL_CURSOR_PREFIX = 'pc1.';
-/** kind is VARCHAR(16) and handle VARCHAR(64): a cursor the server issues is
- * at most base64url of `{"k":<16>,"h":<64>}` with every character escaped. */
-const PRINCIPAL_CURSOR_MAX_LENGTH = PRINCIPAL_CURSOR_PREFIX.length + Math.ceil(((16 + 64) * 6 + 16) / 3) * 4;
+const PRINCIPAL_ACTIVE_TIER_SQL = "(CASE WHEN status = 'active' THEN 0 ELSE 1 END)";
+const UUID_STRING_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Bounded payload for any sort mode (`kind`, `handle`, `last-seen`) with active-tier bit. */
+const PRINCIPAL_CURSOR_MAX_LENGTH = 1024;
+
+export type PrincipalCursor =
+  | { s: 'kind'; af: 0 | 1; t: 0 | 1; k: string; h: string }
+  | { s: 'handle'; af: 0 | 1; t: 0 | 1; h: string; i: string }
+  | { s: 'last-seen'; af: 0 | 1; t: 0 | 1; ts: string | null; h: string; i: string };
 
 export interface PrincipalPageRequest {
   limit: number;
   offset: number;
-  cursor?: { kind: string; handle: string };
+  cursor?: PrincipalCursor;
+  q?: string;
+  status?: PrincipalPageStatus;
+  sort?: PrincipalPageSort;
 }
 
 export interface PrincipalPagination {
   limit: number;
   offset: number;
-  sort: typeof PRINCIPAL_PAGE_SORT;
+  sort: PrincipalPageSort;
   returned: number;
   total: number;
   hasMore: boolean;
@@ -130,7 +162,7 @@ export interface PrincipalPage {
 /** A refused paging parameter, answered 400 INVALID_QUERY_VALUE naming the
  * field. A value, not an exception: the route never catches it. */
 export interface PrincipalPageRefusal {
-  field: 'limit' | 'offset' | 'cursor';
+  field: 'limit' | 'offset' | 'cursor' | 'q' | 'status' | 'sort';
   message: string;
 }
 
@@ -138,12 +170,12 @@ export type PrincipalPageQuery =
   | { ok: true; page: PrincipalPageRequest | null }
   | { ok: false; refusal: PrincipalPageRefusal };
 
-export function encodePrincipalCursor(kind: string, handle: string): string {
-  return PRINCIPAL_CURSOR_PREFIX + Buffer.from(JSON.stringify({ k: kind, h: handle }), 'utf8').toString('base64url');
+export function encodePrincipalCursor(cursor: PrincipalCursor): string {
+  return PRINCIPAL_CURSOR_PREFIX + Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
 }
 
 /** The position a cursor this list issued carries; null for anything else. */
-export function decodePrincipalCursor(cursor: string): { kind: string; handle: string } | null {
+export function decodePrincipalCursor(cursor: string): PrincipalCursor | null {
   if (!cursor.startsWith(PRINCIPAL_CURSOR_PREFIX) || cursor.length > PRINCIPAL_CURSOR_MAX_LENGTH) return null;
   let parsed: unknown;
   try {
@@ -151,25 +183,115 @@ export function decodePrincipalCursor(cursor: string): { kind: string; handle: s
   } catch {
     return null;
   }
-  const record = parsed as { k?: unknown; h?: unknown } | null;
-  if (!record || typeof record !== 'object' || Array.isArray(record)
-    || typeof record.k !== 'string' || typeof record.h !== 'string'
-    || record.k.length === 0 || record.k.length > 16 || record.h.length === 0 || record.h.length > 64
-    || Object.keys(record).length !== 2) {
-    return null;
+  const record = parsed as Record<string, unknown> | null;
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  const { s, af, t, h } = record;
+  if ((af !== 0 && af !== 1) || (t !== 0 && t !== 1) || (af === 0 && t !== 0)) return null;
+  if (typeof h !== 'string' || h.length === 0 || h.length > 64) return null;
+  const keys = Object.keys(record);
+  if (s === 'kind') {
+    const { k } = record;
+    if (keys.length !== 5 || typeof k !== 'string' || k.length === 0 || k.length > 16) return null;
+    return { s, af, t, k, h };
   }
-  return { kind: record.k, handle: record.h };
+  if (s === 'handle') {
+    const { i } = record;
+    if (keys.length !== 5 || typeof i !== 'string' || !UUID_STRING_RE.test(i)) return null;
+    return { s, af, t, h, i };
+  }
+  if (s === 'last-seen') {
+    const { ts, i } = record;
+    if (keys.length !== 6 || typeof i !== 'string' || !UUID_STRING_RE.test(i)) return null;
+    if (ts !== null && (typeof ts !== 'string' || ts.length === 0 || ts.length > 64 || !Number.isFinite(Date.parse(ts)))) {
+      return null;
+    }
+    return { s, af, t, ts, h, i };
+  }
+  return null;
+}
+
+function appendPrincipalKeysetSql(
+  cursor: PrincipalCursor,
+  params: unknown[],
+): { afterSql: string; beforeSql: string } {
+  if (cursor.s === 'kind') {
+    if (cursor.af === 1) {
+      params.push(cursor.t, cursor.k, cursor.h);
+      const tIdx = params.length - 2;
+      const kIdx = params.length - 1;
+      const hIdx = params.length;
+      return {
+        afterSql: `(${PRINCIPAL_ACTIVE_TIER_SQL}, kind, handle) > ($${tIdx}::int, $${kIdx}::text, $${hIdx}::text)`,
+        beforeSql: `(${PRINCIPAL_ACTIVE_TIER_SQL}, kind, handle) <= ($${tIdx}::int, $${kIdx}::text, $${hIdx}::text)`,
+      };
+    }
+    params.push(cursor.k, cursor.h);
+    const kIdx = params.length - 1;
+    const hIdx = params.length;
+    return {
+      afterSql: `(kind, handle) > ($${kIdx}::text, $${hIdx}::text)`,
+      beforeSql: `(kind, handle) <= ($${kIdx}::text, $${hIdx}::text)`,
+    };
+  }
+  if (cursor.s === 'handle') {
+    if (cursor.af === 1) {
+      params.push(cursor.t, cursor.h, cursor.i);
+      const tIdx = params.length - 2;
+      const hIdx = params.length - 1;
+      const iIdx = params.length;
+      return {
+        afterSql: `(${PRINCIPAL_ACTIVE_TIER_SQL}, LOWER(handle), handle, id) > ($${tIdx}::int, LOWER($${hIdx}::text), $${hIdx}::text, $${iIdx}::uuid)`,
+        beforeSql: `(${PRINCIPAL_ACTIVE_TIER_SQL}, LOWER(handle), handle, id) <= ($${tIdx}::int, LOWER($${hIdx}::text), $${hIdx}::text, $${iIdx}::uuid)`,
+      };
+    }
+    params.push(cursor.h, cursor.i);
+    const hIdx = params.length - 1;
+    const iIdx = params.length;
+    return {
+      afterSql: `(LOWER(handle), handle, id) > (LOWER($${hIdx}::text), $${hIdx}::text, $${iIdx}::uuid)`,
+      beforeSql: `(LOWER(handle), handle, id) <= (LOWER($${hIdx}::text), $${hIdx}::text, $${iIdx}::uuid)`,
+    };
+  }
+  let afterWithinTier: string;
+  if (cursor.ts !== null) {
+    params.push(cursor.ts, cursor.h, cursor.i);
+    const tsIdx = params.length - 2;
+    const hIdx = params.length - 1;
+    const iIdx = params.length;
+    afterWithinTier = `(last_seen_at IS NULL OR last_seen_at < $${tsIdx}::timestamptz OR (last_seen_at = $${tsIdx}::timestamptz AND (handle, id) > ($${hIdx}::text, $${iIdx}::uuid)))`;
+  } else {
+    params.push(cursor.h, cursor.i);
+    const hIdx = params.length - 1;
+    const iIdx = params.length;
+    afterWithinTier = `(last_seen_at IS NULL AND (handle, id) > ($${hIdx}::text, $${iIdx}::uuid))`;
+  }
+  const afterSql = cursor.af === 1
+    ? (() => {
+        params.push(cursor.t);
+        const tIdx = params.length;
+        return `(${PRINCIPAL_ACTIVE_TIER_SQL} > $${tIdx}::int OR (${PRINCIPAL_ACTIVE_TIER_SQL} = $${tIdx}::int AND ${afterWithinTier}))`;
+      })()
+    : afterWithinTier;
+  return {
+    afterSql,
+    beforeSql: `NOT (${afterSql})`,
+  };
 }
 
 /**
- * Reads `limit`, `offset` and `cursor` off the route's query object. `page`
- * is null when none is present: the caller keeps the legacy unbounded list.
- * A repeated parameter, a non-integer or out-of-range value, a cursor this
- * list did not issue, or a cursor together with an offset is refused.
+ * Reads `limit`, `offset`, `cursor`, `q`, `status` and `sort` off the route's
+ * query object. `page` is null when none is present: the caller keeps the
+ * legacy unbounded list. A repeated parameter, an out-of-range value, a cursor
+ * this list did not issue, or a cursor bound to a different sort/status is refused.
  */
 export function parsePrincipalPageQuery(query: Record<string, unknown>): PrincipalPageQuery {
-  const { limit, offset, cursor } = query;
-  if (limit === undefined && offset === undefined && cursor === undefined) return { ok: true, page: null };
+  const { limit, offset, cursor, q, status, sort } = query;
+  if (
+    limit === undefined && offset === undefined && cursor === undefined
+    && q === undefined && status === undefined && sort === undefined
+  ) {
+    return { ok: true, page: null };
+  }
   const refuse = (field: PrincipalPageRefusal['field'], message: string): PrincipalPageQuery => ({ ok: false, refusal: { field, message } });
   const integer = (value: unknown, min: number, max: number): number | null =>
     (typeof value === 'string' && /^[0-9]{1,9}$/.test(value) && Number(value) >= min && Number(value) <= max ? Number(value) : null);
@@ -184,11 +306,36 @@ export function parsePrincipalPageQuery(query: Record<string, unknown>): Princip
     if (parsed === null) return refuse('offset', 'offset must be an integer from 0 to 999999999');
     page.offset = parsed;
   }
+  if (q !== undefined) {
+    if (typeof q !== 'string') return refuse('q', 'q must be text');
+    const trimmed = q.trim();
+    if (trimmed.length > PRINCIPAL_QUERY_MAX_LENGTH) {
+      return refuse('q', `q must be at most ${PRINCIPAL_QUERY_MAX_LENGTH} characters`);
+    }
+    if (trimmed.length > 0) page.q = trimmed;
+  }
+  if (status !== undefined) {
+    if (typeof status !== 'string' || !(PRINCIPAL_PAGE_STATUSES as readonly string[]).includes(status)) {
+      return refuse('status', `status must be one of: ${PRINCIPAL_PAGE_STATUSES.join(', ')}`);
+    }
+    page.status = status as PrincipalPageStatus;
+  }
+  if (sort !== undefined) {
+    if (typeof sort !== 'string' || !(PRINCIPAL_PAGE_SORTS as readonly string[]).includes(sort)) {
+      return refuse('sort', `sort must be one of: ${PRINCIPAL_PAGE_SORTS.join(', ')}`);
+    }
+    page.sort = sort as PrincipalPageSort;
+  }
   if (cursor !== undefined) {
     if (typeof cursor !== 'string' || cursor.length === 0) return refuse('cursor', 'cursor must be text');
     if (offset !== undefined) return refuse('offset', 'send cursor or offset, not both');
     const position = decodePrincipalCursor(cursor);
     if (!position) return refuse('cursor', 'cursor is not a cursor this list issued; pass back pagination.nextCursor exactly');
+    const expectedSort: PrincipalPageSort = page.sort ?? PRINCIPAL_PAGE_SORT;
+    const expectedAf: 0 | 1 = page.status === 'active' || page.status === 'non-active' ? 0 : 1;
+    if (position.s !== expectedSort || position.af !== expectedAf) {
+      return refuse('cursor', 'cursor does not match the requested sort or status filter; pass the cursor for the same query');
+    }
     page.cursor = position;
   }
   return { ok: true, page };
@@ -448,36 +595,43 @@ class PrincipalService {
     const result = await pool.query(
       `SELECT * FROM principals
         WHERE ${conditions.join(' AND ')}
-        ORDER BY kind, handle`,
+        ORDER BY ${PRINCIPAL_ACTIVE_TIER_SQL}, kind, handle`,
       params,
     );
     return result.rows.map(rowToPrincipal);
   }
 
   /**
-   * ONE PAGE of the principal directory (card 419b1909, subtask 2085330: the
-   * principals half of E407 item 1, left over from ff410dc4).
+   * ONE PAGE of the principal directory (card 419b1909, subtask 2085330; updated
+   * for active-first keyset paging across all sort modes).
    *
-   * The page, its `total` and its position are read under the SAME visibility
-   * filter `listPrincipals` applies (`directoryConditions`: hidden
-   * compatibility rows only with management authority, Group principals only
-   * when asked for kind=group), and the LIMIT runs after that filter in the same
-   * statement, so no count, cursor or page reveals a principal the unpaged
-   * list would not show this caller. The order is the unpaged list's (`kind`,
-   * then `handle`, which is UNIQUE) and the keyset cursor carries that pair,
-   * so principals created between two pages never shift a cursor.
+   * Unless the caller filtered to a single status tier (`status=active` or
+   * `status=non-active`), `status = 'active'` rows always sort before non-active
+   * rows (`disabled`, `terminated`, etc.), with the caller's chosen sort inside
+   * each tier. Keyset `nextCursor` encodes the tier bit alongside the sort key
+   * so paging across the active -> non-active boundary never duplicates or
+   * skips rows.
    */
   async pagePrincipals(
     includeHidden: boolean, kind: PrincipalKind | undefined, page: PrincipalPageRequest,
   ): Promise<PrincipalPage> {
+    const sort: PrincipalPageSort = page.sort ?? PRINCIPAL_PAGE_SORT;
+    const activeFirst = page.status !== 'active' && page.status !== 'non-active';
+    const af: 0 | 1 = activeFirst ? 1 : 0;
     const filterParams: unknown[] = [];
-    const where = directoryConditions(includeHidden, kind, {}, filterParams).join(' AND ');
+    const where = directoryConditions(
+      includeHidden,
+      kind,
+      {},
+      filterParams,
+      { q: page.q, status: page.status },
+    ).join(' AND ');
 
     const params = [...filterParams];
     let keyset = '';
-    if (page.cursor) {
-      params.push(page.cursor.kind, page.cursor.handle);
-      keyset = ` AND (kind, handle) > ($${params.length - 1}::text, $${params.length}::text)`;
+    if (page.cursor && page.cursor.s === sort && page.cursor.af === af) {
+      const { afterSql } = appendPrincipalKeysetSql(page.cursor, params);
+      keyset = ` AND ${afterSql}`;
     }
     params.push(page.limit + 1);
     let paging = `LIMIT $${params.length}`;
@@ -485,19 +639,28 @@ class PrincipalService {
       params.push(page.offset);
       paging += ` OFFSET $${params.length}`;
     }
+    const baseOrderBy = sort === 'handle'
+      ? 'LOWER(handle), handle, id'
+      : sort === 'last-seen'
+        ? 'last_seen_at DESC NULLS LAST, handle, id'
+        : 'kind, handle';
+    const orderBy = activeFirst ? `${PRINCIPAL_ACTIVE_TIER_SQL}, ${baseOrderBy}` : baseOrderBy;
+    const selectCols = sort === 'last-seen'
+      ? `*, to_char(last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_seen_at`
+      : '*';
     const result = await pool.query(
-      `SELECT * FROM principals
+      `SELECT ${selectCols} FROM principals
         WHERE ${where}${keyset}
-        ORDER BY kind, handle
+        ORDER BY ${orderBy}
         ${paging}`,
       params,
     );
 
     const countParams = [...filterParams];
     let before = '0';
-    if (page.cursor) {
-      countParams.push(page.cursor.kind, page.cursor.handle);
-      before = `count(*) FILTER (WHERE (kind, handle) <= ($${countParams.length - 1}::text, $${countParams.length}::text))`;
+    if (page.cursor && page.cursor.s === sort && page.cursor.af === af) {
+      const { beforeSql } = appendPrincipalKeysetSql(page.cursor, countParams);
+      before = `count(*) FILTER (WHERE ${beforeSql})`;
     }
     const counted = await pool.query(
       `SELECT count(*)::int AS total, (${before})::int AS before FROM principals WHERE ${where}`,
@@ -507,16 +670,40 @@ class PrincipalService {
     const rows = result.rows.slice(0, page.limit);
     const hasMore = result.rows.length > page.limit;
     const last = rows[rows.length - 1];
+    let nextCursor: string | null = null;
+    if (hasMore && last) {
+      const tier: 0 | 1 = activeFirst ? (String(last.status) === 'active' ? 0 : 1) : 0;
+      if (sort === 'kind') {
+        nextCursor = encodePrincipalCursor({
+          s: 'kind', af, t: tier, k: String(last.kind), h: String(last.handle),
+        });
+      } else if (sort === 'handle') {
+        nextCursor = encodePrincipalCursor({
+          s: 'handle', af, t: tier, h: String(last.handle), i: String(last.id),
+        });
+      } else {
+        const seenIso = typeof last.cursor_seen_at === 'string'
+          ? last.cursor_seen_at
+          : last.last_seen_at instanceof Date
+            ? last.last_seen_at.toISOString()
+            : typeof last.last_seen_at === 'string'
+              ? last.last_seen_at
+              : null;
+        nextCursor = encodePrincipalCursor({
+          s: 'last-seen', af, t: tier, ts: seenIso, h: String(last.handle), i: String(last.id),
+        });
+      }
+    }
     return {
       principals: rows.map(rowToPrincipal),
       pagination: {
         limit: page.limit,
         offset: page.cursor ? Number(counted.rows[0]?.before ?? 0) : page.offset,
-        sort: PRINCIPAL_PAGE_SORT,
+        sort,
         returned: rows.length,
         total,
         hasMore,
-        nextCursor: hasMore && last ? encodePrincipalCursor(String(last.kind), String(last.handle)) : null,
+        nextCursor,
       },
     };
   }
@@ -990,6 +1177,7 @@ class PrincipalService {
       await accessVehicleService.detachRoleHolder(
         client as PoolClient, principalId, { handle: 'system', authMethod: 'system' },
         'AZ-A10: role holder disabled');
+      await cancelOpenPairingReservationsForPrincipal(principalId, 'account_disabled', null, client);
     }
     if (updates.status === 'disabled' || updates.role !== undefined) {
       const { gatewayOboService } = await import('./gateway/GatewayOboService');

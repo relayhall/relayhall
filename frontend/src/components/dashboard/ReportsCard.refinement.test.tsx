@@ -19,4 +19,8 @@ test('reports a failed load, retries it and exposes native report links', async 
   expect(screen.getByRole('link', { name: 'View all Reports' })).toHaveAttribute('href', '/reports');
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  const timeEl = document.querySelector('time.reports-card-row-date');
+  expect(timeEl).not.toBeNull();
+  expect(timeEl).toHaveAttribute('dateTime', '2026-01-01T00:00:00Z');
+  expect(timeEl?.getAttribute('aria-label')).toContain(',');
 });

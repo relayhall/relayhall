@@ -36,6 +36,9 @@ import { AboutPage } from './pages/AboutPage';
 import { loadApiInfo, loadReleaseManifest } from './utils/releaseInfo';
 import { PreferencesPage } from './pages/PreferencesPage';
 import { BlueprintsPage } from './pages/BlueprintsPage';
+import { ToolsPage } from './pages/ToolsPage';
+import { ToolDetailPage } from './pages/ToolDetailPage';
+import { AdminToolsPage } from './pages/AdminToolsPage';
 import { Sidebar } from './components/Sidebar';
 import { Button } from './components/Button';
 import { TaskColumn } from './components/tasks/TaskColumn';
@@ -48,6 +51,9 @@ import { MasonryGrid } from './components/dashboard/MasonryGrid';
 import { TaskDetailPage } from './pages/TaskDetailPage';
 import { TaskDependenciesField, TaskDependentsList } from './components/tasks/TaskDependenciesField';
 import { TaskReportLinksField } from './components/tasks/TaskReportLinksField';
+import { TaskRoleProfilesSection } from './components/tasks/TaskRoleProfilesSection';
+import { DefaultRolesSection } from './components/projects/DefaultRolesSection';
+import { ProjectPicker, TaskSearchPicker } from './components/pickers/ObjectPickers';
 import { MyConnectionsPage } from './pages/MyConnectionsPage';
 import { BootstrapPane } from './components/connections/BootstrapPane';
 import { AuditPage } from './pages/AuditPage';
@@ -65,11 +71,13 @@ import { KnowledgeAccess } from './components/knowledge/KnowledgeAccess';
 import { CliHandoffPage } from './pages/CliHandoffPage';
 import { PhasesPage } from './pages/PhasesPage';
 import { KnowledgeGraphPage } from './pages/KnowledgeGraphPage';
+import { AccessMapPage } from './pages/AccessMapPage';
 import { computeKnowledgeGraphLayout } from './components/knowledge/knowledgeGraphLayout';
 import type { CeilingRuleRow } from './components/access/ceilingRules';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { RelayHallConfigProvider } from './contexts/RelayHallConfigContext';
 import type { Task } from './types/task';
+import { chooseIdentityValue } from './components/principals/identityPickerTestUtils';
 
 // A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
 // axe walk, with no clock in them. On a loaded runner every test here slows by the same
@@ -95,8 +103,13 @@ vi.mock('./utils/auth', () => ({
     ], unlinkedCount: 1, unlinked: [{ referenceId: 'ref-1', reportId: '77777777-7777-4777-8777-777777777777', title: 'Old evidence', linkedAt: '2026-11-01T09:00:00.000Z', unlinkedAt: '2026-11-02T09:00:00.000Z', unlinkedByPrincipalId: 'p-2', unlinkedByHandle: 'shepherd-one', basis: 'shepherd', reason: 'Wrong Task' }] }), { status: 200 });
     if (reportLinksArmed && url.includes('/reports?q=')) return new Response(JSON.stringify({ success: true, reports: [{ id: '88888888-8888-4888-8888-888888888888', title: 'Fresh evidence' }] }), { status: 200 });
     if (reportLinksArmed && url.endsWith('/report-links') && init?.method === 'POST') return new Response(JSON.stringify({ success: false, code: 'TASK_ARCHIVED', error: 'archived' }), { status: 409 });
-    if (dependencyPickerArmed && url.includes('/tasks?q=')) return new Response(JSON.stringify({ success: true, tasks: [{ id: '33333333-3333-4333-8333-333333333333', title: 'Open the door' }] }), { status: 200 });
+    // E1237: the picker reads the board's admitted-before-limit search.
+    if (dependencyPickerArmed && url.includes('/tasks/board?q=')) return new Response(JSON.stringify({ success: true, columns: { todo: { items: [{ id: '33333333-3333-4333-8333-333333333333', title: 'Open the door', status: 'todo' }], total: 1 } } }), { status: 200 });
     if (dependencyPickerArmed && url.endsWith('/dependencies') && init?.method === 'POST') return new Response(JSON.stringify({ success: false, code: 'CIRCULAR_DEPENDENCY', error: 'Circular dependency detected' }), { status: 400 });
+    // Card d7d19694 (E1190 S1): the per-role execution panels' writes are refused, armed by their own case only.
+    if (roleProfilesArmed && url.endsWith(`/tasks/${task.id}`) && init?.method === 'PATCH') return new Response(JSON.stringify({ success: false, code: 'PROFILE_INVOKE_REQUIRED', error: 'setting a profile that targets a service requires services:invoke' }), { status: 403 });
+    if (roleProfilesArmed && url.includes('/default-role-profiles/') && init?.method === 'PUT') return new Response(JSON.stringify({ success: false, code: 'DEFAULT_ROLE_PROFILE_REQUIRES_OWNER', error: 'Setting a default role profile requires root, an administrator session, or the Project owner' }), { status: 403 });
+    if (roleProfilesArmed && url.endsWith('/default-role-profiles')) return new Response(JSON.stringify({ success: true, profiles: { verifier: { role: 'verifier', serviceId: null, model: 'review-model', effort: 'high', personalityId: null } } }), { status: 200 });
     if (url.endsWith(`/tasks/${task.id}`)) return new Response(JSON.stringify({ success: true, task }), { status: 200 });
     if (url.endsWith(`/tasks/activity?ids=${task.id}`)) return new Response(JSON.stringify({ success: true, observedAt: new Date().toISOString(), staleAfterMs: 540000, activity: [{ taskId: task.id, state: 'active', kind: 'heartbeat', receivedAt: new Date(Date.now() - 1000).toISOString() }] }), { status: 200 });
     if (url.includes('/timeline')) return new Response(JSON.stringify({
@@ -265,6 +278,7 @@ vi.mock('./contexts/PluginContext', () => ({
 // that would poll the board for them is not what these audits are about.
 vi.mock('./utils/pluginBridge', () => ({
   attachPluginBridge: () => () => undefined,
+  attachPluginOpen: () => () => undefined,
   trustedPluginMessage: () => false,
 }));
 vi.mock('./services/appearance', async () => {
@@ -559,6 +573,8 @@ let sharedWritersFixture: Record<string, unknown> | null = null;
 let dependencyPickerArmed = false;
 /** Card f3322b25 (E767): the Report link field's answers, armed by its own case only. */
 let reportLinksArmed = false;
+/** Card d7d19694 (E1190 S1): the role-profile panels' answers, armed by their own case only. */
+let roleProfilesArmed = false;
 /** F14-3b: the Access tab's answer for one source, armed by its own case only. */
 let knowledgeAccessFixture: Record<string, unknown> | null = null;
 /** Card 1fd5de08, line 1: the Knowledge console's three reads, armed by its case only. */
@@ -579,6 +595,7 @@ beforeEach(() => {
   approvalsFixture = null;
   dependencyPickerArmed = false;
   reportLinksArmed = false;
+  roleProfilesArmed = false;
   grantsFixture = null;
   knowledgeFixture = null;
   knowledgeAccessFixture = null;
@@ -882,10 +899,18 @@ describe('accessibility smoke set', () => {
     expect(article?.getAttribute('draggable')).toBeNull();
     expect(article?.getAttribute('role')).toBeNull();
     // exactly one NAMED opener; the stretched overlay is inert
-    expect(screen.getAllByRole('button', { name: `Open task: ${task.title}` })).toHaveLength(1);
+    // E1191 S-LINKS: the opener is a real link to the Task's address.
+    const namedOpeners = screen.getAllByRole('link', { name: `Open task: ${task.title}` });
+    expect(namedOpeners).toHaveLength(1);
+    expect(namedOpeners[0].getAttribute('href')).toBe(`/tasks/${task.id}`);
+    expect(screen.queryAllByRole('button', { name: `Open task: ${task.title}` })).toHaveLength(0);
+    // The stretched overlay carries the same address (middle-click, new tab)
+    // but stays out of the accessibility tree and the tab order.
     const overlay = container.querySelector('.task-card-open-surface');
     expect(overlay?.getAttribute('aria-hidden')).toBe('true');
-    expect(overlay?.tagName).toBe('SPAN');
+    expect(overlay?.tagName).toBe('A');
+    expect(overlay?.getAttribute('href')).toBe(`/tasks/${task.id}`);
+    expect(overlay?.getAttribute('tabindex')).toBe('-1');
     const violations = await auditOf(container);
     expect(describeViolations(violations)).toBe('');
 
@@ -1027,13 +1052,29 @@ describe('accessibility smoke set', () => {
         </main>
       </MemoryRouter>
     );
-    const opener = screen.getByRole('button', { name: `Open task: ${task.title}` });
+    const opener = screen.getByRole('link', { name: `Open task: ${task.title}` });
     await user.click(opener);
     expect(locations[locations.length - 1]).toBe(`/tasks/${task.id}`);
     // the stretched overlay forwards to the same action
     const overlay = container.querySelector('.task-card-open-surface') as HTMLElement;
     fireEvent.click(overlay);
     expect(locations[locations.length - 1]).toBe(`/tasks/${task.id}`);
+    // E1191 S-LINKS: a modified or middle click is the browser's (new tab),
+    // never an in-place navigation.
+    const before = locations.length;
+    // Record whether the card cancelled the browser's own handling, then
+    // cancel it here so jsdom does not attempt a document navigation.
+    const cancelledByCard: boolean[] = [];
+    const record = (event: Event) => { cancelledByCard.push(event.defaultPrevented); event.preventDefault(); };
+    document.addEventListener('click', record);
+    try {
+      opener.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
+      overlay.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 1 }));
+    } finally {
+      document.removeEventListener('click', record);
+    }
+    expect(locations.length).toBe(before);
+    expect(cancelledByCard).toEqual([false, false]);
   });
 
   test('dashboard cards keep a valid heading hierarchy under the page h1', async () => {
@@ -1168,6 +1209,9 @@ describe('accessibility smoke set', () => {
     expect(setup.getAttribute('aria-expanded')).toBe('false');
     await user.click(setup);
     expect(setup.getAttribute('aria-expanded')).toBe('true');
+    expect(await screen.findByRole('tablist', { name: 'Setup options' })).toBeTruthy();
+    expect(await auditOf(container)).toHaveLength(0);
+    await user.click(screen.getByRole('tab', { name: /3\. Technical details/ }));
     expect(await screen.findByRole('radiogroup', { name: 'Client to configure' })).toBeTruthy();
     expect(await auditOf(container)).toHaveLength(0);
 
@@ -1346,7 +1390,7 @@ describe('accessibility smoke set', () => {
     // The mismatch hint is announced, not merely painted: it is a live region
     // and it is the field's own description, so it reaches somebody who cannot
     // see the two boxes side by side.
-    await user.selectOptions(screen.getByLabelText('Account'), 'p-grace');
+    chooseIdentityValue(screen.getByLabelText('Account'), 'p-grace');
     await user.type(screen.getByLabelText(/New password/), 'one-password');
     await user.type(screen.getByLabelText('Type it again'), 'another-password');
     const mismatch = screen.getByText('The two entries do not match.');
@@ -1404,6 +1448,32 @@ describe('accessibility smoke set', () => {
     }
   });
 
+  test('review V-67 C1/C2: required pickers in their error state and a chosen Task are axe-clean and labelled', async () => {
+    const { container } = render(
+      <main>
+        <h1>Pickers</h1>
+        <form aria-label="Required pickers" onSubmit={(event) => event.preventDefault()}>
+          <label htmlFor="a11y-task">Task</label>
+          <TaskSearchPicker id="a11y-task" required value="" onChange={() => {}} />
+          <label htmlFor="a11y-project">Project</label>
+          <ProjectPicker id="a11y-project" required value="" onChange={() => {}} />
+          <button type="submit">Save</button>
+        </form>
+        <label htmlFor="a11y-chosen">Related task</label>
+        <TaskSearchPicker id="a11y-chosen" value={task.id} onChange={() => {}} />
+      </main>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect((await screen.findAllByRole('alert')).map((alert) => alert.textContent)).toEqual(['Choose a Task from the search results.', 'Choose a Project.']);
+    const describedBy = (label: string) => document.getElementById(screen.getByLabelText(label).getAttribute('aria-describedby') ?? '')?.textContent;
+    expect(describedBy('Task')).toBe('Choose a Task from the search results.');
+    expect(describedBy('Project')).toBe('Choose a Project.');
+    // C2: the chosen Task is what the label names, and the button has a name of its own.
+    expect(screen.getByRole('textbox', { name: 'Related task' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Change task' })).toBeTruthy();
+    expect(describeViolations(await auditOf(container))).toBe('');
+  });
+
   test('the Relations Dependencies field is axe-clean with links, the picker open and a refusal shown (a5ff4546, E766)', async () => {
     dependencyPickerArmed = true;
     const user = userEvent.setup();
@@ -1431,6 +1501,56 @@ describe('accessibility smoke set', () => {
     const results = await screen.findByRole('list', { name: 'Matching Tasks' });
     await user.click(within(results).getByRole('button', { name: 'Add dependency on Open the door' }));
     expect((await screen.findByRole('alert')).textContent).toContain('That would make a cycle');
+    expect(describeViolations(await auditOf(container))).toBe('');
+  });
+
+  test('the per-role execution panels are axe-clean read, with an editor open and with a refusal shown (d7d19694, E1190)', async () => {
+    roleProfilesArmed = true;
+    const user = userEvent.setup();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const withProfiles: Task = {
+      ...task,
+      model: 'build-model',
+      thinking: 'medium',
+      roleProfiles: {
+        shepherd: { role: 'shepherd', serviceId: null, model: 'watch-model', effort: 'low', personalityId: null },
+        verifier: { role: 'verifier', serviceId: null, model: 'review-model', effort: 'xhigh', personalityId: null },
+      },
+    };
+    const { container } = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <main>
+            <h1>Task</h1>
+            <h2>Details</h2>
+            <TaskRoleProfilesSection task={withProfiles} personalities={[{ id: 'p-1', name: 'Reviewer' }]} />
+            <h2>Project settings</h2>
+            <DefaultRolesSection
+              target="projects"
+              objectId="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+              projectId="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+              revision="rev-1"
+              shepherdPrincipalId={null}
+              verifierPrincipalId={null}
+              canEdit
+              onShepherdSaved={vi.fn()}
+              onVerifierSaved={vi.fn()}
+              onProfileSaved={vi.fn()}
+              onConflict={vi.fn()}
+              onMessage={vi.fn()}
+            />
+          </main>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findByText('review-model', { selector: '.default-roles-section dd' });
+    expect(describeViolations(await auditOf(container))).toBe('');
+    await user.click(screen.getByRole('button', { name: 'Edit Shepherd execution' }));
+    await user.click(screen.getByRole('button', { name: 'Save Shepherd execution' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('PROFILE_INVOKE_REQUIRED');
+    await user.click(screen.getByRole('button', { name: 'Edit execution options for Verifier' }));
+    await user.click(screen.getByRole('button', { name: 'Save execution options for Verifier' }));
+    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(2));
     expect(describeViolations(await auditOf(container))).toBe('');
   });
 
@@ -1973,7 +2093,7 @@ describe('accessibility smoke set', () => {
     expect((await screen.findByRole('button', { name: 'Show 2 short sessions', pressed: true }))
       .getAttribute('aria-describedby')).toBe('telemetry-short-definition');
     await user.selectOptions(screen.getByLabelText('Reporter'), sessionsSourceFixture.connectorId);
-    await user.selectOptions(screen.getByLabelText('Product'), 'claude-code');
+    await user.click(within(screen.getByRole('group', { name: 'Reporting channel filters' })).getByRole('button', { name: /^Claude Code\b/i }));
     expect((screen.getByLabelText('Reporter') as HTMLSelectElement).value).toBe(sessionsSourceFixture.connectorId);
     expect(await screen.findByRole('button', { name: /Load more sessions/ })).toBeTruthy();
     expect(describeViolations(await auditOf(container))).toBe('');
@@ -2554,6 +2674,247 @@ describe('Blueprint delete confirmation dialog (E1026)', () => {
       expect(describeViolations(await auditOf(document.body))).toBe('');
       fireEvent.keyDown(dialog, { key: 'Escape' });
       expect(screen.queryByRole('dialog')).toBeNull();
+    } finally {
+      if (original) mocked.mockImplementation(original);
+    }
+  });
+});
+
+describe('F9 Tool Registry pages (ToolsPage & AdminToolsPage)', () => {
+  test('ToolsPage with built-ins, connectors, detail drawer, and AdminToolsPage are axe-clean', async () => {
+    const mocked = vi.mocked(authenticatedFetch);
+    const original = mocked.getMockImplementation();
+    const SVC_ID = 'aaaaaaaa-0000-4000-8000-000000000001';
+    const sampleTools = {
+      success: true,
+      builtins: [{
+        origin: 'builtin_operation',
+        id: 'relayhall_task_list',
+        name: 'relayhall_task_list',
+        description: 'Read board tasks',
+        plane: 'introspection',
+        effect: 'read',
+        requiredScope: 'tasks:read',
+        inputSchema: { type: 'object', properties: { limit: { type: 'number' } } },
+        isEnabled: true,
+        linkedSkills: [],
+      }],
+      connectors: [{
+        origin: 'connector_unit',
+        serviceId: SVC_ID,
+        slug: 'sem-prod',
+        name: 'Semaphore Prod',
+        description: 'Runs playbooks',
+        status: 'published',
+        visibilityTier: 'unrestricted',
+        currentDescriptorVersion: 1,
+        isEnabled: false,
+        hasSettingsRow: true,
+        ownerPrincipalId: null,
+        revision: 'r1',
+        units: [{
+          unitRef: 'deploy-web',
+          kind: 'template',
+          title: 'Deploy Web',
+          description: 'Deploy web service',
+          version: '1.0.0',
+          tags: ['prod'],
+          roles: ['implementer'],
+          inputs: [{ name: 'env', type: 'string', required: true, description: 'Target env' }],
+          schemaOrigin: 'declared',
+          linkedSkills: [],
+        }],
+        legacyListedTools: [{ name: 'old-tool', description: 'Legacy', status: 'listed_not_runnable' }],
+      }],
+    };
+    mocked.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/principals/me')) {
+        return new Response(JSON.stringify({ success: true, principal: { id: 'u1', role: 'admin', handle: 'ada' }, scopes: ['root'] }), { status: 200 });
+      }
+      if (url.endsWith('/tools/settings/manager-group')) {
+        return new Response(JSON.stringify({ success: true, settings: { managerGroupPrincipalId: null, managerGroupName: null, revision: 'r1', updatedByPrincipalId: null, updatedAt: '2026-11-27T00:00:00.000Z' } }), { status: 200 });
+      }
+      if (url.includes('/tools/connector%3Asem-prod%3Adeploy-web')) {
+        return new Response(JSON.stringify({ success: true, origin: 'connector_unit', connector: sampleTools.connectors[0], unit: sampleTools.connectors[0].units[0] }), { status: 200 });
+      }
+      if (url.includes('/tools')) {
+        return new Response(JSON.stringify(sampleTools), { status: 200 });
+      }
+      if (url.endsWith('/groups')) {
+        return new Response(JSON.stringify({ success: true, groups: [] }), { status: 200 });
+      }
+      if (url.endsWith('/principals')) {
+        return new Response(JSON.stringify({ success: true, principals: [] }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      const { container } = render(
+        <MemoryRouter initialEntries={['/tools']}>
+          <main>
+            <Routes>
+              <Route path="/tools" element={<ToolsPage />} />
+              <Route path="/tools/:idOrSlug" element={<ToolDetailPage />} />
+            </Routes>
+          </main>
+        </MemoryRouter>,
+      );
+      await screen.findByText('Deploy Web');
+      expect(describeViolations(await auditOf(container))).toBe('');
+      fireEvent.click(screen.getByRole('button', { name: /Add tool/i }));
+      await screen.findByRole('dialog');
+      expect(describeViolations(await auditOf(document.body))).toBe('');
+      fireEvent.click(screen.getByRole('button', { name: /Cancel/i }));
+      fireEvent.click(screen.getByRole('link', { name: 'Deploy Web' }));
+      await screen.findByRole('heading', { name: 'Deploy Web' });
+      expect(describeViolations(await auditOf(container))).toBe('');
+      cleanup();
+
+      const adminView = render(
+        <MemoryRouter initialEntries={['/admin/tools']}>
+          <main>
+            <Routes>
+              <Route path="/admin/tools" element={<AdminToolsPage />} />
+            </Routes>
+          </main>
+        </MemoryRouter>,
+      );
+      await screen.findByRole('heading', { name: 'Tools' });
+      expect(describeViolations(await auditOf(adminView.container))).toBe('');
+    } finally {
+      if (original) mocked.mockImplementation(original);
+    }
+  });
+
+
+  test('AM2-3: AccessMapPage pipeline canvas and category controls pass axe-core structural checks', async () => {
+    const original = vi.mocked(authenticatedFetch).getMockImplementation();
+    const mocked = vi.mocked(authenticatedFetch);
+    const aliceNode = { id: 'account:11111111-1111-4111-8111-111111111111', kind: 'account', label: 'Ada', status: 'active', attrs: {} };
+    const grpNode = { id: 'group:22222222-2222-4222-8222-222222222222', kind: 'group', label: 'Core Eng', status: 'active', attrs: {} };
+    const taskNode = { id: 'task:44444444-4444-4444-8444-444444444444', kind: 'task', label: 'Audit Access', status: 'todo', attrs: {} };
+
+    mocked.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/principals/me')) {
+        return new Response(JSON.stringify({ success: true, principal: { id: '11111111-1111-4111-8111-111111111111', role: 'admin', handle: 'ada', displayName: 'Ada' }, scopes: ['root'] }), { status: 200 });
+      }
+      if (url.endsWith('/principals')) {
+        return new Response(JSON.stringify({ success: true, principals: [] }), { status: 200 });
+      }
+      if (url.includes('/access-map/categories')) {
+        return new Response(JSON.stringify({
+          success: true,
+          node: aliceNode,
+          categories: [{ category: 'member-of', edgeKind: 'member-of', label: 'Groups', nodeKinds: ['group'], count: 1, truncatedCount: false }],
+          projection: 'root',
+          evaluatedAt: '2026-12-02T04:15:00Z',
+          semantics: 'Active-only map',
+        }), { status: 200 });
+      }
+      if (url.includes('/access-map/neighbours')) {
+        return new Response(JSON.stringify({
+          success: true,
+          node: aliceNode,
+          nodes: [grpNode, taskNode],
+          edges: [
+            { id: 'member-of:a->g', kind: 'member-of', from: aliceNode.id, to: grpNode.id, attrs: {} },
+            { id: 'owns:a->t', kind: 'owns', from: aliceNode.id, to: taskNode.id, attrs: {} },
+          ],
+          nextCursor: null,
+          projection: 'root',
+          evaluatedAt: '2026-12-02T04:15:00Z',
+          semantics: 'Active-only map',
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      const { container } = render(
+        <MemoryRouter initialEntries={['/admin/access-map?view=canvas']}>
+          <main>
+            <Routes>
+              <Route path="/admin/access-map" element={<AccessMapPage />} />
+            </Routes>
+          </main>
+        </MemoryRouter>,
+      );
+      await screen.findByText(/Directional map:/);
+      expect(describeViolations(await auditOf(container))).toBe('');
+    } finally {
+      if (original) mocked.mockImplementation(original);
+    }
+  });
+
+  test('AM2-8: AccessMapPage active simulation canvas (banner, summary card, dotted links, greyed gained category & ghost tiles) passes axe-core checks', async () => {
+    const original = vi.mocked(authenticatedFetch).getMockImplementation();
+    const mocked = vi.mocked(authenticatedFetch);
+    const aliceNode = { id: 'account:11111111-1111-4111-8111-111111111111', kind: 'account', label: 'Ada', status: 'active', attrs: {} };
+    const grpNode = { id: 'group:22222222-2222-4222-8222-222222222222', kind: 'group', label: 'Core Eng', status: 'active', attrs: {} };
+
+    mocked.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/principals/me')) {
+        return new Response(JSON.stringify({ success: true, principal: { id: '11111111-1111-4111-8111-111111111111', role: 'admin', handle: 'ada', displayName: 'Ada' }, scopes: ['root'] }), { status: 200 });
+      }
+      if (url.endsWith('/principals')) {
+        return new Response(JSON.stringify({ success: true, principals: [] }), { status: 200 });
+      }
+      if (url.includes('/access-map/categories')) {
+        return new Response(JSON.stringify({ success: true, node: aliceNode, categories: [], projection: 'root', evaluatedAt: '2026-12-02T10:00:00Z', semantics: 'Active-only map' }), { status: 200 });
+      }
+      if (url.includes('/access-map/neighbours')) {
+        return new Response(JSON.stringify({
+          success: true,
+          node: aliceNode,
+          nodes: [grpNode],
+          edges: [{ id: 'member-of:a->g', kind: 'member-of', from: aliceNode.id, to: grpNode.id, attrs: {} }],
+          nextCursor: null,
+          projection: 'root',
+          evaluatedAt: '2026-12-02T10:00:00Z',
+          semantics: 'Active-only map',
+        }), { status: 200 });
+      }
+      if (url.includes('/access-map/simulate/summary')) {
+        return new Response(JSON.stringify({
+          success: true,
+          change: {
+            kind: 'membership',
+            group: { groupId: '22222222-2222-4222-8222-222222222222', name: 'Core Eng' },
+            tier: 'use',
+            candidate: { principalId: '11111111-1111-4111-8111-111111111111', label: 'Ada', template: 'account' },
+          },
+          mode: 'delta',
+          canApply: true,
+          numbersOnly: false,
+          perType: [{ type: 'task', count: 1 }],
+          actions: ['read'],
+          semantics: 'Active-only map',
+          evaluatedAt: '2026-12-02T10:00:00Z',
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    try {
+      const { container } = render(
+        <MemoryRouter initialEntries={['/admin/access-map?view=canvas']}>
+          <main>
+            <Routes>
+              <Route path="/admin/access-map" element={<AccessMapPage />} />
+            </Routes>
+          </main>
+        </MemoryRouter>,
+      );
+      await screen.findByText('Core Eng');
+      fireEvent.click(container.querySelector('article[data-node-id="group:22222222-2222-4222-8222-222222222222"]')!);
+      fireEvent.change(screen.getByLabelText('Candidate Account UUID (optional)'), { target: { value: '11111111-1111-4111-8111-111111111111' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Run simulation' }));
+      await screen.findByTestId('access-map-simulation-banner');
+      expect(describeViolations(await auditOf(container))).toBe('');
     } finally {
       if (original) mocked.mockImplementation(original);
     }

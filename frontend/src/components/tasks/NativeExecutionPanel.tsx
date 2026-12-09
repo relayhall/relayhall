@@ -2,6 +2,7 @@ import {useEffect,useMemo} from 'react';
 import {useQuery,useQueryClient} from '@tanstack/react-query';
 import {Link} from 'react-router-dom';
 import {authenticatedFetch} from '../../utils/auth';
+import {useVisibleRefetchInterval} from '../../utils/visibilityPolling';
 import {useWebSocket} from '../../hooks/useWebSocket';
 import {nativeSessionPath} from './NativeReviewPanel';
 
@@ -16,7 +17,9 @@ interface Execution {
 export function NativeExecutionPanel({taskId}:{taskId:string}) {
   const cache=useQueryClient(),{subscribe,connected}=useWebSocket();
   const key=useMemo(()=>['native-executions',taskId],[taskId]);
-  const query=useQuery({queryKey:key,refetchInterval:15000,retry:false,queryFn:async({signal})=>{
+  // The 15 s re-read is paused while the tab is hidden (see `visibilityPolling`).
+  const refetchInterval=useVisibleRefetchInterval(15000);
+  const query=useQuery({queryKey:key,refetchInterval,refetchIntervalInBackground:false,retry:false,queryFn:async({signal})=>{
     const response=await authenticatedFetch(`${import.meta.env.VITE_API_BASE_URL || '/api'}/tasks/${encodeURIComponent(taskId)}/native-executions`,{signal});
     if(!response.ok) throw new Error('Implementation sessions unavailable');
     return (await response.json()).result as {executions:Execution[]};

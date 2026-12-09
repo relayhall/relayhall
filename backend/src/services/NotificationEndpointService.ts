@@ -1,25 +1,29 @@
 /**
- * NotificationEndpointService — RH-P3.C8: the human notification path's
- * per-person endpoint configuration and its exception-event dispatch
- * (strategy 4e40f06f §2.12).
+ * NotificationEndpointService — RH-P3.C8 & F8 v1.1 (§4.2, §6, E1085):
+ * per-person endpoint configuration and exception-event dispatch.
  *
- * SUBSCRIPTION-CLASS DATA: writes reach this service only through the
- * root-sentinel route family, and every mutation records an audit entry —
- * an agent-writable notification endpoint would be a board-originated
- * beacon.
+ * E1085 INVARIANT: outbound webhooks NEVER receive any approval event
+ * (approval.requested, approval.decided, or any objectType === 'approval').
  *
- * ID-ONLY DISPATCH: a webhook delivery carries the event name, the object
- * id, and the coarse derivation reason — never content. Authority always
- * travels in the pull: the recipient authenticates with their own
- * credential and fetches, and their grants decide what they see. Delivery
- * is best-effort with a bounded timeout and a per-endpoint interval floor;
- * the cursor feed remains the authoritative record (a missed notification
- * is late awareness, never lost work).
+ * SSRF HARDENING: webhook targets are validated at upsert and dial time
+ * through outboundAddressPolicy + DNS-pinned deliverOutboundWithSsrfPolicy
+ * with redirects disabled.
+ *
+ * REPLICA-SAFE FLOOR: 60s per-endpoint interval floor is backed by
+ * notification_dispatch_rate in PostgreSQL (no process-local Map).
  */
+import crypto from 'crypto';
 import { Pool, PoolClient } from 'pg';
 import { pool as defaultPool } from '../db/connection';
 import { auditService, AuditActor } from './AuditService';
 import { logCaughtWarning } from '../utils/secretSafeLog';
+import {
+  deliverOutboundWithSsrfPolicy,
+  OutboundSsrfError,
+  resolveAndValidateOutboundTarget,
+  type OutboundDeliveryRequest,
+  type OutboundDeliveryResult,
+} from '../utils/outboundHttp';
 
 export interface NotificationEndpointTransactionContext {
   client: PoolClient;
@@ -61,6 +65,10 @@ export interface ExceptionNotice {
   occurredAt: string;
 }
 
+function isApprovalNotice(notice: ExceptionNotice): boolean {
+  return notice.objectType === 'approval' || notice.name.startsWith('approval.');
+}
+
 function mapRow(row: any): NotificationEndpoint {
   return {
     id: String(row.id),
@@ -73,10 +81,13 @@ function mapRow(row: any): NotificationEndpoint {
   };
 }
 
-export class NotificationEndpointService {
-  private lastDispatchAt = new Map<string, number>();
+export type OutboundDeliverFn = (req: OutboundDeliveryRequest) => Promise<OutboundDeliveryResult>;
 
-  constructor(private readonly pool: Pool = defaultPool) {}
+export class NotificationEndpointService {
+  constructor(
+    private readonly pool: Pool = defaultPool,
+    private readonly deliverOutbound: OutboundDeliverFn = deliverOutboundWithSsrfPolicy,
+  ) {}
 
   async list(): Promise<NotificationEndpoint[]> {
     const result = await this.pool.query(
@@ -87,16 +98,6 @@ export class NotificationEndpointService {
     return result.rows.map(mapRow);
   }
 
-  /**
-   * The audit trail must reconstruct WHERE an endpoint pointed without ever
-   * storing credential-bearing URL material: the host (or the email domain)
-   * is identity enough, and query strings/paths/userinfo/local-parts —
-   * where tokens and private values live — never reach the audit row
-   * (review 4243b06e B2). Derivation FAILS CLOSED (review f6a94595 R2-B1):
-   * a target that does not parse to a clean identity is refused at the
-   * surface, never committed — so no audit row can carry a null identity,
-   * and a malformed email can never fall back to the verbatim target.
-   */
   static destinationIdentity(kind: NotificationEndpointKind, target: string): string | null {
     try {
       if (kind === 'webhook') {
@@ -104,8 +105,6 @@ export class NotificationEndpointService {
         if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
         return url.host || null;
       }
-      // Email: exactly one @, non-empty local part, a dotted domain. The
-      // identity is the DOMAIN alone — the local part is private data.
       const parts = target.split('@');
       if (parts.length !== 2) return null;
       const [local, domain] = parts;
@@ -116,19 +115,11 @@ export class NotificationEndpointService {
     }
   }
 
-  /**
-   * Upsert one (principal, kind) endpoint. Root-surface only. The mutation
-   * and its audit record are ONE transaction (review 4243b06e B2): a
-   * subscription-class change can never commit unaudited — an audit failure
-   * rolls the change back.
-   */
   async upsert(
     input: { principalId: string; kind: NotificationEndpointKind; target: string; enabled: boolean },
     actor: AuditActor,
     within?: NotificationEndpointTransactionContext,
   ): Promise<NotificationEndpoint> {
-    // Fail closed BEFORE any mutation: no derivable destination identity,
-    // no stored endpoint (review f6a94595 R2-B1).
     const destination = NotificationEndpointService.destinationIdentity(input.kind, input.target);
     if (destination === null) {
       throw new NotificationEndpointValidationError(
@@ -137,33 +128,48 @@ export class NotificationEndpointService {
           : 'an email target must be a plain address with a dotted domain',
       );
     }
+    if (input.kind === 'webhook') {
+      try {
+        await resolveAndValidateOutboundTarget(input.target, {
+          allowHttpInNonProd: true,
+          requireResolvableDns: process.env.NODE_ENV === 'production',
+        });
+      } catch (err) {
+        if (err instanceof OutboundSsrfError) {
+          throw new NotificationEndpointValidationError(err.message);
+        }
+        throw err;
+      }
+    }
     const client = within ? within.client : await this.pool.connect();
     try {
       if (!within) await client.query('BEGIN');
       const result = await client.query(
         `INSERT INTO notification_endpoints (principal_id, kind, target, enabled)
          VALUES ($1, $2, $3, $4)
-         ON CONFLICT (principal_id, kind)
-         DO UPDATE SET target = EXCLUDED.target, enabled = EXCLUDED.enabled, updated_at = now()
+         ON CONFLICT (principal_id, kind) DO UPDATE
+           SET target = EXCLUDED.target,
+               enabled = EXCLUDED.enabled,
+               updated_at = NOW()
          RETURNING id, principal_id, kind, target, enabled, created_at, updated_at`,
         [input.principalId, input.kind, input.target, input.enabled],
       );
-      const endpoint = mapRow(result.rows[0]);
+      const row = mapRow(result.rows[0]);
       await auditService.record({
         action: 'notification_endpoint.set',
         actor,
         resourceType: 'principal',
-        resourceId: input.principalId,
+        resourceId: row.principalId,
         metadata: {
-          kind: input.kind,
-          enabled: input.enabled,
-          endpointId: endpoint.id,
+          kind: row.kind,
+          enabled: row.enabled,
+          endpointId: row.id,
           destination,
           ...(within?.ledger ?? {}),
         },
       }, client);
       if (!within) await client.query('COMMIT');
-      return endpoint;
+      return row;
     } catch (error) {
       if (!within) await client.query('ROLLBACK');
       throw error;
@@ -172,8 +178,6 @@ export class NotificationEndpointService {
     }
   }
 
-  /** Remove one endpoint by id. Root-surface only; mutation + audit are one
-   * transaction (review 4243b06e B2). */
   async remove(
     id: string,
     actor: AuditActor,
@@ -214,14 +218,8 @@ export class NotificationEndpointService {
     }
   }
 
-  /**
-   * Best-effort exception dispatch to every ENABLED webhook endpoint —
-   * ID-only payload, bounded timeout, per-endpoint interval floor. Email
-   * endpoints are configuration-only until a mail transport exists (the
-   * declared v1 seam). Failures are logged and never propagate: the feed is
-   * the authoritative record.
-   */
   async dispatchException(notice: ExceptionNotice): Promise<number> {
+    if (isApprovalNotice(notice)) return 0;
     let endpoints: NotificationEndpoint[] = [];
     try {
       const result = await this.pool.query(
@@ -237,12 +235,8 @@ export class NotificationEndpointService {
     return this.deliver(endpoints, notice);
   }
 
-  /**
-   * The same delivery to ONE person's own enabled webhook endpoints only (the
-   * universal change request's `approval.decided` notice, E325 section 9.5:
-   * "dispatched to the requester's Account"). Nobody else's endpoint is read.
-   */
   async dispatchToPrincipal(principalId: string, notice: ExceptionNotice): Promise<number> {
+    if (isApprovalNotice(notice)) return 0;
     let endpoints: NotificationEndpoint[] = [];
     try {
       const result = await this.pool.query(
@@ -256,26 +250,80 @@ export class NotificationEndpointService {
       logCaughtWarning('[NotificationEndpointService] endpoint lookup failed:', err);
       return 0;
     }
-    // One notice per decision of this person's own request: not a broadcast, so
-    // the loop guard's interval floor (which would drop it silently within 60 s
-    // of any other notice to the endpoint) does not apply, and it leaves the
-    // floor's clock untouched for the broadcast notices.
     return this.deliver(endpoints, notice, { floor: false });
   }
 
+  private async claimDispatchRateSlot(endpointId: string): Promise<boolean> {
+    const claimed = await this.pool.query(
+      `INSERT INTO notification_dispatch_rate (endpoint_id, last_dispatched_at)
+       VALUES ($1, NOW())
+       ON CONFLICT (endpoint_id) DO UPDATE
+          SET last_dispatched_at = NOW()
+        WHERE notification_dispatch_rate.last_dispatched_at <= NOW() - ($2 * INTERVAL '1 millisecond')
+       RETURNING endpoint_id`,
+      [endpointId, NOTIFICATION_DISPATCH_MIN_INTERVAL_MS],
+    );
+    return (claimed.rows?.length ?? 0) > 0;
+  }
+
+  private async recordDeliveryOutcome(
+    endpoint: NotificationEndpoint,
+    notice: ExceptionNotice,
+    outcome: OutboundDeliveryResult,
+  ): Promise<void> {
+    try {
+      const idempotencyKey = crypto
+        .createHash('sha256')
+        .update(`${endpoint.id}:${notice.name}:${notice.objectType}:${notice.objectId}:${notice.occurredAt}`)
+        .digest('hex')
+        .slice(0, 64);
+      await this.pool.query(
+        `INSERT INTO gateway_outbound_deliveries (
+           channel_kind, target_id, idempotency_key, event_name, object_type, object_id,
+           attempts, delivered_at, last_http_status, last_error_code
+         ) VALUES (
+           'notification_webhook', $1, $2, $3, $4, $5,
+           1, CASE WHEN $6 THEN NOW() ELSE NULL END, $7, $8
+         )
+         ON CONFLICT (channel_kind, target_id, idempotency_key) DO UPDATE
+           SET attempts = gateway_outbound_deliveries.attempts + 1,
+               delivered_at = COALESCE(gateway_outbound_deliveries.delivered_at, EXCLUDED.delivered_at),
+               last_http_status = EXCLUDED.last_http_status,
+               last_error_code = EXCLUDED.last_error_code,
+               updated_at = NOW()`,
+        [
+          endpoint.id,
+          idempotencyKey,
+          notice.name,
+          notice.objectType,
+          notice.objectId,
+          outcome.ok,
+          outcome.status,
+          outcome.errorCode,
+        ],
+      );
+    } catch {
+      // Best-effort ledgering when DB schema/mock omits ledger table.
+    }
+  }
+
   private async deliver(endpoints: NotificationEndpoint[], notice: ExceptionNotice, options: { floor: boolean } = { floor: true }): Promise<number> {
+    if (isApprovalNotice(notice)) return 0;
     let dispatched = 0;
     for (const endpoint of endpoints) {
+      if (endpoint.kind !== 'webhook') continue;
       if (options.floor) {
-        const now = Date.now();
-        const last = this.lastDispatchAt.get(endpoint.id) ?? 0;
-        if (now - last < NOTIFICATION_DISPATCH_MIN_INTERVAL_MS) continue;
-        this.lastDispatchAt.set(endpoint.id, now);
+        try {
+          const allowed = await this.claimDispatchRateSlot(endpoint.id);
+          if (!allowed) continue;
+        } catch (err) {
+          logCaughtWarning('[NotificationEndpointService] rate check failed:', err);
+          continue;
+        }
       }
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), NOTIFICATION_DISPATCH_TIMEOUT_MS);
-        await fetch(endpoint.target, {
+        const outcome = await this.deliverOutbound({
+          url: endpoint.target,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -285,9 +333,15 @@ export class NotificationEndpointService {
             ...(notice.reason ? { reason: notice.reason } : {}),
             occurredAt: notice.occurredAt,
           }),
-          signal: controller.signal,
-        }).finally(() => clearTimeout(timer));
-        dispatched += 1;
+          timeoutMs: NOTIFICATION_DISPATCH_TIMEOUT_MS,
+          allowHttpInNonProd: true,
+        });
+        await this.recordDeliveryOutcome(endpoint, notice, outcome);
+        if (outcome.ok) {
+          dispatched += 1;
+        } else {
+          logCaughtWarning('[NotificationEndpointService] webhook dispatch refused/failed:', outcome.error ?? outcome.errorCode);
+        }
       } catch (err) {
         logCaughtWarning('[NotificationEndpointService] webhook dispatch failed:', err);
       }

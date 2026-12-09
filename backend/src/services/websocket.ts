@@ -14,6 +14,7 @@ import { principalService, type Principal } from './PrincipalService';
 import { requiredScopeFor, type RequiredScope } from '../utils/scopeMap';
 import { scopesForRole } from '../utils/identityScopes';
 import { resolveActorRole } from '../utils/taskAutomationRole';
+import { narrowTaskAnswerWithReadable, taskAnswerRelatedIds } from '../middleware/taskAnswer';
 import {
   REALTIME_CHANNEL,
   type RealtimeEnvelope,
@@ -532,31 +533,6 @@ function uniqueNormalizedIds(ids: ReadonlyArray<unknown>): string[] {
   return [...out];
 }
 
-function sanitizeTaskDependencies(task: any, readableIds: ReadonlySet<string>): any {
-  const readable = new Set([...readableIds].map((id) => normalizeTaskId(id)));
-  const sanitized: any = { ...task };
-  if ('blocked' in task) {
-    sanitized.blocked = Boolean(task.blocked);
-  }
-  if (Array.isArray(task.blockingTasks)) {
-    sanitized.blockingTasks = task.blockingTasks
-      .filter((dep: any) => dep && readable.has(normalizeTaskId(dep.id)))
-      .map((dep: any) => ({ id: dep.id, title: dep.title }));
-  }
-  if (Array.isArray(task.dependentTasks)) {
-    sanitized.dependentTasks = task.dependentTasks
-      .filter((dep: any) => dep && readable.has(normalizeTaskId(dep.id)))
-      .map((dep: any) => ({ id: dep.id, title: dep.title }));
-  }
-  if (Array.isArray(task.dependsOn)) {
-    sanitized.dependsOn = task.dependsOn.filter((depId: unknown) => readable.has(normalizeTaskId(depId)));
-  }
-  if (Array.isArray(task.blockedBy)) {
-    sanitized.blockedBy = task.blockedBy.filter((depId: unknown) => readable.has(normalizeTaskId(depId)));
-  }
-  return sanitized;
-}
-
 function extractTaskIdsFromTasksUpdatedArg(arg: unknown): string[] | null {
   if (arg === undefined || arg === null) return null;
   if (Array.isArray(arg)) {
@@ -706,30 +682,18 @@ export function wireTaskWebSocketEvents(options: WireTaskWebSocketOptions): Task
       ]);
       const blockingSummaries = blockingTasks.map((t: any) => ({ id: t.id, title: t.title }));
       const dependentSummaries = dependentTasks.map((t: any) => ({ id: t.id, title: t.title }));
-      const relatedIds = uniqueNormalizedIds([
-        ...blockingSummaries.map((t) => t.id),
-        ...dependentSummaries.map((t) => t.id),
-        ...(Array.isArray(task.dependsOn) ? task.dependsOn : []),
-        ...(Array.isArray(task.blockedBy) ? task.blockedBy : []),
-      ]);
-      return {
-        enriched: {
-          ...task,
-          blocked: Boolean(blocked),
-          blockingTasks: blockingSummaries,
-          dependentTasks: dependentSummaries,
-        },
-        relatedIds,
+      const enriched = {
+        ...task,
+        blocked: Boolean(blocked),
+        blockingTasks: blockingSummaries,
+        dependentTasks: dependentSummaries,
       };
+      // Card 55646349 (F1): the ids the read decision covers are the
+      // serialiser's own union (parentId included), never a hand-kept list.
+      return { enriched, relatedIds: uniqueNormalizedIds(taskAnswerRelatedIds(enriched)) };
     } catch (err) {
       logCaughtFailure('[WebSocket] task dependency enrichment failed', err);
-      const relatedIds = uniqueNormalizedIds([
-        ...(Array.isArray(task.blockingTasks) ? task.blockingTasks.map((t: any) => t?.id) : []),
-        ...(Array.isArray(task.dependentTasks) ? task.dependentTasks.map((t: any) => t?.id) : []),
-        ...(Array.isArray(task.dependsOn) ? task.dependsOn : []),
-        ...(Array.isArray(task.blockedBy) ? task.blockedBy : []),
-      ]);
-      return { enriched: task, relatedIds };
+      return { enriched: task, relatedIds: uniqueNormalizedIds(taskAnswerRelatedIds(task)) };
     }
   }
 
@@ -763,9 +727,12 @@ export function wireTaskWebSocketEvents(options: WireTaskWebSocketOptions): Task
       for (const recipient of recipients) {
         const readable = readableByRecipient.get(recipient);
         if (!readable || !readable.has(entry.primaryId)) continue;
+        // Card 55646349 (F1): the payload is the Task answer serialiser's,
+        // narrowed by THIS subscriber's own read decision - the rule every
+        // REST answer gets, so a hidden parent reads null here too.
         recipient.deliver({
           type,
-          task: sanitizeTaskDependencies(entry.enriched, readable),
+          task: narrowTaskAnswerWithReadable(entry.enriched, readable),
         });
       }
     }

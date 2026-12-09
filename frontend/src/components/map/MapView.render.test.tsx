@@ -1425,7 +1425,7 @@ describe('MapView — the continuous plane (amendment §2/§5-A3)', () => {
       json: async () => ({
         ...bigGraph,
         nodes: bigGraph.nodes.map((node: any, index: number) =>
-          (index === 0 ? { ...node, agent: 'claude-fable-5' } : node)),
+          (index === 0 ? { ...node, status: 'in-progress', agent: 'claude-fable-5', updated: new Date().toISOString() } : node)),
       }),
     }) as unknown as Response);
     await renderPlaneAt(PHASE_OWNS);
@@ -2355,5 +2355,203 @@ describe('E938 — archived stats cards and visually distinct Project/Phase card
     await waitFor(() => expect(document.querySelector('.map-container-card--project')).not.toBeNull());
     expect(document.querySelector('.map-container-card--project .map-aggregate-kicker')?.textContent)
       .toBe('Project');
+  });
+
+  test('far-zoom shape tiles carry data-agent-active from live session/write activity or fallback agent', async () => {
+    const baseNode = (planeBigGraph as any).nodes[0];
+    const nowIso = new Date().toISOString();
+    const graphWithActivity = {
+      ...planeBigGraph,
+      nodes: [
+        { ...baseNode, id: 'task-session-live', title: 'Live session shape', status: 'in-progress', agent: null },
+        { ...baseNode, id: 'task-write-live', title: 'Live write shape', status: 'in-progress', agent: null },
+        { ...baseNode, id: 'task-session-passive', title: 'Passive read shape', status: 'in-progress', agent: null },
+        { ...baseNode, id: 'task-review-agent', title: 'Review legacy agent shape', status: 'review', agent: 'claude-fable-5' },
+        { ...baseNode, id: 'task-review-session-live', title: 'Review active session shape', status: 'review', agent: null },
+        { ...baseNode, id: 'task-completed-agent', title: 'Completed legacy agent shape', status: 'completed', agent: 'claude-fable-5' },
+        { ...baseNode, id: 'task-idle-shape', title: 'Idle shape', status: 'in-progress', agent: null },
+        { ...baseNode, id: 'task-node-agent', title: 'Legacy agent shape', status: 'in-progress', agent: 'claude-fable-5', updated: nowIso },
+        ...(planeBigGraph as any).nodes.slice(4),
+      ],
+    };
+
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/tasks/session-activity')) {
+        return {
+          ok: true, status: 200, headers: new Headers(),
+          json: async () => ({
+            success: true,
+            observedAt: nowIso,
+            staleAfterMs: 540_000,
+            activity: [{
+              taskId: 'task-session-passive',
+              activeCount: 1,
+              idleCount: 0,
+              staleCount: 0,
+              finishedCount: 0,
+              state: 'active',
+              needsAttention: false,
+              truncated: false,
+              sessions: [{
+                sessionRef: 's-passive',
+                connectorId: 'c-1',
+                sourceProduct: 'antigravity',
+                state: 'active',
+                by: { kind: 'connector', label: 'Coordinator IDE' },
+                agentRole: null,
+                linkSource: 'mcp_read',
+                startedAt: nowIso,
+                lastSeenAt: nowIso,
+                lastWriteAt: null,
+                durationMs: 10_000,
+                models: [],
+                efforts: [],
+                allTokens: null,
+                allTokensUnknownConvention: null,
+                cost: [],
+              }],
+              totals: { wallClockMs: 10_000, sessionRunMs: 10_000, allTokens: null, allTokensUnknownConvention: null, models: [], efforts: [], cost: [] },
+            }, {
+              taskId: 'task-session-live',
+              activeCount: 1,
+              idleCount: 0,
+              staleCount: 0,
+              finishedCount: 0,
+              state: 'active',
+              needsAttention: false,
+              truncated: false,
+              sessions: [{
+                sessionRef: 's-1',
+                connectorId: 'c-1',
+                sourceProduct: 'claude-code',
+                state: 'active',
+                by: { kind: 'connector', label: 'Relay Connector' },
+                agentRole: 'implementer',
+                linkSource: 'mcp_write',
+                startedAt: nowIso,
+                lastSeenAt: nowIso,
+                lastWriteAt: nowIso,
+                durationMs: 10_000,
+                models: [],
+                efforts: [],
+                allTokens: 1200,
+                allTokensUnknownConvention: null,
+                cost: [],
+              }],
+              totals: {
+                wallClockMs: 10_000,
+                sessionRunMs: 10_000,
+                allTokens: 1200,
+                allTokensUnknownConvention: null,
+                models: [],
+                efforts: [],
+                cost: [],
+              },
+            }, {
+              taskId: 'task-review-session-live',
+              activeCount: 1,
+              idleCount: 0,
+              staleCount: 0,
+              finishedCount: 0,
+              state: 'active',
+              needsAttention: false,
+              truncated: false,
+              sessions: [{
+                sessionRef: 's-review',
+                connectorId: 'c-1',
+                sourceProduct: 'claude-code',
+                state: 'active',
+                by: { kind: 'connector', label: 'Relay Connector' },
+                agentRole: 'implementer',
+                linkSource: 'mcp_write',
+                startedAt: nowIso,
+                lastSeenAt: nowIso,
+                lastWriteAt: nowIso,
+                durationMs: 10_000,
+                models: [],
+                efforts: [],
+                allTokens: 1200,
+                allTokensUnknownConvention: null,
+                cost: [],
+              }],
+              totals: {
+                wallClockMs: 10_000,
+                sessionRunMs: 10_000,
+                allTokens: 1200,
+                allTokensUnknownConvention: null,
+                models: [],
+                efforts: [],
+                cost: [],
+              },
+            }],
+          }),
+        } as unknown as Response;
+      }
+      if (url.includes('/tasks/agent-writes')) {
+        return {
+          ok: true, status: 200, headers: new Headers(),
+          json: async () => ({
+            success: true,
+            observedAt: nowIso,
+            staleAfterMs: 540_000,
+            writes: [{
+              taskId: 'task-write-live',
+              state: 'active',
+              at: nowIso,
+              by: { kind: 'connector', label: 'Relay Connector' },
+            }],
+          }),
+        } as unknown as Response;
+      }
+      return {
+        ok: true, status: 200, headers: new Headers({ ETag: '"g-glow"' }),
+        json: async () => graphWithActivity,
+      } as unknown as Response;
+    });
+
+    sessionStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({
+      scale: 0.13, offsetX: 0, offsetY: 0, organization: 'horizontal', altitude: 'task',
+    }));
+    render(<MapView query={{}} onOpenTask={() => {}} />, { wrapper });
+
+    await waitFor(() => {
+      const liveSession = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-session-live"]');
+      const liveWrite = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-write-live"]');
+      expect(liveSession?.dataset.agentActive).toBe('true');
+      expect(liveWrite?.dataset.agentActive).toBe('true');
+    });
+
+    const liveSession = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-session-live"]')!;
+    const liveWrite = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-write-live"]')!;
+    const idleShape = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-idle-shape"]')!;
+    const legacyShape = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-node-agent"]')!;
+
+    expect(liveSession.dataset.agentGlow).toBe('working');
+    expect(liveSession.querySelector('.map-tile-shape-agent--working')).toHaveAttribute('title', 'claude-code');
+    expect(liveWrite.dataset.agentGlow).toBe('api-write');
+    expect(liveWrite.querySelector('.map-tile-shape-agent--api-write')).toHaveAttribute('title', 'Relay Connector');
+    expect(legacyShape.dataset.agentActive).toBe('true');
+    expect(legacyShape.dataset.agentGlow).toBe('working');
+    expect(legacyShape.querySelector('.map-tile-shape-agent--working')).toHaveAttribute('title', 'claude-fable-5');
+    const passiveShape = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-session-passive"]')!;
+    const reviewShape = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-review-agent"]')!;
+    expect(passiveShape.dataset.agentActive).toBe('true');
+    expect(passiveShape.dataset.agentGlow).toBe('api-read');
+    expect(passiveShape.querySelector('.map-tile-shape-agent--api-read')).not.toBeNull();
+    expect(reviewShape.dataset.agentActive).toBe('false');
+    expect(reviewShape.dataset.agentGlow).toBe('none');
+    expect(reviewShape.querySelector('.map-tile-shape-agent')).toBeNull();
+    const reviewSessionShape = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-review-session-live"]')!;
+    const completedAgentShape = document.querySelector<HTMLElement>('.map-tile--shape[data-task="task-completed-agent"]')!;
+    expect(reviewSessionShape.dataset.agentActive).toBe('true');
+    expect(reviewSessionShape.dataset.agentGlow).toBe('working');
+    expect(reviewSessionShape.querySelector('.map-tile-shape-agent--working')).not.toBeNull();
+    expect(completedAgentShape.dataset.agentActive).toBe('false');
+    expect(completedAgentShape.dataset.agentGlow).toBe('none');
+    expect(completedAgentShape.querySelector('.map-tile-shape-agent')).toBeNull();
+    expect(idleShape.dataset.agentActive).toBe('false');
+    expect(idleShape.dataset.agentGlow).toBe('none');
+    expect(idleShape.querySelector('.map-tile-shape-agent')).toBeNull();
   });
 });

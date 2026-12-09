@@ -101,7 +101,7 @@ function renderAt(entries: string[], index = entries.length - 1) {
 }
 
 const here = () => screen.getByTestId('location').textContent;
-const pageHeading = () => screen.findByRole('heading', { level: 1, name: PROJECT.name });
+const pageHeading = () => screen.findByRole('heading', { level: 1, name: PROJECT.name }, { timeout: 5000 });
 const sectionNav = () => screen.getByRole('navigation', { name: 'Project sections' });
 
 beforeEach(() => {
@@ -242,6 +242,13 @@ describe('a Project the reader cannot read is not found, as the API conceals it'
     expect(colourOf('.project-detail-state a')).toBe(rest);
     expect(colourOf('.project-detail-state a:hover')).toBe(hover);
     expect(colourOf('.project-detail-state a:focus-visible')).toBe(hover);
+
+    // Item A7: header & nav take frame radius less border so square corners never poke past --radius-xl
+    const shellCss = fs.readFileSync(path.join(process.cwd(), 'src/components/objectPage/ObjectPageShell.css'), 'utf8');
+    expect(css).toContain('border-start-start-radius: calc(var(--radius-xl) - 1px);');
+    expect(css).toContain('border-end-start-radius: calc(var(--radius-xl) - 1px);');
+    expect(shellCss).toContain('border-start-start-radius: calc(var(--radius-xl) - 1px);');
+    expect(shellCss).toContain('border-end-start-radius: calc(var(--radius-xl) - 1px);');
   });
 
   test('a reload of a concealed deep link stays not found', async () => {

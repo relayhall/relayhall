@@ -12,7 +12,7 @@ function document(): BlueprintDocument {
     dependencies: [{ task: 'after', dependsOn: 'announce' }] };
 }
 function context(): BlueprintPlanContext {
-  return { target: { mode: 'new-project' }, resolve: jest.fn(async (kind, name) => ({ kind, name, id: 'resolved-human', handle: 'Decider', ...(kind === 'service' ? { version: 1, serviceKind: 'connector', descriptor: { options: [] } } : {}) })), authorize: jest.fn(async () => true) };
+  return { target: { mode: 'new-project' }, resolve: jest.fn(async (kind, name) => ({ kind, name, id: 'resolved-human', handle: 'Decider', ...(kind === 'service' ? { version: 1, serviceKind: 'connector', descriptor: { options: [] } } : {}) })), authorize: jest.fn(async () => true), executionChoicesEnforced: async () => false };
 }
 describe('Blueprint whole plan', () => {
   test('shared gate arm is created once, parked, dependent, and stewarded; downstream remains gated', async () => {
@@ -92,4 +92,125 @@ test('Personality placeholder binding requires use authority on the selected Per
  const plan=await buildBlueprintPlan(d,{decider:'human',personality:'helper'},config,ctx);
  expect(plan.authority).toContainEqual(expect.objectContaining({operation:'personality.use',scope:'personalities:use',localKey:'announce',allowed:false}));
  expect(()=>enforceBlueprintPlan(plan)).toThrow();
+});
+
+// BP-36E9FADD roleProfiles compilation & instantiation plan tests
+describe('BP-36E9FADD unified Execution & Roles compilation in BlueprintPlanService', () => {
+  test('compiles roleProfiles (service, unitRef, model, effort, personality, parameterized executionProfile) and defaults.executionProfile.unitRef into the plan', async () => {
+    const source = document();
+    source.parameters.push(
+      { key: 'shepherd_branch', label: 'Shepherd branch', promptText: 'Branch?', type: 'string', required: false, default: 'main' },
+      { key: 'assignee_user', label: 'Intended assignee', promptText: 'Assignee?', type: 'principal-ref', required: false },
+    );
+    source.references.push(
+      { kind: 'service', name: 'impl-runner', requirement: 'required', usedBy: ['announce'] },
+      { kind: 'service', name: 'shepherd-runner', requirement: 'required', usedBy: ['announce'] },
+      { kind: 'personality', name: 'careful', requirement: 'required', usedBy: ['announce'] },
+    );
+    source.tasks[0].roles = { intendedAssignee: '{{assignee_user}}' };
+    source.tasks[0].defaults = {
+      model: 'gpt-5',
+      effort: 'high',
+      personality: 'careful',
+      executionProfile: {
+        service: 'impl-runner',
+        unitRef: 'main-worker',
+        options: { mode: 'safe' },
+      },
+    };
+    source.tasks[0].roleProfiles = {
+      implementer: { model: 'gpt-5', effort: 'high', personality: 'careful' },
+      shepherd: {
+        service: 'shepherd-runner',
+        unitRef: 'review-unit',
+        model: 'claude-sonnet-4',
+        effort: 'medium',
+        personality: 'careful',
+        executionProfile: {
+          service: 'shepherd-runner',
+          unitRef: 'review-unit',
+          options: { branch: '{{shepherd_branch}}' },
+        },
+      },
+    };
+
+    const ctx = context();
+    ctx.resolve = jest.fn(async (kind, name) => {
+      if (kind === 'service') {
+        return {
+          kind,
+          name,
+          id: `svc-${name}`,
+          version: 2,
+          serviceKind: 'connector',
+          descriptor: {
+            units: [{ unitRef: 'main-worker', kind: 'agent' as const, title: 'Main Worker' }, { unitRef: 'review-unit', kind: 'agent' as const, title: 'Review Unit', roles: ['shepherd' as const] }],
+            options: [
+              { key: 'mode', label: 'Mode', type: 'string' as const, required: false },
+              { key: 'branch', label: 'Branch', type: 'string' as const, required: false },
+            ],
+          },
+        };
+      }
+      if (kind === 'personality') return { kind, name, id: `pers-${name}` };
+      return { kind, name, id: `user-${name}`, handle: name };
+    });
+
+    const plan = await buildBlueprintPlan(source, { decider: 'human', shepherd_branch: 'release', assignee_user: 'alice' }, config, ctx);
+    const announceTask = plan.tasks.find(t => t.key === 'announce');
+    expect(announceTask?.roles.intendedAssigneePrincipalId).toBe('user-alice');
+    expect(announceTask?.executionProfile).toMatchObject({
+      serviceId: 'svc-impl-runner',
+      unitRef: 'main-worker',
+      options: { mode: 'safe' },
+    });
+    expect(announceTask?.defaults?.executionProfile).toMatchObject({
+      unitRef: 'main-worker',
+      options: { mode: 'safe' },
+    });
+    expect(announceTask?.roleProfiles?.shepherd).toEqual({
+      serviceId: 'svc-shepherd-runner',
+      descriptorVersion: 2,
+      unitRef: 'review-unit',
+      options: { branch: 'release' },
+      model: 'claude-sonnet-4',
+      effort: 'medium',
+      personalityId: 'pers-careful',
+    });
+    expect(announceTask?.roleProfiles?.implementer).toEqual({
+      model: 'gpt-5',
+      effort: 'high',
+      personalityId: 'pers-careful',
+    });
+  });
+
+  test('rejects invalid unitRef or descriptor option on roleProfiles.shepherd with indexed field path', async () => {
+    const source = document();
+    source.references.push({ kind: 'service', name: 'shepherd-runner', requirement: 'required', usedBy: ['announce'] });
+    source.tasks[0].roleProfiles = {
+      shepherd: {
+        service: 'shepherd-runner',
+        unitRef: 'undeclared-unit',
+        executionProfile: { service: 'shepherd-runner', unitRef: 'undeclared-unit', options: {} },
+      },
+    };
+    const ctx = context();
+    ctx.resolve = jest.fn(async (kind, name) =>
+      kind === 'service'
+        ? {
+            kind,
+            name,
+            id: 'svc-shepherd',
+            version: 1,
+            serviceKind: 'connector',
+            descriptor: { units: [{ unitRef: 'review-unit', kind: 'agent' as const, title: 'Review Unit', roles: ['shepherd' as const] }], options: [] },
+          }
+        : { kind, name, id: 'resolved-human', handle: name },
+    );
+
+    await expect(buildBlueprintPlan(source, { decider: 'human' }, config, ctx)).rejects.toMatchObject({
+      status: 422,
+      field: expect.stringContaining('tasks.announce.roleProfiles.shepherd'),
+    });
+  });
 });

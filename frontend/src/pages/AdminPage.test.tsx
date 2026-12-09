@@ -236,3 +236,13 @@ describe('the plugin-admin probe (K3): the board answers, once', () => {
     expect(within(menu).getByRole('link', { name: /^Plugins/ })).toBeInTheDocument();
   });
 });
+
+test('overview uses shared admin-page panels and structured lists', async () => {
+  session(ROOT);
+  const { container } = renderAt('/admin');
+  const overview = await screen.findByRole('region', { name: 'Overview' });
+  expect(overview).toHaveClass('admin-page');
+  expect(overview.querySelector('.admin-page-panel')).not.toBeNull();
+  expect(overview.querySelectorAll('.admin-page-overview-card').length).toBeGreaterThanOrEqual(2);
+  expect(container.querySelector('.admin-page-overview-list')).not.toBeNull();
+});

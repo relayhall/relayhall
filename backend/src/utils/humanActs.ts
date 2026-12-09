@@ -694,6 +694,31 @@ export const HUMAN_ACT_CATALOGUE: readonly HumanActEntry[] = [
     defaultChange: { operation: 'restore' },
     conditional: 'per_id_result',
   },
+  {
+    actId: 'T17',
+    act: 'Bulk-unarchive Tasks',
+    method: 'POST',
+    route: '/tasks/bulk-unarchive',
+    code: 'TASK_ARCHIVE_FORBIDDEN',
+    status: 200,
+    path: 'file',
+    slice: 'T2',
+    targetType: 'task.archive',
+    defaultChange: { operation: 'restore' },
+    conditional: 'per_id_result',
+  },
+  {
+    actId: 'T16',
+    act: "Change a Task role's execution settings when agent-refused",
+    method: 'PATCH',
+    route: '/tasks/:id',
+    code: 'SHEPHERD_EFFORT_LOWER_REFUSED',
+    status: 403,
+    path: 'file',
+    targetType: 'task.execution_settings',
+    conditional: 'code_only',
+    matchCodes: ['SHEPHERD_EFFORT_LOWER_REFUSED', 'SERVICE_INVOKE_REQUIRED'],
+  },
 
   // ── Services / Connectors (SV1-SV2) ──
   {
@@ -765,6 +790,16 @@ export const HUMAN_ACT_CATALOGUE: readonly HumanActEntry[] = [
     status: 403,
     path: 'file',
     targetType: 'knowledge.source_certificate',
+  },
+  {
+    actId: 'KD1',
+    act: 'Configure deployment digestion settings',
+    method: 'PUT',
+    route: '/knowledge-digestion-settings/:id',
+    code: 'KNOWLEDGE_DIGESTION_REQUIRES_SESSION',
+    status: 403,
+    path: 'not_proposed',
+    notFileableReason: 'Configuring deployment digestion settings and external providers requires an administrator login session with single-use step-up verification (E1259); bearer credentials and change requests cannot execute it',
   },
   {
     actId: 'RP1',
@@ -928,6 +963,18 @@ export const HUMAN_ACT_CATALOGUE: readonly HumanActEntry[] = [
     slice: 'T3',
     targetType: 'connector.hold',
     defaultChange: { operation: 'release' },
+  },
+  // F7-QUOTA S2 (design v1.1 sections 4 and 9 Q2): a bearer never sets a limit; it asks.
+  {
+    actId: 'Q1',
+    act: "Set or clear a principal's limit (quota override)",
+    method: 'PUT',
+    route: '/principals/:id/quotas/:quota',
+    code: 'SESSION_ONLY',
+    status: 403,
+    path: 'file',
+    slice: 'T3',
+    targetType: 'principal.quota',
   },
 
   // ── Plugins (PL1-PL5) ──
@@ -1853,6 +1900,21 @@ export const HUMAN_ACT_CATALOGUE: readonly HumanActEntry[] = [
     notFileableReason: "Updating a knowledge source's record is a person's act in a signed-in dashboard session; a change request for it is deferred",
   },
   {
+    // Runner identity design v0.2 A-7 (board subtask 2087613): the direct door of a
+    // Connector's invoker disclosure is a login-session act; a bearer files the request.
+    actId: 'X16',
+    act: 'PUT /services/:id/invoker-disclosure',
+    method: 'PUT',
+    route: '/services/:id/invoker-disclosure',
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    status: 403,
+    path: 'file',
+    targetType: 'connector.invoker_disclosure',
+    conditional: 'code_only',
+    matchCodes: ['BEARER_ACT_REQUIRES_SESSION'],
+    stepUpAction: 'service.invoker_disclosure.widen',
+  },
+  {
     actId: 'X11',
     act: 'PATCH /phases/:id/access',
     method: 'PATCH',
@@ -2181,6 +2243,115 @@ export const HUMAN_ACT_CATALOGUE: readonly HumanActEntry[] = [
     path: 'file',
     targetType: 'identity.platform_link_revoke',
     stepUpAction: 'identity.platform_link.revoke',
+  },
+  // ── F9 Tool Registry v1.5 (TL1-TL4, migration 207 / E1053) ──
+  {
+    actId: 'TL1',
+    act: 'Enable unit dispatch for a Connector tool',
+    method: 'POST',
+    route: '/tools/connectors/:id/enable',
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    status: 403,
+    path: 'file',
+    targetType: 'tool.connector.enable',
+    stepUpAction: 'tool.connector.enable',
+  },
+  {
+    actId: 'TL2',
+    act: 'Disable unit dispatch for a Connector tool',
+    method: 'POST',
+    route: '/tools/connectors/:id/disable',
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    status: 403,
+    path: 'file',
+    targetType: 'tool.connector.disable',
+    stepUpAction: 'tool.connector.disable',
+  },
+  {
+    actId: 'TL3',
+    act: 'Change accountable owner of a Connector tool',
+    method: 'PUT',
+    route: '/tools/connectors/:id/owner',
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    status: 403,
+    path: 'file',
+    targetType: 'tool.connector.owner',
+    stepUpAction: 'tool.connector.owner',
+  },
+  {
+    actId: 'TL4',
+    act: 'Configure local Tool Managers Group',
+    method: 'PUT',
+    route: '/tools/settings/manager-group',
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    status: 403,
+    path: 'file',
+    targetType: 'tool.manager_group.set',
+    stepUpAction: 'tool.manager_group.set',
+  },
+  // ── Tools Page v1.6 (TL5-TL7, E1131/E1132) ──
+  {
+    actId: 'TL5',
+    act: 'Register a Connector tool through the guided flow',
+    method: 'POST',
+    route: '/tools/connectors',
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    status: 403,
+    path: 'not_by_nature',
+    notFileableReason: 'Guided Connector registration is performed by an administrator or Tool Manager in a signed-in session with step-up verification',
+  },
+  {
+    actId: 'TL6',
+    act: 'Configure installed Connector tool sharing audience',
+    method: 'PUT',
+    route: '/tools/connectors/:id/shares',
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    status: 403,
+    path: 'not_by_nature',
+    notFileableReason: 'Installed tool sharing is configured directly by the owner, administrator, or Tool Manager in a signed-in session with step-up verification',
+  },
+  {
+    actId: 'TL7',
+    act: 'Configure built-in tool area audience',
+    method: 'PUT',
+    route: '/tools/areas/:area/audience',
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    status: 403,
+    path: 'not_by_nature',
+    notFileableReason: 'Built-in tool area audience restriction is an administrator signed-in session act with step-up verification',
+  },
+  {
+    actId: 'GW7',
+    act: 'Bind a gateway broker audience entitlement',
+    method: 'POST',
+    route: '/gateway/audiences',
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    status: 403,
+    path: 'file',
+    targetType: 'gateway.broker_audience',
+    stepUpAction: 'gateway.broker_audience.bind',
+  },
+  {
+    actId: 'GW7b',
+    act: 'Revoke a gateway broker audience entitlement',
+    method: 'DELETE',
+    route: '/gateway/audiences/:id',
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    status: 403,
+    path: 'file',
+    targetType: 'gateway.broker_audience',
+    stepUpAction: 'gateway.broker_audience.revoke',
+  },
+  {
+    actId: 'GW8',
+    act: 'Override a muted gateway venue watchdog',
+    method: 'POST',
+    route: '/gateway/venues/:id/watchdog-override',
+    code: 'BEARER_ACT_REQUIRES_SESSION',
+    status: 403,
+    path: 'file',
+    targetType: 'gateway.watchdog_override',
+    stepUpAction: 'gateway.watchdog.override',
   },
 ];
 
@@ -3155,6 +3326,18 @@ export function enrichBearerRefusalBody(
             ? (req as any).principal.parentPrincipalId.trim()
             : undefined;
         inferredTargetId = firstConnectorId ?? parentAccountId;
+      }
+      inferredChange = changeObj;
+    } else if (matched.entry.actId === 'Q1') {
+      // F7-QUOTA S2: the quota is the route's last segment; the body's limit and expiry carry over.
+      const qMatch = /\/quotas\/([a-z_]+)\/?$/.exec(normPath);
+      const rawBody = (req as any).body;
+      const changeObj: Record<string, unknown> = {};
+      if (qMatch) changeObj.quota = qMatch[1];
+      if (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)) {
+        for (const k of ['limit', 'expiresAt'] as const) {
+          if ((rawBody as Record<string, unknown>)[k] !== undefined) changeObj[k] = (rawBody as Record<string, unknown>)[k];
+        }
       }
       inferredChange = changeObj;
     } else if (matched.entry.actId === 'CH5') {

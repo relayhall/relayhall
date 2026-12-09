@@ -77,8 +77,17 @@
  * That is a bounded claim about this projection, not about the UI: the chip
  * keeps painting all seven for its own sources.
  */
-import { Pool } from 'pg';
-import { pool as defaultPool } from '../db/connection';
+import { sanitizeReportedHostname } from '../utils/deviceName';
+import { logCaughtFailure } from '../utils/secretSafeLog';
+import { Pool, type PoolClient } from 'pg';
+import { pool as mainPool, telemetryReadPool } from '../db/connection';
+import { pollCacheGroupGeneration } from '../middleware/pollCache';
+import { telemetryEventRetentionDays } from '../utils/telemetryRetention';
+
+// Item 25: every projection read (Sessions, Stats, presence, rollups) goes to
+// the separate small telemetry read pool, so it can never starve sign-in,
+// /health or the board. `?? mainPool` only covers test doubles of the module.
+const defaultPool: Pool = telemetryReadPool ?? mainPool;
 import { TELEMETRY_STALE_MS } from './TelemetryService';
 import { MAX_CHAIN_DEPTH } from './DelegationService';
 import {
@@ -86,6 +95,19 @@ import {
   type TelemetryReadScope,
   type TelemetryScopeSql,
 } from './TelemetryReadScope';
+// Stats & Analytics v2 (card 529a9c61, design v0.2 section 2.2): the AGGREGATE
+// reads (stats totals and mixes, series) take the separate StatsReadScope; the
+// session, presence and coverage projections keep TelemetryReadScope only.
+import {
+  ENVELOPE_COLUMNS,
+  NO_STATS_FILTERS,
+  renderStatsSliceSql,
+  rollupColumns,
+  statsAudienceKey,
+  statsFilterDigest,
+  type StatsFilters,
+  type StatsReadScope,
+} from './StatsAudience';
 import { TELEMETRY_REASONING_EFFORTS, type TelemetryReasoningEffort } from '../types/TelemetryEnvelope';
 import type { OtlpTranslationId } from './otlp/otlpTranslation';
 
@@ -171,6 +193,20 @@ export type TelemetrySessionState = (typeof TELEMETRY_SESSION_STATES)[number];
 /** Envelope phases the Tier-0 engine admits, as this module reads them. */
 const TERMINAL_PHASES = new Set(['completed', 'failed', 'cancelled']);
 const IDLE_PHASES = new Set(['waiting']);
+const NON_ACTIVE_PHASES = [...TERMINAL_PHASES, ...IDLE_PHASES];
+
+function pushActiveOnlyParams(
+  now: Date,
+  activeOnly: boolean,
+  params: unknown[],
+): { cutoffParam: string; nonActiveParam: string } | null {
+  if (!activeOnly) return null;
+  params.push(new Date(now.getTime() - TELEMETRY_STALE_MS));
+  const cutoffParam = `$${params.length}::timestamptz`;
+  params.push(NON_ACTIVE_PHASES);
+  const nonActiveParam = `$${params.length}::text[]`;
+  return { cutoffParam, nonActiveParam };
+}
 
 // ─────────────────────────── the pure derivations ────────────────────────────
 
@@ -228,6 +264,11 @@ export interface TelemetrySourceRow {
    * of a principal this row already names.
    */
   connectorDisplayName: string | null;
+  /** Deployment device from connector pairing/credential/frame/client metadata, narrowed by connector head. */
+  device: string | null;
+  deviceSource?: 'manual' | 'reported' | null;
+  multipleHostnames?: boolean;
+  reportedHostnames?: string[];
   accountId: string;
   sourceProduct: string;
   /** §8.2 coverage labels, as the newest event of the source declared them. */
@@ -326,18 +367,38 @@ export interface TelemetryShortSessionRule {
  * cut from. On `offset > 0`, the full-window `tally` scan is omitted and those
  * three totals are `null`; `nextOffset` is derived from a `limit + 1` lookahead.
  */
+export interface TelemetrySessionCursor {
+  v: 1;
+  lastSeenAt: string;
+  connectorId: string;
+  sourceProduct: string;
+  sessionRef: string;
+}
+
+export interface TelemetrySessionCounts {
+  hiddenCount: number;
+  shortCount: number;
+  total: number;
+  windowDays: number;
+  windowStart: string;
+  includeShort: boolean;
+  shortSession: TelemetryShortSessionRule;
+}
+
 export interface TelemetrySessionPage {
   sessions: TelemetrySessionRow[];
-  /** Short sessions withheld from this list: `shortCount`, or 0 with `includeShort` (null when offset > 0). */
+  /** Short sessions withheld from this list: `shortCount`, or 0 with `includeShort` (null when omitted). */
   hiddenCount: number | null;
-  /** Short sessions inside the window and filters, whether shown or not (null when offset > 0). */
+  /** Short sessions inside the window and filters, whether shown or not (null when omitted). */
   shortCount: number | null;
-  /** Rows the list holds under the current filters and toggle, across every page (null when offset > 0). */
+  /** Rows the list holds under the current filters and toggle, across every page (null when omitted). */
   total: number | null;
   offset: number;
   limit: number;
-  /** The offset of the next page, or null on the last one. */
+  /** The offset of the next page (when offset-paged), or null on the last one. */
   nextOffset: number | null;
+  /** Opaque keyset cursor for the next page, or null when on the last page / empty. */
+  nextCursor: string | null;
   windowDays: number;
   windowStart: string;
   includeShort: boolean;
@@ -497,16 +558,328 @@ export interface TelemetryProjectionOptions {
   now?: Date;
 }
 
-/** The Sessions list's own options (card `0ac41d40`). */
+/** The Stats read's options: the window bounds plus the resolved v2 filters (card 529a9c61). */
+export interface TelemetryStatsOptions extends TelemetryProjectionOptions {
+  /** Resolved subject and dimension filters (StatsAudience.resolveStatsFilters); absent = none. */
+  filters?: StatsFilters;
+}
+
+/** The Sessions list's own options (card `0ac41d40`, E1114 keyset pagination). */
 export interface TelemetrySessionListOptions extends TelemetryProjectionOptions {
-  /** Rows to skip, after the short filter and in list order. See `sessionPageOffset`. */
+  /** Rows to skip when not using `cursor`. */
   offset?: number;
+  /** Opaque keyset cursor returned as `nextCursor` on the preceding page. */
+  cursor?: TelemetrySessionCursor | null;
+  /** Whether to include `total`/`shortCount`/`hiddenCount` (default true on offset 0 without cursor, false otherwise). */
+  includeTotals?: boolean;
   /** List short sessions too. Default false: they are hidden and counted. */
   includeShort?: boolean;
   /** Narrow to one reporting Connector. Applied AFTER the caller's narrowing. */
   connectorId?: string | null;
   /** Narrow to one product. Applied AFTER the caller's narrowing. */
   sourceProduct?: string | null;
+  /** Restrict to currently active sessions (within TELEMETRY_STALE_MS, neither idle nor terminal). */
+  activeOnly?: boolean;
+}
+
+export type TelemetryRollupMode = 'off' | 'shadow' | 'on';
+export type TelemetryRollupBackfillStatus = 'not_needed' | 'pending' | 'running' | 'complete';
+
+export const TELEMETRY_SERIES_RANGES = ['24h', '7d', '30d', '90d', '365d', 'all'] as const;
+export type TelemetrySeriesRange = (typeof TELEMETRY_SERIES_RANGES)[number];
+
+export const TELEMETRY_SERIES_BY = ['harness', 'connector', 'provider', 'model', 'account', 'group'] as const;
+/** The `by` values only an estate reader may ask for (design v0.2 section 7). */
+export const TELEMETRY_SERIES_ESTATE_BY: readonly TelemetrySeriesBy[] = ['account', 'group'];
+export type TelemetrySeriesBy = (typeof TELEMETRY_SERIES_BY)[number];
+
+export type TelemetrySeriesGrain = 'hour' | '6h' | 'day' | 'week' | 'month';
+export type TelemetrySeriesSessionUnit = 'active-sessions' | 'session-days' | null;
+
+export interface TelemetrySeriesPoint {
+  bucket: string;
+  partial: boolean;
+  events: number;
+  errors: number;
+  inputTokens: number;
+  outputTokens: number;
+  allTokens: number;
+  allTokensUnknownConvention: number;
+}
+
+export interface TelemetrySeriesLine {
+  key: string | null;
+  label: string;
+  unstated: boolean;
+  folded: boolean;
+  points: TelemetrySeriesPoint[];
+}
+
+export interface TelemetrySeriesSessionPoint {
+  bucket: string;
+  value: number | null;
+}
+
+export interface TelemetrySeriesSessionLine {
+  key: string | null;
+  label: string;
+  folded: boolean;
+  points: TelemetrySeriesSessionPoint[];
+}
+
+export interface TelemetrySeriesCostPoint {
+  bucket: string;
+  partial: boolean;
+  amount: string;
+  events: number;
+}
+
+export interface TelemetrySeriesCostLine {
+  currency: string | null;
+  basis: string;
+  points: TelemetrySeriesCostPoint[];
+}
+
+export interface TelemetryStatsSeries {
+  range: TelemetrySeriesRange;
+  by: TelemetrySeriesBy;
+  grain: TelemetrySeriesGrain;
+  from: string;
+  to: string;
+  buckets: string[];
+  series: TelemetrySeriesLine[];
+  sessions: {
+    unit: TelemetrySeriesSessionUnit;
+    definition: string;
+    recordedFrom: string | null;
+    series: TelemetrySeriesSessionLine[];
+  };
+  cost: TelemetrySeriesCostLine[];
+  costSeriesOmitted: number;
+}
+
+export interface TelemetrySeriesOptions {
+  range?: string;
+  by?: string;
+  /** Resolved subject and dimension filters (StatsAudience.resolveStatsFilters); absent = none. */
+  filters?: StatsFilters;
+  now?: Date;
+  retentionDays?: number;
+  useCache?: boolean;
+}
+
+export class TelemetryInvalidSeriesParameterError extends Error {
+  readonly status = 400;
+  readonly code = 'INVALID_SERIES_PARAMETER';
+  constructor(message: string) {
+    super(message);
+    this.name = 'TelemetryInvalidSeriesParameterError';
+  }
+}
+
+export class TelemetryRollupsNotReadyError extends Error {
+  readonly status = 503;
+  readonly code = 'TELEMETRY_ROLLUPS_NOT_READY';
+  constructor(
+    readonly mode: TelemetryRollupMode | null,
+    readonly backfillStatus: TelemetryRollupBackfillStatus | null,
+  ) {
+    super(
+      `Telemetry rollups are not ready (mode=${mode ?? 'unknown'}, backfillStatus=${backfillStatus ?? 'unknown'})`,
+    );
+    this.name = 'TelemetryRollupsNotReadyError';
+  }
+}
+
+export class TelemetrySeriesRowBoundExceededError extends Error {
+  readonly status = 500;
+  readonly code = 'SERIES_ROW_BOUND_EXCEEDED';
+  constructor(
+    readonly range: TelemetrySeriesRange,
+    readonly by: TelemetrySeriesBy,
+    readonly bound: number,
+  ) {
+    super(`Telemetry series row bound exceeded (range=${range}, by=${by}, bound=${bound})`);
+    this.name = 'TelemetrySeriesRowBoundExceededError';
+  }
+}
+
+export function isTelemetrySeriesRange(value: unknown): value is TelemetrySeriesRange {
+  return typeof value === 'string' && (TELEMETRY_SERIES_RANGES as readonly string[]).includes(value);
+}
+
+export function isTelemetrySeriesBy(value: unknown): value is TelemetrySeriesBy {
+  return typeof value === 'string' && (TELEMETRY_SERIES_BY as readonly string[]).includes(value);
+}
+
+export function telemetrySeriesCacheTtlMs(range: TelemetrySeriesRange): number {
+  if (range === '24h') return 60_000;
+  if (range === '7d') return 300_000;
+  return 900_000;
+}
+
+const CURSOR_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CURSOR_PRODUCT_RE = /^[a-z][a-z0-9._-]{0,63}$/;
+const CURSOR_SESSION_REF_RE = /^[A-Za-z0-9._:-]{1,512}$/;
+
+/** Smallest UTC top-of-hour instant >= `date` (`telemetry_ceil_utc_hour`). */
+export function ceilUtcHour(date: Date): Date {
+  const ms = date.getTime();
+  const floored = Math.floor(ms / 3_600_000) * 3_600_000;
+  return floored === ms ? new Date(ms) : new Date(floored + 3_600_000);
+}
+
+/** Encode a session row's total-order key as an opaque base64url cursor. */
+export function encodeSessionCursor(
+  row: Pick<TelemetrySessionRow, 'lastSeenAt' | 'connectorId' | 'sourceProduct' | 'sessionRef'>,
+): string {
+  const payload: TelemetrySessionCursor = {
+    v: 1,
+    lastSeenAt: row.lastSeenAt,
+    connectorId: row.connectorId,
+    sourceProduct: row.sourceProduct,
+    sessionRef: row.sessionRef,
+  };
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+/** Decode and strictly validate an opaque keyset cursor token; returns null when malformed. */
+export function decodeSessionCursor(raw: string): TelemetrySessionCursor | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 2048) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(raw)) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  if (keys.join(',') !== 'connectorId,lastSeenAt,sessionRef,sourceProduct,v') return null;
+  if (obj.v !== 1) return null;
+  if (typeof obj.lastSeenAt !== 'string') return null;
+  const ts = Date.parse(obj.lastSeenAt);
+  if (!Number.isFinite(ts)) return null;
+  if (typeof obj.connectorId !== 'string' || !CURSOR_UUID_RE.test(obj.connectorId)) return null;
+  if (typeof obj.sourceProduct !== 'string' || !CURSOR_PRODUCT_RE.test(obj.sourceProduct)) return null;
+  if (typeof obj.sessionRef !== 'string' || !CURSOR_SESSION_REF_RE.test(obj.sessionRef)) return null;
+  return {
+    v: 1,
+    lastSeenAt: new Date(ts).toISOString(),
+    connectorId: obj.connectorId.toLowerCase(),
+    sourceProduct: obj.sourceProduct,
+    sessionRef: obj.sessionRef,
+  };
+}
+
+interface CachedRollupState {
+  dbMode: TelemetryRollupMode | null;
+  backfillStatus: TelemetryRollupBackfillStatus | null;
+  expiresAt: number;
+}
+
+interface CachedSeriesEntry {
+  value: TelemetryStatsSeries;
+  expiresAt: number;
+  generation: number;
+}
+
+let rollupStateCache = new WeakMap<object, CachedRollupState>();
+let seriesResponseCache = new WeakMap<object, Map<string, CachedSeriesEntry>>();
+const ROLLUP_MODE_CACHE_TTL_MS = 5_000;
+export const TELEMETRY_SERIES_CACHE_MAX_ENTRIES = 1_000;
+
+/** Reset cached `telemetry_rollup_state` and series lookups (for integration tests). */
+export function resetTelemetryRollupModeCache(): void {
+  rollupStateCache = new WeakMap<object, CachedRollupState>();
+  seriesResponseCache = new WeakMap<object, Map<string, CachedSeriesEntry>>();
+}
+
+export function resetTelemetrySeriesCache(): void {
+  seriesResponseCache = new WeakMap<object, Map<string, CachedSeriesEntry>>();
+}
+
+/** Hit and miss counters of the series response cache, for the C3 cache tests. */
+const seriesCacheCounters = { hit: 0, miss: 0 };
+export function telemetrySeriesCacheCounters(): { hit: number; miss: number } {
+  return { ...seriesCacheCounters };
+}
+
+export function telemetrySeriesCacheSizeForPool(pool: Pool): number {
+  return seriesResponseCache.get(pool)?.size ?? 0;
+}
+
+function normalizeRollupMode(value: unknown): TelemetryRollupMode | null {
+  if (value === 'off' || value === 'shadow' || value === 'on') return value;
+  return null;
+}
+
+function normalizeBackfillStatus(value: unknown): TelemetryRollupBackfillStatus | null {
+  if (value === 'not_needed' || value === 'pending' || value === 'running' || value === 'complete') {
+    return value;
+  }
+  return null;
+}
+
+async function resolvePoolRollupState(
+  pool: Pool,
+): Promise<{ mode: TelemetryRollupMode; backfillStatus: TelemetryRollupBackfillStatus | null }> {
+  const envOverride = normalizeRollupMode(process.env.RELAYHALL_TELEMETRY_ROLLUPS?.trim().toLowerCase());
+  const now = Date.now();
+  const cached = rollupStateCache.get(pool);
+  if (cached && cached.expiresAt > now) {
+    return {
+      mode: envOverride ?? cached.dbMode ?? 'off',
+      backfillStatus: cached.backfillStatus,
+    };
+  }
+  let dbMode: TelemetryRollupMode | null = null;
+  let backfillStatus: TelemetryRollupBackfillStatus | null = null;
+  if (typeof (pool as unknown as { query?: unknown }).query === 'function') {
+    try {
+      const res = await pool.query('SELECT mode, backfill_status FROM telemetry_rollup_state WHERE id = 1 LIMIT 1');
+      dbMode = normalizeRollupMode(res.rows?.[0]?.mode);
+      backfillStatus = normalizeBackfillStatus(res.rows?.[0]?.backfill_status);
+    } catch {
+      dbMode = null;
+      backfillStatus = null;
+    }
+  }
+  rollupStateCache.set(pool, { dbMode, backfillStatus, expiresAt: now + ROLLUP_MODE_CACHE_TTL_MS });
+  return {
+    mode: envOverride ?? dbMode ?? 'off',
+    backfillStatus,
+  };
+}
+
+async function resolvePoolRollupMode(pool: Pool): Promise<TelemetryRollupMode> {
+  const envOverride = normalizeRollupMode(process.env.RELAYHALL_TELEMETRY_ROLLUPS?.trim().toLowerCase());
+  if (envOverride) return envOverride;
+  if (typeof (pool as unknown as { connect?: unknown }).connect !== 'function') {
+    return 'off';
+  }
+  const state = await resolvePoolRollupState(pool);
+  return state.mode;
+}
+
+function storeSeriesCache(
+  pool: Pool,
+  key: string,
+  entry: CachedSeriesEntry,
+): void {
+  let poolMap = seriesResponseCache.get(pool);
+  if (!poolMap) {
+    poolMap = new Map<string, CachedSeriesEntry>();
+    seriesResponseCache.set(pool, poolMap);
+  }
+  if (poolMap.has(key)) {
+    poolMap.delete(key);
+  } else if (poolMap.size >= TELEMETRY_SERIES_CACHE_MAX_ENTRIES) {
+    const oldestKey = poolMap.keys().next().value;
+    if (oldestKey !== undefined) poolMap.delete(oldestKey);
+  }
+  poolMap.set(key, entry);
 }
 
 // ─────────────────────────────── SQL helpers ─────────────────────────────────
@@ -705,6 +1078,36 @@ const EFFORT_MASK_ARRAY = `ARRAY_REMOVE(ARRAY[${EFFORT_BITS.map(
   ({ effort, bit }) => `CASE WHEN (g.effort_mask & ${bit}) <> 0 THEN '${effort}' END`,
 ).join(', ')}], NULL)`;
 
+/** The stated efforts of an effort bit mask, as a SQL text[] in the closed list's order. */
+function effortMaskArray(maskSql: string): string {
+  return `ARRAY_REMOVE(ARRAY[${EFFORT_BITS.map(
+    ({ effort, bit }) => `CASE WHEN (${maskSql} & ${bit}) <> 0 THEN '${effort}' END`,
+  ).join(', ')}]::text[], NULL)`;
+}
+
+function wrapClassifiedSessionsCte(
+  groupedBodySql: string,
+  options: {
+    requireSessionRef?: boolean;
+    includeEfforts?: boolean;
+  } = {},
+): string {
+  const requireSessionRef = options.requireSessionRef ?? true;
+  const sessionGuard = requireSessionRef ? '' : 'g.session_ref IS NOT NULL\n                 AND ';
+  return `grouped AS (
+${groupedBodySql}
+       ),
+       classified AS (
+         SELECT g.*,${options.includeEfforts ? `\n                ${EFFORT_MASK_ARRAY} AS efforts,` : ''}
+                (${sessionGuard}g.event_count <= ${TELEMETRY_SHORT_SESSION_MAX_EVENTS}
+                 AND g.last_seen_at - g.started_at < INTERVAL '${TELEMETRY_SHORT_SESSION_MIN_DURATION_MS} milliseconds'
+                 AND NOT g.has_model
+                 AND g.input_tokens = 0
+                 AND g.output_tokens = 0)                                  AS is_short
+           FROM grouped g
+       )`;
+}
+
 function classifiedSessionsSql(
   narrowing: TelemetryScopeSql,
   filters: string[],
@@ -733,18 +1136,9 @@ function classifiedSessionsSql(
     'e.observed_at >= $1',
     ...filters,
   ];
-  const sessionGuard = requireSessionRef ? '' : 'g.session_ref IS NOT NULL\n                 AND ';
-  return `grouped AS (
-         -- THE SESSION KEY IS THE TRIPLE, and the Account is not a fourth
-         -- member of it (review \`a4a748d5\`, BLOCKER). Grouping additionally
-         -- by \`account_id\` split a re-parented Connector's ONE advertised
-         -- session into an old-Account row and a new-Account row — while
-         -- \`TelemetrySessionRow\`, the point route, the react-query key, the
-         -- React key and the DOM id all remained triples. Root saw two
-         -- indistinguishable rows, the older was unaddressable, and
-         -- \`stats.totals.sessions\` counted the triple once while this list
-         -- returned it twice. The Account does its work in the narrowing of
-         -- every read, where it cannot split an identity.
+  return wrapClassifiedSessionsCte(
+    `         -- THE SESSION KEY IS THE TRIPLE, and the Account is not a fourth
+         -- member of it (review \`a4a748d5\`, BLOCKER).
          SELECT e.session_ref,
                 e.connector_id,
                 e.source_product,
@@ -762,17 +1156,104 @@ function classifiedSessionsSql(
                         OR e.payload->'model'->>'requested' IS NOT NULL
                         OR e.payload->'model'->>'resolved' IS NOT NULL)   AS has_model${extraSql}
            ${envelopeRead(narrowing, ...identityPredicates)}
-          GROUP BY e.session_ref, e.connector_id, e.source_product
-       ),
-       classified AS (
-         SELECT g.*,${options.includeStatsMetrics || options.includeEffortFlags ? `\n                ${EFFORT_MASK_ARRAY} AS efforts,` : ''}
-                (${sessionGuard}g.event_count <= ${TELEMETRY_SHORT_SESSION_MAX_EVENTS}
-                 AND g.last_seen_at - g.started_at < INTERVAL '${TELEMETRY_SHORT_SESSION_MIN_DURATION_MS} milliseconds'
-                 AND NOT g.has_model
-                 AND g.input_tokens = 0
-                 AND g.output_tokens = 0)                                  AS is_short
-           FROM grouped g
-       )`;
+          GROUP BY e.session_ref, e.connector_id, e.source_product`,
+    {
+      requireSessionRef,
+      includeEfforts: Boolean(options.includeStatsMetrics || options.includeEffortFlags),
+    },
+  );
+}
+
+function rollupClassifiedSessionsSql(
+  narrowing: TelemetryScopeSql,
+  bucketNarrowing: TelemetryScopeSql,
+  eventFilters: string[],
+  bucketFilters: string[],
+  options: { includeListDetails?: boolean; includeEfforts?: boolean } = {},
+): string {
+  const includeListDetails = options.includeListDetails ?? false;
+  const includeEfforts = options.includeEfforts ?? false;
+  const bExtraCols = [
+    ...(includeListDetails ? ['b.last_seen_at AS phase_seen_at', 'b.last_event_id', 'b.last_phase', 'to_jsonb(b.models) AS models_json'] : []),
+    ...(includeEfforts ? ['b.effort_mask'] : []),
+  ];
+  const eExtraCols = [
+    ...(includeListDetails
+      ? [
+          '(ARRAY_AGG(e.event_id ORDER BY e.observed_at DESC, e.event_id DESC))[1] AS last_event_id',
+          "(ARRAY_AGG(e.payload->>'phase' ORDER BY e.observed_at DESC, e.event_id DESC))[1] AS last_phase",
+          "COALESCE(jsonb_agg(DISTINCT e.payload->'model'->>'resolved') FILTER (WHERE e.payload->'model'->>'resolved' IS NOT NULL AND e.payload->'model'->>'resolved' <> ''), '[]'::jsonb) AS models_json",
+        ]
+      : []),
+    ...(includeEfforts ? [`${EFFORT_MASK_EXPR} AS effort_mask`] : []),
+  ];
+  const aggExtraCols = [
+    ...(includeListDetails
+      ? [
+          '(ARRAY_AGG(s.last_phase ORDER BY s.last_seen_at DESC, s.last_event_id DESC))[1] AS last_phase',
+          'jsonb_agg(s.models_json) AS models_json_chunks',
+        ]
+      : []),
+    ...(includeEfforts ? ['COALESCE(BIT_OR(s.effort_mask), 0)::integer AS effort_mask'] : []),
+  ];
+  const bExtraSql = bExtraCols.length > 0 ? `,\n                  ${bExtraCols.filter((c) => c !== 'b.last_seen_at AS phase_seen_at').join(',\n                  ')}` : '';
+  const eExtraSql = eExtraCols.length > 0 ? `,\n                  ${eExtraCols.join(',\n                  ')}` : '';
+  const aggExtraSql = aggExtraCols.length > 0 ? `,\n                ${aggExtraCols.join(',\n                ')}` : '';
+  const bFilterSql = bucketFilters.map((f) => `\n              AND ${f}`).join('');
+  return wrapClassifiedSessionsCte(
+    `         SELECT s.session_ref,
+                s.connector_id,
+                s.source_product,
+                MIN(s.started_at)                                         AS started_at,
+                MAX(s.last_seen_at)                                       AS last_seen_at,
+                SUM(s.event_count)::bigint                                AS event_count,
+                SUM(s.error_count)::bigint                                AS error_count,
+                COALESCE(SUM(s.input_tokens), 0)                          AS input_tokens,
+                COALESCE(SUM(s.output_tokens), 0)                         AS output_tokens,
+                COALESCE(SUM(s.requests), 0)                              AS requests,
+                COALESCE(SUM(s.all_tokens), 0)                            AS all_tokens,
+                COALESCE(SUM(s.all_tokens_unknown_convention), 0)         AS all_tokens_unknown_convention,
+                BOOL_OR(s.has_model)                                      AS has_model${aggExtraSql}
+           FROM (
+             SELECT b.session_ref,
+                    b.connector_id,
+                    b.source_product,
+                    b.started_at,
+                    b.last_seen_at,
+                    b.event_count,
+                    b.error_count,
+                    b.input_tokens,
+                    b.output_tokens,
+                    b.requests,
+                    b.all_tokens,
+                    b.all_tokens_unknown_convention,
+                    b.has_model${bExtraSql}
+               FROM telemetry_session_account_hourly_buckets b
+              WHERE b.bucket_hour >= $2
+                AND ${bucketNarrowing.sql}${bFilterSql}
+             UNION ALL
+             SELECT e.session_ref,
+                    e.connector_id,
+                    e.source_product,
+                    MIN(e.observed_at)                                    AS started_at,
+                    MAX(e.observed_at)                                    AS last_seen_at,
+                    COUNT(*)::bigint                                      AS event_count,
+                    COUNT(*) FILTER (WHERE e.event_kind = 'error')::bigint AS error_count,
+                    COALESCE(SUM(${USAGE('input_tokens')}), 0)            AS input_tokens,
+                    COALESCE(SUM(${USAGE('output_tokens')}), 0)           AS output_tokens,
+                    COALESCE(SUM(${USAGE('requests')}), 0)                AS requests,
+                    COALESCE(SUM(${ALL_TOKENS}), 0)                       AS all_tokens,
+                    COALESCE(SUM(${ALL_TOKENS_UNKNOWN}), 0)               AS all_tokens_unknown_convention,
+                    BOOL_OR(e.event_kind = 'model_call'
+                            OR e.payload->'model'->>'provider' IS NOT NULL
+                            OR e.payload->'model'->>'requested' IS NOT NULL
+                            OR e.payload->'model'->>'resolved' IS NOT NULL) AS has_model${eExtraSql}
+               ${envelopeRead(narrowing, 'e.session_ref IS NOT NULL', 'e.observed_at >= $1', 'e.observed_at < $2', ...eventFilters)}
+              GROUP BY e.session_ref, e.connector_id, e.source_product
+           ) s
+          GROUP BY s.session_ref, s.connector_id, s.source_product`,
+    { requireSessionRef: true, includeEfforts },
+  );
 }
 
 /** The thresholds as the routes report them, from the same constants. */
@@ -885,6 +1366,99 @@ function text(value: unknown): string | null {
 
 // ──────────────────────────────── the service ────────────────────────────────
 
+const SERIES_DAY_MS = 86_400_000;
+const SERIES_HOUR_MS = 3_600_000;
+const SERIES_MAX_DAYS = 3_650;
+const SERIES_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The series dimension over a rollup alias. `account` is the owning Account;
+ * `group` is the Account's HOME group (design v0.2 section 3: the partition,
+ * so a stack adds up to the total), NULL when it has none.
+ */
+function seriesDimSql(by: TelemetrySeriesBy, alias: string): string {
+  const p = alias ? `${alias}.` : '';
+  switch (by) {
+    case 'harness': return `${p}source_product`;
+    case 'connector': return `${p}connector_id::text`;
+    case 'provider': return `${p}model_provider`;
+    case 'model': return `${p}model_resolved`;
+    case 'account': return `${p}account_id::text`;
+    case 'group':
+      return `(SELECT hg.group_id::text FROM account_home_groups hg WHERE hg.account_principal_id = ${p}account_id)`;
+    default: throw new TelemetryInvalidSeriesParameterError(`Invalid series dimension: ${String(by)}`);
+  }
+}
+
+function seriesUtcDayStart(date: Date): Date {
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+}
+
+function seriesAddUtcDays(utcMidnight: Date, days: number): Date {
+  return new Date(utcMidnight.getTime() + days * SERIES_DAY_MS);
+}
+
+function seriesFormatUtcDate(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function seriesParseUtcDate(yyyyMmDd: string): Date {
+  return new Date(`${yyyyMmDd}T00:00:00.000Z`);
+}
+
+function seriesDateText(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : seriesFormatUtcDate(value);
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(String(value).trim());
+  return m ? m[1] : null;
+}
+
+function seriesTruncHourUtc(date: Date): Date {
+  return new Date(Date.UTC(
+    date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), date.getUTCHours(), 0, 0, 0,
+  ));
+}
+
+function seriesBin6hUtc(date: Date): Date {
+  const hh6 = Math.floor(date.getUTCHours() / 6) * 6;
+  return new Date(Date.UTC(
+    date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), hh6, 0, 0, 0,
+  ));
+}
+
+function seriesMondayUtc(date: Date): Date {
+  const day = seriesUtcDayStart(date);
+  const dow = (day.getUTCDay() + 6) % 7;
+  return seriesAddUtcDays(day, -dow);
+}
+
+function seriesMonthStartUtc(date: Date): Date {
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1));
+}
+
+function seriesNextMonthUtc(monthStart: Date): Date {
+  return new Date(Date.UTC(monthStart.getUTCFullYear(), monthStart.getUTCMonth() + 1, 1));
+}
+
+function buildMonthSpanGrid(fromDay: Date, todayDay: Date): { buckets: string[]; spans: Array<{ bucket: string; startDay: Date; endDay: Date }> } {
+  const firstMonth = seriesMonthStartUtc(fromDay);
+  const lastMonth = seriesMonthStartUtc(todayDay);
+  const toDay = seriesAddUtcDays(todayDay, 1);
+  const buckets: string[] = [];
+  const spans: Array<{ bucket: string; startDay: Date; endDay: Date }> = [];
+  let cursor = firstMonth;
+  while (cursor.getTime() <= lastMonth.getTime()) {
+    const next = seriesNextMonthUtc(cursor);
+    const bucket = seriesFormatUtcDate(cursor);
+    const spanStart = cursor.getTime() < fromDay.getTime() ? fromDay : cursor;
+    const spanEnd = next.getTime() > toDay.getTime() ? toDay : next;
+    buckets.push(bucket);
+    spans.push({ bucket, startDay: spanStart, endDay: spanEnd });
+    cursor = next;
+  }
+  return { buckets, spans };
+}
+
 export class TelemetryProjectionService {
   constructor(private readonly pool: Pool = defaultPool) {}
 
@@ -900,6 +1474,28 @@ export class TelemetryProjectionService {
     scope: TelemetryReadScope,
     options: TelemetryProjectionOptions = {},
   ): Promise<TelemetryPresenceRow[]> {
+    const mode = await resolvePoolRollupMode(this.pool);
+    if (mode === 'on') return this.presenceRollup(scope, options);
+    if (mode === 'shadow') {
+      const [legacy, rolled] = await Promise.all([
+        this.presenceLegacy(scope, options),
+        this.presenceRollup(scope, options).catch((err) => {
+          logCaughtFailure('[TelemetryProjectionService] shadow presence failed:', err);
+          return null;
+        }),
+      ]);
+      if (rolled && JSON.stringify(legacy) !== JSON.stringify(rolled)) {
+        console.warn('[TelemetryProjectionService] shadow presence parity mismatch');
+      }
+      return legacy;
+    }
+    return this.presenceLegacy(scope, options);
+  }
+
+  private async presenceLegacy(
+    scope: TelemetryReadScope,
+    options: TelemetryProjectionOptions = {},
+  ): Promise<TelemetryPresenceRow[]> {
     const now = options.now ?? new Date();
     const windowDays = clampBound(
       options.windowDays, TELEMETRY_PROJECTION_DEFAULT_WINDOW_DAYS, TELEMETRY_PROJECTION_MAX_WINDOW_DAYS);
@@ -907,18 +1503,9 @@ export class TelemetryProjectionService {
     const windowStart = new Date(now.getTime() - windowDays * 86_400_000);
 
     const params: unknown[] = [windowStart];
-    // ONE scope parameter, rendered against TWO columns and bound once. Every
-    // read and the frame arm all refer to that same `$n`, which is what makes
-    // "the same narrowing" a fact rather than an intention — and it is why
-    // `frameOwner.params` is deliberately not pushed: the value is already
-    // bound, and pushing it again would shift every placeholder after it.
     const scopeParam = params.length + 1;
     const narrowing = renderTelemetryScopeSql(scope, 'e.account_id', scopeParam);
     params.push(...narrowing.params);
-    // The frame arm is the SAME narrowing, asked of the Connector's CURRENT
-    // chain head — the resolution write attribution uses. See
-    // `CONNECTOR_CHAIN_HEAD` for why one hop was wrong and which direction it
-    // failed in.
     const frameOwner = renderTelemetryScopeSql(scope, 'connector_head.head_principal_id', scopeParam);
     params.push(limit);
     const limitParam = `$${params.length}`;
@@ -930,18 +1517,6 @@ export class TelemetryProjectionService {
                 MAX(e.observed_at)                                        AS last_seen_at,
                 MIN(e.observed_at)                                        AS first_seen_at,
                 COUNT(*)                                                  AS event_count,
-                -- The composite grain, and NOT the Account. A source is
-                -- (connector, product) — design §5.3's selectable object —
-                -- so within one row the pseudonym is the whole of the
-                -- remaining key, and COUNT(DISTINCT session_ref) here is the
-                -- same grain the estate-wide tuple count in stats produces.
-                --
-                -- The Account is NOT a member of this key (review \`a4a748d5\`,
-                -- BLOCKER). Grouping by it split a re-parented Connector's one
-                -- advertised source into two rows that no public identity
-                -- could tell apart. It reaches the caller as a DERIVED
-                -- attribute below — the newest row's — and it does its real
-                -- work in the WHERE clause of every read.
                 COUNT(DISTINCT e.session_ref)
                   FILTER (WHERE e.session_ref IS NOT NULL)                AS session_count,
                 COUNT(*) FILTER (WHERE e.event_kind = 'error')            AS error_count
@@ -954,6 +1529,8 @@ export class TelemetryProjectionService {
               latest.account_id                          AS account_id,
               p.handle                                   AS connector_handle,
               p.display_name                             AS connector_display_name,
+              p.device_name                              AS manual_device_name,
+              p.share_os_hostname                        AS share_os_hostname,
               latest.phase                               AS last_phase,
               latest.adapter                             AS adapter,
               latest.adapter_version                     AS adapter_version,
@@ -962,6 +1539,8 @@ export class TelemetryProjectionService {
               latest.last_verified                       AS last_verified,
               latest.policy_tier                         AS policy_tier,
               latest.schema_version                      AS schema_version,
+              COALESCE(fr.device_name, dev.device_name)  AS reported_device_name,
+              dev.reported_hostnames                     AS reported_hostnames,
               fr.kind                                    AS frame_kind,
               fr.status                                  AS frame_status,
               fr.received_at                             AS frame_received_at
@@ -983,26 +1562,216 @@ export class TelemetryProjectionService {
             LIMIT 1
          ) latest ON TRUE
          LEFT JOIN LATERAL (
-           SELECT f.kind, f.status, f.received_at
+           SELECT f.kind,
+                  f.status,
+                  f.received_at,
+                  COALESCE(NULLIF(BTRIM(f.payload->>'device'), ''), NULLIF(BTRIM(f.payload->>'hostname'), '')) AS device_name
              FROM telemetry_frames f
             WHERE f.principal_id = g.connector_id
             ORDER BY f.received_at DESC, f.id DESC
             LIMIT 1
          ) fr ON ${frameOwner.sql}
+         ${this.deviceLookupLateralSql(frameOwner.sql)}
         ORDER BY g.last_seen_at DESC`,
       params,
     );
+    return this.mapPresenceRows(result.rows, now.getTime());
+  }
 
-    const nowMs = now.getTime();
-    return result.rows.map((row) => {
+  private async presenceRollup(
+    scope: TelemetryReadScope,
+    options: TelemetryProjectionOptions = {},
+  ): Promise<TelemetryPresenceRow[]> {
+    const now = options.now ?? new Date();
+    const windowDays = clampBound(
+      options.windowDays, TELEMETRY_PROJECTION_DEFAULT_WINDOW_DAYS, TELEMETRY_PROJECTION_MAX_WINDOW_DAYS);
+    const limit = clampBound(options.limit, TELEMETRY_PROJECTION_DEFAULT_ROWS, TELEMETRY_PROJECTION_MAX_ROWS);
+    const windowStart = new Date(now.getTime() - windowDays * 86_400_000);
+    const ceilHour = ceilUtcHour(windowStart);
+
+    const params: unknown[] = [windowStart, ceilHour];
+    const scopeParam = params.length + 1;
+    const narrowing = renderTelemetryScopeSql(scope, 'e.account_id', scopeParam);
+    const usageNarrowing = renderTelemetryScopeSql(scope, 'u.account_id', scopeParam);
+    const bucketNarrowing = renderTelemetryScopeSql(scope, 'b.account_id', scopeParam);
+    params.push(...narrowing.params);
+    const frameOwner = renderTelemetryScopeSql(scope, 'connector_head.head_principal_id', scopeParam);
+    params.push(limit);
+    const limitParam = `$${params.length}`;
+
+    const result = await this.pool.query(
+      `WITH RECURSIVE usage_agg AS (
+         SELECT connector_id,
+                source_product,
+                MAX(last_seen_at)   AS last_seen_at,
+                MIN(first_seen_at)  AS first_seen_at,
+                SUM(events)::bigint AS event_count,
+                SUM(errors)::bigint AS error_count
+           FROM (
+             SELECT u.connector_id, u.source_product, u.last_seen_at, u.first_seen_at, u.events, u.errors
+               FROM telemetry_usage_rollups_hourly u
+              WHERE u.bucket_hour >= $2
+                AND ${usageNarrowing.sql}
+             UNION ALL
+             SELECT e.connector_id,
+                    e.source_product,
+                    MAX(e.observed_at) AS last_seen_at,
+                    MIN(e.observed_at) AS first_seen_at,
+                    COUNT(*)::bigint AS events,
+                    COUNT(*) FILTER (WHERE e.event_kind = 'error')::bigint AS errors
+               ${envelopeRead(narrowing, 'e.observed_at >= $1', 'e.observed_at < $2')}
+              GROUP BY e.connector_id, e.source_product
+           ) s
+          GROUP BY connector_id, source_product
+          ORDER BY MAX(last_seen_at) DESC
+          LIMIT ${limitParam}
+       ),
+       session_counts AS (
+         SELECT connector_id, source_product, COUNT(*)::bigint AS session_count
+           FROM (
+             SELECT DISTINCT b.connector_id, b.source_product, b.session_ref
+               FROM telemetry_session_account_hourly_buckets b
+               JOIN usage_agg ua
+                 ON ua.connector_id = b.connector_id
+                AND ua.source_product = b.source_product
+              WHERE b.bucket_hour >= $2
+                AND ${bucketNarrowing.sql}
+             UNION
+             SELECT DISTINCT e.connector_id, e.source_product, e.session_ref
+               ${envelopeRead(
+                 narrowing,
+                 'e.observed_at >= $1',
+                 'e.observed_at < $2',
+                 'e.session_ref IS NOT NULL',
+                 'EXISTS (SELECT 1 FROM usage_agg ua WHERE ua.connector_id = e.connector_id AND ua.source_product = e.source_product)',
+               )}
+           ) ss
+          GROUP BY connector_id, source_product
+       ),
+       grouped AS (
+         SELECT ua.connector_id,
+                ua.source_product,
+                ua.last_seen_at,
+                ua.first_seen_at,
+                ua.event_count,
+                COALESCE(sc.session_count, 0)::bigint AS session_count,
+                ua.error_count
+           FROM usage_agg ua
+           LEFT JOIN session_counts sc
+             ON sc.connector_id = ua.connector_id
+            AND sc.source_product = ua.source_product
+       ),${CONNECTOR_CHAIN_HEAD}
+       SELECT g.*,
+              latest.account_id                          AS account_id,
+              p.handle                                   AS connector_handle,
+              p.display_name                             AS connector_display_name,
+              p.device_name                              AS manual_device_name,
+              p.share_os_hostname                        AS share_os_hostname,
+              latest.phase                               AS last_phase,
+              latest.adapter                             AS adapter,
+              latest.adapter_version                     AS adapter_version,
+              latest.mechanism                           AS mechanism,
+              latest.support_level                       AS support_level,
+              latest.last_verified                       AS last_verified,
+              latest.policy_tier                         AS policy_tier,
+              latest.schema_version                      AS schema_version,
+              COALESCE(fr.device_name, dev.device_name)  AS reported_device_name,
+              dev.reported_hostnames                     AS reported_hostnames,
+              fr.kind                                    AS frame_kind,
+              fr.status                                  AS frame_status,
+              fr.received_at                             AS frame_received_at
+         FROM grouped g
+         LEFT JOIN principals p ON p.id = g.connector_id
+         LEFT JOIN connector_head ON connector_head.connector_id = g.connector_id
+         LEFT JOIN LATERAL (
+           SELECT e.account_id                                 AS account_id,
+                  e.payload->>'phase'                          AS phase,
+                  e.payload->'source'->>'adapter'              AS adapter,
+                  e.payload->'source'->>'adapter_version'      AS adapter_version,
+                  e.payload->'source'->>'mechanism'            AS mechanism,
+                  e.payload->'source'->>'support_level'        AS support_level,
+                  e.payload->'source'->>'last_verified'        AS last_verified,
+                  e.policy_tier                                AS policy_tier,
+                  e.schema_version                             AS schema_version
+             ${envelopeRead(narrowing, 'e.connector_id = g.connector_id', 'e.source_product = g.source_product')}
+            ORDER BY e.observed_at DESC, e.event_id DESC
+            LIMIT 1
+         ) latest ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT f.kind,
+                  f.status,
+                  f.received_at,
+                  COALESCE(NULLIF(BTRIM(f.payload->>'device'), ''), NULLIF(BTRIM(f.payload->>'hostname'), '')) AS device_name
+             FROM telemetry_frames f
+            WHERE f.principal_id = g.connector_id
+            ORDER BY f.received_at DESC, f.id DESC
+            LIMIT 1
+         ) fr ON ${frameOwner.sql}
+         ${this.deviceLookupLateralSql(frameOwner.sql)}
+        ORDER BY g.last_seen_at DESC`,
+      params,
+    );
+    return this.mapPresenceRows(result.rows, now.getTime());
+  }
+
+  private deviceLookupLateralSql(ownerSql: string): string {
+    return `LEFT JOIN LATERAL (
+           SELECT COALESCE(
+             (SELECT COALESCE(NULLIF(BTRIM(r.claim_device_name), ''), NULLIF(BTRIM(r.used_by_device), ''))
+                FROM connector_pairing_reservations r
+               WHERE r.connector_principal_id = g.connector_id
+                 AND r.state IN ('used', 'approved', 'awaiting_approval')
+               ORDER BY COALESCE(r.used_at, r.approved_at, r.claimed_at, r.created_at) DESC
+               LIMIT 1),
+             (SELECT NULLIF(BTRIM(pc.metadata->>'pairedDevice'), '')
+                FROM principal_credentials pc
+               WHERE pc.principal_id = g.connector_id
+                 AND pc.revoked_at IS NULL
+                 AND (pc.expires_at IS NULL OR pc.expires_at > NOW())
+                 AND pc.metadata ? 'pairedDevice'
+               ORDER BY pc.created_at DESC
+               LIMIT 1),
+             (SELECT NULLIF(BTRIM(
+                       cc.platform || CASE WHEN cc.architecture IS NOT NULL AND cc.architecture <> '' THEN ' (' || cc.architecture || ')' ELSE '' END
+                     ), '')
+                FROM connector_client_components cc
+               WHERE cc.connector_principal_id = g.connector_id
+               ORDER BY cc.reported_at DESC
+               LIMIT 1)
+           ) AS device_name,
+           ARRAY(
+             SELECT DISTINCT h.hostname
+               FROM (
+                 SELECT COALESCE(NULLIF(BTRIM(f.payload->>'device'), ''), NULLIF(BTRIM(f.payload->>'hostname'), '')) AS hostname
+                   FROM telemetry_frames f
+                  WHERE f.principal_id = g.connector_id
+                    AND f.received_at >= NOW() - INTERVAL '30 days'
+                 UNION ALL
+                 SELECT COALESCE(NULLIF(BTRIM(r.claim_device_name), ''), NULLIF(BTRIM(r.used_by_device), '')) AS hostname
+                   FROM connector_pairing_reservations r
+                  WHERE r.connector_principal_id = g.connector_id
+                    AND r.state IN ('used', 'approved', 'awaiting_approval')
+                    AND COALESCE(r.used_at, r.approved_at, r.claimed_at, r.created_at) >= NOW() - INTERVAL '30 days'
+                 UNION ALL
+                 SELECT NULLIF(BTRIM(pc.metadata->>'pairedDevice'), '') AS hostname
+                   FROM principal_credentials pc
+                  WHERE pc.principal_id = g.connector_id
+                    AND pc.revoked_at IS NULL
+                    AND (pc.expires_at IS NULL OR pc.expires_at > NOW())
+                    AND pc.metadata ? 'pairedDevice'
+                    AND pc.created_at >= NOW() - INTERVAL '30 days'
+               ) h
+              WHERE h.hostname IS NOT NULL
+                AND LOWER(h.hostname) NOT IN ('unknown', 'unknown device')
+              LIMIT 10
+           ) AS reported_hostnames
+         ) dev ON ${ownerSql}`;
+  }
+
+  private mapPresenceRows(rows: Record<string, unknown>[], nowMs: number): TelemetryPresenceRow[] {
+    return rows.map((row) => {
       const lastSeenAt = iso(row.last_seen_at);
       const state = derivePresenceState(nowMs, new Date(lastSeenAt).getTime(), text(row.last_phase));
-      // TQ4 A (design v3 section 3.3): the legacy C7 frame is shown only for a
-      // FRAME-ONLY source. It is withheld when the source is active on its own
-      // envelopes, and when newer envelopes have superseded the frame by more
-      // than the stale window — a dead legacy reporter must not paint a
-      // healthy Connector stale. The field stays on the row (nullable) so
-      // existing readers keep their shape.
       const rawFrameAt = isoOrNull(row.frame_received_at);
       const frameReceivedAt = rawFrameAt !== null && state !== 'active'
         && !(new Date(lastSeenAt).getTime() > new Date(rawFrameAt).getTime() + TELEMETRY_STALE_MS)
@@ -1011,6 +1780,31 @@ export class TelemetryProjectionService {
         connectorId: String(row.connector_id),
         connectorHandle: text(row.connector_handle),
         connectorDisplayName: text(row.connector_display_name),
+        device: (() => {
+          const manual = sanitizeReportedHostname(text(row.manual_device_name));
+          if (manual) return manual;
+          const share = row.share_os_hostname === undefined || row.share_os_hostname === null ? true : Boolean(row.share_os_hostname);
+          if (!share) return null;
+          const rep = sanitizeReportedHostname(text(row.reported_device_name));
+          return rep && rep.toLowerCase() !== 'unknown' && rep.toLowerCase() !== 'unknown device' ? rep : null;
+        })(),
+        ...(() => {
+          const manual = sanitizeReportedHostname(text(row.manual_device_name));
+          const share = row.share_os_hostname === undefined || row.share_os_hostname === null ? true : Boolean(row.share_os_hostname);
+          const rawList = Array.isArray(row.reported_hostnames)
+            ? row.reported_hostnames.map((v) => sanitizeReportedHostname(v)).filter((v): v is string => Boolean(v && v.toLowerCase() !== 'unknown' && v.toLowerCase() !== 'unknown device'))
+            : [];
+          const deduped = Array.from(new Set(rawList)).slice(0, 10);
+          const rep = sanitizeReportedHostname(text(row.reported_device_name));
+          const hasReported = share && Boolean(rep && rep.toLowerCase() !== 'unknown' && rep.toLowerCase() !== 'unknown device');
+          const deviceSource: 'manual' | 'reported' | null = manual ? 'manual' : (hasReported ? 'reported' : null);
+          const visibleList = share ? deduped : [];
+          return {
+            deviceSource,
+            multipleHostnames: share && deduped.length > 1,
+            reportedHostnames: visibleList,
+          };
+        })(),
         accountId: String(row.account_id),
         sourceProduct: String(row.source_product),
         adapter: text(row.adapter),
@@ -1029,9 +1823,6 @@ export class TelemetryProjectionService {
         state,
         basis: 'envelope' as const,
         connectorFrame: frameReceivedAt === null ? null : {
-          // The SHIPPED derivation, in the shipped order: age, then the pushed
-          // word. `TelemetryService.livenessForTask` reads the same two facts
-          // the same way; only the row it reads them from differs.
           state: derivePresenceState(
             nowMs,
             new Date(frameReceivedAt).getTime(),
@@ -1042,6 +1833,52 @@ export class TelemetryProjectionService {
         },
       };
     });
+  }
+
+  /**
+   * Active session counts per `(connector_id, source_product)` within
+   * `TELEMETRY_STALE_MS`.
+   *
+   * Sessions whose newest envelope within the staleness window is an OTLP/turn
+   * event (`model_call`, `tool_call`, `turn`, `agent_step`) with `phase:
+   * 'completed'` stay counted as active; only an explicit `event_kind =
+   * 'session'` terminal phase (`completed`, `failed`, `cancelled`) marks the
+   * session closed before `TELEMETRY_STALE_MS` elapses.
+   */
+  async activeSessionCounts(
+    scope: TelemetryReadScope,
+    options: { now?: Date } = {},
+  ): Promise<Map<string, number>> {
+    const now = options.now ?? new Date();
+    const activeCutoff = new Date(now.getTime() - TELEMETRY_STALE_MS);
+    const params: unknown[] = [activeCutoff];
+    const narrowing = renderTelemetryScopeSql(scope, 'e.account_id', params.length + 1);
+    params.push(...narrowing.params);
+    const terminalList = [...TERMINAL_PHASES].map((phase) => `'${phase}'`).join(', ');
+    const result = await this.pool.query(
+      `WITH latest_per_session AS (
+         SELECT DISTINCT ON (e.connector_id, e.source_product, e.session_ref)
+                e.connector_id,
+                e.source_product,
+                e.event_kind,
+                e.payload->>'phase' AS last_phase
+           ${envelopeRead(narrowing, 'e.session_ref IS NOT NULL', 'e.observed_at >= $1')}
+          ORDER BY e.connector_id, e.source_product, e.session_ref, e.observed_at DESC, e.event_id DESC
+       )
+       SELECT connector_id,
+              source_product,
+              COUNT(*)::bigint AS active_count
+         FROM latest_per_session
+        WHERE NOT (event_kind = 'session' AND last_phase IN (${terminalList}))
+        GROUP BY connector_id, source_product`,
+      params,
+    );
+    const counts = new Map<string, number>();
+    for (const row of result.rows) {
+      if (!row.connector_id || !row.source_product) continue;
+      counts.set(`${String(row.connector_id)}:${String(row.source_product)}`, num(row.active_count));
+    }
+    return counts;
   }
 
   /**
@@ -1064,12 +1901,37 @@ export class TelemetryProjectionService {
     scope: TelemetryReadScope,
     options: TelemetrySessionListOptions = {},
   ): Promise<TelemetrySessionPage> {
+    const mode = await resolvePoolRollupMode(this.pool);
+    if (mode === 'on') return this.sessionsRollup(scope, options);
+    if (mode === 'shadow') {
+      const [legacy, rolled] = await Promise.all([
+        this.sessionsLegacy(scope, options),
+        this.sessionsRollup(scope, options).catch((err) => {
+          logCaughtFailure('[TelemetryProjectionService] shadow sessions failed:', err);
+          return null;
+        }),
+      ]);
+      if (rolled && JSON.stringify(legacy) !== JSON.stringify(rolled)) {
+        console.warn('[TelemetryProjectionService] shadow sessions parity mismatch');
+      }
+      return legacy;
+    }
+    return this.sessionsLegacy(scope, options);
+  }
+
+  private async sessionsLegacy(
+    scope: TelemetryReadScope,
+    options: TelemetrySessionListOptions = {},
+  ): Promise<TelemetrySessionPage> {
     const now = options.now ?? new Date();
     const windowDays = clampBound(
       options.windowDays, TELEMETRY_PROJECTION_DEFAULT_WINDOW_DAYS, TELEMETRY_PROJECTION_MAX_WINDOW_DAYS);
     const limit = clampBound(options.limit, TELEMETRY_PROJECTION_DEFAULT_ROWS, TELEMETRY_PROJECTION_MAX_ROWS);
-    const offset = sessionPageOffset(options.offset);
+    const cursor = options.cursor ?? null;
+    const offset = cursor ? 0 : sessionPageOffset(options.offset);
     const includeShort = options.includeShort === true;
+    const includeTotals = options.includeTotals ?? (!cursor && offset === 0);
+    const activeOnly = options.activeOnly === true;
     const windowStart = new Date(now.getTime() - windowDays * 86_400_000);
 
     const params: unknown[] = [windowStart];
@@ -1089,48 +1951,94 @@ export class TelemetryProjectionService {
     const includeParam = `$${params.length}::boolean`;
     params.push(limit);
     const limitParam = `$${params.length}`;
-    params.push(offset);
-    const offsetParam = `$${params.length}`;
+    const activeFilter = pushActiveOnlyParams(now, activeOnly, params);
 
-    const isFirstPage = offset === 0;
+    let cursorClause = '';
+    let offsetParam = '';
+    if (cursor) {
+      params.push(new Date(cursor.lastSeenAt));
+      const tsP = `$${params.length}::timestamptz`;
+      params.push(cursor.connectorId);
+      const connP = `$${params.length}::uuid`;
+      params.push(cursor.sourceProduct);
+      const prodP = `$${params.length}::text`;
+      params.push(cursor.sessionRef);
+      const refP = `$${params.length}::text`;
+      cursorClause = `
+            AND (
+              c.last_seen_at < ${tsP}
+              OR (c.last_seen_at = ${tsP} AND c.connector_id > ${connP})
+              OR (c.last_seen_at = ${tsP} AND c.connector_id = ${connP} AND c.source_product COLLATE "C" > ${prodP} COLLATE "C")
+              OR (c.last_seen_at = ${tsP} AND c.connector_id = ${connP} AND c.source_product COLLATE "C" = ${prodP} COLLATE "C" AND c.session_ref COLLATE "C" > ${refP} COLLATE "C")
+            )`;
+    } else {
+      params.push(offset);
+      offsetParam = `$${params.length}`;
+    }
+
     const classifiedSql = classifiedSessionsSql(narrowing, filters, { includeEffortFlags: true });
-    const pageLaterals = `LEFT JOIN LATERAL (
+    const latestLateral = (alias: string): string => `LEFT JOIN LATERAL (
            SELECT e.payload->>'phase' AS phase
              ${envelopeRead(narrowing,
-    'e.session_ref = g.session_ref',
-    'e.connector_id = g.connector_id',
-    'e.source_product = g.source_product')}
+    `e.session_ref = ${alias}.session_ref`,
+    `e.connector_id = ${alias}.connector_id`,
+    `e.source_product = ${alias}.source_product`)}
             ORDER BY e.observed_at DESC, e.event_id DESC
             LIMIT 1
-         ) latest ON TRUE
-         LEFT JOIN LATERAL (
-           SELECT ARRAY_AGG(DISTINCT m.model ORDER BY m.model) AS models
+         ) latest ON TRUE`;
+    const modelsLateral = `LEFT JOIN LATERAL (
+           SELECT COALESCE(ARRAY_AGG(d.model ORDER BY d.model COLLATE "C" ASC), '{}'::text[]) AS models
              FROM (
-               SELECT e.payload->'model'->>'resolved' AS model
-                 ${envelopeRead(narrowing,
+               SELECT m.model
+                 FROM (
+                   SELECT e.payload->'model'->>'resolved' AS model
+                     ${envelopeRead(narrowing,
     'e.session_ref = g.session_ref',
     'e.connector_id = g.connector_id',
     'e.source_product = g.source_product',
     'e.observed_at >= $1',
     "e.payload->'model'->>'resolved' IS NOT NULL")}
-                ORDER BY e.observed_at DESC, e.event_id DESC
-                LIMIT ${TELEMETRY_TIMELINE_MAX_EVENTS}
-             ) m
+                    ORDER BY e.observed_at DESC, e.event_id DESC
+                    LIMIT ${TELEMETRY_TIMELINE_MAX_EVENTS}
+                 ) m
+                WHERE m.model IS NOT NULL AND m.model <> ''
+                GROUP BY m.model
+                ORDER BY m.model COLLATE "C" ASC
+                LIMIT 64
+             ) d
          ) models ON TRUE`;
+    const pageLaterals = activeFilter ? modelsLateral : `${latestLateral('g')}\n         ${modelsLateral}`;
+    const eligibleCte = activeFilter
+      ? `,
+       eligible AS (
+         SELECT c.*, latest.phase AS last_phase
+           FROM classified c
+           ${latestLateral('c')}
+          WHERE (${includeParam} OR NOT c.is_short)
+            AND c.last_seen_at > ${activeFilter.cutoffParam}
+            AND (latest.phase IS NULL OR NOT (latest.phase = ANY(${activeFilter.nonActiveParam})))
+       )`
+      : '';
+    const pageSource = activeFilter ? 'eligible' : 'classified';
+    const pageWhere = activeFilter
+      ? (cursorClause ? `TRUE${cursorClause}` : 'TRUE')
+      : (cursorClause ? `(${includeParam} OR NOT c.is_short)${cursorClause}` : `${includeParam} OR NOT c.is_short`);
+    const lastPhaseSelect = activeFilter ? 'g.last_phase' : 'latest.phase   AS last_phase';
 
+    const withTotalsBranch = includeTotals && !cursor;
     const result = await this.pool.query(
-      isFirstPage
-        ? `WITH ${classifiedSql},
+      withTotalsBranch
+        ? `WITH ${classifiedSql}${eligibleCte},
        tally AS (
          -- Over the WHOLE classified set, uncut: what page 1 was cut from.
          SELECT COUNT(c.session_ref) FILTER (WHERE c.is_short)                  AS short_count,
-                COUNT(c.session_ref) FILTER (WHERE ${includeParam} OR NOT c.is_short) AS listed_total
+                ${activeFilter ? '(SELECT COUNT(*) FROM eligible)' : `COUNT(c.session_ref) FILTER (WHERE ${includeParam} OR NOT c.is_short)`} AS listed_total
            FROM classified c
        ),
        page AS (
          SELECT c.*
-           FROM classified c
-          WHERE ${includeParam} OR NOT c.is_short
+           FROM ${pageSource} c
+          WHERE ${activeFilter ? 'TRUE' : `${includeParam} OR NOT c.is_short`}
           ORDER BY ${sessionListOrder('c')}
           LIMIT ${limitParam}
          OFFSET ${offsetParam}
@@ -1140,7 +2048,7 @@ export class TelemetryProjectionService {
               g.*,
               p.handle       AS connector_handle,
               p.display_name AS connector_display_name,
-              latest.phase   AS last_phase,
+              ${lastPhaseSelect},
               models.models  AS models
          FROM tally t
          -- ON TRUE, so an EMPTY page still returns one row carrying the counts.
@@ -1148,19 +2056,18 @@ export class TelemetryProjectionService {
          LEFT JOIN principals p ON p.id = g.connector_id
          ${pageLaterals}
         ORDER BY ${sessionListOrder('g')}`
-        : `WITH ${classifiedSql},
+        : `WITH ${classifiedSql}${eligibleCte},
        page AS (
          SELECT c.*
-           FROM classified c
-          WHERE ${includeParam} OR NOT c.is_short
+           FROM ${pageSource} c
+          WHERE ${pageWhere}
           ORDER BY ${sessionListOrder('c')}
-          LIMIT (${limitParam}::int + 1)
-         OFFSET ${offsetParam}
+          LIMIT (${limitParam}::int + 1)${cursor ? '' : `\n         OFFSET ${offsetParam}`}
        )
        SELECT g.*,
               p.handle       AS connector_handle,
               p.display_name AS connector_display_name,
-              latest.phase   AS last_phase,
+              ${lastPhaseSelect},
               models.models  AS models
          FROM page g
          LEFT JOIN principals p ON p.id = g.connector_id
@@ -1171,12 +2078,13 @@ export class TelemetryProjectionService {
 
     const nowMs = now.getTime();
     const rawSessions = result.rows.filter((row) => row.session_ref !== null && row.session_ref !== undefined);
-    if (isFirstPage) {
+    if (withTotalsBranch) {
       const counts = result.rows[0] ?? {};
       const shortCount = num(counts.short_count);
       const total = num(counts.listed_total);
       const sessions = rawSessions.map((row) => this.toSessionRow(row, nowMs));
       const reached = offset + sessions.length;
+      const hasMore = sessions.length > 0 && reached < total;
       return {
         sessions,
         hiddenCount: includeShort ? 0 : shortCount,
@@ -1184,7 +2092,8 @@ export class TelemetryProjectionService {
         total,
         offset,
         limit,
-        nextOffset: sessions.length > 0 && reached < total ? reached : null,
+        nextOffset: hasMore ? reached : null,
+        nextCursor: hasMore ? encodeSessionCursor(sessions[sessions.length - 1]) : null,
         windowDays,
         windowStart: windowStart.toISOString(),
         includeShort,
@@ -1202,12 +2111,380 @@ export class TelemetryProjectionService {
       total: null,
       offset,
       limit,
-      nextOffset: hasMore ? offset + sessions.length : null,
+      nextOffset: cursor ? null : (hasMore ? offset + sessions.length : null),
+      nextCursor: hasMore && sessions.length > 0 ? encodeSessionCursor(sessions[sessions.length - 1]) : null,
       windowDays,
       windowStart: windowStart.toISOString(),
       includeShort,
       shortSession: { ...SHORT_SESSION_RULE },
     };
+  }
+
+  private async sessionsRollup(
+    scope: TelemetryReadScope,
+    options: TelemetrySessionListOptions = {},
+  ): Promise<TelemetrySessionPage> {
+    const now = options.now ?? new Date();
+    const windowDays = clampBound(
+      options.windowDays, TELEMETRY_PROJECTION_DEFAULT_WINDOW_DAYS, TELEMETRY_PROJECTION_MAX_WINDOW_DAYS);
+    const limit = clampBound(options.limit, TELEMETRY_PROJECTION_DEFAULT_ROWS, TELEMETRY_PROJECTION_MAX_ROWS);
+    const cursor = options.cursor ?? null;
+    const offset = cursor ? 0 : sessionPageOffset(options.offset);
+    const includeShort = options.includeShort === true;
+    const includeTotals = options.includeTotals ?? (!cursor && offset === 0);
+    const activeOnly = options.activeOnly === true;
+    const windowStart = new Date(now.getTime() - windowDays * 86_400_000);
+    const ceilHour = ceilUtcHour(windowStart);
+
+    const params: unknown[] = [windowStart, ceilHour];
+    const scopeParam = params.length + 1;
+    const narrowing = renderTelemetryScopeSql(scope, 'e.account_id', scopeParam);
+    const bucketNarrowing = renderTelemetryScopeSql(scope, 'b.account_id', scopeParam);
+    params.push(...narrowing.params);
+    const eventFilters: string[] = [];
+    const bucketFilters: string[] = [];
+    for (const [colName, value] of [
+      ['connector_id', options.connectorId],
+      ['source_product', options.sourceProduct],
+    ] as const) {
+      if (value) {
+        params.push(value);
+        eventFilters.push(`e.${colName} = $${params.length}`);
+        bucketFilters.push(`b.${colName} = $${params.length}`);
+      }
+    }
+    params.push(includeShort);
+    const includeParam = `$${params.length}::boolean`;
+    params.push(limit);
+    const limitParam = `$${params.length}`;
+    const activeFilter = pushActiveOnlyParams(now, activeOnly, params);
+
+    let cursorClause = '';
+    let offsetParam = '';
+    if (cursor) {
+      params.push(new Date(cursor.lastSeenAt));
+      const tsP = `$${params.length}::timestamptz`;
+      params.push(cursor.connectorId);
+      const connP = `$${params.length}::uuid`;
+      params.push(cursor.sourceProduct);
+      const prodP = `$${params.length}::text`;
+      params.push(cursor.sessionRef);
+      const refP = `$${params.length}::text`;
+      cursorClause = `
+            AND (
+              c.last_seen_at < ${tsP}
+              OR (c.last_seen_at = ${tsP} AND c.connector_id > ${connP})
+              OR (c.last_seen_at = ${tsP} AND c.connector_id = ${connP} AND c.source_product COLLATE "C" > ${prodP} COLLATE "C")
+              OR (c.last_seen_at = ${tsP} AND c.connector_id = ${connP} AND c.source_product COLLATE "C" = ${prodP} COLLATE "C" AND c.session_ref COLLATE "C" > ${refP} COLLATE "C")
+            )`;
+    } else {
+      params.push(offset);
+      offsetParam = `$${params.length}`;
+    }
+
+    const classifiedSql = rollupClassifiedSessionsSql(
+      narrowing, bucketNarrowing, eventFilters, bucketFilters,
+      { includeListDetails: true, includeEfforts: true },
+    );
+    const modelsExpr = `CASE WHEN g.session_ref IS NULL THEN NULL ELSE COALESCE(ARRAY(
+                SELECT elem
+                  FROM jsonb_array_elements(g.models_json_chunks) AS arr(chunk)
+                  CROSS JOIN LATERAL jsonb_array_elements_text(arr.chunk) AS elem
+                 WHERE elem <> ''
+                 GROUP BY elem
+                 ORDER BY elem COLLATE "C" ASC
+                 LIMIT 64
+              ), '{}'::text[]) END AS models`;
+    const activeClause = activeFilter
+      ? ` AND c.last_seen_at > ${activeFilter.cutoffParam} AND (c.last_phase IS NULL OR NOT (c.last_phase = ANY(${activeFilter.nonActiveParam})))`
+      : '';
+    const baseFilter = `(${includeParam} OR NOT c.is_short)${activeClause}`;
+    const withTotalsBranch = includeTotals && !cursor;
+    const result = await this.pool.query(
+      withTotalsBranch
+        ? `WITH ${classifiedSql},
+       tally AS (
+         SELECT COUNT(c.session_ref) FILTER (WHERE c.is_short)                  AS short_count,
+                COUNT(c.session_ref) FILTER (WHERE ${baseFilter}) AS listed_total
+           FROM classified c
+       ),
+       page AS (
+         SELECT c.*
+           FROM classified c
+          WHERE ${baseFilter}
+          ORDER BY ${sessionListOrder('c')}
+          LIMIT ${limitParam}
+         OFFSET ${offsetParam}
+       )
+       SELECT t.short_count,
+              t.listed_total,
+              g.*,
+              p.handle       AS connector_handle,
+              p.display_name AS connector_display_name,
+              ${modelsExpr}
+         FROM tally t
+         LEFT JOIN page g ON TRUE
+         LEFT JOIN principals p ON p.id = g.connector_id
+        ORDER BY ${sessionListOrder('g')}`
+        : `WITH ${classifiedSql},
+       page AS (
+         SELECT c.*
+           FROM classified c
+          WHERE ${cursorClause ? `${baseFilter}${cursorClause}` : baseFilter}
+          ORDER BY ${sessionListOrder('c')}
+          LIMIT (${limitParam}::int + 1)${cursor ? '' : `\n         OFFSET ${offsetParam}`}
+       )
+       SELECT g.*,
+              p.handle       AS connector_handle,
+              p.display_name AS connector_display_name,
+              ${modelsExpr}
+         FROM page g
+         LEFT JOIN principals p ON p.id = g.connector_id
+        ORDER BY ${sessionListOrder('g')}`,
+      params,
+    );
+
+    const nowMs = now.getTime();
+    const rawSessions = result.rows.filter((row) => row.session_ref !== null && row.session_ref !== undefined);
+    if (withTotalsBranch) {
+      const counts = result.rows[0] ?? {};
+      const shortCount = num(counts.short_count);
+      const total = num(counts.listed_total);
+      const sessions = rawSessions.map((row) => this.toSessionRow(row, nowMs));
+      const reached = offset + sessions.length;
+      const hasMore = sessions.length > 0 && reached < total;
+      return {
+        sessions,
+        hiddenCount: includeShort ? 0 : shortCount,
+        shortCount,
+        total,
+        offset,
+        limit,
+        nextOffset: hasMore ? reached : null,
+        nextCursor: hasMore ? encodeSessionCursor(sessions[sessions.length - 1]) : null,
+        windowDays,
+        windowStart: windowStart.toISOString(),
+        includeShort,
+        shortSession: { ...SHORT_SESSION_RULE },
+      };
+    }
+
+    const hasMore = rawSessions.length > limit;
+    const trimmed = hasMore ? rawSessions.slice(0, limit) : rawSessions;
+    const sessions = trimmed.map((row) => this.toSessionRow(row, nowMs));
+    return {
+      sessions,
+      hiddenCount: null,
+      shortCount: null,
+      total: null,
+      offset,
+      limit,
+      nextOffset: cursor ? null : (hasMore ? offset + sessions.length : null),
+      nextCursor: hasMore && sessions.length > 0 ? encodeSessionCursor(sessions[sessions.length - 1]) : null,
+      windowDays,
+      windowStart: windowStart.toISOString(),
+      includeShort,
+      shortSession: { ...SHORT_SESSION_RULE },
+    };
+  }
+
+  /**
+   * The owning Account of each listed session (card 89796bca, the wide view's
+   * "whose agent it is"), keyed by the session triple as
+   * `telemetrySessionKeyString` writes it. The Account is the `account_id` of
+   * the session's NEWEST row — raw events first, the hourly session buckets for
+   * a session whose raw rows were retired — the same column every narrowing
+   * reads. Read under `scope` like every other read here: a non-root scope can
+   * only ever name its own Account.
+   */
+  async sessionAccounts(
+    scope: TelemetryReadScope,
+    sessions: ReadonlyArray<Pick<TelemetrySessionRow, 'connectorId' | 'sourceProduct' | 'sessionRef'>>,
+  ): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    if (sessions.length === 0) return out;
+    const params: unknown[] = [
+      sessions.map((s) => s.connectorId),
+      sessions.map((s) => s.sourceProduct),
+      sessions.map((s) => s.sessionRef),
+    ];
+    // One rendered narrowing per column, both binding the SAME `$4`, so the
+    // event read (through `envelopeRead`, the module's only session_events
+    // read) and the rollup read are each narrowed in their own WHERE.
+    const eventNarrowing = renderTelemetryScopeSql(scope, 'e.account_id', params.length + 1);
+    const bucketNarrowing = renderTelemetryScopeSql(scope, 'b.account_id', params.length + 1);
+    params.push(...eventNarrowing.params);
+    const result = await this.pool.query(
+      `WITH keys AS (
+         SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[]) AS k(connector_id, source_product, session_ref)
+       )
+       SELECT k.connector_id, k.source_product, k.session_ref, owner.account_id
+         FROM keys k
+         JOIN LATERAL (
+           SELECT x.account_id
+             FROM (
+               (SELECT e.account_id, e.observed_at AS seen_at
+                  ${envelopeRead(eventNarrowing,
+    'e.account_id IS NOT NULL',
+    'e.connector_id = k.connector_id',
+    'e.source_product = k.source_product',
+    'e.session_ref = k.session_ref')}
+                 ORDER BY e.observed_at DESC, e.event_id DESC
+                 LIMIT 1)
+               UNION ALL
+               (SELECT b.account_id, b.bucket_hour AS seen_at
+                  FROM telemetry_session_account_hourly_buckets b
+                 WHERE ${bucketNarrowing.sql}
+                   AND b.connector_id = k.connector_id
+                   AND b.source_product = k.source_product
+                   AND b.session_ref = k.session_ref
+                 ORDER BY b.bucket_hour DESC
+                 LIMIT 1)
+             ) x
+            ORDER BY x.seen_at DESC
+            LIMIT 1
+         ) owner ON TRUE`,
+      params,
+    );
+    for (const row of result.rows) {
+      if (row.account_id === null || row.account_id === undefined) continue;
+      out.set(telemetrySessionKeyString({
+        connectorId: String(row.connector_id),
+        sourceProduct: String(row.source_product),
+        sessionRef: String(row.session_ref),
+      }), String(row.account_id));
+    }
+    return out;
+  }
+
+  /**
+   * Display names of Account principals (card 89796bca): `display_name`, else
+   * the handle. A non-root scope may only name its own Account; any other id is
+   * dropped before the read.
+   */
+  async accountNames(scope: TelemetryReadScope, accountIds: readonly string[]): Promise<Map<string, string | null>> {
+    const ids = scope.kind === 'root' ? [...accountIds] : accountIds.filter((id) => id === scope.accountId);
+    const out = new Map<string, string | null>();
+    if (ids.length === 0) return out;
+    const result = await this.pool.query(
+      'SELECT id, display_name, handle FROM principals WHERE id = ANY($1::uuid[])',
+      [ids],
+    );
+    for (const row of result.rows) out.set(String(row.id), text(row.display_name) ?? text(row.handle));
+    return out;
+  }
+
+  /** Split lightweight session counts for `GET /api/telemetry/sessions/counts`. */
+  async sessionsCounts(
+    scope: TelemetryReadScope,
+    options: Pick<TelemetrySessionListOptions, 'windowDays' | 'includeShort' | 'connectorId' | 'sourceProduct' | 'now'> = {},
+  ): Promise<TelemetrySessionCounts> {
+    const mode = await resolvePoolRollupMode(this.pool);
+    const now = options.now ?? new Date();
+    const windowDays = clampBound(
+      options.windowDays, TELEMETRY_PROJECTION_DEFAULT_WINDOW_DAYS, TELEMETRY_PROJECTION_MAX_WINDOW_DAYS);
+    const includeShort = options.includeShort === true;
+    const windowStart = new Date(now.getTime() - windowDays * 86_400_000);
+
+    const runLegacy = async (): Promise<TelemetrySessionCounts> => {
+      const params: unknown[] = [windowStart];
+      const narrowing = renderTelemetryScopeSql(scope, 'e.account_id', params.length + 1);
+      params.push(...narrowing.params);
+      const filters: string[] = [];
+      for (const [column, value] of [
+        ['e.connector_id', options.connectorId],
+        ['e.source_product', options.sourceProduct],
+      ] as const) {
+        if (value) {
+          params.push(value);
+          filters.push(`${column} = $${params.length}`);
+        }
+      }
+      params.push(includeShort);
+      const includeParam = `$${params.length}::boolean`;
+      const classifiedSql = classifiedSessionsSql(narrowing, filters);
+      const res = await this.pool.query(
+        `WITH ${classifiedSql}
+         SELECT COUNT(c.session_ref) FILTER (WHERE c.is_short)                  AS short_count,
+                COUNT(c.session_ref) FILTER (WHERE ${includeParam} OR NOT c.is_short) AS listed_total
+           FROM classified c`,
+        params,
+      );
+      const row = res.rows[0] ?? {};
+      const shortCount = num(row.short_count);
+      const total = num(row.listed_total);
+      return {
+        hiddenCount: includeShort ? 0 : shortCount,
+        shortCount,
+        total,
+        windowDays,
+        windowStart: windowStart.toISOString(),
+        includeShort,
+        shortSession: { ...SHORT_SESSION_RULE },
+      };
+    };
+
+    const runRollup = async (): Promise<TelemetrySessionCounts> => {
+      const ceilHour = ceilUtcHour(windowStart);
+      const params: unknown[] = [windowStart, ceilHour];
+      const scopeParam = params.length + 1;
+      const narrowing = renderTelemetryScopeSql(scope, 'e.account_id', scopeParam);
+      const bucketNarrowing = renderTelemetryScopeSql(scope, 'b.account_id', scopeParam);
+      params.push(...narrowing.params);
+      const eventFilters: string[] = [];
+      const bucketFilters: string[] = [];
+      for (const [colName, value] of [
+        ['connector_id', options.connectorId],
+        ['source_product', options.sourceProduct],
+      ] as const) {
+        if (value) {
+          params.push(value);
+          eventFilters.push(`e.${colName} = $${params.length}`);
+          bucketFilters.push(`b.${colName} = $${params.length}`);
+        }
+      }
+      params.push(includeShort);
+      const includeParam = `$${params.length}::boolean`;
+      const classifiedSql = rollupClassifiedSessionsSql(
+        narrowing, bucketNarrowing, eventFilters, bucketFilters,
+        { includeListDetails: false, includeEfforts: false },
+      );
+      const res = await this.pool.query(
+        `WITH ${classifiedSql}
+         SELECT COUNT(c.session_ref) FILTER (WHERE c.is_short)                  AS short_count,
+                COUNT(c.session_ref) FILTER (WHERE ${includeParam} OR NOT c.is_short) AS listed_total
+           FROM classified c`,
+        params,
+      );
+      const row = res.rows[0] ?? {};
+      const shortCount = num(row.short_count);
+      const total = num(row.listed_total);
+      return {
+        hiddenCount: includeShort ? 0 : shortCount,
+        shortCount,
+        total,
+        windowDays,
+        windowStart: windowStart.toISOString(),
+        includeShort,
+        shortSession: { ...SHORT_SESSION_RULE },
+      };
+    };
+
+    if (mode === 'on') return runRollup();
+    if (mode === 'shadow') {
+      const [legacy, rolled] = await Promise.all([
+        runLegacy(),
+        runRollup().catch((err) => {
+          logCaughtFailure('[TelemetryProjectionService] shadow sessionsCounts failed:', err);
+          return null;
+        }),
+      ]);
+      if (rolled && JSON.stringify(legacy) !== JSON.stringify(rolled)) {
+        console.warn('[TelemetryProjectionService] shadow sessionsCounts parity mismatch');
+      }
+      return legacy;
+    }
+    return runLegacy();
   }
 
   /**
@@ -1418,6 +2695,28 @@ export class TelemetryProjectionService {
     scope: TelemetryReadScope,
     options: { from: Date; to: Date; connectorId?: string | null; limit: number },
   ): Promise<Record<string, unknown>> {
+    const mode = await resolvePoolRollupMode(this.pool);
+    if (mode === 'on') return this.connectorUsageRollupFromTable(scope, options);
+    if (mode === 'shadow') {
+      const [legacy, rolled] = await Promise.all([
+        this.connectorUsageRollupLegacy(scope, options),
+        this.connectorUsageRollupFromTable(scope, options).catch((err) => {
+          logCaughtFailure('[TelemetryProjectionService] shadow connectorUsageRollup failed:', err);
+          return null;
+        }),
+      ]);
+      if (rolled && JSON.stringify(legacy) !== JSON.stringify(rolled)) {
+        console.warn('[TelemetryProjectionService] shadow connectorUsageRollup parity mismatch');
+      }
+      return legacy;
+    }
+    return this.connectorUsageRollupLegacy(scope, options);
+  }
+
+  private async connectorUsageRollupLegacy(
+    scope: TelemetryReadScope,
+    options: { from: Date; to: Date; connectorId?: string | null; limit: number },
+  ): Promise<Record<string, unknown>> {
     const params: unknown[] = [options.from, options.to];
     const narrowing = renderTelemetryScopeSql(scope, 'e.account_id', params.length + 1);
     params.push(...narrowing.params);
@@ -1445,10 +2744,6 @@ export class TelemetryProjectionService {
         LIMIT $${hourParams.length}`,
       hourParams,
     );
-    // Design v3 section 3.4 (4): the window's usage by Connector, product,
-    // provider and model, and — where an Agent wrote — by Agent. Each is one
-    // narrowed read through `envelopeRead`, grouped WITHOUT the Account, and
-    // bounded to the top `TELEMETRY_ROLLUP_BREAKDOWN_ROWS` by All tokens.
     const breakdownParams = [...params, TELEMETRY_ROLLUP_BREAKDOWN_ROWS + 1];
     const byModel = await this.pool.query(
       `SELECT e.connector_id::text                                       AS connector_id,
@@ -1501,12 +2796,294 @@ export class TelemetryProjectionService {
         LIMIT $${costParams.length}`,
       costParams,
     );
+    return this.formatConnectorUsageRollup(options, limit, hours.rows, byModel.rows, byAgent.rows, cost.rows);
+  }
+
+  private async connectorUsageRollupFromTable(
+    scope: TelemetryReadScope,
+    options: { from: Date; to: Date; connectorId?: string | null; limit: number },
+  ): Promise<Record<string, unknown>> {
+    const ceilFrom = ceilUtcHour(options.from);
+    const floorTo = new Date(Math.floor(options.to.getTime() / 3_600_000) * 3_600_000);
+    if (ceilFrom.getTime() >= floorTo.getTime()) {
+      return this.connectorUsageRollupLegacy(scope, options);
+    }
+
+    const params: unknown[] = [options.from, ceilFrom, floorTo, options.to];
+    const scopeParam = params.length + 1;
+    const narrowing = renderTelemetryScopeSql(scope, 'e.account_id', scopeParam);
+    const usageNarrowing = renderTelemetryScopeSql(scope, 'u.account_id', scopeParam);
+    params.push(...narrowing.params);
+    const eventFilters = [
+      '((e.observed_at >= $1 AND e.observed_at < $2) OR (e.observed_at >= $3 AND e.observed_at < $4))',
+      'e.connector_id IS NOT NULL',
+    ];
+    const usageFilters = ['u.bucket_hour >= $2', 'u.bucket_hour < $3'];
+    if (options.connectorId) {
+      params.push(options.connectorId);
+      eventFilters.push(`e.connector_id = $${params.length}::uuid`);
+      usageFilters.push(`u.connector_id = $${params.length}::uuid`);
+    }
+    // The per-model/per-Agent rollup (migration 217), narrowed and windowed
+    // exactly as the usage rollup above.
+    const modelNarrowing = renderTelemetryScopeSql(scope, 'm.account_id', scopeParam);
+    const modelFilters = ['m.bucket_hour >= $2', 'm.bucket_hour < $3'];
+    if (options.connectorId) modelFilters.push(`m.connector_id = $${params.length}::uuid`);
+
+    const limit = Math.max(1, Math.min(options.limit, 10_000));
+    const hourParams = [...params, limit + 1];
+    const hours = await this.pool.query(
+      `SELECT connector_id::text AS connector_id,
+              hour,
+              SUM(events)::bigint AS events,
+              COALESCE(SUM(requests), 0) AS requests,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(cached_read_tokens), 0) AS cached_read_tokens,
+              COALESCE(SUM(cached_write_tokens), 0) AS cached_write_tokens,
+              COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+              COALESCE(SUM(tool_tokens), 0) AS tool_tokens,
+              COALESCE(SUM(all_tokens), 0) AS all_tokens,
+              COALESCE(SUM(all_tokens_unknown_convention), 0) AS all_tokens_unknown_convention,
+              COALESCE(SUM(duration_ms), 0) AS duration_ms
+         FROM (
+           SELECT u.connector_id,
+                  u.bucket_hour AS hour,
+                  u.events,
+                  u.requests,
+                  u.input_tokens,
+                  u.output_tokens,
+                  u.cached_read_tokens,
+                  u.cached_write_tokens,
+                  u.reasoning_tokens,
+                  u.tool_tokens,
+                  u.all_tokens,
+                  u.all_tokens_unknown_convention,
+                  u.duration_ms
+             FROM telemetry_usage_rollups_hourly u
+            WHERE ${usageNarrowing.sql}
+              AND ${usageFilters.join('\n              AND ')}
+           UNION ALL
+           SELECT e.connector_id,
+                  date_trunc('hour', e.observed_at, 'UTC')                   AS hour,
+                  COUNT(*)                                                   AS events,
+                  COALESCE(SUM(${USAGE('requests')}), 0)                     AS requests,
+                  COALESCE(SUM(${USAGE('input_tokens')}), 0)                 AS input_tokens,
+                  COALESCE(SUM(${USAGE('output_tokens')}), 0)                AS output_tokens,
+                  COALESCE(SUM(${USAGE('cached_read_tokens')}), 0)           AS cached_read_tokens,
+                  COALESCE(SUM(${USAGE('cached_write_tokens')}), 0)          AS cached_write_tokens,
+                  COALESCE(SUM(${USAGE('reasoning_tokens')}), 0)             AS reasoning_tokens,
+                  COALESCE(SUM(${USAGE('tool_tokens')}), 0)                  AS tool_tokens,
+                  COALESCE(SUM(${ALL_TOKENS}), 0)                            AS all_tokens,
+                  COALESCE(SUM(${ALL_TOKENS_UNKNOWN}), 0)                    AS all_tokens_unknown_convention,
+                  COALESCE(SUM(${DURATION_MS}), 0)                           AS duration_ms
+             ${envelopeRead(narrowing, ...eventFilters)}
+            GROUP BY 1, 2
+         ) s
+        GROUP BY 1, 2
+        ORDER BY 2 ASC, 1 ASC
+        LIMIT $${hourParams.length}`,
+      hourParams,
+    );
+
+    // Card 38dc2510 (V-50): both breakdowns read rollups for the whole hours
+    // and raw rows ONLY for the partial first/last hours, as `hours` does; the
+    // raw whole-window read hit the telemetry pool's statement timeout. Token
+    // figures come from telemetry_usage_rollups_hourly; distinct sessions, the
+    // stated efforts and the per-Agent split from telemetry_model_session_hourly,
+    // whose grain is exactly what these GROUP BYs group by. Same answer, same
+    // order, same bound as the raw read (proved against the legacy path).
+    const breakdownParams = [...params, TELEMETRY_ROLLUP_BREAKDOWN_ROWS + 1];
+    const byModel = await this.pool.query(
+      `WITH usage_rows AS (
+         SELECT connector_id, source_product, provider, model,
+                SUM(events)::bigint AS events,
+                COALESCE(SUM(requests), 0) AS requests,
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(cached_read_tokens), 0) AS cached_read_tokens,
+                COALESCE(SUM(cached_write_tokens), 0) AS cached_write_tokens,
+                COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                COALESCE(SUM(tool_tokens), 0) AS tool_tokens,
+                COALESCE(SUM(all_tokens), 0) AS all_tokens,
+                COALESCE(SUM(all_tokens_unknown_convention), 0) AS all_tokens_unknown_convention,
+                COALESCE(SUM(duration_ms), 0) AS duration_ms
+           FROM (
+             SELECT u.connector_id,
+                    u.source_product,
+                    u.model_provider AS provider,
+                    u.model_resolved AS model,
+                    u.events,
+                    u.requests,
+                    u.input_tokens,
+                    u.output_tokens,
+                    u.cached_read_tokens,
+                    u.cached_write_tokens,
+                    u.reasoning_tokens,
+                    u.tool_tokens,
+                    u.all_tokens,
+                    u.all_tokens_unknown_convention,
+                    u.duration_ms
+               FROM telemetry_usage_rollups_hourly u
+              WHERE ${usageNarrowing.sql}
+                AND ${usageFilters.join('\n                AND ')}
+             UNION ALL
+             SELECT e.connector_id,
+                    e.source_product,
+                    e.payload->'model'->>'provider'                            AS provider,
+                    e.payload->'model'->>'resolved'                            AS model,
+                    COUNT(*)                                                   AS events,
+                    COALESCE(SUM(${USAGE('requests')}), 0)                     AS requests,
+                    COALESCE(SUM(${USAGE('input_tokens')}), 0)                 AS input_tokens,
+                    COALESCE(SUM(${USAGE('output_tokens')}), 0)                AS output_tokens,
+                    COALESCE(SUM(${USAGE('cached_read_tokens')}), 0)           AS cached_read_tokens,
+                    COALESCE(SUM(${USAGE('cached_write_tokens')}), 0)          AS cached_write_tokens,
+                    COALESCE(SUM(${USAGE('reasoning_tokens')}), 0)             AS reasoning_tokens,
+                    COALESCE(SUM(${USAGE('tool_tokens')}), 0)                  AS tool_tokens,
+                    COALESCE(SUM(${ALL_TOKENS}), 0)                            AS all_tokens,
+                    COALESCE(SUM(${ALL_TOKENS_UNKNOWN}), 0)                    AS all_tokens_unknown_convention,
+                    COALESCE(SUM(${DURATION_MS}), 0)                           AS duration_ms
+               ${envelopeRead(narrowing, ...eventFilters)}
+              GROUP BY 1, 2, 3, 4
+           ) x
+          GROUP BY 1, 2, 3, 4
+       ), session_rows AS (
+         SELECT connector_id, source_product, provider, model,
+                BIT_OR(effort_mask) AS effort_mask,
+                COUNT(DISTINCT session_ref) AS sessions
+           FROM (
+             SELECT m.connector_id,
+                    m.source_product,
+                    m.model_provider AS provider,
+                    m.model_resolved AS model,
+                    m.session_ref,
+                    m.effort_mask
+               FROM telemetry_model_session_hourly m
+              WHERE ${modelNarrowing.sql}
+                AND ${modelFilters.join('\n                AND ')}
+             UNION ALL
+             SELECT e.connector_id,
+                    e.source_product,
+                    e.payload->'model'->>'provider'                            AS provider,
+                    e.payload->'model'->>'resolved'                            AS model,
+                    e.session_ref,
+                    ${EFFORT_MASK_EXPR}                                        AS effort_mask
+               ${envelopeRead(narrowing, ...eventFilters)}
+              GROUP BY 1, 2, 3, 4, 5
+           ) y
+          GROUP BY 1, 2, 3, 4
+       )
+       SELECT r.connector_id::text                                       AS connector_id,
+              r.source_product                                           AS source_product,
+              r.provider                                                 AS provider,
+              r.model                                                    AS model,
+              ${effortMaskArray('COALESCE(s.effort_mask, 0)')}           AS efforts,
+              COALESCE(s.sessions, 0)                                    AS sessions,
+              r.events                                                   AS events,
+              r.requests                                                 AS requests,
+              r.input_tokens                                             AS input_tokens,
+              r.output_tokens                                            AS output_tokens,
+              r.cached_read_tokens                                       AS cached_read_tokens,
+              r.cached_write_tokens                                      AS cached_write_tokens,
+              r.reasoning_tokens                                         AS reasoning_tokens,
+              r.tool_tokens                                              AS tool_tokens,
+              r.all_tokens                                               AS all_tokens,
+              r.all_tokens_unknown_convention                            AS all_tokens_unknown_convention,
+              r.duration_ms                                              AS duration_ms
+         FROM usage_rows r
+         LEFT JOIN session_rows s
+           ON s.connector_id = r.connector_id
+          AND s.source_product = r.source_product
+          AND s.provider IS NOT DISTINCT FROM r.provider
+          AND s.model IS NOT DISTINCT FROM r.model
+        ORDER BY all_tokens DESC, 1 ASC, 2 ASC, 3 ASC NULLS LAST, 4 ASC NULLS LAST
+        LIMIT $${breakdownParams.length}`,
+      breakdownParams,
+    );
+    const byAgent = await this.pool.query(
+      `SELECT a.connector_id::text                                       AS connector_id,
+              a.agent_id::text                                           AS agent_id,
+              a.source_product                                           AS source_product,
+              COUNT(DISTINCT a.session_ref)                              AS sessions,
+              COALESCE(SUM(a.all_tokens), 0)                             AS all_tokens,
+              COALESCE(SUM(a.duration_ms), 0)                            AS duration_ms
+         FROM (
+           SELECT m.connector_id,
+                  m.agent_id,
+                  m.source_product,
+                  m.session_ref,
+                  m.all_tokens,
+                  m.duration_ms
+             FROM telemetry_model_session_hourly m
+            WHERE ${modelNarrowing.sql}
+              AND ${modelFilters.join('\n              AND ')}
+              AND m.agent_id IS NOT NULL
+           UNION ALL
+           SELECT e.connector_id,
+                  e.agent_id,
+                  e.source_product,
+                  e.session_ref,
+                  COALESCE(SUM(${ALL_TOKENS}), 0)                            AS all_tokens,
+                  COALESCE(SUM(${DURATION_MS}), 0)                           AS duration_ms
+             ${envelopeRead(narrowing, ...eventFilters, 'e.agent_id IS NOT NULL')}
+            GROUP BY 1, 2, 3, 4
+         ) a
+        GROUP BY 1, 2, 3
+        ORDER BY all_tokens DESC, 1 ASC, 2 ASC, 3 ASC
+        LIMIT $${breakdownParams.length}`,
+      breakdownParams,
+    );
+    const costParams = [...params, limit + 1];
+    const cost = await this.pool.query(
+      `SELECT connector_id::text AS connector_id,
+              hour,
+              currency,
+              basis,
+              COALESCE(SUM(amount), 0) AS amount,
+              SUM(events)::bigint AS events
+         FROM (
+           SELECT u.connector_id,
+                  u.bucket_hour AS hour,
+                  u.cost_currency AS currency,
+                  u.cost_basis AS basis,
+                  u.cost_amount AS amount,
+                  u.events
+             FROM telemetry_usage_rollups_hourly u
+            WHERE ${usageNarrowing.sql}
+              AND ${usageFilters.join('\n              AND ')}
+              AND u.cost_basis IS NOT NULL
+           UNION ALL
+           SELECT e.connector_id,
+                  date_trunc('hour', e.observed_at, 'UTC')                   AS hour,
+                  e.payload->'usage'->'cost'->>'currency'                    AS currency,
+                  COALESCE(e.payload->'usage'->'cost'->>'basis', 'estimated') AS basis,
+                  COALESCE(SUM(${jsonNumber("e.payload->'usage'->'cost'->>'amount'")}), 0) AS amount,
+                  COUNT(*)                                                   AS events
+             ${envelopeRead(narrowing, ...eventFilters, "e.payload->'usage'->'cost'->>'amount' IS NOT NULL")}
+            GROUP BY 1, 2, 3, 4
+         ) c
+        GROUP BY 1, 2, 3, 4
+        ORDER BY 2 ASC, 1 ASC, 4 ASC, 3 ASC
+        LIMIT $${costParams.length}`,
+      costParams,
+    );
+    return this.formatConnectorUsageRollup(options, limit, hours.rows, byModel.rows, byAgent.rows, cost.rows);
+  }
+
+  private formatConnectorUsageRollup(
+    options: { from: Date; to: Date },
+    limit: number,
+    hourRows: Record<string, unknown>[],
+    byModelRows: Record<string, unknown>[],
+    byAgentRows: Record<string, unknown>[],
+    costRows: Record<string, unknown>[],
+  ): Record<string, unknown> {
     return {
       from: options.from.toISOString(),
       to: options.to.toISOString(),
       clock: 'observed_at',
-      truncated: hours.rows.length > limit || cost.rows.length > limit,
-      hours: hours.rows.slice(0, limit).map((row) => {
+      truncated: hourRows.length > limit || costRows.length > limit,
+      hours: hourRows.slice(0, limit).map((row) => {
         const inputTokens = num(row.input_tokens);
         const outputTokens = num(row.output_tokens);
         return {
@@ -1526,7 +3103,7 @@ export class TelemetryProjectionService {
           durationMs: num(row.duration_ms),
         };
       }),
-      byConnectorProductModel: byModel.rows.slice(0, TELEMETRY_ROLLUP_BREAKDOWN_ROWS).map((row) => {
+      byConnectorProductModel: byModelRows.slice(0, TELEMETRY_ROLLUP_BREAKDOWN_ROWS).map((row) => {
         const inputTokens = num(row.input_tokens);
         const outputTokens = num(row.output_tokens);
         return {
@@ -1550,7 +3127,7 @@ export class TelemetryProjectionService {
           durationMs: num(row.duration_ms),
         };
       }),
-      byAgent: byAgent.rows.slice(0, TELEMETRY_ROLLUP_BREAKDOWN_ROWS).map((row) => ({
+      byAgent: byAgentRows.slice(0, TELEMETRY_ROLLUP_BREAKDOWN_ROWS).map((row) => ({
         connectorId: String(row.connector_id),
         agentId: String(row.agent_id),
         sourceProduct: String(row.source_product),
@@ -1558,10 +3135,10 @@ export class TelemetryProjectionService {
         allTokens: num(row.all_tokens),
         durationMs: num(row.duration_ms),
       })),
-      breakdownTruncated: byModel.rows.length > TELEMETRY_ROLLUP_BREAKDOWN_ROWS
-        || byAgent.rows.length > TELEMETRY_ROLLUP_BREAKDOWN_ROWS,
+      breakdownTruncated: byModelRows.length > TELEMETRY_ROLLUP_BREAKDOWN_ROWS
+        || byAgentRows.length > TELEMETRY_ROLLUP_BREAKDOWN_ROWS,
       // The amount stays a STRING, as on Stats: it is money.
-      cost: cost.rows.slice(0, limit).map((row) => ({
+      cost: costRows.slice(0, limit).map((row) => ({
         connectorId: String(row.connector_id),
         hour: iso(row.hour),
         currency: text(row.currency),
@@ -1676,10 +3253,855 @@ export class TelemetryProjectionService {
   }
 
   /** Stats: merged totals/effort/short + merged modelMix/modelMixByHarness + cost + coverage, bounded concurrency. */
+  async rollupState(): Promise<{ mode: TelemetryRollupMode; backfillStatus: TelemetryRollupBackfillStatus | null }> {
+    return resolvePoolRollupState(this.pool);
+  }
+
+  private async withSeriesReadTx<T>(work: (client: Pick<PoolClient, 'query'>) => Promise<T>): Promise<T> {
+    if (typeof (this.pool as unknown as { connect?: unknown }).connect !== 'function') {
+      return work(this.pool);
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN READ ONLY');
+      await client.query("SET LOCAL statement_timeout = '2s'");
+      const result = await work(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Time-bucketed stats series over rollup tables only (E1202 S1).
+   * Never reads raw envelope event tables; fails closed with 503 when rollups
+   * are not ready, 400 on unknown range/by, and 500 on row-bound overflow.
+   */
+  async series(
+    scope: StatsReadScope,
+    options: TelemetrySeriesOptions = {},
+  ): Promise<TelemetryStatsSeries> {
+    const rawRange = options.range ?? '30d';
+    const rawBy = options.by ?? 'harness';
+    if (!isTelemetrySeriesRange(rawRange) || !isTelemetrySeriesBy(rawBy)) {
+      throw new TelemetryInvalidSeriesParameterError(
+        `Invalid series parameter: range=${String(rawRange)}, by=${String(rawBy)}`,
+      );
+    }
+    const range: TelemetrySeriesRange = rawRange;
+    const by: TelemetrySeriesBy = rawBy;
+    // Defence in depth: the route answers 403 STATS_ESTATE_REQUIRED first.
+    if (scope.kind !== 'estate' && TELEMETRY_SERIES_ESTATE_BY.includes(by)) {
+      throw new TelemetryInvalidSeriesParameterError(`by=${by} is an estate read`);
+    }
+    const filters: StatsFilters = options.filters ?? NO_STATS_FILTERS;
+
+    const state = await resolvePoolRollupState(this.pool);
+    if (
+      state.mode !== 'on'
+      || (state.backfillStatus !== 'complete' && state.backfillStatus !== 'not_needed')
+    ) {
+      throw new TelemetryRollupsNotReadyError(state.mode, state.backfillStatus);
+    }
+
+    const cacheEnabled = options.useCache ?? (
+      process.env.NODE_ENV !== 'test'
+      || process.env.RELAYHALL_TELEMETRY_SERIES_CACHE === 'on'
+    );
+    // C3 (design v0.2 section 7.1): the WHOLE audience and a digest of the
+    // resolved filters, never a request value statsAudienceFor did not decide.
+    const cacheKey = `${statsAudienceKey(scope)}|${range}|${by}|${statsFilterDigest(filters)}`;
+    const generation = pollCacheGroupGeneration('telemetry');
+    if (cacheEnabled && !options.now && options.retentionDays === undefined) {
+      const poolMap = seriesResponseCache.get(this.pool);
+      const hit = poolMap?.get(cacheKey);
+      if (hit && hit.expiresAt > Date.now() && hit.generation === generation) {
+        seriesCacheCounters.hit += 1;
+        return hit.value;
+      }
+      seriesCacheCounters.miss += 1;
+    }
+
+    const now = options.now ?? new Date();
+    const retentionDays = options.retentionDays !== undefined
+      ? Math.max(1, Math.min(SERIES_MAX_DAYS, Math.floor(options.retentionDays)))
+      : telemetryEventRetentionDays();
+
+    const result = await this.withSeriesReadTx(async (db) => {
+      const todayDay = seriesUtcDayStart(now);
+      const tomorrowDay = seriesAddUtcDays(todayDay, 1);
+      const cutoffDay = seriesUtcDayStart(new Date(now.getTime() - retentionDays * SERIES_DAY_MS));
+      const guardStart = seriesAddUtcDays(cutoffDay, 1);
+
+      let grain: TelemetrySeriesGrain;
+      let usageSource: 'hourly' | 'daily';
+      let sessionsUnit: TelemetrySeriesSessionUnit;
+      let fromDate: Date;
+      let toDate: Date;
+      let buckets: string[] = [];
+      let bucketSpans: Array<{ bucket: string; startDay: Date; endDay: Date }> = [];
+
+      if (range === '24h') {
+        const lastHour = seriesTruncHourUtc(now);
+        const nominalFrom = new Date(lastHour.getTime() - 23 * SERIES_HOUR_MS);
+        const nominalTo = new Date(lastHour.getTime() + SERIES_HOUR_MS);
+        if (nominalFrom.getTime() >= guardStart.getTime()) {
+          grain = 'hour';
+          usageSource = 'hourly';
+          sessionsUnit = 'active-sessions';
+          fromDate = nominalFrom;
+          toDate = nominalTo;
+          for (let t = fromDate.getTime(); t < toDate.getTime(); t += SERIES_HOUR_MS) {
+            buckets.push(new Date(t).toISOString());
+          }
+        } else {
+          grain = 'day';
+          usageSource = 'daily';
+          sessionsUnit = 'session-days';
+          fromDate = seriesAddUtcDays(todayDay, -1);
+          toDate = tomorrowDay;
+          for (let d = fromDate; d.getTime() < toDate.getTime(); d = seriesAddUtcDays(d, 1)) {
+            const b = seriesFormatUtcDate(d);
+            buckets.push(b);
+            bucketSpans.push({ bucket: b, startDay: d, endDay: seriesAddUtcDays(d, 1) });
+          }
+        }
+      } else if (range === '7d') {
+        const lastBin = seriesBin6hUtc(now);
+        const step6h = 6 * SERIES_HOUR_MS;
+        const nominalFrom = new Date(lastBin.getTime() - 27 * step6h);
+        const nominalTo = new Date(lastBin.getTime() + step6h);
+        if (nominalFrom.getTime() >= guardStart.getTime()) {
+          grain = '6h';
+          usageSource = 'hourly';
+          sessionsUnit = 'active-sessions';
+          fromDate = nominalFrom;
+          toDate = nominalTo;
+          for (let t = fromDate.getTime(); t < toDate.getTime(); t += step6h) {
+            buckets.push(new Date(t).toISOString());
+          }
+        } else {
+          grain = 'day';
+          usageSource = 'daily';
+          sessionsUnit = 'session-days';
+          fromDate = seriesAddUtcDays(todayDay, -6);
+          toDate = tomorrowDay;
+          for (let d = fromDate; d.getTime() < toDate.getTime(); d = seriesAddUtcDays(d, 1)) {
+            const b = seriesFormatUtcDate(d);
+            buckets.push(b);
+            bucketSpans.push({ bucket: b, startDay: d, endDay: seriesAddUtcDays(d, 1) });
+          }
+        }
+      } else if (range === '30d' || range === '90d') {
+        const days = range === '30d' ? 30 : 90;
+        grain = 'day';
+        usageSource = 'daily';
+        fromDate = seriesAddUtcDays(todayDay, -(days - 1));
+        toDate = tomorrowDay;
+        sessionsUnit = fromDate.getTime() >= guardStart.getTime() ? 'active-sessions' : 'session-days';
+        for (let d = fromDate; d.getTime() < toDate.getTime(); d = seriesAddUtcDays(d, 1)) {
+          const b = seriesFormatUtcDate(d);
+          buckets.push(b);
+          bucketSpans.push({ bucket: b, startDay: d, endDay: seriesAddUtcDays(d, 1) });
+        }
+      } else if (range === '365d') {
+        grain = 'week';
+        usageSource = 'daily';
+        sessionsUnit = 'session-days';
+        const thisMonday = seriesMondayUtc(now);
+        fromDate = seriesAddUtcDays(thisMonday, -52 * 7);
+        toDate = seriesAddUtcDays(thisMonday, 7);
+        for (let d = fromDate; d.getTime() < toDate.getTime(); d = seriesAddUtcDays(d, 7)) {
+          const b = seriesFormatUtcDate(d);
+          buckets.push(b);
+          bucketSpans.push({ bucket: b, startDay: d, endDay: seriesAddUtcDays(d, 7) });
+        }
+      } else {
+        grain = 'month';
+        usageSource = 'daily';
+        sessionsUnit = 'session-days';
+        const minBoundDay = seriesAddUtcDays(todayDay, -SERIES_MAX_DAYS);
+        const minNarrowDaily = renderStatsSliceSql(scope, filters, rollupColumns(''), 1);
+        const minNarrowDays = renderStatsSliceSql(scope, filters, rollupColumns('', 'none'), 1);
+        const firstDayRes = await db.query(
+          `SELECT MIN(d)::text AS first_day
+             FROM (
+               SELECT MIN(usage_day) AS d FROM telemetry_usage_rollups_daily WHERE ${minNarrowDaily.sql}
+               UNION ALL
+               SELECT MIN(usage_day) AS d FROM telemetry_session_days WHERE ${minNarrowDays.sql}
+             ) x`,
+          minNarrowDaily.params,
+        );
+        const firstText = seriesDateText(firstDayRes.rows?.[0]?.first_day);
+        const firstDay = firstText ? seriesParseUtcDate(firstText) : todayDay;
+        fromDate = firstDay.getTime() > minBoundDay.getTime() ? firstDay : minBoundDay;
+        toDate = tomorrowDay;
+        const grid = buildMonthSpanGrid(fromDate, todayDay);
+        buckets = grid.buckets;
+        bucketSpans = grid.spans;
+      }
+
+      // Sessions are not split by model: neither by a model dimension nor
+      // under a model filter (session-days record no model).
+      if (by === 'provider' || by === 'model' || filters.model !== null) {
+        sessionsUnit = null;
+      }
+
+      const rowBound = buckets.length * 10;
+      const costRowBound = buckets.length * 9;
+      const lastBucket = buckets[buckets.length - 1] ?? '';
+
+      // 1. Usage query (hourly or daily)
+      let usageRows: Record<string, unknown>[];
+      if (usageSource === 'hourly') {
+        const uNarrowing = renderStatsSliceSql(scope, filters, rollupColumns('u'), 4);
+        const uBucketSql = grain === '6h'
+          ? "date_bin('6 hours', u.bucket_hour, TIMESTAMPTZ '2000-01-03 00:00Z')"
+          : "date_bin('1 hour', u.bucket_hour, TIMESTAMPTZ '2000-01-03 00:00Z')";
+        const usageRes = await db.query(
+          `WITH src AS (
+             SELECT ${uBucketSql} AS bucket_val,
+                    ${seriesDimSql(by, 'u')} AS series,
+                    u.events,
+                    u.errors,
+                    u.input_tokens,
+                    u.output_tokens,
+                    u.all_tokens,
+                    u.all_tokens_unknown_convention
+               FROM telemetry_usage_rollups_hourly u
+              WHERE ${uNarrowing.sql}
+                AND u.bucket_hour >= $1
+                AND u.bucket_hour < $2
+           ),
+           top AS (
+             SELECT series
+               FROM src
+              WHERE series IS NOT NULL
+              GROUP BY series
+              ORDER BY SUM(events) DESC, series ASC
+              LIMIT 8
+           )
+           SELECT s.bucket_val,
+                  CASE WHEN s.series IS NOT NULL AND t.series IS NULL THEN NULL ELSE s.series END AS series,
+                  (s.series IS NOT NULL AND t.series IS NULL) AS folded,
+                  SUM(s.events)::bigint AS events,
+                  SUM(s.errors)::bigint AS errors,
+                  COALESCE(SUM(s.input_tokens), 0)::numeric AS input_tokens,
+                  COALESCE(SUM(s.output_tokens), 0)::numeric AS output_tokens,
+                  COALESCE(SUM(s.all_tokens), 0)::numeric AS all_tokens,
+                  COALESCE(SUM(s.all_tokens_unknown_convention), 0)::numeric AS all_tokens_unknown_convention
+             FROM src s
+             LEFT JOIN top t ON t.series = s.series
+            GROUP BY 1, 2, 3
+            ORDER BY 1 ASC, 3 ASC, 2 ASC NULLS FIRST
+            LIMIT $3`,
+          [fromDate, toDate, rowBound + 1, ...uNarrowing.params],
+        );
+        usageRows = usageRes.rows;
+      } else {
+        const dNarrowing = renderStatsSliceSql(scope, filters, rollupColumns('d'), 4);
+        const dBucketSql = grain === 'week'
+          ? "date_trunc('week', d.usage_day::timestamp)::date"
+          : grain === 'month'
+            ? "date_trunc('month', d.usage_day::timestamp)::date"
+            : 'd.usage_day';
+        const fromDayStr = seriesFormatUtcDate(fromDate);
+        const toDayStr = seriesFormatUtcDate(toDate);
+        const usageRes = await db.query(
+          `WITH src AS (
+             SELECT ${dBucketSql} AS bucket_val,
+                    ${seriesDimSql(by, 'd')} AS series,
+                    d.events,
+                    d.errors,
+                    d.input_tokens,
+                    d.output_tokens,
+                    d.all_tokens,
+                    d.all_tokens_unknown_convention
+               FROM telemetry_usage_rollups_daily d
+              WHERE ${dNarrowing.sql}
+                AND d.usage_day >= $1::date
+                AND d.usage_day < $2::date
+           ),
+           top AS (
+             SELECT series
+               FROM src
+              WHERE series IS NOT NULL
+              GROUP BY series
+              ORDER BY SUM(events) DESC, series ASC
+              LIMIT 8
+           )
+           SELECT to_char(s.bucket_val, 'YYYY-MM-DD') AS bucket_val,
+                  CASE WHEN s.series IS NOT NULL AND t.series IS NULL THEN NULL ELSE s.series END AS series,
+                  (s.series IS NOT NULL AND t.series IS NULL) AS folded,
+                  SUM(s.events)::bigint AS events,
+                  SUM(s.errors)::bigint AS errors,
+                  COALESCE(SUM(s.input_tokens), 0)::numeric AS input_tokens,
+                  COALESCE(SUM(s.output_tokens), 0)::numeric AS output_tokens,
+                  COALESCE(SUM(s.all_tokens), 0)::numeric AS all_tokens,
+                  COALESCE(SUM(s.all_tokens_unknown_convention), 0)::numeric AS all_tokens_unknown_convention
+             FROM src s
+             LEFT JOIN top t ON t.series = s.series
+            GROUP BY 1, 2, 3
+            ORDER BY 1 ASC, 3 ASC, 2 ASC NULLS FIRST
+            LIMIT $3`,
+          [fromDayStr, toDayStr, rowBound + 1, ...dNarrowing.params],
+        );
+        usageRows = usageRes.rows;
+      }
+
+      if (usageRows.length > rowBound) {
+        throw new TelemetrySeriesRowBoundExceededError(range, by, rowBound);
+      }
+
+      // 2. Cost query (top 9 currency x basis pairs by events)
+      let costRows: Record<string, unknown>[];
+      if (usageSource === 'hourly') {
+        const uNarrowing = renderStatsSliceSql(scope, filters, rollupColumns('u'), 4);
+        const uBucketSql = grain === '6h'
+          ? "date_bin('6 hours', u.bucket_hour, TIMESTAMPTZ '2000-01-03 00:00Z')"
+          : "date_bin('1 hour', u.bucket_hour, TIMESTAMPTZ '2000-01-03 00:00Z')";
+        const costRes = await db.query(
+          `WITH src AS (
+             SELECT ${uBucketSql} AS bucket_val,
+                    u.cost_currency AS currency,
+                    u.cost_basis AS basis,
+                    u.cost_amount AS amount,
+                    u.events
+               FROM telemetry_usage_rollups_hourly u
+              WHERE ${uNarrowing.sql}
+                AND u.bucket_hour >= $1
+                AND u.bucket_hour < $2
+                AND u.cost_basis IS NOT NULL
+           ),
+           pairs AS (
+             SELECT currency, basis, SUM(events) AS total_events
+               FROM src
+              GROUP BY 1, 2
+           ),
+           ranked AS (
+             SELECT currency, basis,
+                    ROW_NUMBER() OVER (ORDER BY total_events DESC, currency ASC NULLS LAST, basis ASC) AS rn,
+                    COUNT(*) OVER () AS total_pairs
+               FROM pairs
+           ),
+           kept AS (
+             SELECT currency, basis, GREATEST(total_pairs - 9, 0)::int AS omitted
+               FROM ranked
+              WHERE rn <= 9
+           )
+           SELECT s.bucket_val,
+                  s.currency,
+                  s.basis,
+                  MAX(k.omitted)::int AS omitted,
+                  COALESCE(SUM(s.amount), 0)::numeric AS amount,
+                  SUM(s.events)::bigint AS events
+             FROM src s
+             JOIN kept k ON k.currency IS NOT DISTINCT FROM s.currency AND k.basis = s.basis
+            GROUP BY 1, 2, 3
+            ORDER BY 1 ASC, 2 ASC NULLS LAST, 3 ASC
+            LIMIT $3`,
+          [fromDate, toDate, costRowBound + 1, ...uNarrowing.params],
+        );
+        costRows = costRes.rows;
+      } else {
+        const dNarrowing = renderStatsSliceSql(scope, filters, rollupColumns('d'), 4);
+        const dBucketSql = grain === 'week'
+          ? "date_trunc('week', d.usage_day::timestamp)::date"
+          : grain === 'month'
+            ? "date_trunc('month', d.usage_day::timestamp)::date"
+            : 'd.usage_day';
+        const fromDayStr = seriesFormatUtcDate(fromDate);
+        const toDayStr = seriesFormatUtcDate(toDate);
+        const costRes = await db.query(
+          `WITH src AS (
+             SELECT ${dBucketSql} AS bucket_val,
+                    d.cost_currency AS currency,
+                    d.cost_basis AS basis,
+                    d.cost_amount AS amount,
+                    d.events
+               FROM telemetry_usage_rollups_daily d
+              WHERE ${dNarrowing.sql}
+                AND d.usage_day >= $1::date
+                AND d.usage_day < $2::date
+                AND d.cost_basis IS NOT NULL
+           ),
+           pairs AS (
+             SELECT currency, basis, SUM(events) AS total_events
+               FROM src
+              GROUP BY 1, 2
+           ),
+           ranked AS (
+             SELECT currency, basis,
+                    ROW_NUMBER() OVER (ORDER BY total_events DESC, currency ASC NULLS LAST, basis ASC) AS rn,
+                    COUNT(*) OVER () AS total_pairs
+               FROM pairs
+           ),
+           kept AS (
+             SELECT currency, basis, GREATEST(total_pairs - 9, 0)::int AS omitted
+               FROM ranked
+              WHERE rn <= 9
+           )
+           SELECT to_char(s.bucket_val, 'YYYY-MM-DD') AS bucket_val,
+                  s.currency,
+                  s.basis,
+                  MAX(k.omitted)::int AS omitted,
+                  COALESCE(SUM(s.amount), 0)::numeric AS amount,
+                  SUM(s.events)::bigint AS events
+             FROM src s
+             JOIN kept k ON k.currency IS NOT DISTINCT FROM s.currency AND k.basis = s.basis
+            GROUP BY 1, 2, 3
+            ORDER BY 1 ASC, 2 ASC NULLS LAST, 3 ASC
+            LIMIT $3`,
+          [fromDayStr, toDayStr, costRowBound + 1, ...dNarrowing.params],
+        );
+        costRows = costRes.rows;
+      }
+
+      if (costRows.length > costRowBound) {
+        throw new TelemetrySeriesRowBoundExceededError(range, by, costRowBound);
+      }
+
+      // 3. Sessions query
+      const stateRowRes = await db.query(
+        'SELECT recorded_from::text AS recorded_from FROM telemetry_session_days_state WHERE id = 1 LIMIT 1',
+      );
+      const recordedFrom = seriesDateText(stateRowRes.rows?.[0]?.recorded_from);
+
+      let sessionsDefinition = 'Not split by model';
+      let sessionRows: Record<string, unknown>[] = [];
+      const nullBuckets = new Set<string>();
+
+      if (sessionsUnit === 'active-sessions') {
+        sessionsDefinition = 'Distinct sessions with at least one event in the bucket';
+        const bNarrowing = renderStatsSliceSql(scope, filters, rollupColumns('b', 'models'), 4);
+        const sDimExpr = by === 'connector' || by === 'account' || by === 'group'
+          ? seriesDimSql(by, 'b') : 'b.source_product';
+        const sBucketExpr = grain === '6h'
+          ? "date_bin('6 hours', b.bucket_hour, TIMESTAMPTZ '2000-01-03 00:00Z')"
+          : grain === 'hour'
+            ? "date_bin('1 hour', b.bucket_hour, TIMESTAMPTZ '2000-01-03 00:00Z')"
+            : "to_char((b.bucket_hour AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD')";
+        const sessRes = await db.query(
+          `WITH src AS (
+             SELECT ${sBucketExpr} AS bucket_val,
+                    ${sDimExpr} AS series,
+                    b.connector_id,
+                    b.source_product,
+                    b.session_ref
+               FROM telemetry_session_account_hourly_buckets b
+              WHERE ${bNarrowing.sql}
+                AND b.bucket_hour >= $1
+                AND b.bucket_hour < $2
+           ),
+           top AS (
+             SELECT series
+               FROM src
+              GROUP BY series
+              ORDER BY COUNT(DISTINCT (connector_id, source_product, session_ref)) DESC, series ASC
+              LIMIT 8
+           )
+           SELECT s.bucket_val,
+                  CASE WHEN t.series IS NULL THEN NULL ELSE s.series END AS series,
+                  (t.series IS NULL) AS folded,
+                  COUNT(DISTINCT (s.connector_id, s.source_product, s.session_ref))::bigint AS sessions
+             FROM src s
+             LEFT JOIN top t ON t.series = s.series
+            GROUP BY 1, 2, 3
+            ORDER BY 1 ASC, 3 ASC, 2 ASC NULLS FIRST
+            LIMIT $3`,
+          [fromDate, toDate, rowBound + 1, ...bNarrowing.params],
+        );
+        if (sessRes.rows.length > rowBound) {
+          throw new TelemetrySeriesRowBoundExceededError(range, by, rowBound);
+        }
+        sessionRows = sessRes.rows;
+      } else if (sessionsUnit === 'session-days') {
+        sessionsDefinition = 'One session-day = one session (connector, harness, session reference) with at least one event on that UTC day, counted under its owning Account';
+        const fromDayStr = seriesFormatUtcDate(fromDate);
+        const toDayStr = seriesFormatUtcDate(toDate);
+        const gapsRes = await db.query(
+          `SELECT to_char(usage_day, 'YYYY-MM-DD') AS d
+             FROM telemetry_session_day_gaps
+            WHERE usage_day >= $1::date
+              AND usage_day < $2::date`,
+          [fromDayStr, toDayStr],
+        );
+        const gapDates = gapsRes.rows
+          .map((r) => seriesDateText(r.d))
+          .filter((d): d is string => d !== null)
+          .map((d) => seriesParseUtcDate(d).getTime());
+
+        const recordedFromMs = recordedFrom ? seriesParseUtcDate(recordedFrom).getTime() : null;
+        for (const span of bucketSpans) {
+          if (recordedFromMs === null || span.startDay.getTime() < recordedFromMs) {
+            nullBuckets.add(span.bucket);
+            continue;
+          }
+          if (gapDates.some((gMs) => gMs >= span.startDay.getTime() && gMs < span.endDay.getTime())) {
+            nullBuckets.add(span.bucket);
+          }
+        }
+
+        if (recordedFrom !== null) {
+          const dNarrowing = renderStatsSliceSql(scope, filters, rollupColumns('', 'none'), 5);
+          const bNarrowing = renderStatsSliceSql(scope, filters, rollupColumns('b', 'models'), 5);
+          const sDimExpr = by === 'connector' || by === 'account' || by === 'group'
+            ? seriesDimSql(by, '') : 'source_product';
+          const dayBucketSql = grain === 'week'
+            ? "date_trunc('week', usage_day::timestamp)::date"
+            : grain === 'month'
+              ? "date_trunc('month', usage_day::timestamp)::date"
+              : 'usage_day';
+          const sessRes = await db.query(
+            `WITH frozen AS (
+               SELECT usage_day, account_id, connector_id, source_product, sessions
+                 FROM telemetry_session_days
+                WHERE ${dNarrowing.sql}
+                  AND usage_day >= $1::date
+                  AND usage_day < $2::date
+             ),
+             live AS (
+               SELECT (b.bucket_hour AT TIME ZONE 'UTC')::date AS usage_day,
+                      b.account_id,
+                      b.connector_id,
+                      b.source_product,
+                      COUNT(DISTINCT b.session_ref)::bigint AS sessions
+                 FROM telemetry_session_account_hourly_buckets b
+                WHERE ${bNarrowing.sql}
+                  AND b.bucket_hour >= ($1::date::timestamp AT TIME ZONE 'UTC')
+                  AND b.bucket_hour < ($2::date::timestamp AT TIME ZONE 'UTC')
+                GROUP BY 1, 2, 3, 4
+             ),
+             per_day AS (
+               SELECT COALESCE(f.usage_day, l.usage_day) AS usage_day,
+                      COALESCE(f.account_id, l.account_id) AS account_id,
+                      COALESCE(f.connector_id, l.connector_id) AS connector_id,
+                      COALESCE(f.source_product, l.source_product) AS source_product,
+                      GREATEST(COALESCE(f.sessions, 0), COALESCE(l.sessions, 0))::bigint AS sessions
+                 FROM frozen f
+                 FULL OUTER JOIN live l
+                   ON l.usage_day = f.usage_day
+                  AND l.account_id = f.account_id
+                  AND l.connector_id = f.connector_id
+                  AND l.source_product = f.source_product
+                WHERE COALESCE(f.usage_day, l.usage_day) >= $3::date
+                  AND NOT EXISTS (
+                    SELECT 1 FROM telemetry_session_day_gaps g
+                     WHERE g.usage_day = COALESCE(f.usage_day, l.usage_day)
+                  )
+             ),
+             bucketed AS (
+               SELECT ${dayBucketSql} AS bucket_val,
+                      ${sDimExpr} AS series,
+                      SUM(sessions)::bigint AS sessions
+                 FROM per_day
+                GROUP BY 1, 2
+             ),
+             top AS (
+               SELECT series
+                 FROM bucketed
+                GROUP BY series
+                ORDER BY SUM(sessions) DESC, series ASC
+                LIMIT 8
+             )
+             SELECT to_char(b.bucket_val, 'YYYY-MM-DD') AS bucket_val,
+                    CASE WHEN t.series IS NULL THEN NULL ELSE b.series END AS series,
+                    (t.series IS NULL) AS folded,
+                    SUM(b.sessions)::bigint AS sessions
+               FROM bucketed b
+               LEFT JOIN top t ON t.series = b.series
+              GROUP BY 1, 2, 3
+              ORDER BY 1 ASC, 3 ASC, 2 ASC NULLS FIRST
+              LIMIT $4`,
+            [fromDayStr, toDayStr, recordedFrom, rowBound + 1, ...dNarrowing.params],
+          );
+          if (sessRes.rows.length > rowBound) {
+            throw new TelemetrySeriesRowBoundExceededError(range, by, rowBound);
+          }
+          sessionRows = sessRes.rows;
+        }
+      }
+
+      // Resolve connector, Account and Group labels ONLY for ids present in authorized result rows.
+      const connectorLabels = new Map<string, string>();
+      const labelledBy = by === 'connector' || by === 'account' || by === 'group';
+      if (labelledBy) {
+        const ids = new Set<string>();
+        for (const r of usageRows) {
+          if (!r.folded && typeof r.series === 'string' && SERIES_UUID_RE.test(r.series)) {
+            ids.add(r.series);
+          }
+        }
+        for (const r of sessionRows) {
+          if (!r.folded && typeof r.series === 'string' && SERIES_UUID_RE.test(r.series)) {
+            ids.add(r.series);
+          }
+        }
+        if (ids.size > 0) {
+          const pRes = await db.query(
+            by === 'group'
+              ? 'SELECT id::text AS id, NULL::text AS handle, name AS display_name FROM groups WHERE id = ANY($1::uuid[])'
+              : 'SELECT id::text AS id, handle, display_name FROM principals WHERE id = ANY($1::uuid[])',
+            [[...ids]],
+          );
+          for (const row of pRes.rows) {
+            const id = text(row.id);
+            if (!id) continue;
+            connectorLabels.set(id, text(row.display_name) ?? text(row.handle) ?? id);
+          }
+        }
+      }
+
+      const toBucketKey = (raw: unknown): string => {
+        if (grain === 'hour' || grain === '6h') {
+          return raw instanceof Date ? raw.toISOString() : new Date(String(raw)).toISOString();
+        }
+        return seriesDateText(raw) ?? String(raw);
+      };
+
+      const labelFor = (key: string | null, unstated: boolean, folded: boolean): string => {
+        if (folded) return 'other';
+        if (unstated || key === null) return by === 'group' ? 'No home group' : 'unstated';
+        if (labelledBy) return connectorLabels.get(key) ?? key;
+        return key;
+      };
+
+      // Assemble usage series[]
+      type SeriesAccum = {
+        key: string | null;
+        label: string;
+        unstated: boolean;
+        folded: boolean;
+        totalEvents: number;
+        byBucket: Map<string, Omit<TelemetrySeriesPoint, 'bucket' | 'partial'>>;
+      };
+      const usageMap = new Map<string, SeriesAccum>();
+      for (const r of usageRows) {
+        const folded = r.folded === true;
+        const rawKey = text(r.series);
+        const unstated = !folded && rawKey === null;
+        const mapId = folded ? '__folded__' : unstated ? '__unstated__' : `s:${rawKey}`;
+        let acc = usageMap.get(mapId);
+        if (!acc) {
+          acc = {
+            key: folded ? 'other' : unstated ? null : rawKey,
+            label: labelFor(rawKey, unstated, folded),
+            unstated,
+            folded,
+            totalEvents: 0,
+            byBucket: new Map(),
+          };
+          usageMap.set(mapId, acc);
+        }
+        const bucket = toBucketKey(r.bucket_val);
+        const events = num(r.events);
+        acc.totalEvents += events;
+        acc.byBucket.set(bucket, {
+          events,
+          errors: num(r.errors),
+          inputTokens: num(r.input_tokens),
+          outputTokens: num(r.output_tokens),
+          allTokens: num(r.all_tokens),
+          allTokensUnknownConvention: num(r.all_tokens_unknown_convention),
+        });
+      }
+
+      const sortedUsage = [...usageMap.values()].sort((a, b) => {
+        if (a.folded !== b.folded) return a.folded ? 1 : -1;
+        if (a.unstated !== b.unstated) return a.unstated ? 1 : -1;
+        if (b.totalEvents !== a.totalEvents) return b.totalEvents - a.totalEvents;
+        return (a.key ?? '').localeCompare(b.key ?? '');
+      });
+
+      const series: TelemetrySeriesLine[] = sortedUsage.map((acc) => ({
+        key: acc.key,
+        label: acc.label,
+        unstated: acc.unstated,
+        folded: acc.folded,
+        points: buckets.map((bucket) => {
+          const vals = acc.byBucket.get(bucket);
+          return {
+            bucket,
+            partial: bucket === lastBucket,
+            events: vals?.events ?? 0,
+            errors: vals?.errors ?? 0,
+            inputTokens: vals?.inputTokens ?? 0,
+            outputTokens: vals?.outputTokens ?? 0,
+            allTokens: vals?.allTokens ?? 0,
+            allTokensUnknownConvention: vals?.allTokensUnknownConvention ?? 0,
+          };
+        }),
+      }));
+
+      // Assemble sessions.series[]
+      type SessionAccum = {
+        key: string | null;
+        label: string;
+        folded: boolean;
+        totalSessions: number;
+        byBucket: Map<string, number>;
+      };
+      const sessionMap = new Map<string, SessionAccum>();
+      for (const r of sessionRows) {
+        const folded = r.folded === true;
+        const rawKey = text(r.series);
+        const mapId = folded ? '__folded__' : `s:${rawKey ?? ''}`;
+        let acc = sessionMap.get(mapId);
+        if (!acc) {
+          acc = {
+            key: folded ? 'other' : rawKey,
+            label: labelFor(rawKey, false, folded),
+            folded,
+            totalSessions: 0,
+            byBucket: new Map(),
+          };
+          sessionMap.set(mapId, acc);
+        }
+        const bucket = toBucketKey(r.bucket_val);
+        const sessionsVal = num(r.sessions);
+        acc.totalSessions += sessionsVal;
+        acc.byBucket.set(bucket, sessionsVal);
+      }
+
+      const sortedSessions = [...sessionMap.values()].sort((a, b) => {
+        if (a.folded !== b.folded) return a.folded ? 1 : -1;
+        if (b.totalSessions !== a.totalSessions) return b.totalSessions - a.totalSessions;
+        return (a.key ?? '').localeCompare(b.key ?? '');
+      });
+
+      const sessionSeries: TelemetrySeriesSessionLine[] = sortedSessions.map((acc) => ({
+        key: acc.key,
+        label: acc.label,
+        folded: acc.folded,
+        points: buckets.map((bucket) => ({
+          bucket,
+          value: nullBuckets.has(bucket) ? null : (acc.byBucket.get(bucket) ?? 0),
+        })),
+      }));
+
+      // Assemble cost[]
+      type CostAccum = {
+        currency: string | null;
+        basis: string;
+        totalEvents: number;
+        byBucket: Map<string, { amount: string; events: number }>;
+      };
+      const costMap = new Map<string, CostAccum>();
+      let costSeriesOmitted = 0;
+      for (const r of costRows) {
+        costSeriesOmitted = Math.max(costSeriesOmitted, num(r.omitted));
+        const currency = text(r.currency);
+        const basis = text(r.basis) ?? 'estimated';
+        const mapId = `${currency ?? ''}|${basis}`;
+        let acc = costMap.get(mapId);
+        if (!acc) {
+          acc = { currency, basis, totalEvents: 0, byBucket: new Map() };
+          costMap.set(mapId, acc);
+        }
+        const bucket = toBucketKey(r.bucket_val);
+        const events = num(r.events);
+        acc.totalEvents += events;
+        acc.byBucket.set(bucket, {
+          amount: String(r.amount ?? '0'),
+          events,
+        });
+      }
+
+      const cost: TelemetrySeriesCostLine[] = [...costMap.values()]
+        .sort((a, b) => {
+          if (b.totalEvents !== a.totalEvents) return b.totalEvents - a.totalEvents;
+          return `${a.currency ?? ''}:${a.basis}`.localeCompare(`${b.currency ?? ''}:${b.basis}`);
+        })
+        .map((acc) => ({
+          currency: acc.currency,
+          basis: acc.basis,
+          points: buckets.map((bucket) => {
+            const p = acc.byBucket.get(bucket);
+            return {
+              bucket,
+              partial: bucket === lastBucket,
+              amount: p?.amount ?? '0',
+              events: p?.events ?? 0,
+            };
+          }),
+        }));
+
+      const fromIso = grain === 'hour' || grain === '6h'
+        ? fromDate.toISOString()
+        : seriesFormatUtcDate(fromDate);
+      const toIso = grain === 'hour' || grain === '6h'
+        ? toDate.toISOString()
+        : seriesFormatUtcDate(toDate);
+
+      return {
+        range,
+        by,
+        grain,
+        from: fromIso,
+        to: toIso,
+        buckets,
+        series,
+        sessions: {
+          unit: sessionsUnit,
+          definition: sessionsDefinition,
+          recordedFrom,
+          series: sessionSeries,
+        },
+        cost,
+        costSeriesOmitted,
+      };
+    });
+
+    if (cacheEnabled && !options.now && options.retentionDays === undefined) {
+      storeSeriesCache(this.pool, cacheKey, {
+        value: result,
+        expiresAt: Date.now() + telemetrySeriesCacheTtlMs(range),
+        generation,
+      });
+    }
+    return result;
+  }
+
+  /**
+   * The Stats figures. Totals, mixes and cost are read under `scope` (the
+   * aggregate StatsReadScope, which may be the estate) and the filters;
+   * `coverage[]` is a PRESENCE projection and is read under `ownScope`, the
+   * caller's own TelemetryReadScope, so owner ruling 623632b0 holds for it
+   * (design v0.2 section 2.2): administrators see their own coverage only.
+   */
   async stats(
-    scope: TelemetryReadScope,
-    options: TelemetryProjectionOptions = {},
+    scope: StatsReadScope,
+    ownScope: TelemetryReadScope,
+    options: TelemetryStatsOptions = {},
   ): Promise<TelemetryStats> {
+    const mode = await resolvePoolRollupMode(this.pool);
+    if (mode === 'on') return this.statsRollup(scope, ownScope, options);
+    if (mode === 'shadow') {
+      const [legacy, rolled] = await Promise.all([
+        this.statsLegacy(scope, ownScope, options),
+        this.statsRollup(scope, ownScope, options).catch((err) => {
+          logCaughtFailure('[TelemetryProjectionService] shadow stats failed:', err);
+          return null;
+        }),
+      ]);
+      if (rolled && JSON.stringify(legacy) !== JSON.stringify(rolled)) {
+        console.warn('[TelemetryProjectionService] shadow stats parity mismatch');
+      }
+      return legacy;
+    }
+    return this.statsLegacy(scope, ownScope, options);
+  }
+
+  private async statsLegacy(
+    scope: StatsReadScope,
+    ownScope: TelemetryReadScope,
+    options: TelemetryStatsOptions = {},
+  ): Promise<TelemetryStats> {
+    const filters: StatsFilters = options.filters ?? NO_STATS_FILTERS;
     const now = options.now ?? new Date();
     const windowDays = clampBound(
       options.windowDays, TELEMETRY_PROJECTION_DEFAULT_WINDOW_DAYS, TELEMETRY_PROJECTION_MAX_WINDOW_DAYS);
@@ -1687,12 +4109,11 @@ export class TelemetryProjectionService {
     const windowStart = new Date(now.getTime() - windowDays * 86_400_000);
 
     const params: unknown[] = [windowStart];
-    const narrowing = renderTelemetryScopeSql(scope, 'e.account_id', params.length + 1);
+    const narrowing = renderStatsSliceSql(scope, filters, ENVELOPE_COLUMNS, params.length + 1);
     params.push(...narrowing.params);
     const mixParams = [...params, limit];
     const costParams = [...params, limit];
 
-    // Query 1: Merged `totals` + `shortSplit` + `effortMix` in ONE scan of `session_events`.
     const summaryQuery = () => this.pool.query(
       `WITH ${classifiedSessionsSql(narrowing, [], { requireSessionRef: false, includeStatsMetrics: true })},
        totals_row AS (
@@ -1757,7 +4178,6 @@ export class TelemetryProjectionService {
       params,
     );
 
-    // Query 2: Merged `modelMix` + `modelMixByHarness` in ONE scan of `session_events`.
     const modelMixQuery = () => this.pool.query(
       `WITH by_harness_model AS (
          SELECT e.source_product                                           AS source_product,
@@ -1820,7 +4240,8 @@ export class TelemetryProjectionService {
       costParams,
     );
 
-    const coverageQuery = () => this.presence(scope, { windowDays, limit, now });
+    // 623632b0: coverage is presence, read under the caller's OWN scope.
+    const coverageQuery = () => this.presenceLegacy(ownScope, { windowDays, limit, now });
 
     const [summaryResult, modelMixResult, cost, coverage] = await runBoundedConcurrency<unknown>(
       [summaryQuery, modelMixQuery, costQuery, coverageQuery],
@@ -1836,9 +4257,249 @@ export class TelemetryProjectionService {
     const effortRows = summaryResult.rows
       .filter((r) => r.row_kind === 'effort')
       .map((r) => ({ effort: r.effort, sessions: r.effort_sessions }));
-    const inputTokens = num(row.input_tokens);
-    const outputTokens = num(row.output_tokens);
+    const overallMixRowsRaw = modelMixResult.rows
+      .filter((mix) => mix.mix_kind === 'overall' || mix.mix_kind === undefined);
+    const harnessMixRowsRaw = modelMixResult.rows
+      .filter((mix) => mix.mix_kind === 'harness');
+    return this.buildStatsResult(
+      windowDays, windowStart, row, row, effortRows, overallMixRowsRaw, harnessMixRowsRaw, cost.rows, coverage,
+    );
+  }
 
+  private async statsRollup(
+    scope: StatsReadScope,
+    ownScope: TelemetryReadScope,
+    options: TelemetryStatsOptions = {},
+  ): Promise<TelemetryStats> {
+    const filters: StatsFilters = options.filters ?? NO_STATS_FILTERS;
+    const now = options.now ?? new Date();
+    const windowDays = clampBound(
+      options.windowDays, TELEMETRY_PROJECTION_DEFAULT_WINDOW_DAYS, TELEMETRY_PROJECTION_MAX_WINDOW_DAYS);
+    const limit = clampBound(options.limit, TELEMETRY_PROJECTION_DEFAULT_ROWS, TELEMETRY_PROJECTION_MAX_ROWS);
+    const windowStart = new Date(now.getTime() - windowDays * 86_400_000);
+    const ceilHour = ceilUtcHour(windowStart);
+
+    const params: unknown[] = [windowStart, ceilHour];
+    const scopeParam = params.length + 1;
+    // One parameter list for the three aliases (renderStatsSliceSql's contract).
+    const narrowing = renderStatsSliceSql(scope, filters, ENVELOPE_COLUMNS, scopeParam);
+    const usageNarrowing = renderStatsSliceSql(scope, filters, rollupColumns('u'), scopeParam);
+    const bucketNarrowing = renderStatsSliceSql(scope, filters, rollupColumns('b', 'models'), scopeParam);
+    params.push(...narrowing.params);
+    const mixParams = [...params, limit];
+    const costParams = [...params, limit];
+
+    const sessionSummaryQuery = () => this.pool.query(
+      `WITH ${rollupClassifiedSessionsSql(narrowing, bucketNarrowing, [], [], { includeListDetails: false, includeEfforts: true })},
+       totals_row AS (
+         SELECT COUNT(*)                                                            AS sessions,
+                COUNT(*) FILTER (WHERE c.is_short)                                  AS short_sessions,
+                COALESCE(SUM(c.event_count) FILTER (WHERE c.is_short), 0)           AS short_events
+           FROM classified c
+       ),
+       efforts_mix AS (
+         SELECT x.effort, COUNT(*) AS sessions
+           FROM classified s
+          CROSS JOIN LATERAL (
+            SELECT v.effort
+              FROM (VALUES ${EFFORT_BITS.map(({ effort, bit }) => `('${effort}', ${bit})`).join(', ')}) AS v(effort, bit)
+             WHERE (s.effort_mask & v.bit) <> 0
+            UNION ALL
+            SELECT NULL::text
+             WHERE s.effort_mask = 0
+          ) AS x(effort)
+          GROUP BY x.effort
+          LIMIT ${TELEMETRY_REASONING_EFFORTS.length + 1}
+       )
+       SELECT 'totals'::text AS row_kind,
+              t.sessions::bigint,
+              t.short_sessions::bigint,
+              t.short_events::numeric,
+              NULL::text AS effort,
+              NULL::bigint AS effort_sessions
+         FROM totals_row t
+       UNION ALL
+       SELECT 'effort'::text AS row_kind,
+              NULL::bigint, NULL::bigint, NULL::numeric,
+              em.effort::text,
+              em.sessions::bigint
+         FROM efforts_mix em`,
+      params,
+    );
+
+    const usageAndMixQuery = () => this.pool.query(
+      `WITH usage_slice AS (
+         SELECT u.connector_id,
+                u.source_product,
+                u.model_provider,
+                u.model_resolved,
+                u.events,
+                u.errors,
+                u.requests,
+                u.input_tokens,
+                u.output_tokens,
+                u.cached_read_tokens,
+                u.reasoning_tokens,
+                u.tool_tokens,
+                u.all_tokens,
+                u.all_tokens_unknown_convention
+           FROM telemetry_usage_rollups_hourly u
+          WHERE u.bucket_hour >= $2
+            AND ${usageNarrowing.sql}
+         UNION ALL
+         SELECT e.connector_id,
+                e.source_product,
+                e.payload->'model'->>'provider'                                AS model_provider,
+                e.payload->'model'->>'resolved'                                AS model_resolved,
+                1::bigint                                                      AS events,
+                CASE WHEN e.event_kind = 'error' THEN 1::bigint ELSE 0::bigint END AS errors,
+                COALESCE(${USAGE('requests')}, 0)                              AS requests,
+                COALESCE(${USAGE('input_tokens')}, 0)                          AS input_tokens,
+                COALESCE(${USAGE('output_tokens')}, 0)                         AS output_tokens,
+                COALESCE(${USAGE('cached_read_tokens')}, 0)                    AS cached_read_tokens,
+                COALESCE(${USAGE('reasoning_tokens')}, 0)                      AS reasoning_tokens,
+                COALESCE(${USAGE('tool_tokens')}, 0)                           AS tool_tokens,
+                ${ALL_TOKENS}                                                  AS all_tokens,
+                ${ALL_TOKENS_UNKNOWN}                                          AS all_tokens_unknown_convention
+           ${envelopeRead(narrowing, 'e.observed_at >= $1', 'e.observed_at < $2')}
+       ),
+       totals_row AS (
+         SELECT COALESCE(SUM(events), 0)::bigint                               AS events,
+                COUNT(DISTINCT (connector_id, source_product))::bigint         AS sources,
+                COALESCE(SUM(errors), 0)::bigint                               AS errors,
+                COALESCE(SUM(requests), 0)::numeric                            AS requests,
+                COALESCE(SUM(input_tokens), 0)::numeric                        AS input_tokens,
+                COALESCE(SUM(output_tokens), 0)::numeric                       AS output_tokens,
+                COALESCE(SUM(cached_read_tokens), 0)::numeric                  AS cached_read_tokens,
+                COALESCE(SUM(reasoning_tokens), 0)::numeric                    AS reasoning_tokens,
+                COALESCE(SUM(tool_tokens), 0)::numeric                         AS tool_tokens,
+                COALESCE(SUM(all_tokens), 0)::numeric                          AS all_tokens,
+                COALESCE(SUM(all_tokens_unknown_convention), 0)::numeric       AS all_tokens_unknown_convention
+           FROM usage_slice
+       ),
+       by_harness_model AS (
+         SELECT source_product,
+                model_provider AS provider,
+                model_resolved AS model,
+                SUM(events)::bigint AS events,
+                COALESCE(SUM(input_tokens), 0)::numeric AS input_tokens,
+                COALESCE(SUM(output_tokens), 0)::numeric AS output_tokens,
+                COALESCE(SUM(all_tokens), 0)::numeric AS all_tokens,
+                COALESCE(SUM(all_tokens_unknown_convention), 0)::numeric AS all_tokens_unknown_convention
+           FROM usage_slice
+          WHERE model_resolved IS NOT NULL
+          GROUP BY 1, 2, 3
+       ),
+       overall AS (
+         SELECT NULL::text AS source_product,
+                provider,
+                model,
+                SUM(events)::bigint AS events,
+                SUM(input_tokens)::numeric AS input_tokens,
+                SUM(output_tokens)::numeric AS output_tokens,
+                SUM(all_tokens)::numeric AS all_tokens,
+                SUM(all_tokens_unknown_convention)::numeric AS all_tokens_unknown_convention
+           FROM by_harness_model
+          GROUP BY provider, model
+          ORDER BY SUM(events) DESC, model ASC
+          LIMIT $${mixParams.length}
+       ),
+       by_harness AS (
+         SELECT source_product,
+                provider,
+                model,
+                events,
+                input_tokens,
+                output_tokens,
+                all_tokens,
+                all_tokens_unknown_convention
+           FROM by_harness_model
+          ORDER BY events DESC, source_product ASC, model ASC
+          LIMIT $${mixParams.length}
+       )
+       SELECT 'totals'::text AS mix_kind, NULL::text AS source_product, NULL::text AS provider, NULL::text AS model,
+              t.events, t.input_tokens, t.output_tokens, t.all_tokens, t.all_tokens_unknown_convention,
+              t.sources, t.errors, t.requests, t.cached_read_tokens, t.reasoning_tokens, t.tool_tokens
+         FROM totals_row t
+       UNION ALL
+       SELECT 'overall'::text AS mix_kind, source_product, provider, model, events,
+              input_tokens, output_tokens, all_tokens, all_tokens_unknown_convention,
+              NULL::bigint, NULL::bigint, NULL::numeric, NULL::numeric, NULL::numeric, NULL::numeric
+         FROM overall
+       UNION ALL
+       SELECT 'harness'::text AS mix_kind, source_product, provider, model, events,
+              input_tokens, output_tokens, all_tokens, all_tokens_unknown_convention,
+              NULL::bigint, NULL::bigint, NULL::numeric, NULL::numeric, NULL::numeric, NULL::numeric
+         FROM by_harness`,
+      mixParams,
+    );
+
+    const costQuery = () => this.pool.query(
+      `SELECT currency,
+              basis,
+              COALESCE(SUM(amount), 0) AS amount,
+              SUM(events)::bigint AS events
+         FROM (
+           SELECT u.cost_currency AS currency,
+                  u.cost_basis AS basis,
+                  u.cost_amount AS amount,
+                  u.events
+             FROM telemetry_usage_rollups_hourly u
+            WHERE u.bucket_hour >= $2
+              AND ${usageNarrowing.sql}
+              AND u.cost_basis IS NOT NULL
+           UNION ALL
+           SELECT e.payload->'usage'->'cost'->>'currency'                    AS currency,
+                  COALESCE(e.payload->'usage'->'cost'->>'basis', 'estimated') AS basis,
+                  COALESCE(SUM(${jsonNumber("e.payload->'usage'->'cost'->>'amount'")}), 0) AS amount,
+                  COUNT(*)                                                   AS events
+             ${envelopeRead(narrowing, 'e.observed_at >= $1', 'e.observed_at < $2', "e.payload->'usage'->'cost'->>'amount' IS NOT NULL")}
+            GROUP BY 1, 2
+         ) c
+        GROUP BY 1, 2
+        ORDER BY 2 ASC, 1 ASC
+        LIMIT $${costParams.length}`,
+      costParams,
+    );
+
+    // 623632b0: coverage is presence, read under the caller's OWN scope.
+    const coverageQuery = () => this.presenceRollup(ownScope, { windowDays, limit, now });
+
+    const [sessionSummary, usageMixResult, cost, coverage] = await runBoundedConcurrency<unknown>(
+      [sessionSummaryQuery, usageAndMixQuery, costQuery, coverageQuery],
+      TELEMETRY_STATS_QUERY_CONCURRENCY,
+    ) as unknown as [
+      { rows: Record<string, unknown>[] },
+      { rows: Record<string, unknown>[] },
+      { rows: Record<string, unknown>[] },
+      TelemetryPresenceRow[],
+    ];
+
+    const sessionRow = sessionSummary.rows.find((r) => r.row_kind === 'totals') ?? {};
+    const effortRows = sessionSummary.rows
+      .filter((r) => r.row_kind === 'effort')
+      .map((r) => ({ effort: r.effort, sessions: r.effort_sessions }));
+    const usageRow = usageMixResult.rows.find((r) => r.mix_kind === 'totals') ?? {};
+    const overallMixRowsRaw = usageMixResult.rows.filter((r) => r.mix_kind === 'overall');
+    const harnessMixRowsRaw = usageMixResult.rows.filter((r) => r.mix_kind === 'harness');
+    return this.buildStatsResult(
+      windowDays, windowStart, usageRow, sessionRow, effortRows, overallMixRowsRaw, harnessMixRowsRaw, cost.rows, coverage,
+    );
+  }
+
+  private buildStatsResult(
+    windowDays: number,
+    windowStart: Date,
+    usageRow: Record<string, unknown>,
+    sessionRow: Record<string, unknown>,
+    effortRows: Record<string, unknown>[],
+    overallMixRowsRaw: Record<string, unknown>[],
+    harnessMixRowsRaw: Record<string, unknown>[],
+    costRows: Record<string, unknown>[],
+    coverage: TelemetryPresenceRow[],
+  ): TelemetryStats {
+    const inputTokens = num(usageRow.input_tokens);
+    const outputTokens = num(usageRow.output_tokens);
     const toMixRow = (mix: Record<string, unknown>): TelemetryModelMixRow => {
       const mixInput = num(mix.input_tokens);
       const mixOutput = num(mix.output_tokens);
@@ -1854,44 +4515,34 @@ export class TelemetryProjectionService {
       };
     };
 
-    const overallMixRows = modelMixResult.rows
-      .filter((mix) => mix.mix_kind === 'overall' || mix.mix_kind === undefined)
-      .map(toMixRow);
-    const harnessMixRows: TelemetryModelMixByHarnessRow[] = modelMixResult.rows
-      .filter((mix) => mix.mix_kind === 'harness')
-      .map((mix) => ({
-        sourceProduct: String(mix.source_product),
-        ...toMixRow(mix),
-      }));
-
     return {
       windowDays,
       windowStart: windowStart.toISOString(),
       totals: {
-        events: num(row.events),
-        sessions: num(row.sessions),
-        sources: num(row.sources),
-        errors: num(row.errors),
-        requests: num(row.requests),
+        events: num(usageRow.events),
+        sessions: num(sessionRow.sessions),
+        sources: num(usageRow.sources),
+        errors: num(usageRow.errors),
+        requests: num(usageRow.requests),
         inputTokens,
         outputTokens,
-        cachedReadTokens: num(row.cached_read_tokens),
-        reasoningTokens: num(row.reasoning_tokens),
-        toolTokens: num(row.tool_tokens),
+        cachedReadTokens: num(usageRow.cached_read_tokens),
+        reasoningTokens: num(usageRow.reasoning_tokens),
+        toolTokens: num(usageRow.tool_tokens),
         totalTokens: inputTokens + outputTokens,
-        allTokens: num(row.all_tokens),
-        allTokensUnknownConvention: num(row.all_tokens_unknown_convention),
-        shortSessions: num(row.short_sessions),
-        shortSessionEvents: num(row.short_events),
+        allTokens: num(usageRow.all_tokens),
+        allTokensUnknownConvention: num(usageRow.all_tokens_unknown_convention),
+        shortSessions: num(sessionRow.short_sessions),
+        shortSessionEvents: num(sessionRow.short_events),
       },
       shortSession: { ...SHORT_SESSION_RULE },
-      modelMix: overallMixRows,
-      modelMixByHarness: harnessMixRows,
+      modelMix: overallMixRowsRaw.map(toMixRow),
+      modelMixByHarness: harnessMixRowsRaw.map((mix) => ({
+        sourceProduct: String(mix.source_product),
+        ...toMixRow(mix),
+      })),
       effortMix: effortMixRows(effortRows),
-      // The amount stays a STRING all the way to the client: it is money, and
-      // `numeric` -> IEEE double is exactly the conversion that loses it. The
-      // page formats the string; nothing multiplies it.
-      cost: cost.rows.map((entry) => ({
+      cost: costRows.map((entry) => ({
         currency: text(entry.currency),
         basis: String(entry.basis),
         amount: String(entry.amount),

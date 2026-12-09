@@ -5,6 +5,8 @@ import { FilePlus2, X } from 'lucide-react';
 import { Button } from '../Button';
 import { IconButton } from '../ui/IconButton';
 import { Select } from '../ui/Select';
+import { IdentityPicker } from '../principals/IdentityPicker';
+import { AccessProfilePicker } from '../pickers/ObjectPickers';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { authenticatedFetch } from '../../utils/auth';
 import './ChangeRequests.css';
@@ -175,10 +177,14 @@ export function RequestGroupChangeDialog({ groupId, groupName, accounts, onClose
             {shape.account && (
               <div className="form-group">
                 <label htmlFor={`${idBase}-account`}>Account</label>
-                <Select id={`${idBase}-account`} value={accountId} onChange={(event) => setAccountId(event.target.value)}>
-                  <option value="">Choose an Account</option>
-                  {accounts.map((account) => <option key={account.id} value={account.id}>{account.handle}</option>)}
-                </Select>
+                <IdentityPicker
+                  id={`${idBase}-account`}
+                  value={accountId}
+                  onChange={setAccountId}
+                  leadingOptions={[{ value: '', label: 'Choose an Account' }]}
+                  candidates={accounts.map((account) => ({ ...account, kind: 'human', status: 'active', parentPrincipalId: null }))}
+                  labelFor={(account) => account.handle}
+                />
               </div>
             )}
             {shape.name && (
@@ -189,8 +195,8 @@ export function RequestGroupChangeDialog({ groupId, groupName, accounts, onClose
             )}
             {shape.profile && (
               <div className="form-group">
-                <label htmlFor={`${idBase}-profile`}>Access profile id</label>
-                <input id={`${idBase}-profile`} className="form-input" type="text" value={profileId} onChange={(event) => setProfileId(event.target.value)} />
+                <label htmlFor={`${idBase}-profile`}>Access profile</label>
+                <AccessProfilePicker id={`${idBase}-profile`} value={profileId} onChange={setProfileId} />
               </div>
             )}
             {shape.expires && (

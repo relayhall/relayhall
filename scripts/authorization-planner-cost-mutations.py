@@ -11,8 +11,12 @@ for an assertion (not a compile error, a timeout or a crashed fixture):
   - the verifier-agent arm is rendered per Task row again (the board list pays
     it per row);
   - the three point decisions filter their candidates as `id::text = ANY(text[])`
-    again (no index serves it, so the estimate crosses the JIT threshold and
-    grows with the board);
+    again (no index serves it, so the estimate grows with the Tasks on the
+    board): the flat test reddens. Depending on the schema/statistics of the
+    seeded board, the point estimate sits near `jit_above_cost` (100000; 88925
+    originally, 100608 after later migrations); if the control's own receipt
+    reaches `jit_above_cost`, the three JIT tests redden too and are admitted
+    only when that receipt confirms an estimate at or over `jit_above_cost`;
   - the arm admits every Task its Agent is eligible on, not only the bound one
     (a cheap plan that no longer decides what it must);
   - the uuid candidate filter accepts spellings the text comparison rejected;
@@ -23,6 +27,16 @@ for an assertion (not a compile error, a timeout or a crashed fixture):
     the control's own receipt shows such an estimate.
 
 The source tree is never edited: its bytes are fingerprinted before and after.
+
+The drill brings its own database (machinery queue 9b761f09, V-96). Every
+estimate is costed against the statistics of the whole database, so rows that
+earlier drills left in a shared one moved the results (some 1100 extra Tasks
+push control 2 over jit_above_cost and redden the three JIT tests too). So the named database
+is copied aside, a fresh database is migrated as a template, and every run
+(baseline and each control) gets a new copy of that template under the named
+database's name; the original comes back at the end. The drill therefore gives
+the same verdicts alone on a fresh database and after any other drill, and does
+not have to run last.
 
 Each run gets one of three verdicts (card 696f3bb8):
   RED           the suite ran every test, and exactly the declared tests failed,
@@ -77,7 +91,7 @@ CONTROLS = [
     ('the point decisions filter candidates as text again', REPOSITORY,
      'WHERE ${resource.id} = ANY($1::uuid[])',
      'WHERE ${resource.id}::text = ANY($1::text[])',
-     {UNDER_JIT, NO_JIT, FLAT, LINEAR}, 3),
+     {FLAT}, 3),
     ('the arm admits every Task its Agent is eligible on', GUARD,
      'return `${taskId} IN (SELECT va_x.bound_task_id FROM principals va_x',
      'return `${taskId} IS NOT NULL AND EXISTS (SELECT va_x.bound_task_id FROM principals va_x',
@@ -94,7 +108,10 @@ CONTROLS = [
 ]
 # Tests a control may ALSO redden, admitted only when its own receipt shows a point estimate at or over
 # jit_above_cost (every one of these then fails by its own definition): never a tolerance, an observation.
-OVER_JIT_ALSO = {'the arm carries a one-time cost grown over the principals': {UNDER_JIT, NO_JIT, LINEAR}}
+OVER_JIT_ALSO = {
+    'the point decisions filter candidates as text again': {UNDER_JIT, NO_JIT, LINEAR},
+    'the arm carries a one-time cost grown over the principals': {UNDER_JIT, NO_JIT, LINEAR},
+}
 
 IGNORED = ('.git', 'graphify-out', 'node_modules', 'dist', 'coverage', '__pycache__', '.pytest_cache')
 
@@ -141,7 +158,10 @@ def require_disposable_database():
 # Every table the suite seeds (inside a transaction it rolls back). The rolled-back
 # rows stay behind as dead tuples, which inflate the planner's page estimates, so a
 # later run would cost more than an earlier one on the same database and a control
-# could read MISS or RED for the environment, not for the mutation.
+# could read MISS or RED for the environment, not for the mutation. Each run now gets
+# a fresh copy of the template, so there are none; the VACUUM (ANALYZE) still gives
+# every seeded table, also those the suite does not ANALYZE itself, the same
+# statistics before every run.
 SEEDED_TABLES = ('principals', 'principal_credentials', 'access_profiles', 'access_profile_versions',
                  'warrants', 'projects', 'phases', 'tasks', 'task_stream_entries', 'grants')
 VACUUM_SCRIPT = (
@@ -156,6 +176,51 @@ def database_env():
     url = urlparse(os.environ['RELAYHALL_TEST_DB_URL'])
     return {**os.environ, 'DB_HOST': url.hostname, 'DB_PORT': str(url.port or 5432), 'DB_NAME': unquote(url.path.lstrip('/')),
             'DB_USER': unquote(url.username or ''), 'DB_PASSWORD': unquote(url.password or '')}
+
+
+FRESH_DATABASE_JS = r"""
+const { Client } = require(process.argv[1]);
+const [url, statements] = [new URL(process.argv[2]), JSON.parse(process.argv[3])];
+url.pathname = '/postgres';
+let current = 'connect';
+(async () => {
+  const client = new Client({ connectionString: url.toString() });
+  await client.connect();
+  try { for (const statement of statements) { current = statement; await client.query(statement); } } finally { await client.end(); }
+})().catch((error) => { console.error(`${current}: ${String(error && error.message)}`); process.exit(1); });
+"""
+
+
+def database_names():
+    """The named database, the fresh template every run is copied from, and where the named one waits meanwhile."""
+    name = unquote(urlparse(os.environ['RELAYHALL_TEST_DB_URL']).path.lstrip('/'))
+    if not re.fullmatch(r'[a-z0-9_]+', name):
+        raise SystemExit('the test database name must be lower-case letters, digits and underscores')
+    return name, f'{name}_pcdrill_template', f'{name}_pcdrill_original'
+
+
+def database_statements(statements):
+    """Run maintenance statements against the server of RELAYHALL_TEST_DB_URL (never through a shell)."""
+    pg = str(ROOT / 'backend/node_modules/pg')
+    result = subprocess.run(['node', '-e', FRESH_DATABASE_JS, pg, os.environ['RELAYHALL_TEST_DB_URL'], json.dumps(statements)],
+                            capture_output=True, text=True, timeout=300)
+    if result.returncode != 0:
+        raise SystemExit(f'database maintenance failed: {result.stderr.strip()[:300]}')
+
+
+def migrate_fresh(database):
+    """Load the base schema and run every migration into `database`, through the repository's own scripts."""
+    env = {**database_env(), 'DB_NAME': database}
+    for command in (['node', 'scripts/load-base-schema.js'], ['npm', 'run', '-s', 'migrate']):
+        result = subprocess.run(command, cwd=ROOT / 'backend', env=env, capture_output=True, text=True, timeout=900)
+        if result.returncode != 0:
+            raise SystemExit(f'migrating the fresh template failed at {command[-1]}: {result.stderr.strip()[-300:]}')
+
+
+def fresh_database():
+    """Replace the named database with a new copy of the fresh template: no row any other drill wrote."""
+    name, template, _ = database_names()
+    database_statements([f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)', f'CREATE DATABASE "{name}" TEMPLATE "{template}"'])
 
 
 def vacuum_seeded_tables(copy):
@@ -192,6 +257,7 @@ def reached_jit(receipt):
 
 
 def run_suite(copy, out, label):
+    fresh_database()
     vacuum_seeded_tables(copy)
     report = out / f'{label}.json'
     receipt = out / f'{label}-planner-cost.json'
@@ -274,7 +340,15 @@ def main():
     before = fingerprints(ROOT)
     copy = Path(tempfile.mkdtemp(prefix='planner-cost-drill-'))
     receipts = []
+    named_db, template_db, aside_db = database_names()
+    # The named database is copied aside (restored at the end); the template is
+    # a fresh database, migrated here, never a copy of the named one.
+    database_statements([f'DROP DATABASE IF EXISTS "{template_db}" WITH (FORCE)',
+                         f'DROP DATABASE IF EXISTS "{aside_db}" WITH (FORCE)',
+                         f'CREATE DATABASE "{aside_db}" TEMPLATE "{named_db}"',
+                         f'CREATE DATABASE "{template_db}"'])
     try:
+        migrate_fresh(template_db)
         shutil.copytree(ROOT, copy, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*IGNORED, '*.log'))
         (copy / 'backend/node_modules').symlink_to((ROOT / 'backend/node_modules').resolve(), target_is_directory=True)
 
@@ -310,6 +384,10 @@ def main():
                 raise SystemExit(f'control did not fail at its declared assertions: {name}')
     finally:
         shutil.rmtree(copy, ignore_errors=True)
+        database_statements([f'DROP DATABASE IF EXISTS "{named_db}" WITH (FORCE)',
+                             f'CREATE DATABASE "{named_db}" TEMPLATE "{aside_db}"',
+                             f'DROP DATABASE IF EXISTS "{aside_db}" WITH (FORCE)',
+                             f'DROP DATABASE IF EXISTS "{template_db}" WITH (FORCE)'])
         after = fingerprints(ROOT)
         (out / 'closure.json').write_text(json.dumps({
             'sourceUnchanged': before == after, 'copyRemoved': not copy.exists(), 'controls': len(receipts),

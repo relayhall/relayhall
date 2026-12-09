@@ -22,6 +22,7 @@ export function BlueprintPlan({ plan, targetArchived }: { plan: BlueprintPlanDat
     {targetArchived && <p className="blueprint-error" role="alert">This Project is archived. The plan can be read, but it cannot be instantiated here.</p>}
     {!!plan.warnings?.length && <section aria-label="Plan warnings"><h3>Plan warnings</h3><ul>{plan.warnings.map((warning, i) => <li key={i}><strong>{warning.code}</strong>: {warning.message}</li>)}</ul></section>}
     {!!plan.refusals?.length && <section aria-label="Plan refusals"><h3>Plan refusals</h3><ul>{plan.refusals.map((refusal, i) => <li key={i} className="blueprint-error"><strong>{refusal.code}</strong>: {refusal.error} ({refusal.field})</li>)}</ul></section>}
+    {!!plan.unitMisfits?.length && <section aria-label="Descriptor misfits"><h3>Connector descriptor misfits</h3><ul>{plan.unitMisfits.map((misfit, i) => <li key={`${misfit.taskKey}:${misfit.field}:${i}`} className="blueprint-error"><strong>{misfit.taskKey}</strong> ({misfit.role}{misfit.unitRef ? ` · ${misfit.unitRef}` : ''}{misfit.key ? ` · ${misfit.key}` : ''}): {misfit.message} (<code>{misfit.code}</code>)</li>)}</ul></section>}
     <h3>Counts</h3><BlueprintData value={plan.counts} />
     <h3>Authority</h3><ul>{plan.authority.map((row, i) => <li key={i}>
       <strong>{row.allowed ? 'Available' : 'Missing authority'}</strong>: {row.scope} for {row.operation}{row.localKey ? ` (${row.localKey})` : ''}
@@ -30,7 +31,9 @@ export function BlueprintPlan({ plan, targetArchived }: { plan: BlueprintPlanDat
     <h3>Project</h3><BlueprintData value={plan.project || plan.target} />
     <h3>Phases</h3>{plan.phases.length ? plan.phases.map((phase, i) => <details key={i}><summary>{String(phase.name ?? phase.key)}</summary><BlueprintData value={phase} /></details>) : <p>No new Phases.</p>}
     <h3>Tasks and Subtasks</h3>{plan.tasks.map(task => <details key={task.key} data-task-key={task.key}>
-      <summary>{task.title} — {task.key} — parked{task.verificationNone === true && <> — <VerificationNoneBadge /></>}</summary><BlueprintData value={task} />
+      <summary>{task.title} — {task.key} — parked{task.verificationNone === true && <> — <VerificationNoneBadge /></>}{task.unitMisfits?.length ? ` — ${task.unitMisfits.length} descriptor misfit${task.unitMisfits.length === 1 ? '' : 's'}` : ''}</summary>
+      {!!task.unitMisfits?.length && <ul aria-label={`Task ${task.key} misfits`}>{task.unitMisfits.map((misfit, i) => <li key={i} className="blueprint-error"><strong>{misfit.role}</strong>{misfit.unitRef ? ` (${misfit.unitRef})` : ''}{misfit.key ? ` · ${misfit.key}` : ''}: {misfit.message}</li>)}</ul>}
+      <BlueprintData value={task} />
     </details>)}
     <h3>Dependencies</h3><ul>{plan.dependencies.map((edge, i) => <li key={i}>{edge.task} depends on {edge.dependsOn}</li>)}</ul>
     <h3>Reports and links</h3>{plan.reports.map((report, i) => <details key={i}><summary>{String(report.title ?? report.key)}</summary><BlueprintData value={report} /></details>)}

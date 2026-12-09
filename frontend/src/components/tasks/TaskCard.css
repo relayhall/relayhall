@@ -136,7 +136,8 @@
 .task-card-depends,
 .task-card-blocks,
 .task-card-owner,
-.task-card-footer {
+.task-card-footer,
+.task-card-session-row {
   position: relative;
   z-index: 2;
   pointer-events: none;
@@ -216,26 +217,27 @@
   -moz-osx-font-smoothing: grayscale;
 }
 
-.priority-urgent {
+.task-card .priority-urgent {
   background: var(--danger-color);
   color: var(--text-on-fill);
 }
 
-.task-card .priority-high{
+.task-card .priority-high {
   background: var(--status-success-strong);
   color: var(--text-on-fill);
 }
 
-.priority-normal {
+.task-card .priority-normal {
   background: var(--accent-hover);
   color: var(--text-on-fill);
 }
 
-.task-card .priority-low{
-  background: var(--overlay-strong);
+.task-card .priority-low {
+  background: var(--bg-chip-neutral);
+  border: 1px solid var(--border-strong);
 }
 
-.priority-someday {
+.task-card .priority-someday {
   background: var(--accent-hover);
   color: var(--text-on-fill);
 }
@@ -277,6 +279,7 @@
   text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
+  text-decoration: none;
   cursor: pointer;
 }
 
@@ -342,6 +345,7 @@
 .task-card-project-badge {
   font: inherit;
   margin: 0;
+  text-decoration: none;
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
@@ -604,7 +608,7 @@
   color: var(--text-on-fill); }
 .bar-blocked { background: var(--danger-color);
   color: var(--text-on-fill); }
-.bar-skipped { background: var(--overlay-strong); }
+.bar-skipped { background: var(--status-skipped); }
 
 .subtask-counts {
   display: flex;
@@ -757,7 +761,7 @@
 .task-card-map-status--review { color: var(--status-review); border-color: var(--status-review); }
 .task-card-map-status--stuck { color: var(--text-error); border-color: var(--status-danger); }
 .task-card-map-status--completed { color: var(--text-success); border-color: var(--status-success); }
-.task-card-map-status--archived { color: var(--status-archived); border-color: var(--status-archived); }
+.task-card-map-status--archived { color: var(--status-archived); border-color: var(--status-archived); border-style: dashed; }
 
 .task-card-map-project {
   max-inline-size: 100%;
@@ -819,6 +823,7 @@
 .task-card--map-tile[data-status="archived"],
 .task-card--map-detail[data-status="archived"] {
   border-color: var(--status-archived);
+  border-style: dashed;
   background: var(--status-archived-soft);
 }
 
@@ -871,6 +876,17 @@
   text-overflow: ellipsis;
 }
 
+.task-card-map-agent--api-write {
+  border-color: var(--status-info);
+  color: var(--text-info);
+}
+
+.task-card-map-agent--api-read {
+  border-color: var(--status-info);
+  color: var(--text-info);
+  opacity: 0.78;
+}
+
 .task-card-map-agent--quiet {
   border-color: var(--border-default);
   color: var(--text-secondary);
@@ -883,6 +899,17 @@
   border-radius: var(--radius-full);
   background: var(--status-success);
   animation: task-card-map-agent-pulse 1.8s var(--ease-in-out) infinite;
+}
+
+.task-card-map-agent--api-write .task-card-map-agent-dot:not(.task-card-map-agent-dot--hollow) {
+  background: var(--status-info);
+  box-shadow: 0 0 6px var(--status-info), 0 0 10px var(--status-info-soft);
+}
+
+.task-card-map-agent--api-read .task-card-map-agent-dot:not(.task-card-map-agent-dot--hollow) {
+  background: var(--status-info);
+  box-shadow: 0 0 4px var(--status-info-soft);
+  animation: task-card-map-api-read-dot-shimmer 3.2s var(--ease-in-out) infinite;
 }
 
 /* No write in nine minutes: a still, hollow ring, so the state does not
@@ -923,8 +950,14 @@
   50% { opacity: 0.35; }
 }
 
+@keyframes task-card-map-api-read-dot-shimmer {
+  0%, 100% { opacity: 0.85; }
+  50% { opacity: 0.35; }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .task-card-map-agent-dot {
+  .task-card-map-agent-dot,
+  .task-card-map-agent--api-read .task-card-map-agent-dot:not(.task-card-map-agent-dot--hollow) {
     animation: none;
   }
 
@@ -977,4 +1010,141 @@
    so the modifier set is complete and a stray 'none' can never be unstyled. */
 .task-card-due--none {
   color: var(--text-tertiary);
+}
+
+/* Active-agent map tile glow: an outer ::after ring + radiant pulse so an active
+   agent stands out across close and overview zoom without overriding status borders,
+   the stuck alarm shadow, or focus rings. */
+.task-card--map-tile::after,
+.task-card--map-detail::after {
+  content: '';
+  position: absolute;
+  inset: calc(-1 * clamp(2px, calc(3px * var(--map-plane-inverse-scale, 1)), 12px));
+  border-radius: calc(var(--radius-md) + clamp(2px, calc(3px * var(--map-plane-inverse-scale, 1)), 12px));
+  border: clamp(1.5px, calc(2px * var(--map-plane-inverse-scale, 1)), 8px) solid transparent;
+  background: transparent;
+  box-shadow: none;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 0.6s var(--ease-out),
+    border-color 0.6s var(--ease-out),
+    box-shadow 0.6s var(--ease-out);
+}
+
+.task-card--map-tile[data-agent-glow="working"]::after,
+.task-card--map-detail[data-agent-glow="working"]::after {
+  border-color: var(--status-success);
+  box-shadow:
+    0 0 clamp(6px, calc(12px * var(--map-plane-inverse-scale, 1)), 42px) var(--status-success-soft),
+    0 0 clamp(14px, calc(26px * var(--map-plane-inverse-scale, 1)), 88px) color-mix(in srgb, var(--status-success) 42%, transparent);
+  opacity: 1;
+  animation: task-card-map-agent-glow-pulse 2.2s var(--ease-in-out) infinite;
+}
+
+.task-card--map-tile[data-agent-glow="api-write"]::after,
+.task-card--map-detail[data-agent-glow="api-write"]::after {
+  border-color: var(--status-info);
+  box-shadow:
+    0 0 clamp(5px, calc(10px * var(--map-plane-inverse-scale, 1)), 34px) var(--status-info-soft),
+    0 0 clamp(10px, calc(18px * var(--map-plane-inverse-scale, 1)), 60px) color-mix(in srgb, var(--status-info) 34%, transparent);
+  opacity: 0.92;
+  animation: task-card-map-api-write-breathe 2.6s var(--ease-in-out) infinite;
+}
+
+.task-card--map-tile[data-agent-glow="api-read"]::after,
+.task-card--map-detail[data-agent-glow="api-read"]::after {
+  border-color: color-mix(in srgb, var(--status-info) 68%, transparent);
+  box-shadow:
+    0 0 clamp(4px, calc(7px * var(--map-plane-inverse-scale, 1)), 22px) var(--status-info-soft);
+  opacity: 0.65;
+  animation: task-card-map-api-read-shimmer 3.2s var(--ease-in-out) infinite;
+}
+
+/* Keep Ideas' own cyan border clearly separated from outer sky/cyan API touch halos. */
+.task-card--map-tile[data-status="ideas"][data-agent-glow="api-write"]::after,
+.task-card--map-detail[data-status="ideas"][data-agent-glow="api-write"]::after,
+.task-card--map-tile[data-status="ideas"][data-agent-glow="api-read"]::after,
+.task-card--map-detail[data-status="ideas"][data-agent-glow="api-read"]::after {
+  inset: calc(-1 * clamp(3px, calc(4px * var(--map-plane-inverse-scale, 1)), 14px));
+  border-radius: calc(var(--radius-md) + clamp(3px, calc(4px * var(--map-plane-inverse-scale, 1)), 14px));
+}
+
+.task-card--map-tile .task-card-map-agent-dot,
+.task-card--map-detail .task-card-map-agent-dot {
+  transition:
+    background-color 0.6s var(--ease-out),
+    box-shadow 0.6s var(--ease-out);
+}
+
+.task-card--map-tile .task-card-map-agent:not(.task-card-map-agent--quiet):not(.task-card-map-agent--api-write):not(.task-card-map-agent--api-read) .task-card-map-agent-dot:not(.task-card-map-agent-dot--hollow),
+.task-card--map-detail .task-card-map-agent:not(.task-card-map-agent--quiet):not(.task-card-map-agent--api-write):not(.task-card-map-agent--api-read) .task-card-map-agent-dot:not(.task-card-map-agent-dot--hollow) {
+  background: var(--status-success);
+  box-shadow: 0 0 8px var(--status-success), 0 0 14px var(--status-success-soft);
+}
+
+@keyframes task-card-map-agent-glow-pulse {
+  0%, 100% {
+    opacity: 0.72;
+    box-shadow:
+      0 0 clamp(5px, calc(10px * var(--map-plane-inverse-scale, 1)), 36px) var(--status-success-soft),
+      0 0 clamp(12px, calc(22px * var(--map-plane-inverse-scale, 1)), 72px) color-mix(in srgb, var(--status-success) 34%, transparent);
+  }
+  50% {
+    opacity: 1;
+    box-shadow:
+      0 0 clamp(8px, calc(16px * var(--map-plane-inverse-scale, 1)), 54px) var(--status-success-soft),
+      0 0 clamp(18px, calc(34px * var(--map-plane-inverse-scale, 1)), 108px) color-mix(in srgb, var(--status-success) 56%, transparent);
+  }
+}
+
+@keyframes task-card-map-api-write-breathe {
+  0%, 100% {
+    opacity: 0.65;
+    box-shadow:
+      0 0 clamp(4px, calc(8px * var(--map-plane-inverse-scale, 1)), 28px) var(--status-info-soft),
+      0 0 clamp(8px, calc(14px * var(--map-plane-inverse-scale, 1)), 48px) color-mix(in srgb, var(--status-info) 24%, transparent);
+  }
+  50% {
+    opacity: 0.96;
+    box-shadow:
+      0 0 clamp(6px, calc(12px * var(--map-plane-inverse-scale, 1)), 40px) var(--status-info-soft),
+      0 0 clamp(12px, calc(22px * var(--map-plane-inverse-scale, 1)), 72px) color-mix(in srgb, var(--status-info) 42%, transparent);
+  }
+}
+
+@keyframes task-card-map-api-read-shimmer {
+  0%, 100% {
+    opacity: 0.42;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .task-card--map-tile::after,
+  .task-card--map-detail::after,
+  .task-card--map-tile .task-card-map-agent-dot,
+  .task-card--map-detail .task-card-map-agent-dot {
+    transition: none;
+  }
+
+  .task-card--map-tile[data-agent-glow="working"]::after,
+  .task-card--map-detail[data-agent-glow="working"]::after {
+    animation: none;
+    opacity: 1;
+  }
+
+  .task-card--map-tile[data-agent-glow="api-write"]::after,
+  .task-card--map-detail[data-agent-glow="api-write"]::after {
+    animation: none;
+    opacity: 0.92;
+  }
+
+  .task-card--map-tile[data-agent-glow="api-read"]::after,
+  .task-card--map-detail[data-agent-glow="api-read"]::after {
+    animation: none;
+    opacity: 0.65;
+  }
 }

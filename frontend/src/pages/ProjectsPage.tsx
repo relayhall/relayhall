@@ -1,6 +1,6 @@
 import { authenticatedFetch } from '../utils/auth';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { AlertTriangle, Folder, Lock, Plus, Search, SlidersHorizontal } from 'lucide-react';
+import { AlertTriangle, Folder, Lock, Plus, Search } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Project, CreateProjectInput, OwnerGroupChoice } from '../types/project';
 import { useMyPrincipal } from '../hooks/usePrincipals';
@@ -11,6 +11,7 @@ import { ProjectCard } from '../components/projects/ProjectCard';
 import { CreateProjectModal } from '../components/projects/CreateProjectModal';
 import { projectPath } from '../utils/projectRoutes';
 import { Button } from '../components/Button';
+import { PageHeader } from '../components/ui/PageHeader';
 import { useWebSocket } from '../hooks/useWebSocket';
 import './ProjectsPage.css';
 import { isIntentionalAbort } from '../utils/fetchAbort';
@@ -270,17 +271,100 @@ export const ProjectsPage: React.FC = () => {
   
   return (
     <div className="projects-page fade-in">
-      {/* Header */}
-      <div className="projects-page-header">
-        <div className="projects-page-header-title">
-          <h1><Folder size={16} aria-hidden="true" /> Projects</h1>
-          <p>
+      <PageHeader
+        chromeClearance
+        icon={<Folder size={16} aria-hidden="true" />}
+        title="Projects"
+        meta={
+          <>
             {filteredProjects.length} project{filteredProjects.length !== 1 ? 's' : ''}
             {searchQuery && ` matching "${searchQuery}"`}
-          </p>
-        </div>
-        
-        <div className="projects-page-header-actions">
+          </>
+        }
+        className="projects-page-header"
+        titleClassName="projects-page-header-title"
+        actionsClassName="projects-page-header-actions"
+        filters={{
+          open: showFilters,
+          onToggle: () => setShowFilters((prev) => !prev),
+          panelId: 'projects-filters-drawer',
+          activeCount:
+            (searchQuery ? 1 : 0) +
+            (sortBy !== 'activity' ? 1 : 0) +
+            (statusFilter.length !== 1 || statusFilter[0] !== 'active' ? 1 : 0) +
+            (showSecretProjects ? 1 : 0),
+          activeChips: [
+            ...(searchQuery ? [{ id: 'search', label: `Search: ${searchQuery}`, onRemove: () => setSearchQuery('') }] : []),
+            ...(statusFilter.includes('archived') ? [{ id: 'archived', label: 'Status: archived', onRemove: () => toggleStatusFilter('archived') }] : []),
+            ...(showSecretProjects ? [{ id: 'secret', label: 'Secret projects', onRemove: () => setShowSecretProjects(false) }] : []),
+          ],
+          onClearAll: () => {
+            setSearchQuery('');
+            setSortBy('activity');
+            setStatusFilter(['active']);
+            setShowSecretProjects(false);
+          },
+          children: (
+            <>
+              <div className="projects-page-controls">
+                <div className="projects-search projects-page-projects-search">
+                  <Search size={16} className="search-icon" />
+                  <input
+                    type="text"
+                    aria-label="Search projects"
+                    placeholder="Search projects..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="search-input"
+                  />
+                </div>
+                <div className="projects-sort projects-page-projects-sort">
+                  <label htmlFor="sort-select">Sort by:</label>
+                  <select
+                    id="sort-select"
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value as SortOption)}
+                    className="sort-select"
+                  >
+                    <option value="activity">Last activity</option>
+                    <option value="name">Name</option>
+                    <option value="progress">Progress</option>
+                  </select>
+                </div>
+              </div>
+              <div className="projects-filters">
+                <div className="filter-group">
+                  <label>Status:</label>
+                  <div className="filter-options">
+                    {['active', 'archived'].map(status => (
+                      <button
+                        key={status}
+                        type="button"
+                        className={`filter-option projects-page-filter-option ${statusFilter.includes(status) ? 'filter-option--active' : ''}`}
+                        onClick={() => toggleStatusFilter(status)}
+                      >
+                        {status}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="filter-group">
+                  <label>Secret:</label>
+                  <div className="filter-options">
+                    <button
+                      type="button"
+                      className={`filter-option projects-page-filter-option filter-secret ${showSecretProjects ? 'filter-option--active' : ''}`}
+                      onClick={() => setShowSecretProjects(!showSecretProjects)}
+                    >
+                      <Lock size={16} aria-hidden="true" /> Show Secret
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </>
+          ),
+        }}
+        primaryAction={
           <Button
             onClick={() => setShowCreateModal(true)}
             variant="primary"
@@ -288,75 +372,8 @@ export const ProjectsPage: React.FC = () => {
           >
             New Project
           </Button>
-        </div>
-      </div>
-      
-      {/* Filters & Search */}
-      <div className="projects-page-controls">
-        <div className="projects-search projects-page-projects-search">
-          <Search size={16} className="search-icon" />
-          <input
-            type="text"
-            placeholder="Search projects..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="search-input"
-          />
-        </div>
-        
-        <div className="projects-sort projects-page-projects-sort">
-          <label htmlFor="sort-select">Sort by:</label>
-          <select
-            id="sort-select"
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as SortOption)}
-            className="sort-select"
-          >
-            <option value="activity">Last activity</option>
-            <option value="name">Name</option>
-            <option value="progress">Progress</option>
-          </select>
-        </div>
-        
-        <button
-          className={`filter-toggle projects-page-filter-toggle ${showFilters ? 'filter-toggle--active' : ''}`}
-          onClick={() => setShowFilters(!showFilters)}
-        >
-          <SlidersHorizontal size={16} />
-          Filters
-        </button>
-      </div>
-      
-      {/* Filter Panel */}
-      {showFilters && (
-        <div className="projects-filters">
-          <div className="filter-group">
-            <label>Status:</label>
-            <div className="filter-options">
-              {['active', 'archived'].map(status => (
-                <button
-                  key={status}
-                  className={`filter-option projects-page-filter-option ${statusFilter.includes(status) ? 'filter-option--active' : ''}`}
-                  onClick={() => toggleStatusFilter(status)}
-                >
-                  {status}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="filter-group">
-            <label>Secret:</label>
-            <div className="filter-options">
-              <button
-                className={`filter-option projects-page-filter-option filter-secret ${showSecretProjects ? 'filter-option--active' : ''}`}
-                onClick={() => setShowSecretProjects(!showSecretProjects)}
-              >
-                <Lock size={16} aria-hidden="true" /> Show Secret
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+        }
+      />
       
       {/* Projects Grid */}
       {filteredProjects.length === 0 ? (

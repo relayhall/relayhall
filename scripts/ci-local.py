@@ -338,9 +338,11 @@ def step_title(step):
 
 
 def classify(step):
-    """uses | install | db-wait | db-schema | run"""
+    """uses | verdict | install | db-wait | db-schema | run"""
     if step.get("uses"):
         return "uses"
+    if "scripts/ci-step-verdict.py" in (step.get("run") or ""):
+        return "verdict"
     text = (step.get("run") or "").strip()
     if "load-base-schema" in text or re.search(r"\bnpm run migrate\b|src/db/migrate\.ts", text):
         return "db-schema"
@@ -994,6 +996,9 @@ def select_steps(job, from_step, only_steps, skip_setup):
         if step["kind"] == "uses":
             yield step, "skip", "uses: the local checkout and toolchain stand in"
             continue
+        if step["kind"] == "verdict":
+            yield step, "skip", "verdict: it reads the runner's step outcomes; this summary stands in"
+            continue
         if only_steps:
             if step["n"] in only_steps:
                 yield step, "run", None
@@ -1026,7 +1031,7 @@ def write_summary(root, job, out_dir, extra=None):
         if rec is None:
             rec = {"n": step["n"], "name": step["title"], "exit": None, "seconds": None, "id": step["id"],
                    "kind": step["kind"], "job": job.id,
-                   "result": "skipped" if step["kind"] == "uses" else "not-run"}
+                   "result": "skipped" if step["kind"] in ("uses", "verdict") else "not-run"}
         steps.append(rec)
     head, dirty = git_head(root, job_outputs(out))
     counts = {}
@@ -1329,7 +1334,7 @@ def cmd_list(args):
         print("%s (%s)" % (WORKFLOWS[key], key))
         for job_id in wf.jobs:
             job = Job(wf, job_id)
-            runnable = sum(1 for s in job.steps if s["kind"] != "uses")
+            runnable = sum(1 for s in job.steps if s["kind"] not in ("uses", "verdict"))
             print("  %-34s %3d steps (%d run)  %s%s" % (job_id, len(job.steps), runnable, job.name,
                                                         "  [postgres]" if job.postgres[1] else ""))
     return 0
@@ -1421,7 +1426,7 @@ def check_tree(root, out=print):
             job = Job(wf, job_id)
             for step in job.steps:
                 total_steps += 1
-                if step["kind"] == "uses" or not step["run"]:
+                if step["kind"] in ("uses", "verdict") or not step["run"]:
                     continue
                 reqs, cio, files = step_requirements(root, job, step, gmap)
                 for r in reqs:

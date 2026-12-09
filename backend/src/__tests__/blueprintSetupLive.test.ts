@@ -315,3 +315,66 @@ test('capture retains the assigned Task descriptor pin and detects later Connect
  const preview=ok(await call(author,'POST',`/blueprints/${captured.id}/instantiations/preview`,{target:{mode:'new-project'},parameterValues:{project_name:'Pin proof '+tag()}})).plan;
  expect(preview.references.find((reference:any)=>reference.kind==='service')).toMatchObject({outcome:'missing-required',resolved:null});
 });
+
+test('portable new-project-setup v3 example imports, publishes, previews, instantiates, and exports cleanly on PostgreSQL', async () => {
+  const fs = require('fs');
+  const path = require('path');
+  const doc = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../docs/blueprints/examples/new-project-setup.json'), 'utf8'));
+  const uniqueKey = 'new-project-setup-' + tag();
+  const importDoc = { ...doc, blueprint: { ...doc.blueprint, key: uniqueKey } };
+  const decider = await account('user');
+  const deciderHandle = (await pool.query('SELECT handle FROM principals WHERE id=$1', [decider.id])).rows[0].handle;
+
+  const imported = ok(await call(author, 'POST', '/blueprints/import', { document: importDoc }), 201).blueprint;
+  expect(imported).toMatchObject({ key: uniqueKey, status: 'draft', version: 3 });
+  ok(await call(author, 'POST', `/blueprints/${imported.id}/versions/3/submit`, {}));
+  ok(await call(reviewer, 'POST', `/blueprints/${imported.id}/versions/3/publish`, {}));
+
+  const projectName = 'Setup Example ' + tag();
+  const payload = {
+    target: { mode: 'new-project' },
+    parameterValues: {
+      project_name: projectName,
+      project_description: 'Standard project initialization.',
+      project_goal: 'Ready for first sprint.',
+      planned_phases: 'Define, Build, Launch',
+      environments: 'dev https://dev.example.test',
+      repositories: 'app https://git.example.test/app',
+      working_rules: 'Every merge requires separate verifier.',
+      kickoff_decider: deciderHandle,
+    },
+  };
+
+  const preview = ok(await call(author, 'POST', `/blueprints/${imported.id}/instantiations/preview`, payload));
+  expect(preview.plan.refusals).toEqual([]);
+  expect(preview.plan.phases).toHaveLength(3);
+  expect(preview.plan.tasks).toHaveLength(10);
+  expect(preview.plan.dependencies).toHaveLength(10);
+
+  const created = ok(await call(author, 'POST', `/blueprints/${imported.id}/instantiations`, payload, tag()), 201);
+  expect(Object.keys(created.phases)).toHaveLength(3);
+  expect(Object.keys(created.tasks)).toHaveLength(10);
+  const taskIds = Object.values(created.tasks);
+  const taskRows = (await pool.query(
+    'SELECT t.id, t.auto_start, a.armed, a.shepherd_principal_id, a.verifier_principal_id FROM tasks t JOIN task_assignments a ON a.task_id=t.id WHERE t.id = ANY($1::uuid[])',
+    [taskIds],
+  )).rows;
+  expect(taskRows).toHaveLength(10);
+  expect(taskRows.every((r: any) => !r.auto_start && !r.armed)).toBe(true);
+  const gateRow = taskRows.find((r: any) => r.id === created.tasks['kickoff-decision']);
+  expect(gateRow.verifier_principal_id).toBe(decider.id);
+  const startRow = taskRows.find((r: any) => r.id === created.tasks['start-work']);
+  const reviseRow = taskRows.find((r: any) => r.id === created.tasks['revise-setup']);
+  expect(startRow.shepherd_principal_id).toBe(decider.id);
+  expect(reviseRow.shepherd_principal_id).toBe(decider.id);
+
+  const edges = (await pool.query('SELECT task_id, depends_on_task_id FROM task_dependencies WHERE task_id = ANY($1::uuid[])', [taskIds])).rows;
+  expect(edges).toHaveLength(10);
+
+  const exportedRes = await fetch(origin + `/blueprints/${imported.id}/versions/3/export`, { headers: author.headers });
+  expect(exportedRes.status).toBe(200);
+  const exported = await exportedRes.json() as any;
+  expect(exported.blueprint).toMatchObject({ key: uniqueKey, version: 3 });
+  expect(exported.tasks).toHaveLength(9);
+  expect(exported.humanGates).toHaveLength(1);
+});

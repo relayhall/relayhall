@@ -312,6 +312,7 @@ describe('relayhall_lease_claim over MCP (card 76369965)', () => {
     const leaseId = String(claimed.text.match(UUID)?.[0]);
     const before = (await leases(taskId))[0];
 
+    await new Promise((resolve) => setTimeout(resolve, 15));
     const renewed = await mcp(reviewerConnector.token, 'relayhall_lease_renew', { task: taskId, leaseId });
     expect([renewed.isError, renewed.text]).toEqual([false, expect.stringContaining('renewed until')]);
     const after = (await leases(taskId))[0];

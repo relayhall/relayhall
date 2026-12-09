@@ -36,7 +36,47 @@ jest.mock('../services/ServiceRegistry', () => {
   };
 });
 
+jest.mock('../db/connection', () => ({
+  pool: { query: jest.fn(async () => ({ rows: [{ kind: 'service' }] })) },
+}));
+
+jest.mock('../services/CredentialLifecycleService', () => {
+  const actual = jest.requireActual('../services/CredentialLifecycleService');
+  return {
+    ...actual,
+    credentialLifecycleService: {
+      reveal: jest.fn(() => Promise.reject(rejectWith())),
+    },
+  };
+});
+
+jest.mock('../services/PrincipalService', () => {
+  const actual = jest.requireActual('../services/PrincipalService');
+  return {
+    ...actual,
+    principalService: {
+      ...actual.principalService,
+      getPrincipalById: jest.fn(async () => ({
+        id: '11111111-1111-4111-8111-111111111111',
+        handle: 'connector-svc',
+        kind: 'service',
+        role: 'agent',
+        status: 'active',
+        parentPrincipalId: '22222222-2222-4222-8222-222222222222',
+      })),
+      getCredentialWithPrincipal: jest.fn(async () => ({
+        credential: { id: '33333333-3333-4333-8333-333333333333', keyId: 'rk_test', status: 'active' },
+        principal: { id: '11111111-1111-4111-8111-111111111111', handle: 'connector-svc', kind: 'service', role: 'agent', status: 'active', parentPrincipalId: '22222222-2222-4222-8222-222222222222' },
+      })),
+      issueCredential: jest.fn(() => Promise.reject(rejectWith())),
+      rotateCredential: jest.fn(() => Promise.reject(rejectWith())),
+    },
+  };
+});
+
 import servicesRouter from '../routes/services';
+import credentialsRouter from '../routes/credentials';
+import principalsRouter from '../routes/principals';
 import { CREDENTIAL_KEYS_NOT_CONFIGURED, credentialKeysRefusal } from '../utils/credentialKeysRefusal';
 
 let server: http.Server;
@@ -46,7 +86,21 @@ let consoleSpy: jest.SpyInstance;
 beforeAll((done) => {
   const app = express();
   app.use(express.json());
+  app.use((req: express.Request & { principal?: unknown; scopes?: string[]; authMethod?: string; userId?: string }, _res, next) => {
+    req.principal = {
+      id: '22222222-2222-4222-8222-222222222222',
+      handle: 'owner',
+      kind: 'user',
+      role: 'admin',
+    };
+    req.scopes = ['root', 'tasks:read', 'tasks:write', 'principals:manage'];
+    req.authMethod = 'session';
+    req.userId = 'owner';
+    next();
+  });
   app.use('/services', servicesRouter);
+  app.use('/credentials', credentialsRouter);
+  app.use('/principals', principalsRouter);
   server = app.listen(0, () => {
     const address = server.address();
     baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
@@ -59,9 +113,13 @@ beforeEach(() => { consoleSpy = jest.spyOn(console, 'error').mockImplementation(
 afterEach(() => { consoleSpy.mockRestore(); });
 
 function register(): Promise<{ status: number; json: Record<string, unknown> }> {
-  const payload = JSON.stringify({ slug: 'invented-connection', name: 'Invented connection' });
+  return postJson('/services', { slug: 'invented-connection', name: 'Invented connection' });
+}
+
+function postJson(pathname: string, body: Record<string, unknown>): Promise<{ status: number; json: Record<string, unknown> }> {
+  const payload = JSON.stringify(body);
   return new Promise((resolve, reject) => {
-    const request = http.request(`${baseUrl}/services`, {
+    const request = http.request(`${baseUrl}${pathname}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
     }, (response) => {
@@ -138,5 +196,28 @@ describe('credentialKeysRefusal', () => {
     expect(credentialKeysRefusal(new CredentialCryptoError('CREDENTIAL_KEYSET_INVALID', 'x'))).toBeNull();
     expect(credentialKeysRefusal({ code: 'CREDENTIAL_KEYSET_MISSING' })).toBeNull();
     expect(credentialKeysRefusal(undefined)).toBeNull();
+  });
+
+  it('answers 503 CREDENTIAL_KEYS_NOT_CONFIGURED across reveal, rotate, and issuance routes', async () => {
+    rejectWith = realMissingKeysetError;
+    const credId = '33333333-3333-4333-8333-333333333333';
+    const principalId = '11111111-1111-4111-8111-111111111111';
+
+    const reveal = await postJson(`/credentials/${credId}/reveal`, {});
+    expect(reveal.status).toBe(503);
+    expect(reveal.json.code).toBe(CREDENTIAL_KEYS_NOT_CONFIGURED);
+
+    const rotate = await postJson(`/credentials/${credId}/rotate`, { graceHours: 24 });
+    expect(rotate.status).toBe(503);
+    expect(rotate.json.code).toBe(CREDENTIAL_KEYS_NOT_CONFIGURED);
+
+    const issue = await postJson(`/principals/${principalId}/credentials`, { scopes: ['tasks:read'] });
+    expect(issue.status).toBe(503);
+    expect(issue.json.code).toBe(CREDENTIAL_KEYS_NOT_CONFIGURED);
+
+    rejectWith = () => new CredentialCryptoError('CREDENTIAL_KEYSET_INVALID', 'bad json');
+    const badReveal = await postJson(`/credentials/${credId}/reveal`, {});
+    expect(badReveal.status).toBe(500);
+    expect(badReveal.json.code).toBe('REVEAL_FAILED');
   });
 });

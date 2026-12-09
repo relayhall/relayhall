@@ -33,6 +33,8 @@ export interface KnowledgeMarkdownViewProps {
   onNoteLink?: (href: string) => void;
   /** A grey (not released) wikilink was selected: the host may read the next links page. */
   onUnresolvedLink?: () => void;
+  /** A `sha256:<hex>` document link button was selected: the host resolves it via POST /documents/resolve. */
+  onResolveDocument?: (sha256: string) => void;
 }
 
 /**
@@ -48,7 +50,7 @@ export interface KnowledgeMarkdownViewProps {
  * language; Mermaid only when it has a diagram (inside the frame, never here).
  */
 export default function KnowledgeMarkdownView({
-  text, onHeadings, drawDiagrams = true, onAnchor, headingOffset = 0, wikilinks, onNoteLink, onUnresolvedLink,
+  text, onHeadings, drawDiagrams = true, onAnchor, headingOffset = 0, wikilinks, onNoteLink, onUnresolvedLink, onResolveDocument,
 }: KnowledgeMarkdownViewProps) {
   const [highlighter, setHighlighter] = useState<KnowledgeHighlighter | null>(null);
   const wantsHighlighter = useMemo(() => needsHighlighter(text), [text]);
@@ -110,6 +112,13 @@ export default function KnowledgeMarkdownView({
 
   const followAnchor = useCallback((event: MouseEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const docBtn = (event.target as Element).closest?.('button[data-kn-doc-sha]');
+    if (docBtn && hostRef.current?.contains(docBtn)) {
+      event.preventDefault();
+      const sha = docBtn.getAttribute('data-kn-doc-sha') ?? '';
+      if (/^[0-9a-f]{64}$/.test(sha)) onResolveDocument?.(sha);
+      return;
+    }
     const grey = (event.target as Element).closest?.('.kn-wikilink-unavailable');
     if (grey && hostRef.current?.contains(grey)) { onUnresolvedLink?.(); return; }
     const link = (event.target as Element).closest?.('a');
@@ -127,7 +136,7 @@ export default function KnowledgeMarkdownView({
     if (!target) return;
     if (onAnchor) onAnchor(target.id);
     else target.scrollIntoView?.({ block: 'start' });
-  }, [onAnchor, onNoteLink, onUnresolvedLink]);
+  }, [onAnchor, onNoteLink, onUnresolvedLink, onResolveDocument]);
 
   // The click handler only steers in-note `#…` links (see onAnchor); the markup itself is the sanitiser's.
   return <div ref={hostRef} className="kn-md" onClick={followAnchor} dangerouslySetInnerHTML={{ __html: rendered.html }} />;

@@ -1,12 +1,30 @@
 export type SkillVersionStatus = 'draft' | 'review' | 'published' | 'retired';
 export type SkillProvenance = 'human-authored' | 'imported' | 'agent-drafted';
 
+export interface SkillAttachedFileSpec {
+  path: string;
+  sha256: string;
+  executable?: boolean;
+}
+
+export interface SkillVersionFileEntry {
+  path: string;
+  sha256: string;
+  byteSize: number;
+  mime: string;
+  executable: boolean;
+}
+
 export interface SkillVersion {
   id: string;
   skill_id: string;
   version: number;
   skill_md?: string;
   content_sha256: string;
+  bundle_sha256?: string;
+  file_count?: number;
+  total_file_bytes?: number;
+  files?: SkillVersionFileEntry[];
   description: string;
   category: string | null;
   tags: string[];
@@ -68,6 +86,7 @@ export interface CreateSkillInput {
   tags?: string[];
   provenance?: SkillProvenance;
   source_uri?: string;
+  files?: SkillAttachedFileSpec[];
 }
 
 export type UpdateSkillInput = Omit<CreateSkillInput, 'name'>;

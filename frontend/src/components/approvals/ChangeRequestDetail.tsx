@@ -4,12 +4,18 @@ import { BadgeCheck, XCircle } from 'lucide-react';
 import { Button } from '../Button';
 import { Select } from '../ui/Select';
 import { authenticatedFetch } from '../../utils/auth';
+import { readStepUpChallenge } from '../../utils/stepUpChallenge';
+import { useStepUpRetry } from '../access/useStepUpRetry';
 import { formatInstantUtc } from '../../utils/dateFormat';
 import type { ProfileRule, StepUpRequest } from '../access/accessShared';
 import { NoteEraseSection } from './NoteEraseSection';
+import { BulkChangeRequestCard } from './BulkChangeRequestCard';
 import { CHANGE_LIFETIME_LABELS, changeLifetimeChoice } from './approvals';
 import type { ApprovalItem, ChangeLifetimeChoice, ChangeLifetimeValue, FieldChange, RelationshipEdge } from './approvals';
 import './ChangeRequests.css';
+import { ScrollTable } from '../ui/ScrollTable';
+import { ArrayBeforeChips, ArrayDiffChips, RelationshipsDiffTable } from './ApprovalDiffWidgets';
+import { extractStringArrayDiff } from './unifiedApprovalDiff';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -41,6 +47,7 @@ const TARGET_LABELS: Record<string, string> = {
   'charter.revision': 'A Charter revision',
   'phase.goal': "A Phase's goal",
   'task.roles': "A Task's Shepherd or Verifier",
+  'task.execution_settings': "A Task role's execution settings",
   'task.access': "A Task's restricted access",
   'phase.access': "A Phase's restricted access",
   'report.visibility': 'A Report opened to every reader',
@@ -61,6 +68,8 @@ const TARGET_LABELS: Record<string, string> = {
   'service.lifecycle': 'A Service retired or deleted',
   'knowledge.source_retire': 'A knowledge source retired, deleted or version-retired',
   'knowledge.repository_register': 'A knowledge repository registered',
+  'knowledge.repository_attach': 'A knowledge repository attached',
+  'knowledge.repository_unregister': 'A knowledge repository unregistered',
   'knowledge.repository_update': 'A knowledge repository updated',
   'knowledge.repository_detach': 'A knowledge repository detached',
   'blueprint.lifecycle': 'A Blueprint version published or deprecated',
@@ -102,14 +111,19 @@ const TARGET_LABELS: Record<string, string> = {
   'knowledge.document_erase': 'A knowledge document erased',
   // CodeMap design v2 RM-1b (E961(b), section 4.3): an Agent's request to rebuild one repository's code map.
   'knowledge.repository_rebuild': "A knowledge repository's code map rebuilt",
+  // SD-C2 (E1292): Connector selectability approvals.
+  'task.connector_selection': 'Use a Connector on a Task role',
+  'service.selectability_share': 'Make a Connector selectable by everyone',
+  // Runner identity S1/S2 (94da35d1 / 7ad3f3f0): Connector invoker disclosure widening.
+  'connector.invoker_disclosure': 'Change what a Connector is told about the invoker',
 };
 
 /** The knowledge-source targets: decided with a fingerprint confirmation read from the host. */
-const KNOWLEDGE_SOURCE_TARGETS = ['knowledge.source_register', 'knowledge.source_certificate'];
+export const KNOWLEDGE_SOURCE_TARGETS = ['knowledge.source_register', 'knowledge.source_certificate'];
 /** KA-3: a knowledge Service's owner-plane configuration, approved or denied as filed, by a root session only. */
-const KNOWLEDGE_CONFIGURATION_TARGET = 'knowledge.source_configuration';
+export const KNOWLEDGE_CONFIGURATION_TARGET = 'knowledge.source_configuration';
 /** Spec fields too large or too raw for the field diff: the facts panel shows what they mean. */
-const FACTS_ONLY_FIELDS = ['bundle', 'certificatePem'];
+export const FACTS_ONLY_FIELDS = ['bundle', 'certificatePem'];
 
 /** A sha256 fingerprint as an installer prints it: upper-case pairs joined by colons. */
 export function displayFingerprint(sha256: string): string {
@@ -137,17 +151,17 @@ export function narrowerRoles(requested: string, held: string | null): string[] 
 }
 
 /** The targets a decider approves or denies as filed (section 5.4): no field narrows. */
-const AS_FILED_TARGETS = ['grant.edit', 'grant.revoke', 'identity.create', 'identity.status', 'credential.revoke', 'warrant.revoke', 'warrant.resume',
+export const AS_FILED_TARGETS = ['grant.edit', 'grant.revoke', 'identity.create', 'identity.status', 'credential.revoke', 'warrant.revoke', 'warrant.resume',
   // Slice S5: every object target is approved with the value it names, or denied.
   'project.owner', 'task.account_owner', 'report.account_owner', 'project.default_verifier', 'phase.default_verifier',
-  'charter.revision', 'phase.goal', 'task.roles', 'task.access', 'phase.access', 'report.visibility',
+  'charter.revision', 'phase.goal', 'task.roles', 'task.execution_settings', 'task.access', 'phase.access', 'report.visibility',
   // KA-3 (K-C15): a configuration change narrows nothing.
   'knowledge.source_configuration',
   // Slice S7 (section 5.4): a Group's life and status are approved as filed.
   'group.lifecycle', 'group.ownership_status',
   // Slice F2-MAIN S1 (card f631af29): tranche-1 targets are approved or denied as filed.
   'service.lifecycle', 'knowledge.source_retire', 'knowledge.repository_register',
-  'knowledge.repository_update', 'knowledge.repository_detach', 'blueprint.lifecycle',
+  'knowledge.repository_update', 'knowledge.repository_attach', 'knowledge.repository_detach', 'knowledge.repository_unregister', 'blueprint.lifecycle',
   // Slice F2-MAIN T2a (card 07f81357): task, phase, and report targets are approved or denied as filed.
   'task.archive', 'task.delete', 'phase.delete', 'report.delete', 'task.owner_completion',
   // Slice F2-MAIN T2b (card 2994beef): registry targets are approved or denied as filed.
@@ -178,8 +192,6 @@ function shownValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
-const STATE_WORDS: Record<RelationshipEdge['state'], string> = { added: 'added', removed: 'removed', kept: 'kept' };
-
 /**
  * BEFORE AND AFTER (change-request design section 6; card 502fb19e, slice S3):
  * the field diff as a table, and, for a decider, the relationship edges with
@@ -196,54 +208,42 @@ export function BeforeAndAfter({ fields, relationships, labelOf, headingLevel = 
 }) {
   const headingId = useId();
   const Heading = headingLevel === 3 ? 'h3' : 'h4';
-  const label = labelOf ?? ((value: string) => value);
   return (
     <section className="change-request-diff" aria-labelledby={headingId}>
       <Heading id={headingId} className="change-request-diff-heading">Before and after</Heading>
       {fields.length === 0 ? (
         <p className="change-request-muted">No field changes.</p>
       ) : (
-        <div className="change-request-table-wrap">
+        <ScrollTable caption="Fields">
           <table className="change-request-table">
             <caption>Fields</caption>
             <thead>
               <tr><th scope="col">Field</th><th scope="col">Before</th><th scope="col">After</th></tr>
             </thead>
             <tbody>
-              {fields.map(({ field, before, after }) => (
-                <tr key={field}><th scope="row">{field}</th><td>{shownValue(before)}</td><td>{shownValue(after)}</td></tr>
-              ))}
+              {fields.map(({ field, before, after }) => {
+                const diff = extractStringArrayDiff(before, after, field);
+                return (
+                  <tr key={field}>
+                    <th scope="row">{field}</th>
+                    <td>{diff ? <ArrayBeforeChips diff={diff} emptyText="none" /> : shownValue(before)}</td>
+                    <td>{diff ? <ArrayDiffChips diff={diff} emptyText="none" /> : shownValue(after)}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
-        </div>
+        </ScrollTable>
       )}
       {relationships && (
         <>
           <p className="change-request-summary">{relationships.summary}</p>
           {relationships.edges.length > 0 && (
-            <div className="change-request-table-wrap">
-              <table className="change-request-table">
-                <caption>Relationships</caption>
-                <thead>
-                  <tr>
-                    <th scope="col">Who</th><th scope="col">On</th><th scope="col">Action</th>
-                    <th scope="col">Before</th><th scope="col">After</th><th scope="col">Change</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {relationships.edges.map((edge, index) => (
-                    <tr key={`${edge.principal.id}-${edge.object}-${edge.action}-${edge.via}-${index}`}>
-                      <td>{label(edge.principal.id)}</td>
-                      <td>{label(edge.object)}</td>
-                      <td>{edge.action}</td>
-                      <td>{edge.before ? 'yes' : 'no'}</td>
-                      <td>{edge.after ? 'yes' : 'no'}</td>
-                      <td>{STATE_WORDS[edge.state] ?? edge.state}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <RelationshipsDiffTable
+              edges={relationships.edges}
+              labelOf={labelOf}
+              tableClassName="change-request-table"
+            />
           )}
         </>
       )}
@@ -272,7 +272,7 @@ export function specFieldDiff(spec: { before: Record<string, unknown>; requested
 }
 
 /** What a decider may narrow on each target type (design section 5.4). */
-interface Draft {
+export interface Draft {
   rules: Array<ProfileRule | null>;
   /** Per requested rule, the typed id list of an all-of-type row narrowed to exact ids. */
   selectorText?: string[];
@@ -300,7 +300,7 @@ export function exactIdsOf(text: string): string[] {
   return [...new Set(text.split(/[\s,;]+/).filter(Boolean))];
 }
 
-function draftOf(requested: Record<string, any>): Draft {
+export function draftOf(requested: Record<string, any>): Draft {
   const rules = Array.isArray(requested.rules) ? (requested.rules as ProfileRule[]) : [];
   return {
     rules: rules.map((rule) => ({ ...rule, selectorIds: [...rule.selectorIds], verbs: [...rule.verbs] })),
@@ -370,7 +370,7 @@ export function editedChangeOf(targetType: string, requested: Record<string, any
 }
 
 /** Project titles for the ids a change names, read once (a decider reads the Projects it decides on). */
-function useProjectTitles(wanted: boolean): Map<string, string> {
+export function useProjectTitles(wanted: boolean): Map<string, string> {
   const [titles, setTitles] = useState<Map<string, string>>(new Map());
   useEffect(() => {
     if (!wanted) return undefined;
@@ -397,10 +397,14 @@ export interface ChangeDecision {
   description: string;
   /** A knowledge-source approval: the fingerprint confirmation (the E597 amendment section 4.4.2). */
   fingerprintConfirmation?: { mode: 'checked' | 'typed'; value: string };
+  /** Bulk v1.3: mandatory decisionDigest when approving a bulk change request. */
+  shownDigest?: string;
+  /** CC-2: mandatory 11-field consentDigests when approving a Task task.connector_selection. */
+  consentDigests?: Record<string, string>;
 }
 
 /** The expected fingerprint of a knowledge-source item, from its facts. */
-function factsFingerprint(targetType: string, facts: Record<string, any>): string | null {
+export function factsFingerprint(targetType: string, facts: Record<string, any>): string | null {
   const value = targetType === 'knowledge.source_register' ? facts.certificateSha256 : facts.certificate?.sha256;
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) ? value : null;
 }
@@ -430,7 +434,7 @@ export function fingerprintConfirmationOf(expected: string | null, draft: Pick<D
  * the approver sees"): the act in plain words and what it would register or
  * replace. Public material only: endpoints, names, fingerprints, dates.
  */
-function KnowledgeSourceFacts({ targetType, facts }: { targetType: string; facts: Record<string, any> }) {
+export function KnowledgeSourceFacts({ targetType, facts }: { targetType: string; facts: Record<string, any> }) {
   const certificate = facts.certificate as Record<string, any> | null | undefined;
   const dates = certificate && typeof certificate.notBefore === 'string' && typeof certificate.notAfter === 'string'
     ? `${formatInstantUtc(certificate.notBefore)} to ${formatInstantUtc(certificate.notAfter)}` : null;
@@ -464,7 +468,7 @@ function KnowledgeSourceFacts({ targetType, facts }: { targetType: string; facts
       <p>Approving replaces the certificate this pinned source is trusted with, as you. The next search trusts the new certificate only.</p>
       <dl className="change-request-facts" aria-label="What this replacement would record">
         <dt>Source</dt><dd>{String(facts.name || facts.slug || facts.serviceId || '')}</dd>
-        <dt>Current fingerprint</dt><dd>{typeof facts.currentCertificateSha256 === 'string' ? displayFingerprint(facts.currentCertificateSha256) : ''}</dd>
+        <dt>Current fingerprint (as filed; re-checked at decide)</dt><dd>{typeof facts.currentCertificateSha256 === 'string' ? displayFingerprint(facts.currentCertificateSha256) : ''}</dd>
         <dt>New fingerprint</dt><dd>{typeof certificate?.sha256 === 'string' ? displayFingerprint(certificate.sha256) : ''}</dd>
         {certificate && (<><dt>New certificate subject</dt><dd>{String(certificate.subject ?? '')}</dd></>)}
         {certificate && (<><dt>New certificate names</dt><dd>{String(certificate.subjectAltName ?? 'none')}</dd></>)}
@@ -481,7 +485,7 @@ function KnowledgeSourceFacts({ targetType, facts }: { targetType: string; facts
  * references are NAMES, each with whether it resolves on the server now, never
  * a value.
  */
-function KnowledgeConfigurationFacts({ facts, references }: {
+export function KnowledgeConfigurationFacts({ facts, references }: {
   facts: Record<string, any>;
   references: Array<{ side: 'before' | 'after'; name: string; resolves: boolean }> | undefined;
 }) {
@@ -508,7 +512,7 @@ function KnowledgeConfigurationFacts({ facts, references }: {
  * and that retire is irreversible; for the built-in `board` source, states
  * that it permanently removes Reports, Tasks and Skills from knowledge search.
  */
-function KnowledgeSourceRetireFacts({ facts }: { facts: Record<string, any> }) {
+export function KnowledgeSourceRetireFacts({ facts }: { facts: Record<string, any> }) {
   const ends = Array.isArray(facts.ends) ? (facts.ends as string[]) : [];
   const removes = Array.isArray(facts.removesFromKnowledgeSearch) ? (facts.removesFromKnowledgeSearch as string[]) : [];
   const isBoard = facts.slug === 'board' || removes.length > 0;
@@ -538,7 +542,7 @@ function KnowledgeSourceRetireFacts({ facts }: { facts: Record<string, any> }) {
  * and Check Note N6): shows the subtree count and whether the subtree holds the
  * decider, because termination is an irreversible cascade on one step-up.
  */
-function IdentityTerminateFacts({ facts }: { facts: Record<string, any> }) {
+export function IdentityTerminateFacts({ facts }: { facts: Record<string, any> }) {
   const subtreeIds = Array.isArray(facts.subtreePrincipalIds) ? (facts.subtreePrincipalIds as string[]) : [];
   const subtreeHandles = Array.isArray(facts.subtreeHandles) ? (facts.subtreeHandles as string[]) : [];
   const subtreeCount = typeof facts.subtreeCount === 'number' ? facts.subtreeCount : Math.max(1, subtreeIds.length);
@@ -662,6 +666,63 @@ function RegisterNoticeDetail({ approval, mayDecide, busy, onDecide }: {
   );
 }
 
+function executionRoleLabel(role: unknown): string {
+  if (role === 'implementer') return 'Assignee';
+  if (role === 'shepherd') return 'Shepherd';
+  if (role === 'verifier') return 'Verifier';
+  return typeof role === 'string' && role ? role : 'Role';
+}
+
+export function TaskExecutionSettingsFacts({
+  before,
+  requested,
+  approved,
+  pending,
+}: {
+  before: Record<string, any>;
+  requested: Record<string, any>;
+  approved: Record<string, any> | null;
+  pending: boolean;
+}) {
+  const after = (!pending && approved) ? approved : requested;
+  const role = after.role ?? before.role;
+  const serviceId = after.serviceId !== undefined ? after.serviceId : before.serviceId;
+  const unitRef = after.unitRef !== undefined ? after.unitRef : before.unitRef;
+  const unitInputs = (after.unitInputs ?? before.unitInputs) as Record<string, unknown> | undefined;
+  const model = after.model !== undefined ? after.model : before.model;
+  const effort = after.effort !== undefined ? after.effort : before.effort;
+  const personalityId = after.personalityId !== undefined ? after.personalityId : before.personalityId;
+  const options = (after.options ?? before.options) as Record<string, unknown> | undefined;
+  const warrantId = after.executionWarrantId !== undefined ? after.executionWarrantId : before.executionWarrantId;
+
+  return (
+    <>
+      <dl className="change-request-facts">
+        <dt>Role</dt><dd>{executionRoleLabel(role)}</dd>
+        {serviceId !== undefined && (<><dt>Connector</dt><dd>{shownValue(serviceId)}</dd></>)}
+        {unitRef !== undefined && unitRef !== null && (<><dt>Unit</dt><dd>{String(unitRef)}</dd></>)}
+        {unitInputs && Object.keys(unitInputs).length > 0 && (
+          <><dt>Unit inputs</dt><dd>{Object.entries(unitInputs).map(([k, v]) => `${k}: ${String(v)}`).join(', ')}</dd></>
+        )}
+        {model !== undefined && (<><dt>Model</dt><dd>{shownValue(model)}</dd></>)}
+        {effort !== undefined && (<><dt>Effort</dt><dd>{shownValue(effort)}</dd></>)}
+        {personalityId !== undefined && (<><dt>Personality</dt><dd>{shownValue(personalityId)}</dd></>)}
+        {options && Object.keys(options).length > 0 && (
+          <><dt>Options</dt><dd>{Object.entries(options).map(([k, v]) => `${k}: ${String(v)}`).join(', ')}</dd></>
+        )}
+        {typeof warrantId === 'string' && warrantId && (
+          <><dt>Execution Warrant</dt><dd>{warrantId}</dd></>
+        )}
+      </dl>
+      {typeof requested.executionWarrantId === 'string' && requested.executionWarrantId && pending && (
+        <p className="change-request-muted" role="note">
+          Names an execution Warrant: only someone who may pick this Warrant (§8.3) may approve this request.
+        </p>
+      )}
+    </>
+  );
+}
+
 function ChangeRequestFullDetail({ approval, mayDecide, busy, labelOf, onDecide, requestStepUp }: {
   approval: ApprovalItem;
   mayDecide: boolean;
@@ -675,6 +736,44 @@ function ChangeRequestFullDetail({ approval, mayDecide, busy, labelOf, onDecide,
   const requested = (change.spec.requested ?? {}) as Record<string, any>;
   const [draft, setDraft] = useState<Draft>(() => draftOf(requested));
   const [denialReason, setDenialReason] = useState('');
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [revokeDone, setRevokeDone] = useState(false);
+  const [revoking, setRevoking] = useState(false);
+  const { askForToken: askForRevokeToken, retryDialog: revokeStepUpDialog } = useStepUpRetry(
+    'Confirm revoking this Connector selection.'
+  );
+  const revokeSelection = async () => {
+    setRevoking(true);
+    setRevokeError(null);
+    try {
+      const sendRevoke = (stepUpToken?: string) =>
+        authenticatedFetch(`${API_BASE}/approvals/${encodeURIComponent(approval.id)}/revoke`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(stepUpToken ? { stepUpToken } : {}),
+        });
+      let response = await sendRevoke();
+      let data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const challenge = readStepUpChallenge(response.status, data);
+        if (challenge && challenge.action === 'task.connector_selection.revoke' && challenge.targetId === approval.id.toLowerCase()) {
+          const token = await askForRevokeToken(challenge);
+          if (!token) return;
+          response = await sendRevoke(token);
+          data = await response.json().catch(() => ({}));
+        }
+      }
+      if (!response.ok) {
+        setRevokeError(data.message || data.error || 'Could not revoke this Connector selection.');
+        return;
+      }
+      setRevokeDone(true);
+    } catch {
+      setRevokeError('Could not reach the board.');
+    } finally {
+      setRevoking(false);
+    }
+  };
   // Design section 5.4 (the beta.43c rule): the server's preselected lifetime, every admitted one selectable.
   const offer = approval.lifetime ?? null;
   const [lifetimeChoice, setLifetimeChoice] = useState<ChangeLifetimeChoice | ''>(offer?.preselected ?? '');
@@ -731,15 +830,20 @@ function ChangeRequestFullDetail({ approval, mayDecide, busy, labelOf, onDecide,
     });
   };
   const words = `${changeTargetLabel(targetType)}${grantee ? ` for ${grantee}` : ''}`;
+  const isBulk = Boolean(change.bulkMode);
+  const isTaskConnectorConsent = targetType === 'task.connector_selection' && String(requested.targetType ?? '') === 'task';
+  const consentSnapshot = isTaskConnectorConsent ? (approval.contentConsentSnapshot ?? null) : null;
   const decide = (decision: 'approve' | 'deny') => onDecide({
     decision,
-    editedChange: decision === 'approve' ? outcome.edited : null,
-    ...(decision === 'approve' && lifetimeOutcome?.send ? { lifetime: lifetimeOutcome.send } : {}),
+    editedChange: decision === 'approve' && !isBulk ? outcome.edited : null,
+    ...(decision === 'approve' && !isBulk && lifetimeOutcome?.send ? { lifetime: lifetimeOutcome.send } : {}),
     ...(decision === 'approve' && knowledgeSource && confirmation.value ? { fingerprintConfirmation: confirmation.value } : {}),
+    ...(decision === 'approve' && isBulk && change.bulkDecisionDigest ? { shownDigest: change.bulkDecisionDigest } : {}),
+    ...(decision === 'approve' && isTaskConnectorConsent && consentSnapshot?.consentDigests ? { consentDigests: consentSnapshot.consentDigests } : {}),
     denialReason: decision === 'deny' ? denialReason.trim() : '',
     description: decision === 'approve'
-      ? `Approve${narrowed ? ', narrowed,' : ', as requested,'} the change request from ${approval.requesterHandle ?? approval.requesterPrincipalId}: ${words}. It is applied as soon as you confirm.`
-      : `Deny the change request from ${approval.requesterHandle ?? approval.requesterPrincipalId}: ${words}.`,
+      ? `Approve${narrowed && !isBulk ? ', narrowed,' : ', as requested,'} the change request from ${approval.requesterHandle ?? approval.requesterPrincipalId}: ${isBulk ? `bulk ${changeTargetLabel(targetType).toLowerCase()} (${change.bulkTargetCount ?? 0} objects)` : words}. ${isBulk ? 'Confirmed against the frozen bulk snapshot.' : 'It is applied as soon as you confirm.'}`
+      : `Deny the change request from ${approval.requesterHandle ?? approval.requesterPrincipalId}: ${isBulk ? `bulk ${changeTargetLabel(targetType).toLowerCase()} (${change.bulkTargetCount ?? 0} objects)` : words}.`,
   });
 
   return (
@@ -762,6 +866,14 @@ function ChangeRequestFullDetail({ approval, mayDecide, busy, labelOf, onDecide,
       {configuration && facts && <KnowledgeConfigurationFacts facts={facts} references={approval.credentialReferences} />}
       {targetType === 'knowledge.source_retire' && <KnowledgeSourceRetireFacts facts={{ ...(change.spec.before ?? {}), ...(facts ?? {}) }} />}
       {targetType === 'identity.terminate' && <IdentityTerminateFacts facts={{ ...(change.spec.before ?? {}), ...(facts ?? {}) }} />}
+      {targetType === 'task.execution_settings' && (
+        <TaskExecutionSettingsFacts
+          before={(change.spec.before ?? {}) as Record<string, any>}
+          requested={requested}
+          approved={(change.spec.approved ?? null) as Record<string, any> | null}
+          pending={pending}
+        />
+      )}
 
       {(targetType === 'credential.issue' || targetType === 'credential.scopes') && (() => {
         const specAfter = (change.spec.approved ?? change.spec.requested ?? {}) as { scopes?: string[]; transport?: string; scopeSource?: string };
@@ -779,7 +891,9 @@ function ChangeRequestFullDetail({ approval, mayDecide, busy, labelOf, onDecide,
         );
       })()}
 
-      <BeforeAndAfter fields={fieldDiff} relationships={relationships} labelOf={label} />
+      {isBulk
+        ? <BulkChangeRequestCard approval={approval} labelOf={label} />
+        : <BeforeAndAfter fields={fieldDiff} relationships={relationships} labelOf={label} />}
 
       {/* Note erase design v1.4 sections 4.4 and 6: the residuals and the order's state, before the decision and after the run. */}
       {(targetType === 'knowledge.note_erase' || targetType === 'knowledge.document_erase') && <NoteEraseSection approval={approval} requestStepUp={requestStepUp} />}
@@ -978,12 +1092,37 @@ function ChangeRequestFullDetail({ approval, mayDecide, busy, labelOf, onDecide,
               {confirmation.problem && <p className="change-request-muted">{confirmation.problem}</p>}
             </fieldset>
           )}
+          {isTaskConnectorConsent && pending && (
+            <fieldset className="change-request-fieldset" aria-label="Task content fingerprints for approval">
+              <legend>Task content at approval</legend>
+              {consentSnapshot ? (
+                <>
+                  <p className="change-request-muted" role="note">
+                    Approving binds your Connector consent to these sealed Task fingerprints ({consentSnapshot.currentDigest.slice(0, 12)}…).
+                    Task values below are untrusted text.
+                  </p>
+                  <dl className="change-request-facts">
+                    <dt>Title</dt><dd>{String(consentSnapshot.fields?.title?.value ?? '')}</dd>
+                    <dt>Description</dt><dd>{String(consentSnapshot.fields?.description?.value ?? '')}</dd>
+                  </dl>
+                </>
+              ) : (
+                <p className="task-detail-inline-error" role="alert">
+                  Live Task content fingerprints are unavailable; reload before approving.
+                </p>
+              )}
+            </fieldset>
+          )}
           {targetType === 'group.member' && requested.action === 'add' && change.spec.before?.directoryBound === true && (
             <p className="change-request-muted">This Group is bound to a directory. This is a local exception: the directory never removes it.</p>
           )}
-          {(AS_FILED_TARGETS.includes(targetType)
+          {(isBulk || AS_FILED_TARGETS.includes(targetType)
             || (targetType === 'plugin.capability' && ['policy', 'settings', 'cleanup'].includes(String(requested.operation ?? '')))) && (
-            <p className="change-request-muted">This change is approved or denied as filed; it has nothing to narrow.</p>
+            <p className="change-request-muted">
+              {isBulk
+                ? 'Bulk change requests are approved or denied as filed; nothing can be narrowed.'
+                : 'This change is approved or denied as filed; it has nothing to narrow.'}
+            </p>
           )}
           {outcome.invalid && <p role="alert">{outcome.invalid}</p>}
         </div>
@@ -1013,9 +1152,24 @@ function ChangeRequestFullDetail({ approval, mayDecide, busy, labelOf, onDecide,
           This Report is evidence on a Task you can read: approving will be refused (REPORT_IS_TASK_EVIDENCE) until someone with standing unlinks it there, or the request is denied.
         </p>
       )}
+      {!pending && (approval.selfApproved === true || (change.appliedEffect as { selfApproved?: boolean } | null | undefined)?.selfApproved === true) && (
+        <p className="change-request-muted" role="note">Self-approved (owner&apos;s or admin&apos;s own agent request).</p>
+      )}
       {pending && mayDecide && approval.selfCases?.includes('a') && (
         <p className="change-request-muted" role="note">You, or your Connector/Agent, filed this: approving records a self-approval.</p>
       )}
+      {targetType === 'task.connector_selection' && approval.status === 'approved' && !(change.spec as { revertedAt?: string })?.revertedAt && !revokeDone && (
+        <div className="axm-decide">
+          {revokeError ? <p className="task-detail-inline-error" role="alert">{revokeError}</p> : null}
+          <div className="axm-decide-actions">
+            <Button variant="danger" size="compact" disabled={revoking} onClick={() => void revokeSelection()}>
+              {revoking ? 'Revoking…' : 'Revoke connector selection'}
+            </Button>
+          </div>
+        </div>
+      )}
+      {revokeDone && <p className="change-request-muted" role="status">Connector selection revoked.</p>}
+      {revokeStepUpDialog}
       {pending && mayDecide && (
         <div className="axm-decide">
           <div className="form-group axm-deny-reason">
@@ -1026,7 +1180,7 @@ function ChangeRequestFullDetail({ approval, mayDecide, busy, labelOf, onDecide,
             <Button variant="danger" size="compact" icon={<XCircle size={16} />} disabled={busy} onClick={() => decide('deny')}>
               {busy ? 'Working…' : 'Deny'}
             </Button>
-            <Button variant="success" size="compact" icon={<BadgeCheck size={16} />} disabled={busy || outcome.invalid !== null || lifetimeInvalid || (knowledgeSource && confirmation.value === null) || (configuration && !facts)} onClick={() => decide('approve')}>
+            <Button variant="success" size="compact" icon={<BadgeCheck size={16} />} disabled={busy || (isBulk && !change.bulkDecisionDigest) || (!isBulk && (outcome.invalid !== null || lifetimeInvalid)) || (knowledgeSource && confirmation.value === null) || (configuration && !facts) || (isTaskConnectorConsent && !consentSnapshot)} onClick={() => decide('approve')}>
               {busy ? 'Working…' : narrowed ? 'Approve narrowed' : 'Approve as requested'}
             </Button>
           </div>

@@ -75,8 +75,9 @@ P_GRACE_AGE = 'P a grace token row whose sign-in precedes the request is refused
 S_OFF = 'S switching grace off refuses the mint and the spend of a token minted while it was on; batch likewise'
 R_COLLECT_MISMATCH = 'with a manifest that is not the binding is refused and mints nothing'
 C_EVERY_TARGET = 'every registered change target is classified, and the map names no target the table lacks'
-C_COUNT = 'the classes count L 2 + B 21 + H 55 = 78'
-C_KINDS = 'every kind other than change and grant is H, and grant is B'
+C_COUNT = 'the classes count L 2 + B 25 + H 62 = 89 after E1425, and the raw L 2 + B 24 + H 63 = 89 with its one named move undone'
+C_KINDS = 'every kind other than change, grant and credential (E1425) is H; grant and credential are B'
+C_Q1 = 'E1425 leaves credential.issue and warrant.resume H pending Q1, and identity.role, credential.scopes, warrant.edit and warrant.revoke H'
 C_GATES = '(a) every target with an operation field names its one exported constant, and its module gates through it'
 C_LITERALS = '(a) no validator compares an operation against a literal its module constants lack'
 C_DESTRUCTIVE_NAMED = '(a) a destructive operation value is named by the declaration'
@@ -160,8 +161,8 @@ CONTROLS = [
          "  'project.default_verifier', 'phase.default_verifier',"),
     ], {C_COUNT, C_L_SHAPE, G_NOT_LISTED, B_TEN}),
     ("B4: service.lifecycle is put in B with destructive 'never'", [
-        (MAP, "  'project.create_group_owned',\n] as const;",
-         "  'project.create_group_owned', 'service.lifecycle',\n] as const;"),
+        (MAP, "  'warrant.create',\n] as const;",
+         "  'warrant.create', 'service.lifecycle',\n] as const;"),
         (MAP, "  'task.delete', 'phase.delete', 'report.delete', 'knowledge.repository_erase', 'service.lifecycle',",
          "  'task.delete', 'phase.delete', 'report.delete', 'knowledge.repository_erase',"),
         (TABLE, "  'service.lifecycle': ['delete'],", "  'service.lifecycle': 'never',"),
@@ -209,12 +210,18 @@ CONTROLS = [
         (TABLE, "  'phase.goal': 'never',", "  'phase.goal': 'always',"),
     ], {C_LB_DESTRUCTIVE}),
     ('census 3: a root-tier target is put in B', [
-        (MAP, "  'project.create_group_owned',\n] as const;", "  'project.create_group_owned', 'grant.edit',\n] as const;"),
+        (MAP, "  'warrant.create',\n] as const;", "  'warrant.create', 'grant.edit',\n] as const;"),
         (MAP, "  'grant.edit', 'grant.revoke', 'identity.create',", "  'grant.revoke', 'identity.create',"),
     ], {C_COUNT, C_B_ROOT}),
-    ('census 3: a credential request is classed B', [
-        (MAP, "  credential: 'H',", "  credential: 'B',"),
+    ('census 3: an authority-edit request is classed B', [
+        (MAP, "  'authority-edit': 'H',", "  'authority-edit': 'B',"),
     ], {C_KINDS}),
+    # E1425 (design v0.2 C1): credential.issue joins a batch before the owner answers Q1.
+    # Its H example in the grace suite is credential.issue, so the two refusal tests fail too.
+    ('Q1: credential.issue is put in B', [
+        (MAP, "  'credential.scopes', 'credential.issue',", "  'credential.scopes',"),
+        (MAP, "  'warrant.create',\n] as const;", "  'warrant.create', 'credential.issue',\n] as const;"),
+    ], {C_Q1, C_COUNT, B_REFUSED_BEFORE, P_BATCH_CLASS}),
     ('census 3: the map is editable at runtime', [
         (MAP, 'export const CHANGE_TARGET_CLASS: Readonly<Record<string, ApprovalClass>> = Object.freeze(Object.fromEntries([',
          'export const CHANGE_TARGET_CLASS: Readonly<Record<string, ApprovalClass>> = (Object.fromEntries(['),

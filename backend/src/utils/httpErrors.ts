@@ -49,3 +49,13 @@ export class InvalidRequestFault extends RequestFaultError {
 export class ProjectTargetNotFoundFault extends NotFoundFault {
   constructor() { super('Project not found', 'PROJECT_NOT_FOUND'); }
 }
+
+/**
+ * The parent Task named by `parentId` on POST /tasks or PATCH /tasks/:id does
+ * not exist or is not readable to this caller (card 1aeae416, E454/V-92).
+ * ONE fixed class and ONE fixed message so an unreadable parent is
+ * indistinguishable from a missing one.
+ */
+export class ParentTargetNotFoundFault extends NotFoundFault {
+  constructor() { super('Parent task not found', 'PARENT_TASK_NOT_FOUND'); }
+}

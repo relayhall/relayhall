@@ -108,10 +108,76 @@
   grid-column: 1 / -1;
 }
 
-.timeline-panel-type-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-  gap: var(--space-1) var(--space-3);
+/* Card 4ce9c619 (owner E1436): the Scope control keeps its content width on
+   its own row and never runs past its shell. If a column is ever narrower
+   than both labels, the options wrap inside the shell instead of scrolling or
+   clipping ("My work" was cut off at the right edge). */
+.timeline-panel-scope {
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.timeline-panel-group .timeline-panel-scope {
+  flex-wrap: wrap;
+  overflow: visible;
+}
+
+/* When the options do wrap, each fills its own line, so the shell reads as
+   one stacked choice rather than a ragged row. */
+.timeline-panel-group .timeline-panel-scope .segmented-option {
+  flex: 1 1 auto;
+}
+
+/* The type and Access changes filters: toggle chips in the segmented
+   control's grammar (compact height, the well colour at rest, the accent
+   border and soft fill when on), so the panel reads as one control family. */
+.timeline-panel-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.timeline-panel-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--control-compact);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-full);
+  background: var(--bg-app);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-medium);
+  cursor: pointer;
+  transition: background var(--transition-fast) ease,
+    border-color var(--transition-fast) ease,
+    color var(--transition-fast) ease;
+}
+
+.timeline-panel-toggle:hover {
+  background: var(--bg-glass-hover);
+  color: var(--text-primary);
+}
+
+.timeline-panel-toggle:has(input:checked) {
+  border-color: var(--accent-color);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.timeline-panel-toggle:has(input:focus-visible) {
+  box-shadow: var(--focus-ring);
+}
+
+.timeline-panel-toggle-mark {
+  display: none;
+  flex-shrink: 0;
+}
+
+.timeline-panel-toggle:has(input:checked) .timeline-panel-toggle-mark {
+  display: inline-block;
 }
 
 .timeline-panel-field {
@@ -120,15 +186,6 @@
   gap: var(--space-1);
   min-width: 0;
   color: var(--text-secondary);
-  font-size: var(--text-sm);
-}
-
-.timeline-panel-check {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-height: var(--control-compact);
-  color: var(--text-primary);
   font-size: var(--text-sm);
 }
 
@@ -173,11 +230,16 @@
 }
 
 .timeline-panel-item {
+  position: relative;
   display: flex;
   align-items: flex-start;
   gap: var(--space-3);
   padding: var(--space-3);
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.timeline-panel-item:has(a.timeline-panel-item-subject:hover) {
+  background: var(--bg-surface-hover);
 }
 
 .timeline-panel-item:last-child {
@@ -232,6 +294,12 @@ a.timeline-panel-item-subject {
   color: var(--text-accent);
 }
 
+a.timeline-panel-item-subject::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
 .timeline-panel-item-what {
   color: var(--text-secondary);
   font-size: var(--text-sm);
@@ -282,6 +350,13 @@ a.timeline-panel-item-subject {
   text-align: center;
 }
 
+/* Touch layouts keep the WCAG target floor, as the segmented control does. */
+@media (max-width: 767px) {
+  .timeline-panel-toggle {
+    min-height: 44px;
+  }
+}
+
 @media (max-width: 640px) {
   .timeline-panel-search {
     flex-basis: 100%;
@@ -293,4 +368,145 @@ a.timeline-panel-item-subject {
   .timeline-panel-field .form-input {
     width: 100%;
   }
+}
+
+
+.timeline-batch-row {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.timeline-batch-row--compact {
+  padding: var(--space-2) var(--space-3);
+}
+
+.timeline-batch-row--active {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.timeline-batch-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.timeline-batch-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.timeline-batch-icon {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.timeline-batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.timeline-batch-status {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.timeline-batch-drift {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+}
+
+.timeline-batch-drift-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.timeline-batch-drift-list {
+  margin: 0;
+  padding-left: var(--space-4);
+  color: var(--text-secondary);
+}
+
+.timeline-batch-members {
+  list-style: none;
+  margin: 0;
+  padding: var(--space-2) 0 0;
+  border-top: 1px solid var(--border-subtle);
+  display: grid;
+  gap: var(--space-2);
+}
+
+.timeline-batch-member {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.timeline-batch-member-link {
+  color: var(--text-primary);
+  text-decoration: none;
+  font-weight: var(--font-medium);
+}
+
+.timeline-batch-member-link:hover {
+  text-decoration: underline;
+}
+
+.timeline-batch-member-link:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-radius: var(--radius-control);
+}
+
+.timeline-batch-member-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.timeline-batch-member-status {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.timeline-batch-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.timeline-batch-project {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.timeline-batch-time {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
 }

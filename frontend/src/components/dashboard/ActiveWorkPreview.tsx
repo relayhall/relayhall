@@ -1,10 +1,12 @@
 import { authenticatedFetch } from '../../utils/auth';
+import { formatDateTime } from '../../utils/dateFormat';
 import React, { useState, useEffect, useId, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { CheckCircle2, ChevronRight, Circle, Clock, RefreshCw, RotateCw } from 'lucide-react';
 import { Task, Subtask } from '../../types/task';
 import './ActiveWorkPreview.css';
 import { isIntentionalAbort } from '../../utils/fetchAbort';
+import { createVisibilityAwareInterval } from '../../utils/visibilityPolling';
 import { Button } from '../Button';
 import { useMyPrincipal } from '../../hooks/usePrincipals';
 import { agentWriteAge, useTaskAgentWrites, type TaskAgentWrite } from '../../hooks/useTaskAgentWrites';
@@ -82,8 +84,7 @@ export const ActiveWorkPreview: React.FC = () => {
 
   useEffect(() => {
     fetchInProgressTasks();
-    const interval = setInterval(fetchInProgressTasks, 15000);
-    return () => clearInterval(interval);
+    return createVisibilityAwareInterval(fetchInProgressTasks, 15000);
   }, []);
 
   const fetchInProgressTasks = async () => {
@@ -181,7 +182,9 @@ export const ActiveWorkPreview: React.FC = () => {
               ) : null}
               <div className="active-work-task-item">
                 <div className="active-work-task-item-header">
-                  <h3 className="active-work-task-item-title">{task.title}</h3>
+                  <h3 className="active-work-task-item-title">
+                    <Link className="active-work-task-link" to={`/tasks/${task.id}`}>{task.title}</Link>
+                  </h3>
                   <span
                     className="active-work-preview-priority"
                     style={{ color: getPriorityColor(task.priority) }}
@@ -212,8 +215,14 @@ export const ActiveWorkPreview: React.FC = () => {
                   )}
 
                   <span className="active-work-preview-meta-item">
-                    <Clock size={16} />
-                    {timeAgo(task.updated)}
+                    <Clock size={16} aria-hidden="true" />
+                    <time
+                      dateTime={task.updated}
+                      title={formatDateTime(task.updated, task.updated)}
+                      aria-label={`${timeAgo(task.updated)}, ${formatDateTime(task.updated, task.updated)}`}
+                    >
+                      {timeAgo(task.updated)}
+                    </time>
                   </span>
                 </div>
 

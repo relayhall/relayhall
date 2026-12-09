@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "platforms": {
+    "windows-x64": {
+      "platform": "windows",
+      "architecture": "x64",
+      "runtimeName": "cpython-embed-windows-x64",
+      "pythonVersion": "3.13.12",
+      "archiveFilename": "python-3.13.12-embed-amd64.zip",
+      "url": "https://www.python.org/ftp/python/3.13.12/python-3.13.12-embed-amd64.zip",
+      "sha256": "76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0",
+      "sizeBytes": 10941233,
+      "stdlibZip": "python313.zip",
+      "pthFile": "python313._pth",
+      "prunePrefixes": [
+        "test/",
+        "ensurepip/",
+        "idlelib/",
+        "lib2to3/",
+        "tkinter/",
+        "turtledemo/",
+        "pydoc_data/",
+        "curses/",
+        "xmlrpc/",
+        "wsgiref/",
+        "dbm/"
+      ],
+      "pruneExact": [
+        "pydoc.pyc",
+        "doctest.pyc",
+        "pdb.pyc",
+        "mailbox.pyc",
+        "turtle.pyc"
+      ],
+      "runtimeComponents": [
+        {
+          "name": "cpython",
+          "version": "3.13.12",
+          "purl": "pkg:generic/cpython@3.13.12?arch=amd64&os=windows",
+          "license": "PSF-2.0",
+          "files": ["python.exe", "pythonw.exe", "python313.dll", "python3.dll", "python313.zip"]
+        },
+        {
+          "name": "openssl",
+          "version": "3.0.18",
+          "purl": "pkg:generic/openssl@3.0.18?arch=amd64&os=windows",
+          "license": "Apache-2.0",
+          "files": ["libcrypto-3.dll", "libssl-3.dll", "_ssl.pyd", "_hashlib.pyd"]
+        },
+        {
+          "name": "sqlite",
+          "version": "3.50.4",
+          "purl": "pkg:generic/sqlite@3.50.4?arch=amd64&os=windows",
+          "license": "blessing",
+          "files": ["sqlite3.dll", "_sqlite3.pyd"]
+        },
+        {
+          "name": "libffi",
+          "version": "3.4.6",
+          "purl": "pkg:generic/libffi@3.4.6?arch=amd64&os=windows",
+          "license": "MIT",
+          "files": ["libffi-8.dll", "_ctypes.pyd"]
+        },
+        {
+          "name": "expat",
+          "version": "2.6.4",
+          "purl": "pkg:generic/expat@2.6.4?arch=amd64&os=windows",
+          "license": "MIT",
+          "files": ["pyexpat.pyd"]
+        },
+        {
+          "name": "zlib",
+          "version": "1.3.1",
+          "purl": "pkg:generic/zlib@1.3.1?arch=amd64&os=windows",
+          "license": "Zlib",
+          "files": ["python313.dll"]
+        },
+        {
+          "name": "bzip2",
+          "version": "1.0.8",
+          "purl": "pkg:generic/bzip2@1.0.8?arch=amd64&os=windows",
+          "license": "bzip2-1.0.6",
+          "files": ["_bz2.pyd"]
+        },
+        {
+          "name": "xz-lzma",
+          "version": "5.6.3",
+          "purl": "pkg:generic/xz@5.6.3?arch=amd64&os=windows",
+          "license": "0BSD",
+          "files": ["_lzma.pyd"]
+        },
+        {
+          "name": "mpdecimal",
+          "version": "4.0.0",
+          "purl": "pkg:generic/mpdecimal@4.0.0?arch=amd64&os=windows",
+          "license": "BSD-2-Clause",
+          "files": ["_decimal.pyd"]
+        },
+        {
+          "name": "vcruntime140",
+          "version": "14.42",
+          "purl": "pkg:generic/microsoft-vcruntime140@14.42?arch=amd64&os=windows",
+          "license": "LicenseRef-Microsoft-VCRuntime-Redist",
+          "files": ["vcruntime140.dll", "vcruntime140_1.dll"]
+        }
+      ]
+    }
+  }
+}

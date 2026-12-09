@@ -92,7 +92,7 @@ export interface TelemetryScopeSql {
  * That is the ordinary signed-in person, and it is why a human sees their own
  * Connectors' sources without any grant.
  */
-function accountAtHeadOfChain(actor: AuthorizationActor): string | null {
+export function accountAtHeadOfChain(actor: AuthorizationActor): string | null {
   const links = actor.delegation?.links ?? null;
   if (links && links.length > 1 && !links[0].legacyIdentity) {
     const head = links[links.length - 1];
@@ -117,6 +117,76 @@ export function telemetryReadScopeFor(actor: AuthorizationActor): TelemetryReadS
   const accountId = accountAtHeadOfChain(actor);
   if (!accountId) return null;
   return { kind: 'account', accountId };
+}
+
+/**
+ * ── WHOSE SESSIONS: "MINE" OR "ALL I MAY SEE" (card 89796bca, owner ruling E1432) ──
+ *
+ * The Sessions list, its counts and the presence read take one more request
+ * choice, `whose`: `mine` (the default, by omission) is the sessions of the
+ * Account at the head of the caller's own chain; `all` is everything the
+ * caller's scope above already reaches. The choice can only NARROW: it never
+ * produces a scope wider than the one `telemetryReadScopeFor` derived, and it
+ * adds no member to the union, so owner ruling 623632b0 ("no third member")
+ * holds. Only a `root` scope has anything to narrow, so only root can widen
+ * by asking for `all`; for every other caller `mine` and `all` are the same
+ * set, and the answer says so (`whose: 'mine'`, `canWiden: false`).
+ *
+ * Root-ness is read from the A12.1 sentinel in the scope, never from the
+ * transport. A bearer is not root because no credential is ISSUED with root
+ * (an Account's own credential is refused root at issue, and every parented
+ * principal has root stripped live); a parentless credential that nonetheless
+ * carried root would be treated as root here, exactly as by
+ * `telemetryReadScopeFor`. The truth-table test pins that row.
+ */
+export type TelemetryWhose = 'mine' | 'all';
+
+/** The values `whose` accepts, in the order the help names them. */
+export const TELEMETRY_WHOSE_VALUES: readonly TelemetryWhose[] = Object.freeze(['mine', 'all'] as const);
+
+/** The result of {@link telemetryScopeForWhose}: the scope to read under and what to report. */
+export interface TelemetryWhoseScope {
+  /** The narrowing the read runs under: never wider than the input scope. */
+  readonly scope: TelemetryReadScope;
+  /** The EFFECTIVE choice: `all` only when the caller is root and asked for it. */
+  readonly whose: TelemetryWhose;
+  /** True only for a root caller: the switch changes nothing for anyone else. */
+  readonly canWiden: boolean;
+  /** The caller's own Account (the chain head), or null when it has none. */
+  readonly ownAccountId: string | null;
+}
+
+/**
+ * The request value, by SHAPE: absent → `mine`; exactly `mine` or `all` → that
+ * value; anything else (another spelling, an empty string, the parameter
+ * repeated) → null, which the route answers 400 INVALID_SESSION_WHOSE before
+ * anything is read. A refusal about the request, never about a row.
+ */
+export function parseTelemetryWhose(raw: unknown): TelemetryWhose | null {
+  if (raw === undefined) return 'mine';
+  if (raw === 'mine' || raw === 'all') return raw;
+  return null;
+}
+
+/**
+ * Narrow `scope` to the caller's choice. Narrow-only: the result is `root`
+ * only when the input is `root` AND `whose` is `all`. `null` means refuse
+ * (a root caller asking for its own Account when it resolves to none), and the
+ * route answers it with the same 403 as an unplaceable caller.
+ */
+export function telemetryScopeForWhose(
+  scope: TelemetryReadScope,
+  actor: AuthorizationActor,
+  whose: TelemetryWhose,
+): TelemetryWhoseScope | null {
+  const canWiden = scope.kind === 'root';
+  const ownAccountId = actor.authenticated ? accountAtHeadOfChain(actor) : null;
+  if (scope.kind === 'account') {
+    return { scope, whose: 'mine', canWiden, ownAccountId: scope.accountId };
+  }
+  if (whose === 'all') return { scope, whose: 'all', canWiden, ownAccountId };
+  if (!ownAccountId) return null;
+  return { scope: { kind: 'account', accountId: ownAccountId }, whose: 'mine', canWiden, ownAccountId };
 }
 
 /**

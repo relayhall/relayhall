@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 type Reply = { status: number; body: unknown };
 let replies: Record<string, Reply> = {};
+const requested: string[] = [];
 const posted: Array<{ url: string; body: unknown }> = [];
 
 vi.mock('../utils/auth', () => ({
@@ -28,7 +29,8 @@ vi.mock('../utils/auth', () => ({
       const reply = replies[`POST ${path}`] ?? { status: 404, body: { error: 'not found' } };
       return { ok: reply.status < 300, status: reply.status, json: async () => reply.body };
     }
-    const reply = replies[path] ?? { status: 404, body: { error: 'not found' } };
+    requested.push(path);
+    const reply = replies[path] ?? replies[path.split('?')[0]] ?? { status: 404, body: { error: 'not found' } };
     return { ok: reply.status < 300, status: reply.status, json: async () => reply.body };
   }),
 }));
@@ -59,7 +61,7 @@ function renderPage() {
   render(<MemoryRouter><DirectoryPage /></MemoryRouter>);
 }
 
-beforeEach(() => { posted.length = 0; });
+beforeEach(() => { requested.length = 0; posted.length = 0; });
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('the catalog', () => {
@@ -72,6 +74,52 @@ describe('the catalog', () => {
     expect(within(table).getByText('12')).toBeInTheDocument();
     expect(within(table).getAllByText('Company SSO')).toHaveLength(2);
     expect(within(table).getByRole('link', { name: 'Design team' })).toHaveAttribute('href', '/admin/groups');
+    expect(requested).toContain('/directory-group-references?limit=25&offset=0');
+  });
+
+  test('renders the full-width Load more bar with remaining count and appends page 2 on click', async () => {
+    populated();
+    replies['/directory-group-references?limit=25&offset=0'] = {
+      status: 200,
+      body: { success: true, references: [UNBOUND], total: 2, hasMore: true, nextOffset: 1 },
+    };
+    replies['/directory-group-references?limit=25&offset=1'] = {
+      status: 200,
+      body: { success: true, references: [BOUND], total: 2, hasMore: false, nextOffset: null },
+    };
+    renderPage();
+    expect(await screen.findByText('Engineering')).toBeInTheDocument();
+    expect(screen.queryByText('Design')).not.toBeInTheDocument();
+    const loadMoreBtn = screen.getByRole('button', { name: 'Load more directory groups (showing 1 of 2 — 1 remaining)' });
+    expect(loadMoreBtn.className).toContain('btn-full');
+
+    await userEvent.click(loadMoreBtn);
+    expect(await screen.findByText('Design')).toBeInTheDocument();
+    expect(screen.getByText('Showing 2 of 2 directory groups')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Load more directory groups/ })).not.toBeInTheDocument();
+  });
+
+  test('searches directory groups on the server and clears the search cleanly', async () => {
+    populated();
+    replies['/directory-group-references?limit=25&offset=0'] = {
+      status: 200,
+      body: { success: true, references: [UNBOUND, BOUND], total: 2, hasMore: false, nextOffset: null },
+    };
+    replies['/directory-group-references?limit=25&offset=0&q=design'] = {
+      status: 200,
+      body: { success: true, references: [BOUND], total: 1, hasMore: false, nextOffset: null },
+    };
+    renderPage();
+    expect(await screen.findByText('Engineering')).toBeInTheDocument();
+
+    await userEvent.type(screen.getByLabelText('Search directory groups'), 'design');
+    await waitFor(() => expect(requested).toContain('/directory-group-references?limit=25&offset=0&q=design'));
+    await waitFor(() => expect(screen.queryByText('Engineering')).not.toBeInTheDocument());
+    expect(screen.getByText('Design')).toBeInTheDocument();
+    expect(screen.getByText('Showing 1 of 1 directory groups')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Clear directory group search' }));
+    expect(await screen.findByText('Engineering')).toBeInTheDocument();
   });
 
   test('Use this group is offered for an unbound row only, and posts the chosen name', async () => {

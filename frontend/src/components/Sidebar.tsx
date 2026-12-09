@@ -1,10 +1,11 @@
 import { PluginSidebarWidget } from './PluginSidebarWidget';
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Menu, X, LogOut, ChevronDown, Puzzle, Settings, Shield, User } from 'lucide-react';
 import { getSidebarGroups, NavGroupMeta, NavItem, type NavAudience } from '../config/navigation';
 import './Sidebar.css';
 import { usePlugins } from '../contexts/PluginContext';
+import { useRelayHallConfig } from '../contexts/RelayHallConfigContext';
 import { auth } from '../utils/auth';
 import { orbStatusBus, attachOrbStatusForwarder } from '../utils/orbStatus';
 import { StatusOrb } from './StatusOrb';
@@ -27,14 +28,17 @@ const MOBILE_SIDEBAR_QUERY = '(max-width: 1279px)';
 
 /**
  * The identity widget is the one the circular avatar host has always carried.
- * The name lives in exactly ONE place: `hasOrbWidget` and the avatar host both
- * decide through this predicate, so a deployment without the widget still falls
- * back to the legacy avatar and no second plugin name is ever hardcoded.
- * The value is the registry id a plugin ships under: a plugin relies on it, so
- * it is behaviour and stays as it is.
+ * The names live in exactly ONE place: `hasOrbWidget` and the avatar host both
+ * decide through this ordered list, so a deployment without the widget still
+ * falls back to the legacy avatar.
+ * Card 6f981219 (design C1): an ORDERED list, new first. The first name with a
+ * healthy `rh.plugin/1` widget wins; the old name stays as the fallback so
+ * today's installation keeps working. The values are the registry ids plugins
+ * ship under: plugins rely on them, so they are behaviour. A candidate that
+ * loses is not drawn anywhere else: ONE identity widget, never two.
  */
-const IDENTITY_WIDGET_PLUGIN = 'nim-orb';
-const isIdentityWidget = (plugin: { name: string }) => plugin.name === IDENTITY_WIDGET_PLUGIN;
+const IDENTITY_WIDGET_PLUGINS: readonly string[] = Object.freeze(['relayhall-orb', 'nim-orb']);
+const isIdentityWidget = (plugin: { name: string }) => IDENTITY_WIDGET_PLUGINS.includes(plugin.name);
 
 /**
  * The identity widget's VISIBLE name. It used to be derived from the plugin
@@ -68,14 +72,18 @@ export function Sidebar({ connected }: SidebarProps) {
   ));
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const location = useLocation();
+  // Card 6f981219 (design C2): the in-app router a widget's `relayhall-plugin-open` resolves through.
+  const navigate = useNavigate();
+  const openFromWidget = useCallback((to: string) => navigate(to), [navigate]);
 
-  useEffect(() => { setMobileOpen(false); }, [location.pathname]);
+  useEffect(() => { setMobileOpen(false); }, [location.pathname, location.search]);
   const { plugins, pluginSidebarItems, loading: pluginsLoading } = usePlugins();
-  const { me } = useMyPrincipal();
+  const { runtime: appearanceRuntime } = useRelayHallConfig();
+  const { me, scopes } = useMyPrincipal();
   // RH-LENSES-d (card 4e159741): the sections are drawn for the server's lens
   // answer, which decides nothing but what is rendered.
   const { lenses } = useMyLenses();
-  const navAudience: NavAudience = { lenses };
+  const navAudience: NavAudience = { lenses, scopes };
   // ONE ADMINISTRATION LINK (card 94e78d19, slice ADM-S4; design "One
   // Administration area" v3, sections 3.1 and 5.1 rules 3, 4 and 6). The
   // sidebar's Administration group gave way to one link above Settings. It is
@@ -105,9 +113,11 @@ export function Sidebar({ connected }: SidebarProps) {
   // predicate `hasOrbWidget` has always used; everything else renders in its own
   // block below the avatar instead of sharing the avatar's circle.
   const widgetPlugins = plugins.filter(p => p.healthy && p.schema_version === 'rh.plugin/1' && !!p.sidebar_widget);
-  const identityWidget = widgetPlugins.find(isIdentityWidget) ?? null;
+  const identityWidget = IDENTITY_WIDGET_PLUGINS
+    .map(name => widgetPlugins.find(p => p.name === name))
+    .find((p): p is PluginInfo => p !== undefined) ?? null;
   const hasOrbWidget = identityWidget !== null;
-  const sidebarWidgets = widgetPlugins.filter(p => p !== identityWidget);
+  const sidebarWidgets = widgetPlugins.filter(p => !isIdentityWidget(p));
 
   // Keep the orb-status bus (also the identity-widget plugin payload) aware of the
   // websocket connection state — the only live signal the sidebar owns now.
@@ -146,6 +156,7 @@ export function Sidebar({ connected }: SidebarProps) {
 
   return (
     <>
+      <div className="sidebar-mobile-bar" role="region" aria-label="Navigation and account bar">
       <button
         ref={menuButtonRef}
         className="sidebar-hamburger"
@@ -210,6 +221,7 @@ export function Sidebar({ connected }: SidebarProps) {
       {mobileLayout && !mobileOpen && me && (
         <NotificationBell className={me.handle ? 'sidebar-mobile-bell sidebar-mobile-bell--in-chip' : 'sidebar-mobile-bell'} />
       )}
+      </div>
 
       <div
         className={`sidebar-backdrop ${mobileOpen ? 'sidebar-backdrop-visible' : ''}`}
@@ -275,6 +287,7 @@ export function Sidebar({ connected }: SidebarProps) {
         <IdentityWidgetHost
           key={identityWidget?.name ?? 'identity'}
           identityWidget={identityWidget}
+          onOpen={openFromWidget}
           hasOrbWidget={hasOrbWidget}
           legacyPlugins={plugins.filter(p => p.schema_version !== 'rh.plugin/1')}
         />
@@ -323,7 +336,7 @@ export function Sidebar({ connected }: SidebarProps) {
         {sidebarWidgets.length > 0 && (
           <div className="sidebar-plugin-widgets">
             {sidebarWidgets.map(p => (
-              <PluginWidgetBlock key={p.name} plugin={p} label={widgetLabel(p.name)} />
+              <PluginWidgetBlock key={p.name} plugin={p} label={widgetLabel(p.name)} onOpen={openFromWidget} />
             ))}
           </div>
         )}
@@ -398,10 +411,32 @@ export function Sidebar({ connected }: SidebarProps) {
             sidebar carries no DEPLOYMENT identity — that lives on the login
             page — so this is the software naming itself and nothing more. Fixed
             attribution (§5.3): no Appearance field reaches it. */}
-        <div className="sidebar-product-line">
+        <div className={`sidebar-product-line${appearanceRuntime?.sidebarFooterPosition === 'below' ? ' sidebar-product-line--below' : ''}`}>
           <Link to="/about" className="sidebar-product-link" aria-label="About RelayHall">
             <Wordmark height={13} mono quiet />
           </Link>
+          {appearanceRuntime?.sidebarFooterText && (
+            <>
+              {appearanceRuntime.sidebarFooterPosition !== 'below' && (
+                <span className="sidebar-product-sep" aria-hidden="true">|</span>
+              )}
+              {appearanceRuntime.sidebarFooterUrl ? (
+                <a
+                  href={appearanceRuntime.sidebarFooterUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="sidebar-product-custom"
+                  title={appearanceRuntime.sidebarFooterText}
+                >
+                  {appearanceRuntime.sidebarFooterText}
+                </a>
+              ) : (
+                <span className="sidebar-product-custom" title={appearanceRuntime.sidebarFooterText}>
+                  {appearanceRuntime.sidebarFooterText}
+                </span>
+              )}
+            </>
+          )}
         </div>
       </aside>
     </>
@@ -473,8 +508,9 @@ function WidgetDisclosureLabel({ label, collapsed, toggle, bodyId, section = fal
  * its accessible name (E64), so a screen reader announces "Activity Status",
  * never the plugin id.
  */
-function IdentityWidgetHost({ identityWidget, hasOrbWidget, legacyPlugins }: {
+function IdentityWidgetHost({ identityWidget, hasOrbWidget, legacyPlugins, onOpen }: {
   identityWidget: PluginInfo | null;
+  onOpen: (to: string) => void;
   hasOrbWidget: boolean;
   legacyPlugins: { name: string; healthy: boolean }[];
 }) {
@@ -505,7 +541,7 @@ function IdentityWidgetHost({ identityWidget, hasOrbWidget, legacyPlugins }: {
             height instead of clipping the page into a 180px circle. */}
         <div className={`avatar-container${hasOrbWidget ? ' avatar-container--widget' : ''}`}>
           {identityWidget
-            ? <PluginSidebarWidget key={identityWidget.name} plugin={identityWidget} title={IDENTITY_WIDGET_LABEL} />
+            ? <PluginSidebarWidget key={identityWidget.name} plugin={identityWidget} title={IDENTITY_WIDGET_LABEL} onOpen={onOpen} />
             : <OrbAvatar state="idle" plugins={legacyPlugins} />}
         </div>
       </div>
@@ -520,7 +556,7 @@ function IdentityWidgetHost({ identityWidget, hasOrbWidget, legacyPlugins }: {
  * the iframe stays in the document, so the host/widget bridge and the widget's
  * declared height survive a collapse and nothing re-handshakes on expand.
  */
-function PluginWidgetBlock({ plugin, label }: { plugin: PluginInfo; label: string }) {
+function PluginWidgetBlock({ plugin, label, onOpen }: { plugin: PluginInfo; label: string; onOpen: (to: string) => void }) {
   const { collapsed, toggle, bodyId } = useWidgetDisclosure(plugin.name);
   const section = isSectionFrame(plugin);
 
@@ -533,7 +569,7 @@ function PluginWidgetBlock({ plugin, label }: { plugin: PluginInfo; label: strin
         aria-hidden={collapsed || undefined}
         {...(collapsed ? { inert: '' } : {})}
       >
-        <PluginSidebarWidget plugin={plugin} title={label} section={section} />
+        <PluginSidebarWidget plugin={plugin} title={label} section={section} onOpen={onOpen} />
       </div>
     </section>
   );

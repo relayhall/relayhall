@@ -284,3 +284,33 @@ export function frontMatterTitle(properties: ReadonlyMap<string, FrontMatterValu
   const text = value.text.trim();
   return text === '' ? undefined : text;
 }
+
+const TRUNCATED_YAML_LINE = /^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*:[ \t]*.*|[ \t]*-[ \t]*.*|[ \t]+\S.*|[ \t]*)$/;
+const TRUNCATED_YAML_KEY = /^[A-Za-z0-9_][A-Za-z0-9_.-]*:[ \t]*/;
+
+/**
+ * Strip complete OR truncated leading YAML front-matter from a search snippet.
+ * Returns empty string when a snippet consists exclusively of unclosed leading
+ * YAML front-matter so metadata-only excerpts render nothing.
+ */
+export function stripLeadingFrontMatterForSnippet(raw: string): string {
+  if (!raw) return '';
+  const split = splitFrontMatter(raw);
+  if (split.status !== 'none') return split.body;
+
+  const trimmedStart = raw.replace(/^\uFEFF/, '');
+  const openMatch = /^---[ \t]*(?:\r?\n|$)/.exec(trimmedStart);
+  if (!openMatch) return raw;
+
+  const afterFence = trimmedStart.slice(openMatch[0].length);
+  if (!afterFence.trim()) return '';
+  const lines = afterFence.split(/\r?\n/);
+  const firstNonEmpty = lines.find((line) => line.trim().length > 0);
+  if (!firstNonEmpty || !TRUNCATED_YAML_KEY.test(firstNonEmpty)) return raw;
+
+  const completeLines = lines.slice(0, -1);
+  if (completeLines.every((line) => TRUNCATED_YAML_LINE.test(line))) {
+    return '';
+  }
+  return raw;
+}

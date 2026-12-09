@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
-import { useInfiniteQuery } from '@tanstack/react-query';
+import { useEffect, useId, useRef, useState } from 'react';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown } from 'lucide-react';
-import { useLocation, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { authenticatedFetch } from '../../utils/auth';
 import { timelineRendererFor } from './taskTimelineRendererRegistry';
 import { SegmentedControl } from '../ui/SegmentedControl';
@@ -9,6 +9,7 @@ import { Button } from '../Button';
 import { IconButton } from '../ui/IconButton';
 import type { DirectoryPrincipal } from '../principals/principalDirectory';
 import { formatDateTime, formatDayLabel } from '../../utils/dateFormat';
+import { makeIdempotencyKey } from '../../utils/resources';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -105,6 +106,44 @@ function actorLabel(event: TimelineEvent, directory?: Map<string, DirectoryPrinc
   return event.actor ? `unattributed · ${event.actor}` : 'unattributed';
 }
 
+const REPORT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The Report an event names in its metadata (link and unlink entries, Report events), when it carries a well-formed id. */
+export function timelineReportId(event: TimelineEvent): string | null {
+  const value = event.metadata?.reportId;
+  return typeof value === 'string' && REPORT_ID.test(value) ? value.toLowerCase() : null;
+}
+
+interface TimelineReportSummary { id: string; title: string; author: string | null }
+
+/**
+ * E1198.1: a Report entry names its Report (title and verified author) and
+ * links to it. The name comes from the caller's own point read, GET
+ * /reports/{id}, which conceals a Report the caller cannot read as not found:
+ * such a Report is never named (the server already drops link entries for an
+ * unreadable Report from the stream).
+ */
+function TimelineReportName({ reportId }: { reportId: string }) {
+  const report = useQuery({
+    queryKey: ['timeline-report-name', reportId],
+    staleTime: 60_000,
+    retry: false,
+    queryFn: async (): Promise<TimelineReportSummary | null> => {
+      const response = await authenticatedFetch(`${API_BASE_URL}/reports/${encodeURIComponent(reportId)}`);
+      if (!response.ok) return null;
+      const data = await response.json().catch(() => ({}));
+      const read = data?.report;
+      if (!read || typeof read.title !== 'string') return null;
+      return { id: reportId, title: read.title, author: typeof read.author_actor_name === 'string' && read.author_actor_name ? read.author_actor_name : null };
+    },
+  });
+  if (!report.data) return null;
+  return <p className="task-timeline-report-name">
+    Report: <Link className="task-timeline-report-link" to={`/reports/${report.data.id}`}>{report.data.title}</Link>
+    {report.data.author ? <span> · by {report.data.author}</span> : null}
+  </p>;
+}
+
 function TimelineEventItem({ event, highlighted, directory }: { event: TimelineEvent; highlighted: boolean; directory?: Map<string, DirectoryPrincipal> }) {
   const [expanded, setExpanded] = useState(false);
   const renderer = timelineRendererFor(event);
@@ -117,6 +156,7 @@ function TimelineEventItem({ event, highlighted, directory }: { event: TimelineE
   // authored and reported events are cards that preview their own text.
   const system = event.provenance === 'system' || !event.provenance;
   const preview = !system && !redacted && !expanded && event.description ? event.description : '';
+  const reportId = timelineReportId(event);
   return <li id={`event-${event.id}`} className={`task-timeline-event task-timeline-event--${renderer.className}${system ? ' task-timeline-event--system' : ''}${redacted ? ' task-timeline-event--redacted' : ''}${highlighted ? ' task-timeline-event--highlighted' : ''}`}>
     <div className="task-timeline-event-icon"><Icon size={16} aria-hidden="true" /></div>
     <div className="task-timeline-event-body">
@@ -139,8 +179,9 @@ function TimelineEventItem({ event, highlighted, directory }: { event: TimelineE
             via gateway ({event.viaGateway.slug ?? 'gateway'})
           </span>
         )}
-        <time dateTime={event.at} title={absoluteDate(event.at)}>{relativeDate(event.at)}</time>
+        <time dateTime={event.at} title={absoluteDate(event.at)}>{relativeDate(event.at)}<span className="sr-only">, {absoluteDate(event.at)}</span></time>
       </div>
+      {reportId && !redacted ? <TimelineReportName reportId={reportId} /> : null}
       {/* Plain text, React-escaped: board text is data and never markup. */}
       {preview ? <p className="task-timeline-event-preview">{preview}</p> : null}
       {redacted && event.redaction ? <p className="task-timeline-redaction-tombstone">
@@ -148,6 +189,82 @@ function TimelineEventItem({ event, highlighted, directory }: { event: TimelineE
       </p> : expanded ? <div id={detailId} className="task-timeline-event-detail">{renderer.renderDetail(event)}</div> : null}
     </div>
   </li>;
+}
+
+/** The stream's own entry limit (TASK_STREAM_ENTRY_LIMIT); a longer note would be auto-promoted to a Report. */
+export const TASK_NOTE_LIMIT = 8192;
+
+/** The append door's refusals, in plain words. */
+export function taskNoteRefusalMessage(status: number, data: { code?: unknown; error?: unknown }): string {
+  const code = typeof data.code === 'string' ? data.code : '';
+  if (code === 'SCOPE_CEILING' || status === 403) return 'You are not allowed to add notes to this Task.';
+  if (status === 404) return 'This Task was not found, or you cannot read it.';
+  if (code === 'INVALID_STREAM_CONTENT') return 'Write the note first.';
+  if (code === 'TASK_REVIEW_EVIDENCE_BUSY') return 'A review is using this Task right now. Try again in a moment.';
+  if (status === 429) return 'Too many requests. Try again in a moment.';
+  return 'The note was not added.';
+}
+
+/**
+ * E1191 S-TASK-COMMENT: the dashboard's writer for the Task stream. It sends
+ * exactly what the CLI's `task-append` and the MCP tool
+ * `relayhall_task_stream_append` send: POST /tasks/{id}/stream with the note
+ * as `content`, the server's default entry type (handover.note, which the
+ * "Handovers & reports" filter shows) and a fresh Idempotency-Key per note,
+ * reused on a retry of the same text. The server decides who may write
+ * (tasks:write); a refusal is shown in plain words.
+ */
+export function TaskTimelineComposer({ taskId }: { taskId: string }) {
+  const queryClient = useQueryClient();
+  const fieldId = useId();
+  const hintId = useId();
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [refusal, setRefusal] = useState('');
+  const [notice, setNotice] = useState('');
+  // One key per note text: a retry after a lost answer is the same request.
+  const attempt = useRef<{ text: string; key: string } | null>(null);
+  const trimmed = note.trim();
+  const submit = async () => {
+    if (busy || !trimmed) return;
+    if (attempt.current?.text !== note) attempt.current = { text: note, key: makeIdempotencyKey() };
+    setBusy(true); setRefusal(''); setNotice('');
+    try {
+      const response = await authenticatedFetch(`${API_BASE_URL}/tasks/${encodeURIComponent(taskId)}/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': attempt.current.key },
+        body: JSON.stringify({ content: note }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || data.success === false) { setRefusal(taskNoteRefusalMessage(response.status, data)); return; }
+      attempt.current = null;
+      setNote('');
+      setNotice('Note added.');
+      await queryClient.invalidateQueries({ queryKey: ['task-timeline', taskId] });
+    } catch {
+      setRefusal('The note could not be sent. Check your connection and try again.');
+    } finally { setBusy(false); }
+  };
+  return <form className="task-detail-section-editor task-timeline-composer" aria-label="Note composer" onSubmit={event => { event.preventDefault(); void submit(); }}>
+    <label htmlFor={fieldId}>Add a note</label>
+    <textarea
+      id={fieldId}
+      value={note}
+      rows={3}
+      maxLength={TASK_NOTE_LIMIT}
+      aria-describedby={hintId}
+      disabled={busy}
+      onChange={event => { setNote(event.target.value); setNotice(''); }}
+      onKeyDown={event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void submit(); } }}
+    />
+    <p id={hintId} className="task-timeline-composer-hint">Plain text, added to this Task's activity. {note.length} of {TASK_NOTE_LIMIT} characters. Ctrl+Enter posts.</p>
+    <div className="task-detail-editor-actions">
+      <Button type="submit" variant="primary" size="compact" disabled={busy || !trimmed}>{busy ? 'Posting…' : 'Post note'}</Button>
+      {note ? <Button variant="secondary" size="compact" disabled={busy} onClick={() => { setNote(''); setRefusal(''); }}>Clear</Button> : null}
+    </div>
+    {refusal ? <p className="task-detail-inline-error" role="alert">{refusal}</p> : null}
+    {notice ? <p className="task-detail-empty-line" role="status">{notice}</p> : null}
+  </form>;
 }
 
 export function TaskTimeline({ taskId, directory }: { taskId: string; directory?: Map<string, DirectoryPrincipal> }) {
@@ -229,6 +346,7 @@ export function TaskTimeline({ taskId, directory }: { taskId: string; directory?
       onChange={selectFilter}
       options={TIMELINE_FILTERS.map(item => ({ value: item.value, label: item.label }))}
     />
+    <TaskTimelineComposer taskId={taskId} />
     {sourcesUnavailable.length ? <p className="task-timeline-partial-error" role="alert">
       Some history could not be loaded — <Button variant="secondary" size="compact" onClick={() => void timelineQuery.refetch()}>Retry</Button>
       <span className="sr-only"> Unavailable sources: {sourcesUnavailable.join(', ')}.</span>

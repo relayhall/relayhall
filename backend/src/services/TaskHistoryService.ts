@@ -22,6 +22,7 @@ export interface TaskActor {
   role?: string;
   authMethod?: import('./AuditService').AuditAuthMethod;
   credentialId?: string | null;
+  isAutomationConnector?: boolean;
   /** Server-resolved session identity; never accepted from a Task payload. */
   sessionId?: string | null;
   /**
@@ -33,6 +34,9 @@ export interface TaskActor {
    * actor to gain authority.
    */
   authorization?: import('./AuthorizationService').AuthorizationActor;
+  acknowledgeShepherd?: boolean;
+  /** CC-4: full caller context for §3.7 locked-connector visibility checks. */
+  consentCaller?: import('./TaskContentConsentService').ConsentCaller;
 }
 
 /** How long a pre-063 task_history schema read stays trusted. */
@@ -140,6 +144,56 @@ class TaskHistoryService {
     }
   }
 
+  private async queryNewestStatusRow<T = Record<string, unknown>>(
+    taskId: string,
+    selectCols: string,
+    whereExtra: string,
+    client?: PoolClient
+  ): Promise<T | null> {
+    const columns = await this.getColumns(client ?? pool);
+    if (columns.size === 0) return null;
+    const fieldColumn = columns.has('field') ? 'field' : (columns.has('event_type') ? 'event_type' : null);
+    if (!fieldColumn) return null;
+    const result = await (client ?? pool).query(
+      `SELECT ${selectCols} FROM (
+         SELECT old_value, new_value, created_at,
+           DENSE_RANK() OVER (ORDER BY created_at DESC NULLS FIRST) AS recency,
+           COUNT(*) OVER (PARTITION BY created_at) AS same_time
+         FROM task_history WHERE task_id = $1 AND ${fieldColumn} = 'status'
+       ) AS status_history
+       WHERE recency = 1 AND same_time = 1 AND created_at IS NOT NULL${whereExtra}`,
+      [taskId]
+    );
+    return (result.rows[0] as T | undefined) ?? null;
+  }
+
+  /**
+   * Uniquely newest status transition row, or null when no status history exists
+   * or equal latest timestamps make ordering ambiguous.
+   */
+  async latestStatusTransition(
+    taskId: string,
+    client?: PoolClient
+  ): Promise<{ oldValue: string | null; newValue: string | null } | null> {
+    try {
+      const row = await this.queryNewestStatusRow<{ old_value?: unknown; new_value?: unknown }>(
+        taskId,
+        'old_value, new_value',
+        '',
+        client
+      );
+      if (!row) return null;
+      return {
+        oldValue: typeof row.old_value === 'string' ? row.old_value : null,
+        newValue: typeof row.new_value === 'string' ? row.new_value : null,
+      };
+    } catch (err) {
+      if (client) throw err;
+      logCaughtFailure('[TaskHistoryService] latest-status lookup failed', err);
+      return null;
+    }
+  }
+
   /**
    * Prior value only when the unique newest status transition enters Archived.
    * Never skip later non-archive transitions to reuse an earlier archive cycle.
@@ -149,23 +203,13 @@ class TaskHistoryService {
    */
   async priorStatusBeforeArchive(taskId: string, client?: PoolClient): Promise<string | null> {
     try {
-      const columns = await this.getColumns(client ?? pool);
-      if (columns.size === 0) return null;
-      const fieldColumn = columns.has('field') ? 'field' : (columns.has('event_type') ? 'event_type' : null);
-      if (!fieldColumn) return null;
-      const result = await (client ?? pool).query(
-        `SELECT old_value FROM (
-           SELECT old_value, new_value, created_at,
-             DENSE_RANK() OVER (ORDER BY created_at DESC NULLS FIRST) AS recency,
-             COUNT(*) OVER (PARTITION BY created_at) AS same_time
-           FROM task_history WHERE task_id = $1 AND ${fieldColumn} = 'status'
-         ) AS status_history
-         WHERE recency = 1 AND same_time = 1 AND created_at IS NOT NULL
-           AND new_value = 'archived'`,
-        [taskId]
+      const row = await this.queryNewestStatusRow<{ old_value?: unknown }>(
+        taskId,
+        'old_value',
+        "\n         AND new_value = 'archived'",
+        client
       );
-      const prior = result.rows[0]?.old_value;
-      return typeof prior === 'string' ? prior : null;
+      return typeof row?.old_value === 'string' ? row.old_value : null;
     } catch (err) {
       if (client) throw err;
       logCaughtFailure('[TaskHistoryService] prior-status lookup failed', err);

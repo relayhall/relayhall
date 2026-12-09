@@ -26,6 +26,7 @@ import { phaseService, PhaseError, PHASE_STATUSES } from '../services/PhaseServi
 import { charterService } from '../services/CharterService';
 import { lifecyclePolicyDenialEnvelope } from '../services/LifecyclePolicyService';
 import { setDefaultVerifier } from './defaultVerifierRoute';
+import { setDefaultShepherd, getDefaultRoleProfiles, setDefaultRoleProfile } from './defaultRoleDefaultsRoute';
 import { objectRoleService } from '../services/ObjectRoleService';
 import type { FeedActorRef } from '../services/FeedEventService';
 
@@ -247,11 +248,26 @@ router.put('/:id/default-verifier', async (req: Request, res: Response): Promise
   await setDefaultVerifier(req, res, 'phase');
 });
 
+router.put('/:id/default-shepherd', async (req: Request, res: Response): Promise<void> => {
+  if (!checkQueryKeys(req, res, [])) return;
+  await setDefaultShepherd(req, res, 'phase');
+});
+
+router.get('/:id/default-role-profiles', async (req: Request, res: Response): Promise<void> => {
+  if (!checkQueryKeys(req, res, [])) return;
+  await getDefaultRoleProfiles(req, res, 'phase');
+});
+
+router.put('/:id/default-role-profiles/:role', async (req: Request, res: Response): Promise<void> => {
+  if (!checkQueryKeys(req, res, [])) return;
+  await setDefaultRoleProfile(req, res, 'phase');
+});
+
 /** PATCH /api/phases/{id} — revision-guarded content update. */
 router.patch('/:id', async (req: Request, res: Response): Promise<void> => {
   try {
     if (!checkQueryKeys(req, res, [])) return;
-    if (!checkBodyKeys(req, res, ['revision', 'name', 'goal', 'description', 'status', 'position'])) return;
+    if (!checkBodyKeys(req, res, ['revision', 'name', 'goal', 'description', 'status', 'position', 'stallTimeoutMinutes'])) return;
     const phase = await phaseService.update(req.params.id, (req.body ?? {}) as Record<string, unknown>, phaseActor(req));
     res.json({ success: true, phase });
   } catch (e) {

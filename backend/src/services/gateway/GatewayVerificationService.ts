@@ -21,11 +21,15 @@ import {
   TYPED_CONFIRM_CODE_PATTERN,
   URL_SECRET_PATTERN,
   UUID_PATTERN,
+  assertCallerMatchesVerifiedPayload,
   assertGatewayBorderEnabled,
+  assertGatewaySignatureCanary,
+  assertVerificationModeAllowed,
   deriveGatewayIsolationKeys,
   equalHex,
   generateCrockfordConfirmCode,
   generateUrlSecret,
+  parseVerifiedPlatformEventPayload,
   sha256Hex,
   verifyPlatformEventSignature,
 } from './GatewaySecurity';
@@ -112,22 +116,115 @@ export class GatewayVerificationService {
           'No active root-bound installation matches this gateway service and workspace');
       }
 
+      const verificationMode = String(inst.verification_mode) as GatewayVerificationMode;
+      assertVerificationModeAllowed(verificationMode);
+      assertGatewaySignatureCanary();
+      const verifyConfig = (inst.verify_config_json && typeof inst.verify_config_json === 'object')
+        ? inst.verify_config_json as Record<string, unknown>
+        : {};
+
       verifyPlatformEventSignature({
-        verificationMode: String(inst.verification_mode) as GatewayVerificationMode,
-        verifyConfig: (inst.verify_config_json && typeof inst.verify_config_json === 'object')
-          ? inst.verify_config_json as Record<string, unknown>
-          : {},
+        verificationMode,
+        verifyConfig,
         event,
       });
 
+      const parsedPayload = parseVerifiedPlatformEventPayload(verificationMode, event.rawBody);
+      assertCallerMatchesVerifiedPayload({
+        verificationMode,
+        verifyConfig,
+        parsed: parsedPayload,
+        claimed: {
+          workspaceId,
+          externalUserId,
+          eventId,
+          venueKind,
+          venueExternalId,
+          parentVenueExternalId,
+        },
+      });
+
+      const redeliveryWindowSec = 300;
       const dedupRes = await client.query(
-        `INSERT INTO gateway_event_dedup (platform_provider, workspace_id, event_id, gateway_service_id, expires_at)
-         VALUES ($1, $2, $3, $4, NOW() + make_interval(secs => $5))
+        `INSERT INTO gateway_event_dedup (
+           platform_provider, workspace_id, event_id, gateway_service_id, source_credential_id, redelivery_until, expires_at
+         )
+         VALUES ($1, $2, $3, $4, $5, NOW() + make_interval(secs => $6), NOW() + make_interval(secs => $7))
          ON CONFLICT (platform_provider, workspace_id, event_id) DO NOTHING RETURNING event_id`,
-        [platformProvider, workspaceId, eventId, gatewayServiceId, GATEWAY_EVENT_DEDUP_TTL_SECONDS],
+        [platformProvider, workspaceId, eventId, gatewayServiceId, gatewayCredentialId, redeliveryWindowSec, GATEWAY_EVENT_DEDUP_TTL_SECONDS],
       );
       if (dedupRes.rows.length === 0) {
-        throw new GatewayError(409, 'GATEWAY_EVENT_REPLAYED', 'This gateway event has already been processed');
+        const lockedDedup = await client.query(
+          `SELECT source_credential_id, minted_obo_credential_id, redelivery_until, redelivery_consumed_at
+             FROM gateway_event_dedup
+            WHERE platform_provider = $1 AND workspace_id = $2 AND event_id = $3
+            FOR UPDATE`,
+          [platformProvider, workspaceId, eventId],
+        );
+        const dupRow = lockedDedup.rows[0];
+        const prevCredId = dupRow?.minted_obo_credential_id ? String(dupRow.minted_obo_credential_id) : null;
+        let alreadyUsed = false;
+        let canReplacePreUse = false;
+
+        if (
+          dupRow
+          && prevCredId
+          && String(dupRow.source_credential_id ?? '').toLowerCase() === gatewayCredentialId.toLowerCase()
+          && dupRow.redelivery_until
+          && new Date(dupRow.redelivery_until).getTime() > Date.now()
+          && dupRow.redelivery_consumed_at === null
+        ) {
+          const prevOboRes = await client.query(
+            `SELECT pc.revoked_at, pc.expires_at, goc.first_used_at, goc.redelivery_consumed_at
+               FROM principal_credentials pc
+               JOIN gateway_obo_credentials goc ON goc.credential_id = pc.id
+              WHERE pc.id = $1 FOR UPDATE OF pc, goc`,
+            [prevCredId],
+          );
+          const prevObo = prevOboRes.rows[0];
+          alreadyUsed = Boolean(prevObo?.first_used_at);
+          if (
+            prevObo
+            && prevObo.first_used_at === null
+            && prevObo.redelivery_consumed_at === null
+            && prevObo.revoked_at === null
+            && (!prevObo.expires_at || new Date(prevObo.expires_at).getTime() > Date.now())
+          ) {
+            canReplacePreUse = true;
+          }
+        } else if (prevCredId) {
+          const usedCheck = await client.query(
+            'SELECT first_used_at FROM gateway_obo_credentials WHERE credential_id = $1',
+            [prevCredId],
+          );
+          alreadyUsed = Boolean(usedCheck.rows[0]?.first_used_at);
+        }
+
+        if (!canReplacePreUse) {
+          throw new GatewayError(
+            409,
+            'GATEWAY_EVENT_REPLAYED',
+            'This gateway event has already been processed',
+            prevCredId ? { credentialId: prevCredId, alreadyUsed } : {},
+          );
+        }
+
+        // Q2 B (zero sealed token storage): consume one-time pre-use redelivery window, revoke unused token, and revalidate live arms.
+        await client.query(
+          `UPDATE gateway_event_dedup SET redelivery_consumed_at = NOW() WHERE platform_provider = $1 AND workspace_id = $2 AND event_id = $3`,
+          [platformProvider, workspaceId, eventId],
+        );
+        await client.query(
+          `UPDATE gateway_obo_credentials SET redelivery_consumed_at = NOW() WHERE credential_id = $1`,
+          [prevCredId],
+        );
+        await client.query(
+          `UPDATE principal_credentials
+              SET revoked_at = COALESCE(revoked_at, NOW()),
+                  metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{revoke_reason}', '"q2b_preuse_redelivery"'::jsonb)
+            WHERE id = $1`,
+          [prevCredId],
+        );
       }
 
       if (venueKind === 'dm') {
@@ -222,6 +319,43 @@ export class GatewayVerificationService {
         parentVenueExternalId,
       });
 
+      if (venueClearance.venueBindingId) {
+        const wdRes = await client.query(
+          `SELECT last_checked_at, last_acknowledged_epoch, surplus_member_count, muted_reason, override_until
+             FROM gateway_venue_watchdog_state
+            WHERE venue_binding_id = $1`,
+          [venueClearance.venueBindingId],
+        );
+        const wd = wdRes.rows[0];
+        if (wd) {
+          const overrideActive = Boolean(wd.override_until && new Date(wd.override_until).getTime() > Date.now());
+          if (!overrideActive) {
+            const stale = Boolean(wd.last_checked_at && (Date.now() - new Date(wd.last_checked_at).getTime() > 24 * 3600 * 1000));
+            if (wd.muted_reason === 'surplus_membership' || Number(wd.surplus_member_count ?? 0) > 0) {
+              await client.query('COMMIT');
+              return { success: true, verified: false, state: 'VENUE_MUTED', reason: 'surplus_membership', obo: null, venueClearance: null };
+            }
+            if (wd.muted_reason === 'stale_check' || stale) {
+              await client.query('COMMIT');
+              return { success: true, verified: false, state: 'VENUE_MUTED', reason: 'stale_check', obo: null, venueClearance: null };
+            }
+            const lastAcked = Number(wd.last_acknowledged_epoch ?? 0);
+            if (wd.muted_reason === 'epoch_unacked' || lastAcked < venueClearance.venueEpoch) {
+              await client.query('COMMIT');
+              return {
+                success: true,
+                verified: false,
+                state: 'EPOCH_RESET_REQUIRED',
+                requiredEpoch: venueClearance.venueEpoch,
+                lastAcknowledgedEpoch: lastAcked,
+                obo: null,
+                venueClearance: null,
+              };
+            }
+          }
+        }
+      }
+
       const clearanceEpoch = Number(resolved.link.clearanceEpoch ?? 1)
         + venueClearance.venueEpoch
         + Number(resolved.subjectClearanceEpoch);
@@ -256,7 +390,15 @@ export class GatewayVerificationService {
         ttlSeconds: body.ttlSeconds,
         sessionIsolationKey: isolation.sessionIsolationKey,
         subjectHandle: resolved.account.handle,
+        redeliveryUntil: new Date(Date.now() + 300_000),
       });
+
+      await client.query(
+        `UPDATE gateway_event_dedup
+            SET minted_obo_credential_id = $1
+          WHERE platform_provider = $2 AND workspace_id = $3 AND event_id = $4`,
+        [obo.credentialId, platformProvider, workspaceId, eventId],
+      );
 
       await client.query('COMMIT');
       return {

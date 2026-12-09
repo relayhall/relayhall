@@ -125,6 +125,8 @@ jest.mock('../services/VerifierUsability', () => {
 jest.mock('../services/AuthorizationRepository', () => ({
   authorizationRepository: {
     authorizedIds: jest.fn(async () => new Set<string>()),
+    // Card bb88d00b: the hub's skill and verification arms admit in SQL; nothing is admitted here.
+    admittedConjunct: jest.fn(() => 'FALSE'),
   },
 }));
 

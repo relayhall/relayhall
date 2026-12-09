@@ -901,7 +901,65 @@ async function executeSql(state: DbState, rawText: string, params: any[] = []): 
     return { rows: enriched, rowCount: enriched.length };
   }
 
-  // ReportManager.list & getById
+  // ReportManager.list, E1191 (S-PERF-REPORTS): ONE statement, visibility in
+  // the query. The double decides it with the SAME in-memory rule the
+  // authorizedIds double above applies (the actor parsed from the emitted
+  // sqlCondition, which must still carry its grants and group arms), over the
+  // live active Reports, then pages them in the default order.
+  if (sql.startsWith('WITH matched AS MATERIALIZED') && sql.includes('FROM reports r')) {
+    // The caller is the principal `reportVisibilitySql` binds last (before
+    // LIMIT and OFFSET): an administrator's sqlCondition binds nothing, so the
+    // first-uuid rule of parseAuthorizedQuery cannot see it there.
+    const callerId = [...params.slice(0, -2)].reverse()
+      .find((p) => typeof p === 'string' && /^[0-9a-f-]{36}$/i.test(p)) as string | undefined;
+    const caller = callerId ? state.principals.find((row) => row.id === callerId) : undefined;
+    const callerIsAdmin = Boolean(caller && ['admin', 'orchestrator'].includes(String(caller.role ?? '').toLowerCase()));
+    const { action, actor } = callerIsAdmin
+      ? {
+          action: 'read' as AuthorizationAction,
+          actor: {
+            authenticated: caller!.status === 'active', principalId: caller!.id, handle: caller!.handle,
+            role: caller!.role, scopes: ['root'],
+          } as AuthorizationActor,
+        }
+      : parseAuthorizedQuery(sql, params);
+    const grants = effectiveGrantsForActor(actor.principalId, now);
+    if (state.reports.some((r) => r.auto_promoted)) {
+      throw new Error('ssoGroupOnlyAdmission double: an auto-promoted fixture Report needs the promotion narrowing modelled');
+    }
+    const visible = state.reports
+      .filter((r) => r.deleted_at === null && r.status === 'active')
+      .filter((r) => {
+        const proj = state.projects.find((p) => p.id === r.project_id);
+        const mapped = mapResource('report', {
+          ...r,
+          project_visibility: proj?.visibility ?? null,
+          project_status: proj?.status ?? null,
+          project_steward_id: proj?.owner_principal_id ?? null,
+        });
+        const linkedIds = [...(r.task_ids ?? []), ...(r.source_task_id ? [r.source_task_id] : [])];
+        const linkedTasks = linkedIds.map((id: string) => ({ type: 'task' as const, id, restrictedAccess: true }));
+        return authorizationService.authorizeResource(actor, action, { ...mapped, linkedTasks }, grants, now).allowed;
+      })
+      .sort((a, b) => (Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
+        || String(b.created_at ?? '').localeCompare(String(a.created_at ?? ''))
+        || String(b.id).localeCompare(String(a.id)));
+    const [limit, offset] = params.slice(-2) as [number, number];
+    const page = visible.slice(offset, offset + limit).map((r) => {
+      const proj = state.projects.find((p) => p.id === r.project_id);
+      const author = state.principals.find((p) => p.id === r.author_principal_id);
+      return {
+        ...r,
+        list_total_count: String(visible.length),
+        project_name: proj?.name ?? null,
+        author_actor_display_name: author?.display_name ?? null,
+        author_actor_handle: author?.handle ?? null,
+      };
+    });
+    const rows = page.length > 0 ? page : [{ list_total_count: String(visible.length), id: null }];
+    return { rows, rowCount: rows.length };
+  }
+
   if (sql.startsWith('SELECT r.id, r.auto_promoted, r.source_task_id, r.source_outpost_visibility_tier FROM reports r')) {
     const rows = state.reports
       .filter((r) => r.deleted_at === null && r.status === 'active')
@@ -941,6 +999,14 @@ async function executeSql(state: DbState, rawText: string, params: any[] = []): 
 
   if (sql.startsWith('UPDATE principal_credentials pc') && sql.includes('FROM gateway_obo_credentials goc')) {
     return { rows: [], rowCount: 0 };
+  }
+
+  if (sql.startsWith('UPDATE connector_pairing_reservations')) {
+    return { rows: [], rowCount: 0 };
+  }
+
+  if (sql.includes('FROM tool_area_audiences')) {
+    return { rows: [{ audience_mode: 'everyone' }], rowCount: 1 };
   }
 
   throw new Error(`Unhandled SQL in ssoGroupOnlyAdmission pool double: ${sql}`);

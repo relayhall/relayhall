@@ -1,0 +1,344 @@
+{
+  "schemaVersion": "rh.blueprint/1.0",
+  "blueprint": {
+    "key": "ci-pipeline-setup",
+    "name": "CI pipeline setup",
+    "version": 1,
+    "summary": "Stand up two-tier CI, duration-balanced sharding, ephemeral databases, p95 timeouts, rerun helpers, and sized runner hosts.",
+    "description": "Portable setup workflow referencing the ci-design Skill. Tasks start parked in execution order from baseline survey through post-change measurement.",
+    "tags": [
+      "ci",
+      "engineering",
+      "automation"
+    ],
+    "provenance": "human-authored"
+  },
+  "parameters": [
+    {
+      "key": "repository_name",
+      "label": "Repository name",
+      "promptText": "Which repository is this CI pipeline setup for?",
+      "type": "string",
+      "required": true,
+      "order": 0
+    },
+    {
+      "key": "coordinator_principal",
+      "label": "Lead implementer principal",
+      "promptText": "Who stewards execution across the CI setup tasks?",
+      "type": "principal-ref",
+      "required": true,
+      "order": 1
+    },
+    {
+      "key": "verifier_principal",
+      "label": "Verifier principal",
+      "promptText": "Who independently verifies the setup and approves rollout? Must differ from the lead implementer.",
+      "type": "principal-ref",
+      "required": true,
+      "order": 2
+    },
+    {
+      "key": "target_fast_minutes",
+      "label": "Fast tier target (minutes)",
+      "promptText": "Target wall-clock budget in minutes for per-push fast CI?",
+      "type": "integer",
+      "required": false,
+      "default": 15,
+      "constraints": {
+        "min": 5,
+        "max": 60
+      },
+      "order": 3
+    },
+    {
+      "key": "target_full_minutes",
+      "label": "Full tier target (minutes)",
+      "promptText": "Target wall-clock budget in minutes for on-demand real-database CI?",
+      "type": "integer",
+      "required": false,
+      "default": 45,
+      "constraints": {
+        "min": 10,
+        "max": 360
+      },
+      "order": 4
+    },
+    {
+      "key": "runner_platform",
+      "label": "Runner host platform",
+      "promptText": "Which runner host environment are you provisioning?",
+      "type": "enum",
+      "required": false,
+      "default": "linux-docker",
+      "constraints": {
+        "enum": [
+          "linux-docker",
+          "windows-wsl2-docker"
+        ]
+      },
+      "order": 5
+    },
+    {
+      "key": "forge_mirrors",
+      "label": "Forge topology",
+      "promptText": "Does the repository mirror CI workflows identically across multiple forges?",
+      "type": "enum",
+      "required": false,
+      "default": "single-forge",
+      "constraints": {
+        "enum": [
+          "single-forge",
+          "multi-forge-identical"
+        ]
+      },
+      "order": 6
+    }
+  ],
+  "target": {
+    "mode": "new-project",
+    "project": {
+      "name": "CI setup for {{repository_name}}",
+      "description": "Balanced two-tier CI, sharding, fast disposable databases, timeouts, rerun tooling, and runner sizing for {{repository_name}}.",
+      "tags": [
+        "ci",
+        "engineering"
+      ]
+    },
+    "allowExisting": true
+  },
+  "phases": [
+    {
+      "key": "ci-setup",
+      "name": "CI pipeline setup",
+      "goal": "Stand up predictable two-tier CI for {{repository_name}} targeting {{target_fast_minutes}} min fast and {{target_full_minutes}} min full runs.",
+      "position": 0
+    }
+  ],
+  "tasks": [
+    {
+      "key": "survey",
+      "title": "Survey current CI gates, runner hosts, and step timings",
+      "phase": "ci-setup",
+      "roles": {
+        "shepherd": "{{coordinator_principal}}",
+        "verifier": "{{verifier_principal}}"
+      },
+      "description": "Measure baseline queue wait, per-job wall clock, per-step duration, peak memory, and disk usage across recent fast and full runs for {{repository_name}}.",
+      "definitionOfDone": "Produce a baseline inventory of existing gates, serial bottlenecks, flaky timing assertions, host hardware limits, and target budgets.",
+      "references": [
+        "ci-design"
+      ],
+      "subtasks": [
+        {
+          "text": "Record p50 and p95 step durations from recent runs"
+        },
+        {
+          "text": "Inventory runner CPU threads, memory, and storage type"
+        }
+      ]
+    },
+    {
+      "key": "tiers",
+      "title": "Split workflows into fast push tier, full tier, and nightly drill tier",
+      "phase": "ci-setup",
+      "roles": {
+        "shepherd": "{{coordinator_principal}}",
+        "verifier": "{{verifier_principal}}"
+      },
+      "description": "Separate per-push path-focused checks from real-database candidate gates and nightly red-proof drills under {{forge_mirrors}} rules.",
+      "definitionOfDone": "Fast pushes ignore full and drill branch prefixes so one push never triggers competing workflows; release branches mirror identically across configured forges with shape and gate-census checks active.",
+      "references": [
+        "ci-design"
+      ]
+    },
+    {
+      "key": "sharding",
+      "title": "Partition slow jobs into duration-balanced parallel shards",
+      "phase": "ci-setup",
+      "roles": {
+        "shepherd": "{{coordinator_principal}}",
+        "verifier": "{{verifier_principal}}"
+      },
+      "description": "Split outlier jobs by measured step duration, order workflow jobs longest-first, isolate wall-clock latency tests, and prove shard manifests cover all tests.",
+      "definitionOfDone": "No job exceeds the target critical path, test discovery census matches 100 percent across workers and shards, and timing-sensitive checks run free of budget loosening.",
+      "references": [
+        "ci-design"
+      ]
+    },
+    {
+      "key": "databases-in-ram",
+      "title": "Configure disposable test databases without durability or in RAM",
+      "phase": "ci-setup",
+      "roles": {
+        "shepherd": "{{coordinator_principal}}",
+        "verifier": "{{verifier_principal}}"
+      },
+      "description": "Disable fsync, synchronous commit, and full-page writes for ephemeral CI PostgreSQL containers (or mount RAM tmpfs for compact schemas) with verified readiness probes.",
+      "definitionOfDone": "Ephemeral services boot reliably within startup allowances, heavy drills clone fresh template databases cleanly, and non-disposable hosts are rejected by runtime guards.",
+      "references": [
+        "ci-design"
+      ]
+    },
+    {
+      "key": "limits",
+      "title": "Align hang-detector timeouts and step continuation guards",
+      "phase": "ci-setup",
+      "roles": {
+        "shepherd": "{{coordinator_principal}}",
+        "verifier": "{{verifier_principal}}"
+      },
+      "description": "Compute job timeouts from max(2 * p95, p95 + 30), align runner and forge instance ceilings, and wrap multi-gate jobs with setup-gate-verdict continuation.",
+      "definitionOfDone": "Zero continue-on-error masks exist, downstream independent gates still report after an earlier red gate, and runner plus forge ceilings exceed every job timeout.",
+      "references": [
+        "ci-design"
+      ]
+    },
+    {
+      "key": "rerun-helper",
+      "title": "Deploy narrow rerun-failed helper with repository allowlist",
+      "phase": "ci-setup",
+      "roles": {
+        "shepherd": "{{coordinator_principal}}",
+        "verifier": "{{verifier_principal}}"
+      },
+      "description": "Provide a fail-closed rerun and cancel script restricted to allowlisted repositories, dry-run by default, pre-checking completed failed or cancelled state before acting.",
+      "definitionOfDone": "Operators can rerun single failed jobs cleanly on the exact commit SHA with rate caps, structured call audit logs, and original failure classification.",
+      "references": [
+        "ci-design"
+      ]
+    },
+    {
+      "key": "runners",
+      "title": "Provision and size runner hosts for {{runner_platform}}",
+      "phase": "ci-setup",
+      "roles": {
+        "shepherd": "{{coordinator_principal}}",
+        "verifier": "{{verifier_principal}}"
+      },
+      "description": "Follow the staged add-a-machine checklist for {{runner_platform}}: bound capacity to threads divided by 4, isolate DNS search domains, pre-seed external cache volumes, and pipe registration via stdin.",
+      "definitionOfDone": "Runners poll cleanly with external volumes, zero DNS suffix leaks on invalid hosts, and first-job telemetry recorded under multi-slot overlap.",
+      "references": [
+        "ci-design"
+      ]
+    },
+    {
+      "key": "measure",
+      "title": "Measure post-change CI timings against fast and full targets",
+      "phase": "ci-setup",
+      "roles": {
+        "shepherd": "{{coordinator_principal}}",
+        "verifier": "{{verifier_principal}}"
+      },
+      "description": "Run fast push checks (target <= {{target_fast_minutes}} min) and candidate full checks (target <= {{target_full_minutes}} min) while recording host RAM, swap, and I/O wait.",
+      "definitionOfDone": "Measured timings and soak pressure satisfy target budgets and are recorded in the CI setup benchmark report.",
+      "references": [
+        "ci-design"
+      ]
+    },
+    {
+      "key": "adopt-rollout",
+      "title": "Publish runner runbook receipt and close CI setup",
+      "phase": "ci-setup",
+      "roles": {
+        "shepherd": "{{verifier_principal}}"
+      },
+      "description": "Record final drain, pause, resume, remove procedures, and measured benchmark table as the durable runbook receipt.",
+      "definitionOfDone": "Runbook receipt stored cleanly without host credentials or private installation paths.",
+      "references": [
+        "ci-design"
+      ]
+    },
+    {
+      "key": "tune-pipeline",
+      "title": "Tune outlier steps or runner capacity and re-benchmark",
+      "phase": "ci-setup",
+      "roles": {
+        "shepherd": "{{verifier_principal}}"
+      },
+      "description": "Address any remaining slow pole, contention flake, or memory pressure surfaced during measurement.",
+      "definitionOfDone": "Updated sharding or host sizing re-measured within target budgets.",
+      "references": [
+        "ci-design"
+      ]
+    }
+  ],
+  "humanGates": [
+    {
+      "key": "setup-signoff",
+      "title": "Approve CI rollout for {{repository_name}}",
+      "phase": "ci-setup",
+      "decider": "{{verifier_principal}}",
+      "decisionPrompt": "Did measured fast/full timings and host telemetry meet targets, or should sharding and runner sizing be tuned?",
+      "arms": [
+        {
+          "key": "adopt",
+          "label": "Adopt CI setup",
+          "tasks": [
+            "adopt-rollout"
+          ]
+        },
+        {
+          "key": "revise",
+          "label": "Tune and re-measure",
+          "tasks": [
+            "tune-pipeline"
+          ]
+        }
+      ]
+    }
+  ],
+  "references": [
+    {
+      "kind": "skill",
+      "name": "ci-design",
+      "requirement": "required",
+      "purpose": "Authoritative CI pipeline design, sharding, database durability, timeout, and runner setup instructions."
+    }
+  ],
+  "dependencies": [
+    {
+      "task": "tiers",
+      "dependsOn": "survey"
+    },
+    {
+      "task": "sharding",
+      "dependsOn": "tiers"
+    },
+    {
+      "task": "databases-in-ram",
+      "dependsOn": "sharding"
+    },
+    {
+      "task": "limits",
+      "dependsOn": "databases-in-ram"
+    },
+    {
+      "task": "rerun-helper",
+      "dependsOn": "limits"
+    },
+    {
+      "task": "runners",
+      "dependsOn": "rerun-helper"
+    },
+    {
+      "task": "measure",
+      "dependsOn": "runners"
+    },
+    {
+      "task": "setup-signoff",
+      "dependsOn": "measure"
+    }
+  ],
+  "reports": [
+    {
+      "key": "ci-setup-report",
+      "title": "CI pipeline benchmark for {{repository_name}}",
+      "content": "# CI pipeline benchmark for {{repository_name}}\n\n## Baseline survey\n\n## Tier split and sharding\n\n## Ephemeral databases and timeouts\n\n## Runner capacity ({{runner_platform}}) and post-change wall clock",
+      "tasks": [
+        "measure",
+        "adopt-rollout"
+      ]
+    }
+  ]
+}

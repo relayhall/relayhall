@@ -23,6 +23,9 @@ Index of the documentation in this directory. Start with the main [README](../RE
 - [Task execution options](task-execution-options.md) — execution option reference
 - [skills.md](skills.md) — the Skills registry: instruction entries served to agents, and how Skills differ from Phase-2 Tools
 - [charter.md](charter.md) — the Charter: a project's authority index, included in every compiled Brief
+- [approvals.md](approvals.md) — Approval rules, 24-hour collect windows, step-up confirmation, and edit lifetimes
+- [connectors.md](connectors.md) — Connector selectability, automation marks, object access caps, transport pins, CLI handoff, and invoker disclosure
+- [tasks.md](tasks.md) — Task overview and Agent Sessions & Spend calculation
 - [services.md](services.md) — the Service registry: registered external systems, Connectors, and versioned capability descriptors
 - [knowledge-search.md](knowledge-search.md) — the Knowledge page: scoped search over the sources you may read, why each result matched, the side-panel reader and incomplete answers
 - [grants.md](grants.md) — object-level grants: (grantee, resource, verb) authority, owner-plane management
@@ -35,6 +38,7 @@ Index of the documentation in this directory. Start with the main [README](../RE
 - [oauth.md](oauth.md) — the OAuth 2.1 authorization server: the Tier-B front door, Client ID Metadata Documents, and what an access token actually is
 - [Principals](principals.md) — clean-install identity provenance and lifecycle
 - [sso-group-admission.md](sso-group-admission.md) — group-only OIDC login admission, zero-leak onboarding, offboarding, and login-session revocation
+- [sso-provider-recipes.md](sso-provider-recipes.md) — Microsoft Entra ID & Google OIDC setup (`additionalEndpointOrigins`, `RELAYHALL_IDP_SECRET_*`, `scopesRequested`, and logout)
 - [roles.md](roles.md) — every Account role: purpose, scope ceiling, who it is meant for and who assigns it (generated from the role catalogue)
 - [task-elements.md](task-elements.md) — what the Task core carries and what is composed around it
 - [lifecycle-policy-contract.md](lifecycle-policy-contract.md) — the evaluator contract: what RelayHall owns and what an installed evaluator owns

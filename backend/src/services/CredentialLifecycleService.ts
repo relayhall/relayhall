@@ -18,6 +18,7 @@ import type { PoolClient } from 'pg';
 // issuance refuse terminated principals (096 triggers back this), and the
 // act is idempotent. Rows are kept for provenance.
 import { pool } from '../db/connection';
+import { isLoginSessionKind } from '../utils/administratorSession';
 import { auditService, type AuditActor } from './AuditService';
 import { clearHomePointersForPrincipals } from './HomeGroupService';
 import { stepUpService, stepUpRequiredError } from './StepUpService';
@@ -105,6 +106,37 @@ export class CredentialLifecycleService {
     if (viewer.isRoot) return false;
     if (holderPrincipalId === viewer.principalId) return false;
     return !(await this.isDescendant(viewer.principalId, holderPrincipalId));
+  }
+
+  /**
+   * Execution options v2.2 section R.5 / task d36005a9: who may see a Warrant
+   * id on a Task read surface — ONLY a login session that can see the Warrant
+   * in the registry (`!holderConcealedFrom`), or the holding Connector itself.
+   * Everyone else (foreign login sessions, other Connectors, Agents, human
+   * bearer tokens) receives no Warrant id or registry metadata.
+   */
+  async warrantVisibleToCaller(
+    caller: {
+      principalId?: string | null;
+      principalKind?: string | null;
+      legacyIdentity?: boolean;
+      authMethod?: string | null;
+      isRoot?: boolean;
+    },
+    holderPrincipalId: string | null | undefined,
+  ): Promise<boolean> {
+    if (!holderPrincipalId) return false;
+    if (isLoginSessionKind(caller.authMethod ?? undefined)) {
+      if (caller.isRoot) return true;
+      if (!caller.principalId) return false;
+      return !(await this.holderConcealedFrom({ principalId: caller.principalId, isRoot: false }, holderPrincipalId));
+    }
+    return Boolean(
+      caller.principalId
+      && caller.principalKind === 'service'
+      && !caller.legacyIdentity
+      && caller.principalId === holderPrincipalId,
+    );
   }
 
   async reveal(credentialId: string, caller: RevealCaller, actor: AuditActor): Promise<{ token: string }> {
@@ -241,7 +273,7 @@ export class CredentialLifecycleService {
           },
         }).catch(() => undefined);
       }
-      if (e instanceof CredentialCryptoError) {
+      if (e instanceof CredentialCryptoError && e.code !== 'CREDENTIAL_KEYSET_MISSING') {
         throw err(500, e.code, e.message);
       }
       throw e;

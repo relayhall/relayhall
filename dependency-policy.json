@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "allowed_licenses": [
+    "MIT",
+    "MIT-0",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Apache-2.0",
+    "Unlicense",
+    "Python-2.0",
+    "CC0-1.0",
+    "(MIT OR CC0-1.0)",
+    "PSF-2.0",
+    "Zlib",
+    "bzip2-1.0.6",
+    "0BSD",
+    "blessing"
+  ],
+  "forbidden_prefixes": [
+    "GPL-",
+    "AGPL-",
+    "SSPL-",
+    "LGPL-"
+  ],
+  "forbidden_exact": [
+    "UNLICENSED",
+    "NONE",
+    "UNKNOWN"
+  ],
+  "disjunctive_elections": {
+    "dompurify": {
+      "version": "3.4.13",
+      "lockfile_license": "(MPL-2.0 OR Apache-2.0)",
+      "elected": "Apache-2.0",
+      "integrity": "sha512-2vmYIoqjze2d+kakP8S/nS5shfsl587kzwEjcGlTdiksUVgFHnFCsLYDVj/JNqJVOQZGSYBTmuycv0PodwmnMQ==",
+      "basis": "C3 Option A: elect Apache-2.0 under dual license without admitting MPL-2.0 globally"
+    }
+  },
+  "metadata_overrides": {
+    "busboy": {
+      "version": "1.6.0",
+      "license": "MIT",
+      "integrity": "sha512-8SFQbg/0hQ9xy3UNTB0YEnsNBbWfhf7RtnzpL7TkBiTBRfrQ9Fxcnz7VJsleJpyp6rVLvXiuORqjlHi5q+PYuA==",
+      "license_file": "LICENSE",
+      "license_file_sha256": "d06b5d27bbbbe22c36b1fd88406b1208876e2d37d795f5b8eaed951a459a3111",
+      "basis": "Upstream tarball LICENSE verified MIT; package.json omits license field"
+    },
+    "streamsearch": {
+      "version": "1.1.0",
+      "license": "MIT",
+      "integrity": "sha512-Mcc5wHehp9aXz1ax6bZUyY5afg9u2rv5cqQI3mRrYkGC8rW2hM02jWuwjtL++LS5qinSyhj2QfLyNsuc+VsExg==",
+      "license_file": "LICENSE",
+      "license_file_sha256": "7c28463b739e2e73a49bf127d0bda427f8c55f0b37365a044c3c3f254716118b",
+      "basis": "Upstream tarball LICENSE verified MIT; package.json omits license field"
+    },
+    "exit": {
+      "version": "0.1.2",
+      "license": "MIT",
+      "integrity": "sha512-Zk/eNKV2zbjpKzrsQ+n1G6poVbErQxJ0LBOJXaKZ1EViLzH+hrLu9cdXI4zw9dBQJslwBEpbQ2P1oS7nDxs6jQ==",
+      "license_file": "LICENSE-MIT",
+      "license_file_sha256": "65bd93f75d6c0cdc1c9e1a39bd1814e2e34355c665e1564a1517f27c1523ab7e",
+      "basis": "Upstream tarball LICENSE-MIT verified MIT; legacy package.json licenses[] not populated in lockfile"
+    },
+    "khroma": {
+      "version": "2.1.0",
+      "license": "MIT",
+      "integrity": "sha512-Ls993zuzfayK269Svk9hzpeGUKob/sIgZzyHYdjQoAdQetRKpOLj+k/QQQ/6Qi0Yz65mlROrfd+Ev+1+7dz9Kw==",
+      "license_file": "license",
+      "license_file_sha256": "66b333b0f66759a0b710459e03f7029abe17f4358114a128d2c972e642961b49",
+      "basis": "Upstream tarball license file verified MIT; package.json omits license field"
+    }
+  },
+  "dev_only_exceptions": {
+    "axe-core": {
+      "version": "4.13.0",
+      "license": "MPL-2.0",
+      "integrity": "sha512-UzGt8zg7Ny8djbYMhxl2zuEevVa7r2gJjYY5Lwr1xM7+XU2nd6CkIWFTVcCIbAP63vSz71NaVyyuSk9lHKcy0A==",
+      "basis": "Dev/test-only accessibility test runner; never bundled into runtime image"
+    },
+    "caniuse-lite": {
+      "version": "1.0.30001766",
+      "license": "CC-BY-4.0",
+      "integrity": "sha512-4C0lfJ0/YPjJQHagaE9x2Elb69CIqEPZeG0anQt9SIvIoOH4a4uaRl73IavyO+0qZh6MDLH//DrXThEYKHkmYA==",
+      "basis": "Dev-only browserslist database; never bundled into runtime image"
+    }
+  },
+  "cli_python": {
+    "mandatory_runtime_imports": [],
+    "optional_runtime_imports": {
+      "yaml": {
+        "distribution": "PyYAML",
+        "license": "MIT",
+        "purpose": "Optional --from-yaml Blueprint file parsing in cli/relayhall_blueprints.py"
+      }
+    },
+    "test_only_imports": {
+      "pytest": {
+        "distribution": "pytest",
+        "license": "MIT",
+        "purpose": "CLI unit test suite runner"
+      }
+    }
+  },
+  "connector_runtime_bundles": {
+    "pins_file": "cli/connector-bundle-pins.json",
+    "redistributable_exemptions": {
+      "LicenseRef-Microsoft-VCRuntime-Redist": {
+        "component": "vcruntime140",
+        "basis": "Microsoft Visual C++ Redistributable DLLs bundled verbatim inside PSF-signed python.org embeddable zip pinned by SHA-256"
+      }
+    }
+  }
+}

@@ -1110,4 +1110,44 @@ describe('round-1 P3, P5, P6 and the LIMIT controls — over real board rows', (
       await pool.query('DELETE FROM reports WHERE id = $1', [promotedId]);
     }
   });
+
+  it('E1137 — migration 213 board search indexes exist and search handles q=RelayHall cleanly', async () => {
+    const idx = await pool.query(
+      `SELECT indexname
+         FROM pg_indexes
+        WHERE schemaname = 'public'
+          AND indexname = ANY($1::text[])`,
+      [[
+        'idx_reports_active_updated',
+        'idx_tasks_active_updated',
+        'idx_skills_updated',
+        'idx_reports_title_trgm',
+        'idx_reports_summary_trgm',
+        'idx_reports_content_trgm',
+        'idx_tasks_title_trgm',
+        'idx_tasks_description_trgm',
+        'idx_task_native_executions_report_id',
+        'idx_task_native_reviews_report_id',
+      ]],
+    );
+    expect(idx.rows.map((r: any) => r.indexname).sort()).toEqual([
+      'idx_reports_active_updated',
+      'idx_reports_content_trgm',
+      'idx_reports_summary_trgm',
+      'idx_reports_title_trgm',
+      'idx_skills_updated',
+      'idx_task_native_executions_report_id',
+      'idx_task_native_reviews_report_id',
+      'idx_tasks_active_updated',
+      'idx_tasks_description_trgm',
+      'idx_tasks_title_trgm',
+    ]);
+
+    const t0 = Date.now();
+    const res = await search(USER_A, { q: 'RelayHall', protocol_version: 2, includeArchive: true, limitPerSource: 25 });
+    const elapsedMs = Date.now() - t0;
+    expect(res.status).toBe(200);
+    expect(res.json.coverage.timedOut).toEqual([]);
+    expect(elapsedMs).toBeLessThan(2000);
+  });
 });

@@ -364,7 +364,7 @@ const PROBES: Record<string, { keys: string[]; value: () => unknown }> = {
   visibility: { keys: ['visibility'], value: () => 'public' },
   execution_service_id: { keys: ['executionServiceId', 'execution_service_id'], value: () => CONNECTOR.serviceId },
   execution_descriptor_version: { keys: ['executionDescriptorVersion', 'execution_descriptor_version'], value: () => 2 },
-  shepherd_principal_id: { keys: ['shepherdPrincipalId', 'shepherd_principal_id'], value: () => OUTSIDER.principalId },
+  shepherd_principal_id: { keys: ['shepherdPrincipalId', 'shepherd_principal_id'], value: () => '00000000-0000-4000-8000-000000000099' },
   verifier_principal_id: { keys: ['verifierPrincipalId', 'verifier_principal_id'], value: () => OUTSIDER.principalId },
   // Card 41e24358 (migration 155): where the Verifier came from.
   verifier_source: { keys: ['verifierSource', 'verifier_source'], value: () => 'explicit' },
@@ -382,6 +382,23 @@ const PROBES: Record<string, { keys: string[]; value: () => unknown }> = {
   blueprint_identity_sha256: { keys: ['blueprintIdentitySha256', 'blueprint_identity_sha256'], value: () => hex64() },
   instantiation_id: { keys: ['instantiationId', 'instantiation_id'], value: () => crypto.randomUUID() },
   account_owner_principal_id: { keys: ['accountOwnerPrincipalId', 'account_owner_principal_id'], value: () => OUTSIDER.principalId },
+  shepherd_source: { keys: ['shepherdSource', 'shepherd_source'], value: () => 'explicit' },
+  creator_source: { keys: ['creatorSource', 'creator_source'], value: () => 'cli' },
+  run_attempt_count: { keys: ['runAttemptCount', 'run_attempt_count'], value: () => 2 },
+  max_run_retries: { keys: ['maxRunRetries', 'max_run_retries'], value: () => 'yes' },
+  possibly_stalled_at: { keys: ['possiblyStalledAt', 'possibly_stalled_at'], value: () => AT },
+  possibly_stalled_reason: { keys: ['possiblyStalledReason', 'possibly_stalled_reason'], value: () => 'lease_expired' },
+  // Runner identity S1 (card 7ad3f3f0, migration 234): invoker provenance and the armed snapshot.
+  invoker_principal_id: { keys: ['invokerPrincipalId', 'invoker_principal_id'], value: () => OUTSIDER.principalId },
+  invoker_basis: { keys: ['invokerBasis', 'invoker_basis'], value: () => 'armed' },
+  invoker_chain_principal_id: { keys: ['invokerChainPrincipalId', 'invoker_chain_principal_id'], value: () => OUTSIDER.principalId },
+  invoked_at: { keys: ['invokedAt', 'invoked_at'], value: () => AT },
+  invoker_retry_count: { keys: ['invokerRetryCount', 'invoker_retry_count'], value: () => 3 },
+  invoker_blueprint_instance_id: { keys: ['invokerBlueprintInstanceId', 'invoker_blueprint_instance_id'], value: () => crypto.randomUUID() },
+  armed_service_id: { keys: ['armedServiceId', 'armed_service_id'], value: () => CONNECTOR.serviceId },
+  armed_unit_ref: { keys: ['armedUnitRef', 'armed_unit_ref'], value: () => 'swcols.probe' },
+  armed_descriptor_version: { keys: ['armedDescriptorVersion', 'armed_descriptor_version'], value: () => 2 },
+  armed_inputs_hash: { keys: ['armedInputsHash', 'armed_inputs_hash'], value: () => hex64() },
 };
 
 describe('(B) the probes cover the module, column by column and key by key', () => {
@@ -429,16 +446,22 @@ describe.each(Object.keys(PROBES))('(C) server-written column %s', (column) => {
   // Owner ruling E462 S4b: the create also admits `verificationNone`, and only
   // as a boolean; this probe's non-boolean is refused and writes no Task.
   const CREATE_ADMITTED_NONE = 'verificationNone';
+  const CREATE_ADMITTED_REFUSALS: Record<string, { status: number; code: string; field?: string; mcpText: string }> = {
+    [CREATE_ADMITTED]: { status: 422, code: 'VERIFIER_NOT_ALLOWED', mcpText: 'VERIFIER_NOT_ALLOWED' },
+    [CREATE_ADMITTED_NONE]: { status: 422, code: 'INVALID_VERIFICATION_NONE', field: CREATE_ADMITTED_NONE, mcpText: 'INVALID_VERIFICATION_NONE' },
+    shepherdPrincipalId: { status: 422, code: 'INVALID_TASK_ROLE', mcpText: 'shepherdPrincipalId' },
+    accountOwnerPrincipalId: { status: 403, code: 'TASK_ACCOUNT_OWNER_AUTHORITY_REQUIRED', mcpText: 'accountOwnerPrincipalId' },
+    maxRunRetries: { status: 422, code: 'INVALID_MAX_RUN_RETRIES', field: 'maxRunRetries', mcpText: 'maxRunRetries' },
+  };
 
   test.each(keys)('POST /tasks carrying %s is refused SERVER_WRITTEN_FIELD and writes no Task', async (key) => {
     const title = `swcols post ${key} ${tag()}`;
     const answer = await call(WRITER, 'POST', '/tasks', { title, project: PROJECT.name, [key]: value() });
+    const expected = CREATE_ADMITTED_REFUSALS[key];
     expect({ ...refused(answer), rows: await rowsTitled(title) })
-      .toEqual(key === CREATE_ADMITTED
-        ? { status: 422, code: 'VERIFIER_NOT_ALLOWED', field: undefined, rows: [] }
-        : key === CREATE_ADMITTED_NONE
-          ? { status: 422, code: 'INVALID_VERIFICATION_NONE', field: key, rows: [] }
-          : { status: 400, code: 'SERVER_WRITTEN_FIELD', field: key, rows: [] });
+      .toEqual(expected
+        ? { status: expected.status, code: expected.code, field: expected.field, rows: [] }
+        : { status: 400, code: 'SERVER_WRITTEN_FIELD', field: key, rows: [] });
   });
 
   test.each(keys)('MCP relayhall_task_create carrying %s refuses the unknown argument and writes no Task', async (key) => {
@@ -446,8 +469,7 @@ describe.each(Object.keys(PROBES))('(C) server-written column %s', (column) => {
     const answer = await mcpCall(WRITER, 'relayhall_task_create',
       { title, project: PROJECT.name, idempotencyKey: crypto.randomUUID(), [key]: value() });
     const text = mcpText(answer);
-    const refusal = key === CREATE_ADMITTED ? 'VERIFIER_NOT_ALLOWED'
-      : key === CREATE_ADMITTED_NONE ? 'INVALID_VERIFICATION_NONE' : `Unknown arguments: ${key}.`;
+    const refusal = CREATE_ADMITTED_REFUSALS[key]?.mcpText ?? `Unknown arguments: ${key}.`;
     expect({
       failed: mcpFailed(answer), refusal: text.includes(refusal), namesKey: text.includes(key),
       rows: await rowsTitled(title),
@@ -663,11 +685,33 @@ const PUBLIC_WRITES: Record<string, PublicWrite> = {
     stored: async (id) => [await column(id, 'status'), String(await column(id, 'notes')).includes('superseded by the drill')],
     expected: () => ['archived', true],
   },
+  feedback: {
+    body: () => ({ status: 'review', feedback: 'atomically recorded feedback' }),
+    stored: async (id) => [await column(id, 'status'), String(await column(id, 'notes')).includes('atomically recorded feedback')],
+    expected: () => ['review', true],
+  },
   // The assigning act's date travels under a Symbol key the pipeline attaches
   // to the PICKED body; 'unlimited' in the receipt proves it survived.
   roleGrantExpiresAt: {
     who: () => OWNER, body: () => ({ executionProfile: profileOf(CONNECTOR), roleGrantExpiresAt: 'unlimited' }),
     stored: async (_id, answer) => answer.json?.roleGrantExpiresAt, expected: () => 'unlimited',
+  },
+  intendedAssigneePrincipalId: {
+    body: () => ({ intendedAssigneePrincipalId: OWNER.principalId }),
+    stored: (id) => column(id, 'intended_assignee_principal_id'),
+    expected: () => OWNER.principalId,
+  },
+  roleProfiles: {
+    who: () => OWNER,
+    body: () => ({ roleProfiles: { shepherd: { model: 'swcols-shepherd-model', effort: 'high' } } }),
+    stored: async (id) => (await read(id)).roleProfiles?.shepherd?.model,
+    expected: () => 'swcols-shepherd-model',
+  },
+  consentDigests: {
+    who: () => OWNER,
+    body: () => ({ consentDigests: {} }),
+    stored: async (id) => (await pool.query('SELECT COUNT(*)::int AS c FROM task_run_content_fingerprints WHERE task_id = $1', [id])).rows[0].c,
+    expected: () => 0,
   },
   // Retired: still refused by name by the pipeline, never silently dropped.
   executionMode: {

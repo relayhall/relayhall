@@ -76,7 +76,7 @@ export const PluginAdministrationPanel: React.FC<{ onChanged?: () => void }> = (
   const plugin = plugins.find((entry) => entry.name === selected) ?? null;
 
   return <section className="plugin-host-settings" aria-label="Plugin administration">
-    <h3>Plugin administration</h3>
+    <h2>Plugin administration</h2>
     <p className="plugin-host-settings-note">Decide, for each installed plugin, whether it is required, on by default, available on request or disabled, and set its shared values. Each change asks you to confirm it is you, and is recorded.</p>
     {message && <p role={message.kind}>{message.text}</p>}
     {plugins.length === 0 ? <p className="plugin-host-settings-note">No installed plugin can be administered here.</p>
@@ -110,7 +110,7 @@ export const PluginAdministrationPanel: React.FC<{ onChanged?: () => void }> = (
             </div>
           </div>
           {settings && settings.name === entry.name && <>
-            <h4>Shared settings</h4>
+            <h3>Shared settings</h3>
             {(settings.stale.keys.length > 0 || settings.stale.lockedKeys.length > 0 || settings.stale.accountRows > 0) && <div className="plugin-host-settings-note">
               <p>Some stored values no longer fit this plugin and are ignored{settings.stale.accountRows ? ` (including ${settings.stale.accountRows} people's values)` : ''}.</p>
               <Button size="compact" variant="secondary" disabled={busy} onClick={() => withStepUp(entry.name,

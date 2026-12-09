@@ -1,0 +1,16 @@
+# Immediate Alertmanager notification wiring for RelayHall database critical alerts.
+# Merge these route rules into your Alertmanager configuration so any slow query
+# (>=30s) or connection-pool exhaustion pages the owner with zero group_wait.
+route:
+  routes:
+    - receiver: relayhall-owner-immediate
+      matchers:
+        - alertname=~"RelayHallDbSlowQuery|RelayHallDbPoolAcquireTimeout|RelayHallDbPoolExhausted"
+        - severity="critical"
+      group_by:
+        - alertname
+        - instance
+        - pool
+      group_wait: 0s
+      group_interval: 2m
+      repeat_interval: 4h

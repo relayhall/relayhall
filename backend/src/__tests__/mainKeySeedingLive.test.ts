@@ -546,14 +546,27 @@ describe('RF-4 slice B: every appointment door seeds the Main keys (E717), live'
     expect(project.status).toBe(201);
     process.env.RELAYHALL_MAIN_DERIVATION = 'on';
     principalService.clearCacheForTests();
-    const task = await call(bearer(plainClick.key), 'POST', '/tasks', {
-      title: `rf4b-aud-${tag()}`, project: project.json.project.name, status: 'completed',
+    // Owner ruling E1417 (Q3c option C): an appointed Main Connector no longer creates a completed Task or
+    // Subtask, so its account disposition is exercised through the archive door, which still admits it.
+    const refusedTitle = `rf4b-aud-refused-${tag()}`;
+    const refused = await call(bearer(plainClick.key), 'POST', '/tasks', {
+      title: refusedTitle, project: project.json.project.name, status: 'completed',
       subtasks: [{ text: 'done', status: 'completed' }],
     });
+    expect({ status: refused.status, error: refused.json?.error }).toEqual({
+      status: 403, error: 'Only an independent Verifier identity can create a completed subtask',
+    });
+    expect((await pool.query('SELECT id FROM tasks WHERE title = $1', [refusedTitle])).rowCount).toBe(0);
+    const task = await call(bearer(plainClick.key), 'POST', '/tasks', {
+      title: `rf4b-aud-${tag()}`, project: project.json.project.name,
+      subtasks: [{ text: 'open' }],
+    });
     expect(task.status).toBe(201);
+    expect((await call(bearer(plainClick.key), 'PATCH', `/tasks/${task.json.task.id}`, { status: 'archived' })).status).toBe(200);
     const disposition = (await pool.query(
       `SELECT metadata FROM audit_events WHERE action = 'task.account_disposition' AND resource_id = $1 ORDER BY occurred_at DESC LIMIT 1`,
       [task.json.task.id])).rows[0]?.metadata;
+    expect(disposition?.disposition).toBe('archive-or-restore');
     expect(disposition?.scopeSource).toBe('credential');
   });
 

@@ -34,6 +34,11 @@ if method == 'GET' and url.endswith('/repos/relayhall/relayhall'):
     count += 1; count_path.write_text(str(count))
     if scenario == 'absent' and count == 1: status=404; body={'message':'Not Found'}
     elif scenario == 'nonempty': body={'size':7}
+    elif count >= 2:
+        if scenario == 'badrepo':
+            body={'size':0,'private':True,'has_issues':True,'has_projects':False,'has_wiki':False,'has_discussions':True,'allow_squash_merge':True,'allow_merge_commit':True,'allow_rebase_merge':False,'delete_branch_on_merge':True}
+        else:
+            body={'size':0,'private':False,'has_issues':True,'has_projects':False,'has_wiki':False,'has_discussions':True,'allow_squash_merge':False,'allow_merge_commit':True,'allow_rebase_merge':False,'delete_branch_on_merge':True}
     else: body={'size':0}
 elif method == 'GET' and ('branches?per_page=1' in url or 'tags?per_page=1' in url):
     body=[]
@@ -221,6 +226,23 @@ BAD_PROTECTION_RC=$?
 set -e
 [ "$BAD_PROTECTION_RC" = 1 ]
 grep -q 'branch protection readback mismatch' "$TMP/badprotection.err"
+
+set +e
+run_config badrepo --prepare >"$TMP/badrepo.out" 2>"$TMP/badrepo.err"
+BADREPO_RC=$?
+"$ROOT/scripts/configure-github-repository.sh" --prepare --protect >"$TMP/extraarg.out" 2>"$TMP/extraarg.err"
+EXTRAARG_RC=$?
+GITHUB_TOKEN=$'bad\ntoken"inject' RELAYHALL_GITHUB_CONFIGURATION_APPROVED=1 \
+  "$ROOT/scripts/configure-github-repository.sh" --prepare >"$TMP/badtok.out" 2>"$TMP/badtok.err"
+BADTOK_RC=$?
+set -e
+[ "$BADREPO_RC" = 1 ]
+grep -q 'repository prepare readback mismatch: private, allow_squash_merge' "$TMP/badrepo.err"
+[ "$EXTRAARG_RC" = 2 ]
+grep -q 'Unexpected extra argument' "$TMP/extraarg.err"
+[ "$BADTOK_RC" = 2 ]
+grep -q 'invalid whitespace or quote' "$TMP/badtok.err"
+! grep -Fq 'bad' "$TMP/badtok.err"
 
 echo 'nonempty_repository_rejected=pass'
 echo 'empty_repository_prepare=pass'

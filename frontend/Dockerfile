@@ -13,7 +13,7 @@ ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
 COPY package*.json ./
 
 # Install dependencies
-RUN npm install --silent --no-fund --no-audit --loglevel=error
+RUN npm ci --silent --no-fund --no-audit --loglevel=error
 
 # Copy source code
 COPY . .
@@ -45,7 +45,7 @@ ARG RELEASE_BUILT_AT=unknown
 RUN node scripts/write-release-manifest.cjs relayhall-frontend package.json /app/release-manifest.json
 
 # Production image with nginx
-FROM nginx:alpine
+FROM nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
 
 # Copy built files from builder
 COPY --from=builder /app/dist /usr/share/nginx/html
@@ -58,7 +58,13 @@ COPY nginx.conf /etc/nginx/conf.d/default.conf
 ARG RELEASE_SHA=unknown
 ARG RELEASE_DIRTY=unknown
 ARG RELEASE_BUILD_CONTEXT=unknown
+ARG RELEASE_BUILT_AT=unknown
 ARG RELAYHALL_RELEASE_VERSION=
+LABEL org.opencontainers.image.title="RelayHall Frontend"
+LABEL org.opencontainers.image.description="RelayHall Core web dashboard and nginx proxy"
+LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.url="https://github.com/relayhall/relayhall"
+LABEL org.opencontainers.image.created=$RELEASE_BUILT_AT
 LABEL org.opencontainers.image.revision=$RELEASE_SHA
 LABEL org.opencontainers.image.source="https://github.com/relayhall/relayhall"
 LABEL org.opencontainers.image.version=$RELAYHALL_RELEASE_VERSION
