@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Check, Copy, Download, Square, Upload } from 'lucide-react';
 import { Button } from '../Button';
+import { OpenInAccessMapLink } from '../accessMap/OpenInAccessMapLink';
 import { StepUpDialog } from '../access/StepUpDialog';
 import {
   DEFAULT_CONNECTOR_HOST_ONLY_LABEL, DEFAULT_KNOWLEDGE_CONNECTOR_SLUG,
@@ -12,6 +13,7 @@ import {
   type BundlePreview, type DefaultConnectorStatus, type DefaultConnectorView, type LifecycleWritePreviewResult,
   type RegistrationState, type ReturnBundle,
 } from '../../utils/knowledgeSourceRegistrationApi';
+import { PublishDescriptorDialog } from './PublishDescriptorDialog';
 import './KnowledgeSourceRegistrationPanel.css';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -311,6 +313,7 @@ function RegistrationCard({ state, onMessage, onChanged }: {
 }) {
   const headingId = useId();
   const [bundle, setBundle] = useState<ReturnBundle | null>(null);
+  const [publishOpen, setPublishOpen] = useState(false);
   const waiting = !state.channel.resolves;
   const pinned = state.trust?.mode === 'pinned';
   const pin = state.trust?.certificate ?? null;
@@ -326,7 +329,10 @@ function RegistrationCard({ state, onMessage, onChanged }: {
   };
 
   return <article className="ksr-card" aria-labelledby={headingId}>
-    <h4 id={headingId} className="ksr-card-title">{state.service.name}</h4>
+    <div className="ksr-card-header">
+      <h4 id={headingId} className="ksr-card-title">{state.service.name}</h4>
+      <OpenInAccessMapLink nodeId={`service:${state.service.id}`} ariaLabel={`Open in Access map: ${state.service.name}`} />
+    </div>
     <dl className="ksr-facts">
       <div><dt>Service id</dt><dd className="ksr-mono">{state.service.id}</dd></div>
       <div><dt>Endpoint</dt><dd className="ksr-mono">{state.endpoints.query ?? 'none'}</dd></div>
@@ -378,10 +384,25 @@ function RegistrationCard({ state, onMessage, onChanged }: {
         })}>
         Copy the return bundle
       </Button>
+      <Button size="compact" variant="primary" onClick={() => setPublishOpen(true)}>
+        {state.service.currentDescriptorVersion !== null
+          ? `Publish new descriptor (currently v${state.service.currentDescriptorVersion})`
+          : 'Publish new descriptor'}
+      </Button>
     </div>
 
     {pinned && <ReplaceCertificateForm state={state} onReplaced={onChanged} onMessage={onMessage} />}
     <LifecycleStateUpdateForm state={state} onUpdated={onChanged} onMessage={onMessage} />
+    {publishOpen && (
+      <PublishDescriptorDialog
+        serviceId={state.service.id}
+        serviceName={state.service.name}
+        serviceSlug={state.service.slug}
+        currentVersion={state.service.currentDescriptorVersion ?? null}
+        onPublished={() => { void onChanged(); }}
+        onClose={() => setPublishOpen(false)}
+      />
+    )}
 
     <section className="ksr-grants" aria-label={`Grants for ${state.service.name}`}>
       <p className="ksr-note">Each person who searches this source needs <span className="ksr-mono">{state.grantsForApproval.scope}</span> and a read grant on this Service. Root, or an admin or orchestrator signed in to the dashboard, makes the grant on <Link to="/admin/access">Access grants</Link> (resource type service, this Service id, verb read). An operator cannot make it there.</p>
@@ -414,7 +435,8 @@ function DefaultConnectorBanner({ connector, offerDefaults, onUseDefaults }: {
   return <section className="ksr-default" data-testid="ksr-default-connector-banner"
     aria-label={`Default knowledge connector: ${connector.name}`}>
     <h3 className="ksr-subheading">Default knowledge connector — {connector.name} ({connector.slug})</h3>
-    <p className="ksr-default-pill">{DEFAULT_CONNECTOR_STATUS_TEXT[connector.status]}</p>
+    <p className="ksr-default-pill">{connector.legacySource?.working ? 'Registered by hand — working' : DEFAULT_CONNECTOR_STATUS_TEXT[connector.status]}</p>
+    {connector.legacySource && <p className="ksr-default-legacy" data-testid="ksr-default-legacy">{connector.legacySource.summary}</p>}
     {connector.credentialEntryConflict && <p role="alert" className="ksr-default-warning">An entry named <span className="ksr-mono">{connector.credentialReference}</span> is
       already in RELAYHALL_KNOWLEDGE_SOURCE_CREDENTIALS. Registration will refuse until it is removed; place the bearer only after registration.</p>}
     <ol className="ksr-default-steps">
@@ -422,6 +444,7 @@ function DefaultConnectorBanner({ connector, offerDefaults, onUseDefaults }: {
         {!step.hostOnly && <span className="ksr-default-mark" aria-hidden="true">{step.done ? <Check size={16} /> : <Square size={16} />}</span>}
         {step.title}{step.hostOnly ? ` (${DEFAULT_CONNECTOR_HOST_ONLY_LABEL})` : step.done ? ' (done)' : ' (to do)'}
         : <span className="ksr-mono">{step.command}</span>
+        {step.note && <span className="ksr-default-note">{step.note}</span>}
       </li>)}
     </ol>
     {offerDefaults && <div className="ksr-actions">
@@ -592,7 +615,9 @@ export const KnowledgeSourceRegistrationPanel: React.FC = () => {
 
     <h3 className="ksr-subheading">Registered knowledge sources</h3>
     {registrations.length === 0
-      ? <p className="ksr-note">No knowledge source has been registered from a bundle yet.</p>
+      ? <p className="ksr-note">No knowledge source has been registered from a bundle yet.{connector?.legacySource
+        ? ` ${connector.legacySource.serviceName} (${connector.legacySource.serviceSlug}) was registered by hand before registration bundles existed; its state is shown under the default knowledge connector above.`
+        : ''}</p>
       : <div className="ksr-list">{registrations.map((state) => <RegistrationCard key={state.service.id} state={state}
         onMessage={(value, kind) => setMessage({ kind, text: value })} onChanged={load} />)}</div>}
 

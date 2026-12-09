@@ -5,6 +5,10 @@ import { delegationService } from './DelegationService';
 import { authorizationRepository } from './AuthorizationRepository';
 import type { AuthorizationActor } from './AuthorizationService';
 import { scopesForRole } from '../utils/identityScopes';
+import { ROOT_SCOPE } from '../utils/scopeMap';
+import { renderDatabaseHealthMetrics } from '../db/poolMetrics';
+import { renderPollCacheMetrics } from '../middleware/pollCache';
+import { QUOTA_KEYS, quotaRefusalCounts } from './QuotaResolver';
 
 export class MetricsCollectorDenied extends Error {}
 export interface MetricsCollector { principalId: string; credentialId: string }
@@ -25,7 +29,11 @@ export interface CoreMetricsSnapshot {
   accountId: string; projectCount: number; projects: MetricsProjectCount[];
   totals: MetricsTaskCount[]; observedAt: number;
   completion?: { cumulative: string | number; utcDay: string | number; rolling24h: string | number; recordingSince: number };
+  /** F7-QUOTA S2 (design v1.1 section 1.3): the Account's own pending requests and live overrides, totals only. */
+  approvals?: { pending: string | number; overrides: Array<{ quota: string; source: string; value: string | number }> };
 }
+/** The override sources of migration 232, the fixed label vocabulary. */
+export const METRICS_QUOTA_OVERRIDE_SOURCES = ['manual', 'warrant', 'blueprint'] as const;
 function count(value: string | number): number {
   const n = Number(value);
   if (!Number.isSafeInteger(n) || n < 0) throw new Error('INVALID_METRICS_COUNT');
@@ -62,8 +70,21 @@ export function renderCoreMetrics(s: CoreMetricsSnapshot, config: MetricsConfig)
   family('relayhall_metrics_source_available', 'Verified source availability; unavailable numeric families are omitted.');
   lines.push('relayhall_metrics_source_available{source="core_tasks"} 1');
   lines.push(`relayhall_metrics_source_available{source="task_completions"} ${s.completion ? 1 : 0}`);
-  for (const source of ['durable_events', 'plugins', 'governor', 'adoption', 'approvals', 'deployments']) {
+  lines.push(`relayhall_metrics_source_available{source="approvals"} ${s.approvals ? 1 : 0}`);
+  for (const source of ['durable_events', 'plugins', 'governor', 'adoption', 'deployments']) {
     lines.push(`relayhall_metrics_source_available{source="${source}"} 0`);
+  }
+  if (s.approvals) {
+    // F7-QUOTA S2: totals by quota and source only; never a principal id or name (design 1.3 and 5).
+    family('relayhall_approvals_pending', "Pending requests filed by this Account's own principals (every kind).");
+    lines.push(`relayhall_approvals_pending ${count(s.approvals.pending)}`);
+    family('relayhall_quota_overrides', "Live quota overrides on this Account's own principals, by quota and source.");
+    const overrides = new Map(s.approvals.overrides.map((r) => [`${r.quota}|${r.source}`, count(r.value)]));
+    for (const quota of QUOTA_KEYS) {
+      for (const source of METRICS_QUOTA_OVERRIDE_SOURCES) {
+        lines.push(`relayhall_quota_overrides{quota="${quota}",source="${source}"} ${overrides.get(`${quota}|${source}`) ?? 0}`);
+      }
+    }
   }
   if (s.completion) {
     const c = s.completion;
@@ -152,14 +173,48 @@ export class ProductMetricsService {
           recordingSince: Number(row.recording_since),
         };
       }
+      // F7-QUOTA S2 (design v1.1 section 1.3): the Account's own subtree only.
+      const subtree = `WITH RECURSIVE sub AS (SELECT id FROM principals WHERE id = $1
+          UNION ALL SELECT p.id FROM principals p JOIN sub ON p.parent_principal_id = sub.id)`;
+      const pendingApprovals = await client.query(`${subtree}
+        SELECT COUNT(*) AS value FROM approvals a WHERE a.status = 'pending' AND a.requester_principal_id IN (SELECT id FROM sub)`, [account.principalId]);
+      const overrides = await client.query(`${subtree}
+        SELECT o.quota, o.source, COUNT(*) AS value FROM principal_quota_overrides o
+         WHERE o.principal_id IN (SELECT id FROM sub) AND (o.expires_at IS NULL OR o.expires_at > transaction_timestamp())
+         GROUP BY o.quota, o.source`, [account.principalId]);
+      const approvals = { pending: pendingApprovals.rows[0].value, overrides: overrides.rows };
       const text = renderCoreMetrics({ accountId: account.principalId, projectCount: count(projectTotal.rows[0].value),
-        totals: totals.rows, projects: projects.rows, observedAt: Number(observedAt.rows[0].milliseconds), completion }, config);
+        totals: totals.rows, projects: projects.rows, observedAt: Number(observedAt.rows[0].milliseconds), completion, approvals }, config);
       await client.query('COMMIT');
+      // Item 25: the deployment's database health (pool saturation, slow
+      // queries, statement timeouts) and the polled-read cache counters. They
+      // describe the deployment, not an Account, so only a collector whose
+      // Account holds the deployment administrator role (root) receives them.
+      // Rendered from in-process counters: no further database round trip.
+      if (scopesForRole(account.role).includes(ROOT_SCOPE)) {
+        return `${text}${renderDatabaseHealthMetrics()}${renderPollCacheMetrics()}${renderQuotaRefusalMetrics()}`;
+      }
       return text;
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});
       throw error;
     } finally { client.release(); }
   }
+}
+/**
+ * F7-QUOTA S2 (design v1.1 section 1.3 "Signal"): quota refusals since the
+ * process started, by quota and refusal code. A deployment-wide counter (no
+ * Account, no principal), so like the database health families it goes to a
+ * root collector only.
+ */
+export function renderQuotaRefusalMetrics(): string {
+  const lines = [
+    '# HELP relayhall_quota_refusals_total Quota refusals by quota and refusal code since the process started (deployment-wide).',
+    '# TYPE relayhall_quota_refusals_total counter',
+  ];
+  for (const row of quotaRefusalCounts()) {
+    lines.push(`relayhall_quota_refusals_total{quota="${row.quota}",code="${row.code}"} ${row.value}`);
+  }
+  return `${lines.join('\n')}\n`;
 }
 export const productMetricsService = new ProductMetricsService();

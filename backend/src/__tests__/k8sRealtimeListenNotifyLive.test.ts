@@ -436,6 +436,7 @@ describeLive('K8s multi-replica PG LISTEN/NOTIFY /ws fan-out & migration lock se
     }, 10_000, 'Alice cross-pod task.updated + cascade frames');
 
     // Completing alpha blocker unblocks sharedTask via cross-pod cascade for Cara without disclosing blocker.
+    await poolA.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [blocker.id, alicePrincipal.id]);
     await taskManagerA.updateTask(blocker.id, { status: 'completed' }, aliceActor);
     await waitFor(
       () => caraConn.taskFrames().some(

@@ -36,8 +36,8 @@ PRECONDITION: a database whose Action Center Decision kind is not capped for an
 administrator. The live suite's Action Center test (H) needs the hold it opens
 to be listed, and an administrator's Decisions are listed oldest first up to
 ACTIONS_KIND_CAP, so older pending Decisions left by other suites or drills
-push it out. Run the drill on a fresh database, or (as the full tier does, in
-`drill_controls`) after steps that leave the kind uncapped. The suite measures
+push it out. Run the drill on a fresh database, or (as the drill tier does, in
+`drill_controls_connector`) after steps that leave the kind uncapped. The suite measures
 this itself and fails with "NEEDS A FRESH DATABASE"; the drill then stops with
 that refusal, at the baseline or at the control where it appears, and never
 reads it as a red or a miss.

@@ -1,0 +1,236 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+import axe from 'axe-core';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { AppearancePage } from './AppearancePage';
+import { applyAppearanceRuntime, canBypassCustomAssets } from '../utils/appearanceRuntime';
+
+vi.setConfig({ testTimeout: 30_000 });
+
+const loadAppearance = vi.fn();
+const saveAppearance = vi.fn();
+const resetAppearance = vi.fn();
+const listAppearanceVersions = vi.fn();
+const revertAppearance = vi.fn();
+const uploadAppearanceAsset = vi.fn();
+const clearAppearanceFont = vi.fn();
+const saveCustomCss = vi.fn();
+const clearCustomCss = vi.fn();
+const saveCustomJs = vi.fn();
+const clearCustomJs = vi.fn();
+const useMyPrincipal = vi.fn();
+
+vi.mock('../services/appearance', () => ({
+  APPEARANCE_LINK_KINDS: ['support', 'contact', 'privacy', 'status', 'custom'],
+  loadAppearance: (...args: unknown[]) => loadAppearance(...args),
+  saveAppearance: (...args: unknown[]) => saveAppearance(...args),
+  resetAppearance: (...args: unknown[]) => resetAppearance(...args),
+  listAppearanceVersions: (...args: unknown[]) => listAppearanceVersions(...args),
+  revertAppearance: (...args: unknown[]) => revertAppearance(...args),
+  uploadAppearanceAsset: (...args: unknown[]) => uploadAppearanceAsset(...args),
+  clearAppearanceFont: (...args: unknown[]) => clearAppearanceFont(...args),
+  saveCustomCss: (...args: unknown[]) => saveCustomCss(...args),
+  clearCustomCss: (...args: unknown[]) => clearCustomCss(...args),
+  saveCustomJs: (...args: unknown[]) => saveCustomJs(...args),
+  clearCustomJs: (...args: unknown[]) => clearCustomJs(...args),
+}));
+
+vi.mock('../hooks/usePrincipals', () => ({
+  useMyPrincipal: () => useMyPrincipal(),
+}));
+
+vi.mock('../components/access/StepUpDialog', () => ({
+  StepUpDialog: ({ action, targetId, onToken }: any) => (
+    <button onClick={() => onToken('su_appearance_tok')}>
+      Confirm {action} {targetId}
+    </button>
+  ),
+}));
+
+const BASE_VIEW = {
+  overrides: {
+    displayName: 'Enterprise Hall',
+    loginTitle: null,
+    loginSubtitle: null,
+    defaultTheme: 'relay-dark',
+    accentColor: null,
+    description: null,
+    links: [],
+    teamMarkdown: null,
+    themeTokens: {},
+    radiusDensity: 'standard',
+    sidebarFooterText: null,
+    sidebarFooterUrl: null,
+    sidebarFooterPosition: 'beside',
+    customJsOnLogin: false,
+  },
+  effective: {
+    displayName: 'Enterprise Hall',
+    loginTitle: 'Welcome to RelayHall',
+    loginSubtitle: 'Your governed work hub',
+    defaultTheme: 'relay-dark',
+    accentColor: `${String.fromCharCode(35)}14b8a6`,
+    description: '',
+    links: [],
+    teamMarkdown: '',
+    themeTokens: {},
+    radiusDensity: 'standard',
+    sidebarFooterText: null,
+    sidebarFooterUrl: null,
+    sidebarFooterPosition: 'beside',
+    customJsOnLogin: false,
+  },
+  assets: {},
+  updatedAt: '2026-12-08T00:00:00.000Z',
+  source: 'database',
+  customJsHostEnabled: true,
+  allowedScriptOrigins: [],
+};
+
+describe('AppearancePage Enterprise v2 (56a1a803 / E1534)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useMyPrincipal.mockReturnValue({ me: { role: 'admin' }, scopes: ['root'], loading: false });
+    loadAppearance.mockResolvedValue(BASE_VIEW);
+    listAppearanceVersions.mockResolvedValue([]);
+    saveAppearance.mockResolvedValue(BASE_VIEW);
+    saveCustomCss.mockResolvedValue({ appearance: BASE_VIEW });
+    saveCustomJs.mockResolvedValue({ appearance: BASE_VIEW });
+  });
+
+  afterEach(() => {
+    cleanup();
+    document.head.querySelectorAll('#rh-appearance-v2-tokens, #rh-appearance-custom-css, #rh-appearance-custom-js').forEach((n) => n.remove());
+  });
+
+  test('Standard tab updates WCAG live check, radius density, sidebar footer preview, and passes axe', async () => {
+    const { container } = render(<AppearancePage />);
+    expect(await screen.findByText(/Source: Database override/)).toBeInTheDocument();
+    expect(screen.getByText(/Pass >= 4\.5:1/)).toBeInTheDocument();
+
+    const textPrimaryInput = screen.getByLabelText('Primary ink (--text-primary)');
+    fireEvent.change(textPrimaryInput, { target: { value: `${String.fromCharCode(35)}111111` } });
+    expect(screen.getByText(/Fails < 4\.5:1/)).toBeInTheDocument();
+
+    fireEvent.change(textPrimaryInput, { target: { value: `${String.fromCharCode(35)}ffffff` } });
+    expect(screen.getByText(/Pass >= 4\.5:1/)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Footer text'), { target: { value: 'Acme Corp Imprint' } });
+    expect(screen.getByText('Acme Corp Imprint')).toBeInTheDocument();
+
+    const audit = await axe.run(container, { rules: { 'color-contrast': { enabled: false } }, resultTypes: ['violations'] });
+    expect(audit.violations).toEqual([]);
+  });
+
+  test('Advanced tab enforces step-up for Custom CSS and host-guarded Custom JS', async () => {
+    render(<AppearancePage />);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Advanced (Custom CSS & JS)' }));
+
+    fireEvent.change(screen.getByLabelText(/Custom CSS rules/i), { target: { value: '.banner { opacity: 0.9; }' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Custom CSS (Step-Up Required)' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm appearance.custom_css.save singleton' }));
+
+    await waitFor(() => {
+      expect(saveCustomCss).toHaveBeenCalledWith({ cssText: '.banner { opacity: 0.9; }', stepUpToken: 'su_appearance_tok' });
+    });
+
+    fireEvent.change(screen.getByLabelText(/Custom JS script/i), { target: { value: 'console.info("hi");' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Custom JS (Step-Up Required)' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm appearance.custom_js.save singleton' }));
+
+    await waitFor(() => {
+      expect(saveCustomJs).toHaveBeenCalledWith({ jsText: 'console.info("hi");', includeLogin: false, stepUpToken: 'su_appearance_tok' });
+    });
+  });
+
+  test('appearanceRuntime bypasses Custom CSS/JS on /cli-handoff and ?safeAppearance=1', () => {
+    const runtime = {
+      themeTokens: { 'relay-dark': { bgApp: `${String.fromCharCode(35)}080b10` } },
+      radiusDensity: 'rounded' as const,
+      sidebarFooterText: 'Acme Legal',
+      sidebarFooterUrl: 'https://acme.example.com',
+      sidebarFooterPosition: 'beside' as const,
+      fonts: { bodyUrl: '/api/appearance/assets/font-body/' + '1'.repeat(64), monoUrl: null },
+      customCssUrl: '/api/appearance/assets/custom-css/' + '2'.repeat(64),
+      customJsUrl: '/api/appearance/assets/custom-js/' + '3'.repeat(64),
+      customJsEnabled: true,
+      customJsOnLogin: false,
+      scriptOrigins: [],
+      source: 'database' as const,
+    };
+
+    applyAppearanceRuntime(runtime, { authenticated: true, pathname: '/dashboard/tasks', search: '' });
+    expect(document.getElementById('rh-appearance-v2-tokens')?.textContent).toContain('--bg-app');
+    expect(document.getElementById('rh-appearance-custom-css')).toHaveAttribute('href', runtime.customCssUrl);
+    expect(document.getElementById('rh-appearance-custom-js')).toHaveAttribute('src', runtime.customJsUrl);
+
+    expect(canBypassCustomAssets('/dashboard/cli-handoff/', '')).toMatchObject({ excludedRoute: true, skipCustom: true });
+    applyAppearanceRuntime(runtime, { authenticated: true, pathname: '/dashboard/cli-handoff/', search: '' });
+    expect(document.getElementById('rh-appearance-custom-css')).toBeNull();
+    expect(document.getElementById('rh-appearance-custom-js')).toBeNull();
+
+    applyAppearanceRuntime(runtime, { authenticated: true, pathname: '/dashboard/admin/appearance', search: '?safeAppearance=1' });
+    expect(document.getElementById('rh-appearance-custom-css')).toBeNull();
+    expect(document.getElementById('rh-appearance-custom-js')).toBeNull();
+  });
+
+  test('Standard tab edits Orb branding (default, text, valid/invalid SVG, 1..4 colors), scrolls #orb-branding, and emits relayhall:appearance-updated on save', async () => {
+    window.location.hash = '#orb-branding';
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+    const updatedSpy = vi.fn();
+    window.addEventListener('relayhall:appearance-updated', updatedSpy);
+    try {
+      render(<AppearancePage />);
+      const heading = await screen.findByRole('heading', { name: 'Sidebar Orb branding' });
+      expect(heading).toBeInTheDocument();
+      expect(scrollSpy).toHaveBeenCalled();
+
+      // Switch to Custom Text and verify 12-char counter
+      fireEvent.click(screen.getByRole('button', { name: 'Custom Text' }));
+      const textInput = screen.getByLabelText('Custom Orb text');
+      fireEvent.change(textInput, { target: { value: '  ACME  ' } });
+      expect(screen.getByText('8 / 12 characters')).toBeInTheDocument();
+
+      // Add Secondary color, toggle preview state buttons, then test Upload SVG validation
+      fireEvent.click(screen.getByRole('button', { name: 'Add color' }));
+      const secondaryHex = screen.getByLabelText('Orb nebula secondary hex');
+      const blueHex = `${String.fromCharCode(35)}2563eb`;
+      fireEvent.change(secondaryHex, { target: { value: blueHex } });
+      fireEvent.click(screen.getByRole('button', { name: 'Working (5)' }));
+      expect(screen.getByRole('button', { name: 'Working (5)' })).toHaveAttribute('aria-pressed', 'true');
+      fireEvent.click(screen.getByRole('button', { name: 'Error' }));
+      expect(screen.getByRole('button', { name: 'Error' })).toHaveAttribute('aria-pressed', 'true');
+
+      // Save emits relayhall:appearance-updated and normalizes orbBranding
+      fireEvent.click(screen.getByRole('button', { name: 'Save appearance' }));
+      await waitFor(() => expect(saveAppearance).toHaveBeenCalledWith(expect.objectContaining({
+        orbBranding: expect.objectContaining({
+          mode: 'text',
+          text: 'ACME',
+          svg: null,
+        }),
+      })));
+      expect(updatedSpy).toHaveBeenCalledTimes(1);
+
+      // Upload SVG rejects malicious <script> SVG and accepts valid pure-geometry SVG
+      fireEvent.click(screen.getByRole('button', { name: 'Upload SVG' }));
+      const fileInput = screen.getByLabelText('Upload pure-geometry SVG') as HTMLInputElement;
+      const badFile = { text: async () => '<svg viewBox="0 0 10 10"><script>alert(1)</script></svg>' } as unknown as File;
+      fireEvent.change(fileInput, { target: { files: [badFile] } });
+      expect(await screen.findByRole('alert')).toHaveTextContent('<script>');
+
+      const goodFile = { text: async () => '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>' } as unknown as File;
+      fireEvent.change(fileInput, { target: { files: [goodFile] } });
+      expect(await screen.findByText(/Pure-geometry SVG loaded/)).toBeInTheDocument();
+
+      // Reset teal restores colors to null
+      fireEvent.click(screen.getByRole('button', { name: 'Use default RelayHall teal' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Default (RH)' }));
+    } finally {
+      window.location.hash = '';
+      window.removeEventListener('relayhall:appearance-updated', updatedSpy);
+    }
+  });
+});

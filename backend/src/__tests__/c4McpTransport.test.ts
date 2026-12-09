@@ -21,6 +21,7 @@
 import { evaluateTransportPin } from '../utils/credentialAcceptance';
 import { routeTransportClassFor } from '../utils/transportMap';
 import { principalService, type Principal, type PrincipalCredential } from '../services/PrincipalService';
+import { toolRegistryService } from '../services/ToolRegistryService';
 import { acceptPrincipalKey, authMiddleware, REST_TRANSPORT_STAMP, type AuthRequest } from '../middleware/auth';
 import { MCP_TRANSPORT_STAMP } from '../mcp/provenance';
 import { dispatchInProcess } from '../mcp/inProcess';
@@ -54,6 +55,7 @@ function authenticateAs(transport: PrincipalCredential['transport'], scopes: str
 beforeEach(() => {
   jest.restoreAllMocks();
   jest.spyOn(principalService, 'bumpLastSeen').mockImplementation(() => undefined as never);
+  jest.spyOn(toolRegistryService, 'isAreaAllowedForActor').mockResolvedValue(true);
 });
 
 /** Drive the REST ingress exactly as `protectedRouter` does. */

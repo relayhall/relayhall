@@ -264,6 +264,23 @@ export const KNOWLEDGE_SOURCE_REGISTER_ACT: AdministratorAct = {
   requiresAdministrator: KNOWLEDGE_SOURCE_REGISTER_REQUIRES_ADMINISTRATOR,
 };
 
+export const KNOWLEDGE_DIGESTION_REQUIRES_SESSION = 'KNOWLEDGE_DIGESTION_REQUIRES_SESSION';
+export const KNOWLEDGE_DIGESTION_REQUIRES_ADMINISTRATOR = 'KNOWLEDGE_DIGESTION_REQUIRES_ADMINISTRATOR';
+
+/**
+ * ATT-B5 (§6.1, E1259): reading/configuring deployment digestion settings is
+ * open to root OR an administrator LOGIN SESSION (`admin`, `operator`,
+ * `orchestrator` — refused for non-admins and refused for EVERY bearer
+ * credential, Agent, or CLI hand-off session). Every write consumes a
+ * single-use step-up bound to (`knowledge.source.digestion_settings`,
+ * service.id) and audits the before/after configuration (never secret values).
+ */
+export const KNOWLEDGE_DIGESTION_ACT: AdministratorAct = {
+  description: 'Configuring deployment digestion settings',
+  requiresSession: KNOWLEDGE_DIGESTION_REQUIRES_SESSION,
+  requiresAdministrator: KNOWLEDGE_DIGESTION_REQUIRES_ADMINISTRATOR,
+};
+
 export const KNOWLEDGE_SOURCE_ADMINISTRATION_REQUIRES_SESSION = 'KNOWLEDGE_SOURCE_ADMINISTRATION_REQUIRES_SESSION';
 export const KNOWLEDGE_SOURCE_ADMINISTRATION_REQUIRES_ADMINISTRATOR = 'KNOWLEDGE_SOURCE_ADMINISTRATION_REQUIRES_ADMINISTRATOR';
 

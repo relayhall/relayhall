@@ -118,9 +118,23 @@ def _sse_messages(body):
     return messages
 
 
+def _tool_calls(message):
+    """The tool names a request (or a batch) asks to call."""
+    items = message if isinstance(message, list) else [message]
+    names = []
+    for item in items:
+        if isinstance(item, dict) and item.get("method") == "tools/call":
+            params = item.get("params") if isinstance(item.get("params"), dict) else {}
+            names.append(params.get("name"))
+    return names
+
+
 class McpProxy:
     def __init__(self, token, mcp_url, stdout=None, stderr=None, opener=None,
-                 timeout=REQUEST_TIMEOUT_SECONDS):
+                 timeout=REQUEST_TIMEOUT_SECONDS, allowed_tools=None):
+        # TRM Shepherd execution delta v2 section 3.5: a run's proxy may expose only a named set of tools (a Shepherd
+        # run's). None forwards everything, as before. Local defence in depth: the board's act cap is the authority.
+        self.allowed_tools = frozenset(allowed_tools) if allowed_tools is not None else None
         self._token = token
         self.mcp_url = mcp_url
         self.stdout = sys.stdout.buffer if stdout is None else stdout
@@ -171,9 +185,23 @@ class McpProxy:
                     if isinstance(version, str) and version:
                         self.protocol_version = version
 
+    def _filter_tools(self, replies):
+        """A tools/list answer, cut to the allowed tools (the other replies pass unchanged)."""
+        for reply in replies:
+            result = reply.get("result") if isinstance(reply, dict) else None
+            if isinstance(result, dict) and isinstance(result.get("tools"), list):
+                result["tools"] = [tool for tool in result["tools"]
+                                   if isinstance(tool, dict) and tool.get("name") in self.allowed_tools]
+        return replies
+
     def forward(self, raw, message):
         """POST one stdin message; write whatever JSON-RPC comes back."""
         ids = _ids_of(message)
+        if self.allowed_tools is not None and any(name not in self.allowed_tools for name in _tool_calls(message)):
+            # Never forwarded: the run's proxy does not offer that tool.
+            for message_id in ids:
+                self._emit(_error_reply(message_id, "This run's RelayHall proxy does not offer that tool."))
+            return
         request = urllib.request.Request(self.mcp_url, data=raw, method="POST")
         for key, value in self._headers().items():
             request.add_header(key, value)
@@ -221,6 +249,8 @@ class McpProxy:
                 detail = parsed.get("message") or parsed.get("error") or ""
                 self._note(f"the board answered HTTP {status}: {str(detail)[:200]}")
         self._remember(message, replies, response_headers)
+        if self.allowed_tools is not None:
+            replies = self._filter_tools(replies)
 
         if replies:
             for reply in replies:

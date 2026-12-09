@@ -2,8 +2,57 @@ import { Pool, PoolConfig } from 'pg';
 import dotenv from 'dotenv';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { refusePlaceholderDatabasePassword } from '../config/placeholderSecrets';
+import { instrumentPool } from './poolMetrics';
 
 dotenv.config();
+
+/**
+ * STATEMENT CEILINGS (Item 25). Every connection either pool opens carries a
+ * server-side `statement_timeout`, sent as a startup parameter, so EVERY
+ * statement — every read included, on every code path, with no wrapper a
+ * route author could forget — is cancelled by PostgreSQL at the ceiling and
+ * can never hold a connection for minutes. A path that genuinely needs longer
+ * (the migration runner) raises it explicitly on its own client, and the
+ * shorter `SET LOCAL statement_timeout` ceilings individual reads already
+ * carry keep working underneath this one.
+ *
+ * Bounded configuration: an operator may tune the values, never remove them.
+ */
+export const DEFAULT_STATEMENT_TIMEOUT_MS = 30_000;
+export const DEFAULT_TELEMETRY_STATEMENT_TIMEOUT_MS = 15_000;
+export const DEFAULT_TELEMETRY_POOL_MAX = 4;
+export const MAIN_POOL_MAX = 20;
+export const MAIN_POOL_MAX_BOUNDS = { min: 1, max: 50 } as const;
+const STATEMENT_TIMEOUT_BOUNDS = { min: 1_000, max: 120_000 } as const;
+const TELEMETRY_POOL_MAX_BOUNDS = { min: 1, max: 8 } as const;
+
+function boundedInteger(raw: string | undefined, fallback: number, bounds: { min: number; max: number }): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw.trim());
+  if (!Number.isInteger(value)) return fallback;
+  return Math.min(bounds.max, Math.max(bounds.min, value));
+}
+
+/** The main pool's statement ceiling: `RELAYHALL_DB_STATEMENT_TIMEOUT_MS`, 1 s..120 s, default 30 s. */
+export function mainStatementTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  return boundedInteger(env.RELAYHALL_DB_STATEMENT_TIMEOUT_MS, DEFAULT_STATEMENT_TIMEOUT_MS, STATEMENT_TIMEOUT_BOUNDS);
+}
+
+/** The telemetry read pool's ceiling: `RELAYHALL_TELEMETRY_DB_STATEMENT_TIMEOUT_MS`, 1 s..120 s, default 15 s. */
+export function telemetryStatementTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  return boundedInteger(env.RELAYHALL_TELEMETRY_DB_STATEMENT_TIMEOUT_MS, DEFAULT_TELEMETRY_STATEMENT_TIMEOUT_MS,
+    STATEMENT_TIMEOUT_BOUNDS);
+}
+
+/** The main pool's size: `DB_POOL_MAX`, 1..50, default 20 (set lower e.g. 10 per pod in multi-replica K8s). */
+export function mainPoolMax(env: NodeJS.ProcessEnv = process.env): number {
+  return boundedInteger(env.DB_POOL_MAX, MAIN_POOL_MAX, MAIN_POOL_MAX_BOUNDS);
+}
+
+/** The telemetry read pool's size: `RELAYHALL_TELEMETRY_DB_POOL_MAX`, 1..8, default 4. */
+export function telemetryPoolMax(env: NodeJS.ProcessEnv = process.env): number {
+  return boundedInteger(env.RELAYHALL_TELEMETRY_DB_POOL_MAX, DEFAULT_TELEMETRY_POOL_MAX, TELEMETRY_POOL_MAX_BOUNDS);
+}
 
 // The .env.example POSTGRES_PASSWORD placeholder is public: a backend (or a
 // migration run) started with it refuses here, before any pool exists, in
@@ -37,7 +86,9 @@ export const databasePoolConfig: PoolConfig = BOOT_CHECK_MODE
         database: process.env.DB_NAME || 'relayhall_dev',
         user: process.env.DB_USER || 'relayhall_dev',
         password: process.env.DB_PASSWORD || 'dev_password_change_me',
-        max: 20, // Maximum number of clients in the pool
+        max: mainPoolMax(), // Maximum number of clients in the pool
+        application_name: 'relayhall',
+        statement_timeout: mainStatementTimeoutMs(),
         idleTimeoutMillis: 30000,
         // 590e88cc. This was 2000, and it was the second half of the reported
         // "intermittent 500s across five task-read paths and the AutoArchive
@@ -110,7 +161,7 @@ export function assertDatabaseTargetAllowed(env: NodeJS.ProcessEnv = process.env
   // exact configuration under a sibling database name, which is the shape of
   // `relayhall_w2_r4_review` (W1d 4). Reaching that server is never a naming
   // mistake to be waived — it needs a different host.
-  if (REFUSED_DB_HOSTS.includes(host)) refuse(host, 'DB_HOST names a refused database server');
+  if (REFUSED_DB_HOSTS.includes(host.toLowerCase())) refuse(host, 'DB_HOST names a refused database server');
 
   // The single escape hatch, and it releases the NAME rules only: an operator
   // naming the exact database they mean. An unset DB_NAME can never match it,
@@ -118,7 +169,7 @@ export function assertDatabaseTargetAllowed(env: NodeJS.ProcessEnv = process.env
   if (name !== '' && allow !== '' && allow === name) return;
 
   if (name === '') refuse('', 'DB_NAME is unset, so the pool would choose a database nobody named');
-  if (REFUSED_DB_NAMES.includes(name)) refuse(name, 'DB_NAME names a refused database');
+  if (REFUSED_DB_NAMES.includes(name.toLowerCase())) refuse(name, 'DB_NAME names a refused database');
 }
 
 // Boot-check mode is exempt because its configuration above is pinned, at
@@ -130,6 +181,71 @@ if (!BOOT_CHECK_MODE) {
 
 // Database connection pool
 export const pool = new Pool(databasePoolConfig);
+instrumentPool(pool, 'main', {
+  max: databasePoolConfig.max ?? MAIN_POOL_MAX,
+  statementTimeoutMs: BOOT_CHECK_MODE ? 0 : mainStatementTimeoutMs(),
+});
+
+/**
+ * THE TELEMETRY READ POOL (Item 25). Sessions, Stats, presence, adapter health
+ * and the rollup reads behind them are the heaviest reads this product serves
+ * (whole-Account aggregates over `session_events`). On the shared pool a burst
+ * of them could take every connection and starve sign-in, `/health` and the
+ * board. They read through this SEPARATE, SMALL pool instead: at most
+ * `telemetryPoolMax()` connections (default 4 of the database's budget), a
+ * shorter statement ceiling, and a short acquisition deadline, so when it is
+ * saturated a telemetry page answers an error quickly and the main pool —
+ * authentication, `/health`, board reads and writes — never notices.
+ *
+ * Reads only. Telemetry ingest (frames, envelopes, OTLP) stays on the main
+ * pool's transactions, unchanged.
+ */
+export const telemetryReadPoolConfig: PoolConfig = BOOT_CHECK_MODE
+  ? { ...databasePoolConfig, max: 1 }
+  : {
+      ...databasePoolConfig,
+      max: telemetryPoolMax(),
+      application_name: 'relayhall-telemetry-read',
+      statement_timeout: telemetryStatementTimeoutMs(),
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 5000,
+    };
+
+export const telemetryReadPool = new Pool(telemetryReadPoolConfig);
+instrumentPool(telemetryReadPool, 'telemetry', {
+  max: telemetryReadPoolConfig.max ?? DEFAULT_TELEMETRY_POOL_MAX,
+  statementTimeoutMs: BOOT_CHECK_MODE ? 0 : telemetryStatementTimeoutMs(),
+});
+
+telemetryReadPool.on('error', (err) => {
+  logCaughtFailure('[Database] unexpected telemetry read pool failure', err);
+});
+
+// Idempotent shutdown coupling: any test suite or shutdown hook that closes
+// `pool` also drains `telemetryReadPool`, so callers that never knew about the
+// second pool never hang on its idle clients.
+const rawTelemetryEnd = telemetryReadPool.end.bind(telemetryReadPool);
+let telemetryEndPromise: Promise<void> | null = null;
+(telemetryReadPool as unknown as { end: (cb?: () => void) => Promise<void> | void }).end = (cb?: () => void) => {
+  if (!telemetryEndPromise) telemetryEndPromise = rawTelemetryEnd();
+  if (cb) {
+    telemetryEndPromise.then(() => cb(), () => cb());
+    return undefined;
+  }
+  return telemetryEndPromise;
+};
+const rawPoolEnd = pool.end.bind(pool);
+let mainEndPromise: Promise<void> | null = null;
+(pool as unknown as { end: (cb?: () => void) => Promise<void> | void }).end = (cb?: () => void) => {
+  if (!mainEndPromise) {
+    mainEndPromise = Promise.all([rawPoolEnd(), telemetryReadPool.end()]).then(() => undefined);
+  }
+  if (cb) {
+    mainEndPromise.then(() => cb(), () => cb());
+    return undefined;
+  }
+  return mainEndPromise;
+};
 
 // Test database connection
 pool.on('connect', () => {

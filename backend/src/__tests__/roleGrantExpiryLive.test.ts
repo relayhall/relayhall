@@ -335,6 +335,7 @@ describe('D-11 base controls: the default, a later date, unlimited', () => {
     const row = await rowOn(ASSIGNEE.principalId, 'task', taskId);
     expect([row.provenance, row.expires_iso]).toEqual(['assignment:grant', null]);
     expect(await readsTask(ASSIGNEE, taskId)).toBe(200);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [taskId, ROOT.principalId]);
     const completed = await call(ROOT, 'PATCH', `/tasks/${taskId}`, { status: 'completed' });
     expect(completed.status).toBe(200);
     expect(await linksOf(taskId)).toEqual([]);
@@ -581,6 +582,7 @@ describe('a principal that does not perform the assigning act cannot date anythi
     expect([withWarrant.status, withWarrant.json?.code]).toEqual([422, 'ROLE_GRANT_EXPIRY_WITH_WARRANT']);
     expect(await titled(title)).toBe(0);
     const taskId = await createdId(await createAssigned(ROOT));
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [taskId, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${taskId}`, { status: 'completed' })).status).toBe(200);
     const terminal = await call(ROOT, 'PATCH', `/tasks/${taskId}`, { executionProfile: ASSIGNEE.profile, roleGrantExpiresAt: 'unlimited' });
     expect([terminal.status, terminal.json?.code]).toEqual([409, 'ROLE_GRANT_EXPIRY_TASK_TERMINAL']);
@@ -594,6 +596,7 @@ describe('clause 7: dated and unlimited rows are reaped exactly as before, and n
   it('C5 a shortened row is reaped at completed by PATCH, with grant.revoke', async () => {
     const taskId = await createdId(await createAssigned(ROOT, { roleGrantExpiresAt: await dbInstant('1 day') }));
     const row = await rowOn(ASSIGNEE.principalId, 'task', taskId);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [taskId, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${taskId}`, { status: 'completed' })).status).toBe(200);
     expect(await linksOf(taskId)).toEqual([]);
     expect(await rowOn(ASSIGNEE.principalId, 'task', taskId)).toBeUndefined();
@@ -642,8 +645,10 @@ describe('clause 7: dated and unlimited rows are reaped exactly as before, and n
     const taskId = await createdId(await createAssigned(ROOT, { roleGrantExpiresAt: await dbInstant('1 day') }));
     const firstLinks = (await linksOf(taskId)).map((link) => link.id);
     const firstRow = (await rowOn(ASSIGNEE.principalId, 'task', taskId)).id;
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [taskId, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${taskId}`, { status: 'completed' })).status).toBe(200);
-    expect((await call(ROOT, 'PATCH', `/tasks/${taskId}`, { status: 'todo' })).status).toBe(200);
+    // SD-C2b (664044f6): reopening a completed Task clears old Connector namings unless executionProfile is re-confirmed on reopen.
+    expect((await call(ROOT, 'PATCH', `/tasks/${taskId}`, { status: 'todo', executionProfile: ASSIGNEE.profile })).status).toBe(200);
     const reopened = await linksOf(taskId);
     expect(reopened).toHaveLength(1);
     expect(firstLinks).not.toContain(reopened[0].id);
@@ -654,6 +659,37 @@ describe('clause 7: dated and unlimited rows are reaped exactly as before, and n
          FROM access_vehicle_links WHERE id = $1`, [reopened[0].id]);
     expect(defaulted.rows[0].defaulted).toBe(true);
     expect(row.expires_iso).toBe(reopened[0].expires_iso);
+  });
+
+  it('6bcbf15a: reopen re-materializes NEW role links and grants for human shepherd and verifier holders at default expiry', async () => {
+    const shepherdUserId = await makeAccount('user', 'reopen-shepherd');
+    const verifierUserId = await makeAccount('user', 'reopen-verifier');
+    const taskId = await createdId(await createAssigned(ROOT, { roleGrantExpiresAt: await dbInstant('1 day') }));
+    await pool.query(
+      `UPDATE tasks SET shepherd_principal_id = $2, shepherd_source = 'explicit',
+                       verifier_principal_id = $3, verifier_source = 'assigned'
+        WHERE id = $1`,
+      [taskId, shepherdUserId, verifierUserId],
+    );
+    expect((await call(ROOT, 'PATCH', `/tasks/${taskId}`, { status: 'review' })).status).toBe(200);
+    expect((await call(ROOT, 'PATCH', `/tasks/${taskId}`, { status: 'completed' })).status).toBe(200);
+    expect(await linksOf(taskId)).toEqual([]);
+    expect(await rowOn(shepherdUserId, 'task', taskId)).toBeUndefined();
+    expect(await rowOn(verifierUserId, 'task', taskId)).toBeUndefined();
+
+    // Reopen without re-sending shepherdPrincipalId / verifierPrincipalId.
+    expect((await call(ROOT, 'PATCH', `/tasks/${taskId}`, { status: 'todo' })).status).toBe(200);
+    const roleLinks = (await pool.query(
+      `SELECT role, landed_on_principal_id::text AS pid
+         FROM access_vehicle_links
+        WHERE task_id = $1 AND vehicle_kind = 'role'
+        ORDER BY role, landed_on_principal_id`,
+      [taskId],
+    )).rows;
+    expect(roleLinks.some((r: any) => r.role === 'shepherd' && r.pid === shepherdUserId)).toBe(true);
+    expect(roleLinks.some((r: any) => r.role === 'verifier' && r.pid === verifierUserId)).toBe(true);
+    expect(await rowOn(shepherdUserId, 'task', taskId)).toBeTruthy();
+    expect(await rowOn(verifierUserId, 'task', taskId)).toBeTruthy();
   });
 });
 
@@ -759,6 +795,7 @@ describe('clause 6: a shared row is the latest link date, NULL dominating, and a
     await createdId(await createAssigned(ROOT, { dependsOn: [parent], roleGrantExpiresAt: early }));
     const row = await rowOn(ASSIGNEE.principalId, 'task', parent);
     const second = await createdId(await createAssigned(ROOT, { dependsOn: [parent], roleGrantExpiresAt: late }));
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [second, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${second}`, { status: 'completed' })).status).toBe(200);
     expect((await rowOn(ASSIGNEE.principalId, 'task', parent))).toMatchObject({ id: row.id, expires_iso: early });
     const changes = await audits('grant.expiry_change', String(row.id));
@@ -771,6 +808,7 @@ describe('clause 6: a shared row is the latest link date, NULL dominating, and a
     await createdId(await createAssigned(ROOT, { dependsOn: [parent], roleGrantExpiresAt: early }));
     const unlimited = await createdId(await createAssigned(ROOT, { dependsOn: [parent], roleGrantExpiresAt: 'unlimited' }));
     expect((await rowOn(ASSIGNEE.principalId, 'task', parent)).expires_iso).toBeNull();
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [unlimited, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${unlimited}`, { status: 'completed' })).status).toBe(200);
     expect((await rowOn(ASSIGNEE.principalId, 'task', parent)).expires_iso).toBe(early);
   });

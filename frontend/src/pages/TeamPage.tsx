@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Loader2, UsersRound } from 'lucide-react';
 import { Button } from '../components/Button';
+import { IdentityPicker } from '../components/principals/IdentityPicker';
 import { authenticatedFetch } from '../utils/auth';
 import { readJson } from '../components/access/accessShared';
 import { useStepUpRetry } from '../components/access/useStepUpRetry';
@@ -8,6 +9,7 @@ import { readStepUpChallenge, type StepUpChallenge } from '../utils/stepUpChalle
 import { useMyLenses } from '../hooks/useMyLenses';
 import type { StewardedGroup } from '../types/lenses';
 import './AdministrationPages.css';
+import { ScrollTable } from '../components/ui/ScrollTable';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -27,6 +29,10 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
  */
 
 interface Member { accountPrincipalId: string; handle: string; kind: string; status: string; source: string }
+/** A Group member as the shared identity picker reads it (members are Accounts). */
+const memberIdentity = (row: Member) => ({
+  id: row.accountPrincipalId, kind: row.kind, handle: row.handle, displayName: null, status: row.status, parentPrincipalId: null,
+});
 interface Steward { accountPrincipalId: string; handle: string; role: 'owner' | 'manager'; live: boolean; inertReason: string | null }
 interface TeamGrant { id: string; resourceType: string; resourceId: string | null; verb: string; expiresAt: string | null }
 interface GroupKnowledgeWriter {
@@ -234,6 +240,7 @@ const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
       {load.state === 'failed' && <p className="admin-page-error" role="alert">{load.message}</p>}
       {load.state === 'ready' && (
         <>
+          <ScrollTable caption={`Roles in ${group.name}`}>
           <table className="admin-page-table">
             <caption className="admin-page-caption">Roles in {group.name}</caption>
             <thead>
@@ -273,6 +280,7 @@ const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
               ))}
             </tbody>
           </table>
+          </ScrollTable>
 
           {owner && (
             <form className="admin-page-form" onSubmit={appoint} aria-labelledby={`${headingId}-appoint`}>
@@ -285,15 +293,14 @@ const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
                 : (
                   <>
                     <label className="admin-page-label" htmlFor={`${headingId}-appointee`}>Member</label>
-                    <select
+                    <IdentityPicker
                       id={`${headingId}-appointee`}
-                      className="form-input"
                       value={appointee}
-                      onChange={(event) => setAppointee(event.target.value)}
-                    >
-                      <option value="">Choose a member</option>
-                      {candidates.map((row) => <option key={row.accountPrincipalId} value={row.accountPrincipalId}>{row.handle}</option>)}
-                    </select>
+                      onChange={setAppointee}
+                      leadingOptions={[{ value: '', label: 'Choose a member' }]}
+                      candidates={candidates.map(memberIdentity)}
+                      labelFor={(row) => row.handle}
+                    />
                     <div className="admin-page-actions">
                       <Button type="submit" disabled={busy || !appointee}>{busy ? 'Appointing…' : 'Appoint manager'}</Button>
                     </div>
@@ -302,6 +309,7 @@ const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
             </form>
           )}
 
+          <ScrollTable caption={`Members of ${group.name}`}>
           <table className="admin-page-table">
             <caption className="admin-page-caption">Members of {group.name}</caption>
             <thead>
@@ -324,7 +332,9 @@ const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
               ))}
             </tbody>
           </table>
+          </ScrollTable>
 
+          <ScrollTable caption={`What ${group.name} is granted`}>
           <table className="admin-page-table">
             <caption className="admin-page-caption">What {group.name} is granted</caption>
             <thead>
@@ -347,6 +357,7 @@ const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
               ))}
             </tbody>
           </table>
+          </ScrollTable>
 
           <div data-testid={`group-knowledge-space-${groupId}`}>
             <h3 id={`${headingId}-knowledge-space`}>Knowledge space &amp; writers</h3>
@@ -382,17 +393,14 @@ const TeamGroup: React.FC<{ group: StewardedGroup }> = ({ group }) => {
               <form className="admin-page-form" onSubmit={addKnowledgeWriter} aria-labelledby={`${headingId}-delegate-writer`}>
                 <h4 id={`${headingId}-delegate-writer`}>Delegate knowledge-space writer</h4>
                 <label className="admin-page-label" htmlFor={`${headingId}-writer-member`}>Delegate knowledge writer</label>
-                <select
+                <IdentityPicker
                   id={`${headingId}-writer-member`}
-                  className="form-input"
                   value={writerAccountId}
-                  onChange={(event) => setWriterAccountId(event.target.value)}
-                >
-                  <option value="">Choose an active member</option>
-                  {writerCandidates.map((row) => (
-                    <option key={row.accountPrincipalId} value={row.accountPrincipalId}>{row.handle}</option>
-                  ))}
-                </select>
+                  onChange={setWriterAccountId}
+                  leadingOptions={[{ value: '', label: 'Choose an active member' }]}
+                  candidates={writerCandidates.map(memberIdentity)}
+                  labelFor={(row) => row.handle}
+                />
                 <label className="admin-page-label" htmlFor={`${headingId}-writer-reason`}>Reason for knowledge write access</label>
                 <input
                   id={`${headingId}-writer-reason`}

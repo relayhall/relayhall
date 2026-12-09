@@ -2,7 +2,7 @@ import { useOutletContext } from 'react-router-dom';
 import { usePlugins } from '../contexts/PluginContext';
 import { PluginAdministrationPanel } from '../components/plugins/PluginAdministrationPanel';
 import { PluginSettingsEntries } from './PluginSettingsPage';
-import { AdminNavAudience, deploymentPluginSettingsInAdministration } from '../config/adminNavigation';
+import { AdminNavAudience, adminCatalogueVisible, deploymentPluginSettingsInAdministration } from '../config/adminNavigation';
 import './PluginSettingsPage.css';
 
 /**
@@ -33,6 +33,6 @@ export function AdminPluginsPage() {
       ? <p role="status">Loading plugin settings…</p>
       : error
         ? <div role="alert">Plugin settings could not be loaded. <button onClick={() => void refresh()}>Retry</button></div>
-        : <PluginSettingsEntries scopes={['deployment']} emptyText="No deployment plugin settings are available to this account." />)}
+        : <PluginSettingsEntries scopes={['deployment']} headingLevel={2} emptyText="No deployment plugin settings are available to this account." canOpenAppearance={Boolean(audience) && adminCatalogueVisible('appearance', audience as AdminNavAudience)} />)}
   </section>;
 }

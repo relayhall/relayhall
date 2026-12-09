@@ -1148,6 +1148,7 @@ describe('E925 rework regressions: authority scope gates, envelope validation, t
       'relayhall.sweeper.idempotency',
       'relayhall.sweeper.cliHandoffs',
       'relayhall.sweeper.telemetryRetention',
+      'relayhall.sweeper.telemetryAlarms',
       'relayhall.sweeper.warrantLifecycle',
       'relayhall.sweeper.approvalTtls',
       'relayhall.sweeper.terminalAgents',
@@ -1160,5 +1161,146 @@ describe('E925 rework regressions: authority scope gates, envelope validation, t
       expect(serverSource).toContain(key);
     }
     expect(orchestrationSource).toContain('relayhall.sweeper.expireActiveLeases');
+  });
+
+  it('provides stateless multi-replica Helm manifests wired to /livez, /readiness, DB_POOL_MAX, PG transport, and drain controls', () => {
+    const k8sRoot = path.join(__dirname, '..', '..', '..', 'deployment', 'k8s');
+    const valuesYaml = fs.readFileSync(path.join(k8sRoot, 'values.yaml'), 'utf8');
+    const deployYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'deployment.yaml'), 'utf8');
+    const jobYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'migration-job.yaml'), 'utf8');
+    const svcYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'service.yaml'), 'utf8');
+    const pdbYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'pdb.yaml'), 'utf8');
+    const hpaYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'hpa.yaml'), 'utf8');
+    const saYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'serviceaccount.yaml'), 'utf8');
+    const netPolYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'networkpolicy.yaml'), 'utf8');
+    const ingressYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'ingress.yaml'), 'utf8');
+    const helpersTpl = fs.readFileSync(path.join(k8sRoot, 'templates', '_helpers.tpl'), 'utf8');
+    const defined = new Set([...helpersTpl.matchAll(/\{\{-?\s*define\s+"([^"]+)"/g)].map((m) => m[1]));
+    expect(defined.has('relayhall.fullname')).toBe(true);
+    expect(defined.has('relayhall.serviceAccountName')).toBe(true);
+    for (const tpl of [deployYaml, jobYaml, svcYaml, pdbYaml, hpaYaml, saYaml, netPolYaml, ingressYaml]) {
+      for (const m of tpl.matchAll(/include\s+"([^"]+)"/g)) {
+        expect(defined.has(m[1])).toBe(true);
+      }
+    }
+
+    const parsedValues = require('yaml').parse(valuesYaml) as Record<string, any>;
+    expect(parsedValues.serviceAccount?.automountServiceAccountToken).toBe(false);
+    expect(parsedValues.ingress?.enabled).toBe(false);
+    expect(parsedValues.ingress?.annotations?.['nginx.ingress.kubernetes.io/proxy-http-version']).toBe('1.1');
+    expect(parsedValues.networkPolicy?.enabled).toBe(true);
+
+    expect(valuesYaml).toContain('replicaCount: 2');
+    expect(valuesYaml).toContain('sessionAffinity: None');
+    expect(valuesYaml).toContain('poolMax: 10');
+    expect(valuesYaml).toContain('migrateOnBoot: false');
+    expect(valuesYaml).toContain('strictSchemaReadiness: true');
+    expect(valuesYaml).toContain('drainMs: 15000');
+    expect(deployYaml).toContain('REALTIME_TRANSPORT');
+    expect(deployYaml).toContain('DB_POOL_MAX');
+    expect(deployYaml).toContain('DB_DIRECT_HOST');
+    expect(deployYaml).toContain('DB_DIRECT_PORT');
+    expect(deployYaml).toContain('RELAYHALL_MIGRATE_ON_BOOT');
+    expect(deployYaml).toContain('RELAYHALL_STRICT_SCHEMA_READINESS');
+    expect(deployYaml).toContain('RELAYHALL_SHUTDOWN_DRAIN_MS');
+    expect(deployYaml).toContain('livenessProbe:');
+    expect(deployYaml).toContain('readinessProbe:');
+    expect(deployYaml).toContain('preStop:');
+    expect(deployYaml).toContain('runAsNonRoot: true');
+    expect(deployYaml).toContain('readOnlyRootFilesystem: true');
+    expect(deployYaml).toContain('allowPrivilegeEscalation: false');
+    expect(deployYaml).toContain('drop: ["ALL"]');
+    expect(deployYaml).toContain('type: RuntimeDefault');
+    expect(deployYaml).toContain('automountServiceAccountToken:');
+    expect(jobYaml).toContain('"helm.sh/hook": pre-install,pre-upgrade');
+    expect(jobYaml).toContain('runAsNonRoot: true');
+    expect(jobYaml).toContain('readOnlyRootFilesystem: true');
+    expect(jobYaml).toContain('drop: ["ALL"]');
+    expect(jobYaml).toContain('automountServiceAccountToken:');
+    expect(svcYaml).toContain('sessionAffinity:');
+    expect(pdbYaml).toContain('PodDisruptionBudget');
+    expect(hpaYaml).toContain('HorizontalPodAutoscaler');
+    expect(saYaml).toContain('kind: ServiceAccount');
+    expect(saYaml).toContain('automountServiceAccountToken:');
+    expect(netPolYaml).toContain('kind: NetworkPolicy');
+    expect(netPolYaml).toContain('Ingress');
+    expect(netPolYaml).toContain('Egress');
+    expect(netPolYaml).toContain('directPort');
+    expect(ingressYaml).toContain('{{- if .Values.ingress.enabled }}');
+    expect(ingressYaml).toContain('kind: Ingress');
+    expect(ingressYaml).toContain('annotations:');
+  });
+
+  it('wires Phase 2 telemetry pool, DB_* secret keys, RELAYHALL_REALTIME_TRANSPORT, HPA behavior, PDB options, [C11] remote values/NetworkPolicy, and runbook', () => {
+    const repoRoot = path.join(__dirname, '..', '..', '..');
+    const k8sRoot = path.join(repoRoot, 'deployment', 'k8s');
+    const valuesYaml = fs.readFileSync(path.join(k8sRoot, 'values.yaml'), 'utf8');
+    const remoteValuesYaml = fs.readFileSync(path.join(k8sRoot, 'values-k8s-remote.yaml'), 'utf8');
+    const deployYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'deployment.yaml'), 'utf8');
+    const jobYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'migration-job.yaml'), 'utf8');
+    const pdbYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'pdb.yaml'), 'utf8');
+    const hpaYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'hpa.yaml'), 'utf8');
+    const netPolYaml = fs.readFileSync(path.join(k8sRoot, 'templates', 'networkpolicy.yaml'), 'utf8');
+    const docsK8s = fs.readFileSync(path.join(repoRoot, 'docs', 'kubernetes.md'), 'utf8');
+
+    const yamlLib = require('yaml') as { parse: (src: string) => Record<string, any> };
+    const baseVals = yamlLib.parse(valuesYaml);
+    const remoteVals = yamlLib.parse(remoteValuesYaml);
+
+    // Phase 2 base alignment with realtimeTransport.ts + db/connection.ts
+    expect(baseVals.realtime?.transport).toBe('postgres');
+    expect(baseVals.database?.poolMax).toBe(10);
+    expect(baseVals.database?.telemetryPoolMax).toBe(2);
+    expect(baseVals.database?.directPort).toBe(5432);
+    expect(baseVals.database?.pooledPort).toBe(6432);
+    expect(baseVals.hpa?.enabled).toBe(false);
+    expect(baseVals.relaybrainRemote?.enabled).toBe(false);
+
+    expect(deployYaml).toContain('name: RELAYHALL_REALTIME_TRANSPORT');
+    expect(deployYaml).toContain('if eq .Values.realtime.transport "pg"');
+    expect(deployYaml).toContain('name: RELAYHALL_TELEMETRY_DB_POOL_MAX');
+    for (const envName of ['DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASSWORD']) {
+      expect(deployYaml).toContain(`name: ${envName}`);
+    }
+    expect(deployYaml).toContain('topologySpreadConstraints:');
+    expect(deployYaml).toContain('affinity:');
+
+    // Pre-upgrade migration hook bypasses PgBouncer transaction pooling via directHostKey + directPort
+    expect(jobYaml).toContain('name: DB_HOST');
+    expect(jobYaml).toContain('.Values.database.directHostKey');
+    expect(jobYaml).toContain('name: DB_PORT');
+    expect(jobYaml).toContain('.Values.database.directPort');
+    for (const envName of ['DB_NAME', 'DB_USER', 'DB_PASSWORD']) {
+      expect(jobYaml).toContain(`name: ${envName}`);
+    }
+
+    // Opt-in [C11] remote-HA profile + HPA/PDB/NetworkPolicy wiring
+    expect(remoteVals.replicaCount).toBeGreaterThanOrEqual(2);
+    expect(remoteVals.hpa?.enabled).toBe(true);
+    expect(remoteVals.hpa?.scaleDownStabilizationWindowSeconds).toBe(300);
+    expect(remoteVals.pdb?.enabled).toBe(true);
+    expect(remoteVals.pdb?.minAvailable).toBeGreaterThanOrEqual(2);
+    expect(remoteVals.relaybrainRemote?.enabled).toBe(true);
+    expect(remoteVals.relaybrainRemote?.port).toBe(8765);
+    expect(Array.isArray(remoteVals.topologySpreadConstraints)).toBe(true);
+    expect(remoteVals.topologySpreadConstraints.length).toBeGreaterThan(0);
+    expect(remoteVals.affinity?.podAntiAffinity).toBeDefined();
+
+    expect(pdbYaml).toContain('maxUnavailable');
+    expect(pdbYaml).toContain('minAvailable');
+    expect(hpaYaml).toContain('scaleDown:');
+    expect(hpaYaml).toContain('stabilizationWindowSeconds:');
+    expect(hpaYaml).toContain('name: memory');
+    expect(netPolYaml).toContain('.Values.database.pooledPort');
+    expect(netPolYaml).toContain('.Values.relaybrainRemote.enabled');
+    expect(netPolYaml).toContain('.Values.relaybrainRemote.port');
+
+    // Runbook accuracy against actual codebase contract
+    expect(docsK8s).toContain('RELAYHALL_REALTIME_TRANSPORT=postgres');
+    expect(docsK8s).toContain('RELAYHALL_TELEMETRY_DB_POOL_MAX');
+    expect(docsK8s).toContain('DB_DIRECT_HOST');
+    expect(docsK8s).toContain('K8sRemotePgClockProvider');
+    expect(docsK8s).toContain('S3CasBackend');
+    expect(docsK8s).toContain('values-k8s-remote.yaml');
   });
 });

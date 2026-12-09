@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import {StrictMode} from 'react';
 import {act, cleanup, fireEvent, render} from '@testing-library/react';
 import {afterEach, expect, test, vi} from 'vitest';
 import type {PluginInfo} from '../types/plugin';
 import {PluginSidebarWidget, SIDEBAR_WIDGET_GROW_CEILING} from './PluginSidebarWidget';
+import {PLUGIN_OPEN_TARGETS} from '../utils/pluginBridge';
 const bridge = vi.hoisted(() => ({attach: vi.fn(() => vi.fn())}));
 vi.mock('../utils/pluginBridge', async importOriginal => ({
   ...await importOriginal<typeof import('../utils/pluginBridge')>(),
@@ -213,4 +216,67 @@ test('section frame (E465): changing the opt-in replaces the frame', () => {
   rerender(<PluginSidebarWidget plugin={sectioned()} title="Usage limits" />);
   const current = container.querySelector('iframe')!;
   expect(current).not.toBe(old); expect(current.style.background).toBe('');
+});
+
+// Card 6f981219 (E1432), Verifier condition K-A. The frame's sandbox is pinned UNCHANGED: the design rejects
+// `allow-top-navigation-by-user-activation` (any URL, every widget). The tokens it does carry make the frame
+// same-origin with script, so the sandbox is no wall against an installed plugin (docs/contracts/plugin-host-v1.md).
+test('the sandbox attribute is pinned unchanged for every widget frame (K-A)', () => {
+  const {container} = render(<><PluginSidebarWidget plugin={plugin()} title="Usage" />
+    <PluginSidebarWidget plugin={sectioned()} title="Usage limits" section />
+    <PluginSidebarWidget plugin={growing()} title="Usage limits" onOpen={vi.fn()} /></>);
+  const frames = Array.from(container.querySelectorAll('iframe'));
+  expect(frames).toHaveLength(3);
+  for (const frame of frames) expect(frame.getAttribute('sandbox')).toBe('allow-same-origin allow-scripts');
+});
+const openMessage = (frame: HTMLIFrameElement, data: unknown, overrides: MessageEventInit = {}) => {
+  act(() => {window.dispatchEvent(new MessageEvent('message', {origin: location.origin, source: frame.contentWindow, data, ...overrides}));});
+};
+test('relayhall-plugin-open (K-A): the host routes its own widget frame to the closed target, across the seam', () => {
+  Object.defineProperty(navigator, 'userActivation', {configurable: true, value: {isActive: true, hasBeenActive: true}});
+  try {
+    const onOpen = vi.fn();
+    const other = vi.fn();
+    const {container} = render(<><PluginSidebarWidget plugin={plugin('relayhall-orb', 160)} title="Activity Status" onOpen={onOpen} />
+      <PluginSidebarWidget plugin={plugin('usage', 176)} title="Usage" onOpen={other} /></>);
+    const [orb, usage] = Array.from(container.querySelectorAll('iframe'));
+    openMessage(orb, {type: 'relayhall-plugin-open', version: 1, target: 'sessions', url: '/admin'});
+    openMessage(orb, {type: 'relayhall-plugin-open', version: 1, target: 'sessions'}, {origin: 'https://evil.invalid'});
+    expect(onOpen).not.toHaveBeenCalled();
+    // A message from the OTHER widget's frame is that widget's open, never this one's.
+    openMessage(orb, {type: 'relayhall-plugin-open', version: 1, target: 'stats'}, {source: usage.contentWindow});
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(other).toHaveBeenCalledTimes(1);
+    expect(other).toHaveBeenCalledWith('/stats');
+    openMessage(orb, {type: 'relayhall-plugin-open', version: 1, target: 'sessions'});
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(onOpen).toHaveBeenCalledWith('/action-center?tab=sessions');
+  } finally {
+    Reflect.deleteProperty(navigator, 'userActivation');
+  }
+});
+test('relayhall-plugin-open (K-A): a widget the host gives no navigator never moves the dashboard', () => {
+  Object.defineProperty(navigator, 'userActivation', {configurable: true, value: {isActive: true, hasBeenActive: true}});
+  try {
+    const {container} = render(<PluginSidebarWidget plugin={plugin('relayhall-orb', 160)} title="Activity Status" />);
+    const frame = container.querySelector('iframe')!;
+    expect(() => openMessage(frame, {type: 'relayhall-plugin-open', version: 1, target: 'stats'})).not.toThrow();
+  } finally {
+    Reflect.deleteProperty(navigator, 'userActivation');
+  }
+});
+
+test('V-204 route parity: every PLUGIN_OPEN_TARGETS entry resolves to a mounted route in App.tsx and fixture carries agents & holds', () => {
+  const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  const notificationsSource = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/NotificationsPage.tsx'), 'utf8');
+  for (const [, targetUrl] of Object.entries(PLUGIN_OPEN_TARGETS)) {
+    const parsed = new URL(targetUrl, 'https://board.example');
+    expect(appSource).toContain(`<Route path="${parsed.pathname}"`);
+    const tab = parsed.searchParams.get('tab');
+    if (tab) expect(notificationsSource).toContain(`'${tab}'`);
+  }
+  const fixtureRaw = fs.readFileSync(path.resolve(process.cwd(), '../docs/contracts/plugin-bridge-v1.fixture.json'), 'utf8');
+  const fixture = JSON.parse(fixtureRaw) as Record<string, any>;
+  expect(fixture.agents?.schemaVersion).toBe('rh.plugin.agents/1');
+  expect(fixture.holds?.schemaVersion).toBe('rh.plugin.holds/1');
 });

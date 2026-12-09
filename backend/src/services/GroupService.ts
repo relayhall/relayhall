@@ -94,6 +94,7 @@ export interface GroupOwnedCounts {
   tasks: number;
   reports: number;
   skills: number;
+  tools: number;
 }
 
 export interface GroupRecord {
@@ -136,6 +137,15 @@ export interface GroupMemberRecord {
   source: GroupMemberSource;
   addedByPrincipalId: string | null;
   addedAt: string;
+}
+
+export interface PrincipalGroupMembership {
+  groupId: string;
+  name: string;
+  description: string;
+  source: GroupMemberSource;
+  featured: boolean;
+  ownershipStatus: GroupOwnershipStatus | null;
 }
 
 export interface DirectorySyncStatus {
@@ -299,6 +309,32 @@ export class GroupService {
       [groupId],
     );
     return result.rows.map(mapMember);
+  }
+
+  async listForPrincipal(principalId: string): Promise<PrincipalGroupMembership[]> {
+    if (typeof principalId !== 'string' || !UUID_PATTERN.test(principalId)) {
+      throw err(400, 'INVALID_PRINCIPAL_ID', 'principal id must be a full UUID');
+    }
+    const result = await pool.query(
+      `SELECT g.id::text AS group_id, g.name, g.description, gm.source, g.featured, gp.status AS ownership_status
+         FROM group_members gm
+         JOIN groups g ON g.id = gm.group_id
+         LEFT JOIN principals gp ON gp.id = g.id AND gp.kind = 'group'
+        WHERE gm.account_principal_id = $1::uuid
+        ORDER BY lower(g.name) ASC, g.id ASC`,
+      [principalId],
+    );
+    return result.rows.map((row: any) => {
+      const rawStatus = row.ownership_status;
+      return {
+        groupId: String(row.group_id),
+        name: String(row.name),
+        description: String(row.description ?? ''),
+        source: row.source as GroupMemberSource,
+        featured: row.featured === true,
+        ownershipStatus: typeof rawStatus === 'string' ? (rawStatus as GroupOwnershipStatus) : null,
+      };
+    });
   }
 
   async create(input: { name?: unknown; description?: unknown }, actor: AuditActor, within?: GroupActWithin): Promise<GroupRecord> {
@@ -549,14 +585,25 @@ export class GroupService {
       // refusal a delete would orphan ownership silently. The principal row is
       // never deleted (it is terminated below), so no FK would ever say so.
       const owned = await this.ownedCounts(id, client);
-      if (owned.projects + owned.tasks + owned.reports + owned.skills > 0) {
+      if (owned.projects + owned.tasks + owned.reports + owned.skills + owned.tools > 0) {
         throw new GroupError(
           409,
           'GROUP_OWNS_OBJECTS',
-          `This group still owns ${owned.projects} project(s), ${owned.tasks} task(s), ${owned.reports} report(s) and ${owned.skills} skill(s). `
+          `This group still owns ${owned.projects} project(s), ${owned.tasks} task(s), ${owned.reports} report(s), ${owned.skills} skill(s) and ${owned.tools} tool(s). `
           + 'Move their ownership elsewhere before deleting it.',
           undefined,
           { owned },
+        );
+      }
+      const toolManagerRef = await client.query(
+        'SELECT 1 FROM tool_registry_settings WHERE id = TRUE AND manager_group_principal_id = $1 LIMIT 1',
+        [id],
+      );
+      if (toolManagerRef.rows.length > 0) {
+        throw new GroupError(
+          409,
+          'GROUP_IS_TOOL_MANAGER_GROUP',
+          'This group is configured as the Tool Managers Group. Clear or reassign the Tool Managers Group before deleting it.',
         );
       }
       // LENSES-c c1-A (card 46cfbd1d; design delta C.3; AZ-A12 clause 2's
@@ -704,7 +751,8 @@ export class GroupService {
       `SELECT (SELECT COUNT(*)::int FROM projects WHERE owner_principal_id = gp.id) AS projects,
               (SELECT COUNT(*)::int FROM tasks WHERE account_owner_principal_id = gp.id) AS tasks,
               (SELECT COUNT(*)::int FROM reports WHERE account_owner_principal_id = gp.id) AS reports,
-              (SELECT COUNT(*)::int FROM skills WHERE owner_principal_id = gp.id) AS skills
+              (SELECT COUNT(*)::int FROM skills WHERE owner_principal_id = gp.id) AS skills,
+              (SELECT COUNT(*)::int FROM connector_tool_settings WHERE owner_principal_id = gp.id) AS tools
          FROM principals gp WHERE gp.id = $1 AND gp.kind = 'group'`,
       [id],
     );
@@ -714,6 +762,7 @@ export class GroupService {
       tasks: Number(row.tasks ?? 0),
       reports: Number(row.reports ?? 0),
       skills: Number(row.skills ?? 0),
+      tools: Number(row.tools ?? 0),
     };
   }
 

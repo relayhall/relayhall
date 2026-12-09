@@ -109,7 +109,15 @@ const FILE_190 = path.join(MIGRATIONS, '190_knowledge_document_erase_target.sql'
 const FILE_198 = path.join(MIGRATIONS, '198_connector_object_cap_target.sql');
 const FILE_200 = path.join(MIGRATIONS, '200_gateway_change_targets.sql');
 // CodeMap v2 RM-1b (E961(b)): 202 restates 200's vocabulary plus knowledge.repository_rebuild; it is now the newest.
-const FILE_202 = path.join(MIGRATIONS, '202_codemap_cq2_cq3_contract.sql');
+const FILE_202 = path.join(MIGRATIONS, '215_f8_messaging_gateway_completion.sql');
+const FILE_207 = path.join(MIGRATIONS, '207_tool_registry.sql');
+const FILE_216 = path.join(MIGRATIONS, '216_rc_approvals_target_type_union.sql');
+const FILE_219 = path.join(MIGRATIONS, '219_connector_selectability.sql');
+const FILE_228 = path.join(MIGRATIONS, '228_execution_setting_change_requests.sql');
+// F7-QUOTA S2 (card 5908f92c) - reserved slot 232 (230-231 held in RESERVED): principal.quota appended.
+const FILE_232 = path.join(MIGRATIONS, '232_principal_quota_overrides.sql');
+// Runner identity S1 (card 7ad3f3f0) - reserved slot 234 (233 held in RESERVED): connector.invoker_disclosure appended.
+const FILE_234 = path.join(MIGRATIONS, '234_invoker_provenance_and_disclosure.sql');
 const CONFIGURATION = 'knowledge.source_configuration';
 const CLI_PATH = path.resolve(__dirname, '../../../cli/relayhall');
 const REGISTER = 'knowledge.source_register';
@@ -402,8 +410,14 @@ describe('(M) migration 176', () => {
     // order, with exactly knowledge.source_configuration appended; 178's is 176's with
     // exactly the three repository targets appended.
     expect(vocabularyOf(FILE_198)).toEqual([...vocabularyOf(FILE_190), 'connector.object_cap']);
-    expect(live).toEqual(vocabularyOf(FILE_202));
-    expect(vocabularyOf(FILE_202)).toEqual([...vocabularyOf(FILE_200), 'knowledge.repository_rebuild']);
+    expect(live).toEqual(vocabularyOf(FILE_234));
+    expect(vocabularyOf(FILE_228)).toEqual([...vocabularyOf(FILE_219), 'task.execution_settings']);
+    expect(vocabularyOf(FILE_232)).toEqual([...vocabularyOf(FILE_228), 'principal.quota']);
+    expect(vocabularyOf(FILE_234)).toEqual([...vocabularyOf(FILE_232), 'connector.invoker_disclosure']);
+    expect(vocabularyOf(FILE_219)).toEqual([...vocabularyOf(FILE_216), 'task.connector_selection', 'service.selectability_share']);
+    expect(vocabularyOf(FILE_216)).toEqual([...vocabularyOf(FILE_207), 'gateway.broker_audience', 'gateway.watchdog_override']);
+    expect(vocabularyOf(FILE_219)).toEqual([...vocabularyOf(FILE_216), 'task.connector_selection', 'service.selectability_share']);
+    expect(vocabularyOf(FILE_202)).toEqual([...vocabularyOf(FILE_200), 'knowledge.repository_rebuild', 'gateway.broker_audience', 'gateway.watchdog_override']);
     expect(vocabularyOf(FILE_200)).toEqual([...vocabularyOf(FILE_198), 'gateway.installation_bind', 'gateway.venue_override', 'gateway.venue_bind', 'identity.platform_link_revoke']);
     // DD-7 (migration 190): 189's vocabulary with exactly one type appended.
     expect(vocabularyOf(FILE_190)).toEqual([...vocabularyOf(FILE_189), 'knowledge.document_erase']);
@@ -631,6 +645,20 @@ describe('(D) deciding: a person on a stored session, one step-up, a confirmed f
     const otherId = await fileOk(ADMIN_CONN, { targetType: REGISTER, change: { bundle: other.bundle } });
     const otherHub = await call(OPERATOR, 'GET', '/approvals?view=hub');
     expect(((otherHub.json.approvals as any[]).find((entry) => entry.id === otherId))?.fingerprintConfirmation).toEqual({ required: true, typedRequired: false });
+
+    // KA-2 parity: plain GET /approvals (Access Manager queue) and GET /approvals/:id attach the same fingerprintConfirmation as Hub.
+    const adminQueue = await call(ADMIN, 'GET', '/approvals?status=pending');
+    expect(adminQueue.status).toBe(200);
+    expect(((adminQueue.json.approvals as any[]).find((entry) => entry.id === otherId))?.fingerprintConfirmation).toEqual({ required: true, typedRequired: true });
+    const operatorQueue = await call(OPERATOR, 'GET', '/approvals?status=pending');
+    expect(operatorQueue.status).toBe(200);
+    expect(((operatorQueue.json.approvals as any[]).find((entry) => entry.id === otherId))?.fingerprintConfirmation).toEqual({ required: true, typedRequired: false });
+    const adminDetail = await call(ADMIN, 'GET', `/approvals/${otherId}`);
+    expect(adminDetail.status).toBe(200);
+    expect(adminDetail.json.approval?.fingerprintConfirmation).toEqual({ required: true, typedRequired: true });
+    const operatorDetail = await call(OPERATOR, 'GET', `/approvals/${otherId}`);
+    expect(operatorDetail.status).toBe(200);
+    expect(operatorDetail.json.approval?.fingerprintConfirmation).toEqual({ required: true, typedRequired: false });
     const byOperator = await decide(OPERATOR, otherId, 'approve', { fingerprintConfirmation: checked(other.sha) });
     expect([byOperator.status, (await approvalRow(otherId)).decider_standing]).toEqual([200, 'administrator']);
     // An ordinary user reads her own request as its requester and decides nothing.
@@ -642,6 +670,48 @@ describe('(D) deciding: a person on a stored session, one step-up, a confirmed f
     const memberDecides = await decide(MEMBER, mineId, 'approve', { fingerprintConfirmation: typed(mine.sha) });
     expect(memberDecides.status).toBe(403);
     expect(await tokenConsumed(memberDecides.tokenId)).toBe(false);
+
+    // Self-prepared certificate replacement also requires typed confirmation; checked stays refused with token intact.
+    const certOrig = bundleFor('d4-cert');
+    const certServiceId = await registerDirect(ADMIN, certOrig);
+    const certNext = generateSelfSignedCertificate({ commonName: certOrig.host, dnsNames: [certOrig.host], serverLeaf: true });
+    const certNextSha = sha256Of(certNext.cert);
+    const certSelfId = await fileOk(ADMIN_CONN, {
+      targetType: CERTIFICATE, targetId: certServiceId,
+      change: { certificatePem: certNext.cert, certificateSha256: certNextSha, expectedCurrentSha256: certOrig.sha },
+    });
+    const certTicked = await decide(ADMIN, certSelfId, 'approve', { fingerprintConfirmation: checked(certNextSha) });
+    expect([certTicked.status, certTicked.json?.code]).toEqual([422, 'FINGERPRINT_CONFIRMATION_TYPED_REQUIRED']);
+    expect(await tokenConsumed(certTicked.tokenId)).toBe(false);
+    const certApproved = await decide(ADMIN, certSelfId, 'approve', { fingerprintConfirmation: typed(certNextSha) },
+      { token: certTicked.token, tokenId: certTicked.tokenId });
+    expect([certApproved.status, certApproved.json?.approval?.status]).toEqual([200, 'approved']);
+
+    // An administrator self-filing another target type whose self-decision is refused stays refused even on a stored session.
+    const adminConnectorId = String((await pool.query(
+      `INSERT INTO services (slug, name, description, kind, status, principal_id)
+       VALUES ($1, $2, '', 'connector', 'published', $3) RETURNING id`,
+      [`ka2-invoker-${tag()}`, 'KA2 self-file connector', ADMIN_CONN.principalId])).rows[0].id);
+    const adminInvokerSelf = await fileSession(ADMIN, {
+      targetType: 'connector.invoker_disclosure', targetId: adminConnectorId, change: { pushEnabled: false },
+    });
+    if (!adminInvokerSelf.ok) throw new Error(`expected admin invoker disclosure filing to succeed: ${adminInvokerSelf.code}`);
+    const adminSelfDecide = await decide(ADMIN, adminInvokerSelf.id, 'approve');
+    expect([adminSelfDecide.status, adminSelfDecide.json?.code]).toEqual([403, 'SELF_DECISION_REFUSED']);
+    expect(await tokenConsumed(adminSelfDecide.tokenId)).toBe(false);
+    const operatorDecide = await decide(OPERATOR, adminInvokerSelf.id, 'approve');
+    expect([operatorDecide.status, operatorDecide.json?.approval?.status]).toEqual([200, 'approved']);
+
+    // Operator self-filing a root-only target type is refused APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR.
+    const opGrantId = String((await pool.query(
+      `INSERT INTO grants (grantee_type, grantee_id, resource_type, resource_id, verb)
+       VALUES ('principal', $1, 'service', $2, 'read') RETURNING id`,
+      [MEMBER.principalId, certServiceId])).rows[0].id);
+    const opSelfRevoke = await fileSession(OPERATOR, { targetType: 'grant.revoke', targetId: opGrantId, change: {} });
+    if (!opSelfRevoke.ok) throw new Error(`expected operator grant.revoke filing to succeed: ${opSelfRevoke.code}`);
+    const opSelfDecide = await decide(OPERATOR, opSelfRevoke.id, 'approve');
+    expect([opSelfDecide.status, opSelfDecide.json?.code]).toEqual([403, 'APPROVAL_DECIDE_REQUIRES_ADMINISTRATOR']);
+    expect(await tokenConsumed(opSelfDecide.tokenId)).toBe(false);
   });
 
   it('D5: a stale item lapses: the endpoint taken after filing lapses it TARGET_CHANGED, committed, and nothing is registered', async () => {

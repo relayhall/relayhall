@@ -36,7 +36,7 @@ vi.mock('../hooks/usePrincipals', () => ({
 vi.mock('../components/tasks/TaskColumn', () => ({
   TaskColumn: ({ status }: { status: string }) => <section data-status={status} />,
 }));
-vi.mock('../components/Toast', () => ({ ToastContainer: () => null }));
+vi.mock('../components/Toast', () => ({ TOAST_UNTIL_CLOSED: Number.POSITIVE_INFINITY, ToastContainer: () => null }));
 // The Map's own rendering is not under test: what it is asked for is.
 vi.mock('../components/map/MapView', () => ({
   MapView: ({ query }: { query: unknown }) => <output data-testid="map-query">{JSON.stringify(query)}</output>,

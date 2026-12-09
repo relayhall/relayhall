@@ -36,7 +36,7 @@ describe('the Review banner', () => {
 
   test('every arm has its own sentence', () => {
     expect(verifierBannerText('principal', 'Ada')).toBe('No usable Verifier: Ada is not active');
-    expect(verifierBannerText('scope', 'Ada')).toBe('No usable Verifier: Ada lacks tasks:write');
+    expect(verifierBannerText('scope', 'Ada')).toBe('No usable Verifier: Ada lacks tasks:verify or tasks:write');
     expect(verifierBannerText('independence', 'Ada')).toBe('No usable Verifier: Ada is also the Assignee');
     expect(verifierBannerText('chain', null)).toBe('No usable Verifier: the Verifier is disabled or has no live credential');
   });

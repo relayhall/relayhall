@@ -33,7 +33,7 @@ vi.mock('../hooks/useToast', () => ({
 vi.mock('../components/tasks/TaskColumn', () => ({
   TaskColumn: ({ status }: { status: string }) => <section data-status={status} />,
 }));
-vi.mock('../components/Toast', () => ({ ToastContainer: () => null }));
+vi.mock('../components/Toast', () => ({ TOAST_UNTIL_CLOSED: Number.POSITIVE_INFINITY, ToastContainer: () => null }));
 vi.mock('../components/map/MapView', () => ({
   MapView: ({ query }: { query: unknown }) => <output data-testid="map-query">{JSON.stringify(query)}</output>,
 }));

@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, cleanup } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TaskAccountOwnershipPanel } from './TaskAccountOwnershipPanel';
 import { authenticatedFetch } from '../../utils/auth';
+import { chooseIdentityValue, identityRowTexts } from '../principals/identityPickerTestUtils';
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 vi.mock('../principals/principalDirectory', () => ({
   usePrincipalDirectory: () => ({ loading: false, directory: new Map([
@@ -18,7 +20,7 @@ function response(data: unknown, status = 200) { return {ok: status < 400, statu
 async function fill() {
   fireEvent.click(screen.getByRole('button', {name: 'Load current account owner'}));
   await screen.findByText('Current account owner:', {exact: false});
-  fireEvent.change(screen.getByLabelText('New account owner'), {target: {value: 'new-human'}});
+  chooseIdentityValue(screen.getByLabelText('New account owner'), 'new-human');
   fireEvent.change(screen.getByLabelText('Reason for ownership change'), {target: {value: 'Restore verified ownership'}});
 }
 afterEach(cleanup);
@@ -30,7 +32,7 @@ describe('Task account ownership', () => {
     await fill();
     expect(screen.getByText(/or use Request a change\./)).toBeTruthy();
     expect(screen.getByRole('button', {name: 'Request a change'})).toBeTruthy();
-    expect(screen.queryByRole('option', {name: 'agent (agent)'})).toBeNull();
+    expect(identityRowTexts(screen.getByLabelText('New account owner')).some(text => text.includes('agent (agent)'))).toBe(false);
     fireEvent.click(screen.getByRole('button', {name: 'Change account owner'}));
     await screen.findByText(/Account ownership changed to/);
     expect(request).toHaveBeenCalledTimes(2);
@@ -62,5 +64,19 @@ describe('Task account ownership', () => {
     resolve(response({success: true, ownership: snapshot}));
     await waitFor(() => expect(screen.queryByLabelText('New account owner')).toBeNull());
     expect(request).toHaveBeenCalledTimes(1);
+  });
+  it('invalidates the task-detail query when mounted under QueryClientProvider', async () => {
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    request.mockResolvedValueOnce(response({success: true, ownership: snapshot})).mockResolvedValueOnce(response({success: true, ownership: {...snapshot, accountOwnerPrincipalId: 'new-human', changed: true}}));
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TaskAccountOwnershipPanel taskId="task-one" />
+      </QueryClientProvider>,
+    );
+    await fill();
+    fireEvent.click(screen.getByRole('button', {name: 'Change account owner'}));
+    await screen.findByText(/Account ownership changed to/);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['task-detail', 'task-one'] });
   });
 });

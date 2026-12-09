@@ -144,6 +144,30 @@ describe('Report tools map one-to-one onto REST (ported from cli/test_report_han
     });
     expect(dispatched[0].query).not.toHaveProperty('project');
   });
+
+  it('forwards relayhall_report_restore to POST /reports/:id/restore and formats readers', async () => {
+    nextResponse = {
+      status: 200,
+      body: {
+        success: true,
+        report: { id: REPORT, title: 'Restored Note' },
+        readers: [
+          { principalId: '11111111-1111-4111-8111-111111111111', kind: 'human', handle: 'owner', displayName: 'Owner', role: 'user', retainedAccessWhileDeleted: true },
+          { principalId: '22222222-2222-4222-8222-222222222222', kind: 'human', handle: 'reader', displayName: null, role: 'user', retainedAccessWhileDeleted: false },
+        ],
+        readAccess: { visibility: 'private', projectId: null, totalCount: 2, regainedCount: 1 },
+      },
+    };
+    const text = await call('relayhall_report_restore', { reportId: REPORT });
+    expect(dispatched[0]).toMatchObject({ method: 'POST', path: `/reports/${REPORT}/restore`, body: {} });
+    expect(text).toContain('Restored Report');
+    expect(text).toContain('2 total (1 regained)');
+    expect(text).toContain('Owner (@owner) [human] (retained while deleted)');
+    expect(text).toContain('@reader [human] (regains access)');
+
+    const detailed = await call('relayhall_report_restore', { reportId: REPORT, response_format: 'detailed' });
+    expect(JSON.parse(detailed)).toMatchObject({ success: true, readAccess: { totalCount: 2, regainedCount: 1 } });
+  });
 });
 
 describe('the folded task-update verb (owner decision D3)', () => {
@@ -205,7 +229,7 @@ describe.each([
       },
     });
     expect(Object.keys(tool.inputSchema.properties as object).sort())
-      .toEqual(['idempotencyKey', 'task']);
+      .toEqual(['acknowledgeShepherd', 'idempotencyKey', 'task']);
   });
 
   it('forwards only the canonical activation field, retained key and caller', async () => {
@@ -1066,8 +1090,8 @@ describe('Task dependency tools compose the existing directed REST relation', ()
         type: 'object', required: ['taskId', 'dependsOnTaskId'], additionalProperties: false,
       });
       const properties = tool.inputSchema.properties as Record<string, any>;
-      expect(Object.keys(properties).sort()).toEqual(['dependsOnTaskId', 'taskId']);
-      for (const property of Object.values(properties) as any[]) {
+      expect(Object.keys(properties).sort()).toEqual(['acknowledgeShepherd', 'dependsOnTaskId', 'taskId']);
+      for (const property of [properties.taskId, properties.dependsOnTaskId] as any[]) {
         expect(property).toMatchObject({ type: 'string', format: 'uuid', minLength: 36, maxLength: 36 });
         expect(new RegExp(property.pattern).test(TASK)).toBe(true);
         expect(new RegExp(property.pattern).test('AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA')).toBe(true);
@@ -1572,8 +1596,9 @@ describe('default Verifier: the MCP faces of the warning, the create field and t
     expect(text).toContain('warning: DEFAULT_VERIFIER_UNUSABLE: The Project default Verifier was not set on this card: x.');
     const schema = toolByName('relayhall_task_create')!.inputSchema.properties as Record<string, unknown>;
     expect(Object.keys(schema)).toContain('verifierPrincipalId');
-    // Every other role field stays off the tool: the handler refuses it.
-    await expect(call('relayhall_task_create', { title: 'T', shepherdPrincipalId: VERIFIER })).rejects.toBeInstanceOf(McpToolError);
+    // TRM v1.4 (Q10 B): create admits shepherdPrincipalId and accountOwnerPrincipalId, while internal columns stay refused.
+    expect(Object.keys(schema)).toContain('shepherdPrincipalId');
+    await expect(call('relayhall_task_create', { title: 'T', shepherdSource: 'explicit' })).rejects.toBeInstanceOf(McpToolError);
   });
 
   it('task_list maps verifierUnusable onto GET /tasks and sends nothing when it is absent', async () => {
@@ -1589,5 +1614,87 @@ describe('default Verifier: the MCP faces of the warning, the create field and t
     await call('relayhall_task_graph', { verifierUnusable: true });
     expect(dispatched[0].query).toMatchObject({ verifierUnusable: 'true' });
     await expect(call('relayhall_task_graph', { verifierUnusable: 'yes' })).rejects.toBeInstanceOf(McpToolError);
+  });
+
+  it('knowledge_document_upload decodes base64 to raw binary PUT /knowledge-writes/documents/propose and enforces 4 MiB limit', async () => {
+    const payload = Buffer.from('small mcp doc bytes', 'utf8');
+    const digest = 'a'.repeat(64);
+    nextResponse = { status: 200, body: { success: true, result: { proposal_id: TASK } } };
+    await call('relayhall_knowledge_document_upload', {
+      target: 'personal',
+      filename: 'tiny.txt',
+      mediaType: 'text/plain',
+      sha256: digest,
+      contentBase64: payload.toString('base64'),
+    });
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]).toMatchObject({
+      method: 'PUT',
+      path: '/knowledge-writes/documents/propose',
+    });
+    expect(Buffer.isBuffer(dispatched[0].rawBody)).toBe(true);
+    expect((dispatched[0].rawBody as Buffer).equals(payload)).toBe(true);
+    const hdrs = dispatched[0].headers as Record<string, string>;
+    expect(hdrs['x-rh-document-sha256']).toBe(digest);
+    const meta = JSON.parse(Buffer.from(hdrs['x-rh-document-meta'], 'base64url').toString('utf8'));
+    expect(meta).toMatchObject({ media_type: 'text/plain', target: 'personal', original_filename: 'tiny.txt' });
+
+    dispatched.length = 0;
+    const tooBig = Buffer.alloc(4 * 1024 * 1024 + 1, 0x41).toString('base64');
+    await expect(call('relayhall_knowledge_document_upload', {
+      mediaType: 'text/plain',
+      sha256: digest,
+      contentBase64: tooBig,
+    })).rejects.toThrow(/4 MiB.*relayhall knowledge upload/s);
+    expect(dispatched).toEqual([]);
+
+    const badSecretMarker = 'SECRET_BASE64_MARKER_@@@';
+    await expect(call('relayhall_knowledge_document_upload', {
+      mediaType: 'text/plain',
+      sha256: digest,
+      contentBase64: badSecretMarker,
+    })).rejects.not.toThrow(/SECRET_BASE64_MARKER/);
+  });
+  it('forwards acknowledgeShepherd: true across triggering Task, Lease, Native, and Blueprint tools (SD-A1)', async () => {
+    const { errorFromRest } = require('../mcp/shape');
+    nextResponse = { status: 200, body: { success: true, task: { id: TASK }, lease: { id: LEASE }, setup: true, applied: true } };
+    const CASES: Array<[string, Record<string, unknown>, string, string]> = [
+      ['relayhall_task_update', { task: TASK, title: 'Updated', acknowledgeShepherd: true }, 'PATCH', `/tasks/${TASK}`],
+      ['relayhall_task_move', { task: TASK, status: 'in-progress', acknowledgeShepherd: true }, 'PATCH', `/tasks/${TASK}`],
+      ['relayhall_task_arm', { task: TASK, idempotencyKey: CONTRACT_KEY, acknowledgeShepherd: true }, 'PATCH', `/tasks/${TASK}`],
+      ['relayhall_task_park', { task: TASK, idempotencyKey: CONTRACT_KEY, acknowledgeShepherd: true }, 'PATCH', `/tasks/${TASK}`],
+      ['relayhall_task_claim', { task: TASK, acknowledgeShepherd: true }, 'POST', `/tasks/${TASK}/claim`],
+      ['relayhall_task_release', { task: TASK, reason: 'handoff', acknowledgeShepherd: true }, 'POST', `/tasks/${TASK}/release`],
+      ['relayhall_task_guide', { task: TASK, content: 'note', idempotencyKey: CONTRACT_KEY, acknowledgeShepherd: true }, 'POST', `/tasks/${TASK}/stream`],
+      ['relayhall_task_roles_set', { task: TASK, verifierPrincipalId: PROJECT, acknowledgeShepherd: true }, 'PATCH', `/tasks/${TASK}/roles`],
+      ['relayhall_task_roles_set', { task: TASK, shepherdWarrantId: PHASE, verifierWarrantId: null, acknowledgeShepherd: true }, 'PATCH', `/tasks/${TASK}/roles`],
+      ['relayhall_subtask_set', { task: TASK, subtaskId: '1', status: 'in-progress', acknowledgeShepherd: true }, 'PATCH', `/tasks/${TASK}/subtasks/by-id/1/status`],
+      ['relayhall_task_dependency_add', { taskId: TASK, dependsOnTaskId: DEPENDENCY_TASK, acknowledgeShepherd: true }, 'POST', `/tasks/${TASK}/dependencies`],
+      ['relayhall_task_dependency_remove', { taskId: TASK, dependsOnTaskId: DEPENDENCY_TASK, acknowledgeShepherd: true }, 'DELETE', `/tasks/${TASK}/dependencies/${DEPENDENCY_TASK}`],
+      ['relayhall_lease_claim', { task: TASK, snapshotUpdatedAt: '2026-12-01T00:00:00.000Z', harness: 'hermes', resourceKey: 'rk', acknowledgeShepherd: true }, 'POST', `/tasks/orchestration/${TASK}/claim`],
+      ['relayhall_task_native_execution', { task: TASK, action: 'open', payload: { executionId: LEASE }, acknowledgeShepherd: true }, 'POST', `/tasks/${TASK}/native-executions`],
+      ['relayhall_task_native_review', { task: TASK, action: 'request', payload: { criterionId: 'c1' }, acknowledgeShepherd: true }, 'POST', `/tasks/${TASK}/native-reviews`],
+      ['relayhall_blueprint_setup', { instantiationId: TASK, warrantId: PHASE, tasks: [{ id: TASK, revision: 'a'.repeat(32) }], confirmationHash: 'b'.repeat(64), idempotencyKey: CONTRACT_KEY, acknowledgeShepherd: true }, 'POST', `/instantiations/${TASK}/setup`],
+    ];
+    for (let i = 0; i < CASES.length; i += 1) {
+      const [name, args, method, path] = CASES[i];
+      await call(name, args);
+      expect(dispatched[i]).toMatchObject({ method, path, body: { acknowledgeShepherd: true } });
+    }
+    const errWithKind = errorFromRest('relayhall_task_update', 409, {
+      code: 'TASK_SHEPHERDED',
+      error: 'Task is shepherded',
+      details: { taskId: TASK, shepherdPrincipalId: PROJECT, handle: 'shep', kind: 'service', act: 'patch' },
+    });
+    expect(errWithKind.message).toContain('handle=shep');
+    expect(errWithKind.message).toContain('kind=service');
+    expect(errWithKind.message).toContain('acknowledgeShepherd: true');
+    const errConcealed = errorFromRest('relayhall_task_update', 409, {
+      code: 'TASK_SHEPHERDED',
+      error: 'Task is shepherded',
+      details: { taskId: TASK, shepherdPrincipalId: PROJECT, act: 'patch' },
+    });
+    expect(errConcealed.message).not.toContain('handle=');
+    expect(errConcealed.message).not.toContain('kind=');
   });
 });

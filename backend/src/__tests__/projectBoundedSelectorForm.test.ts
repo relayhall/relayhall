@@ -27,7 +27,7 @@
  * "everything EXCEPT these ids", turning a rule pinned to one Project into
  * board-wide authority. Each site below has its OWN assertion, so a defect
  * confined to one site reddens that site's assertion and no other; the drill
- * table in `support/mutationDrill.ts` (M11-M16) is the red proof that each one
+ * table in `support/mutationDrill.ts` (M11-M18) is the red proof that each one
  * measures what it claims.
  *
  * ── WHAT THIS FILE DOES NOT PROVE ──────────────────────────────────────────

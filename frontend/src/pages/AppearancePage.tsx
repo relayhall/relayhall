@@ -2,6 +2,7 @@ import { RequestStatus } from '../components/RequestStatus';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, ImageUp, Loader2, Palette, Plus, RotateCcw, Save, Trash2, Undo2 } from 'lucide-react';
 import { useMyPrincipal } from '../hooks/usePrincipals';
+import { useRelayHallConfig } from '../contexts/RelayHallConfigContext';
 import { BUILT_IN_THEMES, THEME_LABELS } from '../utils/theme';
 import { deriveAccentTokens, isAccentHex, readAccentGround } from '../utils/accentTokens';
 import {
@@ -10,22 +11,44 @@ import {
   AppearanceOverrides,
   AppearanceVersion,
   AppearanceView,
-  AssetKind,
+  clearAppearanceFont,
+  ImageAssetKind,
   listAppearanceVersions,
   loadAppearance,
   resetAppearance,
   revertAppearance,
   saveAppearance,
   uploadAppearanceAsset,
+  type OrbBranding,
+  type UploadableAssetKind,
 } from '../services/appearance';
+import { AppearanceTokensCard } from '../components/appearance/AppearanceTokensCard';
+import { AppearanceOrbCard } from '../components/appearance/AppearanceOrbCard';
+import { AppearanceAdvancedTab } from '../components/appearance/AppearanceAdvancedTab';
+import { canonicalHexColour } from '../utils/appearanceRuntime';
 import './AppearancePage.css';
 import { formatDateTime } from '../utils/dateFormat';
 
-const ASSET_KINDS: AssetKind[] = ['logo', 'favicon', 'mark'];
+const ASSET_KINDS: ImageAssetKind[] = ['logo', 'favicon', 'mark'];
+const DEFAULT_ORB_BRANDING: OrbBranding = { mode: 'default', text: null, svg: null, colors: null };
 
 function blankToNull(value: string): string | null {
   const trimmed = value.trim();
   return trimmed ? trimmed : null;
+}
+
+function normaliseOrbBranding(orb?: OrbBranding): OrbBranding {
+  const base = orb ?? DEFAULT_ORB_BRANDING;
+  const colors = base.colors && base.colors.length > 0
+    ? base.colors.map(c => c.trim()).filter(Boolean)
+    : null;
+  if (base.mode === 'text') {
+    return { mode: 'text', text: (base.text ?? '').trim(), svg: null, colors: colors && colors.length > 0 ? colors : null };
+  }
+  if (base.mode === 'svg') {
+    return { mode: 'svg', text: null, svg: base.svg?.trim() || null, colors: colors && colors.length > 0 ? colors : null };
+  }
+  return { mode: 'default', text: null, svg: null, colors: colors && colors.length > 0 ? colors : null };
 }
 
 function normaliseDraft(draft: AppearanceOverrides): AppearanceOverrides {
@@ -38,6 +61,7 @@ function normaliseDraft(draft: AppearanceOverrides): AppearanceOverrides {
     description: blankToNull(draft.description ?? ''),
     teamMarkdown: blankToNull(draft.teamMarkdown ?? ''),
     links: draft.links.map(link => ({ kind: link.kind, label: link.label.trim(), url: link.url.trim() })),
+    ...(draft.orbBranding ? { orbBranding: normaliseOrbBranding(draft.orbBranding) } : {}),
   };
 }
 
@@ -54,14 +78,17 @@ function dateLabel(value: string): string {
 
 export const AppearancePage: React.FC = () => {
   const { me, scopes, loading: authorityLoading, failed: authorityFailed, reload: reloadAuthority } = useMyPrincipal();
+  const { refreshConfig, safeAppearanceActive } = useRelayHallConfig();
   const [appearance, setAppearance] = useState<AppearanceView | null>(null);
   const [draft, setDraft] = useState<AppearanceOverrides | null>(null);
   const [versions, setVersions] = useState<AppearanceVersion[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [uploading, setUploading] = useState<AssetKind | null>(null);
+  const [uploading, setUploading] = useState<UploadableAssetKind | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const [statusNote, setStatusNote] = useState('Saved as a new version.');
+  const [activeTab, setActiveTab] = useState<'standard' | 'advanced'>('standard');
 
   const canManage = Array.isArray(scopes)
     ? scopes.includes('root')
@@ -86,6 +113,17 @@ export const AppearancePage: React.FC = () => {
   }, []);
 
   useEffect(() => { refresh(); }, [refresh]);
+
+  useEffect(() => {
+    if (loading || !appearance) return;
+    if (typeof window !== 'undefined' && window.location.hash === '#orb-branding') {
+      setActiveTab('standard');
+      const target = document.getElementById('orb-branding');
+      if (target && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ block: 'start' });
+      }
+    }
+  }, [loading, appearance]);
 
   const update = <K extends keyof AppearanceOverrides>(key: K, value: AppearanceOverrides[K]) => {
     setSaved(false);
@@ -125,29 +163,45 @@ export const AppearancePage: React.FC = () => {
     setSaving(true); setError(null); setSaved(false);
     try {
       const next = await saveAppearance(normaliseDraft(draft));
-      setAppearance(next); setDraft(next.overrides); setSaved(true);
+      setAppearance(next); setDraft(next.overrides); setStatusNote('Saved as a new version.'); setSaved(true);
+      window.dispatchEvent(new CustomEvent('relayhall:appearance-updated'));
+      await refreshConfig();
       setVersions(await listAppearanceVersions());
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not save Appearance');
     } finally { setSaving(false); }
   };
 
-  const upload = async (kind: AssetKind, file?: File) => {
+  const upload = async (kind: UploadableAssetKind, file?: File) => {
     if (!file || uploading) return;
     setUploading(kind); setError(null); setSaved(false);
     try {
       await uploadAppearanceAsset(kind, file);
-      await refresh();
+      await Promise.all([refresh(), refreshConfig()]);
+      setStatusNote(`Uploaded ${kind}.`);
       setSaved(true);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : `Could not upload ${kind}`);
     } finally { setUploading(null); }
   };
 
+  const clearFont = async (kind: 'font-body' | 'font-mono') => {
+    if (saving || uploading) return;
+    setSaving(true); setError(null); setSaved(false);
+    try {
+      await clearAppearanceFont(kind);
+      await Promise.all([refresh(), refreshConfig()]);
+      setStatusNote(`Cleared ${kind}.`);
+      setSaved(true);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : `Could not clear ${kind}`);
+    } finally { setSaving(false); }
+  };
+
   const revert = async (versionNo: number) => {
     if (!window.confirm(`Revert to appearance version ${versionNo}? A new version will be appended.`)) return;
     setSaving(true); setError(null);
-    try { await revertAppearance(versionNo); await refresh(); setSaved(true); }
+    try { await revertAppearance(versionNo); window.dispatchEvent(new CustomEvent('relayhall:appearance-updated')); await Promise.all([refresh(), refreshConfig()]); setSaved(true); }
     catch (caught) { setError(caught instanceof Error ? caught.message : 'Could not revert Appearance'); }
     finally { setSaving(false); }
   };
@@ -155,7 +209,7 @@ export const AppearancePage: React.FC = () => {
   const reset = async () => {
     if (!window.confirm('Reset the deployment appearance and assets to built-in defaults? A new version will be appended.')) return;
     setSaving(true); setError(null);
-    try { await resetAppearance(); await refresh(); setSaved(true); }
+    try { await resetAppearance(); window.dispatchEvent(new CustomEvent('relayhall:appearance-updated')); await Promise.all([refresh(), refreshConfig()]); setSaved(true); }
     catch (caught) { setError(caught instanceof Error ? caught.message : 'Could not reset Appearance'); }
     finally { setSaving(false); }
   };
@@ -185,13 +239,32 @@ export const AppearancePage: React.FC = () => {
     return <div className="appearance-state" role="alert">{error || 'Appearance is unavailable.'}</div>;
   }
 
-  const previewStyle = { '--accent-color': preview.accentColor } as React.CSSProperties;
+  const previewThemeTokens = preview ? draft.themeTokens?.[preview.defaultTheme] : undefined;
+  const previewStyle: Record<string, string> = {
+    '--accent-color': canonicalHexColour(previewThemeTokens?.accentColor) ?? preview.accentColor,
+  };
+  if (canonicalHexColour(previewThemeTokens?.bgApp)) previewStyle['--bg-app'] = canonicalHexColour(previewThemeTokens?.bgApp)!;
+  if (canonicalHexColour(previewThemeTokens?.bgSurface)) previewStyle['--bg-surface'] = canonicalHexColour(previewThemeTokens?.bgSurface)!;
+  if (canonicalHexColour(previewThemeTokens?.bgElevated)) previewStyle['--bg-elevated'] = canonicalHexColour(previewThemeTokens?.bgElevated)!;
+  if (canonicalHexColour(previewThemeTokens?.textPrimary)) previewStyle['--text-primary'] = canonicalHexColour(previewThemeTokens?.textPrimary)!;
+  if (canonicalHexColour(previewThemeTokens?.textSecondary)) previewStyle['--text-secondary'] = canonicalHexColour(previewThemeTokens?.textSecondary)!;
+  if (canonicalHexColour(previewThemeTokens?.borderDefault)) previewStyle['--border-default'] = canonicalHexColour(previewThemeTokens?.borderDefault)!;
   const previewStageStyle = previewFamily as React.CSSProperties;
+  const sourceLabel =
+    appearance.source === 'database'
+      ? 'Database override'
+      : appearance.source === 'brand-dir'
+        ? 'Host brand dir'
+        : 'Built-in default';
 
   return (
     <div className="appearance-page">
       <header className="appearance-header">
-        <div><Palette aria-hidden="true" /><h1>Appearance</h1></div>
+        <div>
+          <Palette aria-hidden="true" />
+          <h1>Appearance</h1>
+          <span className="appearance-source-pill">Source: {sourceLabel}</span>
+        </div>
         <div className="appearance-actions">
           <button type="button" className="appearance-button appearance-button--secondary" onClick={reset} disabled={saving}>
             <RotateCcw size={16} aria-hidden="true" /> Reset
@@ -202,12 +275,34 @@ export const AppearancePage: React.FC = () => {
           </button>
         </div>
       </header>
-      <p className="appearance-intro">Deployment identity, login copy, theme defaults and public-safe image assets. Saves, reverts and resets all append to history.</p>
+      <p className="appearance-intro">Deployment identity, login copy, per-theme tokens, fonts, footer attribution, and advanced customization. Saves, reverts and resets all append to history.</p>
       {error && <div className="appearance-error" role="alert">{error}</div>}
-      <p className="appearance-status" role="status">{saved && <><Check size={16} aria-hidden="true" /> Saved as a new version.</>}</p>
+      <p className="appearance-status" role="status">{saved && <><Check size={16} aria-hidden="true" /> {statusNote}</>}</p>
+
+      <div className="appearance-tabs" role="tablist" aria-label="Appearance sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'standard'}
+          className={`appearance-tab${activeTab === 'standard' ? ' appearance-tab--active' : ''}`}
+          onClick={() => setActiveTab('standard')}
+        >
+          Standard
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'advanced'}
+          className={`appearance-tab${activeTab === 'advanced' ? ' appearance-tab--active' : ''}`}
+          onClick={() => setActiveTab('advanced')}
+        >
+          Advanced (Custom CSS &amp; JS)
+        </button>
+      </div>
 
       <div className="appearance-layout">
-        <form className="appearance-editor" onSubmit={event => { event.preventDefault(); commit(); }}>
+        {activeTab === 'standard' ? (
+          <form className="appearance-editor" onSubmit={event => { event.preventDefault(); commit(); }}>
           <section className="appearance-card" aria-labelledby="appearance-identity-heading">
             <h2 id="appearance-identity-heading">Identity and login</h2>
             <div className="appearance-grid">
@@ -251,14 +346,55 @@ export const AppearancePage: React.FC = () => {
               <label className="appearance-upload"><ImageUp size={16} aria-hidden="true" />{uploading === kind ? 'Uploading…' : `Replace ${kind}`}<input type="file" accept="image/png,image/jpeg,image/webp" disabled={uploading !== null} onChange={e => { upload(kind, e.target.files?.[0]); e.currentTarget.value = ''; }} /></label>
             </div>)}</div>
           </section>
-        </form>
+
+          <AppearanceTokensCard
+            draft={draft}
+            appearance={appearance}
+            uploading={uploading}
+            onChangeDraft={(updater) => {
+              setSaved(false);
+              setDraft((curr) => (curr ? updater(curr) : curr));
+            }}
+            onUploadFont={upload}
+            onClearFont={(kind) => { void clearFont(kind); }}
+          />
+
+          <AppearanceOrbCard
+            orbBranding={draft.orbBranding ?? DEFAULT_ORB_BRANDING}
+            onChange={(nextOrb) => update('orbBranding', nextOrb)}
+          />
+          </form>
+        ) : (
+          <AppearanceAdvancedTab
+            appearance={appearance}
+            safeAppearanceActive={safeAppearanceActive}
+            onUpdated={async () => {
+              await Promise.all([refresh(), refreshConfig()]);
+              setSaved(true);
+            }}
+            onError={setError}
+            onStatus={(msg) => {
+              setStatusNote(msg);
+              setSaved(true);
+            }}
+          />
+        )}
 
         <aside className="appearance-side">
-          <section ref={previewRef} className="appearance-card appearance-preview" data-theme={preview.defaultTheme} style={previewStyle} aria-labelledby="appearance-preview-heading">
+          <section ref={previewRef} className="appearance-card appearance-preview" data-theme={preview.defaultTheme} style={previewStyle as React.CSSProperties} aria-labelledby="appearance-preview-heading">
             <h2 id="appearance-preview-heading">Live preview</h2>
             <div className="appearance-preview-stage" style={previewStageStyle} data-testid="appearance-preview-stage">
               <div className="appearance-preview-brand">{appearance.assets.logo ? <img src={appearance.assets.logo.url} alt="" /> : <Palette aria-hidden="true" />}<strong>{preview.displayName}</strong></div>
               <div className="appearance-preview-login"><span>Sign in</span><h3>{preview.loginTitle}</h3><p>{preview.loginSubtitle}</p><button type="button">Continue</button></div>
+              <div className="appearance-preview-footer">
+                <span>RelayHall</span>
+                {draft.sidebarFooterText && (
+                  <>
+                    <span aria-hidden="true">|</span>
+                    <span>{draft.sidebarFooterText}</span>
+                  </>
+                )}
+              </div>
             </div>
           </section>
           <section className="appearance-card" aria-labelledby="appearance-history-heading">

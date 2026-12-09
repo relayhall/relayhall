@@ -13,9 +13,10 @@ vi.mock('../components/plugins/PluginAdministrationPanel',()=>({PluginAdministra
 // deployment settings render. Here it is a member below the administrator floor,
 // so they render on this page exactly as before; AdminPluginsS4.test.tsx
 // measures the floor, the redirect and the Administration page.
-vi.mock('../hooks/useAdminAudience',()=>({useAdminAudience:()=>({audience:{role:'user',scopes:['tasks:read'],surfaces:null,canManage:false,pluginAdmin:false,deploymentSettings:true},loading:false,failed:false,reload:()=>{}})}));
+const audienceState=vi.hoisted(()=>({canManage:false,scopes:['tasks:read'] as string[]|null}));
+vi.mock('../hooks/useAdminAudience',()=>({useAdminAudience:()=>({audience:{role:audienceState.canManage?'admin':'user',scopes:audienceState.scopes,surfaces:null,canManage:audienceState.canManage,pluginAdmin:false,deploymentSettings:true},loading:false,failed:false,reload:()=>{}})}));
 vi.mock('../components/PluginFrame',()=>({PluginFrame:({pluginName,proxyPath}:any)=><div data-testid="settings-frame">{pluginName}:{proxyPath}</div>}));
-beforeEach(()=>{state.plugins=[];state.loading=false;state.error=null;});afterEach(cleanup);
+beforeEach(()=>{state.plugins=[];state.loading=false;state.error=null;audienceState.canManage=false;audienceState.scopes=['tasks:read'];});afterEach(cleanup);
 const show=(url='/settings/plugins')=>render(<MemoryRouter initialEntries={[url]}><PluginSettingsPage /></MemoryRouter>);
 const plugin=(settings:any[],hostProxyAccess?:{writeCapable:boolean})=>({name:'sample',schema_version:'rh.plugin/1',healthy:true,settings,...(hostProxyAccess?{hostProxyAccess}:{})});
 const readonly='You can view this plugin; changes through its RelayHall connection are not permitted.';
@@ -104,4 +105,14 @@ test('renders My plugins beside the registered pages, and no plugin administrati
  show();
  expect(screen.getByRole('region',{name:'My plugins'})).toBeInTheDocument();
  expect(screen.queryByRole('region',{name:'Plugin administration'})).not.toBeInTheDocument();
+});
+
+test('shows Customize Orb logo & colors link only on relayhall-orb when user has appearance access',()=>{
+ state.plugins=[{name:'relayhall-orb',schema_version:'rh.plugin/1',healthy:true,settings:[{id:'appearance',label:'Orb settings',scope:'personal',path:'/settings',capability:'view'}]}];
+ show('/settings/plugins?plugin=relayhall-orb&setting=appearance');
+ expect(screen.queryByRole('link',{name:/Customize Orb logo & colors/})).not.toBeInTheDocument();
+ cleanup();
+ audienceState.canManage=true;audienceState.scopes=['root'];
+ show('/settings/plugins?plugin=relayhall-orb&setting=appearance');
+ expect(screen.getByRole('link',{name:/Customize Orb logo & colors in Administration → Appearance/})).toHaveAttribute('href','/admin/appearance#orb-branding');
 });

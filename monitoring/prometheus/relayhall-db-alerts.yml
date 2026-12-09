@@ -1,0 +1,46 @@
+groups:
+  - name: relayhall-database-health
+    rules:
+      - alert: RelayHallDbSlowQuery
+        expr: |
+          relayhall_db_query_inflight_oldest_seconds >= 30
+          or increase(relayhall_db_slow_queries_total[5m]) > 0
+          or increase(relayhall_db_statement_timeouts_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: relayhall
+          component: database
+        annotations:
+          summary: "RelayHall PostgreSQL slow query (>=30s) or statement timeout on {{ $labels.pool }}"
+          description: >-
+            Pool {{ $labels.pool }} on {{ $labels.instance }} observed a statement
+            at or above the 30s slow-query threshold or cancelled by statement_timeout.
+
+      - alert: RelayHallDbPoolAcquireTimeout
+        expr: increase(relayhall_db_pool_acquire_timeouts_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: relayhall
+          component: database
+        annotations:
+          summary: "RelayHall PostgreSQL pool {{ $labels.pool }} acquisition timeout"
+          description: >-
+            Callers timed out waiting for a PostgreSQL connection from pool
+            {{ $labels.pool }} on {{ $labels.instance }}.
+
+      - alert: RelayHallDbPoolExhausted
+        expr: |
+          (relayhall_db_pool_waiting_clients > 0 and relayhall_db_pool_idle_connections == 0)
+          or increase(relayhall_db_pool_exhausted_total[5m]) >= 10
+        for: 1m
+        labels:
+          severity: critical
+          service: relayhall
+          component: database
+        annotations:
+          summary: "RelayHall PostgreSQL pool {{ $labels.pool }} exhausted"
+          description: >-
+            All connections in pool {{ $labels.pool }} on {{ $labels.instance }}
+            are busy and callers are queueing for connections.

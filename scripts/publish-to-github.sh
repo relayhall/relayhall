@@ -229,6 +229,21 @@ elif [ "$MODE" = test-push ]; then
   case "$TARGET" in /*|file://*) ;; *) echo "Test push target must be a local path or file:// URL" >&2; exit 2 ;; esac
 fi
 
+# Forward a repo-root .residue-patterns.local.json when scanning exported snapshots
+# (`git archive` omits untracked files from $SNAPSHOT).
+if [ -z "${RELAYHALL_RESIDUE_PATTERNS:-}" ] && [ -z "${RELAYHALL_RESIDUE_PATTERNS_FILE:-}" ] && [ -f "$ROOT/.residue-patterns.local.json" ]; then
+  export RELAYHALL_RESIDUE_PATTERNS_FILE="$ROOT/.residue-patterns.local.json"
+fi
+
+RESIDUE_ARGS=()
+if [ "$MODE" = push ] || [ -n "$INITIAL_BUNDLE" ]; then
+  if [ -z "${RELAYHALL_RESIDUE_PATTERNS:-}" ] && { [ -z "${RELAYHALL_RESIDUE_PATTERNS_FILE:-}" ] || [ ! -f "${RELAYHALL_RESIDUE_PATTERNS_FILE:-}" ]; }; then
+    echo "Refusing --push/--initial-bundle without a configured deployment pattern set (set RELAYHALL_RESIDUE_PATTERNS, RELAYHALL_RESIDUE_PATTERNS_FILE, or .residue-patterns.local.json)" >&2
+    exit 2
+  fi
+  RESIDUE_ARGS+=(--require-deployment-patterns)
+fi
+
 TMP=$(mktemp -d)
 trap 'cleanup_temp_dir "$TMP"' EXIT
 SAFE_GIT_HOME="$TMP/git-home"
@@ -268,7 +283,7 @@ SNAPSHOT="$TMP/snapshot"
 mkdir -p "$SNAPSHOT"
 mapfile -t ALLOWED < "$POLICY"
 git -C "$ROOT" archive --format=tar "$SOURCE_SHA" -- "${ALLOWED[@]}" | tar -xf - -C "$SNAPSHOT"
-python3 "$ROOT/scripts/check-public-residue.py" --root "$SNAPSHOT"
+python3 "$ROOT/scripts/check-public-residue.py" --root "$SNAPSHOT" "${RESIDUE_ARGS[@]}"
 scan_tree "$SNAPSHOT"
 ALLOWLIST_SHA=$(sha256sum "$POLICY" | cut -d' ' -f1)
 

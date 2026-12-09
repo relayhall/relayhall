@@ -19,7 +19,7 @@ ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
 COPY package*.json ./
 
 # Install dependencies
-RUN npm install --silent --no-fund --no-audit --loglevel=error
+RUN npm ci --silent --no-fund --no-audit --loglevel=error
 
 # Copy source code
 COPY . .

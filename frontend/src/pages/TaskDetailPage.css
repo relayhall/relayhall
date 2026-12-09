@@ -83,6 +83,24 @@
   white-space: nowrap;
 }
 
+.task-detail-session-note {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+  min-block-size: var(--control-compact);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  overflow-wrap: anywhere;
+}
+
 .task-detail-id,
 .task-detail-liveness {
   display: inline-flex;
@@ -102,9 +120,17 @@
 }
 
 .task-detail-page-header-controls {
+  /* E1418: the action row is ONE line at every width. It never wraps: the
+     row folds controls to icons, then into the More menu, from measured
+     widths (taskHeaderFold.ts). min-inline-size 0 keeps its content out of
+     the header grid's track sizing. */
+  position: relative;
   grid-column: 1 / -1;
   justify-content: flex-start;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-inline-size: 0;
+  /* the pinned utilities' width in scroll mode; measured and set by the row */
+  --task-header-pinned-width: var(--space-0);
 }
 
 .task-detail-page-header-controls label {
@@ -168,7 +194,7 @@
   inset-inline-end: var(--space-0);
   z-index: var(--z-modal);
   display: grid;
-  min-inline-size: calc(var(--space-20) * 2);
+  min-inline-size: max-content;
   padding: var(--space-1);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
@@ -176,9 +202,36 @@
   box-shadow: var(--shadow-2);
 }
 
-.task-detail-actions-menu button {
+.task-detail-page-header .task-detail-actions-menu button,
+.task-detail-actions-menu button,
+.task-detail-actions-link {
+  display: flex;
+  align-items: center;
   justify-content: flex-start;
-  border-color: transparent;
+  min-block-size: var(--control-compact);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: start;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.task-detail-page-header .task-detail-actions-menu button:hover,
+.task-detail-actions-menu button:hover,
+.task-detail-actions-link:hover {
+  background: var(--bg-surface-hover);
+}
+
+.task-detail-actions-divider {
+  border: 0;
+  border-block-start: 1px solid var(--border-subtle);
+  margin: var(--space-1) var(--space-0);
 }
 
 .task-detail-danger {
@@ -198,6 +251,255 @@
 
 .task-detail-inline-warning {
   color: var(--text-warning);
+}
+
+.task-detail-text-lock-banner {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-0);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-inline-start: var(--space-1) solid var(--status-warning);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+}
+
+.task-detail-text-lock-banner svg {
+  flex: none;
+  color: var(--text-warning);
+}
+
+.task-detail-content-hold-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-width: 0;
+  margin: var(--space-3) var(--space-4) var(--space-0);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-inline-start: var(--space-1) solid var(--status-warning);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+}
+
+.task-detail-content-hold-banner svg {
+  flex: none;
+  color: var(--text-warning);
+}
+
+.task-detail-content-hold-summary {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.task-detail-content-hold-text {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.task-detail-content-hold-list {
+  margin: var(--space-0);
+  padding-inline-start: var(--space-4);
+  color: var(--text-secondary);
+}
+
+.task-detail-content-diff-panel {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  margin: var(--space-2) var(--space-4) var(--space-0);
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.task-detail-content-diff-status,
+.task-detail-content-initial-note {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  line-height: var(--leading-normal);
+}
+
+.task-detail-content-diff-record {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+
+.task-detail-content-diff-record-header,
+.task-detail-content-diff-field-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.task-detail-content-diff-meta {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.task-detail-content-diff-field {
+  display: grid;
+  gap: var(--space-2);
+  padding-block-start: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.task-detail-content-diff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.task-detail-content-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+@media (max-width: 640px) {
+  .task-detail-content-diff-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.task-detail-content-diff-pane {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.task-detail-content-diff-label {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-bold);
+}
+
+.task-detail-content-diff-value {
+  margin: var(--space-0);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+}
+
+.task-detail-content-diff-cleared {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  font-style: italic;
+}
+
+.task-detail-verifier-return-form {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.task-detail-verifier-return-form label {
+  display: grid;
+  gap: var(--space-1);
+  font-weight: var(--font-bold);
+}
+
+.task-detail-verifier-return-form textarea {
+  padding: var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.task-detail-verifier-return-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.task-detail-subtask-blocker {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--status-warning);
+  border-radius: var(--radius-sm);
+  background: var(--status-warning-soft);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.task-detail-subtask-blocker-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.task-detail-subtask-blocker-list {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
+}
+
+.task-detail-subtask-blocker-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.task-detail-subtask-blocker-item-actions,
+.task-detail-subtask-blocker-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.task-detail-subtask-blocker-error {
+  margin: var(--space-0);
+  color: var(--text-error);
+  font-size: var(--text-xs);
 }
 
 .task-detail-tabs {
@@ -258,11 +560,15 @@
   width: 100%;
 }
 
-/* Constrain the reading column, not its scrollport: the Work region must
-   reach the Timeline boundary even on a wide desktop. */
+/* Let Work fill its full column width as a single clean column. */
 .task-detail-work > #task-detail-panel-work {
-  max-width: 76ch;
-  margin-inline: auto;
+  width: 100%;
+  max-width: none;
+  margin-inline: 0;
+}
+
+.task-detail-work > #task-detail-panel-work > div {
+  min-width: 0;
 }
 
 .task-detail-timeline {
@@ -372,6 +678,7 @@
 
 .task-detail-reference-list li {
   display: grid;
+  min-width: 0;
   max-width: 100%;
   gap: var(--space-1);
 }
@@ -430,7 +737,7 @@
 
 .task-detail-section-heading button,
 .task-detail-editor-actions button,
-.task-detail-content-section button:not(.editable-frame-edit),
+.task-detail-content-section button:not(.editable-frame-edit):not(.help-tip-trigger),
 .task-timeline button,
 .task-detail-field-action {
   display: inline-flex;
@@ -510,6 +817,10 @@
 .task-detail-advisory {
   color: var(--text-tertiary);
   font-size: var(--text-sm);
+}
+
+.task-detail-markdown {
+  min-width: 0;
 }
 
 .task-detail-markdown,
@@ -741,6 +1052,21 @@
   width: 100%;
 }
 
+/* E1191 S-TASK-COMMENT: the note composer under the Timeline filter. */
+.task-timeline-composer {
+  margin-block-end: var(--space-3);
+}
+
+.task-timeline-composer textarea {
+  min-block-size: calc(var(--control-compact) * 2);
+}
+
+.task-timeline-composer-hint {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
 @keyframes task-timeline-highlight {
   from { box-shadow: inset 0 0 0 2px var(--accent-color); }
   to { box-shadow: inset 0 0 0 0 var(--accent-color); }
@@ -885,18 +1211,11 @@
 
   .task-detail-page-header-controls {
     justify-content: flex-start;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
   }
 
-  .task-detail-id,
   .task-detail-timeline-toggle {
     display: none;
-  }
-
-  .task-detail-actions-menu {
-    position: fixed;
-    inset-block-start: calc(var(--space-20) + var(--space-12));
-    inset-inline-end: var(--space-2);
   }
 
   .task-detail-tabs {
@@ -928,8 +1247,6 @@
     background: transparent;
     box-shadow: none;
   }
-
-  .task-detail-page-header { position: static; }
 }
 
 /* A very short desktop viewport also uses natural scrolling, keeping the
@@ -954,14 +1271,51 @@
 
 /* Inline navigation links inside content sections: browser-default link blue
    is 1.99:1 on the dark app background (live-axe finding at 2fbd271). */
-.task-detail-inline-link {
+.task-detail-inline-link,
+.task-detail-field button.task-detail-inline-link,
+.task-detail-field button.task-detail-inline-link:hover:not(:disabled) {
+  display: inline;
+  min-height: 0;
+  padding: var(--space-0);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  backdrop-filter: none;
+  box-shadow: none;
+  transform: none;
+  font: inherit;
+  font-weight: inherit;
   color: var(--text-accent);
   text-decoration: underline;
+  vertical-align: baseline;
 }
-.task-detail-inline-link:focus-visible {
+.task-detail-inline-link:focus-visible,
+.task-detail-field button.task-detail-inline-link:focus-visible {
   outline: 2px solid var(--focus-ring-color);
   outline-offset: 2px;
   border-radius: var(--radius-sm);
+}
+
+.task-detail-delete-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin: var(--space-3) var(--space-4) var(--space-0);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--status-danger);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text-error);
+  font-size: var(--text-sm);
+}
+
+.task-detail-delete-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 /* A5 (986be411 §7): canonical structured DoD/Constraints sections. */
@@ -1064,12 +1418,6 @@
   .task-detail-timeline { overscroll-behavior-y: auto; }
 }
 
-@media (max-width: 1279px) {
-  .task-detail-page-header .task-detail-back {
-    margin-inline-start: var(--control-standard);
-  }
-}
-
 .task-detail-heading > .editable-frame {
   flex: 1;
 }
@@ -1146,6 +1494,21 @@
    ------------------------------------------------------------------------ */
 .task-detail-page--view {
   --task-detail-timeline-width: 24rem;
+  --col-pad-x: var(--space-3);
+}
+
+.task-detail-page--view .task-detail-page-header {
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+}
+
+.task-detail-page--view .task-detail-left-rail,
+.task-detail-page--view .task-detail-work {
+  padding: 0 var(--col-pad-x) var(--space-3);
+}
+
+.task-detail-page--view .task-detail-timeline {
+  padding: var(--space-3);
 }
 
 /* Header: the title wraps (2 lines, 3 on narrow) instead of ending in an
@@ -1178,24 +1541,177 @@
   background: transparent;
 }
 
-.task-detail-page--view .task-detail-page-header button.task-detail-id {
+.task-detail-page--view .task-detail-page-header select,
+.task-detail-page--view .task-detail-page-header button:not(.editable-frame-edit),
+.task-detail-page--view .task-detail-back,
+.task-detail-page--view .task-detail-id,
+.task-detail-page--view .task-detail-liveness {
   min-block-size: var(--control-compact);
+}
+
+.task-detail-page--view .task-detail-page-header .icon-btn {
+  inline-size: var(--control-compact);
+  block-size: var(--control-compact);
+}
+
+/* Item A2: the Task ID pill stretches across the flex cross-axis to match
+   the bordered title frame beside it on every line count (one line or two),
+   while keeping --control-compact as its type-scale floor. */
+.task-detail-page--view .task-detail-page-header button.task-detail-id {
+  align-self: stretch;
   color: var(--text-tertiary);
 }
 
-/* The control row: State | Lifecycle | Utilities, with the Arm/Claim reason
-   as a caption line under it. */
+/* The control row: State | Lifecycle | Utilities, with notices tucked into a
+   compact toolbar pill + popover instead of stacked header paragraphs. */
 .task-detail-page--view .task-detail-page-header-controls {
-  column-gap: var(--space-4);
+  column-gap: var(--space-3);
   row-gap: var(--space-2);
+}
+
+.task-detail-labeled-control {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-block-size: var(--control-compact);
+  padding-inline: var(--space-2) var(--space-1);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+}
+
+.task-detail-labeled-control:focus-within {
+  box-shadow: var(--focus-ring-offset);
+}
+
+.task-detail-labeled-control-prefix {
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+/* Item A4: in the Task header the agent-write line is a status chip like its
+   neighbours (Status, Priority, activity) rather than stray small text with a
+   dot. The words and the dot's form still say the state; the board card and
+   the dashboard keep the plain line. */
+.task-detail-page--view .task-detail-page-header .task-agent-write {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-block-size: var(--control-compact);
+  padding-inline: var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  white-space: nowrap;
+}
+
+.task-detail-page--view .task-detail-page-header .task-agent-write--active {
+  border-color: var(--status-success);
+  background: var(--status-success-soft);
+}
+
+.task-detail-page--view .task-detail-page-header-controls label.task-detail-labeled-control > select {
+  min-block-size: var(--control-compact);
+  margin-block: -1px;
+  padding-inline: var(--space-1);
+  border: 0;
+  background: transparent;
+}
+
+.task-detail-page--view .task-detail-page-header-controls label.task-detail-labeled-control > select:focus-visible {
+  box-shadow: none;
+}
+
+.task-detail-notices {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.task-detail-notices-trigger {
+  min-block-size: var(--control-compact);
+  padding-inline: var(--space-2);
+  font-size: var(--text-xs);
+  font-weight: var(--font-semibold);
+}
+
+.task-detail-notices-trigger--warning,
+.task-detail-page--view .task-detail-page-header button.task-detail-notices-trigger--warning {
+  border-color: var(--status-warning);
+  color: var(--text-warning);
+  background: var(--bg-elevated);
+}
+
+.task-detail-notices-trigger--danger,
+.task-detail-page--view .task-detail-page-header button.task-detail-notices-trigger--danger {
+  border-color: var(--status-danger);
+  color: var(--text-error);
+  background: var(--bg-elevated);
+}
+
+.task-detail-notices-trigger--info,
+.task-detail-page--view .task-detail-page-header button.task-detail-notices-trigger--info {
+  border-color: var(--border-default);
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+}
+
+.task-detail-notices-popover {
+  position: absolute;
+  inset-block-start: calc(100% + var(--space-1));
+  inset-inline-end: var(--space-0);
+  z-index: var(--z-modal);
+  inline-size: min(26rem, calc(100vw - var(--space-8)));
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-2);
+}
+
+.task-detail-notices-list {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
+}
+
+.task-detail-notices-item {
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  overflow-wrap: anywhere;
+}
+
+.task-detail-notices-item--warning {
+  color: var(--text-warning);
+}
+
+.task-detail-notices-item--danger {
+  color: var(--text-error);
+}
+
+.task-detail-notices-item--info {
+  color: var(--text-secondary);
+}
+
+.task-detail-page--view .task-detail-header-caption {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .task-detail-header-cluster {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex: none;
+  flex-wrap: nowrap;
   align-items: center;
   gap: var(--space-2);
-  min-width: 0;
 }
 
 .task-detail-header-cluster + .task-detail-header-cluster:not(.task-detail-header-cluster--utilities) {
@@ -1224,10 +1740,275 @@
 .task-detail-page--view .task-detail-page-header .task-activity {
   align-items: center;
   min-block-size: var(--control-compact);
-  padding-inline: var(--space-3);
+  padding-inline: var(--space-2);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-full);
+  background: var(--bg-surface);
   color: var(--text-secondary);
+}
+
+/* ========================================
+   Header v2 (card 650220f6): compact status-dot activity trigger, hover/tap
+   popover, and right-to-left progressive icon-only / overflow folding.
+   ======================================== */
+
+.task-header-activity {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.task-header-activity-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-block-size: var(--control-compact);
+  padding-inline: var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-full);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: var(--font-medium);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.task-header-activity-trigger:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.task-header-activity-trigger--active {
+  border-color: var(--status-success);
+  color: var(--text-primary);
+}
+
+.task-header-activity-trigger--attention {
+  border-color: var(--status-warning);
+  color: var(--text-warning);
+}
+
+.task-header-activity-trigger--idle {
+  border-color: var(--border-default);
+  color: var(--text-secondary);
+}
+
+.task-header-activity-dot {
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: var(--radius-full);
+  flex: none;
+}
+
+.task-header-activity-dot--active {
+  background: var(--status-success);
+  border: 1.5px solid var(--status-success);
+}
+
+.task-header-activity-dot--attention {
+  background: var(--status-warning);
+  border: 1.5px solid var(--status-warning);
+}
+
+.task-header-activity-dot--idle {
+  background: transparent;
+  border: 1.5px solid var(--text-tertiary);
+}
+
+.task-header-activity-label {
+  line-height: 1;
+}
+
+.task-header-activity-popover {
+  position: absolute;
+  inset-block-start: calc(100% + var(--space-1));
+  inset-inline-start: var(--space-0);
+  z-index: var(--z-modal);
+  display: grid;
+  gap: var(--space-2);
+  min-inline-size: 16rem;
+  max-inline-size: min(26rem, calc(100vw - var(--space-6)));
+  padding: var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-2);
+}
+
+.task-header-activity-popover[hidden] {
+  display: none;
+}
+
+/* E1418 (finding C): inside the popover a line wraps within its box; the
+   header's one-line chip rule (item A4) is for the row, not the popover. The
+   popover is as wide as its longest line, up to its maximum. */
+.task-detail-page--view .task-detail-page-header .task-header-activity-popover {
+  inline-size: max-content;
+}
+
+.task-detail-page--view .task-detail-page-header .task-header-activity-popover .task-agent-write,
+.task-detail-page--view .task-detail-page-header .task-header-activity-popover .task-session-line {
+  flex-wrap: wrap;
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.task-header-activity-line {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  overflow-wrap: anywhere;
+}
+
+/* A recent MCP write by someone not working the Task: one grey line. */
+.task-header-activity-line--edited {
+  color: var(--text-tertiary);
+}
+
+.task-header-activity-icon {
+  flex: none;
+  color: var(--text-warning);
+}
+
+/* E1418 step 12: the chip as its dot only; the word stays its name. */
+.task-header-activity-trigger--dot {
+  gap: var(--space-0);
+}
+
+.task-header-activity-trigger--dot .task-header-activity-label {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* E1418 step 13: the Status and Priority prefixes hidden from view; they stay
+   in the label, so the select keeps its name. */
+.task-detail-labeled-control--bare .task-detail-labeled-control-prefix {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* E1418 step 11: Notices as its icon and its count; the name stays "2 notices". */
+.task-detail-notices-trigger--count {
+  font-variant-numeric: tabular-nums;
+}
+
+/* E1418: the last resort below the last fold step (about 320 px with a long
+   Status value): the row scrolls sideways inside itself (E464); it never wraps. */
+.task-detail-page-header-controls--scroll {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-padding-inline-end: var(--task-header-pinned-width);
+}
+
+/* The utilities (Notices and the More menu) stay pinned at the end of a
+   scrolling row, as New task does on the Tasks header (E466). */
+.task-detail-page-header-controls--scroll > .task-detail-header-cluster--utilities {
+  position: sticky;
+  inset-inline-end: var(--space-0);
+  z-index: 1;
+  padding-inline-start: var(--space-2);
+  background: var(--bg-app);
+}
+
+/* A popover of a scrolling row is placed against the viewport (it would be
+   clipped by the scroller); useViewportPopover sets the two properties. */
+.task-header-popover--viewport {
+  --task-header-popover-top: var(--space-0);
+  --task-header-popover-left: var(--space-0);
+  position: fixed;
+}
+
+.task-detail-page--view .task-detail-page-header .task-header-popover--viewport {
+  position: fixed;
+  inset-block-start: var(--task-header-popover-top);
+  inset-inline-start: var(--task-header-popover-left);
+  inset-inline-end: auto;
+}
+
+/* E1418: the captions (arm and claim reasons, errors, feedback) sit under the
+   row, not inside it. Same ids and roles: aria-describedby targets unchanged. */
+.task-detail-header-captions {
+  display: flex;
+  flex-direction: column;
+  grid-column: 1 / -1;
+  gap: var(--space-1);
+}
+
+.task-detail-page--view .task-detail-header-captions {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* E1418 (Verifier condition C3): the hidden ruler the row measures. Every
+   present control in its full and icon forms, drawn with the row's classes;
+   invisible, inert, in a zero-size box that clips it (no scrollable overflow),
+   its words generated from data-ruler-text (no duplicate text in the page). */
+.task-header-fold-ruler {
+  position: absolute;
+  inset-block-start: var(--space-0);
+  inset-inline-start: var(--space-0);
+  inline-size: 0;
+  block-size: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.task-header-fold-ruler-row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  inline-size: max-content;
+}
+
+.task-header-fold-ruler-row > * {
+  flex: none;
+}
+
+/* the measuring box around a kit Button copy: as wide as the button */
+.task-header-fold-ruler-item {
+  display: inline-flex;
+  flex: none;
+}
+
+.task-header-fold-ruler [data-ruler-text]::before {
+  content: attr(data-ruler-text);
+}
+
+.task-header-btn--icon-only {
+  min-inline-size: var(--control-compact);
+  padding-inline: var(--space-2);
+}
+
+.task-detail-page-header button.task-header-btn--icon-only,
+.task-detail-page-header a.task-header-btn--icon-only {
+  min-inline-size: var(--control-compact);
+  padding-inline: var(--space-2);
+}
+
+.task-header-btn--icon-only .btn-text,
+.task-header-btn--icon-only > span:not(.btn-icon) {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 /* Columns: rail and timeline on the surface, Work on the page background;
@@ -1248,23 +2029,112 @@
   }
 
   .task-detail-page--view .task-detail-work {
-    padding-inline: var(--space-6);
+    padding: 0 var(--col-pad-x) var(--space-3);
   }
 
   .task-detail-page--view .task-detail-work > #task-detail-panel-work {
-    margin-inline: 0 auto;
+    width: 100%;
+    max-width: none;
+    margin-inline: 0;
   }
 
-  /* E387(3): Expand gives the Timeline the whole layout width; the rail and
-     Work leave the layout and the tab order until it is restored. */
+  /* E1295 / E387(3): Expand gives the chosen column the whole layout width
+     below the Task header; the other two columns leave the layout and tab
+     order until it is restored. */
+  .task-detail-page--details-expanded .task-detail-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .task-detail-page--details-expanded .task-detail-work,
+  .task-detail-page--details-expanded .task-detail-timeline-resizer,
+  .task-detail-page--details-expanded .task-detail-timeline {
+    display: none;
+  }
+
+  .task-detail-page--details-expanded .task-detail-left-rail {
+    display: block;
+    padding: 0 var(--col-pad-x) var(--space-4);
+    border-inline-end: 0;
+  }
+
+  .task-detail-page--details-expanded .task-detail-rail-mosaic {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr));
+    grid-auto-flow: dense;
+    gap: var(--space-4);
+    align-items: start;
+  }
+
+  .task-detail-page--details-expanded .task-detail-rail-mosaic-item {
+    min-width: 0;
+    inline-size: 100%;
+  }
+
+  .task-detail-page--details-expanded .task-detail-rail-mosaic-item[data-wide-relations="true"] {
+    grid-column: span 2;
+  }
+
+  .task-detail-page--details-expanded .task-detail-rail-mosaic-item[data-wide-relations="true"] .task-detail-reference-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+    gap: var(--space-2);
+  }
+
+  .task-detail-page--details-expanded .task-role-profiles-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .task-detail-page--details-expanded .task-detail-rail-mosaic-item > .task-detail-rail-group,
+  .task-detail-page--details-expanded .task-detail-rail-mosaic-item > .task-detail-advanced {
+    padding: var(--space-3);
+    margin-block-end: var(--space-0);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+  }
+
+  .task-detail-page--work-expanded .task-detail-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .task-detail-page--work-expanded .task-detail-left-rail,
+  .task-detail-page--work-expanded .task-detail-timeline-resizer,
+  .task-detail-page--work-expanded .task-detail-timeline {
+    display: none;
+  }
+
+  .task-detail-page--work-expanded .task-detail-work > #task-detail-panel-work {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
+    align-items: start;
+    width: 100%;
+    max-width: none;
+    margin-inline: 0;
+  }
+
+  .task-detail-page--work-expanded .task-detail-work > #task-detail-panel-work > .task-detail-column-header {
+    grid-column: 1 / -1;
+    margin-block-end: var(--space-0);
+  }
+
+  .task-detail-page--work-expanded .task-detail-work > #task-detail-panel-work > div:empty {
+    display: none;
+  }
+
   .task-detail-page--timeline-expanded .task-detail-layout {
-    grid-template-columns: 0 0 minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .task-detail-page--timeline-expanded .task-detail-left-rail,
   .task-detail-page--timeline-expanded .task-detail-work,
   .task-detail-page--timeline-expanded .task-detail-timeline-resizer {
     display: none;
+  }
+
+  .task-detail-page--timeline-expanded .task-detail-timeline {
+    grid-column: 1;
+    border-inline-start: 0;
   }
 }
 
@@ -1330,14 +2200,28 @@
   .task-detail-page .task-detail-timeline-expand {
     display: none;
   }
+
+  .task-detail-page .task-detail-column-expand {
+    display: none;
+  }
 }
 
 /* Left rail: quieter frames, groups separated by space and their own h3
    rather than hairlines. */
+.task-detail-rail-mosaic {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.task-detail-rail-mosaic-item {
+  min-width: 0;
+}
+
 .task-detail-page--view .task-detail-rail-group,
 .task-detail-page--view .task-detail-advanced {
   padding-block: var(--space-0);
-  margin-block-end: var(--space-5);
+  margin-block-end: var(--space-0);
   border-block-start: 0;
 }
 
@@ -1745,6 +2629,41 @@
 
 /* Region links below 1280px: one compact segmented row. */
 @media (max-width: 1279px) {
+  /* Below 1280px the fixed menu trigger and mobile account/bell chrome occupy
+     y=14..58 over .main-content (--page-inset: 0). Pad the sticky header down
+     so the back link, title, and task ID pill clear that bar without leaving
+     a transparent gap above the header when scrolled. */
+  .task-detail-page .task-detail-page-header {
+    padding-block-start: calc(14px + 44px + var(--space-2));
+  }
+
+  .task-detail-page--view .task-detail-page-header {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* E1470 / E1485: move the back link up into the fixed mobile chrome row
+     beside the hamburger trigger so the header drops the extra leading row. */
+  .task-detail-page--view .task-detail-back {
+    position: fixed;
+    inset-block-start: 14px;
+    inset-inline-start: calc(14px + 44px + var(--space-2));
+    z-index: 189;
+    min-block-size: 44px;
+    block-size: 44px;
+    padding: var(--space-0) var(--space-3) var(--space-0) var(--space-2);
+    border: 1px solid var(--border-default);
+    border-radius: 12px;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: var(--text-sm);
+    font-weight: var(--font-medium);
+    white-space: nowrap;
+  }
+
+  .task-detail-page--view .task-detail-back:hover {
+    background: var(--bg-elevated);
+  }
+
   .task-detail-page--view .task-detail-tabs {
     gap: var(--space-0);
   }
@@ -1771,65 +2690,10 @@
 }
 
 @media (max-width: 767px) {
-  .task-detail-page--view .task-detail-heading h1 {
-    -webkit-line-clamp: 3;
-    line-clamp: 3;
-  }
-
   /* H6: the header's Timeline button duplicated the region links below it;
      the element-qualified selector outweighs the header button rule. */
   .task-detail-page-header button.task-detail-timeline-toggle {
     display: none;
-  }
-
-  /* H7: one six-column grid - Status | Priority, then activity | Arm |
-     Claim, then the utilities - so the header plus region links stay short. */
-  .task-detail-page--view .task-detail-page-header-controls {
-    display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: var(--space-2);
-  }
-
-  .task-detail-page--view .task-detail-header-cluster:not(.task-detail-header-cluster--utilities) {
-    display: contents;
-  }
-
-  .task-detail-page--view .task-detail-page-header-controls label {
-    grid-column: span 3;
-    min-width: 0;
-  }
-
-  .task-detail-page--view .task-detail-page-header-controls .task-activity,
-  .task-detail-page--view .task-detail-header-cluster:not(.task-detail-header-cluster--utilities) > button {
-    grid-column: span 2;
-    justify-content: center;
-    min-width: 0;
-  }
-
-  .task-detail-page--view .task-detail-header-cluster--utilities,
-  .task-detail-page--view .task-detail-header-caption {
-    grid-column: 1 / -1;
-  }
-
-  .task-detail-page--view .task-detail-header-cluster--utilities {
-    display: flex;
-    margin-inline-start: var(--space-0);
-  }
-
-  .task-detail-page--view .task-detail-page-header-controls label > select {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .task-detail-page--view .task-detail-page-header select,
-  .task-detail-page--view .task-detail-page-header button:not(.editable-frame-edit),
-  .task-detail-page--view .task-detail-back {
-    min-block-size: var(--control-compact);
-  }
-
-  .task-detail-page--view .task-detail-page-header .icon-btn {
-    inline-size: var(--control-compact);
-    block-size: var(--control-compact);
   }
 
   .task-detail-page--view .task-detail-tabs {
@@ -1848,4 +2712,275 @@
   background: var(--accent-soft);
   font-size: var(--text-xs);
   font-weight: var(--font-semibold);
+}
+
+/* ========================================
+   E1198.2+3: sticky column headers and full-screen Details / Work
+   ======================================== */
+
+.task-detail-column-header {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-block-size: var(--control-compact);
+  margin-block-end: var(--space-3);
+  margin-inline: calc(-1 * var(--col-pad-x, var(--space-3)));
+  padding-inline: var(--col-pad-x, var(--space-3));
+  padding-block: var(--space-2);
+  background: var(--bg-app);
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+@media (min-width: 1280px) {
+  .task-detail-left-rail .task-detail-column-header {
+    background: var(--bg-surface);
+  }
+}
+
+.task-detail-column-header h2 {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-bold);
+  letter-spacing: 0.02em;
+}
+
+.task-detail-column-current {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-detail-column-expand {
+  flex: none;
+  margin-inline-start: auto;
+}
+
+/* ========================================
+   E1196.1: Verifier settings, laid out like Notes and Description
+   ======================================== */
+
+.task-detail-verifier-settings {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.task-detail-verifier-block {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  /* E1428: the Verifier section starts its items (justify-items: start), which
+     shrank the Success criteria frame to its text; a block takes the column's
+     full width, like Definition of done, Constraints and Notes. */
+  justify-self: stretch;
+}
+
+.task-detail-verifier-subheading {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+}
+
+.task-detail-criteria-list {
+  margin: var(--space-0);
+}
+
+.task-detail-criteria-editor {
+  margin-block-start: var(--space-0);
+}
+
+.task-detail-criteria-editor label {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.task-detail-criteria-editor textarea {
+  overflow: hidden;
+  resize: none;
+}
+
+.task-detail-verifier-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: var(--space-2) var(--space-4);
+  margin: var(--space-0);
+}
+
+.task-detail-verifier-facts dt {
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.task-detail-verifier-facts dd {
+  margin: var(--space-0);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+/* ========================================
+   E1200: one Reports section
+   ======================================== */
+
+.task-detail-reports-unified {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.task-detail-report-card {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.task-detail-report-card h3 {
+  margin: var(--space-0);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.task-detail-report-labels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: var(--space-0);
+  padding: var(--space-0);
+  list-style: none;
+}
+
+.task-detail-report-labels li {
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.task-detail-report-meta {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+/* ========================================
+   E1198.1: Timeline Report entries name their Report
+   ======================================== */
+
+.task-timeline-report-name {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.task-timeline-report-link {
+  color: var(--text-accent);
+}
+
+/* ========================================
+   Item A6: the Task header on a phone. It used to stack the back link, a
+   three-line title, two selects, three more controls and then a wrapping wall
+   of labelled utilities - about half the screen before any content. Now the
+   header is tighter, the title takes at most two lines, and the utilities are
+   ONE horizontally scrollable row of icon buttons (their words stay in the
+   accessibility tree). Notices keep their text because it is the state.
+   ======================================== */
+@media (max-width: 639px) {
+  .task-detail-id {
+    display: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .task-detail-page--view .task-detail-page-header {
+    gap: var(--space-2);
+    padding-inline: var(--space-3);
+    padding-block-end: var(--space-2);
+  }
+
+  .task-detail-page--view .task-detail-heading h1 {
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+  }
+
+  .task-detail-page--view .task-detail-page-header-controls {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .task-detail-page--view .task-detail-header-cluster:not(.task-detail-header-cluster--utilities) {
+    display: contents;
+  }
+
+  .task-detail-page--view .task-detail-page-header-controls label,
+  .task-detail-page--view .task-detail-page-header-controls .task-detail-header-cluster > * {
+    flex: none;
+  }
+
+  /* Option A (V-172): a phone row holds Status, Priority, the chip, Notices
+     and the menu on one line without scrolling at 375 px: tighter gaps and a
+     tighter count pill. */
+  .task-detail-page--view .task-detail-page-header-controls,
+  .task-detail-page--view .task-detail-header-cluster--utilities {
+    gap: var(--space-1);
+  }
+
+  .task-detail-page--view .task-detail-page-header button.task-detail-notices-trigger--count {
+    gap: var(--space-1);
+    padding-inline: var(--space-2);
+  }
+
+  /* The select fills its 44 px label, so the row's controls share one top edge. */
+  .task-detail-page--view .task-detail-page-header-controls label.task-detail-labeled-control > select {
+    min-block-size: 44px;
+  }
+
+  .task-detail-page--view .task-detail-header-cluster--utilities {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow: visible;
+    margin-inline-start: auto;
+    padding-inline-start: var(--space-0);
+    border-inline-start: 0;
+  }
+
+  .task-detail-page--view .task-detail-header-cluster--utilities > * {
+    flex: none;
+  }
+
+  .task-detail-page--view .task-detail-page-header select,
+  .task-detail-page--view .task-detail-page-header button:not(.editable-frame-edit),
+  .task-detail-page--view .task-detail-page-header a.open-in-access-map-link,
+  .task-detail-page--view .task-detail-back {
+    min-block-size: 44px;
+  }
+
+  .task-detail-page--view .task-detail-page-header .task-header-btn--icon-only,
+  .task-detail-page--view .task-detail-page-header .icon-btn {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+    inline-size: auto;
+    block-size: auto;
+  }
+
+  .task-detail-page--view .task-detail-notices-popover {
+    inset-inline-end: var(--space-0);
+  }
 }

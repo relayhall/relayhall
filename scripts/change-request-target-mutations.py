@@ -418,8 +418,10 @@ OBJECT_CONTROLS = [
      "      void DEFAULT_VERIFIER_POINT_REFUSED;\n",
      {V2B}),
     ('E311: the Project default-Verifier route refuses a write-grantee at the point stage', POINT,
-     "    && tail.length === 1 && tail[0] === 'default-verifier') action = 'write';\n",
-     "    && tail.length === 1 && tail[0] === 'default-verifier') action = 'admin';\n",
+     "    && ((tail.length === 1 && (tail[0] === 'default-verifier' || tail[0] === 'default-shepherd'))\n"
+     "      || (tail.length === 2 && tail[0] === 'default-role-profiles'))) action = 'write';\n",
+     "    && ((tail.length === 1 && (tail[0] === 'default-verifier' || tail[0] === 'default-shepherd'))\n"
+     "      || (tail.length === 2 && tail[0] === 'default-role-profiles'))) action = 'admin';\n",
      {V2A}),
     table_control("section 5.1 (5): the decider's reach on a Phase's default Verifier is not checked", 'phase.default_verifier', ", objectAction: 'write'", '', {R13}),
     table_control("section 5.1 (5): the decider's reach on a Phase's access is not checked", 'phase.access', ", objectAction: 'admin'", '', {R14}),
@@ -437,8 +439,8 @@ LT_L5 = ('L5: an expired approval-made grant row of the legacy grant kind is del
 LT_T1 = ('T1: a grant.rows change filed for a task is revoked when the task completes, stamped with path terminal; a second'
          ' completion does nothing')
 LT_T2 = 'T2: credential.issue for a task: a collected credential is revoked at the terminal; an approved one not yet collected lapses'
-LT_N1 = "N1: a bearer-filed change: the notice reaches the filer's chain-root Account only, and never names the decider"
-LT_N2 = 'N2: a session-filed change that is denied notifies its Account; a refused decision notifies nobody'
+LT_N1 = "N1: a bearer-filed change dispatches ZERO approval.requested and ZERO approval.decided webhooks"
+LT_N2 = 'N2: denied and refused session-filed changes dispatch ZERO approval.decided webhooks (E1085)'
 LT_P1 = 'P1: REST bearer status, REST session read and MCP status show the same revert; a stranger is answered not found on each'
 LT_R1 = 'R1: identity.role until-date: the date revert restores the previous role while the approved one is held, once'
 LT_R2 = 'R2: identity.role until-date: a role changed since is left as it is, and the revert records why, once'
@@ -449,7 +451,7 @@ LT_R4C = LT_R4B
 LT_R5 = "R5: a compartment decided until-task by the decider's choice is reverted at the task's terminal; one decided until-date stays"
 LT_R6 = "R6: identity.role until-task: the task's terminal restores the previous role, once"
 LT_R7 = 'R7: the lifetime field reads the same over REST and MCP: filed alike, refused alike, offered alike in the preview'
-LT_R8 = 'R8: a decision notice is not dropped by the loop guard when another notice reached the same endpoint just before'
+LT_R8 = 'R8: E1085 delivers non-approval task.stuck exception webhooks while blocking approval.decided webhooks'
 
 # Slice S6: (name, file, anchor, replacement, the exact set of tests of LIFETIME_SUITE that must fail)
 LIFETIME_CONTROLS = [
@@ -481,18 +483,22 @@ LIFETIME_CONTROLS = [
      "      if (row.status === 'collected' && typeof effect.credentialId === 'string') {\n",
      "      if (row.status === 'never' && typeof effect.credentialId === 'string') {\n",
      {LT_T2}),
-    ("section 9.5: the decision notice reaches every Account's endpoint", ENDPOINTS,
-     "          WHERE enabled AND kind = 'webhook' AND principal_id = $1`,\n",
-     "          WHERE enabled AND kind = 'webhook' AND $1::uuid IS NOT NULL`,\n",
-     {LT_N1, LT_N2}),
-    ('section 9.5: the decision notice reaches the filing Connector, not its Account', SERVICE,
-     "       SELECT id FROM up WHERE parent IS NULL LIMIT 1`, [requesterId])).rows[0];\n",
-     "       SELECT id FROM up WHERE depth = 0 LIMIT 1`, [requesterId])).rows[0];\n",
-     {LT_N1}),
-    ('section 9.5: a denial sends no notice', SERVICE,
-     "      return this.decidedNotice(client, approvalId, requesterId, targetType, 'denied');\n",
-     "      return;\n",
-     {LT_N2}),
+    ('E1085: decidedNotice dispatches an approval.decided webhook to the requester endpoint', SERVICE,
+     "  private async decidedNotice(_client: PoolClient, _approvalId: string, _requesterId: string, _targetType: string,\n"
+     "    _outcome: 'approved' | 'denied' | 'fulfilled'): Promise<() => void> {\n"
+     "    return () => {\n"
+     "      emitDecisionWakeSignal();\n"
+     "    };\n"
+     "  }",
+     "  private async decidedNotice(_client: PoolClient, _approvalId: string, _requesterId: string, _targetType: string,\n"
+     "    _outcome: 'approved' | 'denied' | 'fulfilled'): Promise<() => void> {\n"
+     "    const rows = (await _client.query(`SELECT target FROM notification_endpoints WHERE enabled AND kind = 'webhook' AND principal_id = $1`, [_requesterId])).rows;\n"
+     "    return () => {\n"
+     "      emitDecisionWakeSignal();\n"
+     "      for (const r of rows) void fetch(String(r.target), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'approval.decided', objectType: 'approval', objectId: _approvalId }) }).catch(() => undefined);\n"
+     "    };\n"
+     "  }",
+     {LT_N2, LT_R8}),
     ('section 7.4: a revert is never stamped, so it repeats', REVERT,
      "    const stamped = await client.query(\n      `UPDATE approvals SET reverted_at = NOW(), updated_at = NOW()\n"
      "        WHERE id = $1 AND status = 'approved' AND reverted_at IS NULL RETURNING id`, [approvalId]);\n"
@@ -535,9 +541,9 @@ LIFETIME_CONTROLS = [
      "    const chosenLifetime = input.lifetime === undefined || input.lifetime === null ? null : ",
      "    const chosenLifetime = input.lifetime === undefined || input.lifetime === null || Boolean(input) ? null : ",
      {LT_R4C, LT_R5}),
-    ("section 9.5: the decision notice is held to the loop guard's floor", ENDPOINTS,
-     "    return this.deliver(endpoints, notice, { floor: false });\n",
-     "    return this.deliver(endpoints, notice, { floor: true });\n",
+    ('E1085: deliver drops non-approval task.stuck exception webhooks', ENDPOINTS,
+     "    if (isApprovalNotice(notice)) return 0;\n    let dispatched = 0;\n",
+     "    if (isApprovalNotice(notice) || notice.name === 'task.stuck') return 0;\n    let dispatched = 0;\n",
      {LT_R8}),
     ('section 7.4: a dated role is admitted for a change that is not a widening', LIFETIME,
      "  if (choice !== 'keep' && ROLE_LIFETIME_TARGETS.includes(ctx.targetType) && !roleWidens(ctx.roleBefore, ctx.roleAfter)) {\n",
@@ -556,6 +562,7 @@ _G = {t.split(':')[0]: t for t in (
     'M4: what a decider could never approve refuses at filing: an agent, a Connector, a disabled Account, a legacy one, a held row, an absent one',
     'M5: section 5.5 (d): the break-glass root named as the member is refused; a stored root session decides and is stamped',
     'M6: section 6: a membership that moved after filing lapses the request and applies nothing',
+    'M7: section 6: a Group bound to a directory after filing lapses the request EDIT_STALE',
     'S1: gate (iii): a live owner files a manager appointment, ANOTHER live owner decides it with the one step-up, through the owner predicate',
     'S2: gate (iii) holds at decide: an appointee who is no active member is refused by name for an owner, the token unspent; a root session appoints it inert',
     'S3: section 5.1 (4): an owner row is filed by an administrator and decided by a root session alone; a Group owner neither files nor decides it',
@@ -567,10 +574,13 @@ _G = {t.split(':')[0]: t for t in (
     'S6: section 5.5 (d): the appointee decides nothing about itself, even when it became an owner after filing',
     'S8: section 6: a Group role that moved after filing lapses the request',
     'S7: an ineligible holder and a held row refuse at filing',
+    'S9: section 5.1 (4): root removes a manager row through removeAsRoot (managerOnly) with standing root',
     'L1: an operator files a create, a root session alone decides it: the Group and its principal exist, created by the decider',
     'L2: section 12 Q14 (a): a live Group owner files the rename of its own Group; the principal follows it; a manager and a stranger are refused',
     'L3: a rename filed against a name that changed lapses; a description or a binding is no field of it',
     'L4: a delete inherits the direct refusals at decide, the token unspent; empty, it terminates the principal; a Group owner never files it',
+    'L5: section 6: a create whose requested name was taken after filing lapses EDIT_STALE',
+    'L6: section 6: a Group deleted after filing lapses the request EDIT_STALE',
     "O1: a live owner files a disable; a root session decides with the decision's one step-up as the evidence; the audit row carries it",
     'E1: the manager appointment refuses evidence no decision consumed',
     'E2: the manager removal refuses evidence no decision consumed',
@@ -578,6 +588,7 @@ _G = {t.split(':')[0]: t for t in (
     'P1: an operator files an assign to an Account and to a Group; a root session alone decides; the unassign removes the row',
     'P2: the refusals: a member of a Group grantee decides nothing; an unpublished profile, a Connector grantee, an ordinary user, an absent or held row',
     'P3: section 6: a profile republished after filing lapses the request',
+    'P4: section 6: an assignment changed after filing lapses the request EDIT_STALE',
     'T1: an added row is never kept: it carries an expiry, narrowed only to a shorter one; a lifecycle act is keep only',
     'T2: section 7.4: the sweep removes the member, the manager and the assignment on their date, audited as the direct act and once',
     'T3: section 7.4: a row someone changed since is left as it is and the revert says why',
@@ -698,6 +709,26 @@ GROUP_CONTROLS = [
      "return 'its published version changed';\n",
      "return null;\n",
      _g('P3')),
+    ('section 6: the stale check no longer reads a Group directory binding', GROUP_TARGETS,
+     "if (directoryBound(group) !== before.directoryBound) return 'its directory binding changed';\n",
+     "if (directoryBound(group) !== before.directoryBound) return null;\n",
+     _g('M7')),
+    ('section 6: the stale check no longer reads a create name race', GROUP_TARGETS,
+     "return taken ? 'a Group with that name now exists' : null;\n",
+     "return taken && false as boolean ? 'a Group with that name now exists' : null;\n",
+     _g('L5')),
+    ('section 6: the stale check no longer detects a deleted Group', GROUP_TARGETS,
+     "if (e instanceof ApprovalError) return 'the Group no longer exists';\n",
+     "if (e instanceof ApprovalError) return null;\n",
+     _g('L6')),
+    ('section 6: the stale check no longer reads an existing profile assignment', GROUP_TARGETS,
+     """return (assignment ? String(assignment.id) : null) !== (before.assignmentId ?? null) ? "the assignee's assignment changed" : null;\n""",
+     """return (assignment ? String(assignment.id) : null) !== (before.assignmentId ?? null) && false as boolean ? "the assignee's assignment changed" : null;\n""",
+     _g('P4')),
+    ('section 7.1: a root manager removal records the wrong standing', GROUP_TARGETS,
+     "standing: input.deciderStanding, managerOnly: true });\n",
+     "standing: 'other', managerOnly: true });\n",
+     _g('S9')),
     ('section 5.3: the status act takes evidence no decision consumed', GROUPS,
      "within ? await decisionEvidenceToken(client, within.evidence) : await stepUpService.consume(client, {\n",
      "within ? (void decisionEvidenceToken, { tokenId: within.evidence.tokenId }) : await stepUpService.consume(client, {\n",
@@ -729,7 +760,7 @@ GROUP_CONTROLS = [
     ('section 7.4: a removal is dated like an addition', LIFETIME,
      "  if (removesRow) return ['keep'];\n",
      "  if (removesRow && false as boolean) return ['keep'];\n",
-     _g('F3', 'F4', 'M3', 'P1', 'S5', 'S8')),
+     _g('F3', 'F4', 'M3', 'P1', 'S5', 'S8', 'S9')),
     ('section 7.4: the date sweep leaves the Group plane alone', REVERT,
      "export const CHANGE_DATE_REVERT_TARGETS: readonly string[] = ['grant.rows', 'knowledge.compartment', 'knowledge.shared_writer', 'identity.role', 'group.member', 'group.steward', 'profile.assignment', 'plugin.capability'];\n",
      "export const CHANGE_DATE_REVERT_TARGETS: readonly string[] = ['grant.rows', 'knowledge.compartment', 'knowledge.shared_writer', 'identity.role', 'plugin.capability'];\n",

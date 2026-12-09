@@ -139,7 +139,14 @@ function route(handler: Handler, act?: { action: string; resourceType: string; r
       const code = refusalCode(e);
       if (code && act) await auditDenied(req, act.action, act.resourceType, resourceId, code);
       if (e instanceof KnowledgeRepositoryError) {
-        res.status(e.status).json({ success: false, error: 'Refused', code: e.code, message: e.message, ...(e.field ? { field: e.field } : {}), ...(e.details ?? {}) });
+        res.status(e.status).json({
+          success: false,
+          error: e.status === 503 ? 'Unavailable' : 'Refused',
+          code: e.code,
+          message: e.message,
+          ...(e.field ? { field: e.field } : {}),
+          ...(e.details ?? {}),
+        });
         return;
       }
       if (e instanceof StepUpError) {
@@ -178,7 +185,7 @@ knowledgeRepositoriesRouter.patch('/forge-credentials/:id', route(async (actor, 
 }), { action: KNOWLEDGE_REPOSITORY_AUDIT.credentialChange, resourceType: KNOWLEDGE_FORGE_CREDENTIAL_RESOURCE_TYPE, resourceId: idParam('id') }));
 // CodeMap v2 RM-1b (section 4.2, B5): an org connector's repository listing, usableBy-gated.
 knowledgeRepositoriesRouter.post('/forge-credentials/:id/discover', route(async (actor, req) => (
-  knowledgeRepositoryService.discover(actor, req.params.id)
+  knowledgeRepositoryService.discover(actor, req.params.id, req.body)
 ), { action: KNOWLEDGE_REPOSITORY_AUDIT.credentialDiscover, resourceType: KNOWLEDGE_FORGE_CREDENTIAL_RESOURCE_TYPE, resourceId: idParam('id') }));
 
 // ── records ─────────────────────────────────────────────────────────────────
@@ -187,7 +194,25 @@ knowledgeRepositoriesRouter.get('/', route(async (actor, req) => {
   if (req.query.serviceId !== undefined && !serviceId) {
     throw new KnowledgeRepositoryError(400, 'REPOSITORY_FIELD_INVALID', 'serviceId must be a UUID when it is given', 'serviceId');
   }
-  return { repositories: await knowledgeRepositoryService.list(actor, { serviceId }) };
+  const hasLimit = req.query.limit !== undefined;
+  const hasOffset = req.query.offset !== undefined;
+  if (!hasLimit && !hasOffset) {
+    return { repositories: await knowledgeRepositoryService.list(actor, { serviceId }) };
+  }
+  const parseQueryInt = (raw: unknown, field: 'limit' | 'offset', fallback: number, min: number, max: number): number => {
+    if (raw === undefined) return fallback;
+    if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) {
+      throw new KnowledgeRepositoryError(400, 'REPOSITORY_FIELD_INVALID', `${field} must be an integer from ${min} to ${max}`, field);
+    }
+    const parsed = Number(raw.trim());
+    if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+      throw new KnowledgeRepositoryError(400, 'REPOSITORY_FIELD_INVALID', `${field} must be an integer from ${min} to ${max}`, field);
+    }
+    return parsed;
+  };
+  const limit = parseQueryInt(req.query.limit, 'limit', 50, 1, 200);
+  const offset = parseQueryInt(req.query.offset, 'offset', 0, 0, 100_000);
+  return knowledgeRepositoryService.listPaged(actor, { serviceId, limit, offset });
 }));
 knowledgeRepositoriesRouter.post('/', route(async (actor, req) => ({
   repository: await knowledgeRepositoryService.register(actor, req.body),

@@ -140,7 +140,7 @@ describe('Q-A C: the link, overview and menu are for administrators only', () =>
     // operator with no scopes still has Identities (Roles and Set password).
     const operator = audience(null, { role: 'operator', scopes: [] });
     expect(adminFloor(operator)).toBe(true);
-    expect(visibleIds(operator)).toEqual(['identities']);
+    expect(visibleIds(operator)).toEqual(['identities', 'tools']);
     expect(adminAreaVisible(operator)).toBe(true);
   });
 });
@@ -148,16 +148,16 @@ describe('Q-A C: the link, overview and menu are for administrators only', () =>
 describe('every entry keeps the gate of the page it links to (design 5.1 rule 2)', () => {
   test('root sees every entry; the plugins entry follows the probe, not root', () => {
     expect(visibleIds(audience('admin'))).toEqual(
-      ['identities', 'groups', 'directory', 'access-grants', 'access-review', 'access-map', 'services', 'appearance'],
+      ['identities', 'groups', 'directory', 'access-grants', 'access-review', 'access-map', 'services', 'tools', 'appearance', 'digestion', 'forge'],
     );
     expect(visibleIds(audience('admin', { pluginAdmin: true }))).toEqual(
-      ['identities', 'groups', 'directory', 'access-grants', 'access-review', 'access-map', 'services', 'plugins', 'appearance'],
+      ['identities', 'groups', 'directory', 'access-grants', 'access-review', 'access-map', 'services', 'tools', 'plugins', 'appearance', 'digestion', 'forge'],
     );
   });
 
   test('an operator: Identities (Roles and Set password), Groups, Directory and, when the board admits it, Plugins', () => {
-    expect(visibleIds(audience('operator'))).toEqual(['identities', 'groups', 'directory', 'access-map']);
-    expect(visibleIds(audience('operator', { pluginAdmin: true }))).toEqual(['identities', 'groups', 'directory', 'access-map', 'plugins']);
+    expect(visibleIds(audience('operator'))).toEqual(['identities', 'groups', 'directory', 'access-map', 'tools']);
+    expect(visibleIds(audience('operator', { pluginAdmin: true }))).toEqual(['identities', 'groups', 'directory', 'access-map', 'tools', 'plugins']);
   });
 
   /**
@@ -261,8 +261,11 @@ describe('every entry keeps the gate of the page it links to (design 5.1 rule 2)
       'access-review': '/admin/access-review',
       'access-map': '/admin/access-map',
       services: '/admin/services',
+      tools: '/admin/tools',
       plugins: '/admin/plugins',
       appearance: '/admin/appearance',
+      digestion: '/admin/digestion',
+      forge: '/admin/forge',
     });
   });
 });
@@ -349,10 +352,10 @@ describe('the area is well formed', () => {
     expect(visibleAdminGroups(audience('editor')).map(({ group }) => group.id)).toEqual(['identity', 'access']);
   });
 
-  test('no reserved slot is an entry except unbuilt Tools administration', () => {
+  test('no unshipped reserved slot remains: Access review, Access map, and Tools are all real pages', () => {
     const labels = adminNavEntries.map((entry) => entry.label.toLowerCase());
-    expect(labels).not.toContain('tools');
-    expect(labels).toContain('access review');
     expect(labels).toContain('access map');
+    expect(labels).toContain('access review');
+    expect(labels).toContain('tools');
   });
 });

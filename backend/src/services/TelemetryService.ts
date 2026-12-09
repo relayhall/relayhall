@@ -16,7 +16,7 @@
  *    remains the durable record.
  */
 import { Pool } from 'pg';
-import { pool as defaultPool } from '../db/connection';
+import { pool as defaultPool, telemetryReadPool } from '../db/connection';
 import { feedEventService } from './FeedEventService';
 import { notificationEndpointService } from './NotificationEndpointService';
 import { logCaughtWarning } from '../utils/secretSafeLog';
@@ -169,6 +169,7 @@ export class TelemetryService {
      * per-process map is still per-process.
      */
     private readonly rateLimits: TelemetryRateLimitService = telemetryRateLimitService,
+    private readonly readPool: Pool = pool === defaultPool ? (telemetryReadPool ?? defaultPool) : pool,
   ) {}
 
   /**
@@ -283,7 +284,7 @@ export class TelemetryService {
    * No frames → null (callers fall back to the canonical runtime signal).
    */
   async livenessForTask(taskId: string): Promise<TelemetryLiveness | null> {
-    const result = await this.pool.query(
+    const result = await this.readPool.query(
       `SELECT kind, status, received_at
          FROM telemetry_frames
         WHERE task_id = $1
@@ -310,7 +311,7 @@ export class TelemetryService {
   }>> {
     if (taskIds.length === 0) return [];
     if (taskIds.length > 100) throw new Error('Activity read exceeds bounded task set');
-    const result = await this.pool.query(
+    const result = await this.readPool.query(
       `SELECT DISTINCT ON (f.task_id) f.task_id, f.kind, f.status, f.received_at
          FROM telemetry_frames f JOIN tasks t ON t.id=f.task_id
          JOIN task_native_assignment_epochs e ON e.task_id=t.id
@@ -358,10 +359,13 @@ export class TelemetryService {
     const candidates = await this.pool.query(
       `WITH candidates AS (
          SELECT t.id, t.title, t.status, t.project_id, t.owner_principal_id,
+                COALESCE(ph.stall_timeout_minutes, pr.stall_timeout_minutes, $1)::int AS stale_minutes,
                 ${stuckActivityAtSql('t')} AS activity_at,
                 lease.status AS lease_status,
                 lease.expires_at AS lease_expires_at
            FROM tasks t
+           LEFT JOIN phases ph ON ph.id = t.phase_id
+           LEFT JOIN projects pr ON pr.id = t.project_id
            LEFT JOIN LATERAL (
              SELECT l.status, l.expires_at
                FROM task_execution_leases l
@@ -373,21 +377,40 @@ export class TelemetryService {
        )
        SELECT * FROM candidates c
         WHERE NOT ${stuckEpisodeAnnouncedSql('c.id', 'c.activity_at')}`,
+      [TASK_STUCK_STALE_MINUTES],
     );
 
     let emitted = 0;
     for (const row of candidates.rows) {
+      const staleMinutes = Number(row.stale_minutes) || TASK_STUCK_STALE_MINUTES;
       const reason = deriveStuckReason(
         now,
         { status: String(row.status), activityAt: new Date(row.activity_at) },
         row.lease_status
           ? { status: String(row.lease_status), expiresAt: new Date(row.lease_expires_at) }
           : null,
+        staleMinutes,
       );
       if (!reason) continue;
+      const advisoryReason = reason === 'lease_expired' ? 'lease_expired' : 'activity_stale';
       const client = await this.pool.connect();
       try {
         await client.query('BEGIN');
+        await client.query(
+          `UPDATE tasks
+              SET possibly_stalled_at = COALESCE(possibly_stalled_at, NOW()),
+                  possibly_stalled_reason = $2
+            WHERE id = $1 AND status = 'in-progress'`,
+          [String(row.id), advisoryReason],
+        );
+        await feedEventService.emit(client, {
+          name: 'task.possibly_stalled',
+          objectType: 'task',
+          objectId: String(row.id),
+          projectId: row.project_id ?? null,
+          ownerPrincipalId: row.owner_principal_id ?? null,
+          payload: { reason: advisoryReason },
+        });
         await feedEventService.emit(client, {
           name: 'task.stuck',
           objectType: 'task',
@@ -401,8 +424,10 @@ export class TelemetryService {
         emitted += 1;
         // RH-P3.C8 (§2.12): the announced exception also reaches the human
         // path. The UI reads the feed row itself (the notification history
-        // and the "Needs your action" Stuck kind, addressed to the shepherd,
-        // else the creator, else the Assignee); the legacy file writer is
+        // and the "Needs your action" Stuck kind, addressed to the Shepherd,
+        // else the effective Owner, else a Project admin or manager, else a
+        // platform admin or operator, never a non-owner creator: TRM v1.4
+        // Q6 B, NotificationActionsService.stuck); the legacy file writer is
         // gone (card 5854f0d6, choice C10). Enabled webhook endpoints are
         // post-commit, ID-only, best-effort and loop-guarded: the feed row is
         // the record, and a dispatch failure never un-announces it.

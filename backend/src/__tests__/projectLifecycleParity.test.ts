@@ -124,6 +124,8 @@ function armPool(): void {
       const row = projects.get(params[0]);
       return { rows: row ? [{ id: row.id, name: row.name, status: row.status }] : [] };
     }
+    if (sql.startsWith('DELETE FROM task_readiness')) return { rows: [] };
+    if (sql.startsWith('SELECT id FROM tasks WHERE project_id = $1')) return { rows: [] };
     throw new Error(`fake db has no handler for: ${sql.slice(0, 90)}`);
   };
   (pool.query as jest.Mock).mockImplementation(query);
@@ -284,7 +286,7 @@ describe('canonical bounded reads (review c99117a1 finding 1)', () => {
     // Card 41e24358: so is defaultVerifierPrincipalId (migration 155).
     // Card a9b1e69c (AZ-A12 clause 12): and the joined ownerKind and ownerDisplayName.
     expect(Object.keys(single.json.project).sort()).toEqual(
-      ['created_at', 'defaultVerifierPrincipalId', 'description', 'goal', 'id', 'inboxPhaseId', 'is_hidden', 'name', 'ownerDisplayName', 'ownerKind', 'ownerPrincipalId', 'revision', 'status', 'updated_at'],
+      ['created_at', 'defaultMaxRunRetries', 'defaultShepherdPrincipalId', 'defaultVerifierPrincipalId', 'description', 'goal', 'id', 'inboxPhaseId', 'is_hidden', 'name', 'ownerDisplayName', 'ownerKind', 'ownerPrincipalId', 'revision', 'stallTimeoutMinutes', 'status', 'updated_at'],
     );
     expect(single.json.project.ownerPrincipalId).toBeNull();
   });
@@ -334,7 +336,7 @@ describe('OpenAPI matches the runtime Project contract exactly (reviews 5d229bf1
     const spec: any = buildOpenApiSpec();
     const schema = spec.components.schemas.Project;
     expect([...schema.required].sort()).toEqual(
-      ['created_at', 'defaultVerifierPrincipalId', 'description', 'goal', 'id', 'inboxPhaseId', 'is_hidden', 'name', 'ownerDisplayName', 'ownerKind', 'ownerPrincipalId', 'revision', 'status', 'updated_at'],
+      ['created_at', 'defaultMaxRunRetries', 'defaultShepherdPrincipalId', 'defaultVerifierPrincipalId', 'description', 'goal', 'id', 'inboxPhaseId', 'is_hidden', 'name', 'ownerDisplayName', 'ownerKind', 'ownerPrincipalId', 'revision', 'stallTimeoutMinutes', 'status', 'updated_at'],
     );
     expect(schema.additionalProperties).toBe(false);
     expect(Object.keys(schema.properties).sort()).toEqual([...schema.required].sort());

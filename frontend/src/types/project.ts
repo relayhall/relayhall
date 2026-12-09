@@ -7,6 +7,8 @@ export interface ProjectStats {
   in_progress_tasks: number;
   active_agents: number;
   last_activity: string | null;
+  archived_tasks?: number;
+  stuck_tasks?: number;
 }
 
 export interface Project {
@@ -36,6 +38,9 @@ export interface Project {
   /** The default Verifier (card 41e24358): new cards inherit it when neither
    *  the request nor their landing Phase names one. null = none. */
   defaultVerifierPrincipalId?: string | null;
+  defaultShepherdPrincipalId?: string | null;
+  defaultMaxRunRetries?: number;
+  stallTimeoutMinutes?: number;
   is_hidden?: boolean;
   /**
    * Opaque concurrency token. Rotates on every mutation; sent back as

@@ -106,6 +106,8 @@ import { GroupsPage } from './GroupsPage';
 import { AccessReviewPage } from './AccessReviewPage';
 import { AccessMapPage } from './AccessMapPage';
 import { AdminPluginsPage } from './AdminPluginsPage';
+import { AdminToolsPage } from './AdminToolsPage';
+import { KnowledgeDigestionAdminPage } from './KnowledgeDigestionAdminPage';
 
 /** The same element per id as `ADMIN_PAGES` in App.tsx. */
 const PAGES: Record<AdminPageId, ReactNode> = {
@@ -116,8 +118,11 @@ const PAGES: Record<AdminPageId, ReactNode> = {
   'access-map': <AccessMapPage />,
   'access-grants': <GrantsPage />,
   services: <ServicesPage />,
+  tools: <AdminToolsPage />,
   plugins: <AdminPluginsPage />,
   appearance: <AppearancePage />,
+  digestion: <KnowledgeDigestionAdminPage />,
+  forge: null,
 };
 
 type Who = { me: unknown; scopes: string[] | null; settingsSurfaces: unknown };

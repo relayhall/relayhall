@@ -1,5 +1,5 @@
 import { it, expect } from 'vitest';
-import { describeBulkArchiveFailures as describe, bulkArchiveOutcome, bulkArchiveOutcomeLabel, copyBulkArchiveOutcomes, bulkArchiveShouldRetry, bulkArchiveDriftLines, bulkArchiveRetryKey } from './bulkArchiveFailure';
+import { describeBulkArchiveFailures as describe, bulkArchiveOutcome, bulkArchiveOutcomeLabel, copyBulkArchiveOutcomes, bulkArchiveShouldRetry, bulkUnarchiveShouldRetry, bulkArchiveDriftLines, bulkArchiveRetryKey } from './bulkArchiveFailure';
 const ids = Array.from({ length: 8 }, (_, i) => `aaaaaaaa-aaaa-4aaa-8aaa-${String(i).padStart(12, '0')}`);
 it('eight references do not repeat the reason or enter the toast', () => {
  const text = describe(ids.map(errorId => ({ code: 'FORBIDDEN', errorId })));
@@ -51,6 +51,8 @@ it('card 2bc7b303: only a passing per-Task failure earns a same-key retry', () =
  expect(bulkArchiveShouldRetry({ results: [{ archived: false, code: 'FORBIDDEN' }, { archived: false, code: 'NOT_FOUND' }] })).toBe(false);
  expect(bulkArchiveShouldRetry({ results: [{ archived: true, code: 'ERROR' }] })).toBe(false);
  expect(bulkArchiveShouldRetry(null)).toBe(false);
+ expect(bulkUnarchiveShouldRetry({ results: [{ restored: true }, { restored: false, code: 'ASSIGNMENT_REFERENCE_BUSY' }] })).toBe(true);
+ expect(bulkUnarchiveShouldRetry({ results: [{ restored: false, code: 'NOT_ARCHIVED' }] })).toBe(false);
 });
 it('card 2bc7b303: read-back drift becomes fixed display lines, hostile values never pass through', () => {
  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000001';

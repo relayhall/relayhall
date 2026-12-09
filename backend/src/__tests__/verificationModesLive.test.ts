@@ -107,12 +107,12 @@ async function agent(parent: string, taskId: string, role: 'implementer' | 'veri
   return { id: r.rows[0].id, authorization: await bearerOf(r.rows[0].id) };
 }
 /** A private Task created by its own Account, with the given role columns. */
-async function task(fields: { status: string; owner?: string | null; verifier?: string | null; shepherd?: string | null; creator?: string; executionServiceId?: string | null; none?: { setBy: string; basis?: string } }): Promise<{ id: string; creator: string }> {
+async function task(fields: { status: string; owner?: string | null; verifier?: string | null; shepherd?: string | null; unshepherded?: boolean; creator?: string; executionServiceId?: string | null; none?: { setBy: string; basis?: string } }): Promise<{ id: string; creator: string }> {
   const creator = fields.creator ?? await account();
   const r = await pool.query(
     `INSERT INTO tasks(title,status,visibility,creator_principal_id,owner_principal_id,verifier_principal_id,shepherd_principal_id,account_owner_principal_id,started_at)
      VALUES($1,$2,'private',$3,$4,$5,$6,$3,$7) RETURNING id`,
-    [tag(), fields.status, creator, fields.owner ?? null, fields.verifier ?? null, fields.shepherd ?? creator,
+    [tag(), fields.status, creator, fields.owner ?? null, fields.verifier ?? null, fields.unshepherded ? null : (fields.shepherd ?? creator),
       ['in-progress', 'review'].includes(fields.status) ? new Date() : null]);
   if (fields.executionServiceId) {
     await pool.query(
@@ -129,7 +129,7 @@ async function grant(principalId: string, taskId: string, verb = 'write'): Promi
   await pool.query("INSERT INTO grants(grantee_type,grantee_id,resource_type,resource_id,verb,granted_by_principal_id) VALUES('principal',$1,'task',$2,$3,$1)", [principalId, taskId, verb]);
 }
 async function claimedBy(taskId: string, principalId: string): Promise<void> {
-  await pool.query(`INSERT INTO task_stream_entries(task_id,provenance,event_type,content,metadata) VALUES($1,'system','task.claimed','unassigned -> claimed',$2)`,
+  await pool.query(`INSERT INTO task_stream_entries(task_id,provenance,event_type,content,metadata,server_written) VALUES($1,'system','task.claimed','unassigned -> claimed',$2,TRUE)`,
     [taskId, { assigneePrincipalId: principalId }]);
 }
 async function call(method: string, routePath: string, authorization: string, body?: unknown): Promise<{ status: number; json: any }> {
@@ -250,21 +250,34 @@ test('S4b create refuses verificationNone beside verifierPrincipalId, and a non-
   expect(odd.json.code).toBe('INVALID_VERIFICATION_NONE');
 });
 
-test('S4b the Shepherd sets none on a To-Do Task; its Verifier is cleared and audited as displaced', async () => {
-  const shepherd = await account(); const auth = await sessionOf(shepherd);
+test('S4b the Account/Project Owner sets none on a To-Do Task (E977); a pure Shepherd is refused', async () => {
+  const shepherd = await account(); const shepherdAuth = await sessionOf(shepherd);
   const reviewer = await account();
   const t = await task({ status: 'todo', shepherd, verifier: reviewer });
-  const set = await call('PATCH', `/tasks/${t.id}/roles`, auth, { verificationNone: true });
+  const denied = await call('PATCH', `/tasks/${t.id}/roles`, shepherdAuth, { verificationNone: true });
+  expect(denied.status).toBe(403);
+  const ownerAuth = await sessionOf(t.creator);
+  const set = await call('PATCH', `/tasks/${t.id}/roles`, ownerAuth, { verificationNone: true });
   expect(set.status).toBe(200);
-  expect(await row(t.id)).toMatchObject({ verification_none: true, verifier_principal_id: null, verification_none_basis: 'role-authority' });
-  const [audit] = await audits(t.id, 'task.verification_none.set');
-  expect(audit.metadata).toMatchObject({ atCreation: false, displacedVerifierPrincipalId: reviewer });
+  expect(await row(t.id)).toMatchObject({ verification_none: true, verifier_principal_id: null, verification_none_basis: 'account-control' });
+  const allowedAudit = (await audits(t.id, 'task.verification_none.set')).find((a: any) => !a.metadata?.refusal);
+  expect(allowedAudit?.metadata).toMatchObject({ atCreation: false, displacedVerifierPrincipalId: reviewer });
 });
 
 test('S4b an Agent never sets none, even as the Shepherd of the Task', async () => {
   const owner = await account(); const c = await connector(owner);
   const t = await task({ status: 'todo', creator: owner });
+  // TRM Shepherd execution delta v2 section 3.4: a shepherd-bound Agent (a Shepherd run) never reaches /roles at
+  // all: the act cap refuses it before the point stage and any handler.
+  const run = await agent(c.id, t.id, 'shepherd', await warrant(c.id));
+  await pool.query('UPDATE tasks SET shepherd_principal_id=$2 WHERE id=$1', [t.id, run.id]);
+  const capped = await call('PATCH', `/tasks/${t.id}/roles`, run.authorization, { verificationNone: true });
+  expect([capped.status, capped.json.code]).toEqual([403, 'SHEPHERD_RUN_ACT_REFUSED']);
+  expect((await row(t.id)).verification_none).toBe(false);
+  // Any other Agent that is the Task's Shepherd (one minted with no bound role, which the run cap does not name) still
+  // meets the handler's own refusal, audited.
   const a = await agent(c.id, t.id, 'shepherd', await warrant(c.id));
+  await pool.query('UPDATE principals SET bound_task_role=NULL WHERE id=$1', [a.id]);
   await pool.query('UPDATE tasks SET shepherd_principal_id=$2 WHERE id=$1', [t.id, a.id]);
   const set = await call('PATCH', `/tasks/${t.id}/roles`, a.authorization, { verificationNone: true });
   expect(set.status).toBe(403);
@@ -280,10 +293,11 @@ test('S4b the execution connector (in G(Task)) never waives its own verification
   expect(set.status).toBe(403);
   expect(set.json.code).toBe('VERIFICATION_NONE_CHAIN_GUARDED');
   expect((await row(t.id)).verification_none).toBe(false);
-  // Control: a sibling connector of the same Account, as Shepherd, may (an owner appointment).
+  // E977: even an unrelated sibling Connector as Shepherd cannot set none; only the human Account Owner/Admin may.
   const sibling = await connector(owner);
   await pool.query('UPDATE tasks SET shepherd_principal_id=$2 WHERE id=$1', [t.id, sibling.id]);
-  expect((await call('PATCH', `/tasks/${t.id}/roles`, sibling.authorization, { verificationNone: true })).status).toBe(200);
+  expect((await call('PATCH', `/tasks/${t.id}/roles`, sibling.authorization, { verificationNone: true })).status).toBe(403);
+  expect((await call('PATCH', `/tasks/${t.id}/roles`, await sessionOf(owner), { verificationNone: true })).status).toBe(200);
 });
 
 test('S4b a principal without the roles authority cannot set none', async () => {
@@ -486,11 +500,11 @@ test('S4b the assigned connector claims a none Task without a Verifier; without 
 
 // ── The verifier-agent arm and the chain guard ───────────────────────────────
 
-async function reviewFixture(opts: { verifierKind?: 'service' | 'human' } = {}) {
+async function reviewFixture(opts: { verifierKind?: 'service' | 'human'; unshepherded?: boolean } = {}) {
   const implementer = await account();
   const v = await connector();
   const verifierId = opts.verifierKind === 'human' ? await account() : v.id;
-  const t = await task({ status: 'review', owner: implementer, verifier: verifierId });
+  const t = await task({ status: 'review', owner: implementer, verifier: verifierId, unshepherded: opts.unshepherded });
   return { implementer, v, verifierId, t };
 }
 const complete = (taskId: string, authorization: string) => call('PATCH', `/tasks/${taskId}`, authorization, { status: 'completed' });
@@ -503,33 +517,41 @@ test('S4b a verifier Agent of the service Verifier, minted under its live Warran
   expect((await row(t.id)).status).toBe('completed');
 });
 
+// The arm's negatives run on Tasks with NO stored Shepherd: on a shepherded Task the shepherd step's verdict
+// exemption (only an Agent whose parent is the Verifier) refuses each of them first with 409 TASK_SHEPHERDED, whatever
+// the arm decides, and the test measured nothing (ci-drills run 9803, job 33310).
+const refusedByTheArm = async (taskId: string, authorization: string) => {
+  const done = await complete(taskId, authorization);
+  expect(done.status).not.toBe(200);
+  expect(done.json?.code).not.toBe('TASK_SHEPHERDED');
+};
 test('S4b the verifier-agent arm refuses a wrong parent, the wrong role, another Task, a dead Warrant and a human Verifier', async () => {
   // Wrong parent: an Agent of another connector, even under the Verifier's own Warrant.
-  { const { v, t } = await reviewFixture(); const other = await connector();
+  { const { v, t } = await reviewFixture({ unshepherded: true }); const other = await connector();
     const a = await agent(other.id, t.id, 'verifier', await warrant(v.id));
-    expect((await complete(t.id, a.authorization)).status).not.toBe(200); expect((await row(t.id)).status).toBe('review'); }
+    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review'); }
   // Wrong role: bound as shepherd.
-  { const { v, t } = await reviewFixture();
+  { const { v, t } = await reviewFixture({ unshepherded: true });
     const a = await agent(v.id, t.id, 'shepherd', await warrant(v.id));
-    expect((await complete(t.id, a.authorization)).status).not.toBe(200); expect((await row(t.id)).status).toBe('review'); }
+    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review'); }
   // Another Task: bound to a sibling Task.
-  { const { v, t } = await reviewFixture(); const elsewhere = await task({ status: 'todo' });
+  { const { v, t } = await reviewFixture({ unshepherded: true }); const elsewhere = await task({ status: 'todo' });
     const a = await agent(v.id, elsewhere.id, 'verifier', await warrant(v.id));
-    expect((await complete(t.id, a.authorization)).status).not.toBe(200); expect((await row(t.id)).status).toBe('review'); }
+    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review'); }
   // Dead Warrant: revoked, then expired; and no Warrant (an Approval mint).
   for (const dead of [{ status: 'revoked' }, { expired: true }, null]) {
-    const { v, t } = await reviewFixture();
+    const { v, t } = await reviewFixture({ unshepherded: true });
     const a = await agent(v.id, t.id, 'verifier', dead ? await warrant(v.id, dead) : null);
-    expect((await complete(t.id, a.authorization)).status).not.toBe(200); expect((await row(t.id)).status).toBe('review');
+    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review');
   }
   // A Warrant held by someone else.
-  { const { v, t } = await reviewFixture(); const someone = await account();
+  { const { v, t } = await reviewFixture({ unshepherded: true }); const someone = await account();
     const a = await agent(v.id, t.id, 'verifier', await warrant(someone));
-    expect((await complete(t.id, a.authorization)).status).not.toBe(200); expect((await row(t.id)).status).toBe('review'); }
+    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review'); }
   // A human Verifier: the arm needs a service Verifier, even for her own Agent under her own Warrant.
-  { const { verifierId, t } = await reviewFixture({ verifierKind: 'human' });
+  { const { verifierId, t } = await reviewFixture({ verifierKind: 'human', unshepherded: true });
     const a = await agent(verifierId, t.id, 'verifier', await warrant(verifierId));
-    expect((await complete(t.id, a.authorization)).status).not.toBe(200); expect((await row(t.id)).status).toBe('review'); }
+    await refusedByTheArm(t.id, a.authorization); expect((await row(t.id)).status).toBe('review'); }
 });
 
 test('S4b a verifier Agent of the implementing connector is refused, and so is that connector as exact Verifier', async () => {
@@ -598,7 +620,7 @@ test('S4b the verify wake reads G(Task): a connector whose Agent once handed the
   expect((await facts()).ownWork).toBe(false);
   // Not an implementer Agent: only its past handover puts it (and so its parent) in G.
   const a = await agent(c.id, t.id, 'shepherd', null);
-  await pool.query(`INSERT INTO task_stream_entries(task_id,provenance,event_type,content,author_principal_id) VALUES($1,'authored','handover.finish','done',$2)`, [t.id, a.id]);
+  await pool.query(`INSERT INTO task_stream_entries(task_id,provenance,event_type,content,author_principal_id,server_written) VALUES($1,'authored','handover.finish','done',$2,TRUE)`, [t.id, a.id]);
   expect((await facts()).ownWork).toBe(true);
 });
 
@@ -627,4 +649,28 @@ test('S4b a Verifier connector with a protocol-2 socket open is rung for verify 
   const frame = await until(() => inbox.get(v2)!.find(f => f.type === 'wake' && f.taskId === t.id));
   expect(frame).toMatchObject({ kind: 'verify', taskId: t.id });
   expect(inbox.get(v1)!.some(f => f.type === 'wake' && f.taskId === t.id)).toBe(false);
+});
+
+
+test('0e8d333e: POST /tasks/reviewer/:id/run and /reject answer 409 REVIEW_SLICE_INVALID (never 500) on subtasks lacking a review slice or evidence', async () => {
+  const { verifierId, t } = await reviewFixture({ verifierKind: 'human' });
+  const auth = await sessionOf(verifierId);
+  await pool.query(`INSERT INTO subtasks (task_id, index, title, status) VALUES ($1, 0, 'Subtask 0', 'empty')`, [t.id]);
+
+  const runEmpty = await call('POST', `/tasks/reviewer/${t.id}/run`, auth, { dryRun: false });
+  expect(runEmpty.status).toBe(409);
+  expect(runEmpty.json?.code).toBe('REVIEW_SLICE_INVALID');
+
+  const rejectEmpty = await call('POST', `/tasks/reviewer/${t.id}/reject`, auth, { reason: 'needs review slice' });
+  expect(rejectEmpty.status).toBe(409);
+  expect(rejectEmpty.json?.code).toBe('REVIEW_SLICE_INVALID');
+
+  await pool.query(`UPDATE subtasks SET status = 'review', note = NULL WHERE task_id = $1 AND index = 0`, [t.id]);
+  const runNoEvidence = await call('POST', `/tasks/reviewer/${t.id}/run`, auth, { dryRun: false });
+  expect(runNoEvidence.status).toBe(409);
+  expect(runNoEvidence.json?.code).toBe('REVIEW_SLICE_INVALID');
+
+  const rejectNoEvidence = await call('POST', `/tasks/reviewer/${t.id}/reject`, auth, { reason: 'missing evidence' });
+  expect(rejectNoEvidence.status).toBe(409);
+  expect(rejectNoEvidence.json?.code).toBe('REVIEW_SLICE_INVALID');
 });

@@ -20,6 +20,11 @@
  *      decided by root (by tier, by `changeTargetNeedsRootSession`, or by a
  *      rule that names a root session for some rows); every other kind is H.
  * Each red has its own mutant in scripts/step-up-grace-mutations.py.
+ *
+ * Owner ruling E1425 (cards aa3f2a58 and 86bdd138; design v0.2 Change 1 and
+ * Verifier condition C4) moves exactly kind `credential` and change target
+ * `warrant.create` from H to B. The moves are exempted BY NAME below, and the
+ * raw counts before them are still checked beside the new numbers.
  */
 import fs from 'fs';
 import path from 'path';
@@ -35,6 +40,13 @@ import {
 } from '../utils/stepUpGrace';
 
 const SERVICES = path.join(__dirname, '..', 'services');
+
+/** E1425 (design v0.2 Change 1): the only moves from H to B, by name. Nothing else moved. */
+const E1425_MOVED_TARGETS = ['warrant.create'] as const;
+const E1425_MOVED_KINDS = ['credential'] as const;
+/** Design v0.2 C1: these stay H until the owner answers Q1, and the rest named there stay H by design. */
+const STAY_H_PENDING_Q1 = ['credential.issue', 'warrant.resume'] as const;
+const STAY_H_BY_DESIGN = ['identity.role', 'credential.scopes', 'warrant.edit', 'warrant.revoke'] as const;
 
 /** Every family module that registers targets, found on disk (the parity census's loader). */
 function loadFamilyModules(): string[] {
@@ -74,6 +86,8 @@ const OPERATION_CONSTANTS: Record<string, { module: string; constant: string }> 
   'gateway.installation_bind': { module: 'GatewayChangeTargets.ts', constant: 'GATEWAY_INSTALLATION_BIND_OPERATIONS' },
   'gateway.venue_override': { module: 'GatewayChangeTargets.ts', constant: 'GATEWAY_VENUE_OVERRIDE_OPERATIONS' },
   'gateway.venue_bind': { module: 'GatewayChangeTargets.ts', constant: 'GATEWAY_VENUE_BIND_OPERATIONS' },
+  'gateway.broker_audience': { module: 'GatewayChangeTargets.ts', constant: 'GATEWAY_BROKER_AUDIENCE_OPERATIONS' },
+  'gateway.watchdog_override': { module: 'GatewayChangeTargets.ts', constant: 'GATEWAY_WATCHDOG_OVERRIDE_OPERATIONS' },
 };
 
 const PROBE_LITERALS = ['delete', 'erase', 'purge', 'hard_delete', 'remove_all', 'destroy', 'never-an-operation'];
@@ -128,15 +142,23 @@ describe('census item 1: every approval kind and every change target has a class
   });
 
   it('every registered change target is classified, and the map names no target the table lacks', () => {
-    expect(targets.length).toBe(78);
+    expect(targets.length).toBe(89);
     const registered = targets.map((t) => t.type).sort();
     expect(registered.filter((type) => CHANGE_TARGET_CLASS[type] === undefined)).toEqual([]);
     expect(Object.keys(CHANGE_TARGET_CLASS).filter((type) => !registered.includes(type))).toEqual([]);
   });
 
-  it('the classes count L 2 + B 21 + H 55 = 78', () => {
-    const count = (cls: string) => Object.values(CHANGE_TARGET_CLASS).filter((c) => c === cls).length;
-    expect({ L: count('L'), B: count('B'), H: count('H') }).toEqual({ L: 2, B: 21, H: 55 });
+  it('the classes count L 2 + B 25 + H 62 = 89 after E1425, and the raw L 2 + B 24 + H 63 = 89 with its one named move undone', () => {
+    const count = (map: Record<string, string>, cls: string) => Object.values(map).filter((c) => c === cls).length;
+    const now: Record<string, string> = { ...CHANGE_TARGET_CLASS };
+    expect({ L: count(now, 'L'), B: count(now, 'B'), H: count(now, 'H') }).toEqual({ L: 2, B: 25, H: 62 });
+    // The raw census (F9 Tool Registry v1.5 + F8 v1.1 + SD-C1 + X5 + F7-QUOTA S2 + runner identity S1), the exempted move put back.
+    const raw: Record<string, string> = { ...now };
+    for (const type of E1425_MOVED_TARGETS) {
+      expect([type, now[type]]).toEqual([type, 'B']);
+      raw[type] = 'H';
+    }
+    expect({ L: count(raw, 'L'), B: count(raw, 'B'), H: count(raw, 'H') }).toEqual({ L: 2, B: 24, H: 63 });
   });
 
   it('an unknown kind or target reads as H', () => {
@@ -254,9 +276,18 @@ describe('census item 3: what each class may hold', () => {
     expect(wrong).toEqual([]);
   });
 
-  it('every kind other than change and grant is H, and grant is B', () => {
-    expect(APPROVAL_KINDS.filter((k) => k !== 'change' && k !== 'grant' && APPROVAL_KIND_CLASS[k] !== 'H')).toEqual([]);
-    expect(APPROVAL_KIND_CLASS.grant).toBe('B');
+  it('every kind other than change, grant and credential (E1425) is H; grant and credential are B', () => {
+    const batchable: readonly string[] = ['grant', ...E1425_MOVED_KINDS];
+    expect(APPROVAL_KINDS.filter((k) => k !== 'change' && !batchable.includes(k) && APPROVAL_KIND_CLASS[k] !== 'H')).toEqual([]);
+    expect(batchable.map((k) => [k, APPROVAL_KIND_CLASS[k]])).toEqual(batchable.map((k) => [k, 'B']));
+    expect(['agent-mint', 'authority-edit'].map((k) => APPROVAL_KIND_CLASS[k])).toEqual(['H', 'H']);
+  });
+
+  it('E1425 leaves credential.issue and warrant.resume H pending Q1, and identity.role, credential.scopes, warrant.edit and warrant.revoke H', () => {
+    const named = [...STAY_H_PENDING_Q1, ...STAY_H_BY_DESIGN];
+    expect(named.map((t) => [t, mappedApprovalClass('change', t)])).toEqual(named.map((t) => [t, 'H']));
+    expect(E1425_MOVED_TARGETS.map((t) => mappedApprovalClass('change', t))).toEqual(['B']);
+    expect(E1425_MOVED_KINDS.map((k) => mappedApprovalClass(k, null))).toEqual(['B']);
   });
 
   it('the map cannot be edited at runtime', () => {

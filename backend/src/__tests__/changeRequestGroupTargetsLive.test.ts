@@ -192,6 +192,15 @@ const addMember = async (group: string, account: string, source = 'local'): Prom
 const addSteward = async (group: string, account: string, role: string): Promise<void> => {
   await pool.query('INSERT INTO group_stewards (group_id, account_principal_id, role) VALUES ($1, $2, $3)', [group, account, role]);
 };
+const makeProvider = async (): Promise<string> => {
+  await providerSwap.disableActive();
+  const provider = String((await pool.query(
+    `INSERT INTO identity_providers (name, status, issuer, discovery_url, client_id, subject_immutable, group_binding_mode, groups_claim)
+     VALUES ($1, 'active', $2, $3, 'ucr-s7', TRUE, 'claim', 'groups') RETURNING id`,
+    [`s7 ${tag()}`, `https://issuer.invalid/${tag()}`, `https://issuer.invalid/${tag()}/.well-known/openid-configuration`])).rows[0].id);
+  providerSwap.own(provider);
+  return provider;
+};
 /** A Group with a LIVE owner and a LIVE second owner, both members. */
 async function ownedGroup(): Promise<{ group: string; owner: Caller; owner2: Caller }> {
   const group = await makeGroup();
@@ -307,12 +316,7 @@ describe('(M) group.member', () => {
   });
 
   it('M3: a directory row is refused at filing; a local row on a bound Group is the shown exception and the directory rule stands', async () => {
-    await providerSwap.disableActive();
-    const provider = String((await pool.query(
-      `INSERT INTO identity_providers (name, status, issuer, discovery_url, client_id, subject_immutable, group_binding_mode, groups_claim)
-       VALUES ($1, 'active', $2, $3, 'ucr-s7', TRUE, 'claim', 'groups') RETURNING id`,
-      [`s7 ${tag()}`, `https://issuer.invalid/${tag()}`, `https://issuer.invalid/${tag()}/.well-known/openid-configuration`])).rows[0].id);
-    providerSwap.own(provider);
+    const provider = await makeProvider();
     const group = String(await insertGroupRow(pool, { name: `ucr-s7-bound-${tag()}`, identityProviderId: provider, externalGroupRef: `ref-${tag()}` }));
     const directory = await person('m3-dir', 'user');
     await addMember(group, directory.principalId, 'directory');
@@ -390,6 +394,17 @@ describe('(M) group.member', () => {
     const stale = await decide(ROOT, id);
     expect([stale.status, stale.json?.code]).toEqual([409, 'EDIT_STALE']);
     expect((await approvalRow(id)).status).toBe('lapsed');
+  });
+
+  it('M7: section 6: a Group bound to a directory after filing lapses the request EDIT_STALE', async () => {
+    const provider = await makeProvider();
+    const group = await makeGroup();
+    const account = await person('m7', 'user');
+    const id = await fileOk(OPERATOR, { targetType: 'group.member', targetId: group, change: { action: 'add', accountPrincipalId: account.principalId } });
+    await pool.query('UPDATE groups SET identity_provider_id = $2, external_group_ref = $3 WHERE id = $1', [group, provider, `ref-${tag()}`]);
+    const stale = await decide(ROOT, id);
+    expect([stale.status, stale.json?.code, (await approvalRow(id)).status]).toEqual([409, 'EDIT_STALE', 'lapsed']);
+    expect(await memberRow(group, account.principalId)).toBeNull();
   });
 });
 
@@ -528,6 +543,17 @@ describe('(S) group.steward', () => {
     expect(await refusedCode(OPERATOR, { targetType: 'group.steward', targetId: group, change: { action: 'remove', accountPrincipalId: STRANGER.principalId } }))
       .toEqual([404, 'STEWARD_NOT_FOUND']);
   });
+
+  it('S9: section 5.1 (4): root removes a manager row through removeAsRoot (managerOnly) with standing root', async () => {
+    const { group } = await ownedGroup();
+    const manager = await person('s9-manager', 'user');
+    await addMember(group, manager.principalId);
+    await addSteward(group, manager.principalId, 'manager');
+    const id = await fileOk(OPERATOR, { targetType: 'group.steward', targetId: group, change: { action: 'remove', accountPrincipalId: manager.principalId } });
+    const approved = await decide(ROOT, id);
+    expect([approved.status, (await approvalRow(id)).decider_standing, await stewardRow(group, manager.principalId)]).toEqual([200, 'root', null]);
+    expect((await auditRows('group.steward_remove', group)).pop().metadata).toMatchObject({ approvalId: id, standing: 'root' });
+  });
 });
 
 describe('(L) group.lifecycle', () => {
@@ -588,6 +614,22 @@ describe('(L) group.lifecycle', () => {
     expect((await pool.query('SELECT 1 FROM groups WHERE id = $1', [group])).rows).toEqual([]);
     expect((await pool.query('SELECT status FROM principals WHERE id = $1', [group])).rows[0].status).toBe('terminated');
     expect((await auditRows('group.delete', group)).pop().metadata).toMatchObject({ approvalId: id, principalTerminated: true });
+  });
+
+  it('L5: section 6: a create whose requested name was taken after filing lapses EDIT_STALE', async () => {
+    const name = `ucr-s7-race-${tag()}`;
+    const id = await fileOk(OPERATOR, { targetType: 'group.lifecycle', change: { action: 'create', name } });
+    await insertGroupRow(pool, { name });
+    const stale = await decide(ROOT, id);
+    expect([stale.status, stale.json?.code, (await approvalRow(id)).status]).toEqual([409, 'EDIT_STALE', 'lapsed']);
+  });
+
+  it('L6: section 6: a Group deleted after filing lapses the request EDIT_STALE', async () => {
+    const group = await makeGroup();
+    const id = await fileOk(OPERATOR, { targetType: 'group.lifecycle', targetId: group, change: { action: 'rename', name: `ucr-s7-gone-${tag()}` } });
+    await groupService.remove(group, SYSTEM);
+    const stale = await decide(ROOT, id);
+    expect([stale.status, stale.json?.code, (await approvalRow(id)).status]).toEqual([409, 'EDIT_STALE', 'lapsed']);
   });
 });
 
@@ -710,6 +752,15 @@ describe('(P3) a profile that moved', () => {
     expect([stale.status, stale.json?.code, (await approvalRow(id)).status]).toEqual([409, 'EDIT_STALE', 'lapsed']);
     expect((await pool.query('SELECT 1 FROM access_profile_assignments WHERE profile_id = $1', [profile])).rows).toEqual([]);
   });
+
+  it('P4: section 6: an assignment changed after filing lapses the request EDIT_STALE', async () => {
+    const profile = await publishedProfile(PROJECT);
+    const account = await person('p4', 'user');
+    const id = await fileOk(OPERATOR, { targetType: 'profile.assignment', targetId: profile, granteePrincipalId: account.principalId, change: { action: 'assign' } });
+    await accessProfileService.assign(profile, { assigneeType: 'principal', assigneeId: account.principalId }, SYSTEM);
+    const stale = await decide(ROOT, id);
+    expect([stale.status, stale.json?.code, (await approvalRow(id)).status]).toEqual([409, 'EDIT_STALE', 'lapsed']);
+  });
 });
 
 describe('(T) the lifetime (sections 5.4 and 7.4)', () => {
@@ -797,6 +848,7 @@ describe('(R) the terminal revert', () => {
       change: { action: 'add', accountPrincipalId: dated.principalId } });
     expect((await decide(ROOT, boundId)).status).toBe(200);
     expect((await decide(ROOT, datedId)).status).toBe(200);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, ROOT.principalId]);
     const completed = await call(ROOT, 'PATCH', `/tasks/${task}`, { status: 'completed' }, { 'Idempotency-Key': `ucr-s7-t4-${crypto.randomUUID()}` });
     expect(completed.status).toBe(200);
     expect(await memberRow(group, bound.principalId)).toBeNull();

@@ -3,12 +3,14 @@ import { RefreshCw } from 'lucide-react';
 import { Button } from '../Button';
 import { EditableFrame, TaskSectionShell } from './taskFieldEditors';
 
-export function TaskTextSectionEditor({ id, heading, value, activeEditor, updatedElsewhere, onBegin, onEnd, onSave, children }: {
+export function TaskTextSectionEditor({ id, heading, value, activeEditor, updatedElsewhere, locked = false, lockReason, onBegin, onEnd, onSave, children }: {
   id: string;
   heading: string;
   value: string;
   activeEditor: string | null;
   updatedElsewhere: boolean;
+  locked?: boolean;
+  lockReason?: string;
   onBegin: (id: string) => void;
   onEnd: () => void;
   onSave: (value: string) => Promise<void>;
@@ -29,7 +31,7 @@ export function TaskTextSectionEditor({ id, heading, value, activeEditor, update
   // affordance; the accessible name "Edit <heading>" is unchanged.
   if (!editing) {
     return <TaskSectionShell id={id} heading={heading}>
-      <EditableFrame label={heading} onEdit={begin}>{children}</EditableFrame>
+      <EditableFrame label={heading} disabled={locked} disabledReason={lockReason} onEdit={begin}>{children}</EditableFrame>
     </TaskSectionShell>;
   }
   return <TaskSectionShell id={id} heading={heading}>

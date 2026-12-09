@@ -264,8 +264,8 @@ const CLASSIFIED_SQL = `
     gp.display_name AS grantee_display_name,
     grp.name AS grantee_group_name,
     gb.handle AS granter_handle,
-    COALESCE(t.title, r.title, p.name, ph.name) AS target_label,
-    COALESCE(t.status, r.status, p.status, ph.status) AS target_status,
+    COALESCE(t.title, r.title, p.name, ph.name, tr_se.name) AS target_label,
+    COALESCE(t.status, r.status, p.status, ph.status, tr_se.status) AS target_status,
     CASE
       WHEN g.resource_id IS NULL THEN 'wildcard'
       WHEN g.resource_type NOT IN ('task', 'report', 'project', 'phase') THEN 'unchecked'
@@ -305,6 +305,7 @@ const CLASSIFIED_SQL = `
   LEFT JOIN reports r ON g.resource_type = 'report' AND r.id = g.resource_id
   LEFT JOIN projects p ON g.resource_type = 'project' AND p.id = g.resource_id
   LEFT JOIN phases ph ON g.resource_type = 'phase' AND ph.id = g.resource_id
+  LEFT JOIN services tr_se ON g.resource_type = 'tool' AND tr_se.id = g.resource_id AND tr_se.kind = 'connector'
   LEFT JOIN LATERAL (
     SELECT CASE a.action
              WHEN 'task.creator_access' THEN 'task-creator'

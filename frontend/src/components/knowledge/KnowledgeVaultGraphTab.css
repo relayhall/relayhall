@@ -41,6 +41,15 @@
   font-size: var(--text-xl);
 }
 
+.kv-graph-heading-inline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+
 .knowledge-vault-graph-subtitle {
   margin: 0;
   color: var(--text-secondary);
@@ -102,7 +111,7 @@
 
 .kv-galaxy-search-input:focus-visible {
   outline: none;
-  border-color: var(--accent-color);
+  border-color: var(--border-accent);
   box-shadow: var(--focus-ring);
 }
 
@@ -413,6 +422,15 @@
   opacity: 1;
 }
 
+.kv-galaxy-note-edge--backlink {
+  stroke: var(--status-info);
+  stroke-dasharray: 5 3;
+}
+
+.kv-galaxy-note-edge--mutual {
+  stroke-width: 2.4;
+}
+
 .kv-galaxy-task-edge {
   stroke: var(--status-warning);
   stroke-width: 1.4;
@@ -514,7 +532,8 @@
   stroke-width: 2.25;
 }
 
-.kv-galaxy-note-node--dimmed {
+.kv-galaxy-note-node--dimmed,
+.kv-galaxy-note-label--dimmed {
   opacity: 0.24;
 }
 
@@ -586,6 +605,39 @@
   font-size: var(--text-xs);
   text-anchor: middle;
   pointer-events: none;
+}
+
+/* E1235: hovered, touch-tapped, keyboard-focused and selected nodes carry a highlighted label. */
+.knowledge-vault-graph-cluster--active .knowledge-vault-graph-cluster-halo,
+.kv-galaxy-note-node--active .kv-galaxy-note-halo {
+  stroke: var(--accent-color);
+  stroke-width: 3;
+  stroke-dasharray: none;
+}
+
+.kv-galaxy-ref-node--active .kv-galaxy-ref-pill {
+  stroke: var(--accent-color);
+  stroke-width: 2.5;
+}
+
+.kv-galaxy-label-layer {
+  pointer-events: none;
+  user-select: none;
+}
+
+.knowledge-vault-graph-cluster--active .knowledge-vault-graph-cluster-text,
+.knowledge-vault-graph-cluster--selected .knowledge-vault-graph-cluster-text,
+.kv-galaxy-note-node--active .kv-galaxy-note-label,
+.kv-galaxy-note-node--selected .kv-galaxy-note-label,
+.kv-galaxy-note-label--active,
+.kv-galaxy-note-label--selected,
+.kv-galaxy-ref-node--active .kv-galaxy-ref-label,
+.kv-galaxy-ref-node--selected .kv-galaxy-ref-label,
+.kv-galaxy-ref-label--active,
+.kv-galaxy-ref-label--selected {
+  font-weight: var(--font-bold);
+  stroke-width: 5px;
+  text-decoration: underline;
 }
 
 .kv-galaxy-inspector {
@@ -788,6 +840,20 @@
   gap: var(--space-2);
 }
 
+.kv-galaxy-inspector > .knowledge-vault-graph-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+  gap: var(--space-2);
+}
+
+.kv-galaxy-inspector > .knowledge-vault-graph-actions > * {
+  width: 100%;
+  min-width: 0;
+  justify-content: center;
+  text-align: center;
+}
+
 .knowledge-vault-graph-link {
   display: inline-flex;
   align-items: center;
@@ -892,6 +958,7 @@
 
 .knowledge-vault-graph-cluster--focus-hidden,
 .kv-galaxy-note-node--focus-hidden,
+.kv-galaxy-note-label--focus-hidden,
 .kv-galaxy-hub-edge--focus-hidden {
   opacity: 0.06;
   pointer-events: none;
@@ -986,4 +1053,73 @@
 .kv-galaxy-context-item:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
+}
+
+.kv-galaxy-grouping-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.kv-galaxy-pagination-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.kv-galaxy-focus-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.kv-galaxy-bridge-ring {
+  fill: none;
+  stroke: var(--status-warning);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 3;
+  pointer-events: none;
+}
+
+.kv-galaxy-bridge-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  align-items: center;
+  column-gap: var(--space-3);
+  row-gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-inline-start: 2px solid var(--status-warning);
+  border-radius: var(--radius-md);
+  background: var(--bg-app);
+  min-width: 0;
+}
+
+.kv-galaxy-bridge-kicker {
+  grid-column: 1 / -1;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-medium);
+}
+
+.kv-galaxy-bridge-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
 }

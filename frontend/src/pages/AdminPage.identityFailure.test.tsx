@@ -71,8 +71,12 @@ const MEMBER_ME = {
   scopes: ['principals:read', 'tasks:read'],
   delegableScopes: [],
   settingsSurfaces: [{ key: 'settings.access-manager', visible: true }, { key: 'settings.identities', visible: false }],
+  // E1191 (R-10): the board answers the plugin-admin question here; the shell
+  // asks `GET /plugin-admin` only on a board without the field.
+  pluginAdministrator: false,
 };
-const ROOT_ME = { ...MEMBER_ME, principal: { ...MEMBER_ME.principal, id: 'p-root', role: 'admin' }, scopes: ['root'] };
+const ROOT_ME = { ...MEMBER_ME, principal: { ...MEMBER_ME.principal, id: 'p-root', role: 'admin' }, scopes: ['root'], pluginAdministrator: true };
+const { pluginAdministrator: _omitted, ...OLDER_BOARD_MEMBER_ME } = MEMBER_ME;
 const OK_MEMBER: Answer = { status: 200, body: MEMBER_ME };
 
 const ANSWER_MS = 300;
@@ -237,13 +241,26 @@ describe('a board that keeps refusing: the re-ask is bounded, then Retry decides
     expect(html.size).toBe(1);
   });
 
-  test('negative control: identity 200 and an erroring probe show the page (the probe is not the cause)', async () => {
+  test('negative control: on an older board, identity 200 and an erroring probe show the page (the probe is not the cause)', async () => {
+    plan.me = [{ status: 200, body: OLDER_BOARD_MEMBER_ME }];
     plan.probe = ['network-error'];
     renderAt('/admin/directory');
     await settle();
-    await advanceTo(ANSWER_MS);
+    // E1191: the probe is asked once the identity answered (and the render
+    // that notices it), and answers after it.
+    await advanceTo(4 * ANSWER_MS);
+    expect(requests.filter((r) => r.url.endsWith('/plugin-admin'))).toHaveLength(1);
     expect(seen().page).toBe('Directory page');
     expect(seen().refusal).toBe(false);
+  });
+
+  test('E1191: a board that answers pluginAdministrator is never probed, through failures and re-asks', async () => {
+    plan.me = [{ status: 503, body: {} }, OK_MEMBER];
+    renderAt('/admin/directory');
+    await settle();
+    await advanceTo(600_000);
+    expect(seen().page).toBe('Directory page');
+    expect(requests.filter((r) => r.url.endsWith('/plugin-admin'))).toHaveLength(0);
   });
 });
 

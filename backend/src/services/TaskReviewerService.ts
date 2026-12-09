@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { NotFoundFault } from '../utils/httpErrors';
+import { ConflictFault, NotFoundFault } from '../utils/httpErrors';
 import {
   type ReviewEvidenceDisposition,
   type ReviewEvidenceReportSummary,
@@ -529,6 +529,20 @@ export class TaskReviewerService {
       },
       historyEntry,
     };
+  }
+
+  async escalateTask(taskId: string, reason: string, options: RunReviewOptions = {}): Promise<Task> {
+    const task = await this.requireTask(taskId);
+    if (task.status !== 'review') {
+      throw new ConflictFault('Only a Task in review can be escalated to stuck', 'TASK_NOT_IN_REVIEW');
+    }
+    const updated = await this.deps.updateTask(
+      task.id,
+      { status: 'stuck', blockedReason: reason, needsReview: true },
+      options.feedActor,
+    );
+    await this.deps.notifyEscalation(updated, `Verifier escalated task: ${reason}`);
+    return updated;
   }
 
   private executionEvidence(taskId: string): Promise<Pick<ReviewHistoryEntry['evidence'], 'sessionRefs' | 'completedBy'>> {

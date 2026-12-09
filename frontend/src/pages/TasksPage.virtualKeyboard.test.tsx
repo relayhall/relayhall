@@ -25,6 +25,8 @@ vi.mock('react-router-dom', () => ({
   useParams: () => ({}),
   useSearchParams: () => [new URLSearchParams(), vi.fn()],
   useNavigate: () => navigate,
+  // E1191 S-LINKS: the board opener is a real link; its href comes from useHref.
+  useHref: (to: string) => to,
   useLocation: () => ({ pathname: '/tasks', search: '', hash: '', state: null, key: 'test' }),
 }));
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
@@ -37,7 +39,7 @@ vi.mock('../hooks/usePrincipals', () => ({
   useMyPrincipal: () => ({ me: null }),
 }));
 vi.mock('../components/tasks/FilterBar', () => ({ FilterBar: () => null }));
-vi.mock('../components/Toast', () => ({ ToastContainer: () => null }));
+vi.mock('../components/Toast', () => ({ TOAST_UNTIL_CLOSED: Number.POSITIVE_INFINITY, ToastContainer: () => null }));
 
 const uuid = (n: number) => `${n.toString(16).padStart(8, '0')}-1111-4111-8111-111111111111`;
 const makeTask = (n: number) => ({

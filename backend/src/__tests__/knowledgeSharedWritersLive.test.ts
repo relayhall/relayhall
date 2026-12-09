@@ -61,7 +61,7 @@ if (!['postgres:', 'postgresql:'].includes(parsed.protocol)
 Object.assign(process.env, {
   DB_HOST: parsed.hostname, DB_PORT: parsed.port || '5432', DB_NAME: TEST_DB_NAME,
   DB_USER: decodeURIComponent(parsed.username), DB_PASSWORD: decodeURIComponent(parsed.password),
-  NODE_ENV: 'test', RELAYHALL_SESSIONS: 'on', JWT_SECRET: crypto.randomBytes(32).toString('hex'),
+  NODE_ENV: 'test', RELAYHALL_ALLOW_LOOPBACK_WEBHOOKS_TEST: 'true', RELAYHALL_SESSIONS: 'on', JWT_SECRET: crypto.randomBytes(32).toString('hex'),
 });
 // The legacy service key, so its refusal is measured on a real request.
 process.env.RELAYHALL_API_KEY = process.env.RELAYHALL_API_KEY || `shared-writers-suite-${crypto.randomBytes(16).toString('hex')}`;
@@ -369,9 +369,10 @@ describe('(M) migration 157 - replay-safe, pinned by name, Accounts only', () =>
     expect(byName.get('knowledge_shared_writers_added_by_fkey')).toMatchObject({ contype: 'f', confdeltype: 'n' });
     const trigger = await pool.query(
       `SELECT tgname, pg_get_triggerdef(oid) AS def FROM pg_trigger
-        WHERE tgrelid = 'knowledge_shared_writers'::regclass AND NOT tgisinternal`);
-    expect(trigger.rows.map((row: any) => row.tgname)).toEqual(['trg_knowledge_shared_writer_is_account']);
-    expect(trigger.rows[0].def).toMatch(/BEFORE INSERT OR UPDATE OF account_id ON public\.knowledge_shared_writers FOR EACH ROW/);
+        WHERE tgrelid = 'knowledge_shared_writers'::regclass AND NOT tgisinternal ORDER BY tgname`);
+    const triggersByName = new Map<string, string>(trigger.rows.map((row: any) => [String(row.tgname), String(row.def)]));
+    expect([...triggersByName.keys()]).toEqual(['trg_am_epoch_knowledge_shared_writers', 'trg_knowledge_shared_writer_is_account']);
+    expect(triggersByName.get('trg_knowledge_shared_writer_is_account')).toMatch(/BEFORE INSERT OR UPDATE OF account_id ON public\.knowledge_shared_writers FOR EACH ROW/);
   });
 
   it('the Accounts-only trigger refuses a Group, an Agent, a Connector, a service identity and a parented id; a human Account is admitted', async () => {

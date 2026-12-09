@@ -9,11 +9,26 @@ if [ ! -f .env ]; then
 fi
 
 read_env() {
-  local wanted=$1 fallback=$2 key value
-  while IFS='=' read -r key value; do
-    [ "$key" = "$wanted" ] && { printf '%s' "$value"; return; }
+  local wanted=$1 fallback=$2 key value found=0
+  local result=$fallback
+  while IFS='=' read -r key value || [ -n "${key:-}" ]; do
+    key=${key#export }
+    key=${key%%[[:space:]]*}
+    if [ "$key" = "$wanted" ]; then
+      value=${value%$'\r'}
+      case "$value" in
+        \"*\") value=${value#\"}; value=${value%\"} ;;
+        \'*\') value=${value#\'}; value=${value%\'} ;;
+      esac
+      result=$value
+      found=1
+    fi
   done < .env
-  printf '%s' "$fallback"
+  if [ "$found" = 1 ] && [ -n "$result" ]; then
+    printf '%s' "$result"
+  else
+    printf '%s' "$fallback"
+  fi
 }
 
 BACKUP_DIR=${BACKUP_DIR:-$(read_env BACKUP_DIR ./backups)}
@@ -21,12 +36,34 @@ ASSUME_YES=false
 if [ "${1:-}" = "--yes" ]; then ASSUME_YES=true; shift; fi
 BACKUP_FILE=${1:-}
 
+if [ -L "$BACKUP_DIR" ]; then
+  echo "Error: BACKUP_DIR must not be a symlink: $BACKUP_DIR" >&2
+  exit 1
+fi
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 
 if [ -z "$BACKUP_FILE" ]; then
-  mapfile -t BACKUPS < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'relayhall_*.sql.gz' -printf '%T@ %p\n' \
-    | sort -rn | cut -d' ' -f2-)
+  mapfile -t BACKUPS < <(python3 - "$BACKUP_DIR" <<'PY'
+import os, re, stat, sys
+d = sys.argv[1]
+pat = re.compile(r"^relayhall_.+\.sql\.gz$")
+dfd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+try:
+    rows = []
+    for name in os.listdir(dfd):
+        if not pat.match(name):
+            continue
+        st = os.lstat(name, dir_fd=dfd)
+        if stat.S_ISREG(st.st_mode):
+            rows.append((st.st_mtime_ns, name))
+    rows.sort(reverse=True)
+    for _m, name in rows:
+        print(os.path.join(d, name))
+finally:
+    os.close(dfd)
+PY
+  )
   if [ "${#BACKUPS[@]}" -eq 0 ]; then
     echo "No RelayHall backups found in $BACKUP_DIR" >&2
     exit 1
@@ -73,7 +110,24 @@ docker compose exec -T relayhall-db sh -eu -c \
   'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' | gzip > "$SAFETY_TEMP"
 gzip -t "$SAFETY_TEMP"
 chmod 600 "$SAFETY_TEMP"
-mv -- "$SAFETY_TEMP" "$SAFETY_BACKUP"
+python3 - "$BACKUP_DIR" "$(basename "$SAFETY_TEMP")" "$(basename "$SAFETY_BACKUP")" <<'PY'
+import os, stat, sys
+d, tmp, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+dfd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+try:
+    st = os.lstat(tmp, dir_fd=dfd)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("safety backup temp is not regular")
+    fd = os.open(tmp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, dst, src_dir_fd=dfd, dst_dir_fd=dfd)
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+PY
 
 docker compose stop relayhall-backend >/dev/null
 BACKEND_STOPPED=true

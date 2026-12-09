@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { authenticatedFetch } from '../../utils/auth';
 import { DefaultVerifierField, canSetDefaultVerifier } from './DefaultVerifierField';
+import { chooseIdentityValue, identityRowTexts } from '../principals/identityPickerTestUtils';
 
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 
@@ -35,8 +36,11 @@ describe('the default-Verifier picker', () => {
   test('lists the principals the server predicate accepts, people and Connectors labelled', async () => {
     vi.mocked(authenticatedFetch).mockResolvedValueOnce(json(candidates));
     renderField();
-    await waitFor(() => expect(screen.getByRole('option', { name: 'Ada' })).toBeInTheDocument());
-    expect(screen.getByRole('option', { name: 'main (Connector)' })).toBeInTheDocument();
+    const trigger = screen.getByLabelText('Default Verifier');
+    fireEvent.click(trigger);
+    expect(await screen.findByRole('treeitem', { name: /^Ada/ })).toBeInTheDocument();
+    fireEvent.click(trigger);
+    expect(identityRowTexts(screen.getByLabelText('Default Verifier')).some(text => text.startsWith('main (Connector)'))).toBe(true);
     expect(vi.mocked(authenticatedFetch).mock.calls[0][0]).toBe(`/api/projects/${PROJECT}/default-verifier/candidates`);
   });
 
@@ -45,8 +49,11 @@ describe('the default-Verifier picker', () => {
       .mockResolvedValueOnce(json(candidates))
       .mockResolvedValueOnce(json({ success: true, project: { id: PROJECT, defaultVerifierPrincipalId: PERSON, revision: 'rev-2' } }));
     const props = renderField();
-    await waitFor(() => expect(screen.getByRole('option', { name: 'Ada' })).toBeInTheDocument());
-    fireEvent.change(screen.getByLabelText('Default Verifier'), { target: { value: PERSON } });
+    const trigger = screen.getByLabelText('Default Verifier');
+    fireEvent.click(trigger);
+    expect(await screen.findByRole('treeitem', { name: /^Ada/ })).toBeInTheDocument();
+    fireEvent.click(trigger);
+    chooseIdentityValue(screen.getByLabelText('Default Verifier'), PERSON);
     await waitFor(() => expect(props.onSaved).toHaveBeenCalledWith({ revision: 'rev-2', defaultVerifierPrincipalId: PERSON }));
     const [url, init] = vi.mocked(authenticatedFetch).mock.calls[1];
     expect(url).toBe(`/api/projects/${PROJECT}/default-verifier`);
@@ -59,10 +66,13 @@ describe('the default-Verifier picker', () => {
       .mockResolvedValueOnce(json({ success: false, code: 'DEFAULT_VERIFIER_REQUIRES_OWNER', error: 'Owner only' }, 403))
       .mockResolvedValueOnce(json({ success: false, code: 'REVISION_MISMATCH', error: 'changed' }, 412));
     const props = renderField();
-    await waitFor(() => expect(screen.getByRole('option', { name: 'Ada' })).toBeInTheDocument());
-    fireEvent.change(screen.getByLabelText('Default Verifier'), { target: { value: PERSON } });
+    const trigger = screen.getByLabelText('Default Verifier');
+    fireEvent.click(trigger);
+    expect(await screen.findByRole('treeitem', { name: /^Ada/ })).toBeInTheDocument();
+    fireEvent.click(trigger);
+    chooseIdentityValue(screen.getByLabelText('Default Verifier'), PERSON);
     await waitFor(() => expect(props.onMessage).toHaveBeenCalledWith('Owner only'));
-    fireEvent.change(screen.getByLabelText('Default Verifier'), { target: { value: CONNECTOR } });
+    chooseIdentityValue(screen.getByLabelText('Default Verifier'), CONNECTOR);
     await waitFor(() => expect(props.onConflict).toHaveBeenCalled());
     expect(props.onSaved).not.toHaveBeenCalled();
   });
@@ -70,9 +80,9 @@ describe('the default-Verifier picker', () => {
   test('read-only for those the gate does not admit, and a stored default that cannot judge stays visible', async () => {
     vi.mocked(authenticatedFetch).mockResolvedValueOnce(json(candidates));
     renderField({ canEdit: false, value: STALE, target: 'phases', emptyLabel: 'Inherit from Project (Alpha)' });
-    await waitFor(() => expect(screen.getByRole('option', { name: 'Current default (cannot judge cards now)' })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText('Default Verifier')).toHaveTextContent('Current default (cannot judge cards now)'));
     expect(screen.getByLabelText('Default Verifier')).toBeDisabled();
-    expect(screen.getByRole('option', { name: 'Inherit from Project (Alpha)' })).toBeInTheDocument();
+    expect((screen.getByLabelText('Default Verifier') as HTMLButtonElement).value).toBe(STALE);
   });
 
   test('who may edit: root, an administrator, or the person owner', () => {

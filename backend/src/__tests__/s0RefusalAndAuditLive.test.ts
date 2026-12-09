@@ -512,10 +512,44 @@ describe('d18 & m26: Live Attributed Audit Rows on every newly audited act (§4.
       resource_id: sub1Id,
     });
 
+    // E1113 (TRM v1.4): subtask reject requires an independent Verifier on a 'review' Task.
+    const verifierAcct = await makeAccount('user', 'verifier');
+    const verifierSession = await sessionFor('verifier', verifierAcct.id);
+    const rejectTaskRes = await call(
+      ownerSession,
+      'POST',
+      '/tasks',
+      {
+        title: `s0-audit-reject-task-${tag()}`,
+        description: 'S0 audit reject task',
+        status: 'todo',
+        project: projectId,
+        phaseId,
+      },
+      { 'Idempotency-Key': idem('audit-reject-task') },
+    );
+    expect(rejectTaskRes.status).toBe(201);
+    const rejectTaskId = String(rejectTaskRes.json.task.id);
+    const rolesRes = await call(
+      ownerSession,
+      'PATCH',
+      `/tasks/${rejectTaskId}/roles`,
+      { verifierPrincipalId: verifierAcct.id },
+    );
+    expect(rolesRes.status).toBe(200);
+    const toReviewRes = await call(
+      ownerSession,
+      'PATCH',
+      `/tasks/${rejectTaskId}`,
+      { status: 'review' },
+      { 'Idempotency-Key': idem('audit-reject-review') },
+    );
+    expect(toReviewRes.status).toBe(200);
+
     const sub2Res = await call(
       adminSession,
       'POST',
-      `/tasks/${taskId}/subtasks`,
+      `/tasks/${rejectTaskId}/subtasks`,
       { text: 'Subtask to reject', status: 'review' },
       { 'Idempotency-Key': idem('sub2') },
     );
@@ -523,9 +557,9 @@ describe('d18 & m26: Live Attributed Audit Rows on every newly audited act (§4.
     const sub2Id = String(sub2Res.json.subtask.id);
 
     const rejectRes = await call(
-      adminSession,
+      verifierSession,
       'POST',
-      `/tasks/${taskId}/subtasks/by-id/${sub2Id}/reject`,
+      `/tasks/${rejectTaskId}/subtasks/by-id/${sub2Id}/reject`,
       { note: 'Needs rework' },
     );
     expect(rejectRes.status).toBe(200);
@@ -534,8 +568,8 @@ describe('d18 & m26: Live Attributed Audit Rows on every newly audited act (§4.
     expect(rejectAudit).toMatchObject({
       action: 'task.subtask.reject',
       outcome: 'success',
-      actor_principal_id: adminAcct.id,
-      actor_handle: adminAcct.handle,
+      actor_principal_id: verifierAcct.id,
+      actor_handle: verifierAcct.handle,
       auth_method: 'session',
       resource_type: 'subtask',
       resource_id: sub2Id,

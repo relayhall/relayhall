@@ -172,7 +172,7 @@ describe('the re-scope, pinned (owner decision D3)', () => {
     expect(names).toContain('relayhall_skill_list');
     expect(names).toContain('relayhall_skill_get');
     expect(names.filter((name) => /^relayhall_skill_/.test(name)).sort())
-      .toEqual(['relayhall_skill_get', 'relayhall_skill_list']);
+      .toEqual(['relayhall_skill_file_get', 'relayhall_skill_get', 'relayhall_skill_list']);
   });
 });
 
@@ -233,8 +233,10 @@ describe('what stays out of the agent plane', () => {
     // /delegation/access-requests family. No new tool, no new noun.
     const tool = toolByName('relayhall_access_request')!;
     const properties = tool.inputSchema.properties as Record<string, { enum?: string[] }>;
-    expect(properties.action.enum).toEqual(['file', 'preview', 'status', 'withdraw', 'collect']);
+    expect(properties.action.enum).toEqual(['file', 'preview', 'preview_bulk', 'file_bulk', 'bulk_items', 'status', 'withdraw', 'collect']);
     expect(properties.kind.enum).toContain('change');
+    // My requests S4 (card aa3f2a58, section 3.3): 'status' reads own (default) or the subtree, nothing wider.
+    expect(properties.scope.enum).toEqual(['own', 'subtree']);
     expect(tool.plane).toBe('work');
     expect((tool as { readOnly?: boolean }).readOnly).toBeUndefined();
     const start = registrySource.indexOf("name: 'relayhall_access_request'");
@@ -303,6 +305,22 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
       // F8 (owner ruling E944, Core/Plugin Border): gateway border control + OBO tools and own chat identity links.
       'gateway',
       'identity',
+      // F9 Slice 1 (owner ruling E1053, Tool Registry v1.5): read-only tool introspection (link writes & governance stay off MCP).
+      'tool',
+      // Connector lifecycle (owner ruling E1324 §13): names relayhall_connector_client_get (read-only client summary; downloads omitted).
+      'connector',
+      // Stats & Analytics v2 (card 529a9c61, owner request E1415): design v0.2
+      // section 7 names the tool itself, relayhall_stats_subjects_list, and the
+      // Verifier's pass of that design (Report e52c786c) stands in for her
+      // ratification (E1169); the test below limits this noun to it until S4.
+      'stats',
+      // F7-QUOTA design v1.1 (card 5908f92c, row 2085108) section 6 names the tool itself,
+      // relayhall_quota_get, and the Verifier's design check of v1.0 (Report 6d103841, conditions
+      // folded in v1.1) stands in for her ratification (E1169); the test 'carries effective limits'
+      // limits this noun to that one read.
+      'quota',
+      // CodeMap RM-5 (E961(b) / E1175): structural graph locator reads.
+      'codemap',
     ]);
     for (const name of names) {
       expect(name).toMatch(/^relayhall_[a-z]+(?:_[a-z]+)+$/);
@@ -315,6 +333,69 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
           + 'Minting a noun is a declared vocabulary amendment to b94dd86e, not a code change.',
         );
       }
+    }
+  });
+
+  it('limits the E1415 stats noun to read-only stats reads (design v0.2 sections 7 and 10)', () => {
+    expect(names.filter((name) => name.startsWith('relayhall_stats_'))).toEqual([
+      'relayhall_stats_subjects_list',
+      'relayhall_stats_work_get',
+      'relayhall_stats_compare_get',
+    ]);
+    for (const [name, expectedKeys, expectedPath] of [
+      ['relayhall_stats_subjects_list', ['response_format'], '/stats/subjects'],
+      ['relayhall_stats_work_get', ['range', 'by', 'account', 'group', 'connector', 'project', 'action', 'response_format'], '/stats/work'],
+      ['relayhall_stats_compare_get', ['subject', 'range', 'response_format'], '/stats/compare'],
+    ] as const) {
+      const tool = toolByName(name)!;
+      expect([tool.plane, tool.scope, toolEffect(tool)]).toEqual(['introspection', 'services:read', 'read']);
+      expect(tool.description).toMatch(/\bRead-only\b/);
+      expect(tool.description).toMatch(/untrusted data/);
+      expect(Object.keys(schemaOf(name))).toEqual(expectedKeys);
+      const start = registrySource.indexOf(`name: '${name}'`);
+      const handler = registrySource.slice(start, registrySource.indexOf('\n  },\n', start));
+      expect(handler.split('\n').filter((line) => /(board|callBoard)\(ctx,/.test(line))).toHaveLength(1);
+      expect(handler).toMatch(new RegExp(`method:\\s*'GET',[\\s\\S]*path:\\s*'${expectedPath}',[\\s\\S]*requiredScope:\\s*'services:read'`));
+    }
+  });
+
+  it('limits Connector lifecycle client MCP tools to read-only status summary (downloads omitted per E1324 §13 / E537)', () => {
+    // Card e8abb985 OL-3 (design v0.2 sections 5 and 7) names one more read in this family: the Affected
+    // assignments queue, read only, introspection plane, services:read. Nothing that downloads or changes a Connector.
+    // Card e8abb985 OL-4 (sections 6.2, 7 and 11 Q3) adds the bulk remap's DRY RUN only: read only, introspection
+    // plane, services:read, and its one board call carries dryRun=true. The apply is a person's act: no MCP tool
+    // reaches POST /services/{id}/drift/remap without dryRun.
+    expect(names.filter((name) => name.startsWith('relayhall_connector_')).sort()).toEqual([
+      'relayhall_connector_client_get', 'relayhall_connector_drift_list', 'relayhall_connector_drift_remap_preview',
+    ]);
+    const drift = toolByName('relayhall_connector_drift_list')!;
+    expect(drift.plane).toBe('introspection');
+    expect(drift.scope).toBe('services:read');
+    expect(drift.readOnly).toBe(true);
+    const remap = toolByName('relayhall_connector_drift_remap_preview')!;
+    expect([remap.plane, remap.scope, remap.readOnly]).toEqual(['introspection', 'services:read', true]);
+    expect(Object.keys(schemaOf('relayhall_connector_drift_remap_preview')).sort()).toEqual(
+      ['action', 'address', 'filters', 'items', 'response_format', 'serviceId', 'target']);
+    const start = registrySource.indexOf("name: 'relayhall_connector_drift_remap_preview'");
+    const handler = registrySource.slice(start, registrySource.indexOf('\n  },\n', start));
+    const calls = handler.split('\n').filter((line) => /(board|callBoard)\(ctx,/.test(line));
+    expect(calls).toHaveLength(1);
+    expect(handler).toMatch(/method: 'POST', path: `\/services\/\$\{encodeURIComponent\(args\.serviceId\)\}\/drift\/remap`, query: \{ dryRun: 'true' \}/);
+    expect(registrySource.match(/\/drift\/remap/g)).toHaveLength(1);
+    expect(handler).not.toMatch(/Idempotency-Key|expectedPreviewHash/);
+    const tool = toolByName('relayhall_connector_client_get')!;
+    expect(tool.plane).toBe('introspection');
+    expect(tool.scope).toBe('services:read');
+  });
+
+  it('limits F9 Tool Registry MCP tools to read-only list and get (skill-to-tool link writes & governance stay off MCP per E1053)', () => {
+    expect(names.filter((name) => name.startsWith('relayhall_tool_')).sort()).toEqual([
+      'relayhall_tool_get',
+      'relayhall_tool_list',
+    ]);
+    for (const toolName of ['relayhall_tool_list', 'relayhall_tool_get']) {
+      const tool = toolByName(toolName)!;
+      expect([tool.plane, tool.scope, toolEffect(tool)]).toEqual(['introspection', 'authenticated', 'read']);
     }
   });
 
@@ -357,12 +438,14 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
   it('limits the E888 telemetry noun to the four read tools, each ONE GET of its REST read route', () => {
     // Design E888 section 3.3 (slice S-D2): the reads that existed only on the
     // dashboard and REST, on the introspection plane under the routes' own
-    // ceiling (services:read). No telemetry write, hold or budget tool exists.
+    // ceiling (services:read). No telemetry_* write, hold or budget tool exists (the one telemetry
+    // write on MCP is relayhall_usage_quota_report, F7-QUOTA S1, pinned in the usage-noun test).
     const expected: Array<[string, RegExp]> = [
       ['relayhall_telemetry_presence_list', /path:\s*'\/telemetry\/presence'/],
       ['relayhall_telemetry_sessions_list', /path:\s*'\/telemetry\/sessions'/],
       ['relayhall_telemetry_session_get', /path:\s*`\/telemetry\/sessions\/\$\{encodeURIComponent\(sessionRef\)\}`/],
       ['relayhall_telemetry_stats_get', /path:\s*'\/telemetry\/stats'/],
+      ['relayhall_telemetry_series_get', /path:\s*'\/telemetry\/stats\/series'/],
     ];
     expect(names.filter((name) => name.startsWith('relayhall_telemetry_')).sort())
       .toEqual(expected.map(([name]) => name).sort());
@@ -385,10 +468,14 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
     expect((toolByName('relayhall_telemetry_session_get')!.inputSchema as { required?: string[] }).required)
       .toEqual(['sessionRef', 'connectorId', 'sourceProduct']);
     expect(Object.keys(schemaOf('relayhall_telemetry_sessions_list'))).toEqual(
-      ['windowDays', 'limit', 'offset', 'includeShort', 'connectorId', 'sourceProduct', 'response_format']);
-    for (const name of ['relayhall_telemetry_presence_list', 'relayhall_telemetry_stats_get']) {
-      expect(Object.keys(schemaOf(name))).toEqual(['windowDays', 'limit', 'response_format']);
-    }
+      ['windowDays', 'limit', 'offset', 'includeShort', 'connectorId', 'sourceProduct', 'whose', 'response_format']);
+    // Card 89796bca: both list reads take whose (mine | all); the point read does not.
+    expect(Object.keys(schemaOf('relayhall_telemetry_presence_list'))).toEqual(['windowDays', 'limit', 'whose', 'response_format']);
+    // Stats & Analytics v2 S2 (card 529a9c61): the two AGGREGATE reads carry the five filters; presence does not.
+    expect(Object.keys(schemaOf('relayhall_telemetry_stats_get'))).toEqual(
+      ['windowDays', 'limit', 'account', 'group', 'connector', 'model', 'harness', 'response_format']);
+    expect(Object.keys(schemaOf('relayhall_telemetry_series_get'))).toEqual(
+      ['range', 'by', 'account', 'group', 'connector', 'model', 'harness', 'response_format']);
   });
 
   it('limits the E467 action noun to the one read-only Action Center queue tool', () => {
@@ -416,8 +503,9 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
       .toEqual(['/notifications/actions/owner']);
   });
 
-  it('limits the E492 usage noun to the two read-only hold tools (E553: MCP stays read-only; E603 adds the list)', () => {
-    expect(names.filter((name) => name.startsWith('relayhall_usage_'))).toEqual(['relayhall_usage_hold_get', 'relayhall_usage_hold_list']);
+  it('limits the E492 usage noun to the two read-only hold tools and the two usage-quota tools (E553, E603; F7-QUOTA S1, E659)', () => {
+    expect(names.filter((name) => name.startsWith('relayhall_usage_'))).toEqual(
+      ['relayhall_usage_hold_get', 'relayhall_usage_hold_list', 'relayhall_usage_quota_report', 'relayhall_usage_quota_list']);
     const tool = toolByName('relayhall_usage_hold_get')!;
     expect(tool.plane).toBe('introspection');
     expect(tool.scope).toBe('tasks:read');
@@ -455,6 +543,72 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
     // only, and the hold Connector's holder and Account reads stay off MCP (design 3.3).
     expect([...registrySource.matchAll(/\/connector-holds[A-Za-z/-]*/g)].map((match) => match[0]))
       .toEqual(['/connector-holds/self', '/connector-holds']);
+  });
+
+  it('carries reported usage quotas as ONE POST and ONE GET of /telemetry/quotas, and sets no limit (F7-QUOTA S1, variance V-F7Q-1)', () => {
+    // The report: work plane (bootstrap-gated), the route's own write ceiling, one POST.
+    const report = toolByName('relayhall_usage_quota_report')!;
+    expect([report.plane, report.scope, toolEffect(report)]).toEqual(['work', 'telemetry:write', 'change']);
+    expect(report.scope).toBe(requiredScopeFor('POST', '/telemetry/quotas'));
+    expect((report.inputSchema as { additionalProperties?: boolean }).additionalProperties).toBe(false);
+    // Exactly the snapshot's own fields (types/UsageQuota.ts) and the answer format; nothing names a connector,
+    // an Account or a limit to set, so the caller's own chain is the only attribution.
+    expect(Object.keys(report.inputSchema.properties as Record<string, unknown>)).toEqual(
+      ['schemaVersion', 'sourceProduct', 'provider', 'providerAccountId', 'label', 'observedAt', 'checkedAt', 'status', 'errorCode', 'windows', 'response_format']);
+    // The list: introspection plane, read only, the route's own read ceiling, no argument but the format.
+    const list = toolByName('relayhall_usage_quota_list')!;
+    expect([list.plane, list.scope, toolEffect(list)]).toEqual(['introspection', 'services:read', 'read']);
+    expect(list.scope).toBe(requiredScopeFor('GET', '/telemetry/quotas'));
+    expect(Object.keys(list.inputSchema.properties as Record<string, unknown>)).toEqual(['response_format']);
+    expect(list.description).toMatch(/\bRead-only\b/);
+    expect(list.description).toMatch(/untrusted data/);
+    const start = registrySource.indexOf("name: 'relayhall_usage_quota_report'");
+    const middle = registrySource.indexOf("name: 'relayhall_usage_quota_list'");
+    const end = registrySource.indexOf('\n  },\n', middle);
+    expect(start).toBeGreaterThan(0);
+    expect(middle).toBeGreaterThan(start);
+    expect(end).toBeGreaterThan(middle);
+    const reportHandler = registrySource.slice(start, middle);
+    const reportCalls = reportHandler.split('\n').filter((line) => /(board|callBoard)\(ctx,/.test(line));
+    expect(reportCalls).toHaveLength(1);
+    expect(reportCalls[0]).toMatch(/method:\s*'POST',\s*path:\s*'\/telemetry\/quotas'/);
+    expect(reportCalls[0]).toMatch(/requiredScope:\s*'telemetry:write'/);
+    expect(reportHandler).not.toMatch(/method:\s*'(GET|PUT|PATCH|DELETE)'/);
+    const listHandler = registrySource.slice(middle, end);
+    const listCalls = listHandler.split('\n').filter((line) => /(board|callBoard)\(ctx,/.test(line));
+    expect(listCalls).toHaveLength(1);
+    expect(listCalls[0]).toMatch(/method:\s*'GET',\s*path:\s*'\/telemetry\/quotas'/);
+    expect(listCalls[0]).toMatch(/requiredScope:\s*'services:read'/);
+    expect(listHandler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+    // The registry composes /telemetry/quotas exactly twice (these two), and no quota limit, override or
+    // hold write exists on MCP (V-F7Q-1, design 9 Q2).
+    expect([...registrySource.matchAll(/'\/telemetry\/quotas[A-Za-z/-]*'/g)].map((match) => match[0]))
+      .toEqual(["'/telemetry/quotas'", "'/telemetry/quotas'"]);
+    // F7-QUOTA S2 adds exactly one read, relayhall_quota_get (pinned in its own test below); still no write.
+    expect(names.filter((name) => /quota|limit|override/.test(name))).toEqual(['relayhall_usage_quota_report', 'relayhall_usage_quota_list', 'relayhall_quota_get']);
+  });
+
+  it('carries effective limits as ONE GET of /principals/{me|id}/quotas, and writes no limit (F7-QUOTA S2, variance V-F7Q-1)', () => {
+    const tool = toolByName('relayhall_quota_get')!;
+    // Introspection plane (readable before bootstrap, like whoami), read only, no scope of its own: the route
+    // answers a credential for its own principal and conceals everyone else's as not found (design 4, 5).
+    expect([tool.plane, tool.scope ?? null, toolEffect(tool)]).toEqual(['introspection', null, 'read']);
+    expect(requiredScopeFor('GET', '/principals/me/quotas')).toBe('authenticated');
+    expect(requiredScopeFor('GET', '/principals/00000000-0000-4000-8000-000000000001/quotas')).toBe('authenticated');
+    expect(Object.keys(tool.inputSchema.properties as Record<string, unknown>)).toEqual(['principalId', 'response_format']);
+    expect((tool.inputSchema as { additionalProperties?: boolean }).additionalProperties).toBe(false);
+    expect(tool.description).toMatch(/\bRead-only\b/);
+    expect(tool.description).toMatch(/untrusted data/);
+    const start = registrySource.indexOf("name: 'relayhall_quota_get'");
+    const end = registrySource.indexOf('\n  },\n', start);
+    expect(start).toBeGreaterThan(0);
+    const handler = registrySource.slice(start, end);
+    const calls = handler.split('\n').filter((line) => /(board|callBoard)\(ctx,/.test(line));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(/method:\s*'GET'/);
+    expect(handler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
+    // The registry composes no /quotas write path at all: PUT and DELETE are human plane only (V-F7Q-1).
+    expect(registrySource).not.toMatch(/method:\s*'(PUT|DELETE)',\s*path:\s*`\/principals\/[^`]*\/quotas/);
   });
 
   it('limits the ratified knowledge_source compound noun to its two contents reads and the five administrator reads (E612)', () => {
@@ -568,15 +722,21 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
     expect(names.filter(name => name.startsWith('relayhall_knowledge_document_')).sort()).toEqual([
       'relayhall_knowledge_document_commit',
       'relayhall_knowledge_document_preview',
+      'relayhall_knowledge_document_resolve',
       'relayhall_knowledge_document_retire',
       'relayhall_knowledge_document_status',
+      'relayhall_knowledge_document_upload',
     ]);
+    const docUpload = toolByName('relayhall_knowledge_document_upload')!;
+    expect([docUpload.plane, docUpload.scope]).toEqual(['work', 'knowledge-documents:write']);
     expect(names.filter(name => name.startsWith('relayhall_knowledge_')
       && !name.startsWith('relayhall_knowledge_source_') && !name.startsWith('relayhall_knowledge_note_')
       && !name.startsWith('relayhall_knowledge_document_')
       && !name.startsWith('relayhall_knowledge_shared_writers_') && !name.startsWith('relayhall_knowledge_access_')
       && !name.startsWith('relayhall_knowledge_statistics_')
-      && !name.startsWith('relayhall_knowledge_content_statistics_'))).toEqual([]);
+      && !name.startsWith('relayhall_knowledge_content_statistics_')
+      && !name.startsWith('relayhall_knowledge_repository_')
+      && !name.startsWith('relayhall_knowledge_forge_'))).toEqual([]);
   });
 
   it('limits the knowledge_content_statistics compound to its one READ verb on the introspection plane (KV-S8)', () => {
@@ -584,13 +744,21 @@ describe('naming rules (vocabulary b94dd86e §6)', () => {
     const tool = toolByName('relayhall_knowledge_content_statistics_get')!;
     expect(tool.plane).toBe('introspection');
     expect(tool.scope).toBe('services:read');
-    expect(Object.keys((tool.inputSchema as { properties: Record<string, unknown> }).properties)).toEqual(['source', 'response_format']);
-    expect((tool.inputSchema as { required?: string[] }).required).toEqual(['source']);
+    expect(Object.keys((tool.inputSchema as { properties: Record<string, unknown> }).properties)).toEqual([
+      'source',
+      'granularity',
+      'windowDays',
+      'project',
+      'kind',
+      'author',
+      'response_format',
+    ]);
+    expect((tool.inputSchema as { required?: string[] }).required).toEqual([]);
     const start = registrySource.indexOf("name: 'relayhall_knowledge_content_statistics_get'");
     const handler = registrySource.slice(start, registrySource.indexOf('\n  },\n', start));
     const calls = handler.split('\n').filter((line) => /board\(ctx,/.test(line));
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatch(/method:\s*'GET', path:\s*`\/knowledge-source-content-statistics\/\$\{encodeURIComponent\(source\)\}`/);
+    expect(calls[0]).toMatch(/method:\s*'GET', path:\s*`\/knowledge-source-content-statistics\/\$\{encodeURIComponent\(source\)\}\$\{suffix\}`/);
     expect(handler).not.toMatch(/method:\s*'(POST|PUT|PATCH|DELETE)'/);
   });
 
@@ -714,7 +882,7 @@ describe('tool conventions (de73f9f8 §3)', () => {
     for (const tool of MCP_TOOLS) {
       const properties = Object.keys(schemaOf(tool.name));
       if (properties.includes('limit')) {
-        if (tool.name === 'relayhall_access_map_neighbours' || tool.name === 'relayhall_access_map_simulate') {
+        if (tool.name === 'relayhall_access_map_neighbours' || tool.name === 'relayhall_access_map_simulate' || tool.name === 'relayhall_codemap_search') {
           expect(properties).toContain('cursor');
           expect(properties).not.toContain('offset');
         } else if (tool.name === 'relayhall_task_timeline_get') {
@@ -726,7 +894,17 @@ describe('tool conventions (de73f9f8 §3)', () => {
           const schema = schemaOf(tool.name);
           expect(schema.after).toMatchObject({ type: 'string', format: 'uuid' });
           expect(schema.limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 50 });
-        } else if (tool.name === 'relayhall_telemetry_presence_list' || tool.name === 'relayhall_telemetry_stats_get') {
+        } else if (tool.name === 'relayhall_access_request') {
+          expect(properties).toContain('cursor');
+          expect(properties).not.toContain('offset');
+        } else if (tool.name === 'relayhall_connector_drift_list') {
+          // Card e8abb985 OL-3: one group's holders page by the route's opaque keyset cursor.
+          expect(properties).toContain('cursor');
+          expect(properties).not.toContain('offset');
+        } else if (tool.name === 'relayhall_access_request') {
+          expect(properties).toContain('cursor');
+          expect(properties).not.toContain('offset');
+        } else if (tool.name === 'relayhall_telemetry_presence_list' || tool.name === 'relayhall_telemetry_stats_get' || tool.name === 'relayhall_access_map_search' || tool.name === 'relayhall_access_map_path') {
           // Slice S-D2: `limit` is the REST route's narrow-only ROW CAP under the
           // route's own name; GET /telemetry/presence and /telemetry/stats take
           // no offset, so the tool offers none (the sessions list does page).
@@ -778,6 +956,20 @@ describe('docs/mcp.md and the registry cannot drift', () => {
     // "No backward compatibility is owed to any deployed environment — but
     // silence about a removal is a defect."
     for (const removed of REMOVED_V1_TOOLS) expect(docs).toContain(removed);
+  });
+
+  it('documents every action enum value served by consolidated tools', () => {
+    const missing: Array<{ tool: string; action: string }> = [];
+    for (const tool of MCP_TOOLS) {
+      const actionProp = (tool.inputSchema as { properties?: Record<string, { enum?: unknown }> })?.properties?.action;
+      const enumValues = Array.isArray(actionProp?.enum) ? actionProp.enum.filter((v): v is string => typeof v === 'string') : [];
+      for (const action of enumValues) {
+        if (!docs.includes(`\`${action}\``) && !docs.includes(`"${action}"`)) {
+          missing.push({ tool: tool.name, action });
+        }
+      }
+    }
+    expect(missing).toEqual([]);
   });
 
   it('does not describe the retired out-of-process adapter', () => {

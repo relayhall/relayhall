@@ -1,7 +1,8 @@
 import { RequestStatus } from '../components/RequestStatus';
 import React, { useCallback, useEffect } from 'react';
-import { Navigate, useLocation, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { Inbox, Loader2 } from 'lucide-react';
+import { PageHeader } from '../components/ui/PageHeader';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
 import { ApprovalsHub, HUB_PARAMS } from '../components/approvals/ApprovalsHub';
 import { MyRequests } from '../components/approvals/MyRequests';
@@ -11,10 +12,11 @@ import { TIMELINE_PARAMS } from '../components/notifications/timeline';
 import { useRelayHallConfig } from '../contexts/RelayHallConfigContext';
 import { useMyPrincipal } from '../hooks/usePrincipals';
 import { SessionsPage, SESSION_LINK_PARAMS } from './SessionsPage';
+import { SESSIONS_WHOSE_PARAM } from '../utils/telemetryProjection';
 import './NotificationsPage.css';
 
-/** The Action Center's own path (owner ruling E453). `/notifications` and `/sessions` are aliases of it. */
-export const ACTION_CENTER_PATH = '/action-center';
+// The Action Center's path and its aliases live in ./actionCenterAlias (E1191), re-exported here.
+export { ACTION_CENTER_PATH, ActionCenterAlias, actionCenterAliasTarget } from './actionCenterAlias';
 
 export type NotificationsTab = 'notifications' | 'timeline' | 'approvals' | 'requests' | 'sessions';
 
@@ -33,29 +35,6 @@ export function notificationsTitle(tab: NotificationsTab, displayName: string): 
   const view = TAB_OPTIONS.find((option) => option.value === tab)?.label;
   return tab === 'notifications' || !view ? `Action Center · ${displayName}` : `${view} · Action Center · ${displayName}`;
 }
-
-/**
- * The paths that moved INTO the Action Center (owner ruling E453), and where
- * each lands: `/notifications` is the page under its old name, `/sessions` is
- * its Agent sessions tab. The query and the fragment are carried across, so a
- * bookmarked `?tab=approvals&approval=<id>` or a native-review session link
- * (`/sessions?sessionRef=…`) still opens what it named.
- */
-export function actionCenterAliasTarget(from: 'notifications' | 'sessions', location: { search?: string; hash?: string }): string {
-  const search = location.search ?? '';
-  const hash = location.hash ?? '';
-  if (from === 'notifications') return `${ACTION_CENTER_PATH}${search}${hash}`;
-  const carried = new URLSearchParams(search);
-  const params = new URLSearchParams({ tab: 'sessions' });
-  for (const [name, value] of carried) if (name !== 'tab') params.append(name, value);
-  return `${ACTION_CENTER_PATH}?${params.toString()}${hash}`;
-}
-
-/** An alias replaces itself in history with its Action Center target. It carries no authority. */
-export const ActionCenterAlias: React.FC<{ from: 'notifications' | 'sessions' }> = ({ from }) => {
-  const location = useLocation();
-  return <Navigate replace to={actionCenterAliasTarget(from, location)} />;
-};
 
 /**
  * The retired history's own URL filters. Nothing reads them any more, so a
@@ -94,8 +73,8 @@ const TAB_IDS = { tabId: notificationsTabId, panelId: notificationsPanelId };
  *    filter bar folded to its active filters (owner E453) — all in the URL.
  *  - Approvals (owner E84): the approvals hub itself, `ApprovalsHub`, with its
  *    grouped list, drawers, step-up and URL state.
- *  - My requests (change-request design section 9.4): the change requests this
- *    Account and its identities filed.
+ *  - My requests (My requests design v0.2): every request this Account, its
+ *    Connectors and their Agents filed (`GET /approvals?view=mine`).
  *  - Agent sessions (owner E453): the reported agent sessions, moved here from
  *    the left menu, with their own deep link to one session.
  *
@@ -117,6 +96,8 @@ export const NotificationsPage: React.FC = () => {
       if (next !== 'timeline') for (const name of TIMELINE_PARAMS) params.delete(name);
       if (next !== 'approvals' && from === 'approvals') for (const name of HUB_PARAMS) params.delete(name);
       if (next !== 'sessions') for (const name of SESSION_LINK_PARAMS) params.delete(name);
+      // Card 89796bca: the Sessions tab's "All I can see" choice is its own, not a deep link.
+      if (next !== 'sessions') params.delete(SESSIONS_WHOSE_PARAM);
       for (const name of RETIRED_HISTORY_PARAMS) params.delete(name);
       if (next === 'notifications') params.delete('tab');
       else params.set('tab', next);
@@ -144,18 +125,20 @@ export const NotificationsPage: React.FC = () => {
 
   return (
     <div className="notifications-page">
-      <header className="notifications-page-header">
-        <Inbox size={24} aria-hidden="true" />
-        <h1>Action Center</h1>
-      </header>
-
-      <SegmentedControl<NotificationsTab>
-        ariaLabel="Action Center view"
-        className="notifications-page-tabs"
-        options={TAB_OPTIONS}
-        value={tab}
-        onChange={selectTab}
-        tabs={TAB_IDS}
+      <PageHeader
+        icon={<Inbox size={24} aria-hidden="true" />}
+        title="Action Center"
+        className="notifications-page-header"
+        below={
+          <SegmentedControl<NotificationsTab>
+            ariaLabel="Action Center view"
+            className="notifications-page-tabs"
+            options={TAB_OPTIONS}
+            value={tab}
+            onChange={selectTab}
+            tabs={TAB_IDS}
+          />
+        }
       />
 
       <div

@@ -32,6 +32,7 @@ Scheduler and a temporary home folder (connector_testkit). What these pin:
  - the harness scope set equals the dashboard's HARNESS_CONNECTOR_SCOPES, and
    the ratified sixteen written out (E462 section 3.1 plus E475 (1) and E480).
 """
+import io
 import json
 import os
 import re
@@ -1126,3 +1127,88 @@ def test_the_harness_set_is_the_ratified_set_written_out():
     assert "blueprints:read" not in connector.HARNESS_SCOPES
     assert "root" not in connector.HARNESS_SCOPES and "services:write" not in connector.HARNESS_SCOPES
     assert [s for s in connector.HARNESS_SCOPES if s.endswith(":admin")] == []
+
+
+def test_install_pair_stdin_exchanges_code_stores_custody_and_never_leaks_code_or_token(tmp_path):
+    code = "RH-AB12-CD34-EF56"
+    seen_payloads = []
+    with StubBoard() as board:
+        def routes(method, path, headers, body):
+            if method == "POST" and path == "/api/connectors/pairing/exchange":
+                payload = json.loads(body.decode("utf-8"))
+                seen_payloads.append(payload)
+                if payload.get("code") == code:
+                    return (200, {"status": "issued", "token": TOKEN, "connectorHandle": HANDLE})
+                return (403, {"code": "PAIRING_REFUSED", "message": "Invalid pairing code"})
+            return None
+
+        board.routes = routes
+        rt = make_runtime(tmp_path, token_reader=None)
+        rt.stdin = io.StringIO(code + "\n")
+        assert install(rt, board, "claude-code", "--pair-stdin") == 0, output(rt)
+
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0]["code"] == code
+    assert seen_payloads[0]["deviceOs"] == rt.platform
+    out = output(rt)
+    assert code not in out and TOKEN not in out
+    for path in all_files(tmp_path):
+        data = path.read_bytes()
+        assert code.encode() not in data
+        assert TOKEN.encode() not in data
+
+
+def test_install_pair_stdin_handles_device_confirmation_phrase_and_polling(tmp_path):
+    code = "RH-9988-7766-5544"
+    claim_secret = "claim-secret-xyz-only-once"
+    phrase = "amber falcon river"
+    attempt = {"count": 0}
+    with StubBoard() as board:
+        def routes(method, path, headers, body):
+            if method == "POST" and path == "/api/connectors/pairing/exchange":
+                payload = json.loads(body.decode("utf-8"))
+                attempt["count"] += 1
+                if attempt["count"] == 1:
+                    return (202, {
+                        "status": "confirmation_required",
+                        "phrase": phrase,
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                        "claimSecret": claim_secret,
+                    })
+                assert payload.get("claimSecret") == claim_secret
+                if attempt["count"] == 2:
+                    return (202, {"status": "confirmation_required", "phrase": phrase, "expiresAt": "2099-01-01T00:00:00Z"})
+                return (200, {"status": "issued", "token": TOKEN, "connectorHandle": HANDLE})
+            return None
+
+        board.routes = routes
+        rt = make_runtime(tmp_path, token_reader=None)
+        rt.pairing_poll_seconds = 0.01
+        rt.stdin = io.StringIO(code + "\n")
+        assert install(rt, board, "codex", "--pair-stdin") == 0, output(rt)
+
+    out = output(rt)
+    assert phrase in out
+    assert code not in out and claim_secret not in out and TOKEN not in out
+    assert attempt["count"] == 3
+
+
+def test_install_pair_stdin_refusal_changes_nothing_and_rejects_mutual_exclusion(tmp_path):
+    with StubBoard() as board:
+        def routes(method, path, headers, body):
+            if method == "POST" and path == "/api/connectors/pairing/exchange":
+                return (403, {"code": "PAIRING_REFUSED", "message": "Pairing refused"})
+            return None
+
+        board.routes = routes
+        rt = make_runtime(tmp_path, token_reader=None)
+        rt.stdin = io.StringIO("RH-BAD0-BAD0-BAD0\n")
+        assert install(rt, board, "claude-code", "--pair-stdin") == 1
+        assert "Pairing refused" in output(rt)
+        assert not (Path(rt.state_root) / HANDLE).exists()
+
+        # Mutually exclusive with --token-stdin
+        rt2 = make_runtime(tmp_path, token_reader=None)
+        rt2.stdin = io.StringIO("RH-AB12-CD34-EF56\n")
+        with pytest.raises(SystemExit):
+            install(rt2, board, "claude-code", "--pair-stdin", "--token-stdin")

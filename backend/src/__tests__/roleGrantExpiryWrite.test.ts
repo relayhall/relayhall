@@ -115,6 +115,8 @@ describe('roleGrantExpiresAt: the deadline conventions, renamed for the field', 
 function armPool(): void {
   (pool.query as jest.Mock).mockImplementation(async (text: string) => {
     const sql = text.replace(/\s+/g, ' ').trim();
+    // ad038133 B5 (design C4): the owner's switch row, default OFF.
+    if (sql.includes('FROM execution_choices_settings')) return { rows: [{ execution_choices_enforced: false }] };
     if (sql.startsWith('SELECT * FROM services WHERE')) {
       return { rows: [{
         id: SERVICE_ID, slug: 'my-runner', name: 'My Runner', description: '', kind: 'connector', runtime_mode: 'direct',

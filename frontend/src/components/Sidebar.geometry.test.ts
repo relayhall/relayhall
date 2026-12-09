@@ -134,6 +134,16 @@ describe('the circular mask never reaches a plugin widget', () => {
     expect(block('.sidebar.sidebar-compact .sidebar-preferences-link')).toContain('padding-left: 10px');
   });
 
+  it('keeps the footer RelayHall About link keyboard-focusable, 44px minimum, and visible on the 96px compact rail (E1275)', () => {
+    const link = block('.sidebar-product-link');
+    expect(px(link, 'min-width')).toBeGreaterThanOrEqual(44);
+    expect(px(link, 'min-height')).toBeGreaterThanOrEqual(44);
+    const focus = block('.sidebar-product-link:focus-visible');
+    expect(focus).toContain('outline: 2px solid var(--focus-ring-color)');
+    expect(focus).toContain('outline-offset: 2px');
+    expect(css).not.toMatch(/\.sidebar-compact[^{]*\.sidebar-product-(?:line|link)[^{]*\{[^}]*display:\s*none/);
+  });
+
   it('leaves no bare, unpressable label on the 96px rail', () => {
     // Review N1. The rail withholds every text label; the widget name was the
     // one that stayed, while the shared chevron rule had already removed its
@@ -439,5 +449,24 @@ describe('the Orb has a dark stage in every Theme (E803 item 3)', () => {
     const stage = resolveIn(theme, '--orb-stage');
     const light = resolveIn(theme, '--white');
     expect(contrast(stage, light), `${theme} --orb-stage ${stage}`).toBeGreaterThanOrEqual(7);
+  });
+});
+
+describe('sticky account header leaves no transparent top gap (E1520)', () => {
+  it('moves the top inset inside the opaque sticky account row instead of sidebar top padding', () => {
+    const rail = block('.sidebar');
+    const compact = block('.sidebar.sidebar-compact');
+    const account = block('.sidebar-account');
+    expect(rail).toContain('padding: 0 var(--space-4) var(--space-6)');
+    expect(compact).toContain('padding: 0 var(--space-2) var(--space-5)');
+    const drawerStart = css.indexOf('@media (max-width: 1279px)');
+    expect(drawerStart).toBeGreaterThan(-1);
+    const drawer = css.slice(drawerStart);
+    expect(drawer).toContain('padding: 0 var(--space-4) var(--space-6);');
+    expect(account).toContain('position: sticky');
+    expect(account).toContain('top: 0');
+    expect(account).toContain('background: var(--bg-app)');
+    expect(account).toContain('padding: var(--space-4) 0 var(--space-2)');
+    expect(block('.sidebar-avatar-section:first-child')).toContain('padding-top: var(--space-4)');
   });
 });

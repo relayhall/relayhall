@@ -210,6 +210,7 @@ const APPROVED_CLASSES = new Set([
   // re-spelled at each route because a second copy of 'Project not found'
   // could drift from the one the concealment rule depends on.
   'ProjectTargetNotFoundFault',
+  'ParentTargetNotFoundFault',
   // RH-LENSES-b (card 4287af8a). The home-group refusals are CONTRACT
   // ANSWERS: a person choosing a home group has to learn that the Group is
   // not featured, or that they are not a member of it - `GROUP_NOT_FEATURED`
@@ -237,6 +238,20 @@ const APPROVED_CLASSES = new Set([
   // Wave 10 F8 (E944): gateway border, platform identity link, and Main
   // appointment refusals carry developer-authored status/code/messages only.
   'GatewayError', 'IdentityLinkError', 'MainAppointmentError',
+  // F9 Tool Registry Slice 1 (E1053): ToolRegistryError refusals carry fixed status/code/messages only.
+  'ToolRegistryError',
+  // TRM delta SD-A1: fixed 409 TASK_SHEPHERDED refusal from ShepherdAcknowledgeService (author-controlled strings + taskId/shepherdPrincipalId/handle/kind/act).
+  'ShepherdAcknowledgeError',
+  // CC-2 / CC-4 Consent acts: developer-authored fingerprint, stale-view & active-claim lock refusals.
+  'ContentChangedSinceViewError', 'ConsentFingerprintsRequiredError', 'TaskContentUnconfirmedError', 'TaskTextLockedWhileClaimedError',
+  // ATT-B5 (E1259): deployment digestion settings validation refusals carry
+  // developer-authored status, code, field name, and message literals in
+  // services/KnowledgeDigestionSettingsService; never secrets or raw exceptions.
+  'KnowledgeDigestionError',
+  // RH-BP.CAPTURE (9cb9e384): BlueprintError carries developer-authored codes,
+  // status, field names, and fixed sentences across Blueprint routes and services;
+  // never raw caught driver errors or secrets.
+  'BlueprintError',
 ]);
 
 /** Calls whose return value is safe even though a caught value went in:
@@ -263,7 +278,7 @@ const APPROVED_RESPONSE_HELPERS = new Set([
   'sendLifecyclePolicyError', 'sendContractError', 'sendPhaseBindingRefusal',
   'sendStringTooLongError', 'sendSkillError', 'sendError', 'next',
   'respondFailure', 'sendGrantError', 'sendGroupError', 'sendAccessProfileError', 'sendCredentialLifecycleError', 'sendPhaseError', 'sendCharterError',
-  'sendServiceError', 'sendTaskElementError',
+  'sendServiceError', 'sendTaskElementError', 'sendToolError',
   // Card f3322b25 (E767): the Task Report link door's senders. Each forwards
   // only an instanceof-guarded TaskElementError or TaskReportLinkRouteRequiredError
   // (developer-authored code and message) or a constant busy envelope for the
@@ -276,6 +291,17 @@ const APPROVED_RESPONSE_HELPERS = new Set([
   // returns false for anything else, which then rides logCaughtFailure and
   // the generic 500 envelope.
   'sendHandoffError',
+  // LC-L3 (E1324 §3.2): forwards only instanceof-guarded ConnectorPairingError,
+  // StepUpError, or CredentialPolicyError with developer-authored messages;
+  // returns false otherwise so unknown faults ride logCaughtFailure + sendApiError 500.
+  'sendPairingError',
+  // Card 529a9c61 (Stats & Analytics v2): routes/telemetry.ts's projection
+  // failure sender, the former serveProjection catch body moved unchanged so
+  // the aggregate reads share it. It forwards only instanceof-guarded telemetry
+  // errors as fixed codes and sentences; anything else rides logCaughtFailure
+  // and the generic 500 envelope with its opaque errorId.
+  'sendProjectionFailure',
+  'handleStatsRouteError',
   // Exact PZ001-only helpers send fixed 409 envelopes; neither copies caught text.
   'sendFlatReviewContention', 'sendReviewEvidenceBusy',
   // RH-LENSES-a (card 74e02a05): forwards ONLY typed DirectoryCarriageError
@@ -296,6 +322,13 @@ const APPROVED_RESPONSE_HELPERS = new Set([
   // anything else, which then rides the route's existing contract and 500
   // handling.
   'sendGroupTransferRefusal',
+  // Card be301477 (E1190 S3): the Verifier role profile Connector refusal
+  // (services/VerifierProfileConnector.ts). It forwards ONLY a typed
+  // VerifierProfileConnectorMismatchError (instanceof-guarded) whose status,
+  // code and message are fixed constants and whose field is a fixed
+  // five-value vocabulary, and returns false for anything else, which then
+  // rides the route's existing contract and 500 handling.
+  'sendVerifierProfileMismatch',
   // Cards 9c3a1aa4 / 7d38a6e0: the shared Task write-field refusal, shaped
   // exactly like sendPhaseBindingRefusal beside it. It forwards ONLY a
   // typed TaskFieldError (instanceof-guarded) whose code, field and message
@@ -326,6 +359,11 @@ const APPROVED_RESPONSE_HELPERS = new Set([
   // returns null for anything else, which then rides logCaughtFailure and the
   // generic 500 envelope.
   'sendRegistrationError',
+  // ATT-B5 (E1259): routes/knowledgeDigestion.ts route-local sender. Forwards
+  // only typed KnowledgeDigestionError, StepUpError, DescriptorError, or
+  // ServiceRegistryError (instanceof-guarded) and returns false otherwise so
+  // unexpected errors ride logCaughtFailure + generic 500 envelope.
+  'sendDigestionError',
   // Card bedf50cc: the plugin host and administration routes' sender. It
   // forwards only a typed PluginNotFoundError (the fixed 404 body),
   // PluginRevisionError, PluginSettingsError or StepUpError (instanceof-
@@ -339,6 +377,13 @@ const APPROVED_RESPONSE_HELPERS = new Set([
   // false for anything else, which then rides logCaughtFailure and the generic
   // 503 envelope with its errorId.
   'sendConnectorHoldError',
+  // F7-QUOTA S2 (card 5908f92c): the /principals/:id/quotas routes' sender. It
+  // forwards only a typed QuotaOverrideError or StepUpError (instanceof-guarded)
+  // with developer-authored code, message and detail (quota keys, bounds and
+  // limits the service computed; for UNKNOWN_FIELD the offending key's name,
+  // as the other validation senders do) plus the typed SU-14 challenge; anything else rides logCaughtFailure and a 503 envelope with its
+  // errorId.
+  'sendQuotaError',
   // AZ-A9 clause 9 (card 785e1eed P1-B): the /delegation/access-requests
   // sender, the same shape as sendMintError beside it. It forwards only the
   // typed ApprovalError / AgentMintError / AccessProfileError refusals
@@ -379,6 +424,16 @@ const APPROVED_RESPONSE_HELPERS = new Set([
   // Wave 10 F8: route-local senders forwarding only instanceof-guarded
   // GatewayError / IdentityLinkError / StepUpError and returning boolean.
   'sendGatewayError', 'sendIdentityLinkError',
+  // TRM delta SD-A1: forwards ONLY instanceof-guarded ShepherdAcknowledgeError
+  // with fixed 409 TASK_SHEPHERDED contract envelope, returning false otherwise
+  // so the route's existing error handler and generic 500 run.
+  'sendShepherdAcknowledgeError',
+  // CC-2 Consent acts (card 82ac79c4): forwards only instanceof-guarded
+  // ContentChangedSinceViewError / ConsentFingerprintsRequiredError and returns boolean.
+  'sendContentConsentFault',
+  // Runner identity S2 (cards 94da35d1 / 7ad3f3f0): forwards ONLY instanceof-guarded
+  // InvokerAssertionError with developer-authored status/code/message and returns boolean.
+  'sendInvokerAssertionError',
 ]);
 
 function calleeName(node: ts.CallExpression): string | null {
@@ -862,7 +917,7 @@ describe('literal gates (belt to the AST scan)', () => {
     // root-plane self-configuration diagnostic column (the operator reading
     // their own webhook's delivery error about their own URL) — the one
     // deliberate retention (not a response sink; the AST gate confirms).
-    const ALLOWED = new Set([join('services', 'WebhookService.ts')]);
+    // F8 v1.1 moved WebhookService delivery into shared outboundHttp.ts, eliminating the last retention.
     const patterns = [
       /(\w+) instanceof Error \? \1\.message : '[^']/,
       /(\w+) instanceof Error \? \1\.message : "[^"]/,
@@ -873,8 +928,7 @@ describe('literal gates (belt to the AST scan)', () => {
       const source = readFileSync(file, 'utf8');
       if (patterns.some((pattern) => pattern.test(source))) hits.push(relative(SRC, file));
     }
-    expect(hits.filter((hit) => !ALLOWED.has(hit))).toEqual([]);
-    expect(hits.length).toBeGreaterThanOrEqual(1); // the allowlist is real, not vacuous
+    expect(hits).toEqual([]);
   });
 
   test('message-substring dispatch is extinct in routes', () => {

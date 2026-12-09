@@ -92,7 +92,7 @@ WARRANT = 'a Group is never a warrant holder: the unchanged holder rule refuses 
 COLUMN = {c: f'tasks.{c} refuses a Group principal; a person is admitted'
           for c in ('owner_principal_id', 'shepherd_principal_id', 'verifier_principal_id', 'creator_principal_id')}
 AUTHOR = 'reports.author_principal_id refuses a Group principal; a person is admitted'
-ORDER = 'the tasks backstop fires after trg_tasks_shepherd_fallback (BEFORE triggers fire in name order)'
+ORDER = 'the tasks backstop fires after trg_tasks_role_invariants (BEFORE triggers fire in name order)'
 NO_WRITE = 'the Group backstop functions write nothing: they read NEW and raise or return it'
 ROLES = 'PATCH /tasks/:id/roles refuses a Group Shepherd or Verifier by name; a person is assigned'
 ROUTE_NAMES = ['PUT /principals/:id/home-group', 'PATCH /principals/:id', 'POST /principals/:id/role',
@@ -179,7 +179,7 @@ CONTROLS = [
     ('T12', 'reports.author_principal_id loses its backstop', MIGRATION,
      "CREATE TRIGGER trg_reports_unassignable_group_principal\n  BEFORE INSERT OR UPDATE OF author_principal_id ON reports\n  FOR EACH ROW EXECUTE FUNCTION refuse_group_principal_actor('author_principal_id');\n",
      '', {AUTHOR}, None),
-    ('T13', 'the tasks backstop is named to fire BEFORE the shepherd fallback', MIGRATION,
+    ('T13', 'the tasks backstop is named to fire BEFORE the task role invariants trigger', MIGRATION,
      "DROP TRIGGER IF EXISTS trg_tasks_unassignable_group_principal ON tasks;\nCREATE TRIGGER trg_tasks_unassignable_group_principal\n",
      "DROP TRIGGER IF EXISTS trg_tasks_unassignable_group_principal ON tasks;\nDROP TRIGGER IF EXISTS trg_tasks_a_unassignable_group_principal ON tasks;\nCREATE TRIGGER trg_tasks_a_unassignable_group_principal\n",
      {ORDER}, 'DROP TRIGGER IF EXISTS trg_tasks_a_unassignable_group_principal ON tasks'),
@@ -284,7 +284,7 @@ CONTROLS = [
 ] + [
     # ── drill 7: deletion ──
     ('D1', 'GROUP_OWNS_OBJECTS is withdrawn: a Group that owns objects deletes and orphans them', GROUPS,
-     "      if (owned.projects + owned.tasks + owned.reports + owned.skills > 0) {", "      if (owned.projects + owned.tasks + owned.reports + owned.skills < 0) {",
+     "      if (owned.projects + owned.tasks + owned.reports + owned.skills + owned.tools > 0) {", "      if (owned.projects + owned.tasks + owned.reports + owned.skills + owned.tools < 0) {",
      {OWNS}, None),
     ('D2', 'delete no longer terminates the Group principal', GROUPS,
      "        `UPDATE principals SET status = 'terminated', terminated_at = NOW(), updated_at = NOW()\n          WHERE id = $1 AND kind = 'group' RETURNING id`,",

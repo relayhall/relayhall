@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { authenticatedFetch } from '../../utils/auth';
 import { useMyPrincipal } from '../../hooks/usePrincipals';
-import { DefaultVerifierField, canSetDefaultVerifier } from './DefaultVerifierField';
+import { canSetDefaultVerifier } from './DefaultVerifierField';
+import { DefaultRolesSection } from './DefaultRolesSection';
 import { RequestChangeDrawerButton } from '../approvals/RequestChangeDrawer';
 import type { Phase, PhaseStatus } from '../../pages/PhasesPage';
 
@@ -30,6 +31,8 @@ interface PhaseFormProps {
   projectName: string;
   /** The Project's owner, for the default-Verifier display hint only (card 41e24358). */
   projectOwnerPrincipalId: string | null;
+  projectDefaultShepherdPrincipalId?: string | null;
+  projectDefaultVerifierPrincipalId?: string | null;
   /** The Phase being edited; null opens the form for a new Phase. */
   editing: Phase | null;
   /** The position a new Phase starts at. */
@@ -50,7 +53,7 @@ interface PhaseFormProps {
  * server decides every write.
  */
 export function PhaseForm({
-  projectId, projectName, projectOwnerPrincipalId, editing, nextPosition = 0,
+  projectId, projectName, projectOwnerPrincipalId, projectDefaultShepherdPrincipalId, projectDefaultVerifierPrincipalId, editing, nextPosition = 0,
   onSaved, onCancel, onPhaseChanged, onMessage,
 }: PhaseFormProps) {
   const { me, scopes } = useMyPrincipal();
@@ -159,16 +162,25 @@ export function PhaseForm({
         </div>
       </div>
       {editing && (
-        <DefaultVerifierField
+        <DefaultRolesSection
           target="phases"
           objectId={editing.id}
           projectId={projectId}
           revision={editing.revision}
-          value={editing.defaultVerifierPrincipalId}
+          projectName={projectName}
+          shepherdPrincipalId={editing.defaultShepherdPrincipalId}
+          verifierPrincipalId={editing.defaultVerifierPrincipalId}
+          inheritedShepherdPrincipalId={projectDefaultShepherdPrincipalId}
+          inheritedVerifierPrincipalId={projectDefaultVerifierPrincipalId}
           canEdit={editing.status !== 'archived' && canSetDefaultVerifier(me, scopes, projectOwnerPrincipalId)}
-          emptyLabel={`Inherit from Project (${projectName || 'its default'})`}
-          onSaved={saved => {
+          onShepherdSaved={saved => {
+            onPhaseChanged?.({ ...editing, revision: saved.revision, defaultShepherdPrincipalId: saved.defaultShepherdPrincipalId });
+          }}
+          onVerifierSaved={saved => {
             onPhaseChanged?.({ ...editing, revision: saved.revision, defaultVerifierPrincipalId: saved.defaultVerifierPrincipalId });
+          }}
+          onProfileSaved={saved => {
+            onPhaseChanged?.({ ...editing, revision: saved.revision });
           }}
           onConflict={() => setSaveError('The phase changed since it was loaded; reload and retry')}
           onMessage={message => onMessage?.(message)}

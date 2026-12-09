@@ -14,8 +14,9 @@ assert copy.parent==out and copy.name.startswith('blueprint-gate-copy-')
 inst='backend/src/services/BlueprintInstantiationService.ts';plan='backend/src/services/BlueprintPlanService.ts';registry='backend/src/services/BlueprintRegistryService.ts';task='backend/src/services/TaskManagerDB.ts'
 controls=[
 ('D6-privileged-reference','backend/src/services/BlueprintResolutionService.ts','WHERE ${predicate} AND ${condition.sql} ORDER BY','WHERE ${predicate} AND (${condition.sql} OR TRUE) ORDER BY','D6 invisible Skill'),
-('D7-created-armed',inst,'phaseId: task.phaseId ?? created.phases[task.phaseKey] ?? null, autoStart: false,','phaseId: task.phaseId ?? created.phases[task.phaseKey] ?? null, autoStart: true,','D7a-b D24a'),
-('D7-duplicate-shared-arm',inst,'for (const task of plan.tasks) {\n        const createdTask','for (const task of [...plan.tasks, ...plan.tasks.filter(task => plan.humanGates.some(gate => gate.arms.filter((arm: any) => arm.tasks.includes(task.key)).length > 1))]) {\n        const createdTask','D7a-b D24a'),
+('D7-created-armed',inst,'phaseId: task.phaseId ?? created.phases[task.phaseKey] ?? null, autoStart: Boolean(task.defaults?.autoStart),','phaseId: task.phaseId ?? created.phases[task.phaseKey] ?? null, autoStart: true,','D7a-b D24a'),
+# ac3dc7ca (X6) put the Role-profile line at the head of the create loop; the loop is the same one.
+('D7-duplicate-shared-arm',inst,'for (const task of plan.tasks) {\n        const sanitizedRoleProfiles = task.roleProfiles ?? undefined;\n        const createdTask','for (const task of [...plan.tasks, ...plan.tasks.filter(task => plan.humanGates.some(gate => gate.arms.filter((arm: any) => arm.tasks.includes(task.key)).length > 1))]) {\n        const sanitizedRoleProfiles = task.roleProfiles ?? undefined;\n        const createdTask','D7a-b D24a'),
 ('D7-completion-auto-arms',task,"if (updates.status && updates.status !== current.status) {\n        await lifecyclePolicyService.evaluate", "if (updates.status === 'completed') await client.query('UPDATE tasks SET auto_start=TRUE WHERE id IN (SELECT task_id FROM task_dependencies WHERE depends_on_task_id=$1)', [id]);\n      if (updates.status && updates.status !== current.status) {\n        await lifecyclePolicyService.evaluate",'D7c-e-f'),
 ('D7-gate-edge-dropped',plan,'const dependencies = expandedDependencies(document);','const dependencies = expandedDependencies(document).filter(edge => !document.humanGates.some(gate => gate.key === edge.dependsOn));','D7d parked arm'),
 ('D7-ordinary-arm-forwarding','backend/src/routes/tasks.ts','const updates = await resolveExecutionProfileWrite(publicTaskBody(req.body), req);','const updates = await resolveExecutionProfileWrite(publicTaskBody(req.body), req); delete updates.autoStart;','D7c-e-f'),
@@ -44,7 +45,7 @@ try:
     baseline={}
     for name,file,before,after,selector in controls:
         if len(sys.argv)>3 and name not in sys.argv[3:]:continue
-        source=copy/file;original=source.read_bytes();live_hash=hashlib.sha256((root/file).read_bytes()).hexdigest();text=original.decode();assert text.count(before)>=1,(name,text.count(before))
+        source=copy/file;original=source.read_bytes();live_hash=hashlib.sha256((root/file).read_bytes()).hexdigest();text=original.decode();assert text.count(before)==1,(name,text.count(before))
         row={'control':name,'file':file,'sourceSha256':hashlib.sha256(original).hexdigest(),'selector':selector}
         if selector not in baseline:baseline[selector]=run('baseline-'+name,selector)
         code,value,failed=baseline[selector]

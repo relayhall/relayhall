@@ -188,16 +188,58 @@ export interface ThemeCssOptions {
   theme?: string | null;
   /** Deployment accent override (Appearance, UI.4). Validated, or dropped. */
   accent?: string | null;
+  /** Enterprise v2 per-theme canonical hex overrides (`E1534`). */
+  themeTokens?: Record<string, Partial<Record<string, string>>> | null;
+  /** Radius density preset (`compact` | `standard` | `rounded`). */
+  radiusDensity?: 'compact' | 'standard' | 'rounded' | null;
+  /** Custom self-hosted font activation flags. */
+  hasBodyFont?: boolean;
+  hasMonoFont?: boolean;
 }
+
+const TOKEN_CSS_NAME: Record<string, string> = {
+  bgApp: 'bg-app',
+  bgSurface: 'bg-surface',
+  bgElevated: 'bg-elevated',
+  borderSubtle: 'border-subtle',
+  borderDefault: 'border-default',
+  borderStrong: 'border-strong',
+  textPrimary: 'text-primary',
+  textSecondary: 'text-secondary',
+  accentColor: 'accent-color',
+};
+
+const RADIUS_CSS_TABLE: Record<'compact' | 'standard' | 'rounded', { sm: string; md: string; lg: string }> = {
+  compact: { sm: '0.125rem', md: '0.25rem', lg: '0.375rem' },
+  standard: { sm: '0.375rem', md: '0.75rem', lg: '1rem' },
+  rounded: { sm: '0.5rem', md: '0.875rem', lg: '1.25rem' },
+};
 
 /** Generate the plugin-facing stylesheet. Output is entirely ours by construction. */
 export function generateThemeCss(options: ThemeCssOptions = {}): string {
   const theme = resolveTheme(options.theme);
   const table = THEME_TABLES[theme];
   const accent = canonicalAccent(options.accent);
+  const perTheme = options.themeTokens?.[theme];
+  const mappedOverrides = new Map<string, string>();
+  if (perTheme && typeof perTheme === 'object') {
+    for (const [camel, cssName] of Object.entries(TOKEN_CSS_NAME)) {
+      const canonical = canonicalAccent(perTheme[camel]);
+      if (canonical) mappedOverrides.set(cssName, canonical);
+    }
+  }
+  const density = options.radiusDensity && RADIUS_CSS_TABLE[options.radiusDensity]
+    ? RADIUS_CSS_TABLE[options.radiusDensity]
+    : null;
 
   const declarations = Object.entries(table).map(([name, value]) => {
-    const emitted = accent && (name === 'accent-color') ? accent : value;
+    let emitted = mappedOverrides.get(name) ?? value;
+    if (accent && name === 'accent-color') emitted = accent;
+    if (density && name === 'radius-sm') emitted = density.sm;
+    if (density && name === 'radius-md') emitted = density.md;
+    if (density && name === 'radius-lg') emitted = density.lg;
+    if (options.hasBodyFont && name === 'font-body') emitted = `'RelayHallCustomSans', ${emitted}`;
+    if (options.hasMonoFont && name === 'font-mono') emitted = `'RelayHallCustomMono', ${emitted}`;
     return `  --rh-${name}: ${emitted};`;
   });
 

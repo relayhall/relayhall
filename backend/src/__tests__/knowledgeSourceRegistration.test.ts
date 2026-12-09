@@ -34,6 +34,9 @@ import {
   normalizeFingerprint, parseAllowedNetworks, parseRegistrationBundle, publicJwk, registrationState, slugFrom,
   REGISTRATION_BUNDLE_SCHEMA, REGISTRATION_BUNDLE_SCHEMA_V2, RETURN_BUNDLE_JWK_MEMBERS, type RegistrationRow,
 } from '../services/KnowledgeSourceRegistration';
+import { resolveConfigurationFiling } from '../services/KnowledgeSourceChangeTargets';
+import { authorizationRepository } from '../services/AuthorizationRepository';
+import { pool } from '../db/connection';
 import { certificateNamesEndpoint, parseEndpointCertificate, EndpointCertificateError } from '../services/KnowledgeEndpointTrust';
 import { generateSelfSignedCertificate } from './support/selfSignedCertificate';
 import express from 'express';
@@ -587,5 +590,69 @@ describe('(F14 / D-2) HTTP registration bundles between 100 KiB and 300 KiB unde
     expect(payload.code).toBe('REGISTRATION_BUNDLE_TOO_LARGE');
     expect(payload.field).toBe('bundle');
     expect(registerSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('knowledge.source_configuration no-echo guard for URL credentials and secret fields', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('refuses embedded URL userinfo and deliverySecret values with SECRET_VALUE_REFUSED without echoing any sentinel', async () => {
+    const serviceId = 'aaaaaaaa-1111-4111-8111-bbbbbbbbbbbb';
+    jest.spyOn(authorizationRepository, 'authorizedIds').mockResolvedValue(new Set([serviceId]));
+    (pool.query as jest.Mock).mockResolvedValue({
+      rows: [{
+        id: serviceId, slug: 'ks-noecho', name: 'KS NoEcho', status: 'active', retired_at: null,
+        knowledge_query_endpoint: 'https://source.invalid/knowledge/search', registered: true,
+      }],
+    });
+    const actor = {
+      principalId: 'cccccccc-2222-4222-8222-dddddddddddd', handle: 'admin-user', role: 'admin',
+      scopes: ['root'], authenticated: true, delegation: null,
+    };
+
+    const secretAfter = `cfg-after-${crypto.randomBytes(10).toString('hex')}`;
+    const secretBefore = `cfg-before-${crypto.randomBytes(10).toString('hex')}`;
+    const secretTop = `cfg-top-${crypto.randomBytes(10).toString('hex')}`;
+    const urlUser = `urluser-${crypto.randomBytes(4).toString('hex')}`;
+    const urlPass = `urlpass-${crypto.randomBytes(10).toString('hex')}`;
+    const urlUserBefore = `urlbefore-${crypto.randomBytes(4).toString('hex')}`;
+    const urlPassBefore = `urlpassb-${crypto.randomBytes(10).toString('hex')}`;
+
+    const cases: Array<{ change: Record<string, unknown>; sentinels: string[] }> = [
+      { change: { before: { deliverySecret: null }, after: { deliverySecret: secretAfter } }, sentinels: [secretAfter] },
+      { change: { before: { knowledgeSubjectMode: 'direct', deliverySecret: secretBefore }, after: { knowledgeSubjectMode: 'pairwise' } }, sentinels: [secretBefore] },
+      { change: { before: { knowledgeSubjectMode: 'direct' }, after: { knowledgeSubjectMode: 'pairwise' }, deliverySecret: secretTop }, sentinels: [secretTop] },
+      {
+        change: {
+          before: { knowledgeQueryEndpoint: 'https://source.invalid/knowledge/search' },
+          after: { knowledgeQueryEndpoint: `https://${urlUser}:${urlPass}@source.invalid/knowledge/search` },
+        },
+        sentinels: [urlUser, urlPass, `${urlUser}:${urlPass}`],
+      },
+      {
+        change: {
+          before: { knowledgeWriteEndpoint: `https://${urlUserBefore}:${urlPassBefore}@source.invalid/knowledge/write` },
+          after: { knowledgeWriteEndpoint: 'https://source.invalid/knowledge/write' },
+        },
+        sentinels: [urlUserBefore, urlPassBefore, `${urlUserBefore}:${urlPassBefore}`],
+      },
+    ];
+
+    for (const { change, sentinels } of cases) {
+      let caught: any = null;
+      try {
+        await resolveConfigurationFiling(serviceId, change, actor);
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).not.toBeNull();
+      expect([caught.status, caught.code]).toEqual([422, 'SECRET_VALUE_REFUSED']);
+      const serialized = JSON.stringify({ message: caught.message, code: caught.code, details: caught.details, rule: caught.rule });
+      for (const sentinel of sentinels) {
+        expect(serialized).not.toContain(sentinel);
+      }
+    }
   });
 });

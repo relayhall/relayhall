@@ -1,3 +1,5 @@
+import './BlueprintReferencesPanel.css';
+
 export interface BlueprintReferencesPanelProps {
   references: ReadonlyArray<Record<string, unknown>>;
 }

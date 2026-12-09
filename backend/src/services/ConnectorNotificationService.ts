@@ -28,7 +28,7 @@ const MAX_UNMATCHED_ACKS = 16;
 /**
  * A latency optimization over GET /events, never the dashboard broadcast bus.
  *
- * A socket opened with `?wake=1` or `?wake=2` becomes a Connector WAKE
+ * A socket opened with `?wake=1`, `?wake=2`, or `?wake=3` becomes a Connector WAKE
  * endpoint (card 6dea3cca, see ConnectorWakeService) only once the dispatcher
  * has registered it (attach() returned enabled, and the client was told
  * `wake.status` enabled). From then on it may receive `wake` frames and may
@@ -140,6 +140,9 @@ export class ConnectorNotificationService {
     ws: WebSocket, authorization: string, initialCursor: string, wakePrincipalId: string | null, protocol: WakeProtocol,
   ): void {
     let cursor = initialCursor;
+    // The cursor the CLIENT holds: the last event sent, or where it started
+    // (card bb88d00b). `cursor` above is how far the socket has READ.
+    let sentCursor = initialCursor;
     let busy = false;
     let closed = false;
     // Set only when the dispatcher has REGISTERED this socket (attach() returned
@@ -176,14 +179,19 @@ export class ConnectorNotificationService {
         if (!currentIdentity || stableJson(currentIdentity.actor) !== authoritySnapshot) {
           close(1008, 'Authorization changed; reconnect'); return;
         }
-        const message = JSON.stringify({ type: 'events', events: page.events, nextCursor: page.nextCursor });
+        const frameCursor = page.events.length > 0 ? page.nextCursor : sentCursor;
+        const message = JSON.stringify({ type: 'events', events: page.events, nextCursor: frameCursor });
         if (Buffer.byteLength(message) > 262144 || ws.bufferedAmount > 262144) {
           close(1013, 'Use GET /events to resume'); return;
         }
         // Advance only after enqueue succeeds. Consumers persist nextCursor only
         // after processing the frame; disconnects may redeliver, never acknowledge.
         ws.send(message, error => { if (error) close(1011, 'Reconnect from your saved cursor'); });
-        cursor = page.nextCursor;
+        // The frame carries the caller-facing cursor (the last event SENT, card
+        // bb88d00b); the socket itself resumes from how far it READ, so hidden
+        // rows are not re-read every tick. That position is never sent.
+        sentCursor = frameCursor;
+        cursor = page.scannedThrough ?? page.nextCursor;
       } catch {
         close(1011, 'Feed unavailable; use polling');
       } finally { busy = false; }
@@ -207,9 +215,11 @@ export class ConnectorNotificationService {
         // names the socket, which is where the wake's outcome must come from.
         const settled = frame.type === 'wake.outcome'
           ? await this.wake!.recordOutcome(ackIdentity, frame.report, ws)
-          : protocol === 2
-            ? await this.wake!.acknowledge(ackIdentity, frame.ack, { socket: ws })
-            : await this.wake!.acknowledge(ackIdentity, frame.ack);
+          : 'decisionAck' in frame
+            ? await this.wake!.acknowledgeDecision(ackIdentity, frame.decisionAck, { socket: ws })
+            : protocol >= 2
+              ? await this.wake!.acknowledge(ackIdentity, frame.ack, { socket: ws })
+              : await this.wake!.acknowledge(ackIdentity, frame.ack);
         if (!settled && ++unmatchedAcks > MAX_UNMATCHED_ACKS) close(1008, 'Too many unmatched acknowledgements');
       } catch {
         close(1011, 'Acknowledgement failed; use polling');
@@ -236,7 +246,7 @@ export class ConnectorNotificationService {
       if (!wakeEnabled || !this.wake) { close(1008, 'This stream is receive-only'); return; }
       const ack = isBinary ? null : parseWakeClientFrame(data.toString(), protocol);
       if (!ack) {
-        close(1008, protocol === 2 ? 'Only wake.ack and wake.outcome frames are accepted' : 'Only wake.ack frames are accepted');
+        close(1008, protocol >= 2 ? 'Only wake.ack and wake.outcome frames are accepted' : 'Only wake.ack frames are accepted');
         return;
       }
       if (acks.length >= WAKE_ACK_QUEUE_LIMIT) { close(1008, 'Too many acknowledgements waiting'); return; }
@@ -266,7 +276,7 @@ export class ConnectorNotificationService {
     try {
       // Protocol 1 registers exactly as it always did.
       status = !this.wake ? { enabled: false, reason: 'WAKE_UNAVAILABLE' }
-        : protocol === 2 ? await this.wake.attach(ws, principalId, 2) : await this.wake.attach(ws, principalId);
+        : protocol >= 2 ? await this.wake.attach(ws, principalId, protocol) : await this.wake.attach(ws, principalId);
     } catch {
       status = { enabled: false, reason: 'WAKE_UNAVAILABLE' };
     }

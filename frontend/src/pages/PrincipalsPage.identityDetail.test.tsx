@@ -66,6 +66,11 @@ const LAPTOP_CREDENTIALS = [
   },
 ];
 
+const TESSA_GROUPS = [
+  { groupId: 'grp-1111', name: 'Core Platform', description: 'Platform builders', source: 'local', stewardRole: 'owner', stewardLive: true },
+  { groupId: 'grp-2222', name: 'Review Guild', description: '', source: 'directory', stewardRole: null, stewardLive: false },
+];
+
 const TESSA_GRANTS = [
   { id: 'g1', granteeType: 'principal', granteeId: TESSA, resourceType: 'project', resourceId: PROJECT, verb: 'write', grantedByPrincipalId: ADA, expiresAt: '2026-12-01T00:00:00.000Z', createdAt: '2026-10-02T00:00:00.000Z', origin: 'manual' },
   { id: 'g2', granteeType: 'principal', granteeId: TESSA, resourceType: 'skill', resourceId: null, verb: 'read', grantedByPrincipalId: ADA, expiresAt: null, createdAt: '2026-10-03T00:00:00.000Z', origin: 'manual' },
@@ -131,6 +136,8 @@ vi.mock('../utils/auth', () => ({
       }
       if (url.endsWith(`/principals/${LAPTOP}/credentials`)) return ok({ success: true, credentials: LAPTOP_CREDENTIALS });
       if (/\/principals\/[^/]+\/credentials$/.test(url)) return ok({ success: true, credentials: [] });
+      if (url.endsWith(`/principals/${TESSA}/groups`)) return ok({ success: true, groups: TESSA_GROUPS });
+      if (/\/principals\/[^/]+\/groups$/.test(url)) return ok({ success: true, groups: [] });
       if (url.endsWith(`/principals/${TESSA}/grants`)) return state.grants ?? ok({ success: true, grants: TESSA_GRANTS });
       if (/\/principals\/[^/]+\/grants$/.test(url)) return ok({ success: true, grants: [] });
       if (url.endsWith('/warrants')) return ok({ success: true, warrants: WARRANTS });
@@ -254,7 +261,9 @@ describe('the page renders each fact from the API', () => {
     await within(section(/^Recent audit$/)).findByText('task.update');
     await within(section(/^Connectors$/)).findByText('k1livekey');
     const urls = gets();
-    expect(urls).toContain('/principals?limit=200');
+    expect(urls).toContain('/principals?limit=50&kind=human&sort=handle');
+    expect(urls).toContain('/principals?limit=50&kind=service&sort=handle');
+    expect(urls).toContain('/principals?limit=50&kind=agent&sort=handle');
     expect(urls).toContain(`/principals/${TESSA}/credentials`);
     expect(urls).toContain(`/principals/${LAPTOP}/credentials`);
     expect(urls).toContain(`/principals/${TESSA}/grants`);
@@ -345,7 +354,7 @@ describe('what the role action does', () => {
     // The board asked for no step-up, so none was minted.
     expect(calls.some((call) => call.url.includes('/auth/step-up'))).toBe(false);
     // The directory is read again, so the page shows the role the board now holds.
-    await waitFor(() => expect(gets().filter((url) => url === '/principals?limit=200').length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(gets().filter((url) => url === '/principals?limit=50&kind=human&sort=handle').length).toBeGreaterThanOrEqual(2));
   });
 
   test('a server refusal is surfaced verbatim', async () => {
@@ -525,5 +534,25 @@ describe('links and scopes match the rest of the product (E802 item 3)', () => {
     } finally {
       style.remove();
     }
+  });
+});
+
+describe('AM2-4: Identity Groups section and Open in Access map links', () => {
+  test('renders Groups section with membership, steward role, Group link and Open in Access map links', async () => {
+    await openTessa();
+    expect(screen.getByRole('link', { name: 'Open in Access map' })).toHaveAttribute(
+      'href',
+      `/access-map?node=${encodeURIComponent(`account:${TESSA}`)}`,
+    );
+    const groupsSec = section(/^Groups$/);
+    expect(await within(groupsSec).findByRole('link', { name: 'Core Platform' })).toHaveAttribute(
+      'href',
+      '/admin/groups?group=grp-1111',
+    );
+    expect(within(groupsSec).getByText(/role: owner/)).toBeInTheDocument();
+    expect(within(groupsSec).getByRole('link', { name: 'Open in Access map: Core Platform' })).toHaveAttribute(
+      'href',
+      '/access-map?node=group%3Agrp-1111',
+    );
   });
 });

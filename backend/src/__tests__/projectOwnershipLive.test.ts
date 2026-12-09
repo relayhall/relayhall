@@ -151,6 +151,10 @@ test('clearing owner removes only owner-derived access and leaves an independent
   const f = await fixture(); const owner = await account();
   const assigned = await ownerWrite(admin, f.projectId, owner.id, f.revision);
   expect(assigned.status).toBe(200);
+  const blockedClear = await ownerWrite(admin, f.projectId, null, assigned.body.project.revision);
+  expect(blockedClear.status).toBe(409);
+  expect(blockedClear.body.code).toBe('PROJECT_OWNER_REQUIRED_BY_TASKS');
+  await pool.query('UPDATE tasks SET account_owner_principal_id = $1 WHERE id = $2', [owner.id, f.taskId]);
   const grant = await pool.query(`INSERT INTO grants(grantee_type,grantee_id,resource_type,resource_id,verb,granted_by_principal_id)
     VALUES('principal',$1,'project',$2,'read',$3) RETURNING id`, [owner.id, f.projectId, admin.id]);
   const cleared = await ownerWrite(admin, f.projectId, null, assigned.body.project.revision);

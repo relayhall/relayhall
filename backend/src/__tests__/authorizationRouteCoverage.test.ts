@@ -116,9 +116,11 @@ const EXPECTED_MOUNTS: Mount[] = [
   { method: 'use', literal: null, symbol: null, guards: ['helmet()'] },
   { method: 'use', literal: null, symbol: null, guards: ['cors()'] },
   { method: 'use', literal: null, symbol: null, guards: ['morgan()'] },
-  { method: 'use', literal: null, symbol: null, guards: ['express.json()'] },
+  { method: 'use', literal: null, symbol: null, guards: ['standardOrMcpJsonParser'] },
   { method: 'use', literal: null, symbol: null, guards: ['express.urlencoded()'] },
   { method: 'use', literal: null, symbol: null, guards: ['apiRateLimit'] },
+  // Item 25: write invalidation generation bump for the polled-read cache; not a guard.
+  { method: 'use', literal: null, symbol: null, guards: ['pollCacheInvalidation'] },
   // CLI step-up §8 (E560 CS-2): the audit ingress stamp, `api` for every
   // request; not a guard and not an authority input (MCP overrides it).
   { method: 'use', literal: null, symbol: null, guards: ['ingressTransportMiddleware()'] },
@@ -137,6 +139,7 @@ const EXPECTED_MOUNTS: Mount[] = [
   { method: 'use', literal: '/config', symbol: null, guards: ['configRoutes'] },
   { method: 'use', literal: '/appearance', symbol: null, guards: ['appearanceRoutes'] },
   // RH-P3.C6: the OAuth 2.1 authorization server, public by contract.
+  { method: 'post', literal: '/connectors/pairing/exchange', symbol: null, guards: ['connectorsPublicExchangeHandler'] },
   { method: 'use', literal: null, symbol: 'OAUTH_ROUTE_PATH', guards: ['oauthRoutes'] },
   { method: 'use', literal: null, symbol: 'OAUTH_WELL_KNOWN_ROUTE_PATH', guards: ['oauthWellKnownRoutes'] },
   // RH-KW1 candidate B: the knowledge-assertion JWKS, on the SAME well-known
@@ -152,6 +155,7 @@ const EXPECTED_MOUNTS: Mount[] = [
   // the plugin assertion alone and carries no board authentication guard.
   { method: 'get', literal: null, symbol: 'PLUGIN_EFFECTIVE_SETTINGS_ROUTE_PATH', guards: ['pluginEffectiveSettingsHandler'] },
   { method: 'use', literal: '/plugins', symbol: null, guards: ['publicPluginThemeRoutes'] },
+  { method: 'use', literal: '/connectors/client', symbol: null, guards: ['connectorsClientPublicRouter'] },
   { method: 'get', literal: '/openapi.json', symbol: null, guards: ['authMiddleware', 'sharedAuthorizationMiddleware', '<inline handler>'] },
   // The board's in-process MCP ingress: authenticated, but by itself.
   { method: 'use', literal: null, symbol: 'MCP_ROUTE_PATH', guards: ['mcpRoutes'] },
@@ -176,9 +180,9 @@ const ALLOWED_LITERAL_MOUNTS = new Set<string>([
 
 /** Path-less global middleware, in the exact order the server installs it. */
 const EXPECTED_GLOBAL_MIDDLEWARE = [
-  'helmet()', 'cors()', 'morgan()', 'express.json()', 'express.urlencoded()',
+  'helmet()', 'cors()', 'morgan()', 'standardOrMcpJsonParser', 'express.urlencoded()',
   // CLI step-up §8 (E560 CS-2): the audit ingress stamp, not a guard.
-  'apiRateLimit', 'ingressTransportMiddleware()', 'createPluginProxy()', 'apiErrorHandler',
+  'apiRateLimit', 'pollCacheInvalidation', 'ingressTransportMiddleware()', 'createPluginProxy()', 'apiErrorHandler',
   '<inline handler>', '<inline handler>',
 ];
 
@@ -368,7 +372,7 @@ describe('shared authorization route coverage', () => {
     expect([...PUBLIC_ROUTE_MOUNTS]).toEqual([
       '/', '/health', '/livez', '/readiness', '/health/functional', '/health/orchestration',
       '/auth', '/config', '/oauth', '/.well-known', '/appearance',
-      '/plugin-proxy', '/plugins/theme.css',
+      '/plugin-proxy', '/plugins/theme.css', '/connectors/client', '/connectors/pairing/exchange',
     ]);
     expect(server).toContain("app.use('/auth', authRoutes)");
     expect(server).toContain("app.use('/config', configRoutes)");

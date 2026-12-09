@@ -87,6 +87,20 @@ const edited = (sheet: string, from: string, to: string) => {
 const appended = (sheet: string, text: string) => ({ ...ALL_SHEETS, [sheet]: `${ALL_SHEETS[sheet]}\n${text}\n` });
 
 describe('the legend against every stylesheet under src/', () => {
+  test('TaskCard.css scopes every .priority-* rule under .task-card and styles priority-low with opaque neutral surface', () => {
+    const cardCss = ALL_SHEETS[CARD];
+    expect(cardCss).not.toMatch(/^\.priority-(urgent|high|normal|low|someday)\b/m);
+    expect(cardCss).toContain('.task-card .priority-low');
+    expect(cardCss).toContain('background: var(--bg-chip-neutral);');
+  });
+
+  test('ml1: unused .map-lane-ring, .map-lane-progress-text, and .map-organic-branch selectors are removed from MapView.css', () => {
+    const mapCss = ALL_SHEETS[MAP];
+    expect(mapCss).not.toContain('.map-lane-ring');
+    expect(mapCss).not.toContain('.map-lane-progress-text');
+    expect(mapCss).not.toContain('.map-organic-branch');
+  });
+
   test('it reads the sheets the bundle draws from', () => {
     expect(Object.keys(ALL_SHEETS).length).toBeGreaterThan(50);
     expect(ALL_SHEETS).toHaveProperty(MODAL);
@@ -343,12 +357,14 @@ describe('the words against the Themes', () => {
   };
   const SOLID_CHIPS = ['--danger-color', '--status-success-strong', '--accent-hover'];
 
-  test.each(['relay-dark', 'relay-light', 'high-contrast'])('in %s, the on-fill ink reaches 4.5:1 on each solid priority chip', theme => {
+  test.each(['relay-dark', 'relay-light', 'high-contrast'])('in %s, the on-fill ink reaches 4.5:1 on each solid priority chip and primary ink reaches 4.5:1 on priority-low', theme => {
     const block = values(theme);
     for (const fill of SOLID_CHIPS) {
       const ratio = contrast(resolveToken(block, '--text-on-fill') as string, resolveToken(block, fill) as string);
       expect(ratio, `${fill} in ${theme}`).toBeGreaterThanOrEqual(4.5);
     }
+    const lowRatio = contrast(resolveToken(block, '--text-primary') as string, resolveToken(block, '--bg-chip-neutral') as string);
+    expect(lowRatio, `--bg-chip-neutral in ${theme}`).toBeGreaterThanOrEqual(4.5);
   });
 
   test('MUTANT: the ink the chip used to be forced to does not reach 4.5:1, so the check can fail', () => {
@@ -405,6 +421,16 @@ describe('the words a reader meets', () => {
 
   test('the letter sentence is said once', () => {
     expect(words.filter(row => row.includes('names the priority'))).toHaveLength(1);
+  });
+
+  test('ml1: pulsing descriptions note reduced motion, rolled-up lines note thickness, and counters note icons', () => {
+    const joined = words.join('\n');
+    expect(joined).toContain('reduced motion');
+    expect(joined).toContain('thicker lines carry more links');
+    expect(joined).toContain('checkmark icon');
+    expect(joined).toContain('play icon');
+    expect(joined).toContain('alert icon');
+    expect(joined).toContain('clock icon');
   });
 });
 
@@ -501,5 +527,26 @@ describe('the Map\'s button', () => {
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Map legend' })).toBeNull());
     expect(button).toHaveFocus();
     expect(button).toHaveAttribute('aria-expanded', 'false');
+  });
+});
+
+describe('To Do vs Archived non-color distinction (da3419ee line 84)', () => {
+  test('archived tiles declare border-style: dashed across both far shape and close card rules while todo stays solid', () => {
+    const mapCss = ALL_SHEETS[MAP];
+    const cardCss = ALL_SHEETS[CARD];
+    expect(mapCss).toMatch(/\.map-tile--shape\[data-status="archived"\]\s*\{[^}]*border-style:\s*dashed;/s);
+    expect(cardCss).toMatch(/\.task-card--map-tile\[data-status="archived"\],\s*\.task-card--map-detail\[data-status="archived"\]\s*\{[^}]*border-style:\s*dashed;/s);
+    expect(mapCss).not.toMatch(/\.map-tile--shape\[data-status="todo"\]\s*\{[^}]*border-style:\s*dashed/s);
+    expect(cardCss).not.toMatch(/\.task-card--map-tile\[data-status="todo"\][^{]*\{[^}]*border-style:\s*dashed/s);
+
+    const mutant = edited(MAP, 'border-style: dashed;', 'border-style: solid;');
+    expect(audit(mutant).join('\n')).toMatch(/tile-archived: .* border-style is solid/);
+  });
+});
+
+describe('Brief teal glow swatch resting glow (da3419ee line 83 / 2085123)', () => {
+  test('map-legend-swatch .map-tile--pulsed declares steady border-color and box-shadow halo', () => {
+    const mapCss = ALL_SHEETS[MAP];
+    expect(mapCss).toMatch(/\.map-legend-swatch\s+\.map-tile--pulsed\s*\{[^}]*border-color:\s*var\(--accent-color\);[^}]*box-shadow:\s*0\s+0\s+0\s+4px\s+var\(--accent-soft\);/s);
   });
 });

@@ -27,6 +27,14 @@ export const TASK_DETAIL_SECTION_REGISTRY: readonly TaskDetailSectionDescriptor[
   section('placement', 'left-rail', 10),
   section('people', 'left-rail', 20),
   section('execution', 'left-rail', 30),
+  // Card d7d19694 (E1190 S1) / E1456 (ad038133): independent top-level role
+  // tiles on Task detail so Assignee, Shepherd, and Verifier can be ordered
+  // separately at the same level as Placement and People; 'role-execution'
+  // remains for create mode (TaskForm).
+  section('role-assignee', 'left-rail', 31),
+  section('role-shepherd', 'left-rail', 32),
+  section('role-verifier', 'left-rail', 33),
+  section('role-execution', 'left-rail', 35),
   section('relations', 'left-rail', 40),
   section('dates-counters', 'left-rail', 50),
   section('advanced', 'left-rail', 60),

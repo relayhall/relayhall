@@ -7,6 +7,7 @@ import { auditService } from './AuditService';
 import { feedEventService } from './FeedEventService';
 import type { TaskActor } from './TaskHistoryService';
 import { ResourceContractError } from './ProjectResourceService';
+import { shepherdAcknowledgeService } from './ShepherdAcknowledgeService';
 import { isStoredLoginSessionKind } from '../utils/administratorSession';
 import { sessionIdleMs } from './LoginSessionService';
 
@@ -24,7 +25,7 @@ async function mayWrite(client: PoolClient, task: any, actor: TaskActor): Promis
     [actor.sessionId, actor.principalId, sessionIdleMs()]);
     if (session.rows.length !== 1) return false;
   }
-  const snapshots = await taskAuthoritySnapshot(client, actor, task.id);
+  const snapshots = await taskAuthoritySnapshot(client, actor, task.id, ['tasks:verify', 'tasks:write']);
   if (!snapshots) return false;
   for (const snapshot of snapshots) {
     if (!(await authorizationRepository.authorizedIds(snapshot, 'task', [task.id], 'verify', client)).has(task.id)) return false;
@@ -66,6 +67,11 @@ export class TaskSuccessCriteriaService {
         throw new ResourceContractError(403, 'TASK_VERIFIER_REQUIRED', 'The assigned Verifier or account owner/Main must write success criteria');
       }
       if (task.status === 'archived') throw new ResourceContractError(409, 'TASK_ARCHIVED', 'Restore the Task before changing success criteria');
+      await shepherdAcknowledgeService.enforceInTransaction(client, task, actor, {
+        act: 'success_criteria',
+        category: 'work',
+        verdictEligible: true,
+      });
       await client.query('UPDATE tasks SET success_criteria=$2,updated_at=clock_timestamp() WHERE id=$1', [taskId, JSON.stringify(criteria)]);
       // Content never enters the ledger or feed; failure of either sink rolls
       // the criteria back with its audit receipt.

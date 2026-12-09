@@ -1,0 +1,30 @@
+.report-visibility-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-semibold);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.report-visibility-badge--private {
+  border-color: var(--status-warning);
+  color: var(--text-warning);
+}
+
+.report-visibility-badge--project,
+.report-visibility-badge--team {
+  border-color: var(--status-info);
+  color: var(--text-info);
+}
+
+.report-visibility-badge--shared {
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}

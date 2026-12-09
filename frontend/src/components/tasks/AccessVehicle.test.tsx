@@ -144,6 +144,16 @@ describe('TaskAccessVehicle — the R5 task → its vehicle linkage', () => {
     expect(screen.getByText(/Revoking that Warrant unassigns this Task/i)).toBeInTheDocument();
   });
 
+  it('degrades cleanly when the Warrant is concealed from the viewer', async () => {
+    fetchMock.mockImplementation(() => ok({
+      assignment: { ...assignment, carriedBy: 'warrant', warrantName: null, warrantStatus: null },
+      links: [{ ...grantLink, carriedBy: 'warrant', warrantName: null, targetKind: 'profile_assignment', profileName: 'Delivery set' }],
+    }));
+    render(<TaskAccessVehicle taskId="t1" />);
+    expect(await screen.findByText(/carried by a Warrant/i)).toBeInTheDocument();
+    expect(screen.queryByText(/null/i)).not.toBeInTheDocument();
+  });
+
   // Owner default D4: the vehicle never deletes a row it did not create, so
   // a reader must be able to SEE which rows those are.
   it('marks a pre-existing row the vehicle only depends on', async () => {
@@ -176,6 +186,8 @@ describe('TaskAccessVehicle — the R5 task → its vehicle linkage', () => {
     render(<TaskAccessVehicle taskId="t1" />);
     const expiry = await screen.findByText(`expires ${formatDateTime(AT)}`);
     expect(expiry).toHaveAttribute('title', formatInstantUtc(AT));
+    expect(expiry.tagName).toBe('TIME');
+    expect(expiry).toHaveAttribute('aria-label', expect.stringContaining(formatInstantUtc(AT)));
   });
 
   it('says "until the Task ends" for an unlimited row this assignment created, and "expired" when the server says so', async () => {

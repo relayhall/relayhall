@@ -29,8 +29,18 @@ jest.mock('../services/AuthorizationRepository', () => ({
   authorizationRepository: {
     authorizedIds: jest.fn(async (_actor: unknown, type: string, ids: string[]) =>
       new Set(ids.filter(id => liveAllowed.has(`${type}:${id}`)))),
+    listScope: jest.fn((_actor: unknown, type: string) => ({
+      type, from: `${type}_scope s_${type}`, id: `s_${type}.id`,
+      render: (offset: number) => ({ sql: `s_${type}.readable = $${offset}`, params: [true] }),
+    })),
   },
 }));
+
+// Card bb88d00b round 2: the caller-facing read admits IN its query (proved
+// on PostgreSQL by pageBeforeHideHubFeedLive, including a parity drill against
+// the row-by-row rule). These unit drills exercise the ROW-BY-ROW rule, which
+// the server-side bookmarks (`basis: 'scanned'`) still apply.
+const SCANNED = { basis: 'scanned' as const };
 
 const ACTOR = { principalId: 'aaaaaaaa-1111-4111-8111-111111111111', handle: 'scoped', role: 'agent', scopes: ['tasks:read'], authenticated: true } as never;
 
@@ -115,7 +125,7 @@ describe('FeedEventService.listSince — grant-scoped at query time', () => {
         throw new Error(`unexpected: ${text.slice(0, 60)}`);
       }),
     };
-    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0);
+    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0, 200, SCANNED);
     expect(events.map(e => e.objectId)).toEqual([T2]);
     expect(asked).toEqual([[[GROUP, OTHER_GROUP], (ACTOR as { principalId: string }).principalId]]);
   });
@@ -123,7 +133,7 @@ describe('FeedEventService.listSince — grant-scoped at query time', () => {
   test('an id-independent (blanket) reader sees every event', async () => {
     authState.blanket = true;
     const service = new FeedEventService(poolWith([feedRow(1), feedRow(2, { object_id: T2 })]) as never);
-    const { events, nextCursor } = await service.listSince(ACTOR, 0);
+    const { events, nextCursor } = await service.listSince(ACTOR, 0, 200, SCANNED);
     expect(events).toHaveLength(2);
     expect(nextCursor).toBe('2');
   });
@@ -131,7 +141,7 @@ describe('FeedEventService.listSince — grant-scoped at query time', () => {
   test('a scoped reader sees only events whose LIVE object authorizes read', async () => {
     liveAllowed.add(`task:${T1}`);
     const service = new FeedEventService(poolWith([feedRow(1), feedRow(2, { object_id: T2 })]) as never);
-    const { events } = await service.listSince(ACTOR, 0);
+    const { events } = await service.listSince(ACTOR, 0, 200, SCANNED);
     expect(events.map(e => e.objectId)).toEqual([T1]);
   });
 
@@ -141,7 +151,7 @@ describe('FeedEventService.listSince — grant-scoped at query time', () => {
       feedRow(1, { name: 'task.deleted', object_id: T3, owner_principal_id: (ACTOR as { principalId: string }).principalId }),
       feedRow(2, { name: 'task.deleted', object_id: T2, owner_principal_id: 'someone-else' }),
     ]) as never);
-    const { events } = await service.listSince(ACTOR, 0);
+    const { events } = await service.listSince(ACTOR, 0, 200, SCANNED);
     expect(events.map(e => e.objectId)).toEqual([T3]);
   });
 
@@ -159,7 +169,7 @@ describe('FeedEventService.listSince — grant-scoped at query time', () => {
       }),
     };
     const service = new FeedEventService(pool as never);
-    const { events } = await service.listSince(ACTOR, 0);
+    const { events } = await service.listSince(ACTOR, 0, 200, SCANNED);
     expect(events.map(e => e.objectId)).toEqual([T2]);
   });
 
@@ -173,7 +183,7 @@ describe('FeedEventService.listSince — grant-scoped at query time', () => {
         throw new Error('unexpected');
       }),
     };
-    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0);
+    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0, 200, SCANNED);
     expect(events).toHaveLength(1);
   });
 
@@ -185,13 +195,13 @@ describe('FeedEventService.listSince — grant-scoped at query time', () => {
       feedRow(1, { owner_principal_id: (ACTOR as { principalId: string }).principalId }),
       feedRow(2, { name: 'task.deleted', object_id: T2, owner_principal_id: (ACTOR as { principalId: string }).principalId }),
     ]);
-    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0);
+    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0, 200, SCANNED);
     expect(events.map(e => e.objectId)).toEqual([T2]);
   });
 
   test('ordinary events never consult the grants residue at all (round 1, F3)', async () => {
     const pool = poolWith([feedRow(1), feedRow(2, { object_id: T2 })]);
-    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0);
+    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0, 200, SCANNED);
     expect(events).toHaveLength(0);
     const grantQueries = pool.query.mock.calls.filter(([text]) => /FROM grants/i.test(text as string));
     expect(grantQueries).toHaveLength(0);
@@ -204,7 +214,7 @@ describe('FeedEventService.listSince — grant-scoped at query time', () => {
       feedRow(1, { name: 'skill.deleted', object_type: 'skill', object_id: T3, globally_visible: true }),
       feedRow(2, { object_id: T2, globally_visible: true }),
     ]);
-    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0);
+    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0, 200, SCANNED);
     expect(events.map(e => e.objectId)).toEqual([T3]);
   });
 
@@ -223,7 +233,7 @@ describe('FeedEventService.listSince — grant-scoped at query time', () => {
       feedRow(4, { name: 'report.deleted', object_type: 'report', object_id: T1, project_id: PROJECT }),
       feedRow(5, { object_id: T1, project_id: PROJECT }),
     ]);
-    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0);
+    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0, 200, SCANNED);
     expect(events.map(e => `${e.name}:${e.objectId}`)).toEqual([`phase.deleted:${T2}`]);
   });
 
@@ -234,13 +244,31 @@ describe('FeedEventService.listSince — grant-scoped at query time', () => {
       feedRow(1, { name: 'task.acl_changed', object_id: T2, owner_principal_id: (ACTOR as { principalId: string }).principalId }),
       feedRow(2, { name: 'task.acl_changed', object_id: T3, owner_principal_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }),
     ]);
-    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0);
+    const { events } = await new FeedEventService(pool as never).listSince(ACTOR, 0, 200, SCANNED);
     expect(events.map(e => e.objectId)).toEqual([T2]);
   });
 
-  test('nextCursor advances past FILTERED rows so a scoped consumer never re-reads them', async () => {
+  // Card bb88d00b replaced the old oracle "nextCursor advances past FILTERED
+  // rows": a caller-facing cursor that names a hidden row's position depends on
+  // a row the caller is not admitted to. The caller-facing read keeps its own
+  // cursor; only a server-side bookmark (`basis: 'scanned'`) passes over them.
+  test('a caller-facing page is ONE statement whose admission precedes its LIMIT (card bb88d00b)', async () => {
+    const pool = { query: jest.fn(async () => ({ rows: [{ ledger_head: '7', cursor: null }] })) };
+    const page = await new FeedEventService(pool as never).listSince(ACTOR, 5, 1);
+    expect(pool.query).toHaveBeenCalledTimes(1);
+    const [text, params] = pool.query.mock.calls[0] as unknown as [string, unknown[]];
+    expect(text.indexOf('s_task.readable')).toBeGreaterThan(-1);
+    expect(text.indexOf('s_task.readable')).toBeLessThan(text.indexOf('ORDER BY fe.cursor'));
+    expect(text).toContain('fe.object_id IN (SELECT s_task.id FROM task_scope s_task');
+    expect(params[0]).toBe('5');
+    expect(params[params.length - 1]).toBe(1);
+    // Nothing admitted: the caller keeps its own cursor; the head is a bookmark only.
+    expect(page).toEqual({ events: [], nextCursor: '5', scannedThrough: '7' });
+  });
+
+  test('a server-side bookmark (basis scanned) passes over FILTERED rows for good', async () => {
     const service = new FeedEventService(poolWith([feedRow(7, { object_id: T2 })]) as never);
-    const { events, nextCursor } = await service.listSince(ACTOR, 5);
+    const { events, nextCursor } = await service.listSince(ACTOR, 5, 200, { basis: 'scanned' });
     expect(events).toHaveLength(0);
     expect(nextCursor).toBe('7');
   });
@@ -248,7 +276,7 @@ describe('FeedEventService.listSince — grant-scoped at query time', () => {
   test('a hostile cursor and limit are clamped, never interpolated', async () => {
     const pool = poolWith([]);
     const service = new FeedEventService(pool as never);
-    await service.listSince(ACTOR, "1; DROP TABLE feed_events--" as never, 99999);
+    await service.listSince(ACTOR, "1; DROP TABLE feed_events--" as never, 99999, SCANNED);
     const [text, params] = pool.query.mock.calls[0];
     expect(text).not.toContain('DROP');
     expect(params).toEqual(['0', 500]);

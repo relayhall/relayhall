@@ -4,7 +4,7 @@ import { pool } from '../db/connection';
 import { projectService } from './ProjectService';
 import { projectResourceService, ResourceContractError } from './ProjectResourceService';
 import { charterService } from './CharterService';
-import { filterVisibleReports } from './ReportVisibility';
+import { filterVisibleReports, reportListVisibility } from './ReportVisibility';
 import { scopesSatisfy } from '../utils/scopeMap';
 import { quotedJsonBlock } from '../utils/promptTemplate';
 
@@ -31,7 +31,7 @@ export class ProjectAwarenessService {
     const visible = await filterAuthorizedResources(req, 'read', [projectId], id => ({ type: 'project', id }));
     if (!visible.length) throw new ResourceContractError(404, 'PROJECT_NOT_FOUND', 'Project not found');
     const project = await projectService.getById(projectId);
-    const resources = await projectResourceService.awarenessContext(projectId); // also refuses archived projects
+    const resources = await projectResourceService.awarenessContext(projectId, req); // also refuses archived projects
     const charter = await charterService.find(projectId); // errors fail closed
     const taskScope = authorizedListScope(req, 'task', 'read');
     const taskCondition = taskScope.render(2);
@@ -83,17 +83,24 @@ export class ProjectAwarenessService {
     let reports: Record<string, unknown>[] = [];
     let reportScope = 'Reports require reports:read; no report information was queried.';
     if (scopesSatisfy(req.scopes, 'reports:read')) {
-      const scope = authorizedListScope(req, 'report', 'read');
-      const condition = scope.render(2);
-      const candidates = (await pool.query(
-        `/* awareness-reports */ SELECT item.id, left(item.title, 120) AS title, length(item.title) > 120 AS title_shortened,
-          left(coalesce(nullif(item.summary, ''), item.content, ''), 180) AS summary,
-          length(coalesce(nullif(item.summary, ''), item.content, '')) > 180 AS summary_shortened,
-          item.updated_at, item.pinned, item.auto_promoted, item.source_task_id, item.source_outpost_visibility_tier
-         FROM reports item WHERE item.project_id = $1 AND item.deleted_at IS NULL AND item.status = 'active'
-           AND item.id IN (SELECT ${scope.id} FROM ${scope.from} WHERE ${condition.sql})
-         ORDER BY item.pinned DESC, item.updated_at DESC, item.id ASC LIMIT 30`,
-        [projectId, ...condition.params],
+      // Card bb88d00b: ALL THREE Report narrowings (read, promotion, outpost
+      // tier) are IN the query, before the 30-row window, as the Reports list
+      // runs them (`reportListVisibility`). The promotion rules used to run
+      // after the window, so promoted Reports the caller may not see could
+      // fill it and push every visible Report out. The post-filter below
+      // stays as a second check of the same rules.
+      const visibility = reportListVisibility(req);
+      const params: unknown[] = [projectId];
+      const admitted = visibility.conjunct(params);
+      const candidates = (await (visibility.executor ?? pool).query(
+        `/* awareness-reports */ SELECT r.id, left(r.title, 120) AS title, length(r.title) > 120 AS title_shortened,
+          left(coalesce(nullif(r.summary, ''), r.content, ''), 180) AS summary,
+          length(coalesce(nullif(r.summary, ''), r.content, '')) > 180 AS summary_shortened,
+          r.updated_at, r.pinned, r.auto_promoted, r.source_task_id, r.source_outpost_visibility_tier
+         FROM reports r WHERE r.project_id = $1 AND r.deleted_at IS NULL AND r.status = 'active'
+           AND ${admitted}
+         ORDER BY r.pinned DESC, r.updated_at DESC, r.id ASC LIMIT 30`,
+        params,
       )).rows;
       reports = (await filterVisibleReports(req, candidates)).slice(0, PROJECT_AWARENESS_LIMITS.reports)
         .map(row => ({ id: row.id, title: row.title, title_shortened: row.title_shortened, summary: row.summary, summary_shortened: row.summary_shortened,

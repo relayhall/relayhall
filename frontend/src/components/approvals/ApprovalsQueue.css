@@ -165,7 +165,26 @@
   color: var(--text-tertiary);
 }
 
-/* W95 "Approve selected" (hub only): the tick and the bar above the list. */
+/* W95 / E1497 selection bar (hub only): sticky so selected actions remain reachable. */
 .approvals-queue-select { accent-color: var(--text-accent); }
-.approvals-queue-batch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--border-default); border-radius: var(--radius-md); background: var(--bg-elevated); font-size: var(--text-sm); }
+.approvals-queue-nonselectable {
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+.approvals-queue-batch {
+  position: sticky;
+  bottom: var(--space-3);
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-2);
+  font-size: var(--text-sm);
+}
 .approvals-queue-batch > span { flex: 1; }

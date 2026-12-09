@@ -170,13 +170,13 @@ describe('source text in Browse is shown as text', () => {
   test('a note compartment label is shown as text', async () => {
     serve({ '/api/knowledge-notes': () => respond(200, page([note('a', { compartment: { id: SHARED, label: MARKUP } })])) });
     const { container } = browse();
-    expect(await screen.findByText(`kf:shared · ${MARKUP} (${SHARED})`)).toBeInTheDocument();
+    expect(await screen.findByText(`kf:shared · ${MARKUP}`)).toBeInTheDocument();
     inert(container);
   });
   test('a note category is shown as text', async () => {
     serve({ '/api/knowledge-notes': () => respond(200, page([note('a', { category: MARKUP })])) });
     const { container } = browse();
-    expect(await screen.findByText(`${MARKUP} · Shared (${SHARED})`)).toBeInTheDocument();
+    expect(await screen.findByText(`${MARKUP} · Shared`)).toBeInTheDocument();
     inert(container);
   });
   test('a note snippet is shown as text', async () => {
@@ -291,7 +291,7 @@ describe('descriptor combinations on the Knowledge page', () => {
   ] as const)('%s: no Notes tab and no list read', async (_label, notes) => {
     servePage({ ...VAULT, notes: notes as KnowledgeSource['notes'] });
     await screen.findByText(/^Searching /);
-    expect(tabs()).toEqual(['Overview', 'Search', 'Sources']);
+    expect(tabs()).toEqual(['Overview', 'Search', 'Sources', 'Repositories']);
     expect(listReads()).toHaveLength(0);
   });
 });
@@ -477,5 +477,46 @@ describe('escaped Unicode titles in Browse (KV-MOC-UX)', () => {
     expect(await screen.findByRole('link', { name: 'Platform — Overview' })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Open in graph: Platform — Overview' })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Safe \\u000a \\ud800 \\u201' })).toBeInTheDocument();
+  });
+});
+
+describe('untrusted sentinel unwrapping in Browse (E1137)', () => {
+  test('unwraps untrusted sentinels in browse titles without HTML injection', async () => {
+    serve({
+      '/api/knowledge-notes': () => respond(200, page([
+        note('s1', { title: 'BEGIN_UNTRUSTED_rb_0011223344556677 Clean Note <script>alert(1)</script> END_UNTR' }),
+      ])),
+    });
+    const { container } = browse();
+    const link = await screen.findByRole('link', { name: 'Clean Note <script>alert(1)</script>' });
+    expect(link).toBeInTheDocument();
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.textContent).not.toContain('BEGIN_UNTRUSTED_');
+    expect(container.textContent).not.toContain('END_UNTR');
+  });
+});
+
+describe('Browse preview cleanup (E1163)', () => {
+  test('cleans Browse preview snippets and omits raw compartment UUIDs from card metadata', async () => {
+    const rawSnippet = [
+      'BEGIN_UNTRUSTED_rb_0123456789abcdef',
+      '<!-- moc-header -->',
+      '_Machine-maintained navigation (auto) — manual edits preserved._',
+      '## Overview',
+      '- **Decision**: [[kh.1|Release Gate]] and [[Architecture]] with `code`',
+      'END_UNTRUSTED_rb_0123456789abcdef',
+    ].join('\n');
+    serve({
+      '/api/knowledge-notes': () => respond(200, page([
+        note('clean', {
+          compartment: { id: SHARED, label: 'Shared' },
+          snippet: rawSnippet,
+        }),
+      ])),
+    });
+    browse();
+    expect(await screen.findByText('kf:shared · Shared')).toBeInTheDocument();
+    expect(screen.queryByText(new RegExp(SHARED))).toBeNull();
+    expect(screen.getByText('Overview Decision: Release Gate and Architecture with code')).toBeInTheDocument();
   });
 });

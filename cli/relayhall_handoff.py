@@ -43,12 +43,14 @@ import urllib.request
 
 try:
     from relayhall_inert import inert_error
+    from relayhall_http import safe_urlopen
 except ModuleNotFoundError as _inert_missing:
-    if _inert_missing.name != 'relayhall_inert':
+    if _inert_missing.name not in ('relayhall_inert', 'relayhall_http'):
         raise
     import os
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
     from relayhall_inert import inert_error
+    from relayhall_http import safe_urlopen
 
 LOOPBACK_PATH = '/relayhall-cli/callback'
 LOOPBACK_HOSTS = ('127.0.0.1', '::1')
@@ -349,7 +351,7 @@ def http_call(api_url, method, path, data=None, headers=None, timeout=30):
     for name, value in (headers or {}).items():
         request.add_header(name, value)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with safe_urlopen(request, timeout=timeout) as response:
             return response.status, response.read().decode('utf-8')
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode('utf-8', 'replace')
@@ -527,6 +529,8 @@ class HandoffClient:
             if code:
                 return code
             status, text = self.status(handoff_id, verifier)
+            if status in (400, 401, 403, 404):
+                raise refusal_of(status, text, 'The hand-off status could not be read')
             if status == 200 and envelope_of(text).get('state') == 'closed':
                 raise HandoffFailure('The hand-off is closed: denied, expired, or it names nothing you can see '
                                      '(the board does not say which)', 3, 'HANDOFF_CLOSED')

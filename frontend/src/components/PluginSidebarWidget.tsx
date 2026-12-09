@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type { PluginInfo } from '../types/plugin';
-import { attachPluginBridge, trustedPluginMessage } from '../utils/pluginBridge';
+import { attachPluginBridge, attachPluginOpen, trustedPluginMessage } from '../utils/pluginBridge';
 
 /**
  * `ui.sidebar_widget` is `{path, height, grow?}` with height bounded 48..240
@@ -33,8 +33,14 @@ export function clampSidebarWidgetHeight(height: unknown): number {
  * visible label of the block the widget sits in (owner ruling E64). It used to
  * be derived from the plugin id ("<plugin-id> status"), which is a registry key,
  * not a name a person reading the sidebar would recognise.
+ *
+ * `onOpen` (card 6f981219, design C2) is the host's in-app router. With it, the frame may send
+ * `relayhall-plugin-open` to open one of the closed targets (`attachPluginOpen`); without it the message
+ * is never heard. The sandbox stays exactly as it is.
  */
-export function PluginSidebarWidget({plugin, title, section = false}:{plugin:PluginInfo; title:string; section?:boolean}) {
+export function PluginSidebarWidget({plugin, title, section = false, onOpen}:{
+  plugin:PluginInfo; title:string; section?:boolean; onOpen?:(to:string)=>void;
+}) {
   const base = import.meta.env.VITE_API_BASE_URL || '/api';
   if (!plugin.sidebar_widget) return null;
   const src = base + plugin.api_base + plugin.sidebar_widget.path;
@@ -44,7 +50,7 @@ export function PluginSidebarWidget({plugin, title, section = false}:{plugin:Plu
   const ceiling = grow ? SIDEBAR_WIDGET_GROW_CEILING : declared;
   // A different document/declaration must never inherit the previous widget's size.
   return <AdaptiveSidebarWidget key={JSON.stringify([plugin.name, src, declared, ceiling, section])}
-    name={plugin.name} title={title} base={base} src={src} declared={declared} ceiling={ceiling} section={section} />;
+    name={plugin.name} title={title} base={base} src={src} declared={declared} ceiling={ceiling} section={section} onOpen={onOpen} />;
 }
 
 /**
@@ -80,13 +86,23 @@ export function readFrameColorScheme(frame: HTMLIFrameElement | null): string {
   }
 }
 
-function AdaptiveSidebarWidget({name, title, base, src, declared, ceiling, section}: {
+function AdaptiveSidebarWidget({name, title, base, src, declared, ceiling, section, onOpen}: {
   name: string; title: string; base: string; src: string; declared: number; ceiling: number; section: boolean;
+  onOpen?: (to: string) => void;
 }) {
   const [height, setHeight] = useState(declared);
   // Section frames only: the element's colour scheme follows the document's, so the frame paints no backdrop.
   const [scheme, setScheme] = useState('normal');
   const iframe = useRef<HTMLIFrameElement>(null);
+  // The router is read through a ref, so a new function identity never re-attaches the bridge.
+  const openRef = useRef(onOpen);
+  openRef.current = onOpen;
+  const canOpen = typeof onOpen === 'function';
+  useEffect(() => {
+    const node = iframe.current;
+    if (!node || !canOpen) return;
+    return attachPluginOpen(node, to => openRef.current?.(to));
+  }, [canOpen]);
   useEffect(() => {
     const node = iframe.current;
     if (!node) return;

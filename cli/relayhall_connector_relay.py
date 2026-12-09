@@ -15,7 +15,12 @@ the recordings amendment E903 Finding 1, owner answer Q-A = A).
                    are joined into one request (at most 1 MiB and 1000 log
                    records); protobuf exports go one by one. Nothing is written
                    to disk but counts and codes; a full queue (8 MiB) answers
-                   503 with Retry-After so the harness keeps the data.
+                   503 with Retry-After so the harness keeps the data. The
+                   board's partial success is read for BOTH encodings (card
+                   8da753a7): the records it did not keep are counted
+                   (`rejectedRecords`) and named by the board's refusal codes
+                   (`rejectedBy`), so a relay that forwards everything while
+                   the board keeps nothing says so.
   telemetry on     writes the four managed keys into Claude Code's user
                    settings file `env` (in $CLAUDE_CONFIG_DIR, else ~/.claude)
                    so every Claude Code session of this user exports to the
@@ -70,6 +75,15 @@ STATE_FILE = "relay-state.json"
 SECRET_SHAPE = re.compile(r"[A-Za-z0-9_-]{43}")       # 32 random bytes, URL-safe base64, no padding
 DIGEST_SHAPE = re.compile(r"[0-9a-f]{64}")
 BOARD_CODE = re.compile(r"[A-Z][A-Z0-9_]{2,63}")
+# The board's partial-success message: "<count> <CODE>" pairs joined by "; " (otlpRejectionSummary).
+REJECTION_PAIR = re.compile(r"(\d{1,9}) ([A-Z][A-Z0-9_]{2,63})")
+REJECTED_BY_MAX_CODES = 32  # the state file stays bounded whatever a board answers
+REJECTED_UNNAMED = "UNNAMED"
+# A non-empty 2xx reply that is not an OTLP export response (an HTML page from a proxy, a truncated body): the
+# board's keeping of that batch is NOT confirmed, so its records are counted as rejected under this code. An EMPTY
+# 2xx body stays a full success (OTLP's own encoding of "nothing rejected").
+UNPARSEABLE_SUCCESS_BODY = "UNPARSEABLE_SUCCESS_BODY"
+_UNPARSEABLE = object()
 PORT_MIN, PORT_MAX = 1024, 65535
 
 # The Claude Code installer (S-B2; P-3106 & design v3 3.1(2)): Claude Code exports OTLP/HTTP protobuf
@@ -214,7 +228,7 @@ class Relay:
         self.threads = []
         self._bearer = None
         self.counts = {"received": 0, "forwarded": 0, "joined": 0, "batches": 0, "rejectedRecords": 0,
-                       "refused": {}, "dropped": {}}
+                       "rejectedBy": {}, "refused": {}, "dropped": {}}
         self.last_code = None
         self.last_forward_at = None
         self.status = "stopped"
@@ -288,9 +302,10 @@ class Relay:
                     size, records = size + len(item.body), records + item.records
             self.queued_bytes -= sum(len(item.body) for item in batch)
         if len(batch) == 1:
-            return first.encoding, first.body, 1
+            return first.encoding, first.body, 1, first.records
         joined = {"resourceLogs": [resource for item in batch for resource in item.document["resourceLogs"]]}
-        return JSON_TYPE, json.dumps(joined, separators=(",", ":")).encode("utf-8"), len(batch)
+        return (JSON_TYPE, json.dumps(joined, separators=(",", ":")).encode("utf-8"), len(batch),
+                sum(item.records for item in batch))
 
     def _post(self, encoding, body):
         """(status, answer, Retry-After seconds) for one board call; status None when the board was not reached."""
@@ -314,11 +329,18 @@ class Relay:
         value = (headers.get("Retry-After") if headers is not None else None) or ""
         retry_after = int(value) if value.isascii() and value.isdigit() and len(value) <= 6 else None
         answer = None
+        success_body = bool(data) and 200 <= status < 300
         if encoding == JSON_TYPE or (headers is not None and JSON_TYPE in (headers.get("Content-Type") or "")):
             try:
                 answer = json.loads(data.decode("utf-8")) if data else None
             except (UnicodeDecodeError, ValueError):
                 answer = None
+            if success_body and not isinstance(answer, dict):
+                answer = _UNPARSEABLE
+        elif success_body:
+            # A protobuf success is an ExportLogsServiceResponse: its partial_success is read into the JSON shape,
+            # so a protobuf export's refusals are counted exactly as a JSON export's are (card 8da753a7).
+            answer = protobuf_partial_success(data) or _UNPARSEABLE
         return status, answer, retry_after
 
     def _wait(self, seconds):
@@ -331,7 +353,7 @@ class Relay:
         batch = self._take()
         if batch is None:
             return False
-        encoding, body, exports = batch
+        encoding, body, exports, records = batch
         tries = waits = 0
         while True:
             status, answer, retry_after = self._post(encoding, body)
@@ -339,10 +361,7 @@ class Relay:
                 self.counts["forwarded"] += exports
                 self.counts["joined"] += exports - 1
                 self.counts["batches"] += 1
-                partial = (answer or {}).get("partialSuccess") if isinstance(answer, dict) else None
-                rejected = partial.get("rejectedLogRecords") if isinstance(partial, dict) else None
-                if isinstance(rejected, (int, str)) and str(rejected).isdigit():
-                    self.counts["rejectedRecords"] += int(rejected)
+                self._count_rejections(answer, exports if records is None else records)
                 self.last_forward_at = self.wall()
                 self.last_code = None
                 break
@@ -362,6 +381,37 @@ class Relay:
             break
         self._write_state()
         return True
+
+    def _count_rejections(self, answer, records):
+        """The board took the request but may have kept only part of it: count the records it refused, by its codes.
+        A refusal message that names no code is counted as UNNAMED, so the per-code counts always add up. A success
+        body that cannot be read confirms nothing: all `records` of the batch (one per export when the relay never
+        parsed it, as for protobuf) count as rejected under UNPARSEABLE_SUCCESS_BODY."""
+        if answer is _UNPARSEABLE:
+            self.counts["rejectedRecords"] += records
+            by_code = self.counts["rejectedBy"]
+            by_code[UNPARSEABLE_SUCCESS_BODY] = by_code.get(UNPARSEABLE_SUCCESS_BODY, 0) + records
+            return
+        partial = answer.get("partialSuccess") if isinstance(answer, dict) else None
+        if not isinstance(partial, dict):
+            return
+        rejected = partial.get("rejectedLogRecords")
+        if not (isinstance(rejected, (int, str)) and str(rejected).isdigit() and int(rejected) > 0):
+            return
+        rejected = int(rejected)
+        self.counts["rejectedRecords"] += rejected
+        message = partial.get("errorMessage") if isinstance(partial.get("errorMessage"), str) else ""
+        named = 0
+        by_code = self.counts["rejectedBy"]
+        for count, code in REJECTION_PAIR.findall(message[:1024]):
+            count = min(int(count), rejected - named)
+            if count <= 0:
+                break
+            key = code if code in by_code or len(by_code) < REJECTED_BY_MAX_CODES else REJECTED_UNNAMED
+            by_code[key] = by_code.get(key, 0) + count
+            named += count
+        if named < rejected:
+            by_code[REJECTED_UNNAMED] = by_code.get(REJECTED_UNNAMED, 0) + rejected - named
 
     def _drop(self, code, exports):
         self.counts["dropped"][code] = self.counts["dropped"].get(code, 0) + exports
@@ -501,6 +551,63 @@ class RelayDaemon:
         self.stopping.set()
 
 
+def _varint(data, at):
+    """(value, next offset) of a protobuf varint at `at`; ValueError when it runs off the end or past 64 bits."""
+    value = shift = 0
+    while True:
+        if at >= len(data) or shift > 63:
+            raise ValueError("varint")
+        byte = data[at]
+        at += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, at
+        shift += 7
+
+
+def _fields(data):
+    """The (field number, wire type, value) triples of one protobuf message: varints as ints, LEN as bytes."""
+    at, out = 0, []
+    while at < len(data):
+        key, at = _varint(data, at)
+        number, wire = key >> 3, key & 7
+        if wire == 0:
+            value, at = _varint(data, at)
+        elif wire == 2:
+            size, at = _varint(data, at)
+            if at + size > len(data):
+                raise ValueError("length")
+            value, at = data[at:at + size], at + size
+        elif wire == 1:
+            value, at = data[at:at + 8], at + 8
+        elif wire == 5:
+            value, at = data[at:at + 4], at + 4
+        else:
+            raise ValueError("wire type")
+        if at > len(data):
+            raise ValueError("truncated")
+        out.append((number, wire, value))
+    return out
+
+
+def protobuf_partial_success(data):
+    """An ExportLogsServiceResponse in the OTLP/JSON shape: {"partialSuccess": {"rejectedLogRecords", "errorMessage"}}
+    (field 1 partial_success; inside it field 1 rejected_log_records, field 2 error_message). None when it is not one."""
+    try:
+        partial = next((value for number, wire, value in _fields(bytes(data)) if number == 1 and wire == 2), None)
+        if partial is None:
+            return None
+        rejected, message = 0, ""
+        for number, wire, value in _fields(partial):
+            if number == 1 and wire == 0:
+                rejected = value
+            elif number == 2 and wire == 2:
+                message = value[:1024].decode("utf-8", "replace")
+    except ValueError:
+        return None
+    return {"partialSuccess": {"rejectedLogRecords": str(rejected), "errorMessage": message}}
+
+
 def read_state(folder):
     return collector_module._read_json(Path(folder) / STATE_FILE)
 
@@ -519,6 +626,10 @@ def state_line(folder):
         text += "; refused " + ", ".join(f"{code} {count}" for code, count in sorted(refused.items()))
     if state.get("rejectedRecords"):
         text += f"; {state['rejectedRecords']} record(s) the board did not keep"
+        by_code = state.get("rejectedBy") if isinstance(state.get("rejectedBy"), dict) else {}
+        if by_code:
+            text += " (" + ", ".join(f"{code} {count}" for code, count in
+                                     sorted(by_code.items(), key=lambda item: (-item[1], item[0]))) + ")"
     return text + f" (as of {state.get('updatedAt')})"
 
 
@@ -615,7 +726,7 @@ def _ours(record, key, value):
 
 
 def telemetry_on(manifest, environ, home, save_manifest, port=None, pick_port=free_port, make_secret=new_path_secret,
-                 now=None):
+                 now=None, statusline_command=None):
     """Turn Claude Code's export to the relay on (or rotate the path secret when it is on). Returns the lines to print."""
     telemetry_harness(manifest)
     record = manifest.get("telemetry") if isinstance(manifest.get("telemetry"), dict) else None
@@ -640,12 +751,25 @@ def telemetry_on(manifest, environ, home, save_manifest, port=None, pick_port=fr
     rotated = bool(record)
     new_env = dict(env, **FIXED_VALUES, **{ENDPOINT_KEY: endpoint})
     new_data = dict(data, env=new_env)
+    recorded_statusline = None
+    statusline_note = None
+    if statusline_command:
+        existing_sl = data.get("statusLine")
+        prev_sl = record.get("statusLine") if record else None
+        if "statusLine" not in data or (prev_sl is not None and existing_sl == prev_sl):
+            recorded_statusline = {"type": "command", "command": statusline_command}
+            new_data["statusLine"] = recorded_statusline
+            statusline_note = f"  statusLine {path}: installed RelayHall quota reader (rate_limits only)"
+        else:
+            statusline_note = f"  statusLine {path}: left existing statusLine untouched"
     stamp = now() if now else _iso(time.time())
     new_record = {"harness": CLAUDE_HARNESS, "settingsPath": str(path), "keys": MANAGED_KEYS,
                   "values": dict(FIXED_VALUES), "endpointSha256": digest_of(endpoint),
                   "createdFile": record.get("createdFile", not existed) if record else not existed,
                   "createdEnv": record.get("createdEnv", "env" not in data) if record else "env" not in data,
                   "enabledAt": record.get("enabledAt", stamp) if record else stamp, "updatedAt": stamp}
+    if recorded_statusline is not None:
+        new_record["statusLine"] = recorded_statusline
     before = {key: manifest.get(key) for key in ("telemetry", "relay")}
     manifest["telemetry"] = new_record
     manifest["relay"] = {"enabled": True, "port": chosen, "pathSecretSha256": digest_of(path_secret)}
@@ -660,12 +784,17 @@ def telemetry_on(manifest, environ, home, save_manifest, port=None, pick_port=fr
                 manifest[key] = value
         save_manifest(manifest)
         raise TelemetryRefusal(f"could not write {path} ({type(error).__name__}). Nothing was changed.") from None
-    return [f"Telemetry export {'rotated' if rotated else 'on'} for Claude Code.",
-            f"  settings   {path}: env {', '.join(MANAGED_KEYS)} (never OTEL_LOG_USER_PROMPTS)",
-            f"  relay      {shown_endpoint(chosen)}" + (" (a new path secret; the old one no longer works)"
-                                                          if rotated else ""),
-            "  ring runs  telemetry export off (each run reports its own usage once)",
-            "New Claude Code sessions export to the relay; sessions already open keep their old setting. " + RESTART_NOTE]
+    out = [f"Telemetry export {'rotated' if rotated else 'on'} for Claude Code.",
+           f"  settings   {path}: env {', '.join(MANAGED_KEYS)} (never OTEL_LOG_USER_PROMPTS)"]
+    if statusline_note:
+        out.append(statusline_note)
+    out.extend([
+        f"  relay      {shown_endpoint(chosen)}" + (" (a new path secret; the old one no longer works)"
+                                                      if rotated else ""),
+        "  ring runs  telemetry export off (each run reports its own usage once)",
+        "New Claude Code sessions export to the relay; sessions already open keep their old setting. " + RESTART_NOTE,
+    ])
+    return out
 
 
 def telemetry_off(manifest, environ, home, save_manifest):
@@ -705,6 +834,13 @@ def remove_settings(record):
     new_data = dict(data, env=env)
     if not env and record.get("createdEnv"):
         new_data.pop("env")
+    recorded_sl = record.get("statusLine")
+    if recorded_sl is not None and "statusLine" in new_data:
+        if new_data["statusLine"] == recorded_sl:
+            removed.append("statusLine")
+            new_data.pop("statusLine")
+        else:
+            kept.append("statusLine")
     if removed:
         if not new_data and record.get("createdFile"):
             path.unlink()
@@ -738,6 +874,17 @@ def telemetry_status(manifest, environ, home, folder):
             theirs = sorted(key for key in env if is_export_key(key))
             lines.append(f"  settings   {path}" + (f": sets {', '.join(theirs)} (not the connector's)" if theirs else
                                                    (": no export key" if existed else ": no such file")))
+        rec_sl = record.get("statusLine") if record else None
+        if rec_sl is not None:
+            if "statusLine" not in data:
+                sl_state = "missing"
+            elif data["statusLine"] == rec_sl:
+                sl_state = "managed (RelayHall quota reader)"
+            else:
+                sl_state = "changed (custom statusLine left in place)"
+        else:
+            sl_state = "custom (not managed by RelayHall)" if "statusLine" in data else "not set"
+        lines.append(f"  statusLine {sl_state}")
     except TelemetryRefusal as refusal:
         lines.append(f"  settings   unreadable: {refusal}".replace(" Nothing was changed.", ""))
     if relay.get("enabled"):

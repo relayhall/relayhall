@@ -49,11 +49,11 @@ vi.mock('../components/tasks/TaskColumn', () => ({
     </section>
   ),
 }));
-vi.mock('../components/Toast', () => ({ ToastContainer: () => null }));
+vi.mock('../components/Toast', () => ({ TOAST_UNTIL_CLOSED: Number.POSITIVE_INFINITY, ToastContainer: () => null }));
 
 const ALL_STATUSES = ['ideas', 'todo', 'in-progress', 'review', 'stuck', 'completed', 'archived'];
 const createBoardColumns = () => Object.fromEntries(
-  ALL_STATUSES.map(status => [status, { items: [], total: 0, offset: 0, limit: 6, hasMore: false }]),
+  ALL_STATUSES.map(status => [status, { items: [] as unknown[], total: 0, offset: 0, limit: 6, hasMore: false }]),
 );
 let boardColumns = createBoardColumns();
 let scopeIds: string[] = [];
@@ -82,11 +82,28 @@ const flushRequests = async () => {
   });
 };
 
+// Card 861605b5 (owner E1434): the outcome is a toast with follow-up actions,
+// never a standing results panel. The toast hook is mocked, so a test reaches
+// an action through the arguments the page handed it.
+const DETAILS = [expect.objectContaining({ label: 'Details' })];
+const SUCCESS_ACTIONS = [expect.objectContaining({ label: 'Show archived' }), expect.objectContaining({ label: 'View in Timeline' })];
+const toastAction = (mock: typeof toastWarning, label: string, call = 0) => {
+  const actions = mock.mock.calls[call]?.[2] as Array<{ label: string; onClick: () => void }> | undefined;
+  const action = actions?.find(entry => entry.label === label);
+  expect(action, `toast action ${label}`).toBeDefined();
+  return action!;
+};
+const openDetails = async (call = 0) => {
+  await act(async () => { toastAction(toastWarning, 'Details', call).onClick(); });
+  return screen.getByRole('dialog');
+};
+
 const renderTasksPage = async (initialEntry = '/tasks') => {
   render(
     <MemoryRouter initialEntries={[initialEntry]}>
       <Routes>
         <Route path="/tasks" element={<TasksPage />} />
+        <Route path="/action-center" element={<p data-testid="action-center-landed">Action Center</p>} />
       </Routes>
     </MemoryRouter>,
   );
@@ -170,7 +187,7 @@ describe('bulk archive-completed of the filtered scope (E3)', () => {
     await flushRequests();
     expect(bulkCalls).toHaveLength(1);
     expect(bulkCalls[0].taskIds).toEqual(scopeIds);
-    expect(toastSuccess).toHaveBeenCalledWith('Archived 3 completed tasks');
+    expect(toastSuccess).toHaveBeenCalledWith('Archived 3 completed tasks', 8000, SUCCESS_ACTIONS);
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
@@ -201,8 +218,8 @@ describe('bulk archive-completed of the filtered scope (E3)', () => {
     expect(bulkCalls).toHaveLength(9);
     expect(bulkCalls.every(call => call.taskIds.length <= 50)).toBe(true);
     expect(bulkCalls.reduce((sum, call) => sum + call.taskIds.length, 0)).toBe(450);
-    expect(toastSuccess).toHaveBeenCalledWith('Archived 449 completed tasks');
-    expect(toastWarning).toHaveBeenCalledWith('1 task was not archived (Task is no longer completed: 1). View archive results for details.', 10000);
+    expect(toastSuccess).toHaveBeenCalledWith('Archived 449 completed tasks', 8000, SUCCESS_ACTIONS);
+    expect(toastWarning).toHaveBeenCalledWith('1 task was not archived (Task is no longer completed: 1).', Infinity, DETAILS);
   });
 
   test('an empty scope warns instead of opening the dialog', async () => {
@@ -258,7 +275,7 @@ test('owner sees refusal reference and no successful archive count', async () =>
  scopeIds=[uuid(1)];
  bulkResponder=body=>({status:200,payload:{success:true,results:body.taskIds.map(id=>({id,archived:false,code:'FORBIDDEN',error:'SECRET',errorId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'})),archivedCount:0,failedCount:1}});
  await renderTasksPage(); fireEvent.click(screen.getByRole('button',{name:'Archive completed'})); await flushRequests();fireEvent.click(screen.getByRole('button',{name:'Archive 1'}));await flushRequests();
- expect(toastSuccess).not.toHaveBeenCalled();expect(toastWarning).toHaveBeenCalledWith('1 task was not archived (Lifecycle authority does not permit archival: 1). View archive results for details.',10000);
+ expect(toastSuccess).not.toHaveBeenCalled();expect(toastWarning).toHaveBeenCalledWith('1 task was not archived (Lifecycle authority does not permit archival: 1).',Infinity, DETAILS);
 });
 
 const diagnosticUuid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -278,12 +295,16 @@ test.each(diagnosticCases)('request failure with %s diagnostic keeps warning and
   fireEvent.click(screen.getByRole('button', {name: 'Archive completed'})); await flushRequests();
   fireEvent.click(screen.getByRole('button', {name: 'Archive 1'})); await flushRequests(); await flushRequests();
   expect(toastSuccess).not.toHaveBeenCalled();
-  expect(toastWarning).toHaveBeenCalledWith('1 task outcome is unconfirmed (Bulk archive failed: 1). View archive results for details.', 10000);
-  if (reference) expect(screen.getByText(diagnosticUuid)).toBeInTheDocument();
+  expect(toastWarning).toHaveBeenCalledWith('1 task outcome is unconfirmed (Bulk archive failed: 1).', Infinity, DETAILS);
+  // No standing results panel (E1434): nothing is open until Details is chosen.
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByText(uuid(1))).toBeNull();
   expect(document.body.textContent).not.toContain('SECRET');
   expect(boardReads()).toBeGreaterThan(before);
-  expect(document.querySelector('section[data-status="archived"]')).not.toBeNull();
-  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(document.querySelector('section[data-status="archived"]')).toBeNull();
+  const dialog = await openDetails();
+  if (reference) expect(screen.getByText(diagnosticUuid)).toBeInTheDocument();
+  expect(dialog.textContent).not.toContain('SECRET');
 });
 test.each(diagnosticCases)('per-item failure with %s diagnostic keeps warning and refresh', async (_label, errorId, reference) => {
   scopeIds = [uuid(1)];
@@ -294,12 +315,16 @@ test.each(diagnosticCases)('per-item failure with %s diagnostic keeps warning an
   fireEvent.click(screen.getByRole('button', {name: 'Archive completed'})); await flushRequests();
   fireEvent.click(screen.getByRole('button', {name: 'Archive 1'})); await flushRequests(); await flushRequests();
   expect(toastSuccess).not.toHaveBeenCalled();
-  expect(toastWarning).toHaveBeenCalledWith('1 task was not archived (Lifecycle authority does not permit archival: 1). View archive results for details.', 10000);
-  if (reference) expect(screen.getByText(diagnosticUuid)).toBeInTheDocument();
+  expect(toastWarning).toHaveBeenCalledWith('1 task was not archived (Lifecycle authority does not permit archival: 1).', Infinity, DETAILS);
+  // No standing results panel (E1434): nothing is open until Details is chosen.
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByText(uuid(1))).toBeNull();
   expect(document.body.textContent).not.toContain('SECRET');
   expect(boardReads()).toBeGreaterThan(before);
-  expect(document.querySelector('section[data-status="archived"]')).not.toBeNull();
-  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(document.querySelector('section[data-status="archived"]')).toBeNull();
+  const dialog = await openDetails();
+  if (reference) expect(screen.getByText(diagnosticUuid)).toBeInTheDocument();
+  expect(dialog.textContent).not.toContain('SECRET');
 });
 
 test('eight denials retain every task and reference, concise toast and complete copy', async () => {
@@ -311,16 +336,17 @@ test('eight denials retain every task and reference, concise toast and complete 
  await renderTasksPage();
  fireEvent.click(screen.getByRole('button', {name: 'Archive completed'})); await flushRequests();
  fireEvent.click(screen.getByRole('button', {name: 'Archive 8'})); await flushRequests();
- expect(toastWarning).toHaveBeenCalledWith('8 tasks were not archived (Task is no longer completed: 8). View archive results for details.', 10000);
+ expect(toastWarning).toHaveBeenCalledWith('8 tasks were not archived (Task is no longer completed: 8).', Infinity, DETAILS);
  expect(toastSuccess).not.toHaveBeenCalled();
- fireEvent.click(screen.getByText('View archive results (8 tasks)'));
- for (const id of scopeIds) expect(screen.getByText(id)).toBeInTheDocument();
+ await openDetails();
+ // Every Task is named and linked (by a short id here: the board window held none of them).
+ for (const id of scopeIds) expect(screen.getByRole('link', {name: `Task ${id.slice(0, 8)}`})).toHaveAttribute('href', `/tasks/${id}`);
  for (const ref of refs) expect(screen.getByText(ref)).toBeInTheDocument();
- expect(screen.getAllByText('NOT_COMPLETED')).toHaveLength(8);
- fireEvent.click(screen.getByRole('button', {name: 'Copy archive results'})); await flushRequests();
+ expect(screen.getAllByText(/Task is no longer completed/)).toHaveLength(8);
+ fireEvent.click(screen.getByRole('button', {name: 'Copy details'})); await flushRequests();
  expect(writeText.mock.calls[0][0].split('\n')).toHaveLength(8);
  for (const id of [...scopeIds, ...refs]) expect(writeText.mock.calls[0][0]).toContain(id);
- expect(screen.getByText('Results copied')).toBeInTheDocument();
+ expect(screen.getByText('Details copied')).toBeInTheDocument();
  expect(document.body.textContent).not.toContain('SECRET');
 });
 test('copy denial is honest and leaves complete details available', async () => {
@@ -329,10 +355,10 @@ test('copy denial is honest and leaves complete details available', async () => 
  Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {writeText: vi.fn().mockRejectedValue(new Error('SECRET'))}});
  await renderTasksPage(); fireEvent.click(screen.getByRole('button', {name: 'Archive completed'})); await flushRequests();
  fireEvent.click(screen.getByRole('button', {name: 'Archive 1'})); await flushRequests();
- fireEvent.click(screen.getByText('View archive results (1 task)'));
- fireEvent.click(screen.getByRole('button', {name: 'Copy archive results'})); await flushRequests();
- expect(screen.getByText('Could not copy results. Select and copy the details below.')).toBeInTheDocument();
- expect(screen.getByText(uuid(1))).toBeInTheDocument();
+ await openDetails();
+ fireEvent.click(screen.getByRole('button', {name: 'Copy details'})); await flushRequests();
+ expect(screen.getByText('Could not copy the details. Select and copy them above.')).toBeInTheDocument();
+ expect(screen.getByRole('link', {name: `Task ${uuid(1).slice(0, 8)}`})).toBeInTheDocument();
  expect(document.body.textContent).not.toContain('SECRET');
 });
 test.each([{results: []}, {results: [{id: uuid(1), archived: true}, {id: uuid(1), archived: true}]}])('missing or duplicate response outcome remains unconfirmed', async ({results}) => {
@@ -340,15 +366,17 @@ test.each([{results: []}, {results: [{id: uuid(1), archived: true}, {id: uuid(1)
  bulkResponder = () => ({status: 200, payload: {success: true, results}});
  await renderTasksPage(); fireEvent.click(screen.getByRole('button', {name: 'Archive completed'})); await flushRequests();
  fireEvent.click(screen.getByRole('button', {name: 'Archive 1'})); await flushRequests();
- expect(screen.getByText(/Outcome not confirmed/)).toBeInTheDocument();
  expect(toastSuccess).not.toHaveBeenCalled();
+ await openDetails();
+ expect(screen.getByText(/Outcome not confirmed/)).toBeInTheDocument();
 });
 test('top-level failure after possible partial writes never claims all tasks denied', async () => {
  scopeIds = [uuid(1), uuid(2)];
  bulkResponder = () => ({status: 500, payload: {success: false, code: 'BULK_ARCHIVE_FAILED'}});
  await renderTasksPage(); fireEvent.click(screen.getByRole('button', {name: 'Archive completed'})); await flushRequests();
  fireEvent.click(screen.getByRole('button', {name: 'Archive 2'})); await flushRequests();
- expect(toastWarning).toHaveBeenCalledWith('2 task outcomes are unconfirmed (Bulk archive failed: 2). View archive results for details.', 10000);
+ expect(toastWarning).toHaveBeenCalledWith('2 task outcomes are unconfirmed (Bulk archive failed: 2).', Infinity, DETAILS);
+ await openDetails();
  expect(screen.getAllByText(/Outcome not confirmed/)).toHaveLength(2);
  expect(toastSuccess).not.toHaveBeenCalled();
 });
@@ -359,10 +387,10 @@ test('duplicate returned diagnostics stay complete while outcome stays unconfirm
  const writeText = vi.fn().mockResolvedValue(undefined); Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {writeText}});
  await renderTasksPage(); fireEvent.click(screen.getByRole('button', {name: 'Archive completed'})); await flushRequests();
  fireEvent.click(screen.getByRole('button', {name: 'Archive 1'})); await flushRequests();
- fireEvent.click(screen.getByText('View archive results (1 task)'));
+ await openDetails();
  expect(screen.getByText(/Outcome not confirmed/)).toBeInTheDocument();
  for (const ref of refs) expect(screen.getByText(ref)).toBeInTheDocument();
- fireEvent.click(screen.getByRole('button', {name: 'Copy archive results'})); await flushRequests();
+ fireEvent.click(screen.getByRole('button', {name: 'Copy details'})); await flushRequests();
  for (const ref of refs) expect(writeText.mock.calls[0][0]).toContain(ref);
 });
 
@@ -403,7 +431,7 @@ describe('keyed bulk archive retry and read-back (card 2bc7b303, E960 item 3)', 
     expect(bulkCalls).toHaveLength(2);
     expect(bulkCalls[1].taskIds).toEqual(bulkCalls[0].taskIds);
     expect(bulkKeys[1]).toBe(bulkKeys[0]);
-    expect(toastSuccess).toHaveBeenCalledWith('Archived 2 completed tasks');
+    expect(toastSuccess).toHaveBeenCalledWith('Archived 2 completed tasks', 8000, SUCCESS_ACTIONS);
     expect(toastWarning).not.toHaveBeenCalled();
   });
 
@@ -428,7 +456,7 @@ describe('keyed bulk archive retry and read-back (card 2bc7b303, E960 item 3)', 
     await openAndConfirm(1);
     expect(keys).toHaveLength(2);
     expect(keys[1]).toBe(keys[0]);
-    expect(toastSuccess).toHaveBeenCalledWith('Archived 1 completed task');
+    expect(toastSuccess).toHaveBeenCalledWith('Archived 1 completed task', 8000, SUCCESS_ACTIONS);
   });
 
   test('the read-back drift is shown with the archive results', async () => {
@@ -442,8 +470,137 @@ describe('keyed bulk archive retry and read-back (card 2bc7b303, E960 item 3)', 
       },
     });
     await openAndConfirm(1);
-    expect(toastWarning).toHaveBeenCalledWith('The read-back found 1 difference between the answer and the board. View archive results for details.', 10000);
+    expect(toastWarning).toHaveBeenCalledWith('The read-back found 1 difference between the answer and the board.', Infinity, DETAILS);
+    await openDetails();
     const list = screen.getByRole('list', { name: 'Read-back differences' });
     expect(list.textContent).toBe(`${uuid(1)} status: expected archived, found todo`);
+  });
+});
+
+test('completing bulk archive leaves showArchived false while manual toggle still reveals archived tasks', async () => {
+  scopeIds = [uuid(1), uuid(2)];
+  await renderTasksPage();
+  expect(document.querySelector('section[data-status="archived"]')).toBeNull();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Archive completed' }));
+  await flushRequests();
+  fireEvent.click(screen.getByRole('button', { name: 'Archive 2' }));
+  await flushRequests();
+  await flushRequests();
+
+  expect(toastSuccess).toHaveBeenCalledWith('Archived 2 completed tasks', 8000, SUCCESS_ACTIONS);
+  expect(document.querySelector('section[data-status="archived"]')).toBeNull();
+  const toggleBtn = screen.getByRole('button', { name: 'Show archived' });
+  expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+
+  fireEvent.click(toggleBtn);
+  await flushRequests();
+  expect(document.querySelector('section[data-status="archived"]')).not.toBeNull();
+  expect(screen.getByRole('button', { name: 'Show archived' })).toHaveAttribute('aria-pressed', 'true');
+});
+
+describe('the outcome is a toast, never a standing results panel (card 861605b5, owner E1434)', () => {
+  // bulkResponder is file state: start every case here from a clean archive.
+  beforeEach(() => {
+    bulkResponder = body => ({ status: 200, payload: { success: true, results: body.taskIds.map(id => ({ id, archived: true, code: 'ARCHIVED' })) } });
+  });
+  const titled = (index: number, title: string) => ({ id: uuid(index), title, status: 'completed', priority: 'normal', tags: [], subtasks: [] });
+
+  test('a clean archive leaves no panel and no raw id on the page; the toast offers Show archived and View in Timeline', async () => {
+    scopeIds = [uuid(1), uuid(2), uuid(3)];
+    boardColumns.completed = { items: [titled(1, 'Retire the legacy webhook signer'), titled(2, 'Write the Connector hold runbook'), titled(3, 'Pin the MCP protocol revision')], total: 3, offset: 0, limit: 50, hasMore: false };
+    await renderTasksPage();
+    fireEvent.click(screen.getByRole('button', { name: 'Archive completed' }));
+    await flushRequests();
+    fireEvent.click(screen.getByRole('button', { name: 'Archive 3' }));
+    await flushRequests();
+    await flushRequests();
+
+    expect(toastSuccess).toHaveBeenCalledWith('Archived 3 completed tasks', 8000, SUCCESS_ACTIONS);
+    expect(toastWarning).not.toHaveBeenCalled();
+    expect(screen.queryByRole('region', { name: 'Archive results' })).toBeNull();
+    expect(document.querySelector('.archive-results, .archive-details')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    for (const index of [1, 2, 3]) expect(document.body.textContent).not.toContain(uuid(index));
+
+    // "Show archived" is the page's own reveal, the same as the toolbar toggle.
+    expect(document.querySelector('section[data-status="archived"]')).toBeNull();
+    await act(async () => { toastAction(toastSuccess, 'Show archived').onClick(); });
+    expect(document.querySelector('section[data-status="archived"]')).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Show archived' })).toHaveAttribute('aria-pressed', 'true');
+
+    // The durable record: one "Task archived" Timeline entry per Task, by title.
+    await act(async () => { toastAction(toastSuccess, 'View in Timeline').onClick(); });
+    expect(screen.getByTestId('action-center-landed')).toBeInTheDocument();
+  });
+
+  test('a partial archive names the skipped Tasks by title, as links, behind Details', async () => {
+    scopeIds = [uuid(1), uuid(2), uuid(3)];
+    boardColumns.completed = { items: [titled(1, 'Retire the legacy webhook signer'), titled(2, 'Write the Connector hold runbook'), titled(3, 'Pin the MCP protocol revision')], total: 3, offset: 0, limit: 50, hasMore: false };
+    bulkResponder = body => ({ status: 200, payload: { success: true, results: body.taskIds.map(id => id === uuid(3)
+      ? { id, archived: false, code: 'LIFECYCLE_POLICY_DENIED' }
+      : { id, archived: true, code: 'ARCHIVED' }) } });
+    await renderTasksPage();
+    fireEvent.click(screen.getByRole('button', { name: 'Archive completed' }));
+    await flushRequests();
+    fireEvent.click(screen.getByRole('button', { name: 'Archive 3' }));
+    await flushRequests();
+    await flushRequests();
+
+    expect(toastSuccess).toHaveBeenCalledWith('Archived 2 completed tasks', 8000, SUCCESS_ACTIONS);
+    expect(toastWarning).toHaveBeenCalledWith('1 task was not archived (Lifecycle policy denied archival: 1).', Infinity, DETAILS);
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    const dialog = await openDetails();
+    expect(dialog).toHaveAccessibleName('1 of 3 tasks not archived');
+    const list = screen.getByRole('list', { name: 'Tasks not archived' });
+    expect(list.querySelectorAll('li')).toHaveLength(1);
+    expect(screen.getByRole('link', { name: 'Pin the MCP protocol revision' })).toHaveAttribute('href', `/tasks/${uuid(3)}`);
+    expect(list.textContent).toContain('Lifecycle policy denied archival');
+    expect(list.textContent).not.toContain(uuid(3));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    await flushRequests();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+describe('bulk archive leftovers (card 861605b5, subtask 2087602)', () => {
+  test('subtask 2087602: Archive details can be reopened after closing, and light-theme toast uses opaque elevated surface', async () => {
+    scopeIds = [uuid(1), uuid(2)];
+    bulkResponder = body => ({
+      status: 200,
+      payload: {
+        success: true,
+        results: body.taskIds.map((id, index) => index === 0
+          ? { id, archived: false, code: 'NOT_COMPLETED', error: 'Task is stuck' }
+          : { id, archived: true, code: 'ARCHIVED' }),
+        archivedCount: 1,
+        failedCount: 1,
+      },
+    });
+    await renderTasksPage();
+    expect(screen.queryByRole('button', { name: 'Archive details' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Archive completed' }));
+    await flushRequests();
+    fireEvent.click(screen.getByRole('button', { name: 'Archive 2' }));
+    await flushRequests();
+
+    const firstDialog = await openDetails();
+    expect(firstDialog).toHaveTextContent('Task is no longer completed');
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    await flushRequests();
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    const reopenBtn = screen.getByRole('button', { name: 'Archive details' });
+    fireEvent.click(reopenBtn);
+    await flushRequests();
+    const reopenedDialog = screen.getByRole('dialog');
+    expect(reopenedDialog).toHaveTextContent('Task is no longer completed');
+
+    const toastCss = (await import('fs')).readFileSync('src/components/Toast.css', 'utf8');
+    expect(toastCss).toMatch(/\.toast\s*\{[^}]*background:\s*var\(--bg-elevated\)/s);
+    expect(toastCss).not.toMatch(/\.toast\s*\{[^}]*background:\s*var\(--scrim\)/s);
   });
 });

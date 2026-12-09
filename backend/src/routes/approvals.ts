@@ -55,6 +55,11 @@ import {
 } from '../services/ApprovalService';
 import { AgentMintError } from '../services/AgentMintService';
 import { StepUpError, stepUpChallengeBody } from '../services/StepUpService';
+import { connectorSelectabilityService } from '../services/ConnectorSelectabilityService';
+import { ConsentFingerprintsRequiredError, ContentChangedSinceViewError } from '../services/TaskContentConsentService';
+import { actorFromRequest } from '../middleware/sharedAuthorization';
+import { RequestFaultError } from '../utils/httpErrors';
+import { pool } from '../db/connection';
 import { credentialLifecycleService } from '../services/CredentialLifecycleService';
 import { auditService } from '../services/AuditService';
 import { requireSessionViewer, type SessionViewer } from './warrants';
@@ -75,19 +80,42 @@ import {
   NOTE_ERASE_RECEIPT_STEP_UP_ACTION, NoteEraseReceiptError, recordNoteEraseReceipt,
 } from '../services/KnowledgeNoteEraseChangeTargets';
 import {
-  approvalHubService, approvalDeciderStanding, HUB_KINDS, HUB_STATUS_FILTERS, isHubGroupFilter,
+  approvalHubService, approvalDeciderStanding, fingerprintConfirmationFor, requesterAccountIdsFor,
+  HUB_KINDS, HUB_STATUS_FILTERS, isHubGroupFilter,
   type HubKind, type HubStatusFilter,
 } from '../services/ApprovalHubService';
-import { actorFromRequest } from '../middleware/sharedAuthorization';
 import { loginClientKey } from '../middleware/loginRateLimit';
 import { deviceKeyOf } from '../utils/stepUpGrace';
+import { bulkChangeRequestService } from '../services/BulkChangeRequestService';
+import { listMyRequests, parseMyRequestsQuery } from '../services/MyRequestsService';
 
 const router = Router();
 
 function sendApprovalError(res: Response, e: unknown): boolean {
+  if (e instanceof ContentChangedSinceViewError) {
+    res.status(e.status).json({
+      error: 'Conflict',
+      code: e.code,
+      message: e.message,
+      changedFields: e.changedFields,
+      currentFields: e.currentFields,
+      currentDigest: e.currentDigest,
+      details: {
+        changedFields: e.changedFields,
+        currentFields: e.currentFields,
+        currentDigest: e.currentDigest,
+      },
+    });
+    return true;
+  }
+  if (e instanceof ConsentFingerprintsRequiredError) {
+    res.status(e.status).json({ error: 'Refused', code: e.code, message: e.message });
+    return true;
+  }
   if (e instanceof ApprovalError || e instanceof AgentMintError || e instanceof StepUpError) {
     res.status(e.status).json({
       error: 'Refused', code: e.code, message: e.message,
+      ...(e instanceof AgentMintError && e.details !== undefined ? { details: e.details } : {}),
       // AZ-A9 clause 11: {rule, subject, clause} on every AZ-A9 refusal.
       ...(e instanceof ApprovalError && e.refusal ? e.refusal : {}),
       // Card 7a99d63e (SU-14): what to step up for, on STEP_UP_REQUIRED.
@@ -171,6 +199,10 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
   const viewer = await requireApprovalsViewer(req, res);
   if (!viewer) return;
   try {
+    if (req.query.view === 'mine') {
+      await listMine(req, res, viewer);
+      return;
+    }
     if (req.query.view !== undefined) {
       await listHub(req, res, viewer);
       return;
@@ -188,9 +220,18 @@ router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
     const found = await approvalService.list(standing, statusFilter, kindFilter);
     // E325 section 6: a change item its requester lists carries the field diff only, never the decider.
     const erasureViewer = { isRoot: viewer.isRoot, administratorOk: viewer.administrator.ok };
-    const listed = await Promise.all(found.map(async (approval) => (
-      approval.kind === 'change' && await changeRequestService.requesterSideOf(changeViewer(viewer), approval)
-        ? recordWithRequesterFulfilment(req, changeRecordForRequester(approval)) : changeRecordForErasureViewer(approval, erasureViewer))));
+    const viewerActor = req.authorizationActor ?? actorFromRequest(req);
+    const fpRecords = found.filter((a) => a.kind === 'change' && a.change && changeTargetNeedsFingerprint(a.change.targetType));
+    const requesterAccounts = fpRecords.length > 0 ? await requesterAccountIdsFor(fpRecords) : new Map<string, string | null>();
+    const listed = await Promise.all(found.map(async (approval) => {
+      const requesterSide = approval.kind === 'change' && await changeRequestService.requesterSideOf(changeViewer(viewer), approval);
+      const mapped = requesterSide
+        ? await recordWithRequesterFulfilment(req, changeRecordForRequester(approval))
+        : changeRecordForErasureViewer(approval, erasureViewer);
+      const redacted = await bulkChangeRequestService.redactApprovalRecord(viewerActor, mapped);
+      const fp = !requesterSide ? fingerprintConfirmationFor(approval, requesterAccounts, viewer.principalId) : undefined;
+      return fp ? { ...redacted, fingerprintConfirmation: fp } : redacted;
+    }));
     res.json({
       success: true,
       approvals: listed.some((approval) => approval.accessRequest)
@@ -215,7 +256,7 @@ const refuseFilter = (res: Response, message: string): void => {
  * never a silently wider list.
  */
 async function listHub(req: AuthRequest, res: Response, viewer: ApprovalsViewer): Promise<void> {
-  if (req.query.view !== 'hub') { refuseFilter(res, 'view must be hub'); return; }
+  if (req.query.view !== 'hub') { refuseFilter(res, 'view must be hub or mine'); return; }
   const status = req.query.status === undefined ? 'pending' : req.query.status;
   if (typeof status !== 'string' || !(HUB_STATUS_FILTERS as readonly string[]).includes(status)) {
     refuseFilter(res, `status must be one of ${HUB_STATUS_FILTERS.join(', ')}`);
@@ -254,6 +295,27 @@ async function listHub(req: AuthRequest, res: Response, viewer: ApprovalsViewer)
   res.json({ success: true, view: 'hub', approvals: shown });
 }
 
+/**
+ * `GET /approvals?view=mine[&status=][&kind=][&targetType=][&filedBy=][&needs=][&limit=][&cursor=]`
+ * — My requests (design v0.2 sections 2 and 3.1; card aa3f2a58, slice S1):
+ * every request filed by this session's own chain (the person, her
+ * Connectors, their Agents), checked live; an administrator session or root
+ * sees NO wider list here. A value outside the grammar is a 400, never a wider
+ * list; the body carries no count and no echo of the filters, so an outside
+ * `filedBy` answers exactly as an unknown one.
+ */
+async function listMine(req: AuthRequest, res: Response, viewer: ApprovalsViewer): Promise<void> {
+  const parsed = parseMyRequestsQuery(req.query as Record<string, unknown>);
+  if (!parsed.ok) { refuseFilter(res, parsed.message); return; }
+  const page = await listMyRequests({
+    principalId: viewer.principalId,
+    handle: req.userId ?? null,
+    actor: req.authorizationActor ?? actorFromRequest(req),
+    decider: { isRoot: viewer.isRoot, administratorOk: viewer.administrator.ok, authMethod: viewer.authMethod },
+  }, parsed.query);
+  res.json({ success: true, view: 'mine', approvals: page.approvals, limit: parsed.query.limit, nextCursor: page.nextCursor });
+}
+
 // GET /approvals/:id — one approval with its event ledger.
 router.get('/:id', async (req: AuthRequest, res: Response): Promise<void> => {
   const viewer = await requireApprovalsViewer(req, res);
@@ -289,10 +351,18 @@ router.get('/:id', async (req: AuthRequest, res: Response): Promise<void> => {
     const events = await approvalService.events(approval.id);
     // W95 section 4.3: the decider's view carries the server's decision digest while a switch is on.
     const offer = requesterView ? undefined : (await approvalService.stepUpOffers([approval.id])).get(approval.id.toLowerCase());
+    const viewerActor = req.authorizationActor ?? actorFromRequest(req);
+    const rawApproval = requesterView ? await recordWithRequesterFulfilment(req, changeRecordForRequester(described))
+      : changeRecordForErasureViewer(described, { isRoot: viewer.isRoot, administratorOk: viewer.administrator.ok });
+    const redactedApproval = await bulkChangeRequestService.redactApprovalRecord(viewerActor, rawApproval, undefined, { includeDrift: true });
+    const fpNeeded = !requesterView && approval.kind === 'change' && approval.change
+      && changeTargetNeedsFingerprint(approval.change.targetType);
+    const fp = fpNeeded
+      ? fingerprintConfirmationFor(approval, await requesterAccountIdsFor([approval]), viewer.principalId)
+      : undefined;
     res.json({
       success: true,
-      approval: requesterView ? await recordWithRequesterFulfilment(req, changeRecordForRequester(described))
-        : changeRecordForErasureViewer(described, { isRoot: viewer.isRoot, administratorOk: viewer.administrator.ok }),
+      approval: fp ? { ...redactedApproval, fingerprintConfirmation: fp } : redactedApproval,
       events: requesterView ? changeEventsForRequester(events, approval.requesterPrincipalId) : events,
       decision,
       viewer: viewerStanding(viewer),
@@ -435,6 +505,10 @@ async function decide(req: AuthRequest, res: Response, decision: 'approve' | 'de
       editedObject: decision === 'approve' ? req.body?.editedObject : undefined,
       // E325 section 5.4 (kind change): the narrowed change, field by field.
       editedChange: decision === 'approve' ? req.body?.editedChange : undefined,
+      // Bulk v1.3: mandatory shownDigest for bulk approve.
+      shownDigest: decision === 'approve' ? req.body?.shownDigest : undefined,
+      // CC-2: 11-field consentDigests for Task task.connector_selection approvals.
+      consentDigests: decision === 'approve' ? req.body?.consentDigests : undefined,
       // KA-2: checked above, before the step-up; the apply checks it again in the transaction.
       fingerprintConfirmation: fingerprintItem ? req.body?.fingerprintConfirmation : undefined,
       denialReason: decision === 'deny' ? req.body?.reason : undefined,
@@ -444,12 +518,18 @@ async function decide(req: AuthRequest, res: Response, decision: 'approve' | 'de
       deciderRequest: approval.kind === 'change' ? changeDeciderRequestOf(req) : undefined,
       // clause 11 (credential kind): the decider session's scope set NOW.
       deciderScopes: req.scopes ?? [],
+      authorizationActor: req.authorizationActor ?? actorFromRequest(req),
       mintDeciderStanding,
       stepUpToken: typeof req.body?.stepUpToken === 'string' ? req.body.stepUpToken : '',
       // W95 round-1 N1: a grace or batch token is spent only by the session and device it was minted for.
       deciderSession: { sessionId: req.sessionId ?? null, deviceKey: deviceKeyOf(loginClientKey(req), req.headers['user-agent']) },
     }, auditActorFromRequest(req));
-    res.json({ success: true, approval: decided });
+    const redactedDecided = await bulkChangeRequestService.redactApprovalRecord(req.authorizationActor ?? actorFromRequest(req), decided);
+    if (redactedDecided.change?.bulkMode && redactedDecided.change?.bulkRun?.status === 'queued') {
+      res.status(202).json({ success: true, approval: redactedDecided, bulkRun: redactedDecided.change.bulkRun });
+      return;
+    }
+    res.json({ success: true, approval: redactedDecided });
   } catch (e) {
     if (sendApprovalError(res, e)) return;
     const errorId = logCaughtFailure(`[Approvals API] ${decision} failed:`, e);
@@ -502,6 +582,89 @@ router.post('/requests', async (req: AuthRequest, res: Response): Promise<void> 
   }
 });
 
+// POST /approvals/requests/preview-bulk — dry-run bulk preview (v1.3 §5.1).
+router.post('/requests/preview-bulk', async (req: AuthRequest, res: Response): Promise<void> => {
+  const viewer = await requireApprovalsViewer(req, res);
+  if (!viewer) return;
+  try {
+    const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body as Record<string, unknown> : {};
+    const preview = await bulkChangeRequestService.previewBulk({
+      door: 'session',
+      requesterPrincipalId: viewer.principalId,
+      requestingCredentialId: null,
+      authorizationActor: req.authorizationActor ?? actorFromRequest(req),
+      session: filingSession(req, viewer),
+      body,
+    });
+    res.json({ success: true, ...preview });
+  } catch (e) {
+    if (sendApprovalError(res, e)) return;
+    const errorId = logCaughtFailure('[Approvals API] bulk preview failed:', e);
+    res.status(500).json({ error: 'Internal Server Error', code: 'CHANGE_REQUEST_PREVIEW_FAILED', message: 'Failed to preview bulk change request', errorId });
+  }
+});
+
+// POST /approvals/requests/bulk — file a bulk change request on the SESSION door (v1.3 §5.1).
+router.post('/requests/bulk', async (req: AuthRequest, res: Response): Promise<void> => {
+  const viewer = await requireApprovalsViewer(req, res);
+  if (!viewer) return;
+  try {
+    const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body as Record<string, unknown> : {};
+    const approval = await bulkChangeRequestService.fileBulk({
+      door: 'session',
+      requesterPrincipalId: viewer.principalId,
+      requestingCredentialId: null,
+      authorizationActor: req.authorizationActor ?? actorFromRequest(req),
+      session: filingSession(req, viewer),
+      body,
+    }, auditActorFromRequest(req));
+    res.status(202).json({
+      success: true,
+      approval: await withRequesterFulfilment(req, await approvalService.requesterView(approval, req.authorizationActor ?? actorFromRequest(req))),
+    });
+  } catch (e) {
+    if (sendApprovalError(res, e)) return;
+    const errorId = logCaughtFailure('[Approvals API] bulk request failed:', e);
+    res.status(500).json({ error: 'Internal Server Error', code: 'CHANGE_REQUEST_FAILED', message: 'Failed to file bulk change request', errorId });
+  }
+});
+
+// GET /approvals/:id/bulk-items — live read-filtered bulk items (JSON or CSV) (E1030 / v1.3 §5.1).
+router.get('/:id/bulk-items', async (req: AuthRequest, res: Response): Promise<void> => {
+  const viewer = await requireApprovalsViewer(req, res);
+  if (!viewer) return;
+  try {
+    const approval = await approvalService.get(req.params.id);
+    if (await concealForeign(viewer, approval)) {
+      res.status(404).json({ error: 'Refused', code: 'APPROVAL_NOT_FOUND', message: 'No such approval' });
+      return;
+    }
+    const result = await bulkChangeRequestService.listBulkItems(
+      req.authorizationActor ?? actorFromRequest(req),
+      req.params.id,
+      req.query as Record<string, unknown>,
+    );
+    if (result.format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('X-RelayHall-Omitted-Unreadable-Count', String(result.omittedUnreadableCount));
+      res.send(result.csv ?? '');
+      return;
+    }
+    res.json({
+      success: true,
+      items: result.items,
+      nextCursor: result.nextCursor,
+      totalSnapshotCount: result.totalSnapshotCount,
+      visibleMatchingCount: result.visibleMatchingCount,
+      omittedUnreadableCount: result.omittedUnreadableCount,
+    });
+  } catch (e) {
+    if (sendApprovalError(res, e)) return;
+    const errorId = logCaughtFailure('[Approvals API] bulk-items read failed:', e);
+    res.status(500).json({ error: 'Internal Server Error', code: 'APPROVAL_READ_FAILED', message: 'Failed to read bulk items', errorId });
+  }
+});
+
 // GET /approvals/requests/preview — "what may I request here" (E325 section
 // 4.3): ?targetType=&targetId= or ?objectType=&targetId=, with an optional
 // granteePrincipalId, granteeType and sourceId. Writes nothing: no audit row,
@@ -530,12 +693,71 @@ router.get('/requests/preview', async (req: AuthRequest, res: Response): Promise
 // POST /approvals/:id/withdraw — the filing session lapses its OWN pending
 // change request, reason WITHDRAWN (E325 section 9.2). Anything else answers
 // exactly as an absent id.
+// POST /approvals/:id/revoke — Connector owner (or admin for non-person Connector) revokes an
+// approved task.connector_selection naming (§3(c) item 8; step-up task.connector_selection.revoke).
+router.post('/:id/revoke', async (req: AuthRequest, res: Response): Promise<void> => {
+  const viewer = await requireApprovalsViewer(req, res);
+  if (!viewer) return;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.id)) {
+    res.status(400).json({ error: 'Bad Request', code: 'INVALID_APPROVAL_ID', message: 'Invalid approval id' });
+    return;
+  }
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body as Record<string, unknown> : {};
+  const unknown = Object.keys(body).filter((k) => k !== 'stepUpToken' && k !== 'reason');
+  if (unknown.length > 0) {
+    res.status(400).json({ error: 'Bad Request', code: 'UNKNOWN_FIELD', message: `Unknown field '${unknown[0]}'` });
+    return;
+  }
+  if (body.reason !== undefined && typeof body.reason !== 'string') {
+    res.status(422).json({ error: 'Unprocessable Entity', code: 'INVALID_REQUEST', message: 'reason must be a string' });
+    return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await connectorSelectabilityService.revokeApprovedSelection(client, {
+      approvalId: req.params.id,
+      actorPrincipalId: viewer.principalId,
+      actor: req.authorizationActor ?? actorFromRequest(req),
+      auditActor: auditActorFromRequest(req),
+      authMethod: req.authMethod,
+      scopes: req.scopes ?? null,
+      sessionRole: req.sessionRole ?? null,
+      stepUpToken: body.stepUpToken,
+    });
+    await client.query('COMMIT');
+    const approval = await approvalService.get(result.id);
+    res.json({ success: true, approval: await withRequesterFulfilment(req, await approvalService.requesterView(approval)) });
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (e instanceof StepUpError) {
+      res.status(e.status).json({ error: 'Refused', code: e.code, message: e.message, ...(e.challenge ? { stepUp: e.challenge } : {}) });
+      return;
+    }
+    if (e instanceof RequestFaultError) {
+      res.status(e.status).json({ error: 'Refused', code: e.code, message: e.message });
+      return;
+    }
+    if (sendApprovalError(res, e)) return;
+    const errorId = logCaughtFailure('[Approvals API] revoke failed:', e);
+    res.status(500).json({ error: 'Internal Server Error', code: 'APPROVAL_REVOKE_FAILED', message: 'Failed to revoke selection', errorId });
+  } finally {
+    client.release();
+  }
+});
+
 router.post('/:id/withdraw', async (req: AuthRequest, res: Response): Promise<void> => {
   const viewer = await requireApprovalsViewer(req, res);
   if (!viewer) return;
   try {
     const approval = await approvalService.withdrawAccessRequest(
-      { approvalId: req.params.id, requesterPrincipalId: viewer.principalId }, auditActorFromRequest(req));
+      {
+        approvalId: req.params.id,
+        requesterPrincipalId: viewer.principalId,
+        viewerActor: req.authorizationActor ?? actorFromRequest(req),
+      },
+      auditActorFromRequest(req),
+    );
     res.json({ success: true, approval: await withRequesterFulfilment(req, await approvalService.requesterView(approval)) });
   } catch (e) {
     if (sendApprovalError(res, e)) return;

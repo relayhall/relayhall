@@ -24,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { authenticatedFetch } from '../utils/auth';
 import { TaskCreatePage } from './TaskCreatePage';
 import { clearConnectorOptionCaches } from '../hooks/useConnectorOptions';
+import { chooseIdentityValue, identityRowTexts } from '../components/principals/identityPickerTestUtils';
 
 vi.mock('../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 // The Project list and the Phase options each test sees (card b13e5ac9).
@@ -33,9 +34,10 @@ const fixtures = vi.hoisted(() => ({
 }));
 vi.mock('../components/tasks/ExecutionProfileEditor', () => ({
   __esModule: true,
-  default: ({ value, onChange }: any) => (
+  // Card d7d19694: the per-role panels mount their own editor, named by its id stem.
+  default: ({ value, onChange, idPrefix }: any) => (
     <button onClick={() => onChange({ serviceId: 'connector-1', descriptorVersion: 2, options: {} })}>
-      {value?.serviceId ? `connector:${value.serviceId}` : 'Pick connector'}
+      {`${idPrefix && idPrefix !== 'execution' ? `${idPrefix}: ` : ''}${value?.serviceId ? `connector:${value.serviceId}` : 'Pick connector'}`}
     </button>
   ),
 }));
@@ -61,7 +63,7 @@ const created: Array<Record<string, unknown>> = [];
 
 function LocationProbe() {
   const location = useLocation();
-  return <><output data-testid="location">{location.pathname}</output><output data-testid="resolution">{JSON.stringify(location.state?.dueAtResolution)}</output></>;
+  return <><output data-testid="location">{location.pathname}</output><output data-testid="resolution">{JSON.stringify(location.state?.dueAtResolution)}</output><output data-testid="parked">{String(location.state?.createdParkedForAdjustment ?? '')}</output></>;
 }
 
 const renderCreate = (entry = '/tasks/new') => {
@@ -166,6 +168,25 @@ describe('routed create mode (§7)', () => {
     await waitFor(() => expect(created).toHaveLength(1));
     expect(created[0].executionProfile).toMatchObject({ serviceId: 'connector-1' });
     expect(created[0].model).toBeUndefined();
+  });
+
+  test('per-role execution: filled roles ride POST /tasks as roleProfiles, empty ones are left to the defaults (d7d19694)', async () => {
+    renderCreate();
+    fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Roles task' } });
+    // Without a Connector the Assignee's profile is the Execution section's.
+    expect(screen.queryByLabelText('Assignee model')).toBeNull();
+    fireEvent.change(screen.getByLabelText('Verifier effort'), { target: { value: 'xhigh' } });
+    fireEvent.click(screen.getByRole('button', { name: 'task-create-role-verifier-execution: Pick connector' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Pick connector' }));
+    fireEvent.change(screen.getByLabelText('Assignee effort'), { target: { value: 'high' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Task' }));
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0].executionProfile).toMatchObject({ serviceId: 'connector-1' });
+    expect(created[0].roleProfiles).toEqual({
+      verifier: { serviceId: 'connector-1', descriptorVersion: 2, options: {}, unitRef: null, model: null, effort: 'xhigh', personalityId: null },
+      implementer: { model: null, effort: 'high', personalityId: null },
+    });
+    expect(created[0].roleProfiles).not.toHaveProperty('shepherd');
   });
 
   test('a missing title blocks the create with an announced error', async () => {
@@ -326,12 +347,14 @@ describe('the inbox phase is the default placement (card b13e5ac9, Charter v5 §
 
 describe('shared field editors (review 52990b8e B1)', () => {
   test('both surfaces import the shared editors and neither declares a local status/priority vocabulary', async () => {
-    const [createSource, formSource, detailSource, editorsSource, textEditorSource] = await Promise.all([
+    const [createSource, formSource, detailSource, editorsSource, textEditorSource, roleSectionSource, roleEditorSource] = await Promise.all([
       import('./TaskCreatePage.tsx?raw'),
       import('../components/tasks/TaskForm.tsx?raw'),
       import('./TaskDetailPage.tsx?raw'),
       import('../components/tasks/taskFieldEditors.tsx?raw'),
       import('../components/tasks/TaskTextSectionEditor.tsx?raw'),
+      import('../components/tasks/TaskRoleProfilesSection.tsx?raw'),
+      import('../components/tasks/RoleProfileEditor.tsx?raw'),
     ]).then(modules => modules.map(module => (module as any).default as string));
     expect(createSource).toContain('<TaskForm');
     expect(createSource).toContain("from '../components/tasks/taskFieldEditors'");
@@ -350,11 +373,13 @@ describe('shared field editors (review 52990b8e B1)', () => {
       expect(source).not.toContain('const TASK_STATUSES');
       expect(source).not.toContain('const TASK_PRIORITIES');
     }
-    for (const source of [formSource, detailSource]) {
-      expect(source).toContain('PersonalitySelect');
-      expect(source).toContain('ModelInput');
-      expect(source).toContain('ThinkingSelect');
-    }
+    expect(formSource).toContain('PersonalitySelect');
+    expect(formSource).toContain('ModelInput');
+    expect(formSource).toContain('ThinkingSelect');
+    expect(detailSource).toContain('TaskRoleProfilesSection');
+    expect(roleSectionSource).toContain('RoleProfileEditor');
+    expect(roleEditorSource).toContain("from './taskFieldEditors'");
+    expect(roleEditorSource).toContain('THINKING_LEVEL_OPTIONS');
     expect(detailSource).toContain('parseTagsInput');
     // One vocabulary, declared once.
     expect(editorsSource).toContain('TASK_STATUS_OPTIONS');
@@ -409,6 +434,34 @@ test('the create response carries the server-selected offset to the destination 
   expect(JSON.parse(screen.getByTestId('resolution').textContent!)).toEqual(resolution);
 });
 
+// Card e8abb985 OL-2b (design v0.2 §4.1 row 1, §4.4): a Task born armed whose
+// role holds a withdrawn choice is created parked; the create page carries that
+// to the Task page as a flag, never the server's free text.
+test('a create answer with ROLE_NEEDS_ADJUSTMENT carries the created-parked flag to the Task page', async () => {
+  const fallback = vi.mocked(authenticatedFetch).getMockImplementation()!;
+  vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+    if (String(input).endsWith('/tasks') && init?.method === 'POST') {
+      return new Response(JSON.stringify({ success: true,
+        task: { id: '99999999-9999-4999-8999-999999999999', autoStart: false },
+        warnings: [{ code: 'ROLE_NEEDS_ADJUSTMENT', message: 'parked', details: { roles: ['implementer'], autoStart: false } }] }), { status: 201 });
+    }
+    return fallback(input, init);
+  });
+  renderCreate();
+  fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Drifted default' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create Task' }));
+  await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/tasks/99999999'));
+  expect(screen.getByTestId('parked')).toHaveTextContent('true');
+});
+
+test('a create answer without that warning carries no created-parked flag', async () => {
+  renderCreate();
+  fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Clean create' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create Task' }));
+  await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/tasks/99999999'));
+  expect(screen.getByTestId('parked')).toHaveTextContent('');
+});
+
 // Card f3322b25 (E767): POST /tasks refuses a `report` entry in `links`, so a
 // chosen Report is linked through POST /tasks/{id}/report-links after create.
 test('a chosen Report is linked through the Report link door after create, never in the create body', async () => {
@@ -461,19 +514,18 @@ describe('People section on Task create (BP-FORM §4.1)', () => {
     });
 
     renderCreate('/tasks/new?project=RelayHall&phaseId=phase-1');
-    expect(await screen.findByText(/Set after creation by Shepherd or Administrator on the Task page/)).toBeInTheDocument();
-    const verifierSelect = screen.getByLabelText('Verifier') as HTMLSelectElement;
-    await waitFor(() => {
-      const optionTexts = Array.from(verifierSelect.options).map(o => o.textContent);
-      expect(optionTexts.some(t => t?.includes('Alice Project'))).toBe(true);
-      expect(optionTexts.some(t => t?.includes('Bob Phase'))).toBe(true);
-    });
-    const optionTexts = Array.from(verifierSelect.options).map(o => o.textContent);
+    expect(await screen.findByLabelText('Shepherd')).toBeInTheDocument();
+    const verifierSelect = screen.getByLabelText('Verifier');
+    fireEvent.click(verifierSelect);
+    expect((await screen.findAllByRole('treeitem', { name: /Alice Project/ })).length).toBeGreaterThan(0);
+    expect((await screen.findAllByRole('treeitem', { name: /Bob Phase/ })).length).toBeGreaterThan(0);
+    fireEvent.click(verifierSelect);
+    const optionTexts = identityRowTexts(verifierSelect);
     expect(optionTexts.some(t => t?.includes('Charlie Random'))).toBe(false);
     expect(optionTexts.some(t => t?.includes('No verification'))).toBe(true);
 
     fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Default verifier task' } });
-    fireEvent.change(verifierSelect, { target: { value: 'prin-proj' } });
+    chooseIdentityValue(verifierSelect, 'prin-proj');
     fireEvent.click(screen.getByRole('button', { name: 'Create Task' }));
 
     await waitFor(() => expect(created).toHaveLength(1));
@@ -484,7 +536,7 @@ describe('People section on Task create (BP-FORM §4.1)', () => {
   test('choosing No verification sends verificationNone: true and omits verifierPrincipalId', async () => {
     renderCreate('/tasks/new?project=RelayHall');
     fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Unverified task' } });
-    fireEvent.change(screen.getByLabelText('Verifier'), { target: { value: '__none__' } });
+    chooseIdentityValue(screen.getByLabelText('Verifier'), '__none__');
     fireEvent.click(screen.getByRole('button', { name: 'Create Task' }));
 
     await waitFor(() => expect(created).toHaveLength(1));

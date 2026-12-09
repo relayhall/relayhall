@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { authenticatedFetch } from '../../utils/auth';
-import { Select } from '../ui/Select';
+import { IdentityPicker } from '../principals/IdentityPicker';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -10,6 +10,8 @@ export interface DefaultVerifierCandidate {
   kind: string;
   handle: string;
   displayName?: string | null;
+  /** The Account a Connector sits under (additive, card c081e504). */
+  parentPrincipalId?: string | null;
 }
 
 export interface DefaultVerifierSaved {
@@ -33,6 +35,8 @@ interface DefaultVerifierFieldProps {
   emptyLabel: string;
   onSaved: (saved: DefaultVerifierSaved) => void;
   /** 412/409 REVISION_MISMATCH: the object changed since it was loaded. */
+  embedded?: boolean;
+  onCandidatesLoaded?: (candidates: DefaultVerifierCandidate[]) => void;
   onConflict: () => void;
   onMessage: (message: string) => void;
 }
@@ -53,6 +57,14 @@ export function canSetDefaultVerifier(
   return me.kind === 'human' && Boolean(projectOwnerPrincipalId) && me.id === projectOwnerPrincipalId;
 }
 
+/** A candidate as the shared identity picker reads it: every candidate the
+ *  server lists is active, so none hides behind the disabled toggle. */
+export const candidateIdentity = (candidate: DefaultVerifierCandidate) => ({
+  ...candidate,
+  status: 'active',
+  parentPrincipalId: candidate.parentPrincipalId ?? null,
+});
+
 const labelOf = (candidate: DefaultVerifierCandidate): string =>
   `${candidate.displayName || candidate.handle}${candidate.kind === 'service' ? ' (Connector)' : ''}`;
 
@@ -68,11 +80,14 @@ const labelOf = (candidate: DefaultVerifierCandidate): string =>
  * is shown verbatim. Existing cards are never changed by a new default.
  */
 export function DefaultVerifierField({
-  target, objectId, projectId, revision, value, canEdit, emptyLabel, onSaved, onConflict, onMessage,
+  target, objectId, projectId, revision, value, canEdit, emptyLabel,
+  embedded = false, onCandidatesLoaded, onSaved, onConflict, onMessage,
 }: DefaultVerifierFieldProps) {
   const [candidates, setCandidates] = useState<DefaultVerifierCandidate[]>([]);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
+  const onCandidatesRef = useRef(onCandidatesLoaded);
+  onCandidatesRef.current = onCandidatesLoaded;
   const stored = value ?? '';
 
   useEffect(() => {
@@ -83,8 +98,10 @@ export function DefaultVerifierField({
         const data = await response.json().catch(() => ({}));
         if (cancelled) return;
         if (response.ok && Array.isArray(data.candidates)) {
-          setCandidates(data.candidates as DefaultVerifierCandidate[]);
+          const loaded = data.candidates as DefaultVerifierCandidate[];
+          setCandidates(loaded);
           setLoadFailed(false);
+          onCandidatesRef.current?.(loaded);
         } else {
           setLoadFailed(true);
         }
@@ -125,27 +142,23 @@ export function DefaultVerifierField({
   const fieldId = `default-verifier-${target}-${objectId}`;
 
   return (
-    <div className="overview-fact">
-      <label className="overview-fact-label" htmlFor={fieldId}>Default Verifier</label>
-      <span className="overview-fact-value">
-        <Select
+    <div className={embedded ? 'default-role-identity' : 'overview-fact'}>
+      <label className={embedded ? 'default-role-field-label' : 'overview-fact-label'} htmlFor={fieldId}>Default Verifier</label>
+      <span className={embedded ? 'default-role-identity-control' : 'overview-fact-value'}>
+        <IdentityPicker
           id={fieldId}
           value={stored}
           disabled={!canEdit || saving}
           title={canEdit
             ? 'New tasks inherit this Verifier; existing tasks are never changed'
             : 'Only the Project owner or an administrator can change the default Verifier'}
-          onChange={event => { void save(event.target.value); }}
-        >
-          <option value="">{emptyLabel}</option>
-          {candidates.map(candidate => (
-            <option key={candidate.id} value={candidate.id}>{labelOf(candidate)}</option>
-          ))}
-          {!storedIsCandidate && (
-            <option value={stored}>Current default (cannot judge cards now)</option>
-          )}
-        </Select>
-        {loadFailed && <span role="status"> Candidates could not be loaded.</span>}
+          onChange={next => { void save(next); }}
+          leadingOptions={[{ value: '', label: emptyLabel }]}
+          candidates={candidates.map(candidateIdentity)}
+          labelFor={labelOf}
+          trailingOptions={storedIsCandidate ? [] : [{ value: stored, label: 'Current default (cannot judge cards now)' }]}
+        />
+        {loadFailed && <span className={embedded ? 'default-role-status-note' : undefined} role="status"> Candidates could not be loaded.</span>}
       </span>
     </div>
   );

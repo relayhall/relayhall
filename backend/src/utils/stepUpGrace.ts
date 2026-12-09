@@ -1,7 +1,10 @@
 // stepUpGrace.ts — the step-up grace window and batch approval (card 0ea090b2;
 // design W95 v1.4, ratified by owner ruling E988 "all as recommended": Q1 B
 // approve only, Q2 B no key-scope changes in grace, Q3 A environment switches,
-// Q4 A a batch holds classes L and B).
+// Q4 A a batch holds classes L and B). Owner ruling E1425 (cards aa3f2a58,
+// 86bdd138; My requests and bulk approval design v0.2, Change 1) moves exactly
+// kind `credential` and change target `warrant.create` from H to B;
+// `credential.issue` and `warrant.resume` stay H until she answers Q1.
 //
 // ONE FROZEN MAP classifies every approval kind and, for kind `change`, every
 // change target:
@@ -47,7 +50,9 @@ export function approvalBatchOn(): boolean {
 export const APPROVAL_KIND_CLASS: Readonly<Record<string, ApprovalClass | 'per-target'>> = Object.freeze({
   change: 'per-target',
   grant: 'B',
-  credential: 'H',
+  // E1425 (design v0.2 Change 1): a new credential on the filing Connector, approved as filed; the kind's
+  // CHECK keeps root and *:admin out of it, and it is usable only once its Connector collects it.
+  credential: 'B',
   'agent-mint': 'H',
   'authority-edit': 'H',
 });
@@ -61,6 +66,11 @@ const B_TARGETS = [
   'report.visibility', 'plugin.capability', 'knowledge.repository_attach', 'knowledge.repository_unregister',
   'knowledge.repository_update', 'blueprint.lifecycle', 'skill.owner', 'connector.hold',
   'project.create_group_owned',
+  // F9 Tool Registry v1.5 (e624356a, E1053)
+  'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner',
+  // E1425 (design v0.2 Change 1): creating a Warrant, approved as filed; the review page states its scope
+  // ceiling (or that it has none) and its expiry (or that it ends with its Task).
+  'warrant.create',
 ] as const;
 const H_TARGETS = [
   // root tier
@@ -76,10 +86,10 @@ const H_TARGETS = [
   'group.steward',
   // identity
   'identity.role', 'identity.platform_link_revoke',
-  // credentials (govern principals:*)
+  // credentials (govern principals:*); credential.issue stays H pending her Q1 (design v0.2)
   'credential.scopes', 'credential.issue',
-  // Warrants
-  'warrant.create', 'warrant.edit', 'warrant.revoke', 'warrant.resume',
+  // Warrants (warrant.create is B under E1425; warrant.resume stays H pending her Q1, design v0.2)
+  'warrant.edit', 'warrant.revoke', 'warrant.resume',
   // deletions and erase
   'task.delete', 'phase.delete', 'report.delete', 'knowledge.repository_erase', 'service.lifecycle',
   'skill.lifecycle', 'knowledge.repository_detach', 'gateway.venue_bind',
@@ -93,9 +103,23 @@ const H_TARGETS = [
   // CodeMap v2 RM-1b Rebuild now (CM-1, joined at the beta.171 train): its rule names a root decider,
   // so it is never B or L; H is also what an unclassified target reads as.
   'knowledge.repository_rebuild',
+  // F9 Tool Registry v1.5 (e624356a, E1053)
+  'tool.manager_group.set',
+  // F8 v1.1 (migration 215, E1116): both broker audience & watchdog override are root-only step-up acts (H).
+  'gateway.broker_audience',
+  'gateway.watchdog_override',
+  // SD-C1 (migration 219, E1298): Connector selection approval & selectability share are always H.
+  'task.connector_selection',
+  'service.selectability_share',
+  // Execution Options v3.8 Slice X5 (migration 228, E1368): dashboard + step-up only, always H.
+  'task.execution_settings',
+  // F7-QUOTA S2 (migration 232, design v1.1 section 4): an administrator's raise, always H.
+  'principal.quota',
+  // Runner identity S1 (migration 234, design v0.2 A-7): an administrator's widening, always H.
+  'connector.invoker_disclosure',
 ] as const;
 
-/** Every change target's class (design section 3.2): L 2 + B 21 + H 55 = 78 (H 54 = 77 before CM-1's Rebuild now). */
+/** Every change target's class (design section 3.2): L 2 + B 25 + H 62 = 89 (E1425 moved warrant.create H to B). */
 export const CHANGE_TARGET_CLASS: Readonly<Record<string, ApprovalClass>> = Object.freeze(Object.fromEntries([
   ...L_TARGETS.map((t) => [t, 'L' as const]),
   ...B_TARGETS.map((t) => [t, 'B' as const]),
@@ -124,7 +148,8 @@ type Queryable = { query: (text: string, params?: unknown[]) => Promise<{ rows: 
  * Lease, otherwise B. Judged from the stored row on the caller's client, so
  * the decide transaction judges it again under its own row lock.
  */
-export async function approvalClassOfRow(q: Queryable, row: { kind?: unknown; target_type?: unknown; target_id?: unknown }): Promise<ApprovalClass> {
+export async function approvalClassOfRow(q: Queryable, row: { kind?: unknown; target_type?: unknown; target_id?: unknown; bulk_mode?: unknown }): Promise<ApprovalClass> {
+  if (row.bulk_mode !== null && row.bulk_mode !== undefined) return 'H';
   const kind = typeof row.kind === 'string' ? row.kind : 'agent-mint';
   const targetType = typeof row.target_type === 'string' ? row.target_type : null;
   const mapped = mappedApprovalClass(kind, targetType);
@@ -224,6 +249,13 @@ export function decisionDigestOfRow(row: Record<string, any>): string {
     requested_lifetime: parseJsonValue(row.requested_lifetime),
     pending_expires_at: isoOrNull(row.pending_expires_at),
     updated_at: isoOrNull(row.updated_at),
+    ...(row.bulk_mode !== null && row.bulk_mode !== undefined ? {
+      bulk_mode: String(row.bulk_mode),
+      bulk_selector: parseJsonValue(row.bulk_selector),
+      bulk_summary: parseJsonValue(row.bulk_summary),
+      bulk_target_count: Number(row.bulk_target_count),
+      bulk_snapshot_hash: lowerId(row.bulk_snapshot_hash),
+    } : {}),
   };
   return crypto.createHash('sha256').update(canonicalJson(view)).digest('hex');
 }
@@ -294,6 +326,15 @@ export function verifierRedFlags(row: Record<string, any>, assigneePrincipalId: 
     const named = typeof after === 'string' ? after.toLowerCase() : null;
     if (named && named === lowerId(row.requester_principal_id)) flags.push('requester_as_verifier');
     if (named && assigneePrincipalId && named === assigneePrincipalId.toLowerCase()) flags.push('assignee_as_verifier');
+  }
+  const bulkSummary = parseJsonValue(row.bulk_summary) as { verifierFlags?: Record<string, unknown> } | null;
+  const bulkFlags = bulkSummary?.verifierFlags;
+  if (bulkFlags && typeof bulkFlags === 'object') {
+    if (Number(bulkFlags.removesReviewCount ?? 0) > 0) flags.push('removes_review');
+    if (Number(bulkFlags.removesVerifierCount ?? 0) > 0) flags.push('removes_verifier');
+    if (Number(bulkFlags.requesterAsVerifierCount ?? 0) > 0) flags.push('requester_as_verifier');
+    if (Number(bulkFlags.assigneeAsVerifierCount ?? 0) > 0) flags.push('assignee_as_verifier');
+    if (Number(bulkFlags.guardChainConflictCount ?? 0) > 0) flags.push('guard_chain_conflict');
   }
   return [...new Set(flags)];
 }

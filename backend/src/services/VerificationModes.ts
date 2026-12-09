@@ -48,11 +48,13 @@
 import type { PoolClient } from 'pg';
 import { RequestFaultError } from '../utils/httpErrors';
 import { auditService, type AuditActor } from './AuditService';
-import { authorizationRepository } from './AuthorizationRepository';
 import { controllerAccount, taskAccountControl } from './AccountControlService';
 import { delegationService } from './DelegationService';
+import { administratorSessionOf } from '../utils/administratorSession';
+import { resolveActorRole } from '../utils/taskAutomationRole';
+import { objectRoleService } from './ObjectRoleService';
 import type { TaskActor } from './TaskHistoryService';
-import { exactVerifierGuardedSql, guardedPrincipalsSql, verifierAgentEligibleSql } from '../utils/verificationGuardSql';
+import { currentRoundReviewMoversSql, exactVerifierGuardedSql, guardedPrincipalsSql, verifierAgentEligibleSql } from '../utils/verificationGuardSql';
 
 export { guardedPrincipalsSql, exactVerifierGuardedSql, verifierAgentEligibleSql } from '../utils/verificationGuardSql';
 
@@ -78,6 +80,29 @@ export async function guardedPrincipalIds(q: Queryable, taskId: string, extraSee
   const result = await q.query(
     `SELECT id::text AS id FROM ${guardedPrincipalsSql('$1::uuid', '$2::uuid[]')} g`, [taskId, extraSeeds]);
   return new Set(result.rows.map((row) => String(row.id)));
+}
+
+/** Principals (human or non-human, E1113) who moved `taskId` into `'review'` for the current review round. */
+export async function currentRoundReviewMoverIds(q: Queryable, taskId: string): Promise<Set<string>> {
+  const result = await q.query(
+    `SELECT id::text AS id FROM ${currentRoundReviewMoversSql('$1::uuid')} g_mv WHERE id IS NOT NULL`, [taskId]);
+  return new Set(result.rows.map((row) => String(row.id).toLowerCase()));
+}
+
+/**
+ * Combined Verifier separation-of-duties guard for `task.roles` (E1030/E1059/E1113):
+ * non-human principals in G(Task) plus any principal (human or non-human) who moved
+ * the Task into `'review'` for the current review round.
+ */
+export async function verifierChainGuardIds(q: Queryable, taskId: string, extraSeeds: string[] = []): Promise<Set<string>> {
+  const [guarded, movers] = await Promise.all([
+    guardedPrincipalIds(q, taskId, extraSeeds),
+    currentRoundReviewMoverIds(q, taskId),
+  ]);
+  const out = new Set<string>();
+  for (const id of guarded) out.add(id.toLowerCase());
+  for (const id of movers) out.add(id.toLowerCase());
+  return out;
 }
 
 /** Is this principal a `verifier-agent` of this Task right now (the arm's own SQL)? */
@@ -194,10 +219,49 @@ export async function verificationNoneSetterBasis(client: PoolClient, taskId: st
       'This identity implements or executes the Task (or shares its chain) and cannot waive its verification');
   }
   if (await taskAccountControl(client, taskId, actor)) return 'account-control';
-  const shepherd = await authorizationRepository.authorizedIds(actor.authorization, 'task', [taskId], 'shepherd', client);
-  if (!shepherd.has(taskId)) {
+  // E977 (TRM v1.4): Only the effective Owner, Project Owner, or an administrator/root may waive verification;
+  // a pure Shepherd without owner/admin standing is refused.
+  const authz = actor.authorization as (typeof actor.authorization & { sessionRole?: string | null });
+  const isRoot = Boolean(authz.scopes?.includes('root'));
+  const isAdminSession = !isRoot && administratorSessionOf({
+    authMethod: actor.authMethod,
+    handle: actor.handle,
+    principalRole: chain.links[0]?.role ?? null,
+    sessionRole: authz.sessionRole ?? null,
+  }, resolveActorRole, {
+    description: 'Setting verification none',
+    requiresSession: 'VERIFICATION_NONE_FORBIDDEN',
+    requiresAdministrator: 'VERIFICATION_NONE_FORBIDDEN',
+  }).ok;
+  let isProjectOwnerOrAdmin = false;
+  if (!isRoot && !isAdminSession && chain.links[0]?.kind === 'human' && !chain.links[0]?.parentPrincipalId) {
+    const proj = await client.query(
+      `SELECT p.id::text AS project_id, p.owner_principal_id::text AS project_owner_id FROM tasks t
+         JOIN projects p ON p.id = t.project_id WHERE t.id = $1`,
+      [taskId],
+    );
+    const projectId = proj.rows[0]?.project_id ? String(proj.rows[0].project_id) : null;
+    if (proj.rows[0]?.project_owner_id && String(proj.rows[0].project_owner_id) === actor.principalId) {
+      isProjectOwnerOrAdmin = true;
+    } else if (projectId) {
+      isProjectOwnerOrAdmin = await objectRoleService.hasDelegatedAdminInTx(
+        client,
+        {
+          principalId: actor.principalId,
+          authMethod: actor.authMethod as any,
+          sessionId: actor.sessionId,
+          sessionRole: authz.sessionRole ?? null,
+          scopes: authz.scopes ?? null,
+          handle: actor.handle,
+        },
+        'project',
+        projectId,
+      );
+    }
+  }
+  if (!isRoot && !isAdminSession && !isProjectOwnerOrAdmin) {
     throw new VerificationModeError(403, 'VERIFICATION_NONE_FORBIDDEN',
-      'Only the Task\'s Shepherd, an administrator or the Account may set verification none');
+      'Only the Task owner or an administrator may set verification none');
   }
   return 'role-authority';
 }
@@ -256,8 +320,8 @@ export async function recordVerificationNone(client: PoolClient, taskId: string,
   await auditService.record({ action: 'task.verification_none.set', actor: auditActorOf(actor),
     resourceType: 'task', resourceId: taskId, metadata }, client);
   await client.query(
-    `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, metadata, author_principal_id)
-     VALUES ($1, 'system', $2, $3, $4, $5)`,
+    `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, metadata, author_principal_id, server_written)
+     VALUES ($1, 'system', $2, $3, $4, $5, TRUE)`,
     [taskId, VERIFICATION_MODE_ENTRY,
       displaced ? 'Verification set to none (a default Verifier was displaced)' : 'Verification set to none',
       metadata, actor.principalId]);
@@ -274,8 +338,8 @@ export async function recordVerificationNoneCleared(client: PoolClient, taskId: 
     clearedByPrincipalId: actor.principalId ?? null, verifierPrincipalId, ...(decisionLedger ?? {}) };
   await auditService.record({ action: 'task.verification_none.clear', actor, resourceType: 'task', resourceId: taskId, metadata }, client);
   await client.query(
-    `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, metadata, author_principal_id)
-     VALUES ($1, 'system', $2, $3, $4, $5)`,
+    `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, metadata, author_principal_id, server_written)
+     VALUES ($1, 'system', $2, $3, $4, $5, TRUE)`,
     [taskId, VERIFICATION_MODE_ENTRY,
       verifierPrincipalId ? 'Verification none cleared: a Verifier was assigned' : 'Verification none cleared',
       metadata, actor.principalId ?? null]);

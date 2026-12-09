@@ -508,7 +508,7 @@ written_nothing "$TMP/def-two"
 new_stack "$TMP/def-none"
 if run_exporter "$TMP/def-none" ./setup.sh "" "y\n$ANSWERS" MOCK_DEFAULT_ROWS=""; then exit 1; fi
 grep -q -- '--with-default-knowledge' "$TMP/def-none/stderr.log"
-grep -q 'relaybrain install register-bundle' "$TMP/def-none/stderr.log"
+grep -q 'relaybrain install register' "$TMP/def-none/stderr.log"
 written_nothing "$TMP/def-none"
 new_stack "$TMP/def-dbdown"
 if run_exporter "$TMP/def-dbdown" ./setup.sh "" "y\n$ANSWERS" MOCK_DEFAULT_ROWS="" MOCK_DEFAULT_EXIT=2; then exit 1; fi
@@ -543,7 +543,10 @@ cat > "$DK_BIN/docker" <<'MOCK'
 set -eu
 if [ "${1:-}" = "--version" ]; then echo 'Docker version test'; exit 0; fi
 if [ "${1:-}" = "compose" ] && [ "${2:-}" = "version" ]; then echo 'Docker Compose test'; exit 0; fi
-if [ "${1:-}" = "info" ]; then printf '%s\n' "${MOCK_SECURITY:-[\"name=seccomp,profile=builtin\"]}"; exit 0; fi
+if [ "${1:-}" = "info" ]; then
+  case "$*" in *OperatingSystem*) printf '%s\n' "${MOCK_OS:-Ubuntu 24.04 LTS}"; exit 0 ;; esac
+  printf '%s\n' "${MOCK_SECURITY:-[\"name=seccomp,profile=builtin\"]}"; exit 0
+fi
 if [ "${1:-}" = "compose" ] && [ "${2:-}" = "ps" ]; then printf '%s\n' "${MOCK_DB_CONTAINER-fake-db-id}"; exit 0; fi
 if [ "${1:-}" = "compose" ] && [ "${2:-}" = "exec" ]; then
   case "$*" in *relayhall-db*psql*) sql=$(cat); printf '%s\n' "psql $sql" >> "$MOCK_DK_LOG"; printf '%s\n' "${MOCK_DEFAULT_ID:-}"; exit 0 ;; esac
@@ -554,7 +557,11 @@ MOCK
 # Neither time tool answers here (a container): the check warns and carries on.
 printf '#!/bin/sh\nexit 1\n' > "$DK_BIN/timedatectl"
 printf '#!/bin/sh\nexit 1\n' > "$DK_BIN/chronyc"
-chmod 755 "$DK_BIN/docker" "$DK_BIN/timedatectl" "$DK_BIN/chronyc"
+# systemd answers as MOCK_SYSTEMD says (running by default); `offline` is a host
+# not booted with systemd. sudo never grants here: the check only warns about it.
+printf '#!/bin/sh\n[ "$1" = is-system-running ] || exit 99\necho "${MOCK_SYSTEMD:-running}"\n[ "${MOCK_SYSTEMD:-running}" = running ]\n' > "$DK_BIN/systemctl"
+printf '#!/bin/sh\nexit 1\n' > "$DK_BIN/sudo"
+chmod 755 "$DK_BIN/docker" "$DK_BIN/timedatectl" "$DK_BIN/chronyc" "$DK_BIN/systemctl" "$DK_BIN/sudo"
 
 # <dir> <setup.sh to run> [env...]
 run_default_knowledge() {
@@ -583,6 +590,10 @@ run_default_knowledge "$TMP/dk-fresh" ./setup.sh
 [ "$(listing "$TMP/dk-fresh")" = "$before" ]
 grep -q '\[OK\]   RELAYHALL_KNOWLEDGE_ASSERTION_KEYS is set' "$TMP/dk-fresh/stdout.log"
 grep -q '\[OK\]   Docker runs without userns-remap' "$TMP/dk-fresh/stdout.log"
+grep -q '\[OK\]   Docker is not rootless' "$TMP/dk-fresh/stdout.log"
+grep -q '\[OK\]   systemd runs this host' "$TMP/dk-fresh/stdout.log"
+grep -q 'sudo relaybrain install init --estate <estate> --profile solo-compose --source-dir' "$TMP/dk-fresh/stdout.log"
+grep -q 'sudo relaybrain install embedder --estate <estate> --download' "$TMP/dk-fresh/stdout.log"
 grep -q '\[WARN\] Neither timedatectl nor chronyc answers here' "$TMP/dk-fresh/stdout.log"
 grep -q 'No Service with the slug relaybrain yet' "$TMP/dk-fresh/stdout.log"
 grep -q -- '--with-knowledge-exporter --service <service-id>' "$TMP/dk-fresh/stdout.log"
@@ -605,6 +616,24 @@ new_dk_stack "$TMP/dk-userns"
 if run_default_knowledge "$TMP/dk-userns" ./setup.sh MOCK_SECURITY='["name=userns"]'; then exit 1; fi
 grep -q '\[FAIL\] Docker runs with userns-remap' "$TMP/dk-userns/stdout.log"
 [ "$(grep -cE '^   [1-6]\. ' "$TMP/dk-userns/stdout.log")" = 6 ]
+# The installer's other refusals (clean-install rehearsal G6): rootless Docker,
+# Docker Desktop, and a host not run by systemd each fail the check; steps still print.
+new_dk_stack "$TMP/dk-rootless"
+if run_default_knowledge "$TMP/dk-rootless" ./setup.sh MOCK_SECURITY='["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]'; then exit 1; fi
+grep -q '\[FAIL\] Docker runs rootless' "$TMP/dk-rootless/stdout.log"
+grep -q '\[OK\]   Docker runs without userns-remap' "$TMP/dk-rootless/stdout.log"
+[ "$(grep -cE '^   [1-6]\. ' "$TMP/dk-rootless/stdout.log")" = 6 ]
+new_dk_stack "$TMP/dk-desktop"
+if run_default_knowledge "$TMP/dk-desktop" ./setup.sh MOCK_OS='Docker Desktop'; then exit 1; fi
+grep -q '\[FAIL\] This is Docker Desktop' "$TMP/dk-desktop/stdout.log"
+new_dk_stack "$TMP/dk-nosystemd"
+if run_default_knowledge "$TMP/dk-nosystemd" ./setup.sh MOCK_SYSTEMD=offline; then exit 1; fi
+grep -q '\[FAIL\] systemd does not run this host' "$TMP/dk-nosystemd/stdout.log"
+[ "$(grep -cE '^   [1-6]\. ' "$TMP/dk-nosystemd/stdout.log")" = 6 ]
+# A degraded systemd host still runs units: not a failure.
+new_dk_stack "$TMP/dk-degraded"
+run_default_knowledge "$TMP/dk-degraded" ./setup.sh MOCK_SYSTEMD=degraded
+grep -q '\[OK\]   systemd runs this host' "$TMP/dk-degraded/stdout.log"
 # An entry already placed under the derived name before registration: warned by NAME, never its value.
 new_dk_stack "$TMP/dk-conflict"
 printf '%s\n' 'RELAYHALL_KNOWLEDGE_SOURCE_CREDENTIALS={"knowledge-source/relaybrain":{"bearer":"never-print-this-bearer"}}' >> "$TMP/dk-conflict/.env"
@@ -630,6 +659,12 @@ sed 's/^            \*userns\*) echo "   \[FAIL\]/            *userns-withdrawn*
 if cmp -s "$ROOT/setup.sh" "$TMP/dk-mutant-userns/setup-mutant.sh"; then exit 1; fi
 chmod 755 "$TMP/dk-mutant-userns/setup-mutant.sh"
 run_default_knowledge "$TMP/dk-mutant-userns" ./setup-mutant.sh MOCK_SECURITY='["name=userns"]'
+# MUTANT: the rootless check withdrawn passes the rootless host (the check is what refuses it).
+new_dk_stack "$TMP/dk-mutant-rootless"
+sed 's/^            \*rootless\*) echo "   \[FAIL\]/            *rootless-withdrawn*) echo "   [FAIL]/' "$ROOT/setup.sh" > "$TMP/dk-mutant-rootless/setup-mutant.sh"
+if cmp -s "$ROOT/setup.sh" "$TMP/dk-mutant-rootless/setup-mutant.sh"; then exit 1; fi
+chmod 755 "$TMP/dk-mutant-rootless/setup-mutant.sh"
+run_default_knowledge "$TMP/dk-mutant-rootless" ./setup-mutant.sh MOCK_SECURITY='["name=rootless"]'
 echo 'default_knowledge_check_mutants=pass'
 
 # ── Card f7572d1d (owner ruling E820 C0(b)): sudo ./setup.sh --with-default-knowledge --install ──
@@ -1244,3 +1279,320 @@ make_dki_mutant "$TMP/dki-m9-b2" 's/if \[ -n "\$est_allowed_networks" \]; then/i
 m_rc=0; run_dki "$TMP/dki-m9-b2" ./setup-mutant.sh "" -- --with-default-knowledge --install --estate "$TMP/dki-m9-b2/estate" --non-interactive || m_rc=$?
 if grep -q -- '--allowed-network 100.64.10.0/24' "$TMP/dki-m9-b2/stdout.log"; then echo "M9 survived" >&2; exit 1; fi
 echo 'default_knowledge_install_mutants=pass (9/9 killed)'
+
+# ── 95d7d041 PROD backup retention hardening + duplicate port guard ──
+
+# 1. Symlink BACKUP_DIR and invalid retention/keep values fail closed before touching docker.
+BAD_BACKUP="$TMP/backup-refusals"
+mkdir -p "$BAD_BACKUP/real-dir"
+ln -s "$BAD_BACKUP/real-dir" "$BAD_BACKUP/sym-dir"
+printf '%s\n' 'BACKUP_DIR=./sym-dir' 'KEEP_BACKUPS=7' > "$BAD_BACKUP/.env"
+: > "$BAD_BACKUP/docker.log"
+set +e
+(cd "$BAD_BACKUP" && PATH="$TMP/bin:$PATH" MOCK_DOCKER_LOG="$BAD_BACKUP/docker.log" "$ROOT/database/backup.sh" >/dev/null 2>&1)
+[ "$?" != 0 ]
+(cd "$BAD_BACKUP" && PATH="$TMP/bin:$PATH" MOCK_DOCKER_LOG="$BAD_BACKUP/docker.log" KEEP_BACKUPS="-1" BACKUP_DIR="./real-dir" "$ROOT/database/backup.sh" >/dev/null 2>&1)
+[ "$?" != 0 ]
+(cd "$BAD_BACKUP" && PATH="$TMP/bin:$PATH" MOCK_DOCKER_LOG="$BAD_BACKUP/docker.log" KEEP_BACKUPS="abc" BACKUP_DIR="./real-dir" "$ROOT/database/backup.sh" >/dev/null 2>&1)
+[ "$?" != 0 ]
+(cd "$BAD_BACKUP" && PATH="$TMP/bin:$PATH" MOCK_DOCKER_LOG="$BAD_BACKUP/docker.log" "$ROOT/database/restore.sh" --yes >/dev/null 2>&1)
+[ "$?" != 0 ]
+set -e
+[ ! -s "$BAD_BACKUP/docker.log" ]
+echo 'backup_symlink_and_bounds_refusals=pass'
+
+# 2. Durable ordering (fsync temp -> replace -> fsync dir BEFORE prune), mtime-tie pin, spaces in BACKUP_DIR, symlink safety.
+mkdir -p "$TMP/pytrace"
+cat > "$TMP/pytrace/sitecustomize.py" <<'PYTRACE'
+import os, stat
+trace_path = os.environ.get("BACKUP_TRACE_FILE")
+if trace_path:
+    orig_fsync = os.fsync
+    orig_replace = os.replace
+    orig_unlink = os.unlink
+    def rec(ev):
+        with open(trace_path, "a", encoding="utf-8") as fh:
+            fh.write(ev + "\n")
+    def wrapped_fsync(fd):
+        st = os.fstat(fd)
+        rec("fsync_dir" if stat.S_ISDIR(st.st_mode) else "fsync_file")
+        return orig_fsync(fd)
+    def wrapped_replace(src, dst, **kw):
+        rec(f"replace:{dst}")
+        return orig_replace(src, dst, **kw)
+    def wrapped_unlink(path, **kw):
+        rec(f"unlink:{path}")
+        return orig_unlink(path, **kw)
+    os.fsync = wrapped_fsync
+    os.replace = wrapped_replace
+    os.unlink = wrapped_unlink
+PYTRACE
+
+check_durable_trace() {
+  python3 - "$1" <<'PY'
+import sys
+events = open(sys.argv[1], encoding="utf-8").read().splitlines()
+f_idx = next(i for i, e in enumerate(events) if e == "fsync_file")
+r_idx = next(i for i, e in enumerate(events) if e.startswith("replace:"))
+d_idx = next(i for i, e in enumerate(events) if e == "fsync_dir" and i > r_idx)
+unlinks = [i for i, e in enumerate(events) if e.startswith("unlink:")]
+assert f_idx < r_idx < d_idx, f"invalid durable publish sequence: {events}"
+assert unlinks and all(u > d_idx for u in unlinks), f"unlink occurred before dir fsync: {events}"
+PY
+}
+
+setup_retention_tree() {
+  local dir=$1 suffix=$2
+  rm -rf "$dir"
+  mkdir -p "$dir/my backups"
+  printf '%s\n' 'BACKUP_DIR=./my backups' 'KEEP_BACKUPS=3' > "$dir/.env"
+  printf '%s\n' 'do-not-delete' > "$dir/target.txt"
+  # Seed 5 older backups all with identical future-adjacent mtime (to prove mtime-tie pin keeps newly created backup)
+  local i
+  for i in 1 2 3 4 5; do
+    printf 'seed-%s\n' "$i" | gzip > "$dir/my backups/${suffix}19990101_00000${i}.sql.gz"
+  done
+  ln -s "$dir/target.txt" "$dir/my backups/${suffix}19990101_000000.sql.gz"
+  # Force identical timestamps onto seeded backups and future-tie stamp matching current second
+  touch -d "2099-01-01 00:00:00 UTC" "$dir/my backups/${suffix}19990101_00000"[1-5]".sql.gz"
+}
+
+RET_ROOT="$TMP/backup-retention"
+setup_retention_tree "$RET_ROOT" "relayhall_"
+: > "$RET_ROOT/trace.log"
+(
+  cd "$RET_ROOT"
+  PYTHONPATH="$TMP/pytrace" BACKUP_TRACE_FILE="$RET_ROOT/trace.log" \
+    PATH="$TMP/bin:$PATH" MOCK_DUMP_EXIT=0 "$ROOT/database/backup.sh" >/dev/null
+)
+check_durable_trace "$RET_ROOT/trace.log"
+# Exactly 3 regular files remain + the untouched symlink; newest file is present
+REMAIN_FILES=$(find "$RET_ROOT/my backups" -maxdepth 1 -type f -name 'relayhall_*.sql.gz' | wc -l)
+[ "$REMAIN_FILES" = 3 ]
+[ -L "$RET_ROOT/my backups/relayhall_19990101_000000.sql.gz" ]
+[ "$(cat "$RET_ROOT/target.txt")" = "do-not-delete" ]
+NEWEST_CREATED=$(find "$RET_ROOT/my backups" -maxdepth 1 -type f -name 'relayhall_20*.sql.gz' | wc -l)
+[ "$NEWEST_CREATED" = 1 ]
+echo 'backup_durable_ordering_and_inode_retention=pass'
+
+# 3. scripts/backup-db.sh atomic dump, symlink/retention safety, and KEEP>=1 guard.
+BDB_BIN="$TMP/bdb-bin"
+mkdir -p "$BDB_BIN"
+cat > "$BDB_BIN/sudo" <<'SUDO'
+#!/usr/bin/env bash
+exec "$@"
+SUDO
+cat > "$BDB_BIN/docker" <<'BDOCK'
+#!/usr/bin/env bash
+set -eu
+if [ "${1:-}" = "ps" ]; then
+  printf '%s\n' 'relayhall-db'
+  exit 0
+fi
+if [ "${1:-}" = "exec" ]; then
+  printf '%s\n' '-- prod sql dump'
+  exit "${MOCK_BDB_DUMP_EXIT:-0}"
+fi
+exit 99
+BDOCK
+chmod 755 "$BDB_BIN/sudo" "$BDB_BIN/docker"
+
+BDB_ROOT="$TMP/backup-db"
+mkdir -p "$BDB_ROOT/out" "$BDB_ROOT/out/nested"
+printf '%s\n' 'do-not-touch' > "$BDB_ROOT/target.txt"
+ln -s "$BDB_ROOT/target.txt" "$BDB_ROOT/out/relayhall-prod-19990101-000000.sql.gz"
+printf 'old\n' | gzip > "$BDB_ROOT/out/relayhall-prod-20000101-000000.sql.gz"
+touch -d "2000-01-01 00:00:00 UTC" "$BDB_ROOT/out/relayhall-prod-20000101-000000.sql.gz"
+printf 'nested\n' | gzip > "$BDB_ROOT/out/nested/relayhall-prod-20000101-000000.sql.gz"
+touch -d "2000-01-01 00:00:00 UTC" "$BDB_ROOT/out/nested/relayhall-prod-20000101-000000.sql.gz"
+
+set +e
+BACKUP_DIR="$BDB_ROOT/out" RETENTION_DAYS="-5" PATH="$BDB_BIN:$PATH" bash "$ROOT/scripts/backup-db.sh" >/dev/null 2>&1
+[ "$?" != 0 ]
+BACKUP_DIR="$BDB_ROOT/out" RETENTION_DAYS="7" MOCK_BDB_DUMP_EXIT=19 PATH="$BDB_BIN:$PATH" bash "$ROOT/scripts/backup-db.sh" >/dev/null 2>&1
+[ "$?" != 0 ]
+set -e
+[ "$(find "$BDB_ROOT/out" -maxdepth 1 -type f -name 'relayhall-prod-202*.sql.gz' | wc -l)" = 0 ]
+[ "$(find "$BDB_ROOT/out" -maxdepth 1 -name '.relayhall-prod-*' | wc -l)" = 0 ]
+
+: > "$BDB_ROOT/trace.log"
+PYTHONPATH="$TMP/pytrace" BACKUP_TRACE_FILE="$BDB_ROOT/trace.log" \
+  BACKUP_DIR="$BDB_ROOT/out" RETENTION_DAYS="0" PATH="$BDB_BIN:$PATH" bash "$ROOT/scripts/backup-db.sh" >/dev/null
+check_durable_trace "$BDB_ROOT/trace.log"
+[ "$(find "$BDB_ROOT/out" -maxdepth 1 -type f -name 'relayhall-prod-202*.sql.gz' | wc -l)" = 1 ]
+[ ! -e "$BDB_ROOT/out/relayhall-prod-20000101-000000.sql.gz" ]
+[ -f "$BDB_ROOT/out/nested/relayhall-prod-20000101-000000.sql.gz" ]
+[ -L "$BDB_ROOT/out/relayhall-prod-19990101-000000.sql.gz" ]
+[ "$(cat "$BDB_ROOT/target.txt")" = "do-not-touch" ]
+echo 'backup_db_atomic_and_inode_retention=pass'
+
+# 4. setup.sh duplicate port guard rejects FRONTEND_PORT matching BACKEND_PORT (3001) or POSTGRES_HOST_PORT (5433).
+DUP_SETUP="$TMP/setup-dup-port"
+mkdir -p "$DUP_SETUP"
+cp "$ROOT/setup.sh" "$ROOT/.env.example" "$ROOT/relayhall.config.example.json" "$ROOT/docker-compose.yml" "$ROOT/relayhall.plugins.json" "$DUP_SETUP/"
+set +e
+(
+  cd "$DUP_SETUP"
+  printf '\n\n%s\n%s\n' 'test-password-only' '3001' | PATH="$TMP/bin:$PATH" ./setup.sh >"$TMP/dup-port.out" 2>&1
+)
+[ "$?" != 0 ]
+set -e
+grep -q 'conflicts with BACKEND_PORT' "$TMP/dup-port.out"
+echo 'setup_duplicate_port_guard=pass'
+
+# 5. Backup retention mutant kills (4/4 killed).
+# Mutant M1: drop os.fsync(dir_fd) after os.replace -> unlink runs before dir fsync!
+M1_DIR="$TMP/bm1"
+setup_retention_tree "$M1_DIR" "relayhall_"
+cp "$ROOT/database/backup.sh" "$M1_DIR/backup-m1.sh"
+sed -i 's/os.replace(temp_name, backup_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)/os.replace(temp_name, backup_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)/; /os.replace/{n;s/os.fsync(dir_fd)/pass/;}' "$M1_DIR/backup-m1.sh"
+chmod 755 "$M1_DIR/backup-m1.sh"
+(cd "$M1_DIR" && PYTHONPATH="$TMP/pytrace" BACKUP_TRACE_FILE="$M1_DIR/trace.log" PATH="$TMP/bin:$PATH" MOCK_DUMP_EXIT=0 "$M1_DIR/backup-m1.sh" >/dev/null)
+if check_durable_trace "$M1_DIR/trace.log" >/dev/null 2>&1; then echo "Backup Mutant M1 survived" >&2; exit 1; fi
+
+# Mutant M2: replace os.lstat with os.stat -> symlink in backup dir gets treated as regular file and unlinked!
+M2_DIR="$TMP/bm2"
+setup_retention_tree "$M2_DIR" "relayhall_"
+cp "$ROOT/database/backup.sh" "$M2_DIR/backup-m2.sh"
+sed -i 's/os\.lstat(/os.stat(/g' "$M2_DIR/backup-m2.sh"
+chmod 755 "$M2_DIR/backup-m2.sh"
+(cd "$M2_DIR" && PATH="$TMP/bin:$PATH" MOCK_DUMP_EXIT=0 "$M2_DIR/backup-m2.sh" >/dev/null)
+if [ -L "$M2_DIR/my backups/relayhall_19990101_000000.sql.gz" ]; then echo "Backup Mutant M2 survived" >&2; exit 1; fi
+
+# Mutant M3: drop is_cur pin -> mtime tie lets older 19990101_000005 sort ahead of new backup and prune it!
+M3_DIR="$TMP/bm3"
+setup_retention_tree "$M3_DIR" "relayhall_"
+cp "$ROOT/database/backup.sh" "$M3_DIR/backup-m3.sh"
+sed -i 's/name == backup_name/False/g' "$M3_DIR/backup-m3.sh"
+chmod 755 "$M3_DIR/backup-m3.sh"
+sed -i 's/entries.sort(reverse=True)/entries.sort(key=lambda x: (False, 1, x[2]), reverse=True)/' "$M3_DIR/backup-m3.sh"
+# Make seeded names lexicographically AFTER relayhall_202* so tie-break drops newest if unpinned
+mv "$M3_DIR/my backups/relayhall_19990101_000001.sql.gz" "$M3_DIR/my backups/relayhall_99990101_000001.sql.gz"
+mv "$M3_DIR/my backups/relayhall_19990101_000002.sql.gz" "$M3_DIR/my backups/relayhall_99990101_000002.sql.gz"
+mv "$M3_DIR/my backups/relayhall_19990101_000003.sql.gz" "$M3_DIR/my backups/relayhall_99990101_000003.sql.gz"
+(cd "$M3_DIR" && PATH="$TMP/bin:$PATH" MOCK_DUMP_EXIT=0 "$M3_DIR/backup-m3.sh" >/dev/null)
+if [ "$(find "$M3_DIR/my backups" -maxdepth 1 -type f -name 'relayhall_20*.sql.gz' | wc -l)" = 1 ]; then echo "Backup Mutant M3 survived" >&2; exit 1; fi
+
+# Mutant M4: non-atomic backup-db.sh write directly to final path leaves file after failed dump!
+M4_DIR="$TMP/bm4"
+mkdir -p "$M4_DIR/out"
+cp "$ROOT/scripts/backup-db.sh" "$M4_DIR/backup-db-m4.sh"
+sed -i 's/> "\${TEMP_PATH}"/> "\${BACKUP_PATH}"/' "$M4_DIR/backup-db-m4.sh"
+chmod 755 "$M4_DIR/backup-db-m4.sh"
+set +e
+BACKUP_DIR="$M4_DIR/out" RETENTION_DAYS="7" MOCK_BDB_DUMP_EXIT=19 PATH="$BDB_BIN:$PATH" "$M4_DIR/backup-db-m4.sh" >/dev/null 2>&1
+set -e
+if [ "$(find "$M4_DIR/out" -maxdepth 1 -type f -name 'relayhall-prod-*.sql.gz' | wc -l)" = 0 ]; then echo "Backup Mutant M4 survived" >&2; exit 1; fi
+echo 'backup_retention_mutants=pass (4/4 killed)'
+# ── ba4c485a deploy tooling hardening checks ──────────────────────────────────
+bash -n "$ROOT/scripts/backup-db.sh" "$ROOT/scripts/restore-db.sh" "$ROOT/scripts/repair-tasks-updated-at.sh" "$ROOT/scripts/relayhall-doctor-weekly.sh" "$ROOT/install-stack.sh"
+
+# 1. database/backup.sh & database/restore.sh tolerate CRLF/quoted .env and reject non-numeric KEEP_BACKUPS.
+CRLF_ENV="$TMP/crlf-backup"
+mkdir -p "$CRLF_ENV/custom-backups"
+printf 'BACKUP_DIR="./custom-backups"\r\nKEEP_BACKUPS="2"\r\n' > "$CRLF_ENV/.env"
+(
+  cd "$CRLF_ENV"
+  PATH="$TMP/bin:$PATH" MOCK_DUMP_EXIT=0 "$ROOT/database/backup.sh" >/dev/null
+)
+[ "$(find "$CRLF_ENV/custom-backups" -maxdepth 1 -name 'relayhall_*.sql.gz' -type f | wc -l)" = 1 ]
+
+BAD_KEEP="$TMP/bad-keep-backup"
+mkdir -p "$BAD_KEEP"
+printf 'BACKUP_DIR=./backups\nKEEP_BACKUPS=notanint\n' > "$BAD_KEEP/.env"
+set +e
+(
+  cd "$BAD_KEEP"
+  PATH="$TMP/bin:$PATH" "$ROOT/database/backup.sh" >"$BAD_KEEP/out" 2>"$BAD_KEEP/err"
+)
+BAD_KEEP_RC=$?
+set -e
+[ "$BAD_KEEP_RC" = 1 ]
+grep -q 'KEEP_BACKUPS must be a non-negative integer' "$BAD_KEEP/err"
+
+# 2. scripts/backup-db.sh: missing dir fails cleanly before log write, atomic write, and rotation >0 does not abort on ((0++)).
+LEGACY_BK="$TMP/legacy-backup"
+mkdir -p "$LEGACY_BK"
+cat > "$LEGACY_BK/docker" <<'LEGACY_DOCKER'
+#!/usr/bin/env bash
+set -eu
+echo "$*" >> "$LEGACY_DOCKER_LOG"
+case "${1:-}" in
+  ps) echo "relayhall-db"; exit 0 ;;
+  exec)
+    if [ "${MOCK_LEGACY_DUMP_EXIT:-0}" != "0" ]; then exit "$MOCK_LEGACY_DUMP_EXIT"; fi
+    printf '%s\n' '-- sql dump'
+    exit 0 ;;
+esac
+exit 1
+LEGACY_DOCKER
+chmod 755 "$LEGACY_BK/docker"
+export LEGACY_DOCKER_LOG="$LEGACY_BK/docker.log"
+: > "$LEGACY_DOCKER_LOG"
+
+set +e
+BACKUP_DIR="$LEGACY_BK/missing-dir" RELAYHALL_DOCKER_CMD="$LEGACY_BK/docker" \
+  "$ROOT/scripts/backup-db.sh" >/dev/null 2>"$LEGACY_BK/missing.err"
+MISSING_DIR_RC=$?
+set -e
+[ "$MISSING_DIR_RC" = 1 ]
+grep -q 'does not exist' "$LEGACY_BK/missing.err"
+
+mkdir -p "$LEGACY_BK/backups"
+set +e
+BACKUP_DIR="$LEGACY_BK/backups" RELAYHALL_DOCKER_CMD="$LEGACY_BK/docker" MOCK_LEGACY_DUMP_EXIT=22 \
+  "$ROOT/scripts/backup-db.sh" >/dev/null 2>&1
+FAIL_LEGACY_RC=$?
+set -e
+[ "$FAIL_LEGACY_RC" = 1 ]
+[ "$(find "$LEGACY_BK/backups" -maxdepth 1 -name 'relayhall-prod-*.sql.gz' -o -name '.relayhall-prod-*.sql.gz.*' | wc -l)" = 0 ]
+
+# Seed 2 old backups (>10 days old) to prove rotation increments past 0 without aborting under set -e.
+touch -d '10 days ago' "$LEGACY_BK/backups/relayhall-prod-20200101-000001.sql.gz"
+touch -d '10 days ago' "$LEGACY_BK/backups/relayhall-prod-20200101-000002.sql.gz"
+BACKUP_DIR="$LEGACY_BK/backups" RELAYHALL_DOCKER_CMD="$LEGACY_BK/docker" \
+  "$ROOT/scripts/backup-db.sh" >/dev/null
+[ ! -e "$LEGACY_BK/backups/relayhall-prod-20200101-000001.sql.gz" ]
+[ ! -e "$LEGACY_BK/backups/relayhall-prod-20200101-000002.sql.gz" ]
+NEW_LEGACY=("$LEGACY_BK"/backups/relayhall-prod-*.sql.gz)
+[ "${#NEW_LEGACY[@]}" = 1 ]
+gzip -t "${NEW_LEGACY[0]}"
+[ "$(stat -c '%a' "${NEW_LEGACY[0]}")" = 600 ]
+
+# 3. scripts/restore-db.sh: corrupt gzip payload is refused BEFORE any DROP DATABASE call.
+: > "$LEGACY_DOCKER_LOG"
+printf 'not-a-gzip-stream\n' > "$LEGACY_BK/backups/corrupt.sql.gz"
+set +e
+BACKUP_DIR="$LEGACY_BK/backups" RELAYHALL_DOCKER_CMD="$LEGACY_BK/docker" \
+  "$ROOT/scripts/restore-db.sh" --yes corrupt.sql.gz >"$LEGACY_BK/restore-bad.out" 2>"$LEGACY_BK/restore-bad.err"
+CORRUPT_RC=$?
+set -e
+[ "$CORRUPT_RC" = 1 ]
+grep -q 'not a valid gzip stream' "$LEGACY_BK/restore-bad.err"
+[ ! -s "$LEGACY_DOCKER_LOG" ]
+
+BACKUP_DIR="$LEGACY_BK/backups" RELAYHALL_DOCKER_CMD="$LEGACY_BK/docker" \
+  "$ROOT/scripts/restore-db.sh" --yes "$(basename "${NEW_LEGACY[0]}")" >/dev/null
+grep -q 'ON_ERROR_STOP=1' "$LEGACY_DOCKER_LOG"
+
+# Invalid DB_NAME rejected before running docker.
+: > "$LEGACY_DOCKER_LOG"
+set +e
+DB_NAME='bad;drop' BACKUP_DIR="$LEGACY_BK/backups" RELAYHALL_DOCKER_CMD="$LEGACY_BK/docker" \
+  "$ROOT/scripts/restore-db.sh" --yes "$(basename "${NEW_LEGACY[0]}")" >/dev/null 2>"$LEGACY_BK/bad-ident.err"
+BAD_IDENT_RC=$?
+set -e
+[ "$BAD_IDENT_RC" = 1 ]
+grep -q 'Invalid database name' "$LEGACY_BK/bad-ident.err"
+[ ! -s "$LEGACY_DOCKER_LOG" ]
+
+# 4. scripts/repair-tasks-updated-at.sh rejects missing option value cleanly instead of unbound variable crash.
+set +e
+"$ROOT/scripts/repair-tasks-updated-at.sh" export --out >"$LEGACY_BK/repair.out" 2>"$LEGACY_BK/repair.err"
+REPAIR_RC=$?
+set -e
+[ "$REPAIR_RC" = 2 ]
+grep -q 'requires a value' "$LEGACY_BK/repair.err"
+! grep -q 'unbound variable' "$LEGACY_BK/repair.err"
+
+echo 'deploy_tooling_hardening=pass'

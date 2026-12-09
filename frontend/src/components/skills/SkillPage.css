@@ -168,11 +168,6 @@
   color: var(--text-accent);
 }
 
-.skill-page-table-scroll {
-  overflow-x: auto;
-  max-width: 100%;
-}
-
 /* The editor (create page and New-draft page). */
 .skill-page-form {
   display: flex;

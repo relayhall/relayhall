@@ -144,3 +144,34 @@ def test_profile_flags_without_service_fail_closed(api_calls):
     out, err, code = run_main(["create", "t", "--no-subtasks", "--option", "a=b"])
     assert code == 2
     assert "--service" in err
+
+
+def test_create_unit_inputs_typed_and_string(api_calls):
+    out, err, code = run_main([
+        "create", "t", "--no-subtasks", "--service", "my-runner",
+        "--unit", "deploy-web",
+        "--unit-input", "repo=nim/relayhall",
+        "--unit-input", "dryRun:=true",
+        "--unit-input", "retries:=3",
+    ])
+    assert code in (None, 0), err
+    profile = created_profile(api_calls)
+    assert profile["unitRef"] == "deploy-web"
+    assert profile["unitInputs"] == {"repo": "nim/relayhall", "dryRun": True, "retries": 3}
+
+
+def test_role_profile_unit_inputs_and_without_service_fails(api_calls):
+    out, err, code = run_main(["create", "t", "--no-subtasks", "--unit-input", "a=b"])
+    assert code == 2
+    assert "--service" in err
+
+    profiles = cli.build_role_profiles([
+        "shepherd:service=my-runner,unit=review-it,unit-input.rubric=strict,unit-input.maxNotes:=5"
+    ])
+    assert profiles == {
+        "shepherd": {
+            "serviceId": "my-runner",
+            "unitRef": "review-it",
+            "unitInputs": {"rubric": "strict", "maxNotes": 5},
+        }
+    }

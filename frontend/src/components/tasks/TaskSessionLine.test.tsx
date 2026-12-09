@@ -71,6 +71,27 @@ describe('the words', () => {
     expect(sessionActivityWords(NONE)).toBeNull();
   });
 
+  test('passive read/reported sessions render calm Referenced wording with brief 60s api-read shimmer then quiet hollow dot', () => {
+    const passive = activity([{ ...session('antigravity', 'active'), linkSource: 'mcp_read' }]);
+    expect(sessionActivityWords(passive)).toEqual({
+      tone: 'quiet',
+      sentence: 'Referenced by 1 session (read/reported — no task write) · antigravity · 42.1k tok',
+    });
+    const fresh = tile(passive, false, 'in-progress');
+    expect(fresh.container.querySelector('.task-card')).toHaveAttribute('data-agent-active', 'true');
+    expect(fresh.container.querySelector('.task-card')).toHaveAttribute('data-agent-glow', 'api-read');
+    expect(fresh.container.querySelector('[data-sessions]')).toHaveClass('task-card-map-agent--api-read');
+    expect(fresh.container.querySelector('[data-sessions] .task-card-map-agent-dot')).not.toHaveClass('task-card-map-agent-dot--hollow');
+    fresh.unmount();
+
+    const expired = activity([{ ...session('antigravity', 'active', 90_000), linkSource: 'mcp_read' }]);
+    const rendered = tile(expired, false, 'in-progress');
+    expect(rendered.container.querySelector('.task-card')).toHaveAttribute('data-agent-active', 'false');
+    expect(rendered.container.querySelector('.task-card')).toHaveAttribute('data-agent-glow', 'none');
+    expect(rendered.container.querySelector('[data-sessions]')).toHaveClass('task-card-map-agent--quiet');
+    expect(rendered.container.querySelector('[data-sessions] .task-card-map-agent-dot')).toHaveClass('task-card-map-agent-dot--hollow');
+  });
+
   test.each([[0, '0'], [950, '950'], [42_100, '42.1k'], [3_200_000, '3.2M']])('%i tokens read %s', (tokens, text) => {
     expect(formatTokenSpend(tokens)).toBe(text);
   });
@@ -163,5 +184,65 @@ describe('the Map tile', () => {
     const { container } = tile(NONE, true, 'in-progress', write);
     expect(container.querySelector('[data-sessions]')).toBeNull();
     expect(container.querySelector('.task-card-map-agent')).toHaveAttribute('data-state', 'active');
+  });
+
+  test('active-agent glow state tracks live linked sessions and agent-write fallback', () => {
+    const liveClose = tile(TWO_ACTIVE, true);
+    expect(liveClose.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+    liveClose.unmount();
+
+    const liveFar = tile(TWO_ACTIVE, false);
+    expect(liveFar.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+    liveFar.unmount();
+
+    const activeStuck = tile(TWO_ACTIVE, true, 'stuck');
+    expect(activeStuck.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+    activeStuck.unmount();
+
+    const activeReview = tile(TWO_ACTIVE, true, 'review');
+    expect(activeReview.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+    expect(activeReview.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'working');
+    activeReview.unmount();
+
+    const activeArchived = tile(TWO_ACTIVE, true, 'archived');
+    expect(activeArchived.container.querySelector('article')).toHaveAttribute('data-agent-active', 'false');
+    expect(activeArchived.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'none');
+    activeArchived.unmount();
+
+    const completedWarm = tile(TWO_ACTIVE, true, 'completed');
+    expect(completedWarm.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+    expect(completedWarm.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'api-write');
+    completedWarm.unmount();
+
+    const olderCompleted = activity([session('claude-code', 'active', 90_000)]);
+    const completedQuiet = tile(olderCompleted, true, 'completed');
+    expect(completedQuiet.container.querySelector('article')).toHaveAttribute('data-agent-active', 'false');
+    expect(completedQuiet.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'none');
+    completedQuiet.unmount();
+
+    const recentCompleted = activity([{ ...session('claude-code', 'finished', 20_000), lastWriteAt: ago(20_000) }]);
+    const completedTouch = tile(recentCompleted, true, 'completed');
+    expect(completedTouch.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+    expect(completedTouch.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'api-write');
+    completedTouch.unmount();
+
+    const fallback = tile(NONE, true, 'in-progress', write);
+    expect(fallback.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+    expect(fallback.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'api-write');
+    fallback.unmount();
+
+    const staleWithRecentWrite = tile(ONE_STALE, true, 'in-progress', write);
+    expect(staleWithRecentWrite.container.querySelector('article')).toHaveAttribute('data-agent-active', 'true');
+    expect(staleWithRecentWrite.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'api-write');
+    staleWithRecentWrite.unmount();
+
+    const expiredWrite: TaskAgentWrite = { ...write, at: ago(180_000), ageAtRead: 180_000 };
+    const stale = tile(ONE_STALE, true, 'in-progress', expiredWrite);
+    expect(stale.container.querySelector('article')).toHaveAttribute('data-agent-active', 'false');
+    expect(stale.container.querySelector('article')).toHaveAttribute('data-agent-glow', 'none');
+    stale.unmount();
+
+    const none = tile(NONE, true, 'in-progress', null);
+    expect(none.container.querySelector('article')).toHaveAttribute('data-agent-active', 'false');
   });
 });

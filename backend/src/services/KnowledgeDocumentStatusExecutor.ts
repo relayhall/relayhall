@@ -12,6 +12,7 @@ import type { AuthRequest } from '../middleware/auth';
 import { dialKnowledgeSource } from './KnowledgeDialClient';
 import { dialTrustFor, type EndpointTrustRow } from './KnowledgeEndpointTrust';
 import { evaluateKnowledgeArms, isBoardSource, type KnowledgeSourceArmRow } from './KnowledgeArmEvaluator';
+import { admitKnowledgeItem, knowledgeProjectNarrowing, readCompartmentPlacement } from './KnowledgeProjectNarrowing';
 import { signKnowledgeAssertion } from './KnowledgeAssertionSigner';
 import { normalizeKnowledgeFilter, OPAQUE_COMPARTMENT_PATTERN, type KnowledgeCompartment } from './KnowledgeV2';
 import {
@@ -30,7 +31,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const PRINTABLE_REF = /^[\x20-\x7E]{1,512}$/;
 const FORBIDDEN_IN_REF = /[`<>]/;
-const DIGESTION_STATE_PATTERN = /^(queued|done|quarantined|absent:[a-z0-9-]+)$/;
+const DIGESTION_STATE_PATTERN = /^(queued|done|quarantined|(?:absent|stored-only):[a-z0-9-]+)$/;
 
 export type KnowledgeDocumentStatusRefusal =
   | 'invalid_source_id'
@@ -67,6 +68,7 @@ export interface KnowledgeDocumentStatusSuccess {
   sha256?: string;
   byte_length?: number;
   media_type?: string;
+  original_filename?: string;
   page_count?: number;
   enriched_by?: string[];
   compartment?: KnowledgeCompartment;
@@ -174,6 +176,22 @@ export async function executeKnowledgeDocumentStatus(
     return refuse('not_authorized');
   }
 
+  return executeKnowledgeDocumentStatusForPayload(req, payload, options, auditRef);
+}
+
+export async function executeKnowledgeDocumentStatusForPayload(
+  req: AuthRequest,
+  payload: KnowledgeHandlePayload,
+  options: { issuer: string; callerGroupIds?: readonly string[]; trustAnchors?: string | string[] },
+  providedAuditRef?: string,
+): Promise<KnowledgeDocumentStatusResult> {
+  const auditRef = providedAuditRef ?? newKnowledgeAuditRef();
+  const refuse = (refused: KnowledgeDocumentStatusRefusal): KnowledgeDocumentStatusResult => ({
+    ok: false,
+    refused,
+    auditRef,
+  });
+
   // ── 2. LOAD SOURCE ROW ──
   const result = await pool.query(
     `SELECT s.id, s.slug, s.status, s.retired_at,
@@ -207,6 +225,8 @@ export async function executeKnowledgeDocumentStatus(
     await audit('not_authorized');
     return refuse('not_authorized');
   }
+  // S0a (card 029705b4): the Project-coverage allow-list, decided on the answer's placement below.
+  const narrowing = knowledgeProjectNarrowing(req, row.id, arms);
 
   // ── 4. PINNED DESCRIPTOR VERSION CHECK (§8.1) ──
   const pinned = await pool.query(
@@ -307,11 +327,18 @@ export async function executeKnowledgeDocumentStatus(
     const cObj = answer.compartment as Record<string, unknown>;
     if (typeof cObj !== 'object' || Array.isArray(cObj)
       || typeof cObj.id !== 'string' || !OPAQUE_COMPARTMENT_PATTERN.test(cObj.id)
-      || (cObj.label !== undefined && (typeof cObj.label !== 'string' || cObj.label.length > 128))) {
+      || (cObj.label !== undefined && (typeof cObj.label !== 'string' || cObj.label.length > 128))
+      || readCompartmentPlacement(cObj) === null) {
       await audit('source_response_invalid');
       return refuse('source_protocol_error');
     }
     compartment = { id: cObj.id, ...(typeof cObj.label === 'string' ? { label: cObj.label } : {}) };
+  }
+  // S0a: a Project-only caller learns a document's status only from a matched Project's
+  // compartment; an answer with no compartment, or one placed elsewhere, is refused.
+  if (!(await admitKnowledgeItem(narrowing, readCompartmentPlacement(answer.compartment)))) {
+    await audit('not_authorized');
+    return refuse('not_authorized');
   }
 
   let derivedHandle: string | undefined;
@@ -378,6 +405,12 @@ export async function executeKnowledgeDocumentStatus(
     ...(typeof answer.sha256 === 'string' ? { sha256: answer.sha256 } : {}),
     ...(typeof answer.byte_length === 'number' ? { byte_length: answer.byte_length } : {}),
     ...(typeof answer.media_type === 'string' && answer.media_type.length <= 128 ? { media_type: answer.media_type } : {}),
+    ...(typeof answer.original_filename === 'string'
+      && answer.original_filename.length > 0
+      && answer.original_filename.length <= 1024
+      && !/[\x00-\x1f\x7f]/.test(answer.original_filename)
+      ? { original_filename: answer.original_filename }
+      : {}),
     ...(typeof answer.page_count === 'number' ? { page_count: answer.page_count } : {}),
     ...(Array.isArray(answer.enriched_by) ? { enriched_by: answer.enriched_by as string[] } : {}),
     ...(compartment ? { compartment } : {}),

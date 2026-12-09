@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Database, Radio, Server, Wifi, WifiOff, Wrench } from 'lucide-react';
 import { useWebSocket } from '../../hooks/useWebSocket';
+import { createVisibilityAwareInterval } from '../../utils/visibilityPolling';
 import './SystemStatus.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -24,8 +25,7 @@ export const SystemStatus: React.FC = () => {
 
   useEffect(() => {
     fetchHealth();
-    const interval = setInterval(fetchHealth, 30000);
-    return () => clearInterval(interval);
+    return createVisibilityAwareInterval(fetchHealth, 30000);
   }, []);
 
   useEffect(() => {

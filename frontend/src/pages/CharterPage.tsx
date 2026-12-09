@@ -4,6 +4,7 @@ import { ScrollText, Pencil, History, X } from 'lucide-react';
 import { authenticatedFetch } from '../utils/auth';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { renderMarkdownSafe } from '../utils/renderMarkdown';
+import { MarkdownHtml } from '../components/markdown/MarkdownHtml';
 import './CharterPage.css';
 import { formatDateTimeLong } from '../utils/dateFormat';
 import { useStepUpRetry } from '../components/access/useStepUpRetry';
@@ -250,10 +251,7 @@ export function CharterPage() {
             </div>
           )}
 
-          <article
-            className="charter-content"
-            dangerouslySetInnerHTML={{ __html: renderMarkdownSafe(charter.content) }}
-          />
+          <MarkdownHtml as="article" className="charter-content" html={renderMarkdownSafe(charter.content)} />
         </>
       )}
 
@@ -264,10 +262,7 @@ export function CharterPage() {
               <h3>Charter — version {viewedVersion.version}</h3>
               <button type="button" className="charter-action-btn" onClick={() => setViewedVersion(null)}><X size={16} /></button>
             </div>
-            <article
-              className="charter-content"
-              dangerouslySetInnerHTML={{ __html: renderMarkdownSafe(viewedVersion.content) }}
-            />
+            <MarkdownHtml as="article" className="charter-content" html={renderMarkdownSafe(viewedVersion.content)} />
           </div>
         </div>
       )}

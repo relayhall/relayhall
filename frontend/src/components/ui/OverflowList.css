@@ -1,0 +1,77 @@
+/* OverflowList (OverflowList.tsx, card 3e6f46b8). The caller bounds the
+   width (the column's maximum); inside it the list never grows the table:
+   collapsed it is one line whose items shrink and ellipsize while the +N
+   button always stays in view; expanded it wraps. */
+
+.overflow-list {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-inline-size: 0;
+  /* The caller's column maximum (`--overflow-list-max`), else its box. */
+  max-inline-size: var(--overflow-list-max, 100%);
+}
+
+.overflow-list[data-expanded='true'] {
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+
+.overflow-list-items {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+  gap: var(--space-1);
+  min-inline-size: 0;
+  margin: var(--space-0);
+  padding: var(--space-0);
+  overflow: hidden;
+  list-style: none;
+}
+
+.overflow-list[data-expanded='true'] .overflow-list-items {
+  flex-wrap: wrap;
+  overflow: visible;
+}
+
+.overflow-list-item {
+  display: flex;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.overflow-list-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-0) var(--space-1);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.overflow-list-toggle:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.overflow-list-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 1px;
+}
+
+/* The touch floor under 768 px. */
+@media (max-width: 767px) {
+  .overflow-list-toggle {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+    justify-content: center;
+  }
+}

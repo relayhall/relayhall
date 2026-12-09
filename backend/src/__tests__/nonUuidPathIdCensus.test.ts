@@ -12,6 +12,7 @@ import notificationEndpoints from '../routes/notificationEndpoints';
 import appearance from '../routes/appearanceAdmin';
 import services from '../routes/services';
 import { sharedAuthorizationMiddleware } from '../middleware/sharedAuthorization';
+import { toolRegistryService } from '../services/ToolRegistryService';
 import { authorizationRepository } from '../services/AuthorizationRepository';
 import { projectService } from '../services/ProjectService';
 import { projectResourceService, ResourceContractError } from '../services/ProjectResourceService';
@@ -49,6 +50,9 @@ const FAMILIES: Record<string, Family> = {
     'PUT /:id/owner/steward',
     // Card 41e24358: the Project's default Verifier and the picker's candidates.
     'PUT /:id/default-verifier', 'GET /:id/default-verifier/candidates',
+    // Card f069a303 (TRM v1.4): Project default Shepherd and default role profiles.
+    'PUT /:id/default-shepherd', 'GET /:id/default-shepherd/candidates',
+    'GET /:id/default-role-profiles', 'PUT /:id/default-role-profiles/:role',
     // Card c3853d59 (E832): the atomic Phase reorder of one Project.
     'POST /:id/phases/reorder',
   ] },
@@ -59,12 +63,13 @@ const FAMILIES: Record<string, Family> = {
   ] },
   credentials: { router: credentials, mount: '/credentials', guarded: { id: 'INVALID_CREDENTIAL_ID' }, routes: ['POST /:id/reveal', 'POST /:id/revoke', 'POST /:id/rotate'], excluded: ['PATCH /:id', 'POST /:id/cli-handoff-requester'] },
   notificationEndpoints: { router: notificationEndpoints, mount: '/notification-endpoints', guarded: { id: 'INVALID_NOTIFICATION_ENDPOINT_ID' }, routes: ['DELETE /:id'] },
-  appearance: { router: appearance, mount: '/appearance', guarded: { id: 'INVALID_APPEARANCE_ASSET_ID' }, routes: ['GET /asset-versions/:id'], excluded: ['POST /versions/:versionNo/revert', 'POST /assets/:kind', 'GET /asset-history/:kind'] },
-  services: { router: services, mount: '/services', guarded: { version: 'INVALID_QUERY_VALUE' }, routes: ['GET /:id/descriptor/versions/:version', 'POST /:id/descriptor/versions/:version/retire'], excluded: ['GET /:id', 'PATCH /:id', 'PATCH /:id/owner-plane', 'GET /:id/descriptor', 'PUT /:id/descriptor', 'GET /:id/descriptor/versions', 'POST /:id/retire', 'DELETE /:id'] },
+  appearance: { router: appearance, mount: '/appearance', guarded: { id: 'INVALID_APPEARANCE_ASSET_ID' }, routes: ['GET /asset-versions/:id'], excluded: ['POST /versions/:versionNo/revert', 'POST /assets/:kind', 'DELETE /assets/:kind', 'GET /asset-history/:kind'] },
+  services: { router: services, mount: '/services', guarded: { version: 'INVALID_QUERY_VALUE' }, routes: ['GET /:id/descriptor/versions/:version', 'POST /:id/descriptor/versions/:version/retire'], excluded: ['GET /:id', 'PATCH /:id', 'PATCH /:id/owner-plane', 'GET /:id/descriptor', 'PUT /:id/descriptor', 'GET /:id/descriptor/versions', 'GET /:id/descriptor/history', 'GET /:id/descriptor/diff', 'GET /:id/drift', 'POST /:id/drift/remap', 'POST /:id/retire', 'DELETE /:id', 'PUT /:id/selectability', 'PUT /:id/automation-mark', 'POST /:id/selectability/share-request', 'GET /:id/invoker-disclosure', 'PUT /:id/invoker-disclosure'] },
 };
 let reads: jest.SpyInstance[];
 beforeEach(() => {
   jest.restoreAllMocks(); reads = [];
+  jest.spyOn(toolRegistryService, 'isAreaAllowedForActor').mockResolvedValue(true);
   jest.spyOn(accessSurfaceService, 'listSurfaces').mockResolvedValue([]);
   jest.spyOn(auditService, 'record').mockResolvedValue({} as never);
   // All un-stubbed database access fails closed; no database is used here.
@@ -143,7 +148,7 @@ describe.each(Object.entries(FAMILIES))('%s mocked route census', (name, family)
         // only by reading the Project. Their pre-read answer is shape refusal.
         // Card 41e24358: the default Verifier route's ceiling is authenticated
         // too (its gate is in the handler), so its pre-read answer is the shape refusal.
-        const expected = name === 'projects' && ['POST /:id/brief', 'PUT /:id/owner', 'PUT /:id/default-verifier'].includes(route) ? 400 : 403;
+        const expected = name === 'projects' && ['POST /:id/brief', 'PUT /:id/owner', 'PUT /:id/default-verifier', 'PUT /:id/default-shepherd', 'PUT /:id/default-role-profiles/:role'].includes(route) ? 400 : 403;
         expect((await send(family, route, param, 'not-a-uuid', false)).status).toBe(expected);
       });
       if (param !== 'version') {

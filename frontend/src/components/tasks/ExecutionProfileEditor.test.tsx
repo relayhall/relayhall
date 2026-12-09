@@ -12,6 +12,7 @@ import { render, screen, waitFor, cleanup } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import ExecutionProfileEditor from './ExecutionProfileEditor';
 import { clearConnectorOptionCaches } from '../../hooks/useConnectorOptions';
+import { connectorValues } from './connectorTreeTestUtils';
 import { authenticatedFetch } from '../../utils/auth';
 
 vi.mock('../../utils/auth', () => ({
@@ -68,9 +69,9 @@ describe('ExecutionProfileEditor', () => {
   it('defaults to Basic and lists published connectors from the registry', async () => {
     armFetch();
     render(<ExecutionProfileEditor value={null} onChange={() => {}} />);
-    const select = await screen.findByLabelText('Service');
-    expect((select as HTMLSelectElement).value).toBe('');
-    await waitFor(() => expect(screen.getByText('My Runner')).toBeTruthy());
+    const picker = await screen.findByLabelText('Connector');
+    expect(picker.getAttribute('data-value')).toBe('');
+    await waitFor(() => expect(connectorValues(picker)).toContain(CONNECTOR.id));
   });
 
   it('an empty registry degrades to Basic with an honest message', async () => {
@@ -114,22 +115,22 @@ describe('ExecutionProfileEditor', () => {
     expect(screen.getByText('semaphore-deploy-key')).toBeTruthy();
   });
 
-  it('materializes declared defaults into the profile payload once the descriptor loads (F3)', async () => {
+  it('pins the descriptor version without auto-writing declared defaults (v3.8 §4.1)', async () => {
     armFetch();
     const onChange = vi.fn();
     render(
       <ExecutionProfileEditor value={{ serviceId: CONNECTOR.id, options: {} }} onChange={onChange} />,
     );
-    // The descriptor's boolean dryRun has no default; add a defaulted enum via a
-    // dedicated descriptor for this pin.
     await waitFor(() => expect(onChange).toHaveBeenCalled());
-    // The effect pins the version even when no defaults exist to materialize.
-    expect(onChange).toHaveBeenCalledWith(
-      expect.objectContaining({ serviceId: CONNECTOR.id, descriptorVersion: 3 }),
-    );
+    // The effect pins the version without copying any defaults into options.
+    expect(onChange).toHaveBeenCalledWith({
+      serviceId: CONNECTOR.id,
+      descriptorVersion: 3,
+      options: {},
+    });
   });
 
-  it('a required defaulted option submits as selected — what the form shows is what validates (F3)', async () => {
+  it('shows Connector default as a suggestion only and never auto-writes it into options (v3.8 §4.1)', async () => {
     (authenticatedFetch as ReturnType<typeof vi.fn>).mockImplementation(async (url: string) => {
       if (url.includes('/descriptor')) {
         return jsonResponse({
@@ -139,7 +140,8 @@ describe('ExecutionProfileEditor', () => {
             retiredAt: null,
             descriptor: {
               options: [
-                { key: 'workflow', type: 'enum', required: true, default: 'daily', values: [{ value: 'daily' }, { value: 'weekly' }] },
+                { key: 'workflow', type: 'enum', required: true, default: 'daily', values: [{ value: 'daily', label: 'Daily run' }, { value: 'weekly', label: 'Weekly run' }] },
+                { key: 'retries', type: 'number', default: 42 },
               ],
             },
           },
@@ -151,14 +153,22 @@ describe('ExecutionProfileEditor', () => {
     render(
       <ExecutionProfileEditor value={{ serviceId: CONNECTOR.id, options: {} }} onChange={onChange} />,
     );
+    expect(await screen.findByText('Connector default: Daily run')).toBeTruthy();
+    expect(screen.getByText('Connector default: 42')).toBeTruthy();
+    expect((screen.getByRole('combobox', { name: /workflow/i }) as HTMLSelectElement).value).toBe('');
+    expect(screen.getByRole('spinbutton', { name: /retries/i }).getAttribute('placeholder')).toBe('Connector default: 42');
     await waitFor(() =>
-      expect(onChange).toHaveBeenCalledWith(
-        expect.objectContaining({
-          serviceId: CONNECTOR.id,
-          descriptorVersion: 7,
-          options: { workflow: 'daily' },
-        }),
-      ),
+      expect(onChange).toHaveBeenCalledWith({
+        serviceId: CONNECTOR.id,
+        descriptorVersion: 7,
+        options: {},
+      }),
+    );
+    expect(onChange).not.toHaveBeenCalledWith(
+      expect.objectContaining({ options: expect.objectContaining({ workflow: 'daily' }) }),
+    );
+    expect(onChange).not.toHaveBeenCalledWith(
+      expect.objectContaining({ options: expect.objectContaining({ retries: 42 }) }),
     );
   });
 
@@ -177,5 +187,108 @@ describe('ExecutionProfileEditor', () => {
         options: { template: 'patch-fleet' },
       }),
     );
+  });
+
+  it('X4 §3.5/§3.6/§6.2: filters units by role, cascades availableWhen, clears unitInputs on unit switch, and shows personality ignored note', async () => {
+    (authenticatedFetch as ReturnType<typeof vi.fn>).mockImplementation(async (url: string) => {
+      if (url.includes('/descriptor')) {
+        return jsonResponse({
+          success: true,
+          descriptorVersion: {
+            version: 5,
+            retiredAt: null,
+            descriptor: {
+              personality: 'ignored',
+              options: [
+                {
+                  key: 'mode',
+                  label: 'Mode',
+                  type: 'enum',
+                  values: [
+                    { value: 'fast', label: 'Fast' },
+                    { value: 'deep', label: 'Deep' },
+                  ],
+                },
+              ],
+              units: [
+                {
+                  unitRef: 'impl-only',
+                  title: 'Implementer Build',
+                  kind: 'workflow',
+                  inputs: [
+                    { key: 'repo', label: 'Repository', type: 'string', required: true },
+                    {
+                      key: 'traceTag',
+                      label: 'Trace Tag',
+                      type: 'string',
+                      availableWhen: [{ setting: 'mode', in: ['deep'] }],
+                    },
+                  ],
+                },
+                {
+                  unitRef: 'verify-all',
+                  title: 'Verifier Audit',
+                  kind: 'workflow',
+                  roles: ['verifier', 'implementer'],
+                  inputs: [{ key: 'strict', label: 'Strict check', type: 'boolean' }],
+                },
+              ],
+            },
+          },
+        });
+      }
+      return jsonResponse({ success: true, services: [CONNECTOR] });
+    });
+
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <ExecutionProfileEditor
+        role="verifier"
+        unitLabel="Verifier unit"
+        value={{ serviceId: CONNECTOR.id, options: {} }}
+        onChange={onChange}
+      />,
+    );
+
+    expect(await screen.findByText('This Connector ignores Personality.')).toBeTruthy();
+    const verifierUnitSelect = screen.getByLabelText('Verifier unit') as HTMLSelectElement;
+    expect(Array.from(verifierUnitSelect.options).map((o) => o.textContent)).toEqual([
+      '(Connector default)',
+      'Verifier Audit',
+    ]);
+
+    onChange.mockClear();
+    rerender(
+      <ExecutionProfileEditor
+        role="implementer"
+        unitLabel="Assignee unit"
+        value={{
+          serviceId: CONNECTOR.id,
+          descriptorVersion: 5,
+          unitRef: 'impl-only',
+          unitInputs: { repo: 'nim/relayhall', traceTag: 't-1' },
+          options: { mode: 'deep' },
+        }}
+        onChange={onChange}
+      />,
+    );
+    expect(screen.getByLabelText('Trace Tag')).toBeTruthy();
+
+    // Changing option mode -> fast prunes Trace Tag from unitInputs
+    await userEvent.selectOptions(screen.getByLabelText('Mode'), 'fast');
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        options: { mode: 'fast' },
+        unitRef: 'impl-only',
+        unitInputs: { repo: 'nim/relayhall' },
+      }),
+    );
+
+    // Switching unit clears previous unitInputs completely
+    onChange.mockClear();
+    await userEvent.selectOptions(screen.getByLabelText('Assignee unit'), 'verify-all');
+    const lastCall = onChange.mock.calls.at(-1)?.[0];
+    expect(lastCall.unitRef).toBe('verify-all');
+    expect(lastCall.unitInputs).toBeUndefined();
   });
 });

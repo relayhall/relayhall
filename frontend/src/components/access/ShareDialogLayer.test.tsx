@@ -104,7 +104,8 @@ function resolve(value: string, tokens: Map<string, string>): number {
  * step-up backdrop draws inside Share's own box (Share's stacking context), so its
  * literal layer only ever competes with Share's own content.
  */
-const SHEET_LEVEL = ['.change-request-scrim', '.share-dialog-backdrop'];
+// E1185 V-10 B1: the full-screen table opens from inside windows too, on the sheet layer.
+const SHEET_LEVEL = ['.change-request-scrim', '.share-dialog-backdrop', '.table-expand-dialog-backdrop'];
 const INSIDE_SHARE = ['.stepup-backdrop'];
 const OVERLAY_SELECTOR = /overlay|modal|scrim|backdrop/i;
 

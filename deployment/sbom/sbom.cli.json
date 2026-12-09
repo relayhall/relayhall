@@ -1,0 +1,78 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:41b22c4e-0a57-53c9-84ba-16fc58383b9c",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "bom-ref": "pkg:generic/relayhall-cli@1.0.0-beta.255",
+      "name": "relayhall-cli",
+      "version": "1.0.0-beta.255",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:runtime-dependencies",
+          "value": "python-stdlib-only"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pyyaml",
+      "name": "PyYAML",
+      "version": ">=6.0,<7.0",
+      "purl": "pkg:pypi/pyyaml",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:dependency-scope",
+          "value": "optional-runtime"
+        },
+        {
+          "name": "relayhall:requirement-spec",
+          "value": "PyYAML>=6.0,<7.0"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/pytest",
+      "name": "pytest",
+      "version": ">=8.0,<10.0",
+      "purl": "pkg:pypi/pytest",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "relayhall:dependency-scope",
+          "value": "test-only"
+        },
+        {
+          "name": "relayhall:requirement-spec",
+          "value": "pytest>=8.0,<10.0"
+        }
+      ]
+    }
+  ]
+}

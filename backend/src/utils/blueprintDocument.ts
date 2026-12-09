@@ -1,8 +1,29 @@
 import { createHash } from 'crypto';
+import { UNIT_REF_PATTERN } from './serviceDescriptor';
 
 /** The portable document is data. These are its only two transformations:
  * single-pass literal text substitution and typed reference binding. */
 export const BLUEPRINT_SCHEMA = 'rh.blueprint/1.0';
+export const BLUEPRINT_SCHEMA_V1_1 = 'rh.blueprint/1.1';
+export const BLUEPRINT_SCHEMA_V1_2 = 'rh.blueprint/1.2';
+/** F7-QUOTA C4 (design v1.1 section 4): 1.3 adds the role-profile quota
+ * suggestion, `tasks.roleProfiles.<role>.quota`. Everything 1.2 admits, 1.3
+ * admits too. */
+export const BLUEPRINT_SCHEMA_V1_3 = 'rh.blueprint/1.3';
+export const BLUEPRINT_SCHEMAS = Object.freeze([BLUEPRINT_SCHEMA, BLUEPRINT_SCHEMA_V1_1, BLUEPRINT_SCHEMA_V1_2, BLUEPRINT_SCHEMA_V1_3] as const);
+/** The schemas that admit `unitInputs` (1.2 and later). */
+export const BLUEPRINT_UNIT_INPUT_SCHEMAS: readonly string[] = Object.freeze([BLUEPRINT_SCHEMA_V1_2, BLUEPRINT_SCHEMA_V1_3]);
+/**
+ * F7-QUOTA C4: the quota keys a role-profile suggestion may name (design 2.2)
+ * and the highest value each may carry (the shipped override maxima, design
+ * 2.3). The document is portable, so it carries the shipped maxima, never a
+ * deployment's: setup re-checks the suggestion against the deployment's own
+ * bounds, and a suggestion is only ever a pre-fill for the person doing setup,
+ * never authority by itself.
+ */
+export const BLUEPRINT_QUOTA_MAXIMA = Object.freeze({
+  request_pending: 1000, request_daily: 100000, run_daily: 100000, knowledge_proposals_daily: 100000, knowledge_commits_daily: 400,
+} as const);
 export const BLUEPRINT_CAPS = Object.freeze({ documentBytes: 65536, envelopeBytes: 4096,
   phases: 20, tasks: 100, subtasks: 50, reports: 20, parameters: 50, references: 100,
   dependencies: 500, humanGates: 20, arms: 8 });
@@ -36,7 +57,7 @@ export class BlueprintError extends Error {
   /** `requiredScopes` is set only by a refusal whose cause is a missing scope
    * (`requireBlueprintScope`); the route serialises it as `details.requiredScopes`. */
   constructor(public status: number, public code: string, message: string, public field?: string,
-    public requiredScopes?: readonly string[]) { super(message); }
+    public requiredScopes?: readonly string[], public details?: Record<string, unknown>) { super(message); }
 }
 const fail = (field: string, message: string): never => { throw new BlueprintError(422, 'BLUEPRINT_DOCUMENT_REFUSED', message, field); };
 type RecordValue = { [key: string]: any };
@@ -50,9 +71,16 @@ export const PARAMETER_TYPES = Object.freeze(['string', 'text', 'integer', 'bool
 export const TEXT_PARAMETER_TYPES = new Set(['string', 'text', 'integer', 'boolean', 'enum', 'date']);
 export const BINDING_SLOTS = Object.freeze({
   'tasks.roles.shepherd': 'principal-ref', 'tasks.roles.verifier': 'principal-ref',
+  'tasks.roles.accountOwner': 'principal-ref', 'tasks.roles.intendedAssignee': 'principal-ref',
   'humanGates.decider': 'principal-ref', 'target.project': 'project-ref',
   'tasks.phase': 'phase-ref', 'tasks.defaults.personality': 'personality-ref',
   'tasks.defaults.executionProfile.service': 'service-ref',
+  'tasks.roleProfiles.implementer.service': 'service-ref',
+  'tasks.roleProfiles.shepherd.service': 'service-ref',
+  'tasks.roleProfiles.verifier.service': 'service-ref',
+  'tasks.roleProfiles.implementer.personality': 'personality-ref',
+  'tasks.roleProfiles.shepherd.personality': 'personality-ref',
+  'tasks.roleProfiles.verifier.personality': 'personality-ref',
 } as const);
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const PARAMETER_KEY = /^[a-z][a-z0-9_]{0,63}$/;
@@ -70,7 +98,11 @@ export const BLUEPRINT_FORBIDDEN_LITERAL_SHAPES = Object.freeze({
 export function credentialShaped(value: unknown): boolean {
   if (typeof value === 'string') return SECRET.test(value);
   if (Array.isArray(value)) return value.some(credentialShaped);
-  return value !== null && typeof value === 'object' && Object.entries(value).some(([k, v]) => CREDENTIAL_WORD.test(k) || credentialShaped(v));
+  return value !== null && typeof value === 'object' && Object.entries(value).some(([k, v]) => {
+    // §6.4 (E1364): No rule on secrets in unitInputs; values and input keys in unitInputs are never scanned/refused.
+    if (k === 'unitInputs') return false;
+    return CREDENTIAL_WORD.test(k) || credentialShaped(v);
+  });
 }
 /**
  * The credential VALUE shape alone (card bedf50cc, plugin settings): the same
@@ -182,21 +214,62 @@ function bindingType(path: string[]): string | undefined {
   return BINDING_SLOTS[normalized as keyof typeof BINDING_SLOTS];
 }
 function substitutable(path: string[]): boolean {
-  // Options are deferred until the pinned descriptor is resolved. Their names
-  // cannot opt them into ordinary text substitution.
+  // Options, parameters, and unitInputs are deferred until the pinned descriptor is resolved.
+  if (path.includes('unitInputs')) return false;
   if (path.includes('executionProfile') && (path.includes('options') || path.includes('parameters'))) return false;
   if (path[0] === 'references' || path[0] === 'parameters' || path[0] === 'blueprint') return false;
-  return ['priority', 'thinking', 'model', 'maxRetries'].includes(path[path.length - 1]) || textFields.has(path[path.length - 1]) || ['tags', 'definitionOfDone', 'successCriteria', 'constraints'].includes(path[path.length - 2]);
+  return ['priority', 'thinking', 'effort', 'model', 'maxRetries', 'maxRunRetries', 'unitRef'].includes(path[path.length - 1]) || textFields.has(path[path.length - 1]) || ['tags', 'definitionOfDone', 'successCriteria', 'constraints'].includes(path[path.length - 2]);
 }
 function descriptorOptionSlot(path: string[]): boolean {
-  return path[0] === 'tasks' && /^\d+$/.test(path[1]) && path[2] === 'defaults' && path[3] === 'executionProfile'
-    && (path.length === 6 && path[4] === 'options' || path.length === 7 && path[4] === 'parameters');
+  const isDefaults = path[2] === 'defaults' && path[3] === 'executionProfile'
+    && ((path.length === 6 && (path[4] === 'options' || path[4] === 'unitInputs')) || path.length === 7 && path[4] === 'parameters');
+  const isRoleProfileUnitInputs = path[2] === 'roleProfiles' && ['implementer', 'shepherd', 'verifier'].includes(path[3])
+    && path.length === 6 && path[4] === 'unitInputs';
+  const isRoleProfile = path[2] === 'roleProfiles' && ['implementer', 'shepherd', 'verifier'].includes(path[3])
+    && path[4] === 'executionProfile'
+    && ((path.length === 7 && (path[5] === 'options' || path[5] === 'unitInputs')) || path.length === 8 && path[5] === 'parameters');
+  return path[0] === 'tasks' && /^\d+$/.test(path[1]) && (isDefaults || isRoleProfileUnitInputs || isRoleProfile);
 }
+/**
+ * F7-QUOTA C4 (design 4): the role-profile quota suggestion of an
+ * rh.blueprint/1.3 document, per quota the LOWEST value any role profile of any
+ * Task names (one Warrant carries one agentQuota for every Agent minted under
+ * it). Only a pre-fill for the person doing setup: it is never applied by
+ * itself. An older document has no suggestion.
+ */
+export function blueprintQuotaSuggestion(document: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  const doc = document as { schemaVersion?: unknown; tasks?: unknown } | null;
+  if (!doc || doc.schemaVersion !== BLUEPRINT_SCHEMA_V1_3 || !Array.isArray(doc.tasks)) return out;
+  for (const task of doc.tasks as Array<Record<string, any>>) {
+    for (const role of ['implementer', 'shepherd', 'verifier']) {
+      const quota = task?.roleProfiles?.[role]?.quota;
+      if (!quota || typeof quota !== 'object') continue;
+      for (const key of Object.keys(BLUEPRINT_QUOTA_MAXIMA)) {
+        const value = quota[key];
+        if (Number.isSafeInteger(value) && value >= 0 && (out[key] === undefined || value < out[key])) out[key] = value;
+      }
+    }
+  }
+  return out;
+}
+
+/** A stored suggestion (an instantiation receipt's), read back defensively: known keys, integers within the bounds. */
+export function storedQuotaSuggestion(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, max] of Object.entries(BLUEPRINT_QUOTA_MAXIMA)) {
+    const value = (raw as Record<string, unknown>)[key];
+    if (Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= max) out[key] = value as number;
+  }
+  return out;
+}
+
 export function validateBlueprintDocument(input: unknown, configuration: BlueprintBodyConfiguration): BlueprintDocument {
   const d = object(input, ['schemaVersion', 'blueprint', 'parameters', 'references', 'target', 'phases', 'tasks', 'humanGates', 'reports', 'dependencies'], ['schemaVersion', 'blueprint', 'parameters', 'references', 'target', 'phases', 'tasks', 'humanGates', 'reports', 'dependencies'], 'document') as BlueprintDocument;
   const cap = effectiveBlueprintCap(configuration);
   if (Buffer.byteLength(stableBlueprintJson(d), 'utf8') > cap) throw new BlueprintError(422, 'BLUEPRINT_DOCUMENT_TOO_LARGE', `Canonical document exceeds ${cap} bytes`, 'document');
-  if (d.schemaVersion !== BLUEPRINT_SCHEMA) fail('schemaVersion', 'Unsupported Blueprint schema');
+  if (!BLUEPRINT_SCHEMAS.includes(d.schemaVersion as any)) fail('schemaVersion', 'Unsupported Blueprint schema');
   const b = object(d.blueprint, ['key', 'name', 'version', 'summary', 'description', 'tags', 'provenance'], ['key', 'name', 'version', 'summary', 'description', 'tags', 'provenance'], 'blueprint');
   slug(b.key, 'blueprint.key', 3); text(b.name, 'blueprint.name', 200, 1); integer(b.version, 'blueprint.version', 1, 2147483647);
   text(b.summary, 'blueprint.summary', 500); text(b.description, 'blueprint.description'); strings(b.tags, 'blueprint.tags');
@@ -241,15 +314,82 @@ export function validateBlueprintDocument(input: unknown, configuration: Bluepri
   d.phases.forEach((p, i) => { const f = `phases.${i}`; object(p, ['key', 'name', 'goal', 'position', 'status'], ['key', 'name'], f); key(p, f); text(p.name, f + '.name', 200, 1); optionalText(p, ['goal'], f); if (p.status) choice(p.status, ['todo', 'in-progress', 'completed'], f + '.status'); if (p.position !== undefined) integer(p.position, f + '.position', 0, 100000); phases.add(p.key); });
   d.tasks.forEach((t, i) => {
     const tf = `tasks.${i}`;
-    object(t, ['key', 'title', 'description', 'definitionOfDone', 'successCriteria', 'constraints', 'notes', 'phase', 'status', 'priority', 'tags', 'thinking', 'subtasks', 'roles', 'defaults', 'references', 'verification'], ['key', 'title'], tf); key(t, tf); tasks.add(t.key); text(t.title, tf + '.title', 500, 1); optionalText(t, ['description', 'notes'], tf);
+    object(t, ['key', 'title', 'description', 'definitionOfDone', 'successCriteria', 'constraints', 'notes', 'phase', 'status', 'priority', 'tags', 'thinking', 'subtasks', 'roles', 'roleProfiles', 'defaults', 'references', 'verification'], ['key', 'title'], tf); key(t, tf); tasks.add(t.key); text(t.title, tf + '.title', 500, 1); optionalText(t, ['description', 'notes'], tf);
     for (const field of ['definitionOfDone', 'successCriteria', 'constraints']) {
       if (Array.isArray(t[field])) list(t[field], `${tf}.${field}`, 100).forEach((value, index) => text(value, `${tf}.${field}.${index}`));
       else optionalText(t, [field], tf);
     }
-    if (t.status) choice(t.status, ['ideas', 'todo'], tf + '.status'); if (t.priority) fieldChoice(t.priority, ['urgent', 'high', 'normal', 'low', 'someday'], tf + '.priority'); if (t.thinking) fieldChoice(t.thinking, ['low', 'medium', 'high'], tf + '.thinking');
+    if (t.status) choice(t.status, ['ideas', 'todo'], tf + '.status'); if (t.priority) fieldChoice(t.priority, ['urgent', 'high', 'normal', 'low', 'someday'], tf + '.priority'); if (t.thinking) fieldChoice(t.thinking, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], tf + '.thinking');
     if (t.tags) strings(t.tags, tf + '.tags'); if (t.references) strings(t.references, tf + '.references', limits.references);
     if (t.subtasks) list(t.subtasks, tf + '.subtasks', limits.subtasks).forEach((s, j) => { const sf = `${tf}.subtasks.${j}`; object(s, ['text'], ['text'], sf); text(s.text, sf + '.text', 1000, 1); });
-    if (t.roles) { object(t.roles, ['shepherd', 'verifier'], [], tf + '.roles'); optionalText(t.roles, ['shepherd', 'verifier'], tf + '.roles', 68); }
+    if (t.roles) { object(t.roles, ['shepherd', 'verifier', 'accountOwner', 'intendedAssignee'], [], tf + '.roles'); optionalText(t.roles, ['shepherd', 'verifier', 'accountOwner', 'intendedAssignee'], tf + '.roles', 68); }
+    const checkUnitInputsShape = (raw: unknown, field: string) => {
+      if (raw === undefined) return;
+      if (!BLUEPRINT_UNIT_INPUT_SCHEMAS.includes(d.schemaVersion)) {
+        fail(field, `unitInputs requires schemaVersion '${BLUEPRINT_SCHEMA_V1_2}'`);
+      }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.getPrototypeOf(raw) !== Object.prototype) {
+        fail(field, 'Expected unitInputs object');
+      }
+      const entries = Object.entries(raw as Record<string, unknown>);
+      if (entries.length > 32) fail(field, 'Expected at most 32 unitInputs entries');
+      for (const [k, v] of entries) {
+        if (/\{\{|\}\}/.test(k) || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(k)) {
+          fail(field, 'Substitution is not allowed in unitInputs field names');
+        }
+        if (v === null || v === undefined) continue;
+        if (typeof v === 'string') {
+          if (v.length > 8192) fail(`${field}.${k}`, 'Expected text of at most 8192 characters');
+        } else if (typeof v === 'number') {
+          if (!Number.isFinite(v)) fail(`${field}.${k}`, 'Expected finite number');
+        } else if (typeof v !== 'boolean') {
+          fail(`${field}.${k}`, 'Expected scalar unit input value (string, number, or boolean)');
+        }
+      }
+    };
+    if (t.roleProfiles) {
+      const rpf = tf + '.roleProfiles';
+      const rpObj = object(t.roleProfiles, ['implementer', 'shepherd', 'verifier'], [], rpf);
+      for (const roleKey of ['implementer', 'shepherd', 'verifier'] as const) {
+        if (!rpObj[roleKey]) continue;
+        const rf = `${rpf}.${roleKey}`;
+        const entry = object(rpObj[roleKey], ['service', 'personality', 'model', 'effort', 'unitRef', 'unitInputs', 'executionProfile', 'quota'], [], rf);
+        // F7-QUOTA C4: the quota suggestion, from rh.blueprint/1.3 only; an
+        // older document carrying it is refused, as unitInputs is below 1.2.
+        if (entry.quota !== undefined) {
+          if (d.schemaVersion !== BLUEPRINT_SCHEMA_V1_3) fail(rf + '.quota', `quota requires schemaVersion '${BLUEPRINT_SCHEMA_V1_3}'`);
+          const quota = object(entry.quota, Object.keys(BLUEPRINT_QUOTA_MAXIMA), [], rf + '.quota');
+          for (const [quotaKey, max] of Object.entries(BLUEPRINT_QUOTA_MAXIMA)) {
+            if (quota[quotaKey] !== undefined) integer(quota[quotaKey], `${rf}.quota.${quotaKey}`, 0, max);
+          }
+        }
+        optionalText(entry, ['service', 'personality', 'model', 'unitRef'], rf, 200);
+        const checkUnitRef = (val: unknown, field: string) => {
+          if (val !== undefined && typeof val === 'string' && val !== '' && !/^\{\{[a-z][a-z0-9_]*\}\}$/.test(val) && !UNIT_REF_PATTERN.test(val)) {
+            fail(field, 'unitRef must match ^[a-z0-9][a-z0-9._:-]{0,127}$');
+          }
+        };
+        checkUnitRef(entry.unitRef, rf + '.unitRef');
+        checkUnitInputsShape(entry.unitInputs, rf + '.unitInputs');
+        if (entry.effort !== undefined) fieldChoice(entry.effort, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], rf + '.effort');
+        if (entry.executionProfile) {
+          const ef = rf + '.executionProfile';
+          const ep = object(entry.executionProfile, ['service', 'unitRef', 'unitInputs', 'options', 'parameters'], ['service', 'options'], ef);
+          text(ep.service, ef + '.service', 200, 1);
+          optionalText(ep, ['unitRef'], ef, 200);
+          checkUnitRef(ep.unitRef, ef + '.unitRef');
+          checkUnitInputsShape(ep.unitInputs, ef + '.unitInputs');
+          if (!ep.options || typeof ep.options !== 'object' || Array.isArray(ep.options)) fail(ef + '.options', 'Expected options object');
+          if (Object.keys(ep.options).some(k => /\{\{|\}\}/.test(k))) fail(ef + '.options', 'Substitution is not allowed in field names');
+          if (ep.parameters !== undefined) {
+            if (!ep.parameters || typeof ep.parameters !== 'object' || Array.isArray(ep.parameters)) fail(ef + '.parameters', 'Expected parameter maps');
+            for (const [k, m] of Object.entries(ep.parameters)) {
+              if (/\{\{|\}\}/.test(k) || !m || typeof m !== 'object' || Array.isArray(m) || Object.keys(m).some(n => /\{\{|\}\}/.test(n))) fail(ef + '.parameters', 'Expected fixed parameter names and maps');
+            }
+          }
+        }
+      }
+    }
     // Section 6.8 (E462 S4b, VM-N6): the per-Task flag `verification: "none"`.
     // Never beside a Verifier, and only on a Task the plan creates in To Do.
     if (t.verification !== undefined) {
@@ -259,7 +399,9 @@ export function validateBlueprintDocument(input: unknown, configuration: Bluepri
     }
     if (t.defaults) {
       const df = tf + '.defaults';
-      const f = object(t.defaults, ['personality', 'model', 'maxRetries', 'executionProfile'], [], df); optionalText(f, ['personality', 'model'], df, 200);
+      const f = object(t.defaults, ['personality', 'model', 'effort', 'maxRetries', 'maxRunRetries', 'autoStart', 'executionProfile'], [], df); optionalText(f, ['personality', 'model'], df, 200);
+      if (f.effort !== undefined) fieldChoice(f.effort, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], df + '.effort');
+      if (f.autoStart !== undefined && typeof f.autoStart !== 'boolean') fail(df + '.autoStart', 'Expected boolean');
       if (f.maxRetries !== undefined) {
         const match = typeof f.maxRetries === 'string' && /^\{\{([a-z][a-z0-9_]*)\}\}$/.exec(f.maxRetries);
         if (match) {
@@ -269,7 +411,16 @@ export function validateBlueprintDocument(input: unknown, configuration: Bluepri
             || parameter.constraints.min < 1 || parameter.constraints.max > 10) fail('maxRetries','Retry placeholder must be an integer bounded to 1..10');
         } else integer(f.maxRetries, 'maxRetries', 1, 10);
       }
-      if (f.executionProfile) { const ef = df + '.executionProfile'; const e = object(f.executionProfile, ['service', 'options', 'parameters'], ['service', 'options'], ef); text(e.service, ef + '.service', 200, 1); if (!e.options || typeof e.options !== 'object' || Array.isArray(e.options)) fail(ef + '.options', 'Expected options object'); if (Object.keys(e.options).some(key => /\{\{|\}\}/.test(key))) fail(ef + '.options', 'Substitution is not allowed in field names'); if (e.parameters !== undefined) {
+      if (f.maxRunRetries !== undefined) {
+        const match = typeof f.maxRunRetries === 'string' && /^\{\{([a-z][a-z0-9_]*)\}\}$/.exec(f.maxRunRetries);
+        if (match) {
+          const parameter = parameters.get(match[1]);
+          if (!parameter || parameter.type !== 'integer' || !parameter.required && parameter.default == null
+            || parameter.constraints?.min == null || parameter.constraints?.max == null
+            || parameter.constraints.min < 0 || parameter.constraints.max > 20) fail('maxRunRetries', 'Run retry placeholder must be an integer bounded to 0..20');
+        } else integer(f.maxRunRetries, 'maxRunRetries', 0, 20);
+      }
+      if (f.executionProfile) { const ef = df + '.executionProfile'; const e = object(f.executionProfile, ['service', 'unitRef', 'unitInputs', 'options', 'parameters'], ['service', 'options'], ef); text(e.service, ef + '.service', 200, 1); optionalText(e, ['unitRef'], ef, 200); if (typeof e.unitRef === 'string' && e.unitRef !== '' && !/^\{\{[a-z][a-z0-9_]*\}\}$/.test(e.unitRef) && !UNIT_REF_PATTERN.test(e.unitRef)) fail(ef + '.unitRef', 'unitRef must match ^[a-z0-9][a-z0-9._:-]{0,127}$'); if (e.unitInputs !== undefined) { if (!BLUEPRINT_UNIT_INPUT_SCHEMAS.includes(d.schemaVersion)) fail(ef + '.unitInputs', `unitInputs requires schemaVersion '${BLUEPRINT_SCHEMA_V1_2}'`); if (!e.unitInputs || typeof e.unitInputs !== 'object' || Array.isArray(e.unitInputs) || Object.getPrototypeOf(e.unitInputs) !== Object.prototype) fail(ef + '.unitInputs', 'Expected unitInputs object'); const entries = Object.entries(e.unitInputs); if (entries.length > 32) fail(ef + '.unitInputs', 'Expected at most 32 unitInputs entries'); for (const [uk, uv] of entries) { if (/\{\{|\}\}/.test(uk) || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(uk)) fail(ef + '.unitInputs', 'Substitution is not allowed in unitInputs field names'); if (uv === null || uv === undefined) continue; if (typeof uv === 'string') { if (uv.length > 8192) fail(`${ef}.unitInputs.${uk}`, 'Expected text of at most 8192 characters'); } else if (typeof uv === 'number') { if (!Number.isFinite(uv)) fail(`${ef}.unitInputs.${uk}`, 'Expected finite number'); } else if (typeof uv !== 'boolean') fail(`${ef}.unitInputs.${uk}`, 'Expected scalar unit input value'); } } if (!e.options || typeof e.options !== 'object' || Array.isArray(e.options)) fail(ef + '.options', 'Expected options object'); if (Object.keys(e.options).some(key => /\{\{|\}\}/.test(key))) fail(ef + '.options', 'Substitution is not allowed in field names'); if (e.parameters !== undefined) {
         if (!e.parameters || typeof e.parameters !== 'object' || Array.isArray(e.parameters)) fail(ef + '.parameters','Expected parameter maps');
         for (const [key,map] of Object.entries(e.parameters)) {
           if (/\{\{|\}\}/.test(key) || !map || typeof map !== 'object' || Array.isArray(map)

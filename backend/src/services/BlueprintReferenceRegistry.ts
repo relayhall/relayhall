@@ -45,7 +45,10 @@ class BlueprintReferenceRegistry {
     }
     const adapter = [...this.adapters.values()].find(item => item.kind === kind);
     const reference = adapter && await adapter.capture(id, caller, client, service);
-    if (!reference) throw new BlueprintError(422, 'BLUEPRINT_CAPTURE_REFERENCE_UNAVAILABLE', 'A linked ' + kind + ' cannot be captured as a visible portable registry reference', 'references');
+    if (!reference) {
+      const safeKind = /^[a-z0-9:_-]{1,64}$/i.test(kind) ? kind : 'reference';
+      throw new BlueprintError(422, 'BLUEPRINT_CAPTURE_REFERENCE_UNAVAILABLE', `A linked ${safeKind} cannot be captured as a visible portable registry reference`, 'references');
+    }
     return { kind, ...reference };
   }
 }

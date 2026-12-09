@@ -25,6 +25,13 @@ describe('validate middleware — checkBody', () => {
     expect(checkBody({ title: 'x', bogus: 1 }, schema).some(e => e.field === 'bogus')).toBe(true);
     expect(checkBody({ title: 'x', bogus: 1 }, schema, { allowUnknown: true }).length).toBe(0);
   });
+
+  it('2085330: counts Unicode code points rather than UTF-16 code units for Report/Task maxLen bounds', () => {
+    const reportSchema = { title: { type: 'string' as const, required: true, maxLen: 500 } };
+    expect(checkBody({ title: '🚀'.repeat(500) }, reportSchema)).toEqual([]);
+    const tooLong = checkBody({ title: '🚀'.repeat(501) }, reportSchema);
+    expect(tooLong).toEqual([{ field: 'title', problem: 'must be at most 500 characters' }]);
+  });
 });
 
 describe('WebhookService signatures and payloads (C2: ID-only)', () => {

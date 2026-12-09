@@ -9,6 +9,7 @@ import { BlueprintBuilderPage } from '../../pages/BlueprintBuilderPage';
 import type { BlueprintDetail, BlueprintDocument } from '../../types/blueprint';
 import { authenticatedFetch } from '../../utils/auth';
 import { clearConnectorOptionCaches } from '../../hooks/useConnectorOptions';
+import { chooseIdentityValue, identityValues } from '../principals/identityPickerTestUtils';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -83,8 +84,7 @@ function mockBuilderFetch(initialDoc: BlueprintDocument, onPatch?: (doc: Bluepri
   fetcher.mockImplementation(async (input, init) => {
     const url = String(input);
     if (url.includes('/blueprints/bp-1/versions/1') && init?.method === 'PATCH') {
-      const parsed = JSON.parse(String(init.body)) as { document: BlueprintDocument };
-      currentDoc = parsed.document;
+      currentDoc = JSON.parse(String(init.body)) as BlueprintDocument; // S-BP-SAVE: the PATCH body is the bare document
       onPatch?.(currentDoc);
       return json({ success: true, blueprint: sampleDetail(currentDoc) });
     }
@@ -146,14 +146,14 @@ describe('BlueprintGateEditor', () => {
     await screen.findByLabelText('Gate inspector: gate-1');
 
     // Long (>68 char) principal handles are filtered out of Decider picker
-    const deciderSelect = screen.getByLabelText('Decider') as HTMLSelectElement;
-    expect(Array.from(deciderSelect.options).some(o => o.value.length > 68)).toBe(false);
+    const deciderSelect = screen.getByLabelText('Decider') as HTMLButtonElement;
+    expect(identityValues(deciderSelect).some(value => value.length > 68)).toBe(false);
 
     // Edit title, decisionPrompt, phase, and decider
     fireEvent.change(screen.getByLabelText('Gate title'), { target: { value: 'Security Signoff' } });
     fireEvent.change(screen.getByLabelText('Decision prompt'), { target: { value: 'Approve security checks?' } });
     fireEvent.change(screen.getByLabelText('Gate phase'), { target: { value: 'build' } });
-    fireEvent.change(deciderSelect, { target: { value: 'bob' } });
+    chooseIdentityValue(deciderSelect, 'bob');
 
     // Mark Decider as Must fill -> -ref omits default and removes bob from references[]
     fireEvent.change(screen.getByLabelText('Decider mark'), { target: { value: 'must-fill' } });
@@ -271,7 +271,7 @@ describe('BlueprintGateEditor', () => {
     }
 
     // Change gate decider from alice -> bob, then navigate to qa-pass TaskForm
-    fireEvent.change(screen.getByLabelText('Decider'), { target: { value: 'bob' } });
+    chooseIdentityValue(screen.getByLabelText('Decider'), 'bob');
     fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
     await waitFor(() => expect(patches.length).toBeGreaterThanOrEqual(1));
     const saved = patches.at(-1)!;

@@ -41,6 +41,7 @@
   flex-direction: column;
   gap: var(--space-1);
   flex: 1 1 200px;
+  min-width: 0;
 }
 
 .blueprint-owner-panel-field label {

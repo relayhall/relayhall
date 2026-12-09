@@ -264,13 +264,73 @@ describe('TaskManagerDB.bulkArchiveReadBack (card 2bc7b303, E537)', () => {
   });
 });
 
+describe('TaskManagerDB.bulkUnarchiveReadBack (card 2bc7b303 / 1bab9d95 parity)', () => {
+  const { taskManagerDB } = jest.requireActual('../services/TaskManagerDB');
+  const STARTED = new Date('2026-11-21T10:00:00.000Z');
+  const AFTER = new Date('2026-11-21T10:00:01.000Z');
+  const BEFORE_ACT = new Date('2026-11-21T09:00:00.000Z');
+
+  afterEach(() => {
+    poolQuery.mockReset();
+    poolQuery.mockImplementation(async () => ({ rows: [] }));
+    priorStatusSpy.mockReset();
+    priorStatusSpy.mockImplementation(async () => null);
+  });
+
+  const before = new Map([
+    [ID_A, { status: 'archived', phaseId: 'phase-1' }],
+    [ID_B, { status: 'todo', phaseId: null }],
+    [ID_C, { status: 'archived', phaseId: 'phase-1' }],
+  ]);
+
+  test('a clean unarchive run reports zero drift and skips NOT_FOUND rows', async () => {
+    poolQuery.mockImplementationOnce(async () => ({ rows: [
+      { id: ID_A, status: 'review', phase_id: 'phase-1', updated_at: AFTER },
+      { id: ID_B, status: 'todo', phase_id: null, updated_at: BEFORE_ACT },
+      { id: ID_C, status: 'completed', phase_id: 'phase-1', updated_at: BEFORE_ACT },
+    ] }));
+    priorStatusSpy.mockResolvedValue(null);
+    const readBack = await taskManagerDB.bulkUnarchiveReadBack([
+      { id: ID_A, restored: true, restoredTo: 'review', code: 'UNARCHIVED' },
+      { id: ID_B, restored: false, code: 'NOT_ARCHIVED' },
+      { id: ID_C, restored: true, restoredTo: 'completed', code: 'UNARCHIVED', carried: true },
+      { id: ID_D, restored: false, code: 'NOT_FOUND' },
+    ], before, STARTED);
+    expect(readBack).toEqual({ checked: 3, clean: true, drift: [] });
+    expect(poolQuery.mock.calls[0][1]).toEqual([[ID_A, ID_B, ID_C]]);
+  });
+
+  test('a dirty unarchive run reports status, phase, updatedAt, missing, and stale archive history drift', async () => {
+    poolQuery.mockImplementationOnce(async () => ({ rows: [
+      { id: ID_A, status: 'archived', phase_id: 'phase-2', updated_at: BEFORE_ACT },
+      { id: ID_B, status: 'completed', phase_id: null, updated_at: BEFORE_ACT },
+    ] }));
+    priorStatusSpy.mockResolvedValue('review');
+    const readBack = await taskManagerDB.bulkUnarchiveReadBack([
+      { id: ID_A, restored: true, restoredTo: 'review', code: 'UNARCHIVED' },
+      { id: ID_B, restored: false, code: 'NOT_ARCHIVED' },
+      { id: ID_C, restored: true, restoredTo: 'completed', code: 'UNARCHIVED', carried: true },
+    ], before, STARTED);
+    expect(readBack.clean).toBe(false);
+    expect(readBack.checked).toBe(3);
+    expect(readBack.drift).toEqual([
+      { id: ID_A, field: 'status', expected: 'review', actual: 'archived' },
+      { id: ID_A, field: 'phaseId', expected: 'phase-1', actual: 'phase-2' },
+      { id: ID_A, field: 'updatedAt', expected: `>= ${STARTED.toISOString()}`, actual: BEFORE_ACT.toISOString() },
+      { id: ID_A, field: 'history', expected: 'status review', actual: 'archive history row still newest' },
+      { id: ID_B, field: 'status', expected: 'todo', actual: 'completed' },
+      { id: ID_C, field: 'status', expected: 'completed', actual: 'missing' },
+    ]);
+  });
+});
+
 describe('the bulk archive is a RESUMABLE retry operation (card 2bc7b303, E960 item 3)', () => {
   const { RESUMABLE_OPERATIONS, IDEMPOTENT_OPERATIONS } = jest.requireActual('../middleware/idempotency');
   const resumes = RESUMABLE_OPERATIONS['task.bulk.archive'] as (body: string) => boolean;
 
   test('declared credential-scoped with return replay, and resumable', () => {
     expect(IDEMPOTENT_OPERATIONS['task.bulk.archive']).toEqual({ scope: 'credential', replay: 'return' });
-    expect(Object.keys(RESUMABLE_OPERATIONS)).toEqual(['task.bulk.archive']);
+    expect(Object.keys(RESUMABLE_OPERATIONS)).toEqual(['task.bulk.archive', 'task.bulk.unarchive', 'task.batch.patch']);
   });
 
   test('an answer with a Task not archived resumes; a complete or unreadable one replays', () => {
@@ -298,6 +358,12 @@ describe('route contracts (production tasks router over HTTP)', () => {
     })),
     bulkArchiveSnapshot: jest.fn(async () => new Map()),
     bulkArchiveReadBack: jest.fn(async () => ({ checked: 0, clean: true, drift: [] })),
+    bulkUnarchiveTasks: jest.fn(async () => ({
+      results: [{ id: ID_A, restored: true, restoredTo: 'completed', derivedFrom: 'history', code: 'UNARCHIVED' }],
+      restoredCount: 1,
+      failedCount: 0,
+    })),
+    bulkUnarchiveReadBack: jest.fn(async () => ({ checked: 0, clean: true, drift: [] })),
   };
 
   beforeAll(async () => {
@@ -428,6 +494,40 @@ describe('route contracts (production tasks router over HTTP)', () => {
     expect(status).toBe(200);
     expect(json.results).toEqual([{ id: ID_A, archived: true, code: 'ARCHIVED' }]);
     expect(json.readBack).toEqual({ checked: 0, clean: false, drift: [], unavailable: true, errorId: expect.any(String) });
+  });
+
+  test('POST /tasks/bulk-unarchive resumes carried items, runs readBack, and isolates readBack failures', async () => {
+    storedAnswer = JSON.stringify({ success: true, results: [
+      { id: ID_A, restored: true, restoredTo: 'review', derivedFrom: 'history', code: 'UNARCHIVED' },
+      { id: ID_B, restored: false, code: 'ERROR', errorId: 'y' },
+    ] });
+    manager.bulkUnarchiveTasks.mockResolvedValueOnce({
+      results: [{ id: ID_B, restored: true, restoredTo: 'completed', derivedFrom: 'fallback', code: 'UNARCHIVED' }],
+      restoredCount: 1,
+      failedCount: 0,
+    });
+    const { status, json } = await request('POST', '/tasks/bulk-unarchive', { taskIds: [ID_A, ID_B] });
+    expect(status).toBe(200);
+    expect(manager.bulkUnarchiveTasks).toHaveBeenCalledWith([ID_B], { reason: undefined }, expect.anything());
+    expect(manager.bulkArchiveSnapshot).toHaveBeenCalledWith([ID_A, ID_B]);
+    expect(manager.bulkUnarchiveReadBack).toHaveBeenCalledTimes(1);
+    expect(json.results).toEqual([
+      { id: ID_A, restored: true, restoredTo: 'review', derivedFrom: 'history', code: 'UNARCHIVED', carried: true },
+      { id: ID_B, restored: true, restoredTo: 'completed', derivedFrom: 'fallback', code: 'UNARCHIVED' },
+    ]);
+    expect(json.retry).toEqual({ resumed: true, carried: 1 });
+    expect(json.readBack).toEqual({ checked: 0, clean: true, drift: [] });
+
+    storedAnswer = undefined;
+    manager.bulkUnarchiveReadBack.mockRejectedValueOnce(new Error('unarchive read-back down'));
+    const failReadBack = await request('POST', '/tasks/bulk-unarchive', { taskIds: [ID_A] });
+    expect(failReadBack.status).toBe(200);
+    expect(failReadBack.json.results).toEqual([
+      { id: ID_A, restored: true, restoredTo: 'completed', derivedFrom: 'history', code: 'UNARCHIVED' },
+    ]);
+    expect(failReadBack.json.readBack).toEqual({
+      checked: 0, clean: false, drift: [], unavailable: true, errorId: expect.any(String),
+    });
   });
 
   test('POST /tasks/:id/unarchive returns restoredTo/derivedFrom on success', async () => {

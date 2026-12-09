@@ -15,17 +15,18 @@
  */
 import '@testing-library/jest-dom/vitest';
 import {act,cleanup,render,screen,within} from '@testing-library/react';
-import {MemoryRouter} from 'react-router-dom';
+import {MemoryRouter,useLocation} from 'react-router-dom';
 import {afterEach,beforeEach,expect,test,vi} from 'vitest';
 import {Sidebar} from './Sidebar';
 import {PluginFrame} from './PluginFrame';
-const state=vi.hoisted(()=>({plugins:[] as any[],legacy:vi.fn(()=>vi.fn()),bridge:vi.fn(()=>vi.fn())}));
+const state=vi.hoisted(()=>({plugins:[] as any[],legacy:vi.fn(()=>vi.fn()),bridge:vi.fn(()=>vi.fn()),
+ open:vi.fn((_frame:HTMLIFrameElement,_navigate:(to:string)=>void)=>vi.fn())}));
 vi.mock('../contexts/PluginContext',()=>({usePlugins:()=>({plugins:state.plugins,pluginSidebarItems:[],loading:false})}));
 vi.mock('../hooks/usePrincipals',()=>({useMyPrincipal:()=>({me:{id:'reader',handle:'reader-account'}})}));
 vi.mock('../utils/browserSession',()=>({useBrowserSession:()=>true}));
 vi.mock('./StatusOrb',()=>({StatusOrb:({size}:{size:number})=> <span data-size={size}>Connection status</span>}));
 vi.mock('../utils/orbStatus',()=>({orbStatusBus:{setConnected:vi.fn()},attachOrbStatusForwarder:state.legacy}));
-vi.mock('../utils/pluginBridge',()=>({attachPluginBridge:state.bridge,trustedPluginMessage:()=>false}));
+vi.mock('../utils/pluginBridge',()=>({attachPluginBridge:state.bridge,attachPluginOpen:state.open,trustedPluginMessage:()=>false}));
 beforeEach(()=>{
  state.plugins=[];vi.clearAllMocks();localStorage.clear();vi.useFakeTimers();
  vi.stubGlobal('matchMedia',()=>({matches:false,addEventListener:vi.fn(),removeEventListener:vi.fn()}));
@@ -461,4 +462,51 @@ test('E465: a boxed widget and the identity widget keep their body and frame exa
  for(const frame of Array.from(container.querySelectorAll('iframe'))){
   expect(frame.getAttribute('style')).not.toMatch(/background|color-scheme/);
  }
+});
+
+/* ------------------------------------------- card 6f981219: the ordered identity list (design C1) */
+
+const NEW_ORB=widget('relayhall-orb',160);
+test.each([
+ ['both healthy, registry order old first',[ORB,NEW_ORB],'relayhall-orb'],
+ ['both healthy, registry order new first',[NEW_ORB,ORB],'relayhall-orb'],
+ ['only the old orb',[ORB],'nim-orb'],
+ ['the new orb unhealthy',[{...NEW_ORB,healthy:false},ORB],'nim-orb'],
+ ['the new orb without a widget',[{...NEW_ORB,sidebar_widget:undefined},ORB],'nim-orb'],
+ ['only the new orb',[NEW_ORB],'relayhall-orb'],
+])('C1: the identity widget is picked from the ordered list, new first (%s)',async(_label,plugins,picked)=>{
+ state.plugins=[...plugins as any[],USAGE];
+ const {container}=await sidebar();
+ const frames=Array.from(host(container).querySelectorAll('iframe'));
+ expect(frames).toHaveLength(1);
+ expect(frames[0]).toHaveAttribute('src',`/api/plugins/${picked}/avatar`);
+ expect(frames[0]).toHaveAttribute('title','Activity Status');
+ // ONE identity widget, never two: the candidate that lost renders nowhere, the other widget keeps its block.
+ const sources=Array.from(container.querySelectorAll('iframe')).map(f=>f.getAttribute('src'));
+ expect(sources.sort()).toEqual([`/api/plugins/${picked}/avatar`,'/api/plugins/usage-limits/avatar'].sort());
+});
+function Where(){const location=useLocation();return <output data-testid="where">{location.pathname+location.search}</output>;}
+test('C2: every sidebar widget frame is given the router, and a granted open lands on the closed target in-app',async()=>{
+ state.plugins=[NEW_ORB,USAGE];
+ render(<MemoryRouter initialEntries={['/tasks']}><Sidebar connected /><Where /></MemoryRouter>);
+ await act(async()=>{await vi.advanceTimersByTimeAsync(2100);});
+ expect(state.open).toHaveBeenCalledTimes(2);
+ const navigate=state.open.mock.calls[0][1];
+ act(()=>navigate('/action-center?tab=sessions'));
+ expect(screen.getByTestId('where')).toHaveTextContent('/action-center?tab=sessions');
+});
+test('mobile drawer closes when a widget open changes query tab on the same pathname',async()=>{
+ vi.stubGlobal('matchMedia',()=>({matches:true,addEventListener:vi.fn(),removeEventListener:vi.fn()}));
+ state.plugins=[NEW_ORB];
+ render(<MemoryRouter initialEntries={['/action-center?tab=requests']}><Sidebar connected /><Where /></MemoryRouter>);
+ await act(async()=>{await vi.advanceTimersByTimeAsync(2100);});
+ const toggle=screen.getByRole('button',{name:'Open menu'});
+ expect(toggle).toHaveAttribute('aria-expanded','false');
+ act(()=>{toggle.click();});
+ expect(screen.getByRole('button',{name:'Close menu'})).toHaveAttribute('aria-expanded','true');
+ expect(state.open).toHaveBeenCalledTimes(1);
+ const navigate=state.open.mock.calls[0][1];
+ act(()=>navigate('/action-center?tab=sessions'));
+ expect(screen.getByTestId('where')).toHaveTextContent('/action-center?tab=sessions');
+ expect(screen.getByRole('button',{name:'Open menu'})).toHaveAttribute('aria-expanded','false');
 });

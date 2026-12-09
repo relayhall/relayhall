@@ -99,12 +99,15 @@ describe('(V) the description, derived from what the core can see', () => {
 
   it('every step tells the operator the real commands: both soaks, the subnet, the warning, the grant', () => {
     const commands = view(null).setupSteps.map((step) => step.command);
-    expect(commands[0]).toBe('relaybrain install init --estate <estate> --profile solo-compose && relaybrain install soak-clock --estate <estate>');
+    expect(commands[0]).toBe('sudo relaybrain install init --estate <estate> --profile solo-compose --source-dir <the RelayBrain source tree> '
+      + '--clock-probe <the clock_probe binary> --clock-probe-sha256 <its sha256> && sudo relaybrain install soak-clock --estate <estate>');
     expect(commands[1]).toContain('relayhall knowledge source register --bundle-file relaybrain-registration.json --slug relaybrain --allowed-network');
     expect(commands[1]).toContain('--allowed-network <the RelayBrain compose subnet');
     expect(commands[1]).toContain('makes a new channel bearer and a new gateway certificate');
     expect(commands[2]).toContain('add the entry knowledge-source/relaybrain to RELAYHALL_KNOWLEDGE_SOURCE_CREDENTIALS and restart the core once');
-    expect(commands[3]).toContain('relaybrain install soak-lifecycle --estate <estate>');
+    expect(commands[3]).toContain('sudo relaybrain install soak-lifecycle --estate <estate>');
+    // Clean-install rehearsal G6: search by meaning needs the embedder; it is in the step, as root.
+    expect(commands[4]).toContain('sudo relaybrain install embedder --estate <estate> --download');
     expect(commands[5]).toContain('knowledge-contents:read');
   });
 
@@ -175,7 +178,11 @@ describe('(V) the description, derived from what the core can see', () => {
   it('registered by hand: a Service with the slug and no registration row', () => {
     const v = view(service({ registered: false }));
     expect(v).toMatchObject({ status: 'by-hand', origin: 'by-hand', serviceId: RELAYBRAIN_ID });
-    expect(done(v)).toEqual([true, false, false, false, false, false]);
+    // E1186: the hand registration satisfies the register step (and says never to register it again);
+    // the rest needs the core to see it working (knowledgeLegacyDefaultConnector.test.ts).
+    expect(done(v)).toEqual([true, true, false, false, false, false]);
+    expect(v.setupSteps[1].note).toContain('Do not register it again');
+    expect(v.legacySource).toMatchObject({ registeredBeforeBundles: true, recognisedBy: 'slug', serviceSlug: 'relaybrain', working: false });
   });
 
   it('step 6 is ticked by a live grant naming the Service, and only then', () => {
@@ -275,6 +282,8 @@ describe('(E) both administrator reads carry the description and the per-row fla
     factRows = [];
     query.mockImplementation(async (sql: string) => {
       if (/WHERE s\.slug = \$1/.test(sql)) return { rows: factRows };
+      // E1186: no Service with the slug: the read-only fallback looks for a by-hand RelayBrain Service (none here).
+      if (sql.includes("LIKE 'relaybrain-%'")) return { rows: [] };
       if (/FROM knowledge_source_registrations r JOIN services s/.test(sql)) return { rows: [REGISTRATION(RELAYBRAIN_ID)] };
       if (/FROM principals/.test(sql)) return { rows: [{ id: ACCOUNT_A, display_name: 'Ada Admin', handle: 'ada' }] };
       throw new Error(`unexpected query: ${sql}`);

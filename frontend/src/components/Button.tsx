@@ -43,6 +43,7 @@ interface ButtonProps {
      button whose words are visually hidden on a phone. Inert unless the button
      sits in a row that calls useLabelTips. */
   labelTip?: boolean;
+  fullWidth?: boolean;
 }
 
 export const Button: React.FC<ButtonProps> = ({
@@ -63,14 +64,15 @@ export const Button: React.FC<ButtonProps> = ({
   ariaHaspopup,
   ariaDescribedBy,
   dataTestId,
-  labelTip = false
+  labelTip = false,
+  fullWidth = false,
 }) => {
   return (
     <button
       onClick={onClick}
       disabled={disabled}
       aria-disabled={ariaDisabled || undefined}
-      className={`btn btn-${variant} ${size === 'compact' ? 'btn-compact' : ''} ${className}`}
+      className={`btn btn-${variant} ${size === 'compact' ? 'btn-compact' : ''} ${fullWidth ? 'btn-full' : ''} ${className}`.trim()}
       type={type}
       title={title}
       aria-label={ariaLabel}

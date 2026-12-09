@@ -1,6 +1,6 @@
 {
   "name": "relayhall-frontend",
-  "version": "1.0.0-beta.189",
+  "version": "1.0.0-beta.255",
   "description": "Frontend for RelayHall",
   "private": true,
   "dependencies": {

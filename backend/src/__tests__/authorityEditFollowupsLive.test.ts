@@ -237,6 +237,7 @@ async function taskIn(owner: Caller, project: string): Promise<string> {
 }
 
 async function complete(task: string): Promise<void> {
+  await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, ROOT.principalId]);
   expect((await call(ROOT, 'PATCH', `/tasks/${task}`, { status: 'completed' })).status).toBe(200);
 }
 

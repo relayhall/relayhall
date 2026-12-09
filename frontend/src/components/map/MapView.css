@@ -483,6 +483,77 @@
   color: var(--status-danger);
 }
 
+/* Transient layout/routing status overlay: pinned inside .map-canvas so
+   showing or clearing status never shifts .map-toolbar height or jumps the map. */
+.map-status-overlay {
+  position: absolute;
+  top: var(--space-3);
+  right: var(--space-3);
+  z-index: 20;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-1);
+  max-width: calc(100% - var(--space-6));
+  opacity: 0;
+  transition: opacity 450ms var(--ease-out) 150ms;
+}
+
+.map-status-overlay--active {
+  opacity: 1;
+  transition: opacity 280ms var(--ease-out) 0ms;
+  animation: map-status-fade-in 280ms var(--ease-out) both;
+}
+
+.map-status-pill,
+.map-status-overlay:not(.map-status-overlay--active)[data-linger-label]::after {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-full);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  box-shadow: var(--map-header-shadow);
+}
+
+.map-status-overlay:not(.map-status-overlay--active)[data-linger-label]::after {
+  content: attr(data-linger-label);
+}
+
+.map-status-overlay--active::after {
+  content: none;
+}
+
+@keyframes map-status-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 639px) {
+  .map-status-overlay {
+    right: var(--space-2);
+    left: var(--space-2);
+    align-items: flex-start;
+    max-width: calc(100% - var(--space-4));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .map-status-overlay,
+  .map-status-overlay--active {
+    transition: none;
+    animation: none;
+  }
+}
+
 /* ============================================================
    Tree — the accessible alternative (§6), a plain readable list
    ============================================================ */
@@ -663,31 +734,13 @@
    STUCK and what is NEXT without the reader zooming in.
    ============================================================ */
 
-.map-lane-ring {
-  /* COMPONENT token (design-system §4.1 allows these scoped to the
-     component's own sheet — StatusOrb.css is the model). The inline style
-     overrides it per lane; this declaration is the default and the
-     definition the token gate looks for. */
-  --map-lane-progress: 0%;
-  flex: none;
-  inline-size: 20px;
-  block-size: 20px;
-  border-radius: var(--radius-full);
-  /* The ring is the completion share; the track is the remainder. */
-  background:
-    conic-gradient(var(--status-success) var(--map-lane-progress, 0%),
-                   var(--border-subtle) 0);
-}
-
-.map-lane-progress-text {
-  font-size: var(--text-xs);
-  color: var(--text-tertiary);
-}
-
 .map-lane-counters {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1) var(--space-2);
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .map-lane-counter {
@@ -883,8 +936,7 @@
   inline-size: 20px;
   block-size: 20px;
   border-radius: var(--radius-full);
-  /* The ring is the completion share; the track is the remainder — same two
-     stops as .map-lane-ring, so the two altitudes read identically. */
+  /* The ring is the completion share; the track is the remainder. */
   background:
     conic-gradient(var(--status-success) var(--map-lane-progress, 0%),
                    var(--border-subtle) 0);
@@ -1441,8 +1493,22 @@ a.map-lane-name {
   inline-size: 8px;
   block-size: 8px;
   border-radius: var(--radius-full);
-  background: var(--status-info);
+  background: var(--status-success);
+  box-shadow: 0 0 8px var(--status-success), 0 0 14px var(--status-success-soft);
   animation: map-agent-pulse 2s ease-in-out infinite;
+}
+
+.map-tile-shape-agent--api-write {
+  background: var(--status-info);
+  box-shadow: 0 0 6px var(--status-info), 0 0 12px var(--status-info-soft);
+  animation: map-agent-pulse 2.6s ease-in-out infinite;
+}
+
+.map-tile-shape-agent--api-read {
+  background: var(--status-info);
+  opacity: 0.72;
+  box-shadow: 0 0 4px var(--status-info-soft);
+  animation: map-agent-read-shimmer 3.2s ease-in-out infinite;
 }
 
 @keyframes map-agent-pulse {
@@ -1450,9 +1516,20 @@ a.map-lane-name {
   50% { opacity: 0.45; }
 }
 
+@keyframes map-agent-read-shimmer {
+  0%, 100% { opacity: 0.75; }
+  50% { opacity: 0.32; }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .map-tile-shape-agent {
+  .map-tile-shape-agent,
+  .map-tile-shape-agent--api-write {
     animation: none;
+  }
+
+  .map-tile-shape-agent--api-read {
+    animation: none;
+    opacity: 0.72;
   }
 }
 
@@ -1491,6 +1568,7 @@ a.map-lane-name {
 
 .map-tile--shape[data-status="archived"] {
   border-color: var(--status-archived);
+  border-style: dashed;
   background: var(--status-archived-soft);
 }
 
@@ -1592,7 +1670,6 @@ a.map-lane-name {
    truthful geography. Archived work is the quiet central circle. */
 .map-organic-region { fill: var(--bg-surface); stroke: var(--border-strong); }
 .map-organic-region--core { fill: var(--status-archived-soft); stroke: var(--status-archived); }
-.map-organic-branch { fill: none; stroke: var(--border-strong); stroke-width: 16px; }
 .map-plane--branched .map-container--project { background: transparent; border-color: transparent; }
 
 .map-organic-region.map-container--stuck { fill: var(--status-danger-soft); stroke: var(--status-danger); }
@@ -1711,7 +1788,7 @@ a.map-lane-name {
 
 /* Owner Map preview: retain usable task silhouettes above region backgrounds. */
 .map-tile--shape { pointer-events: auto; cursor: pointer; z-index: 6; }
-.map-tile--shape:focus-visible { outline: 2px solid var(--status-info); outline-offset: 3px; }
+.map-tile--shape:focus-visible { outline: 2px solid var(--focus-ring-color); outline-offset: 3px; }
 .map-container { pointer-events: none; background: transparent; }
 .map-container .map-container-card, .map-container .map-overview-caption { pointer-events: auto; }
 .map-edge[data-edge-from] { vector-effect: non-scaling-stroke; pointer-events: stroke; }
@@ -1864,6 +1941,7 @@ a.map-lane-name {
   gap: var(--space-4);
   padding: var(--space-4);
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .map-legend-body:focus-visible {
@@ -1898,6 +1976,7 @@ a.map-lane-name {
   display: flex;
   align-items: center;
   gap: var(--space-3);
+  min-inline-size: 0;
 }
 
 .map-legend-swatch {
@@ -1913,6 +1992,7 @@ a.map-lane-name {
 
 /* The Map's far tile accepts a press; here it is a picture of one. */
 .map-legend-swatch .map-tile--shape {
+  box-sizing: border-box;
   pointer-events: none;
 }
 
@@ -1961,4 +2041,147 @@ a.map-lane-name {
   font-size: var(--text-xs);
   line-height: var(--leading-normal);
   color: var(--text-tertiary);
+}
+
+@media (max-width: 639px) {
+  .map-legend-header {
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .map-legend-body {
+    gap: var(--space-3);
+    padding: var(--space-3);
+  }
+
+  .map-legend-row {
+    align-items: flex-start;
+    gap: var(--space-2);
+  }
+
+  .map-legend-swatch {
+    inline-size: 84px;
+    block-size: 30px;
+  }
+
+  .map-legend-words {
+    overflow-wrap: break-word;
+  }
+}
+
+/* Active-agent far-zoom shape glow: inverse-scale clamp keeps live tasks legible
+   from 0.15x overview without hiding their status tint or focus outline. */
+.map-tile--shape::after {
+  content: '';
+  position: absolute;
+  inset: calc(-1 * clamp(2px, calc(3px * var(--map-plane-inverse-scale, 1)), 12px));
+  border-radius: calc(var(--radius-md) + clamp(2px, calc(3px * var(--map-plane-inverse-scale, 1)), 12px));
+  border: clamp(1.5px, calc(2px * var(--map-plane-inverse-scale, 1)), 8px) solid transparent;
+  background: transparent;
+  box-shadow: none;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 0.6s var(--ease-out),
+    border-color 0.6s var(--ease-out),
+    box-shadow 0.6s var(--ease-out);
+}
+
+.map-tile--shape[data-agent-glow="working"]::after {
+  border-color: var(--status-success);
+  box-shadow:
+    0 0 clamp(6px, calc(12px * var(--map-plane-inverse-scale, 1)), 42px) var(--status-success-soft),
+    0 0 clamp(14px, calc(26px * var(--map-plane-inverse-scale, 1)), 88px) color-mix(in srgb, var(--status-success) 42%, transparent);
+  opacity: 1;
+  animation: map-shape-agent-pulse 2.2s var(--ease-in-out) infinite;
+}
+
+.map-tile--shape[data-agent-glow="api-write"]::after {
+  border-color: var(--status-info);
+  box-shadow:
+    0 0 clamp(5px, calc(10px * var(--map-plane-inverse-scale, 1)), 34px) var(--status-info-soft),
+    0 0 clamp(10px, calc(18px * var(--map-plane-inverse-scale, 1)), 60px) color-mix(in srgb, var(--status-info) 34%, transparent);
+  opacity: 0.92;
+  animation: map-shape-api-write-breathe 2.6s var(--ease-in-out) infinite;
+}
+
+.map-tile--shape[data-agent-glow="api-read"]::after {
+  border-color: color-mix(in srgb, var(--status-info) 68%, transparent);
+  box-shadow:
+    0 0 clamp(4px, calc(7px * var(--map-plane-inverse-scale, 1)), 22px) var(--status-info-soft);
+  opacity: 0.65;
+  animation: map-shape-api-read-shimmer 3.2s var(--ease-in-out) infinite;
+}
+
+.map-tile--shape[data-status="ideas"][data-agent-glow="api-write"]::after,
+.map-tile--shape[data-status="ideas"][data-agent-glow="api-read"]::after {
+  inset: calc(-1 * clamp(3px, calc(4px * var(--map-plane-inverse-scale, 1)), 14px));
+  border-radius: calc(var(--radius-md) + clamp(3px, calc(4px * var(--map-plane-inverse-scale, 1)), 14px));
+}
+
+@keyframes map-shape-agent-pulse {
+  0%, 100% {
+    opacity: 0.72;
+    box-shadow:
+      0 0 clamp(5px, calc(10px * var(--map-plane-inverse-scale, 1)), 36px) var(--status-success-soft),
+      0 0 clamp(12px, calc(22px * var(--map-plane-inverse-scale, 1)), 72px) color-mix(in srgb, var(--status-success) 34%, transparent);
+  }
+  50% {
+    opacity: 1;
+    box-shadow:
+      0 0 clamp(8px, calc(16px * var(--map-plane-inverse-scale, 1)), 54px) var(--status-success-soft),
+      0 0 clamp(18px, calc(34px * var(--map-plane-inverse-scale, 1)), 108px) color-mix(in srgb, var(--status-success) 56%, transparent);
+  }
+}
+
+@keyframes map-shape-api-write-breathe {
+  0%, 100% {
+    opacity: 0.65;
+    box-shadow:
+      0 0 clamp(4px, calc(8px * var(--map-plane-inverse-scale, 1)), 28px) var(--status-info-soft),
+      0 0 clamp(8px, calc(14px * var(--map-plane-inverse-scale, 1)), 48px) color-mix(in srgb, var(--status-info) 24%, transparent);
+  }
+  50% {
+    opacity: 0.96;
+    box-shadow:
+      0 0 clamp(6px, calc(12px * var(--map-plane-inverse-scale, 1)), 40px) var(--status-info-soft),
+      0 0 clamp(12px, calc(22px * var(--map-plane-inverse-scale, 1)), 72px) color-mix(in srgb, var(--status-info) 42%, transparent);
+  }
+}
+
+@keyframes map-shape-api-read-shimmer {
+  0%, 100% {
+    opacity: 0.42;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .map-tile--shape::after {
+    transition: none;
+  }
+
+  .map-tile--shape[data-agent-glow="working"]::after {
+    animation: none;
+    opacity: 1;
+  }
+
+  .map-tile--shape[data-agent-glow="api-write"]::after {
+    animation: none;
+    opacity: 0.92;
+  }
+
+  .map-tile--shape[data-agent-glow="api-read"]::after {
+    animation: none;
+    opacity: 0.65;
+  }
+}
+
+/* MapLegend Brief teal glow swatch: keep a steady resting teal border and soft halo
+   so the legend sample never goes blank after the one-shot 1400ms pulse or under
+   prefers-reduced-motion: reduce (da3419ee line 83 / 2085123). */
+.map-legend-swatch .map-tile--pulsed {
+  border-color: var(--accent-color);
+  box-shadow: 0 0 0 4px var(--accent-soft);
 }

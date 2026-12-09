@@ -22,12 +22,15 @@ Usage:
   ./setup.sh --with-default-knowledge
       Read-only Solo-Compose host check and six-step RelayBrain set-up guide.
 
-  sudo ./setup.sh --with-default-knowledge --install --estate <dir> [--non-interactive] [--dry-run] [--init-arg <arg>]
+  sudo ./setup.sh --with-default-knowledge --install --estate <dir> [--non-interactive] [--accept-measured-bounds] [--with-digester] [--dry-run] [--init-arg <arg>]
       Driven Solo-Compose set-up for the built-in default knowledge connector (RelayBrain, E820 C0(b)).
       Runs RelayBrain installer steps in order, stops cleanly (exit 2) at every human or root gate
       (clock soak acceptance, format /2 registration and fingerprint step-up, lifecycle exporter y/N
       confirmation, manual channel bearer placement and core restart, return-bundle import, and
       lifecycle soak acceptance), and resumes idempotently at the next pending step when re-run.
+      --with-digester runs `relaybrain install digester --weight-free` BEFORE the registration bundle
+      is generated, so the descriptor the core pins at registration declares document uploads
+      (write.document) and the estate serves them (documents.enabled: true).
       Pass RelayBrain `install init` flags (such as --source-dir, --clock-probe, --clock-probe-sha256,
       or --accept-docker-group) with repeatable --init-arg, for example:
         --init-arg --source-dir=/opt/relaybrain --init-arg --clock-probe=/opt/relaybrain/clock_probe --init-arg --clock-probe-sha256=<sha256>
@@ -255,6 +258,28 @@ valid_port() {
     [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
 
+# Refuse .env.example placeholder secrets so a stack never starts with example values.
+refuse_placeholder_secrets() {
+    local env_file=${1:-.env} pg_pass jwt_sec dash_hash failed=0
+    [ -f "$env_file" ] || return 0
+    pg_pass=$(env_file_value "$env_file" POSTGRES_PASSWORD) || pg_pass=
+    jwt_sec=$(env_file_value "$env_file" JWT_SECRET) || jwt_sec=
+    dash_hash=$(env_file_value "$env_file" DASHBOARD_PASSWORD_HASH) || dash_hash=
+    if [ -z "$pg_pass" ] || [ "$pg_pass" = "CHANGE_ME_SECURE_PASSWORD" ]; then
+        echo -e "${RED}❌ Refusing placeholder POSTGRES_PASSWORD in $env_file (still empty or CHANGE_ME_SECURE_PASSWORD).${NC}" >&2
+        failed=1
+    fi
+    if [ -z "$jwt_sec" ] || [ "$jwt_sec" = "change-this-to-a-random-string" ]; then
+        echo -e "${RED}❌ Refusing placeholder JWT_SECRET in $env_file (still empty or change-this-to-a-random-string).${NC}" >&2
+        failed=1
+    fi
+    if [ -z "$dash_hash" ] || [ "$dash_hash" = "changeme" ]; then
+        echo -e "${RED}❌ Refusing placeholder DASHBOARD_PASSWORD_HASH in $env_file (still empty or changeme).${NC}" >&2
+        failed=1
+    fi
+    return "$failed"
+}
+
 # A host name (letters, digits, dots and dashes) or a bracketed IPv6 address.
 valid_host() {
     printf '%s' "$1" | grep -Eq '^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$|^\[[0-9A-Fa-f:.]+\]$'
@@ -372,7 +397,7 @@ resolve_default_knowledge_service() {
         | db_rows) || exporter_refuse "Could not read the registered knowledge sources from relayhall-db: start the stack, or pass --service <id>."
     count=$(printf '%s\n' "$rows" | grep -c . || true)
     if [ "$count" = 0 ]; then
-        exporter_refuse "No registered '$DEFAULT_KNOWLEDGE_SLUG' Service yet. See ./setup.sh --with-default-knowledge, then step 2: relaybrain install register-bundle and relayhall knowledge source register. Nothing was changed."
+        exporter_refuse "No registered '$DEFAULT_KNOWLEDGE_SLUG' Service yet. See ./setup.sh --with-default-knowledge, then step 2: relaybrain install register and relayhall knowledge source register. Nothing was changed."
     fi
     [ "$count" = 1 ] || exporter_refuse "More than one registered '$DEFAULT_KNOWLEDGE_SLUG' Service: pass --service <id>. Nothing was changed."
     id=${rows%%|*}; rows=${rows#*|}
@@ -414,7 +439,9 @@ setup_knowledge_exporter() {
     # 1. PUID:PGID of the running backend's main process, never assumed.
     container=$(docker compose ps -q relayhall-backend 2>/dev/null | head -n 1) || container=
     [ -n "$container" ] || exporter_refuse "relayhall-backend is not running: start the stack first (docker compose up -d --wait)."
-    status=$(docker compose exec -T relayhall-backend cat /proc/1/status 2>/dev/null) \
+    # `docker compose exec -T` keeps stdin attached: feed it /dev/null so it never
+    # drains answers piped in for the `read -p` prompts below (E1126 #479).
+    status=$(docker compose exec -T relayhall-backend cat /proc/1/status </dev/null 2>/dev/null) \
         || exporter_refuse "Could not read the backend's main process from its container."
     puid=$(printf '%s\n' "$status" | awk '$1 == "Uid:" { print $2; exit }')
     pgid=$(printf '%s\n' "$status" | awk '$1 == "Gid:" { print $2; exit }')
@@ -600,10 +627,13 @@ YAML
 # with the Service id once it is registered. It writes nothing, needs no root
 # and skips nothing: both clock soaks and the fingerprint confirmation with a
 # step-up stay the operator's and the administrator's. Exit 1 when a check
-# fails (the steps are still printed).
+# fails (the steps are still printed). The host checks are the RelayBrain
+# installer's own refusals (root, systemd, rootful Docker without
+# userns-remap), so a host it would refuse does not print all [OK] here
+# (clean-install rehearsal, 5 Dec 2026, gap G6).
 # ---------------------------------------------------------------------------
 default_knowledge_check() {
-    local failed=0 ntp security id='' rows credentials
+    local failed=0 ntp security os systemd_state id='' rows credentials
     echo -e "${BLUE}Default knowledge connector: RelayBrain (slug: $DEFAULT_KNOWLEDGE_SLUG, profile solo-compose)${NC}"
     echo "Host checks:"
     if [ -f .env ]; then echo "   [OK]   .env is present"; else echo "   [FAIL] No .env here: run ./setup.sh first"; failed=1; fi
@@ -618,8 +648,26 @@ default_knowledge_check() {
             *userns*) echo "   [FAIL] Docker runs with userns-remap, which the Solo-Compose profile does not support"; failed=1 ;;
             *) echo "   [OK]   Docker runs without userns-remap" ;;
         esac
+        case "$security" in
+            *rootless*) echo "   [FAIL] Docker runs rootless, which the Solo-Compose profile does not support: it needs the rootful system daemon"; failed=1 ;;
+            *) echo "   [OK]   Docker is not rootless" ;;
+        esac
+        os=$(docker info --format '{{.OperatingSystem}}' 2>/dev/null) || os=
+        case "$os" in
+            *"Docker Desktop"*) echo "   [FAIL] This is Docker Desktop, which the Solo-Compose profile does not support: it needs rootful Docker Engine on Linux"; failed=1 ;;
+        esac
     else
         echo "   [FAIL] Docker is not reachable here"; failed=1
+    fi
+    systemd_state=$(systemctl is-system-running 2>/dev/null) || true
+    case "$systemd_state" in
+        running|degraded|starting|initializing|maintenance) echo "   [OK]   systemd runs this host (the installer adds the relaybrain-clockd service)" ;;
+        *) echo "   [FAIL] systemd does not run this host: the installer adds the relaybrain-clockd systemd service"; failed=1 ;;
+    esac
+    if [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null; then
+        echo "   [OK]   Root is available (every relaybrain install step runs as root)"
+    else
+        echo "   [WARN] This user is not root and has no passwordless sudo: every relaybrain install step runs as root (sudo)"
     fi
     if ntp=$(timedatectl show -p NTPSynchronized --value 2>/dev/null) && [ -n "$ntp" ]; then
         if [ "$ntp" = yes ]; then echo "   [OK]   The clock is synchronised (timedatectl)"; else echo "   [FAIL] The clock is not synchronised (timedatectl NTPSynchronized=$ntp)"; failed=1; fi
@@ -628,7 +676,7 @@ default_knowledge_check() {
     else
         echo "   [WARN] Neither timedatectl nor chronyc answers here, so time discipline was not checked; the clock soak still measures it"
     fi
-    if command -v relaybrain >/dev/null 2>&1; then echo "   [OK]   The relaybrain CLI is on PATH"; else echo "   [WARN] The relaybrain CLI is not on PATH: install RelayBrain on the host that runs it"; fi
+    if command -v relaybrain >/dev/null 2>&1; then echo "   [OK]   The relaybrain CLI is on PATH"; else echo "   [WARN] The relaybrain CLI is not on PATH: install it from the RelayBrain source tree into a root-owned virtualenv (README.md, Knowledge search: the default connector)"; fi
     if [ -n "$(docker compose ps -q relayhall-db 2>/dev/null | head -n 1)" ]; then
         rows=$(printf "SELECT s.id FROM services s WHERE s.slug = '%s' AND s.retired_at IS NULL AND s.status <> 'retired' LIMIT 1;\n" "$DEFAULT_KNOWLEDGE_SLUG" | db_rows) || rows=
         id=$(printf '%s' "$rows" | tr -d '[:space:]')
@@ -645,16 +693,19 @@ default_knowledge_check() {
     local sid=${id:-<service-id>}
     echo ""
     echo "Set-up steps (<estate> is the directory you choose at relaybrain install init):"
-    echo "   1. Install RelayBrain and run the clock soak (on the RelayBrain host):"
-    echo -e "      ${PURPLE}relaybrain install init --estate <estate> --profile solo-compose && relaybrain install soak-clock --estate <estate>${NC}"
+    echo "   1. Install RelayBrain and run the clock soak (on the RelayBrain host, as root):"
+    echo -e "      ${PURPLE}sudo relaybrain install init --estate <estate> --profile solo-compose --source-dir <the RelayBrain source tree> --clock-probe <the clock_probe binary> --clock-probe-sha256 <its sha256> && sudo relaybrain install soak-clock --estate <estate>${NC}"
+    echo "      The clock probe and its digest come with RelayBrain (its installer documentation). The clock soak takes"
+    echo "      at least 20 minutes (about 68 with systemd-timesyncd defaults); the lifecycle soak in step 4 at least 20."
     echo "   2. Print the registration bundle and register it:"
-    echo -e "      ${PURPLE}relaybrain install register-bundle --estate <estate> (copy the JSON object it prints, without the header lines, into relaybrain-registration.json) && relayhall knowledge source register --bundle-file relaybrain-registration.json --slug relaybrain --allowed-network <the RelayBrain compose subnet: the installer default unless changed at install>. Warning: running register-bundle again makes a new channel bearer and a new gateway certificate, so a bearer already placed in the core stops working and the pinned fingerprint no longer matches.${NC}"
+    echo -e "      ${PURPLE}sudo relaybrain install register --estate <estate> (copy the JSON object it prints, without the header lines, into relaybrain-registration.json) && relayhall knowledge source register --bundle-file relaybrain-registration.json --slug relaybrain --allowed-network <the RelayBrain compose subnet: the installer default unless changed at install>. Warning: running register again makes a new channel bearer and a new gateway certificate, so a bearer already placed in the core stops working and the pinned fingerprint no longer matches.${NC}"
     echo "   3. Set up the lifecycle exporter and place the channel bearer (on this host, as root):"
     echo -e "      ${PURPLE}sudo ./setup.sh --with-knowledge-exporter --service $sid, then add the entry knowledge-source/relaybrain to RELAYHALL_KNOWLEDGE_SOURCE_CREDENTIALS and restart the core once${NC}"
     echo "   4. Import the return bundle and run the lifecycle soak (confirm on the RelayBrain host):"
-    echo -e "      ${PURPLE}relayhall knowledge-source-registrations return-bundle $sid --json > relaybrain-return.json && relaybrain install apply-return-bundle --estate <estate> --bundle-file relaybrain-return.json && relaybrain install soak-lifecycle --estate <estate>${NC}"
-    echo "   5. Verify readiness (confirm on the RelayBrain host):"
-    echo -e "      ${PURPLE}relaybrain install verify --estate <estate> && relayhall knowledge-status $sid${NC}"
+    echo -e "      ${PURPLE}relayhall knowledge-source-registrations return-bundle $sid --json > relaybrain-return.json && sudo relaybrain install apply-return --estate <estate> --bundle relaybrain-return.json && sudo relaybrain install soak-lifecycle --estate <estate>${NC}"
+    echo "   5. Turn on search by meaning, then verify readiness (confirm on the RelayBrain host):"
+    echo -e "      ${PURPLE}sudo relaybrain install embedder --estate <estate> --download && sudo relaybrain install verify --estate <estate> && relayhall knowledge-status $sid${NC}"
+    echo "      Without the embedder step search stays keyword-only (retrieval status partial, embedder_disabled)."
     echo "   6. Grant read access:"
     echo -e "      ${PURPLE}Give knowledge-contents:read on this Service to the people or agents who should search it, on Administration → Access grants (/admin/access), or decide a filed grant.rows request on /approvals${NC}"
     echo ""
@@ -664,7 +715,7 @@ default_knowledge_check() {
 
 # ---------------------------------------------------------------------------
 # sudo ./setup.sh --with-default-knowledge --install --estate <dir>
-#      [--non-interactive] [--dry-run] [--init-arg <arg>]
+#      [--non-interactive] [--accept-measured-bounds] [--with-digester] [--dry-run] [--init-arg <arg>]
 #
 # Driven Solo-Compose host setup for the built-in default knowledge connector
 # (card f7572d1d, owner ruling E820 C0(b)). Drives the RelayBrain installer's
@@ -687,6 +738,24 @@ DEFAULT_KNOWLEDGE_GATE_EXIT=2
 dk_install_refuse() {
     echo -e "${RED}❌ $1${NC}" >&2
     exit 1
+}
+
+# True when <estate>/install-state.json records a chosen document digester
+# (`relaybrain install digester`, weight-free or pinned).
+dk_estate_digester_configured() {
+    python3 - "$1" <<'PYDIGESTER' 2>/dev/null
+import json, os, stat, sys
+path = os.path.join(sys.argv[1], "install-state.json")
+try:
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(1)
+    with open(path, "r", encoding="utf-8") as fh:
+        state = json.load(fh)
+except (OSError, ValueError):
+    raise SystemExit(1)
+raise SystemExit(0 if isinstance(state, dict) and state.get("digester") else 1)
+PYDIGESTER
 }
 
 # Quote a path/argument for printed shell commands only when it holds shell metacharacters.
@@ -1183,7 +1252,7 @@ PYBUNDLE
 }
 
 default_knowledge_install() {
-    local estate=$1 non_interactive=$2 dry_run=$3 validated_estate= quoted_estate=
+    local estate=$1 non_interactive=$2 dry_run=$3 accept_bounds=${4:-0} with_digester=${5:-0} validated_estate= quoted_estate=
     local security ntp rb_help register_subcmd apply_subcmd apply_flag
     local db_container backend_container rows row_count
     local service_id='' service_endpoint='' service_fp='' service_name='' service_registered='f' service_status='' service_grant='f' service_cred_ref=''
@@ -1211,8 +1280,24 @@ default_knowledge_install() {
 
     [ -f .env ] || dk_install_refuse "No .env here: run ./setup.sh first."
     [ -f docker-compose.yml ] || dk_install_refuse "No docker-compose.yml here: run this from the RelayHall directory."
-    [ -f "$KEYS_FILE" ] || dk_install_refuse "No $KEYS_FILE here: run ./setup.sh first."
-    if ! env_file_value "$KEYS_FILE" RELAYHALL_KNOWLEDGE_ASSERTION_KEYS >/dev/null && ! env_file_value .env RELAYHALL_KNOWLEDGE_ASSERTION_KEYS >/dev/null; then
+    has_assertion_keys=0
+    if { [ -f "$KEYS_FILE" ] && env_file_value "$KEYS_FILE" RELAYHALL_KNOWLEDGE_ASSERTION_KEYS >/dev/null; } || env_file_value .env RELAYHALL_KNOWLEDGE_ASSERTION_KEYS >/dev/null; then
+        has_assertion_keys=1
+    elif docker compose config --format json relayhall-backend 2>/dev/null | python3 -c '
+import json, sys
+try:
+    cfg = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+env = ((cfg.get("services") or {}).get("relayhall-backend") or {}).get("environment") or {}
+sys.exit(0 if str(env.get("RELAYHALL_KNOWLEDGE_ASSERTION_KEYS") or "").strip() else 1)
+'; then
+        has_assertion_keys=1
+    fi
+    if [ "$has_assertion_keys" != 1 ]; then
+        if [ ! -f "$KEYS_FILE" ]; then
+            dk_install_refuse "No $KEYS_FILE here: run ./setup.sh first."
+        fi
         dk_install_refuse "RELAYHALL_KNOWLEDGE_ASSERTION_KEYS is not set: run ./setup.sh to provision the key sets."
     fi
 
@@ -1335,12 +1420,64 @@ default_knowledge_install() {
 
     # Step 1b (Human Gate a1): D1 Part 1 clock soak & operator budget acceptance
     if [ "$core_registered" = 0 ] && [ "$est_clock_accepted" != 1 ]; then
-        dk_install_gate "soak-clock" "Run D1 Part 1 clock soak and accept measured clock bounds" "$estate" "$dry_run" \
-            "D1 clock bounds are measured under load and accepted by a person; they are never defaulted or skipped." \
-            "Run on this host:" \
-            "   sudo $DEFAULT_KNOWLEDGE_RELAYBRAIN_BIN install soak-clock --estate $quoted_estate"
+        if [ "$accept_bounds" = 1 ]; then
+            if [ "$dry_run" = 1 ]; then
+                echo "[DRY-RUN] Next driven step: $DEFAULT_KNOWLEDGE_RELAYBRAIN_BIN install soak-clock --estate $quoted_estate --accept-measured-bounds"
+                return 0
+            fi
+            echo "   [STEP 1b/6] Running D1 Part 1 clock soak with --accept-measured-bounds (full measurement runs)..."
+            "$DEFAULT_KNOWLEDGE_RELAYBRAIN_BIN" install soak-clock --estate "$estate" --accept-measured-bounds \
+                || dk_install_refuse "relaybrain install soak-clock failed for estate $estate."
+            est_clock_accepted=1
+        else
+            dk_install_gate "soak-clock" "Run D1 Part 1 clock soak and accept measured clock bounds" "$estate" "$dry_run" \
+                "D1 clock bounds are measured under load and accepted by a person (or pass --accept-measured-bounds to accept measured bounds after full measurement); they are never defaulted or skipped." \
+                "Run on this host:" \
+                "   sudo $DEFAULT_KNOWLEDGE_RELAYBRAIN_BIN install soak-clock --estate $quoted_estate"
+        fi
     fi
     [ "$core_registered" = 1 ] || echo "   [OK]   Step 1b: Clock soak accepted"
+
+    # Step 1c (opt-in --with-digester, E1119/E1126): the weight-free document digester is
+    # chosen BEFORE the registration bundle exists, so the descriptor the core pins at
+    # registration declares write.document and config/api.json has documents.enabled: true.
+    if [ "$with_digester" = 1 ]; then
+        if dk_estate_digester_configured "$estate"; then
+            echo "   [OK]   Step 1c: Document digester already configured"
+        else
+            if [ "$dry_run" = 1 ]; then
+                echo "[DRY-RUN] Next driven step: $DEFAULT_KNOWLEDGE_RELAYBRAIN_BIN install digester --estate $quoted_estate --weight-free"
+                return 0
+            fi
+            echo "   [STEP 1c/6] Configuring the weight-free document digester before registration (documents.enabled, write.document)..."
+            "$DEFAULT_KNOWLEDGE_RELAYBRAIN_BIN" install digester --estate "$estate" --weight-free \
+                || dk_install_refuse "relaybrain install digester --weight-free failed for estate $estate."
+            echo -e "${GREEN}   ✅ Document digester configured (weight-free)${NC}"
+            if [ "$core_registered" = 1 ]; then
+                echo "   [WARN] Service $service_id was registered before the digester was chosen: its pinned descriptor has no write.document,"
+                echo "          so document uploads stay refused (403 source_not_write_capable) until the descriptor is re-pinned."
+                echo "          See INSTALL-FOR-AGENTS.md, 'Enabling document upload after registration'."
+            elif [ "$est_bundle_present" = 1 ]; then
+                # The bundle was generated before the digester: refresh the copy the
+                # registration gate names from the estate's rewritten registration-bundle.json.
+                reg_tmp=$(mktemp)
+                if reg_meta=$(dk_extract_registration_bundle "$estate" "$reg_tmp"); then
+                    while IFS= read -r line; do
+                        [ -n "$line" ] || continue
+                        k=${line%%=*}; v=${line#*=}
+                        case "$k" in
+                            bundle_path) est_bundle_path=$v ;;
+                            bundle_sha256) est_bundle_sha256=$v ;;
+                            bundle_endpoint) est_bundle_endpoint=$v ;;
+                            allowed_networks) [ -n "$v" ] && est_allowed_networks=$v ;;
+                        esac
+                    done <<< "$reg_meta"
+                    echo "   [OK]   Step 1c: Registration bundle refreshed with write.document${est_bundle_path:+ at $est_bundle_path}"
+                fi
+                rm -f "$reg_tmp"
+            fi
+        fi
+    fi
 
     # Step 2a: Generate format /2 registration bundle once (N5: never regenerate an existing bundle)
     if [ "$core_registered" = 0 ] && [ "$est_bundle_present" != 1 ]; then
@@ -1467,7 +1604,7 @@ default_knowledge_install() {
         cred = Boolean(e && typeof e === "object" && ((typeof e.bearer === "string" && e.bearer.length > 0) || (typeof e.certificate === "string" && e.certificate.length > 0 && typeof e.privateKey === "string" && e.privateKey.length > 0)));
       } catch {}
       process.stdout.write(`cred=${cred ? 1 : 0} lc=${lc ? 1 : 0}\n`);
-    ' "$cred_ref" 2>/dev/null) || live_probe=
+    ' "$cred_ref" </dev/null 2>/dev/null) || live_probe=
     case "$live_probe" in *cred=1*) live_cred=1 ;; esac
     case "$live_probe" in *lc=1*) live_lc=1 ;; esac
 
@@ -1534,10 +1671,21 @@ default_knowledge_install() {
 
     # Step 4b (Human Gate a2): D1 Part 2 lifecycle soak & operator budget acceptance
     if [ "$est_lifecycle_accepted" != 1 ]; then
-        dk_install_gate "soak-lifecycle" "Run D1 Part 2 lifecycle soak (at least 20 minutes) and accept measured bounds" "$estate" "$dry_run" \
-            "D1 lifecycle bounds are measured on the live exporter -> $EXPORTER_VOLUME -> loader path and accepted by a person; they are never defaulted or skipped." \
-            "Run on this host:" \
-            "   sudo $DEFAULT_KNOWLEDGE_RELAYBRAIN_BIN install soak-lifecycle --estate $quoted_estate"
+        if [ "$accept_bounds" = 1 ]; then
+            if [ "$dry_run" = 1 ]; then
+                echo "[DRY-RUN] Next driven step: $DEFAULT_KNOWLEDGE_RELAYBRAIN_BIN install soak-lifecycle --estate $quoted_estate --accept-measured-bounds"
+                return 0
+            fi
+            echo "   [STEP 4b/6] Running D1 Part 2 lifecycle soak with --accept-measured-bounds (full measurement runs)..."
+            "$DEFAULT_KNOWLEDGE_RELAYBRAIN_BIN" install soak-lifecycle --estate "$estate" --accept-measured-bounds \
+                || dk_install_refuse "relaybrain install soak-lifecycle failed for estate $estate."
+            est_lifecycle_accepted=1
+        else
+            dk_install_gate "soak-lifecycle" "Run D1 Part 2 lifecycle soak (at least 20 minutes) and accept measured bounds" "$estate" "$dry_run" \
+                "D1 lifecycle bounds are measured on the live exporter -> $EXPORTER_VOLUME -> loader path and accepted by a person (or pass --accept-measured-bounds to accept measured bounds after full measurement); they are never defaulted or skipped." \
+                "Run on this host:" \
+                "   sudo $DEFAULT_KNOWLEDGE_RELAYBRAIN_BIN install soak-lifecycle --estate $quoted_estate"
+        fi
     fi
     echo "   [OK]   Step 4b: Lifecycle soak accepted"
 
@@ -1580,6 +1728,8 @@ DEFAULT_KNOWLEDGE_INSTALL=0
 DEFAULT_KNOWLEDGE_ESTATE=
 DEFAULT_KNOWLEDGE_NON_INTERACTIVE=0
 DEFAULT_KNOWLEDGE_DRY_RUN=0
+DEFAULT_KNOWLEDGE_ACCEPT_MEASURED_BOUNDS=0
+DEFAULT_KNOWLEDGE_WITH_DIGESTER=0
 DK_INIT_ARGS=()
 EXPORTER_SERVICE=
 while [ "$#" -gt 0 ]; do
@@ -1591,6 +1741,8 @@ while [ "$#" -gt 0 ]; do
         --estate=*) DEFAULT_KNOWLEDGE_ESTATE=${1#--estate=} ;;
         --non-interactive) DEFAULT_KNOWLEDGE_NON_INTERACTIVE=1 ;;
         --dry-run) DEFAULT_KNOWLEDGE_DRY_RUN=1 ;;
+        --accept-measured-bounds) DEFAULT_KNOWLEDGE_ACCEPT_MEASURED_BOUNDS=1 ;;
+        --with-digester) DEFAULT_KNOWLEDGE_WITH_DIGESTER=1 ;;
         --init-arg) shift; [ "$#" -gt 0 ] || dk_install_refuse "--init-arg requires a value."; DK_INIT_ARGS+=("$1") ;;
         --init-arg=*) DK_INIT_ARGS+=("${1#--init-arg=}") ;;
         --service) shift; EXPORTER_SERVICE=${1:-} ;;
@@ -1609,6 +1761,8 @@ if [ "$DEFAULT_KNOWLEDGE_INSTALL" != 1 ]; then
     [ -z "$DEFAULT_KNOWLEDGE_ESTATE" ] || dk_install_refuse "--estate is used with --with-default-knowledge --install."
     [ "$DEFAULT_KNOWLEDGE_NON_INTERACTIVE" = 0 ] || dk_install_refuse "--non-interactive is used with --with-default-knowledge --install."
     [ "$DEFAULT_KNOWLEDGE_DRY_RUN" = 0 ] || dk_install_refuse "--dry-run is used with --with-default-knowledge --install."
+    [ "$DEFAULT_KNOWLEDGE_ACCEPT_MEASURED_BOUNDS" = 0 ] || dk_install_refuse "--accept-measured-bounds is used with --with-default-knowledge --install."
+    [ "$DEFAULT_KNOWLEDGE_WITH_DIGESTER" = 0 ] || dk_install_refuse "--with-digester is used with --with-default-knowledge --install."
     [ "${#DK_INIT_ARGS[@]}" = 0 ] || dk_install_refuse "--init-arg is used with --with-default-knowledge --install."
 fi
 if [ "$EXPORTER_MODE" = 1 ]; then
@@ -1618,7 +1772,7 @@ fi
 [ -z "$EXPORTER_SERVICE" ] || { echo -e "${RED}❌ --service is used with --with-knowledge-exporter${NC}" >&2; exit 1; }
 if [ "$DEFAULT_KNOWLEDGE_MODE" = 1 ]; then
     if [ "$DEFAULT_KNOWLEDGE_INSTALL" = 1 ]; then
-        default_knowledge_install "$DEFAULT_KNOWLEDGE_ESTATE" "$DEFAULT_KNOWLEDGE_NON_INTERACTIVE" "$DEFAULT_KNOWLEDGE_DRY_RUN"
+        default_knowledge_install "$DEFAULT_KNOWLEDGE_ESTATE" "$DEFAULT_KNOWLEDGE_NON_INTERACTIVE" "$DEFAULT_KNOWLEDGE_DRY_RUN" "$DEFAULT_KNOWLEDGE_ACCEPT_MEASURED_BOUNDS" "$DEFAULT_KNOWLEDGE_WITH_DIGESTER"
         exit 0
     fi
     if default_knowledge_check; then exit 0; else exit 1; fi
@@ -1633,6 +1787,7 @@ if [ -f .env ]; then
     if [ "$RECONFIGURE" != "yes" ]; then
         echo -e "${BLUE}Keeping existing .env configuration${NC}"
         echo ""
+        refuse_placeholder_secrets .env || exit 1
         # An install from before the key sets existed gets them here; one that
         # has them keeps them unchanged.
         ensure_config_readable
@@ -1718,6 +1873,11 @@ else
     echo ""
 fi
 
+if [ -z "$DB_PASSWORD" ] || [ "$DB_PASSWORD" = "CHANGE_ME_SECURE_PASSWORD" ]; then
+    echo -e "${RED}   ❌ Refusing empty or placeholder POSTGRES_PASSWORD${NC}" >&2
+    rm -f .env .env.bak
+    exit 1
+fi
 sed -i.bak "s|POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$DB_PASSWORD|" .env
 echo ""
 
@@ -1725,13 +1885,19 @@ echo ""
 echo -e "${PURPLE}3. JWT Secret${NC}"
 echo "   Secret key for authentication tokens"
 
+JWT_SECRET=
 if command -v openssl >/dev/null 2>&1; then
     JWT_SECRET=$(openssl rand -hex 64)
+elif command -v python3 >/dev/null 2>&1; then
+    JWT_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(64))')
+fi
+if [ -n "$JWT_SECRET" ]; then
     sed -i.bak "s|JWT_SECRET=.*|JWT_SECRET=$JWT_SECRET|" .env
     echo -e "${GREEN}   ✅ Generated random JWT secret${NC}"
 else
-    echo -e "${YELLOW}   ⚠️  OpenSSL not available, using placeholder${NC}"
-    echo -e "${YELLOW}   Please manually update JWT_SECRET in .env${NC}"
+    echo -e "${RED}   ❌ Cannot generate JWT_SECRET (neither openssl nor python3 is available); refusing placeholder secret.${NC}" >&2
+    rm -f .env .env.bak
+    exit 1
 fi
 echo ""
 
@@ -1768,6 +1934,12 @@ read -p "   Port [8082]: " FRONTEND_PORT
 FRONTEND_PORT=${FRONTEND_PORT:-8082}
 if ! valid_port "$FRONTEND_PORT"; then
     echo -e "${RED}   ❌ '$FRONTEND_PORT' is not a port number${NC}"
+    exit 1
+fi
+ENV_BACKEND_PORT=$(grep -E '^(export )?BACKEND_PORT=' .env | tail -n 1 | sed 's/^[^=]*=//' | tr -d "\"'\r" || true)
+ENV_PG_PORT=$(grep -E '^(export )?POSTGRES_HOST_PORT=' .env | tail -n 1 | sed 's/^[^=]*=//' | tr -d "\"'\r" || true)
+if [ "$FRONTEND_PORT" = "${ENV_BACKEND_PORT:-3001}" ] || [ "$FRONTEND_PORT" = "${ENV_PG_PORT:-5433}" ]; then
+    echo -e "${RED}   ❌ Frontend port $FRONTEND_PORT conflicts with BACKEND_PORT (${ENV_BACKEND_PORT:-3001}) or POSTGRES_HOST_PORT (${ENV_PG_PORT:-5433})${NC}"
     exit 1
 fi
 sed -i.bak "s|^FRONTEND_PORT=.*|FRONTEND_PORT=$FRONTEND_PORT|" .env
@@ -1827,6 +1999,8 @@ rm -f .env.bak
 
 # Key sets (after .env is complete: the check renders the Compose file)
 provision_key_sets || exit 1
+
+refuse_placeholder_secrets .env || exit 1
 
 # Summary
 echo ""

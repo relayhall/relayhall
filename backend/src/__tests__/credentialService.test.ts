@@ -123,10 +123,11 @@ describe('scope map', () => {
     expect(requiredScopeFor('POST', '/skills/abc/versions/2/retire')).toBe('skills:admin');
     expect(requiredScopeFor('PATCH', '/skills/abc/audience')).toBe('skills:admin');
     expect(requiredScopeFor('DELETE', '/skills/abc')).toBe('skills:admin');
-    // The v1 Tools page is frontend-only (A14.2): /tools left the scope map
-    // and any stray API call fails closed like an unmapped route.
-    expect(requiredScopeFor('GET', '/tools')).toBe('root');
+    // F9 Tool Registry Slice 1 (E1053): /tools routes replace the old v1 unmapped sentinel;
+    // bare POST /tools remains unmapped -> 'root'.
+    expect(requiredScopeFor('GET', '/tools')).toBe('authenticated');
     expect(requiredScopeFor('POST', '/tools')).toBe('root');
+    expect(requiredScopeFor('POST', '/tools/connectors/svc-1/refresh')).toBe('services:write');
     // The project↔skill link read rides the projects family.
     expect(requiredScopeFor('GET', '/projects/abc/skills')).toBe('projects:read');
     expect(requiredScopeFor('PUT', '/projects/abc/skills/skill-1')).toBe('projects:write');

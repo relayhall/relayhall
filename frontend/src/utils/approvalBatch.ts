@@ -35,7 +35,28 @@ export const VERIFIER_FLAG_SENTENCES: Record<string, string> = {
   removes_verifier: 'This clears the Verifier.',
   requester_as_verifier: 'This names the requester as the Verifier.',
   assignee_as_verifier: "This names the Task's Assignee as the Verifier.",
+  guard_chain_conflict: 'Verifier lies in the task guard chain G(Task).',
 };
+
+/**
+ * Owner ruling E1425 (cards aa3f2a58, 86bdd138; design v0.2 Change 1): a
+ * Connector's credential request and a Warrant creation may join a batch. The
+ * review page then states, in words, the clock an approval starts and a
+ * Warrant's ceilings as filed (design v0.2 section 4, Verifier condition C2).
+ */
+/** The collect window the board opens when it approves a credential request (ApprovalService: 24 hours). */
+export const COLLECT_WINDOW_HOURS = 24;
+export const COLLECT_CLOCK_SENTENCE = `Approving starts a ${COLLECT_WINDOW_HOURS}-hour window for the Connector to collect this credential.`;
+/** A Warrant's scope ceiling is optional (migration 098): without one, minted scopes are capped by the requester's own. */
+export const NO_SCOPE_CEILING_SENTENCE = "No scope ceiling: capped by the requester's own scopes.";
+/** A single-Task Warrant may carry no date (migration 098): it ends when its Task does. */
+export const ENDS_WITH_TASK_SENTENCE = 'No date: ends with the Task.';
+
+/** Whether approving this request starts a collect clock: a new credential, an Agent mint, or a credential.issue change. */
+export function startsCollectClock(item: { kind?: string; change?: { targetType: string } | null }): boolean {
+  const kind = item.kind ?? 'agent-mint';
+  return kind === 'credential' || kind === 'agent-mint' || (kind === 'change' && item.change?.targetType === 'credential.issue');
+}
 
 function hex(buffer: ArrayBuffer): string {
   return [...new Uint8Array(buffer)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -53,6 +74,7 @@ export async function manifestHash(manifest: readonly BatchManifestItem[]): Prom
 }
 
 /** The review page URL for these approval ids (a full navigation, so the page's own headers apply). */
-export function batchReviewHref(ids: readonly string[]): string {
-  return `/dashboard${APPROVAL_BATCH_REVIEW_PATH}?ids=${ids.map(encodeURIComponent).join(',')}`;
+export function batchReviewHref(ids: readonly string[], intent?: 'approve' | 'deny'): string {
+  const base = `/dashboard${APPROVAL_BATCH_REVIEW_PATH}?ids=${ids.map(encodeURIComponent).join(',')}`;
+  return intent === 'deny' ? `${base}&intent=deny` : base;
 }

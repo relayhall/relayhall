@@ -474,4 +474,45 @@ describe('ObjectRoleService V0 login-session & viewer-ceiling negative controls 
       }),
     ).rejects.toMatchObject({ status: 403, code: 'ACCOUNT_ROLE_READ_ONLY' });
   });
+
+  it('refuses read-only viewer owners on Project/Phase default-verifier and default-role-profile writes', async () => {
+    const { setDefaultVerifierWithin } = await import('../routes/defaultVerifierRoute');
+    const { writeDefaultRoleProfileInTx } = await import('../routes/defaultRoleDefaultsRoute');
+
+    const verifierClient: any = {
+      query: jest.fn(async (sql: string) => {
+        if (sql.includes('FROM projects p LEFT JOIN principals o')) {
+          return { rows: [{ id: UUID_2, project_id: UUID_2, status: 'active', revision: 'rev-1', default_verifier_principal_id: null, owner_principal_id: UUID_1, owner_kind: 'human' }] };
+        }
+        return { rows: [] };
+      }),
+    };
+    await expect(
+      setDefaultVerifierWithin(verifierClient, 'project', UUID_2, null, {
+        facts: {
+          principalId: UUID_1,
+          handle: 'viewer',
+          authMethod: 'session',
+          principalRole: 'viewer',
+          sessionRole: 'viewer',
+          scopes: ['projects:read'],
+          sessionId: 'unit-sess-1',
+        },
+        audit: { principalId: UUID_1, handle: 'viewer', authMethod: 'session' },
+        revision: 'rev-1',
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'DEFAULT_VERIFIER_REQUIRES_OWNER' });
+
+    const roleDefaultsClient: any = {
+      query: jest.fn(async (sql: string) => {
+        if (sql.includes('FROM phases ph JOIN projects p')) {
+          return { rows: [{ id: UUID_3, project_id: UUID_2, status: 'active', revision: 'rev-1', owner_principal_id: UUID_1, owner_kind: 'human' }] };
+        }
+        return { rows: [] };
+      }),
+    };
+    await expect(
+      writeDefaultRoleProfileInTx(roleDefaultsClient, sessionReq(UUID_1, 'viewer'), 'phase', UUID_3, 'shepherd', null, 'rev-1'),
+    ).rejects.toMatchObject({ status: 403, code: 'DEFAULT_ROLE_PROFILE_REQUIRES_OWNER' });
+  });
 });

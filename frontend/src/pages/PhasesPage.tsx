@@ -36,6 +36,8 @@ export interface Phase {
   position: number;
   /** Card 41e24358: the Verifier new cards landing here inherit; null = the Project's. */
   defaultVerifierPrincipalId?: string | null;
+  defaultShepherdPrincipalId?: string | null;
+  stallTimeoutMinutes?: number;
   revision: string;
   createdAt: string;
   updatedAt: string;
@@ -57,6 +59,8 @@ export function PhasesPage() {
   const { scopes } = useMyPrincipal();
   // Card 41e24358: who owns the Project decides who may set a Phase default.
   const [projectOwnerPrincipalId, setProjectOwnerPrincipalId] = useState<string | null>(null);
+  const [projectDefaultShepherdPrincipalId, setProjectDefaultShepherdPrincipalId] = useState<string | null | undefined>(undefined);
+  const [projectDefaultVerifierPrincipalId, setProjectDefaultVerifierPrincipalId] = useState<string | null | undefined>(undefined);
   const canCapture = scopes?.some(scope => ['root','*','blueprints:write'].includes(scope));
   const [capturePhase, setCapturePhase] = useState<Phase | null>(null);
   const [phases, setPhases] = useState<Phase[]>([]);
@@ -105,6 +109,8 @@ export function PhasesPage() {
         setCanReorder(data?.viewer?.canReorder === true);
         setProjectName(projectData.project?.name ?? '');
         setProjectOwnerPrincipalId(projectData.project?.ownerPrincipalId ?? null);
+        setProjectDefaultShepherdPrincipalId(projectData.project?.defaultShepherdPrincipalId ?? null);
+        setProjectDefaultVerifierPrincipalId(projectData.project?.defaultVerifierPrincipalId ?? null);
       } catch (err) {
         if (generation !== loadGeneration.current) return;
         setPhases([]); setProjectName(''); setCanReorder(false);
@@ -327,6 +333,8 @@ export function PhasesPage() {
           projectId={id}
           projectName={projectName}
           projectOwnerPrincipalId={projectOwnerPrincipalId}
+          projectDefaultShepherdPrincipalId={projectDefaultShepherdPrincipalId}
+          projectDefaultVerifierPrincipalId={projectDefaultVerifierPrincipalId}
           editing={editing}
           nextPosition={nextPosition}
           onSaved={() => { closeForm(); load(); }}
@@ -380,7 +388,7 @@ export function PhasesPage() {
                 <span className="phases-position">#{phase.position}</span>
                 {/* Each Phase has its own page inside the Project page (E797). */}
                 <Link className="phases-name phases-name-link" to={phasePath(id!, phase.id)}>{phase.name}</Link>
-                <span className="phases-status">{STATUS_LABEL[phase.status]}</span>
+                <span className="phases-status" data-status={phase.status}>{STATUS_LABEL[phase.status]}</span>
               </div>
               {phase.goal && <p className="phases-goal">{phase.goal}</p>}
               <div className="phases-row-actions">

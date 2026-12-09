@@ -28,6 +28,7 @@ jest.mock('../services/WebhookService', () => ({
 
 import reportsRoutes from '../routes/reports';
 import { reportManager } from '../services/ReportManager';
+import * as sharedAuthorization from '../middleware/sharedAuthorization';
 
 const manager = reportManager as jest.Mocked<typeof reportManager>;
 const { ReportManager } = jest.requireActual('../services/ReportManager');
@@ -99,12 +100,78 @@ describe('DELETE /reports/:id soft delete route behaviour', () => {
   it('threads include_deleted=true through list and get', async () => {
     await withServer('dashboard_user', async base => {
       await fetch(`${base}/reports?include_deleted=true`);
-      expect(manager.list).toHaveBeenCalledWith(expect.objectContaining({ include_deleted: true }), expect.any(Function));
+      expect(manager.list).toHaveBeenCalledWith(expect.objectContaining({ include_deleted: true }), expect.objectContaining({ conjunct: expect.any(Function) }));
       await fetch(`${base}/reports/${RID}?include_deleted=true`);
       expect(manager.getById).toHaveBeenCalledWith(RID, { includeDeleted: true });
       await fetch(`${base}/reports/${RID}`);
       expect(manager.getById).toHaveBeenLastCalledWith(RID, { includeDeleted: false });
     });
+  });
+
+  it('GET /reports/:id exposes canDelete from displayActDecision for active reports and false when deleted', async () => {
+    const decisionSpy = jest.spyOn(sharedAuthorization, 'displayActDecision');
+    const baseReport = {
+      id: RID, title: 'R', content: 'C', content_hash: null, summary: null, tags: [],
+      project_id: null, task_ids: [], author: 'owner', author_unverified: 'owner',
+      author_actor_id: null, author_actor_name: 'Owner', origin: 'api', visibility: 'default',
+      auto_promoted: false, source_task_id: null, source_stream_entry_id: null,
+      source_outpost_visibility_tier: null, handover: null, pinned: false, status: 'active',
+      created_at: '2026-12-03T00:00:00Z', updated_at: '2026-12-03T00:00:00Z', deleted_at: null,
+    };
+    try {
+      decisionSpy.mockResolvedValueOnce({ allowed: true, reason: null });
+      manager.getById.mockResolvedValueOnce(baseReport as any);
+      await withServer('dashboard_user', async base => {
+        const res = await fetch(`${base}/reports/${RID}`);
+        expect(res.status).toBe(200);
+        const body = await res.json() as { report: { canDelete?: boolean } };
+        expect(body.report.canDelete).toBe(true);
+      });
+
+      decisionSpy.mockResolvedValueOnce({ allowed: false, reason: 'REPORT_ADMIN_REQUIRED' });
+      manager.getById.mockResolvedValueOnce(baseReport as any);
+      await withServer('viewer_user', async base => {
+        const res = await fetch(`${base}/reports/${RID}`);
+        expect(res.status).toBe(200);
+        const body = await res.json() as { report: { canDelete?: boolean } };
+        expect(body.report.canDelete).toBe(false);
+      });
+
+      manager.getById.mockResolvedValueOnce({ ...baseReport, deleted_at: '2026-12-03T01:00:00Z' } as any);
+      await withServer('dashboard_user', async base => {
+        const res = await fetch(`${base}/reports/${RID}?include_deleted=true`);
+        expect(res.status).toBe(200);
+        const body = await res.json() as { report: { canDelete?: boolean } };
+        expect(body.report.canDelete).toBe(false);
+      });
+    } finally {
+      decisionSpy.mockRestore();
+    }
+  });
+
+  it('GET /reports/:id canDelete checks displayActDecision without calling ConnectorHoldService directly', async () => {
+    const { connectorHoldService } = require('../services/ConnectorHoldService');
+    const holdSpy = jest.spyOn(connectorHoldService, 'holdsInForceForConnector');
+    const decisionSpy = jest.spyOn(sharedAuthorization, 'displayActDecision').mockResolvedValueOnce({ allowed: true, reason: null });
+    manager.getById.mockResolvedValueOnce({
+      id: RID, title: 'R', content: 'C', content_hash: null, summary: null, tags: [],
+      project_id: null, task_ids: [], author: 'owner', author_unverified: 'owner',
+      author_actor_id: null, author_actor_name: 'Owner', origin: 'api', visibility: 'default',
+      auto_promoted: false, source_task_id: null, source_stream_entry_id: null,
+      source_outpost_visibility_tier: null, handover: null, pinned: false, status: 'active',
+      created_at: '2026-12-03T00:00:00Z', updated_at: '2026-12-03T00:00:00Z', deleted_at: null,
+    } as any);
+    try {
+      await withServer('dashboard_user', async base => {
+        const res = await fetch(`${base}/reports/${RID}`);
+        expect(res.status).toBe(200);
+        expect(decisionSpy).toHaveBeenCalledWith(expect.anything(), 'DELETE', `/reports/${RID}`);
+        expect(holdSpy).not.toHaveBeenCalled();
+      });
+    } finally {
+      decisionSpy.mockRestore();
+      holdSpy.mockRestore();
+    }
   });
 });
 

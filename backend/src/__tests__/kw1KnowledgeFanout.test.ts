@@ -1635,7 +1635,10 @@ describe('round-5 — one KnowledgeRequestClock owns the request', () => {
     await runExecutor(mutated, { timeoutMs: PER_SOURCE_MS });
     const elapsed = performance.now() - started;
 
-    expect(evaluations.mock.calls.length).toBe(total);
+    // Card bb88d00b: the candidate cap is now taken over ADMITTED candidates
+    // in the loader itself (it used to be the SQL LIMIT this mock ignores), so
+    // "every candidate" is every candidate under the cap.
+    expect(evaluations.mock.calls.length).toBe(Math.min(total, KNOWLEDGE_CANDIDATE_ROWS_MAX));
     expect(elapsed).toBeGreaterThan(KNOWLEDGE_ADMISSION_MAX_MS);
   }, 120_000);
 
@@ -1681,8 +1684,9 @@ describe('round-5 — one KnowledgeRequestClock owns the request', () => {
     expect(censusOf(readShippedSource('services/KnowledgeFanoutExecutor.ts'))).toEqual([
       // joins the bounded pool's WORKERS; a worker's body cannot reject
       'Promise.all',
-      // the three selection queries: core's own questions about its own estate
-      'clock.mustSettle', 'clock.mustSettle', 'clock.mustSettle',
+      // the three selection queries: core's own questions about its own estate,
+      // and (card 029705b4, S0a) the Projects each Project-only source matched
+      'clock.mustSettle', 'clock.mustSettle', 'clock.mustSettle', 'clock.mustSettle',
       // admission, the board leg, the dial, the §7.7 ledger write
       'clock.race', 'clock.race', 'clock.race', 'clock.race',
       // success and fan-out refusal share the same clock-bounded ledger helper
@@ -1690,8 +1694,9 @@ describe('round-5 — one KnowledgeRequestClock owns the request', () => {
       // the two halves of ONE admission chain — the chain itself is the
       // promise `clock.race` above races, so neither can outlive phase 1
       'evaluateKnowledgeArms',
-      // inside `loadCandidateRows`, whose promise `clock.mustSettle` races
-      'pool.query',
+      // (card bb88d00b: `loadCandidateRows`' query moved to
+      // `KnowledgeCandidateAdmission`, whose ONE promise `clock.mustSettle`
+      // still races; it has no await left in this file)
       // the bounded pool, twice: admission and the legs
       'runBounded', 'runBounded',
       // one admitted source's leg, which races everything it touches
@@ -1845,9 +1850,13 @@ describe('round-5 — one KnowledgeRequestClock owns the request', () => {
     expect(loadParams[1]).toBe(KNOWLEDGE_CANDIDATE_ROWS_MAX);
     expect(loadText).toContain('ORDER BY (s.slug <> $1), s.slug');
     expect(loadParams[0]).toBe(KNOWLEDGE_BOARD_SOURCE_SLUG);
-    // …and §7.4's slug order is restored outside the capped subquery, so
-    // nothing downstream sees a different sequence than before.
-    expect(loadText.trimEnd().endsWith('ORDER BY c.slug')).toBe(true);
+    // Card bb88d00b: the cap counts ADMITTED candidates, so the load reads
+    // keyset batches after the last position read, and §7.4's slug order is
+    // restored from the database's own comparison with the board's slug
+    // (`sorts_before_board`), so nothing downstream sees a different sequence.
+    expect(loadText).toContain('((s.slug <> $1)::int, s.slug) > ($3::int, $4::text)');
+    expect(loadText).toContain('(s.slug < $1) AS sorts_before_board');
+    expect(loadParams.slice(2, 4)).toEqual([null, null]);
   });
 });
 

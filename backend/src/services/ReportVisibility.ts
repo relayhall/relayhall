@@ -31,6 +31,7 @@ import type { AuthorizationListScope } from './AuthorizationRepository';
 import { scopesSatisfy } from '../utils/scopeMap';
 import { taskElementService } from './TaskElementService';
 import { reportManager } from './ReportManager';
+import type { ReportListVisibility } from './ReportManager';
 
 /** The columns every narrowing above reads. Deliberately the SMALLEST shape
  * that answers the question, so the count can ask for it without paying for
@@ -181,6 +182,7 @@ export function reportVisibilitySql(
   report: string,
   input: { taskScope: AuthorizationListScope<'task'>; principalId: string; root: boolean },
   params: unknown[],
+  options: { lifecycle?: 'live-only' | 'caller-decides' } = {},
 ): string {
   const taskNarrowing = input.taskScope.render(params.length + 1);
   params.push(...taskNarrowing.params);
@@ -192,12 +194,17 @@ export function reportVisibilitySql(
              WHERE report_assignment.task_id = ${report}.source_task_id
                AND ${me}::uuid IN (report_assignment.claimant_principal_id,
                  report_assignment.shepherd_principal_id, report_assignment.verifier_principal_id))`;
-  return `(${report}.deleted_at IS NULL
+  const promotions = `
       AND (NOT COALESCE(${report}.auto_promoted, FALSE) OR ${sourceTaskVisible})
       AND (${input.root ? 'TRUE' : 'FALSE'}
         OR NOT (COALESCE(${report}.auto_promoted, FALSE)
           AND ${report}.source_outpost_visibility_tier IS NOT DISTINCT FROM 'assigned-only')
         OR ${assigned}))`;
+  // `caller-decides` (E1191): the Reports list applies its own lifecycle
+  // filter (`include_deleted`), exactly as it did before this conjunct; every
+  // other reader keeps the soft-delete exclusion below.
+  if (options.lifecycle === 'caller-decides') return `(TRUE${promotions}`;
+  return `(${report}.deleted_at IS NULL${promotions}`;
 }
 
 /** `reportVisibilitySql`'s input for one request: the task list scope and the
@@ -205,6 +212,34 @@ export function reportVisibilitySql(
 export function reportVisibilityInput(req: AuthRequest): { taskScope: AuthorizationListScope<'task'>; principalId: string; root: boolean } {
   const promoted = promotedReportActor(req);
   return { taskScope: authorizedListScope(req, 'task', 'read'), principalId: promoted.principalId, root: promoted.root };
+}
+
+/**
+ * ALL THREE NARROWINGS AS ONE CONJUNCT OF THE REPORTS LIST (E1191,
+ * S-PERF-REPORTS), for `ReportManager.list` over `reports r`.
+ *
+ * Narrowing 1 is the shared report list scope (`authorizedListScope`, the
+ * same `sqlCondition` that `filterAuthorizedResources` runs over candidate
+ * ids), as an uncorrelated `r.id IN (SELECT …)`; narrowings 2 and 3 are
+ * `reportVisibilitySql`, the builder the Timeline already pages with. The
+ * list's own lifecycle filter (`include_deleted`) stays the list's.
+ * `reportsListInQueryLive` proves, on a real PostgreSQL, that the list this
+ * conjunct produces is the list `filterVisibleReports` produced, for six
+ * principals and four filter shapes, and that concealment holds on every page.
+ * The COUNT and the page run on `reportRead` (read only, JIT off).
+ */
+export function reportListVisibility(req: AuthRequest): ReportListVisibility {
+  const scope = authorizedListScope(req, 'report', 'read');
+  const input = reportVisibilityInput(req);
+  return {
+    executor: reportRead,
+    conjunct(params: unknown[]): string {
+      const narrowing = scope.render(params.length + 1);
+      params.push(...narrowing.params);
+      const promotions = reportVisibilitySql('r', input, params, { lifecycle: 'caller-decides' });
+      return `(r.id IN (SELECT ${scope.id} FROM ${scope.from} WHERE ${narrowing.sql}) AND ${promotions})`;
+    },
+  };
 }
 
 /**

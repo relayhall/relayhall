@@ -128,6 +128,7 @@ D6 = ('D6: grant.revoke removes the row, writes grant.revoke with the decision l
 
 # Slice S2 (standing, deciders, hub).
 APPROVALS = 'backend/src/services/ApprovalService.ts'
+SELF_SCOPE = 'backend/src/utils/approvalSelfScope.ts'
 HUB = 'backend/src/services/ApprovalHubService.ts'
 EXECUTOR = 'backend/src/services/AuthorityEditExecutor.ts'
 ROUTE = 'backend/src/routes/approvals.ts'
@@ -203,7 +204,7 @@ CHANGE_ARM = """    WHEN 'change' THEN
 CONTROLS = [
     ('section 2.3 (c): the change arm is removed from approvals_kind_shape', MIGRATION,
      CHANGE_ARM, '',
-     {M1, M2, M3, M4}),
+     {M1, M2, M3}),
     ('section 5.5: a self-decision is admitted', SERVICE,
      "    if (cases.length > 0) {\n      throw refuse(403, 'SELF_DECISION_REFUSED',",
      "    if (cases.length < 0) {\n      throw refuse(403, 'SELF_DECISION_REFUSED',",
@@ -217,7 +218,7 @@ CONTROLS = [
     ("section 2.3 (c): the ELSE arm of approvals_kind_shape is no longer 148's", MIGRATION,
      "      AND requested_expires_at <= requested_at + INTERVAL '90 days'\n",
      "      AND requested_expires_at <= requested_at + INTERVAL '91 days'\n",
-     {M1, M3, M4}),
+     {M3}),
     ('section 7.2 (b), E299 F3: the snapshot ships compartment grants for subjects outside the selection', EXPORTER,
      ".filter(g=>(g.subject_type==='user'?ids.has(g.subject_id):groupIds.has(g.subject_id))&&(isActiveProject||g.operation==='read'));",
      ".filter(g=>(g.subject_type.length>0||ids.has(g.subject_id)||groupIds.has(g.subject_id))&&(isActiveProject||g.operation==='read'));",
@@ -274,11 +275,11 @@ CONTROLS = [
      "    if (filing && changeTargetAdmitsOwnerTier(targetType) && !(filing.unreadByFiler && filing.unreadByFiler.length > 0)\n",
      "    if (filing && changeTargetAdmitsOwnerTier(targetType)\n",
      {S4}),
-    ('section 5.6: the scoped-decider arm is dropped from the approvals self-scope', APPROVALS,
-     "  return `(${subtree} OR ${changeOwnerScopeCondition(alias, viewerParam)})`;\n",
-     "  return subtree;\n",
+    ('section 5.6: the scoped-decider arm is dropped from the approvals self-scope', SELF_SCOPE,
+     "  return `(${subtree} OR ${changeOwnerScopeCondition(alias, viewerParam)} OR ${toolManagerScopeCondition(alias, viewerParam)})`;\n",
+     "  return `(${subtree} OR ${toolManagerScopeCondition(alias, viewerParam)})`;\n",
      {S5, S8, S12, S13, S14, S15}),
-    ('section 5.6 (F2): the scoped-decider arm admits an item by overlap, not containment', APPROVALS,
+    ('section 5.6 (F2): the scoped-decider arm admits an item by overlap, not containment', SELF_SCOPE,
      "        AND NOT EXISTS (SELECT 1 FROM approval_change_objects scope_object WHERE scope_object.approval_id = ${alias}.id\n"
      "          AND NOT (scope_object.owner_ids &&",
      "        AND EXISTS (SELECT 1 FROM approval_change_objects scope_object WHERE scope_object.approval_id = ${alias}.id\n"
@@ -368,7 +369,7 @@ CONTROLS = [
      "               FROM tasks t LEFT JOIN projects p ON p.id = t.project_id WHERE t.id = $1`, [object.id])).rows[0];\n"
      "          if (row) { owners = [row.owner, row.project_owner]; ",
      {S14}),
-    ('section 5.6 (B1): the scoped-decider arm reads the owners of the Projects in the display scope', APPROVALS,
+    ('section 5.6 (B1): the scoped-decider arm reads the owners of the Projects in the display scope', SELF_SCOPE,
      "          AND NOT (scope_object.owner_ids && (ARRAY[${viewerParam}::uuid] ||",
      "          AND NOT ((scope_object.owner_ids || (SELECT coalesce(array_agg(scope_project.owner_principal_id), '{}'::uuid[])"
      " FROM projects scope_project WHERE scope_project.id = ANY(${alias}.scope_project_ids))) && (ARRAY[${viewerParam}::uuid] ||",
@@ -397,26 +398,33 @@ CONTROLS = [
      {C4}),
 
     # -- administrator self-approval (owner rulings E625-E627) --
+    # 957988ad (exec-v38 X5) split the one lift gate into the stored-session gate and
+    # the standing gate (root, an administrator, or the X5 owner self-approve arm);
+    # each control below edits the half it names, re-anchored by name.
     ('self-approval: an operator session is not an administrator for the lift', SERVICE,
-     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
-     "  if (!viewer || !(viewer.isRoot) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
+     "  if (viewer.isRoot || viewer.administratorOk || allowOwnerSelfApprove) {\n",
+     "  if (viewer.isRoot || allowOwnerSelfApprove) {\n",
      {D12, D13, S10, S9, SA1, SA3}),
     ('self-approval: the break-glass session is given the lift', SERVICE,
-     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
-     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !(isStoredLoginSessionKind(viewer.authMethod ?? undefined)"
-     " || viewer.authMethod === 'dashboard_jwt')) {\n",
+     "  if (!viewer || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n    return { cases, lifted: [] };\n",
+     "  if (!viewer || !(isStoredLoginSessionKind(viewer.authMethod ?? undefined)"
+     " || viewer.authMethod === 'dashboard_jwt')) {\n    return { cases, lifted: [] };\n",
      {SA2}),
     ('self-approval: a bearer standing is given the lift', SERVICE,
-     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
-     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !(isStoredLoginSessionKind(viewer.authMethod ?? undefined)"
-     " || viewer.authMethod === 'principal_api_key')) {\n",
+     "  if (!viewer || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n    return { cases, lifted: [] };\n",
+     "  if (!viewer || !(isStoredLoginSessionKind(viewer.authMethod ?? undefined)"
+     " || viewer.authMethod === 'principal_api_key')) {\n    return { cases, lifted: [] };\n",
      {SA4}),
     ('self-approval: an ordinary Account is given the lift', SERVICE,
-     "  if (!viewer || !(viewer.isRoot || viewer.administratorOk) || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
-     "  if (!viewer || !isStoredLoginSessionKind(viewer.authMethod ?? undefined)) {\n",
+     "  if (viewer.isRoot || viewer.administratorOk || allowOwnerSelfApprove) {\n",
+     "  if (cases.length > 0 || viewer.isRoot || viewer.administratorOk || allowOwnerSelfApprove) {\n",
      {S19, S21, S7, S8}),
     ('self-approval: the decision ledger loses the stamp', SERVICE,
+     "      edited: stableJson(approved) !== stableJson(requested), relationships: diff.summary,\n"
+     "      // Administrator self-approval: the stamp, with the cases that were lifted.\n"
      "      ...(selfCases.length > 0 ? { selfApproved: true, selfCases } : {}),\n",
+     "      edited: stableJson(approved) !== stableJson(requested), relationships: diff.summary,\n"
+     "      // Administrator self-approval: the stamp, with the cases that were lifted.\n"
      "      ...(selfCases.length < 0 ? { selfApproved: true, selfCases } : {}),\n",
      {D12, D13, S10, S9, SA1, SA2}),
     ("self-approval: the queue list still cuts an administrator's own filing to the requester's record", SERVICE,

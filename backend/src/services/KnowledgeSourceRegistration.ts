@@ -88,6 +88,7 @@ import {
   EndpointCertificateError, certificateCurrent, certificateNamesEndpoint, parseEndpointCertificate,
   type EndpointCertificate, type KnowledgeEndpointTrustMode,
 } from './KnowledgeEndpointTrust';
+import { readSourceStatus } from './KnowledgeSourceStatus';
 
 export const REGISTRATION_BUNDLE_SCHEMA = 'rh.knowledge-source.registration/1';
 /** Format /2 (D1-d, E500): format /1 plus `certificatePem`; the Service is pinned to that certificate. */
@@ -1113,6 +1114,35 @@ export interface DefaultKnowledgeConnectorSetupStep {
   done: boolean;
   /** true: the core cannot observe this step; `done` is always false and the surfaces say "confirm on the RelayBrain host". */
   hostOnly: boolean;
+  /**
+   * E1186: a plain line about this step for a Service registered by hand before
+   * registration bundles existed (why it counts as done, or why it does not
+   * apply); null otherwise.
+   */
+  note: string | null;
+}
+
+/**
+ * E1186: a knowledge Service registered BEFORE registration bundles existed
+ * (by hand on the owner plane, so no `knowledge_source_registrations` row) that
+ * the core recognises as this connector. Read-only: the core never registers
+ * or republishes it; registering it again would make a new channel bearer and
+ * gateway certificate.
+ */
+export interface DefaultKnowledgeConnectorLegacySource {
+  registeredBeforeBundles: true;
+  /** `slug`: the Service has the slug relaybrain. `legacy-name`: no such Service; a by-hand RelayBrain Service (slug relaybrain-* or a name starting RelayBrain) was recognised instead. */
+  recognisedBy: 'slug' | 'legacy-name';
+  serviceSlug: string;
+  serviceName: string;
+  /** The core holds the bearer, exports the lifecycle with a recorded key, and its last renewal is good and not stale. */
+  working: boolean;
+  lastGoodRenewalAt: string | null;
+  lifecycleStaleSinceAt: string | null;
+  /** The newest search or get the core recorded as reached in the last seven days (every caller), or null. */
+  lastReachedAt: string | null;
+  /** The plain line every surface shows. */
+  summary: string;
 }
 
 export interface DefaultKnowledgeConnectorView {
@@ -1139,6 +1169,8 @@ export interface DefaultKnowledgeConnectorView {
   credentialEntryConflict: boolean;
   lifecycleExport: { configured: boolean; keyRecorded: boolean };
   setupSteps: DefaultKnowledgeConnectorSetupStep[];
+  /** E1186: set when the Service was registered by hand (no registration row); null otherwise. */
+  legacySource: DefaultKnowledgeConnectorLegacySource | null;
 }
 
 /** Whether a Service is the built-in default connector: by its slug alone (a source registered under another slug is not). */
@@ -1159,8 +1191,19 @@ export interface DefaultConnectorFacts {
     registered: boolean;
     /** At least one live (unexpired) grant names it. */
     liveGrant: boolean;
+    /** E1186: how the Service was found; absent = by the slug relaybrain. */
+    recognisedBy?: 'slug' | 'legacy-name';
+    /** E1186: the Service's own slug and name (a legacy Service has its own). */
+    slug?: string;
+    name?: string;
+    /** E1186: the newest reached search or get in the last seven days, read only for a Service with no registration row. */
+    lastReachedAt?: string | null;
   } | null;
 }
+
+/** E1186: the line every surface shows for a Service registered by hand before bundles. */
+export const LEGACY_REGISTRATION_NOTE = 'Registered by hand before registration bundles existed: there is no registration row and no return bundle. '
+  + 'Do not register it again from a bundle: that makes a new channel bearer and a new gateway certificate.';
 
 function pinnedCertificateFacts(service: NonNullable<DefaultConnectorFacts['service']>): DefaultKnowledgeConnectorView['pinnedCertificate'] {
   if (service.trust !== 'pinned' || !service.certificatePem || !service.certificateSha256) return null;
@@ -1189,45 +1232,72 @@ export function defaultKnowledgeConnectorView(facts: DefaultConnectorFacts): Def
     : !service.registered ? 'by-hand'
       : coreSide ? 'core-side-ready' : 'registered-pending-operator';
   const id = serviceId ?? '<service-id>';
+  // E1186: a Service registered by hand shows its real state from what the core
+  // holds in process (bearer, lifecycle export, pin renewals) and its own audit.
+  const byHand = service !== null && !service.registered;
+  const pin = byHand ? readLifecyclePinStatusView(service.id) : null;
+  const working = byHand && coreSide && pin !== null && pin.lastGoodRenewalAt !== null && pin.staleSinceAt === null;
+  const lastReachedAt = byHand ? (service.lastReachedAt ?? null) : null;
+  const readinessSeen = working && lastReachedAt !== null;
   const setupSteps: DefaultKnowledgeConnectorSetupStep[] = [
     {
       id: 'install-init-and-clock-soak', title: 'Install RelayBrain and run the clock soak', plane: 'host',
-      command: 'relaybrain install init --estate <estate> --profile solo-compose && relaybrain install soak-clock --estate <estate>',
-      done: serviceId !== null, hostOnly: false,
+      command: 'sudo relaybrain install init --estate <estate> --profile solo-compose --source-dir <the RelayBrain source tree> '
+        + '--clock-probe <the clock_probe binary> --clock-probe-sha256 <its sha256> && sudo relaybrain install soak-clock --estate <estate>',
+      done: serviceId !== null, hostOnly: false, note: null,
     },
     {
       id: 'register-bundle', title: 'Print the registration bundle and register it', plane: 'dashboard-or-cli',
-      command: 'relaybrain install register-bundle --estate <estate> (copy the JSON object it prints, without the header lines, '
+      command: 'sudo relaybrain install register --estate <estate> (copy the JSON object it prints, without the header lines, '
         + 'into relaybrain-registration.json) && relayhall knowledge source register --bundle-file relaybrain-registration.json '
         + '--slug relaybrain --allowed-network <the RelayBrain compose subnet: the installer default unless changed at install>. '
-        + 'Warning: running register-bundle again makes a new channel bearer and a new gateway certificate, so a bearer already '
+        + 'Warning: running register again makes a new channel bearer and a new gateway certificate, so a bearer already '
         + 'placed in the core stops working and the pinned fingerprint no longer matches.',
-      done: serviceId !== null && origin === 'services', hostOnly: false,
+      done: serviceId !== null && (origin === 'services' || byHand), hostOnly: false,
+      note: byHand ? LEGACY_REGISTRATION_NOTE : null,
     },
     {
       id: 'core-exporter-and-bearer', title: 'Set up the lifecycle exporter and place the channel bearer', plane: 'host',
       command: `sudo ./setup.sh --with-knowledge-exporter --service ${id}, then add the entry ${DEFAULT_KNOWLEDGE_CONNECTOR_REFERENCE} `
         + `to ${KNOWLEDGE_CHANNEL_CREDENTIALS_ENV} and restart the core once`,
-      done: coreSide, hostOnly: false,
+      done: coreSide, hostOnly: false, note: null,
     },
     {
       id: 'apply-return-bundle-and-lifecycle-soak', title: 'Import the return bundle and run the lifecycle soak', plane: 'host',
-      command: `relayhall knowledge-source-registrations return-bundle ${id} --json > relaybrain-return.json && relaybrain install `
-        + 'apply-return-bundle --estate <estate> --bundle-file relaybrain-return.json && relaybrain install soak-lifecycle --estate <estate>',
-      done: false, hostOnly: true,
+      command: `relayhall knowledge-source-registrations return-bundle ${id} --json > relaybrain-return.json && sudo relaybrain install `
+        + 'apply-return --estate <estate> --bundle relaybrain-return.json && sudo relaybrain install soak-lifecycle --estate <estate>',
+      done: working, hostOnly: !working,
+      note: !byHand ? null : working
+        ? `Registered by hand: there is no return bundle to import. The core sees good lifecycle renewals (last at ${pin?.lastGoodRenewalAt}).`
+        : 'Registered by hand: there is no return bundle to import. The core sees no good lifecycle renewal yet; confirm the lifecycle on the RelayBrain host.',
     },
     {
-      id: 'verify-readiness', title: 'Verify readiness', plane: 'host',
-      command: `relaybrain install verify --estate <estate> && relayhall knowledge-status ${id}`,
-      done: false, hostOnly: true,
+      // Clean-install rehearsal G6: without the embedder step search stays
+      // keyword-only (retrieval status partial), so it is part of this step.
+      id: 'verify-readiness', title: 'Turn on search by meaning and verify readiness', plane: 'host',
+      command: `sudo relaybrain install embedder --estate <estate> --download && sudo relaybrain install verify --estate <estate> && relayhall knowledge-status ${id}`,
+      done: readinessSeen, hostOnly: !readinessSeen,
+      note: readinessSeen ? `The core recorded a reached search or get at ${lastReachedAt} and good lifecycle renewals.` : null,
     },
     {
       id: 'grant-read-access', title: 'Grant read access', plane: 'dashboard-or-cli',
       command: 'Give knowledge-contents:read on this Service to the people or agents who should search it, on Administration → Access grants '
         + '(/admin/access), or decide a filed grant.rows request on /approvals',
-      done: service !== null && service.liveGrant, hostOnly: false,
+      done: service !== null && service.liveGrant, hostOnly: false, note: null,
     },
   ];
+  const legacySource: DefaultKnowledgeConnectorLegacySource | null = !byHand ? null : {
+    registeredBeforeBundles: true,
+    recognisedBy: service.recognisedBy ?? 'slug',
+    serviceSlug: service.slug ?? DEFAULT_KNOWLEDGE_CONNECTOR_SLUG,
+    serviceName: service.name ?? 'RelayBrain',
+    working,
+    lastGoodRenewalAt: pin?.lastGoodRenewalAt ?? null,
+    lifecycleStaleSinceAt: pin?.staleSinceAt ?? null,
+    lastReachedAt,
+    summary: `${service.name ?? 'RelayBrain'} (${service.slug ?? DEFAULT_KNOWLEDGE_CONNECTOR_SLUG}) was registered by hand before registration bundles existed`
+      + (working ? ' and is working: the core holds its bearer and sees good lifecycle renewals.' : '; the core does not see it working yet.'),
+  };
   return {
     slug: 'relaybrain',
     name: 'RelayBrain',
@@ -1249,8 +1319,26 @@ export function defaultKnowledgeConnectorView(facts: DefaultConnectorFacts): Def
     credentialEntryConflict,
     lifecycleExport,
     setupSteps,
+    legacySource,
   };
 }
+
+/**
+ * E1186: the by-hand RelayBrain Services the core recognises when no Service has
+ * the slug relaybrain: unretired, with a knowledge endpoint, NO registration row,
+ * and a slug starting `relaybrain-` or a name starting `RelayBrain`. Read-only.
+ */
+export const LEGACY_DEFAULT_CONNECTOR_SQL = `SELECT s.id, s.slug, s.name, s.knowledge_core_credential_ref, s.knowledge_endpoint_trust,
+            s.knowledge_endpoint_certificate_pem, s.knowledge_endpoint_certificate_sha256,
+            EXISTS (SELECT 1 FROM grants g WHERE g.resource_type = 'service' AND g.resource_id = s.id
+                       AND (g.expires_at IS NULL OR g.expires_at > NOW())) AS live_grant
+       FROM services s
+      WHERE s.retired_at IS NULL AND s.status <> 'retired'
+        AND s.knowledge_query_endpoint IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM knowledge_source_registrations r WHERE r.service_id = s.id)
+        AND (s.slug LIKE 'relaybrain-%' OR LOWER(s.name) LIKE 'relaybrain%')
+      ORDER BY s.slug, s.id
+      LIMIT 20`;
 
 /** Read the facts: the one non-retired Service with the default slug (slugs are unique), its registration and its live grants. */
 export async function defaultKnowledgeConnectorFacts(queryable: Queryable = pool): Promise<DefaultConnectorFacts> {
@@ -1263,7 +1351,7 @@ export async function defaultKnowledgeConnectorFacts(queryable: Queryable = pool
        FROM services s
       WHERE s.slug = $1 AND s.retired_at IS NULL AND s.status <> 'retired'`, [DEFAULT_KNOWLEDGE_CONNECTOR_SLUG]);
   const row = result.rows[0];
-  if (!row) return { service: null };
+  if (!row) return legacyDefaultConnectorFacts(queryable);
   return {
     service: {
       id: String(row.id),
@@ -1277,7 +1365,51 @@ export async function defaultKnowledgeConnectorFacts(queryable: Queryable = pool
   };
 }
 
+/**
+ * E1186: no Service has the slug relaybrain. A by-hand RelayBrain Service (see
+ * LEGACY_DEFAULT_CONNECTOR_SQL) stands in for it; with several, the one the core
+ * actually works with first (its bearer resolves and the lifecycle export is
+ * configured), then by slug. None: a fresh install.
+ */
+async function legacyDefaultConnectorFacts(queryable: Queryable): Promise<DefaultConnectorFacts> {
+  const result = await queryable.query(LEGACY_DEFAULT_CONNECTOR_SQL);
+  const rows = (result.rows ?? []) as Array<Record<string, unknown>>;
+  if (rows.length === 0) return { service: null };
+  const rank = (row: Record<string, unknown>) => (resolveChannelCredential((row.knowledge_core_credential_ref as string | null) ?? null) !== null ? 2 : 0)
+    + (lifecycleSelectionFor(String(row.id)) !== null ? 1 : 0);
+  const row = rows.map((candidate, index) => ({ candidate, index }))
+    .sort((a, b) => rank(b.candidate) - rank(a.candidate) || a.index - b.index)[0].candidate;
+  return {
+    service: {
+      id: String(row.id),
+      credentialReference: (row.knowledge_core_credential_ref as string | null) ?? null,
+      trust: (row.knowledge_endpoint_trust as string | null) ?? null,
+      certificatePem: (row.knowledge_endpoint_certificate_pem as string | null) ?? null,
+      certificateSha256: (row.knowledge_endpoint_certificate_sha256 as string | null) ?? null,
+      registered: false,
+      liveGrant: row.live_grant === true,
+      recognisedBy: 'legacy-name',
+      slug: String(row.slug ?? ''),
+      name: String(row.name ?? ''),
+    },
+  };
+}
+
+/** E1186: the newest reached search or get of a by-hand Service, from the core's own audit; null when it cannot be read. */
+async function lastReachedAtOf(serviceId: string): Promise<string | null> {
+  try {
+    const status = await readSourceStatus(serviceId, { kind: 'estate' });
+    return typeof status.reached.lastAt === 'string' ? status.reached.lastAt : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The built-in default connector's description, derived on read (no table, column or seed row of its own). */
 export async function deriveDefaultKnowledgeConnector(queryable: Queryable = pool): Promise<DefaultKnowledgeConnectorView> {
-  return defaultKnowledgeConnectorView(await defaultKnowledgeConnectorFacts(queryable));
+  const facts = await defaultKnowledgeConnectorFacts(queryable);
+  if (facts.service && !facts.service.registered) {
+    facts.service.lastReachedAt = await lastReachedAtOf(facts.service.id);
+  }
+  return defaultKnowledgeConnectorView(facts);
 }

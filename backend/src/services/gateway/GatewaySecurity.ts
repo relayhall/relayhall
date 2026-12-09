@@ -6,6 +6,8 @@
 import crypto from 'crypto';
 import type { Response } from 'express';
 import { delegableScopes } from '../../utils/identityScopes';
+import { identifyCaughtFailure } from '../../utils/failureClassification';
+import { OutboundSsrfError, validateOutboundUrlFormat } from '../../utils/outboundHttp';
 import type { DelegationOwnRule } from '../AuthorizationService';
 
 export const GATEWAY_WORK_PLANE_SCOPES = [
@@ -60,7 +62,39 @@ export class GatewayError extends Error {
 }
 
 export function isGatewayBorderEnabled(): boolean {
-  return process.env.RELAYHALL_GATEWAY_BORDER_ENABLED !== 'false';
+  return process.env.RELAYHALL_GATEWAY_BORDER_ENABLED === 'true';
+}
+
+export function isGatewayAttestedAllowed(): boolean {
+  if (process.env.NODE_ENV === 'production') return false;
+  return process.env.RELAYHALL_GATEWAY_ALLOW_ATTESTED_NONPROD === 'true';
+}
+
+export function assertVerificationModeAllowed(mode: GatewayVerificationMode): void {
+  if (mode !== 'gateway_attested') return;
+  if (process.env.NODE_ENV === 'production') {
+    throw new GatewayError(
+      403,
+      'GATEWAY_VERIFICATION_MODE_DISALLOWED',
+      'gateway_attested verification mode is forbidden when NODE_ENV=production',
+    );
+  }
+  if (process.env.RELAYHALL_GATEWAY_ALLOW_ATTESTED_NONPROD !== 'true') {
+    throw new GatewayError(
+      403,
+      'GATEWAY_VERIFICATION_MODE_DISALLOWED',
+      'gateway_attested requires RELAYHALL_GATEWAY_ALLOW_ATTESTED_NONPROD=true in non-production environments',
+    );
+  }
+}
+
+export function deriveOpaqueSubjectRef(brokerServiceId: string, subjectAccountId: string): string {
+  const key = isolationSecretKey();
+  const digest = crypto
+    .createHmac('sha256', key)
+    .update(`gw-sub-ref:${brokerServiceId.toLowerCase()}:${subjectAccountId.toLowerCase()}`, 'utf8')
+    .digest('hex');
+  return `gw_sub_${digest.slice(0, 32)}`;
 }
 
 export function assertGatewayBorderEnabled(): void {
@@ -298,6 +332,20 @@ export function normalizeVerifyConfigJson(raw: unknown): Record<string, unknown>
         'Inline webhook secrets are not permitted in verifyConfigJson; configure an env reference such as signingSecretEnv',
       );
     }
+    if ((key === 'callbackUrl' || key === 'webhookUrl' || key === 'endpointUrl') && obj[key] !== undefined && obj[key] !== null) {
+      const rawUrl = typeof obj[key] === 'string' ? obj[key].trim() : '';
+      if (!rawUrl) {
+        throw new GatewayError(422, 'INVALID_VERIFY_CONFIG', `${key} must be a valid outbound URL`);
+      }
+      try {
+        validateOutboundUrlFormat(rawUrl, { allowHttpInNonProd: true });
+      } catch (err) {
+        if (err instanceof OutboundSsrfError) {
+          throw new GatewayError(422, 'INVALID_VERIFY_CONFIG', err.message, { ssrfReason: err.reason });
+        }
+        throw err;
+      }
+    }
   }
   return { ...obj };
 }
@@ -363,5 +411,256 @@ export function verifyPlatformEventSignature(input: {
     if (!equalHex(expected.toLowerCase(), sig.toLowerCase())) {
       throw new GatewayError(401, 'GATEWAY_EVENT_SIGNATURE_INVALID', 'Slack HMAC-SHA256 signature verification failed');
     }
+  }
+}
+
+export interface ParsedPlatformEvent {
+  eventId: string | null;
+  workspaceId: string | null;
+  externalUserId: string | null;
+  venueKind: GatewayVenueKind | null;
+  venueExternalId: string | null;
+  parentVenueExternalId: string | null;
+  participantCount: number | null;
+  isPublic: boolean | null;
+  installationAppId: string | null;
+}
+
+function cleanStr(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  return s.length > 0 ? s : null;
+}
+
+function mapDiscordChannelType(typeVal: unknown): GatewayVenueKind | null {
+  if (typeVal === 1) return 'dm';
+  if (typeVal === 3) return 'group_dm';
+  if (typeVal === 10 || typeVal === 11 || typeVal === 12) return 'thread';
+  if (typeVal === 0 || typeVal === 2 || typeVal === 5 || typeVal === 15) return 'channel';
+  return null;
+}
+
+function mapSlackChannelType(typeVal: unknown, hasThreadTs: boolean): GatewayVenueKind | null {
+  const s = cleanStr(typeVal);
+  if (s === 'im') return 'dm';
+  if (s === 'mpim') return 'group_dm';
+  if (s === 'channel' || s === 'group' || s === 'private_channel' || s === 'public_channel') {
+    return hasThreadTs ? 'thread' : 'channel';
+  }
+  return null;
+}
+
+export const DiscordEventParser = {
+  parse(rawBody: string): ParsedPlatformEvent {
+    let payload: Record<string, any>;
+    try {
+      const parsed = JSON.parse(rawBody);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('not object');
+      }
+      payload = parsed as Record<string, any>;
+    } catch {
+      throw new GatewayError(403, 'GATEWAY_ATTESTATION_MISMATCH', 'Discord verified rawBody must be a JSON object');
+    }
+
+    const channelObj = payload.channel && typeof payload.channel === 'object' ? payload.channel : null;
+    const threadObj = payload.thread && typeof payload.thread === 'object' ? payload.thread : null;
+    const memberUser = payload.member && typeof payload.member === 'object' && payload.member.user
+      ? payload.member.user
+      : null;
+    const directUser = payload.user && typeof payload.user === 'object' ? payload.user : null;
+    const authorUser = payload.author && typeof payload.author === 'object' ? payload.author : null;
+
+    const channelType = channelObj?.type ?? payload.channel_type;
+    const rawVenueKind = cleanStr(payload.venue_kind);
+    const venueKind = mapDiscordChannelType(channelType)
+      ?? (rawVenueKind && (GATEWAY_VENUE_KINDS as readonly string[]).includes(rawVenueKind)
+        ? rawVenueKind as GatewayVenueKind
+        : null);
+
+    return {
+      eventId: cleanStr(payload.id) ?? cleanStr(payload.event_id),
+      workspaceId: cleanStr(payload.guild_id)
+        ?? cleanStr(payload.workspace_id)
+        ?? (channelType === 1 ? 'dm' : null),
+      externalUserId: cleanStr(memberUser?.id)
+        ?? cleanStr(directUser?.id)
+        ?? cleanStr(authorUser?.id)
+        ?? cleanStr(payload.user_id),
+      venueKind,
+      venueExternalId: cleanStr(payload.channel_id)
+        ?? cleanStr(channelObj?.id)
+        ?? cleanStr(threadObj?.id),
+      parentVenueExternalId: cleanStr(channelObj?.parent_id)
+        ?? cleanStr(threadObj?.parent_id)
+        ?? cleanStr(payload.parent_channel_id),
+      participantCount: typeof payload.participant_count === 'number'
+        ? payload.participant_count
+        : (channelType === 1 ? 1 : null),
+      isPublic: typeof payload.is_public === 'boolean'
+        ? payload.is_public
+        : (channelType === 1 ? false : null),
+      installationAppId: cleanStr(payload.application_id),
+    };
+  },
+};
+
+export const SlackEventParser = {
+  parse(rawBody: string): ParsedPlatformEvent {
+    const trimmed = rawBody.trim();
+    if (trimmed.startsWith('{')) {
+      let payload: Record<string, any>;
+      try {
+        const parsed = JSON.parse(rawBody);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('not object');
+        }
+        payload = parsed as Record<string, any>;
+      } catch {
+        throw new GatewayError(403, 'GATEWAY_ATTESTATION_MISMATCH', 'Slack verified rawBody must be valid JSON');
+      }
+      const ev = payload.event && typeof payload.event === 'object' ? payload.event : null;
+      const userObj = payload.user && typeof payload.user === 'object' ? payload.user : null;
+      const chanObj = payload.channel && typeof payload.channel === 'object' ? payload.channel : null;
+      const teamObj = payload.team && typeof payload.team === 'object' ? payload.team : null;
+      const threadTs = cleanStr(ev?.thread_ts) ?? cleanStr(payload.thread_ts);
+      const rawVenueKind = cleanStr(payload.venue_kind) ?? cleanStr(ev?.venue_kind);
+      const venueKind = mapSlackChannelType(ev?.channel_type ?? payload.channel_type, Boolean(threadTs))
+        ?? (rawVenueKind && (GATEWAY_VENUE_KINDS as readonly string[]).includes(rawVenueKind)
+          ? rawVenueKind as GatewayVenueKind
+          : null);
+      return {
+        eventId: cleanStr(payload.event_id) ?? cleanStr(payload.trigger_id) ?? cleanStr(ev?.event_ts),
+        workspaceId: cleanStr(payload.team_id) ?? cleanStr(teamObj?.id) ?? cleanStr(payload.workspace_id),
+        externalUserId: cleanStr(ev?.user) ?? cleanStr(userObj?.id) ?? cleanStr(payload.user_id),
+        venueKind,
+        venueExternalId: cleanStr(ev?.channel) ?? cleanStr(chanObj?.id) ?? cleanStr(payload.channel_id),
+        parentVenueExternalId: threadTs ? (cleanStr(ev?.channel) ?? cleanStr(chanObj?.id) ?? cleanStr(payload.channel_id)) : cleanStr(payload.parent_channel_id),
+        participantCount: typeof payload.participant_count === 'number'
+          ? payload.participant_count
+          : (venueKind === 'dm' ? 1 : null),
+        isPublic: typeof payload.is_public === 'boolean'
+          ? payload.is_public
+          : (venueKind === 'dm' ? false : null),
+        installationAppId: cleanStr(payload.api_app_id),
+      };
+    }
+
+    const params = new URLSearchParams(rawBody);
+    const interactivePayload = params.get('payload');
+    if (interactivePayload) {
+      return SlackEventParser.parse(interactivePayload);
+    }
+    const workspaceId = cleanStr(params.get('team_id'));
+    const externalUserId = cleanStr(params.get('user_id'));
+    const venueExternalId = cleanStr(params.get('channel_id'));
+    const eventId = cleanStr(params.get('event_id')) ?? cleanStr(params.get('trigger_id'));
+    if (!workspaceId && !externalUserId && !venueExternalId && !eventId) {
+      throw new GatewayError(403, 'GATEWAY_ATTESTATION_MISMATCH', 'Slack verified rawBody does not contain event identity fields');
+    }
+    return {
+      eventId,
+      workspaceId,
+      externalUserId,
+      venueKind: null,
+      venueExternalId,
+      parentVenueExternalId: null,
+      participantCount: null,
+      isPublic: null,
+      installationAppId: cleanStr(params.get('api_app_id')),
+    };
+  },
+};
+
+export function parseVerifiedPlatformEventPayload(
+  mode: GatewayVerificationMode,
+  rawBody: unknown,
+): ParsedPlatformEvent | null {
+  if (mode === 'gateway_attested') return null;
+  if (typeof rawBody !== 'string' || !rawBody.trim()) {
+    throw new GatewayError(403, 'GATEWAY_ATTESTATION_MISMATCH', 'Verified event rawBody is required');
+  }
+  if (mode === 'discord_ed25519') return DiscordEventParser.parse(rawBody);
+  if (mode === 'slack_hmac_sha256') return SlackEventParser.parse(rawBody);
+  return null;
+}
+
+export function assertCallerMatchesVerifiedPayload(input: {
+  verificationMode: GatewayVerificationMode;
+  verifyConfig: Record<string, unknown>;
+  parsed: ParsedPlatformEvent | null;
+  claimed: {
+    workspaceId: string;
+    externalUserId: string;
+    eventId: string;
+    venueKind: string;
+    venueExternalId: string;
+    parentVenueExternalId: string | null;
+  };
+}): void {
+  if (input.verificationMode === 'gateway_attested' || !input.parsed) return;
+  const { parsed, claimed } = input;
+  if (!parsed.workspaceId || !parsed.externalUserId || !parsed.eventId || !parsed.venueExternalId) {
+    throw new GatewayError(
+      403,
+      'GATEWAY_ATTESTATION_MISMATCH',
+      'Verified platform rawBody is missing required event identity fields (workspaceId, externalUserId, eventId, venueExternalId)',
+    );
+  }
+  if (
+    parsed.workspaceId !== claimed.workspaceId
+    || parsed.externalUserId !== claimed.externalUserId
+    || parsed.eventId !== claimed.eventId
+    || parsed.venueExternalId !== claimed.venueExternalId
+  ) {
+    throw new GatewayError(
+      403,
+      'GATEWAY_ATTESTATION_MISMATCH',
+      'Caller-supplied gateway verify fields do not match signed platform rawBody',
+    );
+  }
+  if (parsed.venueKind !== null && parsed.venueKind !== claimed.venueKind) {
+    throw new GatewayError(403, 'GATEWAY_ATTESTATION_MISMATCH', 'Caller-supplied venueKind does not match signed platform rawBody');
+  }
+  if (parsed.parentVenueExternalId !== null && parsed.parentVenueExternalId !== claimed.parentVenueExternalId) {
+    throw new GatewayError(403, 'GATEWAY_ATTESTATION_MISMATCH', 'Caller-supplied parentVenueExternalId does not match signed platform rawBody');
+  }
+  const expectedAppId = cleanStr(input.verifyConfig.applicationId) ?? cleanStr(input.verifyConfig.appId);
+  if (expectedAppId && parsed.installationAppId !== expectedAppId) {
+    throw new GatewayError(403, 'GATEWAY_ATTESTATION_MISMATCH', 'Signed platform application id does not match bound installation');
+  }
+}
+
+export function runGatewaySignatureCanary(): { ok: true } | { ok: false; error: string } {
+  try {
+    // Ed25519 canary (discord_ed25519)
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const msg = Buffer.from('canary:1:payload', 'utf8');
+    const sig = crypto.sign(null, msg, privateKey);
+    if (!crypto.verify(null, msg, publicKey, sig)) {
+      return { ok: false, error: 'ed25519 positive verification failed' };
+    }
+    if (crypto.verify(null, Buffer.from('canary:1:tampered', 'utf8'), publicKey, sig)) {
+      return { ok: false, error: 'ed25519 negative tamper check accepted invalid signature' };
+    }
+
+    // HMAC-SHA256 canary (slack_hmac_sha256)
+    const key = 'canary-hmac-key';
+    const expected = crypto.createHmac('sha256', key).update('v0:1:payload', 'utf8').digest('hex');
+    const tampered = crypto.createHmac('sha256', key).update('v0:1:tampered', 'utf8').digest('hex');
+    if (!equalHex(expected, expected) || equalHex(expected, tampered)) {
+      return { ok: false, error: 'hmac-sha256 verification check failed' };
+    }
+    return { ok: true };
+  } catch (err) {
+    const { code } = identifyCaughtFailure(err);
+    return { ok: false, error: `canary verification failed (${code})` };
+  }
+}
+
+export function assertGatewaySignatureCanary(): void {
+  const result = runGatewaySignatureCanary();
+  if (!result.ok) {
+    throw new GatewayError(503, 'GATEWAY_SIGNATURE_CANARY_FAILED', `Gateway signature canary failed: ${result.error}`);
   }
 }

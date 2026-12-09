@@ -12,6 +12,7 @@ import {
   type BuildIdentity,
 } from '../utils/releaseInfo';
 import { renderMarkdownSafe } from '../utils/renderMarkdown';
+import { MarkdownHtml } from '../components/markdown/MarkdownHtml';
 import './AboutPage.css';
 
 interface AboutFacts {
@@ -223,10 +224,7 @@ export function AboutPage() {
                 </ul>
               )}
               {deployment.teamMarkdown && (
-                <div
-                  className="about-page__markdown"
-                  dangerouslySetInnerHTML={{ __html: renderMarkdownSafe(deployment.teamMarkdown) }}
-                />
+                <MarkdownHtml className="about-page__markdown" html={renderMarkdownSafe(deployment.teamMarkdown)} />
               )}
             </section>
           )}

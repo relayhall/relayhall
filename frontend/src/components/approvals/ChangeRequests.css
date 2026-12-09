@@ -46,11 +46,6 @@
   font-size: var(--text-sm);
 }
 
-.change-request-table-wrap {
-  max-width: 100%;
-  overflow-x: auto;
-}
-
 .change-request-table {
   width: 100%;
   border-collapse: collapse;
@@ -58,9 +53,12 @@
 }
 
 .change-request-table caption {
-  padding-block-end: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
   color: var(--text-secondary);
   font-size: var(--text-xs);
+  font-weight: var(--font-semibold);
   text-align: start;
 }
 
@@ -75,6 +73,20 @@
 
 .change-request-table thead th {
   color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.change-request-table tbody th[scope='row'] {
+  width: 8rem;
+  color: var(--text-secondary);
+  font-weight: var(--font-medium);
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .change-request-table {
+    min-width: 560px;
+  }
 }
 
 .change-request-narrow {
@@ -194,4 +206,146 @@
   .change-request-facts {
     grid-template-columns: 1fr;
   }
+}
+
+/* Bulk v1.3 review & inspection UI (E1083). */
+.bulk-change-card {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  min-width: 0;
+}
+
+.bulk-change-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.bulk-change-card-head h4,
+.bulk-change-histogram h5,
+.bulk-change-samples-head h5 {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.bulk-change-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.bulk-change-badge {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-full);
+  font-size: var(--text-xs);
+  border: 1px solid var(--border-default);
+}
+
+.bulk-change-badge--warn {
+  background: var(--status-warning-soft);
+  color: var(--text-warning);
+  border-color: var(--status-warning);
+}
+
+.bulk-change-selector {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.bulk-change-histogram ul {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-xs);
+}
+
+.bulk-change-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--status-danger);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--text-error);
+  font-size: var(--text-xs);
+}
+
+.bulk-change-banner {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--status-warning);
+  border-radius: var(--radius-sm);
+  background: var(--status-warning-soft);
+  color: var(--text-warning);
+  font-size: var(--text-xs);
+}
+
+.bulk-change-run {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.bulk-change-run-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--text-xs);
+}
+
+.bulk-change-progress {
+  height: var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--bg-surface);
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+}
+
+.bulk-change-progress-fill {
+  height: 100%;
+  background: var(--accent-color);
+  transition: width var(--transition-base) var(--ease-out);
+}
+
+.bulk-change-samples {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.bulk-change-samples-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.bulk-change-preview {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  font-size: var(--text-xs);
+}
+
+.bulk-items-modal {
+  width: min(760px, 100%);
+}
+
+.bulk-items-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
 }

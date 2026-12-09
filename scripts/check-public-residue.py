@@ -234,9 +234,22 @@ def tracked_files(root: Path) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument(
+        "--require-deployment-patterns",
+        action="store_true",
+        help="Fail closed (exit 2) unless a deployment pattern set is configured.",
+    )
     args = parser.parse_args()
     root = args.root.resolve()
     deployment_patterns, source = load_deployment_patterns(root)
+    if args.require_deployment_patterns and not deployment_patterns:
+        print(
+            "Public residue contract failed: --require-deployment-patterns requires "
+            "RELAYHALL_RESIDUE_PATTERNS, RELAYHALL_RESIDUE_PATTERNS_FILE, "
+            f"or {LOCAL_PATTERNS_NAME}",
+            file=sys.stderr,
+        )
+        return 2
     failures: list[str] = []
     checked = 0
     for rel in tracked_files(root):

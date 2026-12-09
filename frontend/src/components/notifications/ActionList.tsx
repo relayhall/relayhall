@@ -35,7 +35,7 @@ export const ActionRow: React.FC<{
         <span className="action-list-item-meta">
           {item.seen ? <span className="action-list-item-seen">Seen</span> : null}
           {item.project?.name ? <span className="action-list-item-project">{item.project.name}</span> : null}
-          <time dateTime={item.since} title={formatDateTime(item.since, item.since)}>{waitedFor(item.since)}</time>
+          <time dateTime={item.since} title={formatDateTime(item.since, item.since)}>{waitedFor(item.since)}<span className="sr-only">, {formatDateTime(item.since, item.since)}</span></time>
         </span>
       </div>
       {onMarkSeen && !item.seen && (

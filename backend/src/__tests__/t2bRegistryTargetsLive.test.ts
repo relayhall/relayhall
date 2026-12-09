@@ -91,6 +91,16 @@ const FILE_198 = path.join(MIGRATIONS, '198_connector_object_cap_target.sql');
 const FILE_200 = path.join(MIGRATIONS, '200_gateway_change_targets.sql');
 // CodeMap v2 RM-1b (E961(b)): 202 restates 200's vocabulary plus knowledge.repository_rebuild; it is now the newest.
 const FILE_202 = path.join(MIGRATIONS, '202_codemap_cq2_cq3_contract.sql');
+// F9 Tool Registry Slice 1 (E1053): 207 restates 202's 78 targets plus 4 tool.* targets.
+const FILE_207 = path.join(MIGRATIONS, '207_tool_registry.sql');
+const FILE_215 = path.join(MIGRATIONS, '215_f8_messaging_gateway_completion.sql');
+const FILE_216 = path.join(MIGRATIONS, '216_rc_approvals_target_type_union.sql');
+const FILE_219 = path.join(MIGRATIONS, '219_connector_selectability.sql');
+const FILE_228 = path.join(MIGRATIONS, '228_execution_setting_change_requests.sql');
+// F7-QUOTA S2 (card 5908f92c) - reserved slot 232 (230-231 held in RESERVED): principal.quota appended.
+const FILE_232 = path.join(MIGRATIONS, '232_principal_quota_overrides.sql');
+// Runner identity S1 (card 7ad3f3f0) - reserved slot 234 (233 held in RESERVED): connector.invoker_disclosure appended.
+const FILE_234 = path.join(MIGRATIONS, '234_invoker_provenance_and_disclosure.sql');
 const REASON = 'F2-MAIN T2b drill d22: filing registry human act for review and decision.';
 const SYSTEM_ACTOR = { handle: 't2b-suite', authMethod: 'system' as const };
 
@@ -300,7 +310,14 @@ describe('(M-static) migration 183 static vocabulary', () => {
     expect([...T2B_REGISTRY_TARGET_TYPES]).toEqual(t2b);
     expect(vocabularyOf(FILE_183)).toEqual([...vocabularyOf(FILE_182), ...t2b]);
     expect(vocabularyOf(FILE_198)).toEqual([...vocabularyOf(FILE_190), 'connector.object_cap']);
-    expect(vocabularyOf(FILE_202)).toEqual([...CHANGE_TARGET_TYPES]);
+    expect(vocabularyOf(FILE_234)).toEqual([...CHANGE_TARGET_TYPES]);
+    expect(vocabularyOf(FILE_228)).toEqual([...vocabularyOf(FILE_219), 'task.execution_settings']);
+    expect(vocabularyOf(FILE_232)).toEqual([...vocabularyOf(FILE_228), 'principal.quota']);
+    expect(vocabularyOf(FILE_234)).toEqual([...vocabularyOf(FILE_232), 'connector.invoker_disclosure']);
+    expect(vocabularyOf(FILE_216)).toEqual([...vocabularyOf(FILE_207), 'gateway.broker_audience', 'gateway.watchdog_override']);
+    expect(vocabularyOf(FILE_219)).toEqual([...vocabularyOf(FILE_216), 'task.connector_selection', 'service.selectability_share']);
+    expect(vocabularyOf(FILE_207)).toEqual([...vocabularyOf(FILE_202), 'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set']);
+    expect(vocabularyOf(FILE_215)).toEqual([...vocabularyOf(FILE_202), 'gateway.broker_audience', 'gateway.watchdog_override']);
     expect(vocabularyOf(FILE_202)).toEqual([...vocabularyOf(FILE_200), 'knowledge.repository_rebuild']);
     expect(vocabularyOf(FILE_200)).toEqual([...vocabularyOf(FILE_198), 'gateway.installation_bind', 'gateway.venue_override', 'gateway.venue_bind', 'identity.platform_link_revoke']);
     expect(vocabularyOf(FILE_190)).toEqual([...vocabularyOf(FILE_189), 'knowledge.document_erase']);
@@ -332,7 +349,15 @@ describeLive('(M) migration 183 (183_main_t2b_registry_targets.sql)', () => {
     const live = [...def.matchAll(/'([a-z_.]+)'::text/g)].map((m) => m[1]);
     expect(live).toEqual([...CHANGE_TARGET_TYPES]);
     expect(vocabularyOf(FILE_198)).toEqual([...vocabularyOf(FILE_190), 'connector.object_cap']);
-    expect(live).toEqual(vocabularyOf(FILE_202));
+    expect(live).toEqual(vocabularyOf(FILE_234));
+    expect(vocabularyOf(FILE_228)).toEqual([...vocabularyOf(FILE_219), 'task.execution_settings']);
+    expect(vocabularyOf(FILE_232)).toEqual([...vocabularyOf(FILE_228), 'principal.quota']);
+    expect(vocabularyOf(FILE_234)).toEqual([...vocabularyOf(FILE_232), 'connector.invoker_disclosure']);
+    expect(vocabularyOf(FILE_219)).toEqual([...vocabularyOf(FILE_216), 'task.connector_selection', 'service.selectability_share']);
+    expect(vocabularyOf(FILE_216)).toEqual([...vocabularyOf(FILE_207), 'gateway.broker_audience', 'gateway.watchdog_override']);
+    expect(vocabularyOf(FILE_219)).toEqual([...vocabularyOf(FILE_216), 'task.connector_selection', 'service.selectability_share']);
+    expect(vocabularyOf(FILE_207)).toEqual([...vocabularyOf(FILE_202), 'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set']);
+    expect(vocabularyOf(FILE_215)).toEqual([...vocabularyOf(FILE_202), 'gateway.broker_audience', 'gateway.watchdog_override']);
     expect(vocabularyOf(FILE_202)).toEqual([...vocabularyOf(FILE_200), 'knowledge.repository_rebuild']);
     expect(vocabularyOf(FILE_200)).toEqual([...vocabularyOf(FILE_198), 'gateway.installation_bind', 'gateway.venue_override', 'gateway.venue_bind', 'identity.platform_link_revoke']);
   });

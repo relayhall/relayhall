@@ -23,7 +23,7 @@ import { auditService, type AuditActor } from './AuditService';
 // rather than a second ledger row.
 import type { PoolClient } from 'pg';
 import { pool } from '../db/connection';
-import { feedActorFields, feedEventService, resolveFeedActorHandle } from './FeedEventService';
+import { feedActorFields, feedEventService, resolveFeedActorHandle, type FeedEventInput } from './FeedEventService';
 import { ConflictFault, InvalidRequestFault, NotFoundFault } from '../utils/httpErrors';
 
 /** The Task lifecycle's terminal, reversible deactivation. An archived row is
@@ -63,7 +63,7 @@ export class TaskAccessService {
    * decision applying an approved task.access; its owner commits or rolls
    * back. Absent, this method opens and commits its own.
    */
-  async setRestrictedAccess(id: string, input: SetTaskAccessInput, outer?: PoolClient): Promise<TaskAccessPolicy> {
+  async setRestrictedAccess(id: string, input: SetTaskAccessInput, outer?: PoolClient, deferFeedEvents?: FeedEventInput[]): Promise<TaskAccessPolicy> {
     if (!UUID_PATTERN.test(String(id))) {
       throw new NotFoundFault('Task not found', 'TASK_NOT_FOUND');
     }
@@ -125,7 +125,7 @@ export class TaskAccessService {
       // No route reads that ledger today; a change request's apply of
       // task.access writes its own audit row beside it (change-request design
       // section 3, slice T2 S5).
-      await feedEventService.emit(client, {
+      const aclEvent: FeedEventInput = {
         name: 'task.acl_changed',
         objectType: 'task',
         objectId: id,
@@ -133,7 +133,9 @@ export class TaskAccessService {
         ...feedActorFields({ principalId: actorPrincipalId, handle: actorHandle }),
         projectId: (found.rows[0].project_id as string | null) ?? null,
         payload: {},
-      });
+      };
+      if (deferFeedEvents) deferFeedEvents.push(aclEvent);
+      else await feedEventService.emit(client, aclEvent);
       if (!outer) {
         await auditService.record(
           {

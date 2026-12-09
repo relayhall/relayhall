@@ -1,5 +1,5 @@
 import React from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { Button } from '../Button';
 import type { Task } from '../../types/task';
 
@@ -28,19 +28,20 @@ interface ProjectTaskListProps {
 /**
  * The Task rows of a Project's Work view, shared with each Phase's page
  * (E797): the same rows, links and fields, over whatever list the host read.
- * A row opens the routed Task page; the title link is the keyboard path.
+ * The title is the row's one real link to the routed Task page (E1191
+ * S-LINKS): its stretched hit area covers the row, so a plain click opens it
+ * in place and middle-click, "Open link in new tab" and "Copy link" work
+ * anywhere on the row.
  */
 export const ProjectTaskList: React.FC<ProjectTaskListProps> = ({ tasks, onGenerateBrief, briefLoading = null }) => {
-  const navigate = useNavigate();
   return (
     <div className="tasks-list">
       {tasks.map(task => (
-        <div key={task.id} className="task-item task-item-clickable" onClick={() => navigate(`/tasks/${task.id}`)}>
+        <div key={task.id} className="task-item task-item-clickable">
           <div className="task-item-header">
             <div className="task-status-dot" style={{ backgroundColor: taskStatusColor(task.status) }} />
             <h4 className="task-item-title">
-              {/* The keyboard path to the routed Task page; the row click is the pointer one. */}
-              <Link to={`/tasks/${task.id}`} className="task-item-title-link" onClick={(e) => e.stopPropagation()}>{task.title}</Link>
+              <Link to={`/tasks/${task.id}`} className="task-item-title-link">{task.title}</Link>
             </h4>
             {onGenerateBrief && (
               <Button
@@ -48,7 +49,7 @@ export const ProjectTaskList: React.FC<ProjectTaskListProps> = ({ tasks, onGener
                 size="compact"
                 className="btn-generate-brief"
                 title="Generate agent brief"
-                onClick={(e) => { e.stopPropagation(); onGenerateBrief(task); }}
+                onClick={() => onGenerateBrief(task)}
                 disabled={briefLoading === task.id}
               >
                 {briefLoading === task.id ? 'Generating...' : 'Brief'}

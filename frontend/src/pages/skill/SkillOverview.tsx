@@ -1,7 +1,11 @@
-import { Link } from 'react-router-dom';
+﻿import { Link } from 'react-router-dom';
 import type { Skill } from '../../types/skill';
 import { skillOwnerLabel } from '../../components/skills/skillOwner';
 import { skillPath, skillVersionPath } from '../../utils/skillRoutes';
+import { useMyPrincipal } from '../../hooks/usePrincipals';
+import { mayWriteSkills } from '../../components/skills/skillPermissions';
+import { SkillLinkedToolsPanel } from '../../components/skills/SkillLinkedToolsPanel';
+import { SkillFilesPanel } from '../../components/skills/SkillFilesPanel';
 import { SkillContentPanel } from './SkillContentPanel';
 import { useSkillContent } from './skillReads';
 
@@ -12,6 +16,7 @@ import { useSkillContent } from './skillReads';
  */
 export function SkillOverview({ skill, refreshKey }: { skill: Skill; refreshKey: number }) {
   const published = skill.published_version;
+  const { scopes } = useMyPrincipal();
   const { answer, retry } = useSkillContent(skill, published ? published.version : null, refreshKey);
   const newer = skill.current_version && (!published || skill.current_version.version > published.version)
     ? skill.current_version : null;
@@ -44,6 +49,18 @@ export function SkillOverview({ skill, refreshKey }: { skill: Skill; refreshKey:
         <div className="skill-page-meta-item"><dt className="skill-page-meta-label">Audience</dt><dd className="skill-page-meta-value">{skill.is_global ? 'Global' : 'Shared readers only'}</dd></div>
         {published && <div className="skill-page-meta-item"><dt className="skill-page-meta-label">Published Version</dt><dd className="skill-page-meta-value"><Link to={skillVersionPath(skill.id, published.version)}>v{published.version}</Link></dd></div>}
       </dl>
+      <SkillLinkedToolsPanel
+        skillId={skill.id}
+        skillName={skill.name}
+        canWrite={mayWriteSkills(scopes)}
+        refreshKey={refreshKey}
+      />
+      {published && (
+        <SkillFilesPanel
+          skillId={skill.id}
+          version={answer.kind === 'ready' ? answer.version : published}
+        />
+      )}
       {published && <SkillContentPanel answer={answer} onRetry={() => { void retry(); }} />}
     </div>
   );

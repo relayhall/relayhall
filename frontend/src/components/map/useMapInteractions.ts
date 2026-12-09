@@ -154,8 +154,13 @@ export function useMapInteractions(
       }
       if (event.button !== 0) return;
       const target = event.target as HTMLElement | null;
-      // Text entry keeps its own pointer semantics entirely.
-      if (target?.closest('input, textarea, select')) return;
+      // Text entry and explicit no-pan handles keep their own pointer semantics entirely.
+      if (target?.closest('input, textarea, select, [data-no-map-pan]')) return;
+      // Prevent browser text selection on mouse canvas drags without breaking
+      // active HTML5 draggable handles or editable inputs.
+      if ((event.pointerType === 'mouse' || !event.pointerType) && !target?.closest('[draggable="true"]')) {
+        event.preventDefault();
+      }
       // A tile's opener stretches over the whole tile, so refusing to pan from
       // any interactive target meant the map could not be dragged from the one
       // surface that covers most of it. Every pointer arms a pan, and only
@@ -193,6 +198,7 @@ export function useMapInteractions(
         if (Math.abs(event.clientX - startX) < PAN_THRESHOLD_PX &&
             Math.abs(event.clientY - startY) < PAN_THRESHOLD_PX) return;
         panning = true;
+        window.getSelection()?.removeAllRanges();
         setIsPanning(true);
         canvas.setPointerCapture?.(event.pointerId);
       }

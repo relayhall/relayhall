@@ -1,0 +1,40 @@
+/* ModelChip (ModelChip.tsx, card 3e6f46b8): a model as a bubble. Tokens only. */
+
+/* Positioned: the visually hidden ", effort" stays inside the chip (and so
+   inside the table's scrolling frame). */
+.model-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-inline-size: 0;
+  max-inline-size: 22ch;
+  padding: var(--space-0) var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-full);
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  white-space: nowrap;
+}
+
+.model-chip-name {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The effort segment, after a rule: "opus │ high". */
+.model-chip-effort {
+  flex: none;
+  margin-inline-start: var(--space-1);
+  padding-inline-start: var(--space-1);
+  border-inline-start: 1px solid var(--border-default);
+  color: var(--text-tertiary);
+}
+
+.model-chip-marker {
+  color: var(--text-tertiary);
+  font-style: italic;
+}

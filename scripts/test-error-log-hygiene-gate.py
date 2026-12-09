@@ -48,6 +48,8 @@ LEAKY_SHAPES = {
     "promise-typed-binding": ".catch((failure: unknown) => logger.error('failed', failure))",
     "promise-function-expression": ".catch(function (failure) { logger.error('failed', failure); })",
     "promise-async-named-function": ".catch(async function rejected(failure) { logger.error('failed', failure); })",
+    "event-error-arrow": "req.on('error', (upstreamProblem) => console.error('proxy:', upstreamProblem.message));",
+    "event-error-function": "stream.once('error', function onErr(upstreamProblem) { logger.warn(upstreamProblem); });",
 }
 
 SAFE_SHAPES = {
@@ -56,6 +58,7 @@ SAFE_SHAPES = {
     "unrelated-member": "catch (error) { console.error(result.error); }",
     "logger-bounded-category": "catch (failure) { const category = failure instanceof Error ? 'Error' : 'NonError'; logger.error('failed', category); }",
     "async-logger-bounded-category": ".catch(async (failure) => { const category = failure instanceof Error ? 'Error' : 'NonError'; logger.error('failed', category); })",
+    "event-error-bounded-category": "req.on('error', (upstreamProblem) => { const category = upstreamProblem instanceof Error ? 'Error' : 'NonError'; logger.error('failed', category); });",
 }
 
 

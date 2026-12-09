@@ -75,6 +75,7 @@ ACTIONS = 'backend/src/services/NotificationActionsService.ts'
 ELEMENTS = 'backend/src/services/TaskElementService.ts'
 TASKS = 'backend/src/services/TaskManagerDB.ts'
 PHASE_ROUTES = 'backend/src/routes/phases.ts'
+AUTHZ = 'backend/src/services/AuthorizationService.ts'
 
 # Tests, by title.
 LEAK = ("A's Timeline holds none of B's Task, Report (promoted, outpost, deleted), Phase, Project, Skill draft or "
@@ -111,6 +112,7 @@ CAPPED_SKILLS = ('capped mode: a type filter of skill versions only pages that a
 CENSUS = 'records the acting principal: {}'
 FILTER_PAGING = 'filters combine with paging: a project filter paged three at a time equals the unpaged filtered set'
 PAYLOAD = 'a task.updated payload carries field names, sorted, and never a value'
+ROLE_PAYLOAD = 'a role change records the role field names, sorted, and never a Shepherd or Verifier value'
 APPEND = 'a public authored non-restricted append yields exactly one feed row naming the entry type'
 RESTRICTED = 'an append referencing an assigned-only entry yields none'
 SEEN = "POST moves only the caller's own mark, clamped to the head and never backwards; a GET writes nothing"
@@ -165,6 +167,20 @@ CONTROLS = [
      {OUTPOST, PARITY}),
     ('a soft-deleted Report is listed',
      [(VISIBILITY, '  return `(${report}.deleted_at IS NULL', '  return `(TRUE')],
+     # 3aa6633f (E1247, card e48fff86): the shared authorization predicate now
+     # conceals a tombstoned Report from everyone but its owner and
+     # administrators, so this conjunct alone no longer reaches A (LEAK,
+     # OUTPOST, ANCHOR and Q_LEAK stay green under that second layer). It is
+     # still the only rule that hides the Report from its own author: B's own
+     # Timeline lists it, and the list-scope builder disagrees with
+     # filterVisibleReports for B.
+     {B_OWN, PARITY}),
+    ('a soft-deleted Report is listed to everyone (both tombstone layers withdrawn)',
+     # The original oracle of the control above, kept: with the 3aa6633f
+     # authorization gate neutralised as well (`IS NULL OR TRUE` keeps its SQL
+     # and bound parameters), A reads B's tombstoned Report everywhere.
+     [(VISIBILITY, '  return `(${report}.deleted_at IS NULL', '  return `(TRUE'),
+      (AUTHZ, '      return `(${tombstone} IS NULL${ownerParts.length', '      return `(${tombstone} IS NULL OR TRUE${ownerParts.length')],
      {LEAK, B_OWN, OUTPOST, ANCHOR, PARITY, Q_LEAK}),
     ("the skill arm drops the catalogue rule (an unpublished Skill's drafts)",
      [(TIMELINE, 'AND (s.current_published_version_id IS NOT NULL OR ${draftVisibilitySql(viewer.skillViewer, account, false)})))`);',
@@ -189,11 +205,12 @@ CONTROLS = [
      [(TIMELINE, ' AND (${APPROVAL_ACTOR_HANDLE}) IS NOT NULL`);', '`);')],
      {WITHHELD}),
     ('a pending item the session cannot decide is listed as a Decision',
-     [(ACTIONS, " && item.status === 'pending' && item.decidable !== false)", " && item.status === 'pending')")],
+     [(ACTIONS, "? hubItems.filter((item) => !NOT_DECISIONS.has(String(item.kind)) && item.status === 'pending' && item.decidable !== false)",
+       "? hubItems.filter((item) => !NOT_DECISIONS.has(String(item.kind)) && item.status === 'pending')")],
      {UNDECIDABLE}),
     ('skill reviews are counted as Decisions too',
-     [(ACTIONS, '!NOT_DECISIONS.has(String(item.kind)) && ',
-       "(!NOT_DECISIONS.has(String(item.kind)) || String(item.kind) === 'skill-publish') && ")],
+     [(ACTIONS, '? hubItems.filter((item) => !NOT_DECISIONS.has(String(item.kind)) && ',
+       "? hubItems.filter((item) => (!NOT_DECISIONS.has(String(item.kind)) || String(item.kind) === 'skill-publish') && ")],
      {SKILL_REVIEW}),
     ('the unusable-Verifier arm is gone',
      [(ACTIONS, "(vt.status = 'review' AND ${verifierUnusableSql('vt', usableParam)}",
@@ -244,8 +261,15 @@ CONTROLS = [
      [(ELEMENTS, '    return restricted.rows.length === 0;', '    return restricted.rows.length >= 0;')],
      {RESTRICTED}),
     ('a task.updated payload carries values',
-     [(TASKS, '          fields: appliedFieldNames(updates),\n', '          fields: appliedFieldNames(updates),\n          values: updates,\n')],
+     # 7f5ec9c8 (CC-5) folded the update's names into a set with `notes` and
+     # `personality`; the edit's own values ride beside those names again.
+     [(TASKS, '          fields: [...new Set([\n            ...appliedFieldNames(updates),\n',
+       '          values: updates,\n          fields: [...new Set([\n            ...appliedFieldNames(updates),\n')],
      {PAYLOAD}),
+    ('a role change payload carries values',
+     [(TASKS, 'payload: { fields: appliedFieldNames(assignments) },',
+       'payload: { fields: appliedFieldNames(assignments), values: assignments },')],
+     {ROLE_PAYLOAD}),
     ('a Phase created through the route records no acting principal (the round 1 blocker)',
      [(PHASE_ROUTES, 'projectId: res.locals.authorizedProjectId }, phaseActor(req));',
        'projectId: res.locals.authorizedProjectId }, {});')],
@@ -375,6 +399,11 @@ def fresh_database():
     database_statements([f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)', f'CREATE DATABASE "{name}" TEMPLATE "{template}"'])
 
 
+def strip_ansi(text):
+    """Remove ANSI terminal color escapes from captured tool output."""
+    return re.sub(r'\x1b\[[0-9;]*m', '', text)
+
+
 def run_suite(copy, out, label):
     report = out / f'{label}.json'
     command = ['node', 'node_modules/jest/bin/jest.js', '--runInBand', '--testPathIgnorePatterns=/node_modules/',
@@ -384,7 +413,28 @@ def run_suite(copy, out, label):
     result = json.loads(report.read_text()) if report.exists() else {}
     tests = [a for f in result.get('testResults', []) for a in f.get('assertionResults', [])]
     suite_messages = ' '.join(str(f.get('message', '')) for f in result.get('testResults', []))
-    return code, tests, re.sub(r'\x1b\[[0-9;]*m', '', suite_messages)
+    return code, tests, strip_ansi(suite_messages)
+
+
+def report_suite_failure(out, label, code, tests, suite_messages):
+    """Print failing test details and the tail of `<label>.log` before aborting."""
+    failed = [t for t in tests if t.get('status') != 'passed']
+    print(f'{label} failed (exit={code}, total={len(tests)}, failed={len(failed)})', flush=True)
+    for t in failed[:10]:
+        msg = strip_ansi('\n'.join(t.get('failureMessages', []))).strip()
+        print(f"  FAIL {t.get('title', '<unknown>')}", flush=True)
+        for line in msg.splitlines()[:12]:
+            print(f'    {line}', flush=True)
+    if not failed and suite_messages:
+        for line in suite_messages.strip().splitlines()[-30:]:
+            print(f'  SUITE {line}', flush=True)
+    log_path = out / f'{label}.log'
+    if log_path.exists():
+        tail = strip_ansi(log_path.read_text(errors='replace')).splitlines()[-60:]
+        if tail:
+            print(f'--- {label}.log tail ({len(tail)} lines) ---', flush=True)
+            for line in tail:
+                print(line, flush=True)
 
 
 def main():
@@ -433,9 +483,10 @@ def main():
         (copy / 'backend/node_modules').symlink_to((ROOT / 'backend/node_modules').resolve(), target_is_directory=True)
 
         fresh_database()
-        code, tests, _ = run_suite(copy, out, 'baseline')
+        code, tests, suite_messages = run_suite(copy, out, 'baseline')
         titles = [t['title'] for t in tests]
         if code != 0 or not tests or any(t['status'] != 'passed' for t in tests):
+            report_suite_failure(out, 'baseline', code, tests, suite_messages)
             raise SystemExit('baseline is not green')
         if len(set(titles)) != len(titles):
             raise SystemExit('two tests share a title, so a declared title would not name one test')

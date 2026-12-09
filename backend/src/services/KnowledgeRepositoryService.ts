@@ -95,6 +95,8 @@ export const KNOWLEDGE_REPOSITORY_AUDIT = {
   // CodeMap v2 RM-1b (section 4.3): Rebuild now, and the org connector's repository listing.
   rebuild: 'knowledge.repository.rebuild',
   credentialDiscover: 'knowledge.forge.credential.discover',
+  // RM-4 (Q4=A): the signed repository erasure order, recorded as note and document erase record theirs.
+  eraseOrder: 'knowledge.repository.erasure.order',
 } as const;
 export const KNOWLEDGE_REPOSITORY_RESOURCE_TYPE = 'knowledge_repository';
 export const KNOWLEDGE_FORGE_HOST_RESOURCE_TYPE = 'knowledge_forge_host';
@@ -622,14 +624,30 @@ export async function holdsTargetAuthority(q: Queryable, actor: RepositoryActor,
 
 /**
  * The records whose map an Account can read, as SQL over alias `r` (design
- * section 4.1 / N6): a member of an attached Group, or a read grantee (an
- * Account row, or a Group row it is a member of) of an attached Project's
- * compartment on the record's own Service. Parameter `$n` is the Account.
+ * section 4.1 / N6): a member of an active relevant attached Group, or a read
+ * grantee (an Account row, or a Group row it is a member of) of an attached
+ * Project's compartment on the record's own Service, ONLY while the attachment
+ * stays inside the record's credential audience ceiling (dormant attachments
+ * confer no map read, matching KnowledgeRepositoryExport). Parameter `$n` is
+ * the Account.
  */
 export function readableMapCondition(accountParam: string): string {
-  return `EXISTS (SELECT 1 FROM knowledge_repository_attachments ra WHERE ra.repository_id = r.id AND (
-      (ra.target_type = 'group' AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = ra.target_id AND gm.account_principal_id = ${accountParam}::uuid))
-      OR (ra.target_type = 'project' AND (${projectReadersCondition(accountParam, 'ra.target_id', 'r.service_id')}))))`;
+  const ceilingActive = `(r.credential_ref IS NULL OR EXISTS (
+    SELECT 1 FROM knowledge_forge_credentials fc
+     WHERE fc.name = r.credential_ref
+       AND ((ra.target_type = 'group' AND ra.target_id = ANY(fc.audience_ceiling_groups))
+         OR (ra.target_type = 'project' AND ra.target_id = ANY(fc.audience_ceiling_projects)))))`;
+  const groupRelevantAndActive = `EXISTS (
+    SELECT 1 FROM services sv
+     WHERE sv.id = r.service_id
+       AND lower(ra.target_id::text) IN (SELECT lower(g) FROM unnest(COALESCE(sv.knowledge_relevant_groups, '{}'::text[])) g))
+    AND EXISTS (SELECT 1 FROM groups g JOIN principals gp ON gp.id = g.id WHERE g.id = ra.target_id AND gp.status = 'active')`;
+  return `EXISTS (SELECT 1 FROM knowledge_repository_attachments ra WHERE ra.repository_id = r.id
+      AND ${ceilingActive}
+      AND (
+        (ra.target_type = 'group' AND ${groupRelevantAndActive}
+          AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = ra.target_id AND gm.account_principal_id = ${accountParam}::uuid))
+        OR (ra.target_type = 'project' AND (${projectReadersCondition(accountParam, 'ra.target_id', 'r.service_id')}))))`;
 }
 
 /**
@@ -700,6 +718,15 @@ export class KnowledgeRepositoryService {
    * over, and the registered records whose map it reads.
    */
   async list(actor: RepositoryActor, filter: { serviceId?: string | null } = {}): Promise<Record<string, unknown>[]> {
+    const page = await this.listPaged(actor, { serviceId: filter.serviceId, limit: KNOWLEDGE_REPOSITORY_HARD_LIMIT * 4, offset: 0 });
+    return page.repositories;
+  }
+
+  /** Paginated repository list (mirrors `list` visibility & projection with explicit `total`/`hasMore`/`nextOffset`). */
+  async listPaged(
+    actor: RepositoryActor,
+    filter: { serviceId?: string | null; limit: number; offset: number },
+  ): Promise<{ repositories: Record<string, unknown>[]; total: number; hasMore: boolean; nextOffset: number | null }> {
     const params: unknown[] = [];
     const where: string[] = [];
     if (filter.serviceId) { params.push(filter.serviceId); where.push(`r.service_id = $${params.length}::uuid`); }
@@ -708,17 +735,31 @@ export class KnowledgeRepositoryService {
     if (!isRepositoryAdministrator(actor)) {
       where.push(`(${recordAuthorityCondition(account)} OR (r.state <> 'unregistered' AND ${readableMapCondition(account)}))`);
     }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const limitParam = `$${params.length + 1}`;
+    const offsetParam = `$${params.length + 2}`;
     const rows = (await pool.query(
-      `SELECT r.*, ${recordAuthorityCondition(account)} AS record_authority
-         FROM knowledge_repositories r ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-        ORDER BY r.created_at DESC, r.id LIMIT ${KNOWLEDGE_REPOSITORY_HARD_LIMIT * 4}`, params)).rows as Array<RepositoryRow & { record_authority: boolean }>;
+      `SELECT r.*, ${recordAuthorityCondition(account)} AS record_authority, COUNT(*) OVER()::int AS total_count
+         FROM knowledge_repositories r ${whereSql}
+        ORDER BY r.created_at DESC, r.id LIMIT ${limitParam} OFFSET ${offsetParam}`,
+      [...params, filter.limit, filter.offset],
+    )).rows as Array<RepositoryRow & { record_authority: boolean; total_count: number }>;
+    const total = rows.length > 0
+      ? Number(rows[0].total_count)
+      : Number((await pool.query(`SELECT count(*)::int AS total FROM knowledge_repositories r ${whereSql}`, params)).rows[0]?.total ?? 0);
     const ids = rows.map((row) => String(row.id));
     const attachments = await this.attachmentsOf(pool, ids);
     const syncs = await this.syncStatesOf(pool, ids);
     const administrator = isRepositoryAdministrator(actor);
-    return rows.map(({ record_authority: recordAuthority, ...row }) => repositoryView(row as RepositoryRow, attachments.get(String(row.id)) ?? [], {
-      full: administrator || recordAuthority || holdsRecordAuthority(actor, row as RepositoryRow), administrator, sync: syncs.get(String(row.id)),
-    }));
+    const repositories = rows.map(({ record_authority: recordAuthority, total_count: _total, ...row }) =>
+      repositoryView(row as RepositoryRow, attachments.get(String(row.id)) ?? [], {
+        full: administrator || recordAuthority || holdsRecordAuthority(actor, row as RepositoryRow),
+        administrator,
+        sync: syncs.get(String(row.id)),
+      }),
+    );
+    const nextOffset = filter.offset + repositories.length < total ? filter.offset + repositories.length : null;
+    return { repositories, total, hasMore: nextOffset !== null, nextOffset };
   }
 
   /** One record this actor may read, else REPOSITORY_NOT_FOUND (an unknown id answers the same). */
@@ -780,7 +821,7 @@ export class KnowledgeRepositoryService {
 
   async forgeCredentials(q: Queryable): Promise<Array<ForgeCredentialRow & { host: string }>> {
     return (await q.query(
-      `SELECT c.*, h.host FROM knowledge_forge_credentials c JOIN knowledge_forge_hosts h ON h.id = c.host_id ORDER BY c.name`)).rows
+      `SELECT c.*, h.host FROM knowledge_forge_credentials c JOIN knowledge_forge_hosts h ON h.id = c.host_id ORDER BY c.name, c.id LIMIT 1000`)).rows
       .map((row: any) => normaliseCredential(row));
   }
 
@@ -1413,6 +1454,11 @@ export class KnowledgeRepositoryService {
       const rebuild = await this.writeRebuild(client, record, {
         actor: actor.audit, approvalId: null, evidence: { stepUp: { tokenId: stepUp.tokenId, method: stepUp.method } },
       });
+      return { rebuild, _serviceId: record.service_id };
+    }).then(({ rebuild, _serviceId }) => {
+      import('./CodeMapRelayService').then(({ codeMapRelayService }) => {
+        codeMapRelayService.triggerRebuild(_serviceId, rebuild.repositoryId).catch(() => {});
+      }).catch(() => {});
       return { rebuild };
     });
   }
@@ -1429,11 +1475,13 @@ export class KnowledgeRepositoryService {
    * host's SSRF pinning (no redirects): until that wire exists (slice RM-5)
    * the core answers 503 CODEMAP_EXTENSION_NOT_ENABLED after every check.
    */
-  async discover(actor: RepositoryActor, rawId: unknown): Promise<Record<string, unknown>> {
+  async discover(actor: RepositoryActor, rawId: unknown, rawBody?: unknown): Promise<Record<string, unknown>> {
     const id = typeof rawId === 'string' && UUID.test(rawId) ? lower(rawId) : null;
     const credentialRow = id ? (await pool.query(
-      `SELECT c.*, h.host, h.api_base_url AS host_api_base_url FROM knowledge_forge_credentials c
-         JOIN knowledge_forge_hosts h ON h.id = c.host_id WHERE c.id = $1`, [id])).rows[0] : undefined;
+      `SELECT c.*, h.host, h.port, h.schemes, h.ssh_host_key, h.allow_private_address, h.provider_type AS host_provider_type,
+              h.api_base_url AS host_api_base_url
+       FROM knowledge_forge_credentials c
+       JOIN knowledge_forge_hosts h ON h.id = c.host_id WHERE c.id = $1`, [id])).rows[0] : undefined;
     if (!credentialRow) throw fail(404, 'FORGE_CREDENTIAL_NOT_FOUND', 'No such forge credential declaration');
     const credential = normaliseCredential(credentialRow);
     const administrator = actor.loginSession && actor.administratorSession && isRepositoryAdministrator(actor);
@@ -1449,8 +1497,22 @@ export class KnowledgeRepositoryService {
     if (!credentialRow.host_api_base_url) {
       throw fail(422, 'FORGE_DISCOVER_NO_API_BASE', "The credential's forge host declares no API base URL");
     }
-    throw fail(503, 'CODEMAP_EXTENSION_NOT_ENABLED',
-      'Org repository discovery runs in the CodeMap extension, which is not enabled on this deployment');
+    const bodyObj = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? (rawBody as Record<string, unknown>) : {};
+    const serviceId = typeof bodyObj.serviceId === 'string' && UUID.test(bodyObj.serviceId) ? lower(bodyObj.serviceId) : null;
+    const { codeMapRelayService } = await import('./CodeMapRelayService');
+    return codeMapRelayService.discover(serviceId, {
+      credentialName: String(credentialRow.credential_name),
+      orgName: String(credentialRow.org_name ?? ''),
+      providerType: String(credentialRow.provider_type || credentialRow.host_provider_type || 'gitea'),
+      forgeHost: {
+        host: credentialRow.host,
+        port: credentialRow.port,
+        schemes: credentialRow.schemes,
+        sshHostKey: credentialRow.ssh_host_key,
+        allowPrivateAddress: Boolean(credentialRow.allow_private_address),
+        apiBaseUrl: credentialRow.host_api_base_url,
+      },
+    });
   }
 
   // ── declarations (design section 3.3) ─────────────────────────────────
@@ -1607,6 +1669,7 @@ export class KnowledgeRepositoryService {
   async prepareDeclareHost(q: Queryable, raw: Record<string, unknown>): Promise<{
     host: string; port: number | null; schemes: string[]; sshHostKey: string | null;
     allowPrivateAddress: boolean; requireCredential: boolean;
+    providerType: string; apiBaseUrl: string | null;
   }> {
     const fields = checkedHostFields(raw, null);
     const existing = (await q.query(
@@ -1669,6 +1732,7 @@ export class KnowledgeRepositoryService {
     next: {
       host: string; port: number | null; schemes: string[]; sshHostKey: string | null;
       allowPrivateAddress: boolean; requireCredential: boolean;
+      providerType: string; apiBaseUrl: string | null;
     };
   }> {
     const id = typeof rawId === 'string' && UUID.test(rawId) ? lower(rawId) : null;
@@ -1727,6 +1791,7 @@ export class KnowledgeRepositoryService {
     fields: {
       hostId: string; host: string; allowedUrlPrefixes: string[]; usableBy: string[];
       ceilingGroups: string[]; ceilingProjects: string[];
+      credentialScope: string; providerType: string; orgName: string | null;
     };
   }> {
     const name = checkedCredentialName(raw.name);
@@ -1789,6 +1854,7 @@ export class KnowledgeRepositoryService {
     fields: {
       hostId: string; host: string; allowedUrlPrefixes: string[]; usableBy: string[];
       ceilingGroups: string[]; ceilingProjects: string[];
+      credentialScope: string; providerType: string; orgName: string | null;
     };
   }> {
     const id = typeof rawId === 'string' && UUID.test(rawId) ? lower(rawId) : null;
@@ -2048,7 +2114,7 @@ async function checkedCredentialBaseFields(q: Queryable, body: Record<string, un
       throw fail(422, 'FORGE_CREDENTIAL_INVALID', "every allowed URL prefix lies on the credential's host", 'allowedUrlPrefixes');
     }
   }
-  const usableBy = body.usableBy === undefined && before ? before.usable_by : uuidList(body.usableBy ?? [], 'usableBy');
+  const usableBy = body.usableBy !== undefined ? uuidList(body.usableBy, 'usableBy') : (before ? before.usable_by : []);
   let ceilingGroups = before?.audience_ceiling_groups ?? [];
   let ceilingProjects = before?.audience_ceiling_projects ?? [];
   if (body.audienceCeiling !== undefined || !before) {
@@ -2057,14 +2123,24 @@ async function checkedCredentialBaseFields(q: Queryable, body: Record<string, un
       || Object.keys(ceiling).some((key) => key !== 'groups' && key !== 'projects')) {
       throw fail(422, 'FORGE_CREDENTIAL_INVALID', 'audienceCeiling is {groups: [...], projects: [...]}', 'audienceCeiling');
     }
-    ceilingGroups = uuidList((ceiling as Record<string, unknown>).groups ?? [], 'audienceCeiling.groups');
-    ceilingProjects = uuidList((ceiling as Record<string, unknown>).projects ?? [], 'audienceCeiling.projects');
+    const ceilingObj = ceiling as Record<string, unknown>;
+    ceilingGroups = ceilingObj.groups === undefined ? [] : uuidList(ceilingObj.groups, 'audienceCeiling.groups');
+    ceilingProjects = ceilingObj.projects === undefined ? [] : uuidList(ceilingObj.projects, 'audienceCeiling.projects');
   }
   const groupIds = [...new Set([...usableBy, ...ceilingGroups])];
   if (groupIds.length > 0) {
-    const found = new Set((await q.query('SELECT id::text FROM groups WHERE id = ANY($1::uuid[])', [groupIds])).rows.map((r: any) => lower(String(r.id))));
-    const missing = groupIds.filter((id) => !found.has(id));
-    if (missing.length > 0) throw fail(422, 'FORGE_CREDENTIAL_INVALID', 'usableBy and audienceCeiling.groups name Groups', 'usableBy', { missing: missing.length });
+    const found = new Set((await q.query(
+      `SELECT g.id::text FROM groups g JOIN principals gp ON gp.id = g.id WHERE g.id = ANY($1::uuid[]) AND gp.status = 'active'`,
+      [groupIds],
+    )).rows.map((r: any) => lower(String(r.id))));
+    const missingUsable = usableBy.filter((id) => !found.has(id));
+    if (missingUsable.length > 0) {
+      throw fail(422, 'FORGE_CREDENTIAL_INVALID', 'usableBy and audienceCeiling.groups name active Groups', 'usableBy', { missing: missingUsable.length });
+    }
+    const missingCeiling = ceilingGroups.filter((id) => !found.has(id));
+    if (missingCeiling.length > 0) {
+      throw fail(422, 'FORGE_CREDENTIAL_INVALID', 'usableBy and audienceCeiling.groups name active Groups', 'audienceCeiling', { missing: missingCeiling.length });
+    }
   }
   if (ceilingProjects.length > 0) {
     const found = new Set((await q.query('SELECT id::text FROM projects WHERE id = ANY($1::uuid[])', [ceilingProjects])).rows.map((r: any) => lower(String(r.id))));

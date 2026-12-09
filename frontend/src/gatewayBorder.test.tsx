@@ -152,6 +152,16 @@ describe('F8 Messaging Gateway UI & Attribution', () => {
           }],
         }), { status: 200 });
       }
+      if (String(url).includes('/gateway/venues/watchdog')) {
+        return new Response(JSON.stringify({
+          success: true,
+          venues: [{
+            venueBindingId: 'v1', venueKind: 'channel', venueExternalId: 'c1',
+            clearanceEpoch: 2, lastAcknowledgedEpoch: 1, surplusMemberCount: 1,
+            mutedReason: 'surplus_membership', effectiveMuted: true,
+          }],
+        }), { status: 200 });
+      }
       if (String(url).includes('/gateway/venues')) {
         return new Response(JSON.stringify({
           success: true,
@@ -160,6 +170,26 @@ describe('F8 Messaging Gateway UI & Attribution', () => {
             venueKind: 'channel', venueExternalId: 'c1', venueNameHint: '#ops',
             clearanceScopes: ['tasks:read'], projectFilterIds: ['proj-1'], inheritToThreads: false,
             clearanceEpoch: 1, revokedAt: null,
+          }],
+        }), { status: 200 });
+      }
+      if (String(url).includes('/gateway/audiences')) {
+        return new Response(JSON.stringify({
+          success: true,
+          audiences: [{
+            id: 'a1', brokerServiceId: 'b1', brokerSlug: 'broker-1',
+            introspectorServiceId: 'in1', introspectorSlug: 'conn-1',
+            gatewayServiceId: 's1', gatewaySlug: 'discord-gw',
+            installationId: 'i1', relevantGroupIds: [], subjectSelectorMode: 'opaque_account_ref',
+          }],
+        }), { status: 200 });
+      }
+      if (String(url).includes('/gateway/dead-letters')) {
+        return new Response(JSON.stringify({
+          success: true,
+          deadLetters: [{
+            id: 'd1', channelKind: 'webhook_obs', eventName: 'task.completed', objectType: 'task',
+            attempts: 10, lastHttpStatus: 502, lastErrorCode: 'HTTP_502', deadLetteredAt: '2026-11-28T00:00:00Z',
           }],
         }), { status: 200 });
       }
@@ -177,8 +207,17 @@ describe('F8 Messaging Gateway UI & Attribution', () => {
     });
 
     render(<GatewayBorderPanel />);
-    expect((await screen.findAllByText('discord:g1')).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/channel:c1/)).toBeInTheDocument();
+    const installToggle = await screen.findByRole('button', { name: /Gateway Workspace Installations/i });
+    expect(installToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: 'Revoke installation' })).toBeNull();
+    fireEvent.click(installToggle);
+    expect(await screen.findByRole('button', { name: 'Revoke installation' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Room Clearances/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Broker Audiences/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Venue Watchdog Status/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Outbound Webhook Dead-Letter Queue/i }));
+    expect(screen.getAllByText(/channel:c1/).length).toBeGreaterThanOrEqual(2);
 
     fireEvent.click(screen.getByRole('button', { name: 'Root override' }));
     fireEvent.click(screen.getByRole('button', { name: 'Apply root override' }));
@@ -187,6 +226,69 @@ describe('F8 Messaging Gateway UI & Attribution', () => {
       clearanceScopes: ['tasks:read'],
       projectFilterIds: ['proj-1'],
       inheritToThreads: false,
+      stepUpToken: 'su_test_token_123',
+    }));
+    expect(screen.getByText(/Broker: broker-1/)).toBeInTheDocument();
+    expect(screen.getByText(/MUTED \(surplus_membership\)/)).toBeInTheDocument();
+    expect(screen.getByText(/webhook_obs · task\.completed/)).toBeInTheDocument();
+  });
+
+  test('GatewayBorderPanel broker audience bind form selects installation and subjectSelectorMode', async () => {
+    let bindAudienceBody: any = null;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const s = String(url);
+      if (s.includes('/gateway/installations')) {
+        return new Response(JSON.stringify({
+          success: true,
+          gatewayServices: [
+            { id: 's1', slug: 'discord-gw', name: 'Discord GW', status: 'published', principalId: 'p1' },
+            { id: 's2', slug: 'slack-gw', name: 'Slack GW', status: 'published', principalId: 'p2' },
+          ],
+          installations: [
+            {
+              id: 'i1', gatewayServiceId: 's1', gatewaySlug: 'discord-gw', gatewayName: 'Discord GW',
+              platformProvider: 'discord', workspaceId: 'g1', workspaceNameHint: 'Guild',
+              verificationMode: 'gateway_attested', revokedAt: null,
+            },
+            {
+              id: 'i2', gatewayServiceId: 's2', gatewaySlug: 'slack-gw', gatewayName: 'Slack GW',
+              platformProvider: 'slack', workspaceId: 'T2', workspaceNameHint: 'Workspace 2',
+              verificationMode: 'gateway_attested', revokedAt: null,
+            },
+          ],
+        }), { status: 200 });
+      }
+      if (s.includes('/gateway/audiences') && init?.method === 'POST') {
+        bindAudienceBody = init?.body ? JSON.parse(String(init.body)) : null;
+        return new Response(JSON.stringify({ success: true, audience: { id: 'a2' } }), { status: 201 });
+      }
+      if (s.includes('/gateway/venues/watchdog')) return new Response(JSON.stringify({ success: true, venues: [] }), { status: 200 });
+      if (s.includes('/gateway/venues')) return new Response(JSON.stringify({ success: true, venues: [] }), { status: 200 });
+      if (s.includes('/gateway/audiences')) return new Response(JSON.stringify({ success: true, audiences: [] }), { status: 200 });
+      if (s.includes('/gateway/dead-letters')) return new Response(JSON.stringify({ success: true, deadLetters: [] }), { status: 200 });
+      return new Response(JSON.stringify({ links: [] }), { status: 200 });
+    });
+
+    render(<GatewayBorderPanel />);
+    const instSelect = await screen.findByLabelText('Gateway installation') as HTMLSelectElement;
+    await waitFor(() => expect(instSelect.value).toBe('i1'));
+
+    fireEvent.change(instSelect, { target: { value: 'i2' } });
+    fireEvent.change(screen.getByLabelText('Broker Service UUID'), { target: { value: 'b-222' } });
+    fireEvent.change(screen.getByLabelText('Introspector Connector UUID'), { target: { value: 'in-222' } });
+    fireEvent.change(screen.getByLabelText('Subject selector mode'), { target: { value: 'group_intersection_only' } });
+    fireEvent.change(screen.getByLabelText('Group ids (comma, space or newline separated)'), { target: { value: 'g-1, g-2' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Bind broker audience' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Submit step-up' }));
+
+    await waitFor(() => expect(bindAudienceBody).toEqual({
+      brokerServiceId: 'b-222',
+      introspectorServiceId: 'in-222',
+      gatewayServiceId: 's2',
+      installationId: 'i2',
+      relevantGroupIds: ['g-1', 'g-2'],
+      subjectSelectorMode: 'group_intersection_only',
       stepUpToken: 'su_test_token_123',
     }));
   });

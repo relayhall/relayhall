@@ -35,6 +35,9 @@ export const PUBLIC_ROUTE_MOUNTS = [
   '/appearance', // active pre-login identity asset only; admin router is protected below
   '/plugin-proxy',
   '/plugins/theme.css',
+  '/connectors/client',
+  // LC-L3 (E1324 §3.2): single public unauthenticated pairing-code exchange endpoint.
+  '/connectors/pairing/exchange',
 ] as const;
 
 /**
@@ -74,6 +77,12 @@ export const PROTECTED_ROUTE_MOUNTS = [
   // Not ROW_AUTHORIZED: it owns no rows; it lists other families' rows through
   // their own list scopes.
   '/notifications',
+  // Card e8abb985 OL-3 (design v0.2 section 5): the "Affected assignments"
+  // queue -- tasks:read ceiling; every holder (Task, Project, Phase, Blueprint)
+  // admitted through filterAuthorizedResources before it is judged or counted,
+  // Connector detail only where canReadConnectorService admits it. Not
+  // ROW_AUTHORIZED: it owns no rows; it lists other families' rows.
+  '/drift',
   '/telemetry',
   // Connector holds (owner ruling E492): the caller's own hold read under
   // tasks:read, the narrowed list and point reads under services:read, and
@@ -84,6 +93,7 @@ export const PROTECTED_ROUTE_MOUNTS = [
   // the same live object predicates, not a separately grantable metrics row.
   '/metrics',
   '/notification-endpoints',
+  '/assertions',
   '/gateway',
   '/identity-links',
   // RH-P5.SSO.W2: the Identity provider owner-plane surface — root in the
@@ -142,6 +152,7 @@ export const PROTECTED_ROUTE_MOUNTS = [
   // non-administrator session to its own rows). Not ROW_AUTHORIZED: they own no
   // rows, and the source set is the `service` projection of its siblings.
   '/knowledge-source-administration',
+  '/knowledge-digestion-settings',
   '/knowledge-source-status',
   // F14-3b (E497, choice C4): the Access tab read. PROTECTED, `authenticated`
   // in the scope map with the session-or-bearer gate and the viewer decision in
@@ -158,6 +169,11 @@ export const PROTECTED_ROUTE_MOUNTS = [
   // KV-S8: Second Brain content and digestion statistics per source. PROTECTED,
   // services:read in the scope map; audience and source concealment enforced in the handler.
   '/knowledge-source-content-statistics',
+  // Stats & Analytics v2 S1/S4 (card 529a9c61): GET /stats/subjects, /stats/work,
+  // and /stats/compare. PROTECTED, services:read in the scope map; the audience
+  // (estate or own) and subject concealment are decided in the handler. Not
+  // ROW_AUTHORIZED: its rows are aggregate/directory projections the handler narrows.
+  '/stats',
   // Repository map, slice RM-1 (repository map design, E538, section 3.2): the
   // knowledge repository records, their attachments and the forge host and
   // credential declarations. PROTECTED, `knowledge-repositories:read|write|admin`
@@ -173,6 +189,7 @@ export const PROTECTED_ROUTE_MOUNTS = [
   '/tasks',
   '/webhooks',
   '/openapi.json',
+  '/tools',
   '/tool-catalogue',
   '/projects',
   '/principals',

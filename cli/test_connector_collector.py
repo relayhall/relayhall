@@ -279,6 +279,78 @@ def test_collect_once_posts_reads_back_and_reports_a_new_version_once(tmp_path):
         assert trust.rechecks >= 4  # the very build, before every spawn and after every child
 
 
+# ── the declared "quota not collected" state (card 802d42a3, E1216) ─────────────────────────────
+
+def test_a_run_without_collector_json_declares_quota_not_collected_once_an_hour(tmp_path):
+    with StubBoard() as board:
+        rt = make_runtime(tmp_path)
+        assert install(rt, board) == 0, output(rt)
+        assert run_verb(rt, ["run", "--name", HANDLE]) == 0, output(rt)
+        assert events(board) == ["connector.collector.not_configured"]
+        event = board.events[0]
+        assert event["kind"] == "health" and event["outcome"]["status"] == "ok" and event["phase"] == "completed"
+        assert event["source"] == {"product": "claude-code", "adapter": "relayhall-connector",
+                                   "adapter_version": C.COLLECTOR_VERSION, "mechanism": "push"}
+        assert event["event_id"].startswith("connector.collector.not_configured:claude-code:")
+        state = json.loads((connector.state_dir(rt, HANDLE) / "run-state.json").read_text())
+        assert state["result"] == "custody ok; collector not configured (quota not collected, declared to the board)"
+        # The same hour again: nothing more is sent.
+        assert run_verb(rt, ["run", "--name", HANDLE]) == 0
+        assert events(board) == ["connector.collector.not_configured"]
+        rt.stdout.truncate(0)
+        rt.stdout.seek(0)
+        assert run_verb(rt, ["status"]) == 0
+        assert "collector  not configured (quota not collected, declared to the board at" in output(rt)
+
+
+def test_the_declaration_is_hourly_and_a_failure_is_named_and_retried(tmp_path):
+    with StubBoard() as board:
+        rt = make_runtime(tmp_path)
+        assert install(rt, board) == 0, output(rt)
+        manifest = connector.load_manifest(rt, HANDLE)
+        folder = connector.state_dir(rt, HANDLE)
+        loader = lambda: rt.custody().load(HANDLE)  # noqa: E731
+        clock = {"now": datetime.datetime(2026, 11, 30, 13, 6, tzinfo=datetime.timezone.utc)}
+        wall = lambda: clock["now"]  # noqa: E731
+        board.fail[("POST", "/api/telemetry/events")] = [503]
+        assert C.declare_not_configured(manifest, folder, loader, wall=wall) == "HTTP_STATUS"
+        assert board.events == []
+        # A failure is not "already": the next cycle in the same hour tries again.
+        board.fail[("POST", "/api/telemetry/events")] = []
+        assert C.declare_not_configured(manifest, folder, loader, wall=wall) == "declared"
+        assert C.declare_not_configured(manifest, folder, loader, wall=wall) == "already"
+        clock["now"] += datetime.timedelta(hours=1)
+        assert C.declare_not_configured(manifest, folder, loader, wall=wall) == "declared"
+        ids = [e["event_id"] for e in board.events]
+        assert ids == ["connector.collector.not_configured:claude-code:2026-11-30T13",
+                       "connector.collector.not_configured:claude-code:2026-11-30T14"]
+        record = json.loads((folder / "collector" / C.NOT_CONFIGURED_RECORD).read_text())
+        assert set(record) == {"schemaVersion", "hour", "result", "at"} and record["result"] == "declared"
+
+
+def test_a_harness_without_a_quota_source_declares_nothing(tmp_path):
+    with StubBoard() as board:
+        rt = make_runtime(tmp_path)
+        assert install(rt, board, "vscode") == 0, output(rt)
+        manifest = connector.load_manifest(rt, HANDLE)
+        assert C.declare_not_configured(manifest, connector.state_dir(rt, HANDLE), lambda: TOKEN) == "no-quota-source"
+        assert rt.collector_cycle(HANDLE, manifest) is None
+        assert board.events == []
+
+
+def test_the_daemon_cycle_declares_when_the_collector_is_not_configured(tmp_path):
+    with StubBoard() as board:
+        rt = make_runtime(tmp_path)
+        assert install(rt, board) == 0, output(rt)
+        manifest = connector.load_manifest(rt, HANDLE)
+        cycle = rt.collector_cycle(HANDLE, manifest)
+        cycle()
+        cycle()
+        assert events(board) == ["connector.collector.not_configured"]
+        write_collector_config(rt, HANDLE, "claude-code", [registration("claude-code")])
+        assert rt.collector_cycle(HANDLE, manifest).__name__ == "cycle"  # the collector subprocess once configured
+
+
 def test_quota_posts_are_spaced_and_a_429_is_retried(tmp_path):
     with StubBoard() as board:
         rt, _ = setup(tmp_path, board, regs="two")
@@ -843,3 +915,16 @@ def test_an_owned_child_tree_is_ended_on_this_operating_system(tmp_path):
     while time.monotonic() < deadline and (gone(grandchild) is False if POSIX else C.process_alive(grandchild)):
         time.sleep(0.2)
     assert (gone(grandchild) if POSIX else not C.process_alive(grandchild)), "the grandchild survived its parent's end"
+
+
+def test_claude_not_signed_in_reports_waiting_auth_required_instead_of_quota_unavailable(tmp_path):
+    with StubBoard() as board:
+        rt, _ = setup(tmp_path, board)
+        (Path(rt.environ["USERPROFILE"]) / ".claude.json").unlink()
+        assert run_verb(rt, ["collect", "--once"]) == 0, output(rt)
+        entry = last_attempt(rt)["registrations"][0]
+        assert entry["phase"] == "not-signed-in"
+        assert entry["result"] == "ok"
+        assert entry["status"] == "not-reported"
+        assert board.quota_posts()[-1]["errorCode"] == "auth-required"
+        assert "connector.collector.refused.QUOTA_WINDOWS_UNAVAILABLE" not in events(board)

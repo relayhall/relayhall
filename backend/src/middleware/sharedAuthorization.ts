@@ -1,4 +1,5 @@
 import { pool } from '../db/connection';
+import { UUID_RE } from './validate';
 import { resourceAccountControl } from '../services/AccountControlService';
 import { Response, NextFunction } from 'express';
 import { AuthRequest } from './auth';
@@ -8,7 +9,7 @@ import { authorizationRepository } from '../services/AuthorizationRepository';
 import type { AuthorizationListScope } from '../services/AuthorizationRepository';
 import type { GrantResourceType } from '../services/GrantService';
 import type { AuthorizationResource } from '../services/AuthorizationService';
-import { normalizePathForScope, requiredScopeFor, ROOT_SCOPE, scopesNamedByDenial } from '../utils/scopeMap';
+import { isShepherdOnlyCredential, normalizePathForScope, requiredScopeFor, ROOT_SCOPE, scopesNamedByDenial } from '../utils/scopeMap';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import { sendApiError } from '../utils/apiErrors';
 import { installHumanActRefusalInterceptor } from '../utils/humanActs';
@@ -20,18 +21,21 @@ import { accessSurfaceService, type AccessLevel } from '../services/AccessSurfac
 import { auditService } from '../services/AuditService';
 import { auditActorFromRequest } from '../utils/auditActor';
 import { attachSkillRefusalAudit } from '../utils/skillRefusalAudit';
-import { isTaskCompletionPatch } from '../utils/taskLifecycle';
+import { isTaskCompletionPatch, isTaskVerifierReturnPatch } from '../utils/taskLifecycle';
+import { isGuidanceStreamBody, isShepherdRolesPatch, isShepherdTaskPatch } from '../utils/taskRoleActShapes';
 import { isSupersessionLinkBody } from '../utils/reportSupersession';
 import { projectOwnershipService } from '../services/ProjectOwnershipService';
 import { isFullUuid, refuseMalformedPathId } from './validate';
 import { charterService } from '../services/CharterService';
-import { verifierTaskActAllowed } from '../services/ExplicitTaskActionCaps';
+import { shepherdRunActAllowed, verifierTaskActAllowed } from '../services/ExplicitTaskActionCaps';
 import {
   actingIsAgent, connectorHoldService, heldConnectorOf, holdMessage, holdsApplying, releaseRouteOf, type HoldRow,
 } from '../services/ConnectorHoldService';
 import { connectorHoldRefuses, isRunStart } from '../utils/connectorHoldClassifier';
 import { gatewayClearanceRefusedBody } from '../services/gateway/GatewaySecurity';
 import { isValidSubtaskId } from '../utils/taskIds';
+import { toolRegistryService } from '../services/ToolRegistryService';
+import type { ToolArea } from '../utils/toolAreas';
 
 /** Audit only the named Charter approval refusal, without changing any gate
  * or resolving concealed Charter content. Request attribution is trusted. */
@@ -79,6 +83,7 @@ export function actorFromRequest(req: AuthRequest): AuthorizationActor {
         }),
     scopes: req.scopes ?? null,
     authenticated: Boolean(req.userId),
+    authMethod: req.authMethod ?? null,
     ...(isGatewayObo ? { suppressAdministratorArm: true } : {}),
     // AZ-S3: the middleware-resolved delegation chain rides into every
     // authorization decision so the SQL chain intersection is live.
@@ -103,10 +108,10 @@ export const POINT_RESOURCE_ROUTE_TYPES: Record<string, GrantResourceType> = {
 const NON_OBJECT_SEGMENTS = new Set([
   'filter-options', 'board', 'current', 'next', 'notifications', 'auto-archive',
   'stats', 'batch', 'operating-contract',
-  // Candidate A2 collection routes (design 986be411 §4; review d2ed1775 B1):
-  // both are collection surfaces, not point resources — without this the
-  // classifier synthesizes a Task id 'ids'/'bulk-archive' and 404s them.
-  'ids', 'bulk-archive',
+  // Candidate A2 collection routes (design 986be411 §4; review d2ed1775 B1) + 5.4 bulk-unarchive:
+  // collection surfaces, not point resources — without this the
+  // classifier synthesizes a Task id 'ids'/'bulk-archive'/'bulk-unarchive' and 404s them.
+  'ids', 'bulk-archive', 'bulk-unarchive',
   // Candidate A3 scale-read collection routes (design 986be411 §5).
   'aggregates', 'graph', 'activity',
   // Task-activity contract v2 (card 62fc7bef): a collection read beside
@@ -357,6 +362,35 @@ export function authorizedProjectTarget(req: AuthRequest): AuthorizedProjectTarg
   };
 }
 
+export type AuthorizedParentTarget = (
+  parentId: string,
+  queryable: AuthorizationQueryable,
+) => Promise<string | null>;
+
+/**
+ * Card 1aeae416 (V-92 integrity & concealment): naming a non-null `parentId`
+ * on POST /tasks or PATCH /tasks/:id requires the parent row to exist AND
+ * be readable to the caller on the same write transaction. Missing and
+ * unreadable parents both resolve to null (404 PARENT_TASK_NOT_FOUND).
+ */
+export function authorizedParentTaskTarget(req: AuthRequest): AuthorizedParentTarget {
+  const actor = req.authorizationActor ?? actorFromRequest(req);
+  return async (parentId, queryable) => {
+    const normalized = parentId.trim().toLowerCase();
+    if (!UUID_RE.test(normalized)) return null;
+    const found = await queryable.query(
+      'SELECT id::text AS id FROM tasks WHERE id = $1 LIMIT 1',
+      [normalized],
+    );
+    if (found.rows.length !== 1) return null;
+    const resolvedId = String(found.rows[0].id);
+    const authorized = await authorizationRepository.authorizedIds(
+      actor, 'task', [resolvedId], 'read', queryable,
+    );
+    return authorized.has(resolvedId) ? resolvedId : null;
+  };
+}
+
 /**
  * PAK-R1 (Q14 ★A, §3.2): Filing a Report into a Project (POST /reports or
  * PATCH /reports/:id changing project_id) requires Project WRITE on that
@@ -397,22 +431,9 @@ export function authorizedListScope<T extends GrantResourceType>(
   return authorizationRepository.listScope(actor, type, action);
 }
 
-/** Vocabulary5.3: park and Service reassignment are bounded Shepherd acts.
- * This classifies only the payload shape. Authority still uses the canonical
- * point predicate, and execution descriptor/invoke checks stay in the writer.
- * AZ-A10 clause 6 / E62: the assigning act carries its own date, so
- * `roleGrantExpiresAt` belongs to the reassignment shape — whoever may
- * perform the reassignment may date it. It never makes a body shepherd-shaped
- * on its own: `executionProfile` is still required. */
-export function isShepherdTaskPatch(body: unknown): boolean {
-  if (!body || typeof body !== 'object' || Array.isArray(body)
-    || Object.getPrototypeOf(body) !== Object.prototype) return false;
-  const row = body as Record<string, unknown>; const keys = Object.keys(row);
-  if (keys.length === 1 && keys[0] === 'autoStart') return row.autoStart === false;
-  return keys.includes('executionProfile')
-    && keys.every(key => ['executionProfile', 'executionWarrantId', 'roleGrantExpiresAt'].includes(key))
-    && row.executionProfile !== null && typeof row.executionProfile === 'object' && !Array.isArray(row.executionProfile);
-}
+// The bounded Shepherd body shapes live in one module shared with the route
+// stage (card 0e8d333e), so the two stages cannot drift.
+export { isShepherdTaskPatch };
 export function pointAuthorizationTarget(method: string, mountedPath: string, body?: unknown): PointAuthorizationTarget | null {
   const segments = mountedPath.split('?')[0].replace(/\/{2,}/g, '/').split('/').filter(Boolean);
   // Express routes with `caseSensitive:false` and `strict:false`, so
@@ -448,6 +469,7 @@ export function pointAuthorizationTarget(method: string, mountedPath: string, bo
   if (routeWords[0] === 'tasks' && (routeWords[1] === 'reviewer' || routeWords[1] === 'orchestration')) {
     identifierIndex = 2;
   }
+  if (type === 'service' && (routeWords[1] === 'selectability' || routeWords[1] === 'execution-choices') && routeWords[2] === 'settings') return null;
   const identifier = segments[identifierIndex];
   if (!identifier || NON_OBJECT_SEGMENTS.has(routeWords[identifierIndex])) return null;
 
@@ -456,7 +478,7 @@ export function pointAuthorizationTarget(method: string, mountedPath: string, bo
   let action: AuthorizationAction;
   if (upperMethod === 'GET') action = 'read';
   else if (upperMethod === 'DELETE') action = 'admin';
-  else if (type === 'task' && upperMethod === 'PATCH' && segments.length === 2 && isTaskCompletionPatch(body)) action = 'verify';
+  else if (type === 'task' && upperMethod === 'PATCH' && segments.length === 2 && (isTaskCompletionPatch(body) || isTaskVerifierReturnPatch(body))) action = 'verify';
   // Review fix RF-2, owner ruling E762: recording a review-evidence
   // supersession link (a Task Reference carrying metadata.supersedesReportId)
   // is a VERIFY act, not a Task write: the Task's Verifier or the account
@@ -469,7 +491,13 @@ export function pointAuthorizationTarget(method: string, mountedPath: string, bo
   // action cannot say "write or shepherd or verify", so the point stage asks
   // `read` (an unreadable Task is concealed as not-found) and the handler
   // decides link and unlink standing, as native-reviews does.
-  else if (type === 'task' && tail[0] === 'report-links') action = 'read';
+  else if (type === 'task' && (tail[0] === 'report-links' || tail[0] === 'content-confirm')) action = 'read';
+  else if (type === 'service' && (tail[0] === 'selectability' || tail[0] === 'automation-mark')) action = 'read';
+  // Runner identity A-7: the handler decides the Connector, its owner or an administrator.
+  else if (type === 'service' && tail.length === 1 && tail[0] === 'invoker-disclosure') action = 'read';
+  // Card e8abb985 OL-4: the bulk remap reads the Connector (an unreadable one is
+  // concealed as not-found); every item is decided by its own writer in the handler.
+  else if (type === 'service' && upperMethod === 'POST' && tail.length === 2 && tail[0] === 'drift' && tail[1] === 'remap') action = 'read';
   else if (tail.includes('prompt') || tail.includes('brief')) action = 'read';
   else if (type === 'task' && upperMethod === 'PUT' && tail.length === 1 && tail[0] === 'account-owner') action = 'admin';
   else if (type === 'project' && upperMethod === 'PUT'
@@ -482,7 +510,8 @@ export function pointAuthorizationTarget(method: string, mountedPath: string, bo
   // stage asks `write` (the owner arm admits the person owner; a Phase
   // resolves to its Project's owner) and the handler applies the real gate.
   else if ((type === 'project' || type === 'phase') && upperMethod === 'PUT'
-    && tail.length === 1 && tail[0] === 'default-verifier') action = 'write';
+    && ((tail.length === 1 && (tail[0] === 'default-verifier' || tail[0] === 'default-shepherd'))
+      || (tail.length === 2 && tail[0] === 'default-role-profiles'))) action = 'write';
   else if (type === 'project' && upperMethod === 'POST'
     && tail.length === 2 && tail[0] === 'charter' && tail[1] === 'approve') action = 'write';
   // Card c3853d59 (E832): the Phase reorder proves Project READ here, so an
@@ -491,9 +520,16 @@ export function pointAuthorizationTarget(method: string, mountedPath: string, bo
   // same authority PATCH /phases/{id} asks of one Phase.
   else if (type === 'project' && upperMethod === 'POST'
     && tail.length === 2 && tail[0] === 'phases' && tail[1] === 'reorder') action = 'read';
-  else if (routeWords.includes('reviewer') || tail.includes('approve') || tail.includes('reject')
-    || type === 'task' && tail.length === 1 && tail[0] === 'success-criteria') action = 'verify';
-  else if (tail.includes('roles')) action = 'shepherd';
+  else if (routeWords.includes('reviewer') || tail.includes('approve') || tail.includes('reject') || tail.includes('escalate')
+    || (type === 'task' && tail.includes('subtasks') && tail.includes('skip'))
+    || (type === 'task' && tail.length === 1 && tail[0] === 'success-criteria')
+    || (type === 'task' && body && typeof body === 'object' && !Array.isArray(body) && (
+      (upperMethod === 'PATCH' && tail[0] === 'subtasks' && tail[tail.length - 1] === 'status'
+        && (body as any).status === 'completed' && (body as any).completionMode !== 'owner')
+      || (upperMethod === 'PUT' && tail[0] === 'subtasks' && (tail.length === 2 || (tail.length === 3 && tail[1] === 'by-id'))
+        && ((body as any).status === 'completed' || (body as any).completed === true))
+    ))) action = 'verify';
+  else if (tail.includes('roles') || (type === 'task' && upperMethod === 'POST' && tail.length === 1 && (tail[0] === 'rearm' || tail[0] === 'guide'))) action = 'shepherd';
   else if (tail.includes('access')) action = 'admin';
   else if (tail.includes('claim')) action = 'claim';
   // RH-P3.C3: `finish` was declared in AuthorizationService — claimant arm,
@@ -511,12 +547,17 @@ export function pointAuthorizationTarget(method: string, mountedPath: string, bo
   // seeded from the last good report. It is shepherd authority, not the
   // claimant's `release`, so it classifies as `shepherd` — the same action
   // the role-assignment surface uses.
+  else if (type === 'report' && upperMethod === 'POST' && tail.length === 1 && tail[0] === 'restore') action = 'read';
   else if (tail.includes('recover')) action = 'shepherd';
   else if (tail.includes('release')) action = 'release';
   else action = 'write';
+  const hasShepherdAlternative = type === 'task' && (
+    (upperMethod === 'PATCH' && segments.length === 2 && isShepherdTaskPatch(body))
+    || (upperMethod === 'POST' && tail.length === 1 && (tail[0] === 'arm' || tail[0] === 'park'))
+    || (upperMethod === 'POST' && tail.length === 1 && tail[0] === 'stream' && isGuidanceStreamBody(body))
+  );
   return { type, identifier: decodeURIComponent(identifier), action,
-    ...(type === 'task' && upperMethod === 'PATCH' && segments.length === 2 && isShepherdTaskPatch(body)
-      ? { alternativeAction: 'shepherd' as const } : {}) };
+    ...(hasShepherdAlternative ? { alternativeAction: 'shepherd' as const } : {}) };
 }
 
 
@@ -810,6 +851,7 @@ async function accountOwnedAdminArm(
 ): Promise<boolean> {
   const ownerTarget = pointAuthorizationTarget(method, mountedPath, body);
   if (!ownerTarget || !(ownerTarget.action === 'admin' || isCriteriaOwnerPath(ownerTarget, mountedPath))) return false;
+  if (isShepherdOnlyCredential(actor)) return false;
   if (!req.principal?.id || !isFullUuid(ownerTarget.identifier)) return false;
   if (!['task', 'project', 'phase', 'report'].includes(ownerTarget.type)) return false;
   const family = ownerTarget.type as 'task' | 'project' | 'phase' | 'report';
@@ -835,10 +877,35 @@ async function objectRoleAccessToggleAdminArm(
   const target = pointAuthorizationTarget(method, mountedPath, body);
   if (!target || target.action !== 'admin' || (target.type !== 'task' && target.type !== 'phase')) return false;
   if (!/^\/(?:tasks|phases)\/[^/]+\/access$/i.test(normalizePathForScope(mountedPath))) return false;
+  if (isShepherdOnlyCredential(actor)) return false;
   if (!isFullUuid(target.identifier) || !isLoginSessionKind(req.authMethod)) return false;
   const writeScope = target.type === 'task' ? 'tasks:write' : 'phases:write';
   if (!authorizationService.authorizeRoute(actor, writeScope).allowed) return false;
   return objectRoleService.hasTierForPoint(req, target.type, target.identifier, 'admin', { suppressInheritedRoles: true });
+}
+
+/**
+ * Card 0e8d333e (Steering option (b) under E1169, V-62 follow-up): setting the
+ * Verifier through /roles is a Shepherd act for the Task's CURRENT Shepherd.
+ * A caller without a real `tasks:write` reached the handler only through the
+ * `tasks:shepherd` set-Verifier shape at the route stage; the point stage's
+ * `shepherd` action also admits Account-owner standing, so on its own it let
+ * any Shepherd-scoped Connector of the owning Account change the Verifier (the
+ * original hole's shape). True means: refuse. Without the shape the route stage
+ * has already refused, and a caller holding `tasks:write` is unaffected.
+ */
+async function shepherdRolesActRefused(
+  actor: AuthorizationActor, method: string, mountedPath: string, body: unknown,
+  target: PointAuthorizationTarget | null,
+): Promise<boolean> {
+  if (method.toUpperCase() !== 'PATCH' || !target || target.type !== 'task') return false;
+  if (!/^\/tasks\/[^/]+\/roles$/.test(normalizePathForScope(mountedPath))) return false;
+  if (authorizationService.authorizeRoute(actor, 'tasks:write').allowed) return false;
+  if (!isShepherdRolesPatch(body)) return false;
+  if (!actor.principalId || !isFullUuid(target.identifier)) return true;
+  const row = await pool.query('SELECT shepherd_principal_id::text AS shepherd FROM tasks WHERE id = $1', [target.identifier]);
+  const shepherd = row.rows[0]?.shepherd;
+  return !shepherd || String(shepherd).toLowerCase() !== actor.principalId.toLowerCase();
 }
 
 export interface DisplayActDecision { allowed: boolean; reason: string | null }
@@ -876,28 +943,118 @@ export async function displayActDecision(
     const actor = actorFromRequest(req);
     const required = requiredScopeFor(method, mountedPath);
     const target = pointAuthorizationTarget(method, mountedPath, body);
+    // The Shepherd run cap (delta v2 section 3.4) first, as the middleware asks it.
+    if (!shepherdRunActAllowed(req.delegationLinks?.[0], { method, path: mountedPath, body })) return deny('SHEPHERD_RUN_ACT_REFUSED');
     // verifierTaskActAllowed admits every link that is not a verifier Agent,
     // so this is the middleware's AZ-A10 11c cap without a second kind reader.
-    if (required === 'tasks:write' && !verifierTaskActAllowed(req.delegationLinks?.[0], target, { method, path: mountedPath })) return deny('VERIFIER_ACT_CAP');
+    if ((required === 'tasks:write' || required === 'tasks:verify') && !verifierTaskActAllowed(req.delegationLinks?.[0], target, { method, path: mountedPath })) return deny('VERIFIER_ACT_CAP');
     const accountOwnedAdmin = await accountOwnedAdminArm(req, actor, method, mountedPath, body);
     const objectRoleAdmin = !accountOwnedAdmin
       ? await objectRoleAccessToggleAdminArm(req, actor, method, mountedPath, body)
       : false;
-    if (!authorizationService.authorizeRoute(actor, required, mountedPath).allowed && !accountOwnedAdmin && !objectRoleAdmin) return deny('SCOPE_REQUIRED');
+    if (!authorizationService.authorizeRoute(actor, required, mountedPath, { method, body }).allowed && !accountOwnedAdmin && !objectRoleAdmin) return deny('SCOPE_REQUIRED');
     if (!target) return { allowed: true, reason: null };
-    let point = await authorizationRepository.authorizePoint(actor, target.type, target.identifier, target.action);
-    if ((accountOwnedAdmin || objectRoleAdmin) && (target.action === 'admin' || isCriteriaOwnerPath(target, mountedPath))) {
+    const shepherdOnlyAlternative = target.type === 'task' && target.alternativeAction === 'shepherd' && isShepherdOnlyCredential(actor);
+    let point = await authorizationRepository.authorizePoint(
+      actor, target.type, target.identifier, shepherdOnlyAlternative ? target.alternativeAction! : target.action,
+    );
+    if (!isShepherdOnlyCredential(actor) && (accountOwnedAdmin || objectRoleAdmin) && (target.action === 'admin' || isCriteriaOwnerPath(target, mountedPath))) {
       point = { ...point, allowed: true, concealed: false };
     }
-    if (!point.allowed && target.alternativeAction) {
+    if (!shepherdOnlyAlternative && !point.allowed && target.alternativeAction) {
       point = await authorizationRepository.authorizePoint(actor, target.type, target.identifier, target.alternativeAction);
     }
     if (!point.exists || point.concealed) return deny('RESOURCE_NOT_FOUND');
     if (!point.allowed) return deny(`${target.type.toUpperCase()}_${target.action.toUpperCase()}_REQUIRED`);
+    if (await shepherdRolesActRefused(actor, method, mountedPath, body, target)) return deny('TASK_SHEPHERD_REQUIRED');
     return { allowed: true, reason: null };
   } catch {
     return deny('AUTHORIZATION_UNAVAILABLE');
   }
+}
+
+/**
+ * Map a protected route to its canonical Tool Area (`E1131`), or `null` for
+ * governance/auth/tools/shell-identity routes that stay reachable so admins
+ * and users never lock themselves out of signing in or restoring an area.
+ */
+export function toolAreaForRestRoute(method: string, mountedPath: string, _hostHeader?: string): ToolArea | null {
+  const norm = normalizePathForScope(mountedPath).replace(/\/+$/, '') || '/';
+  const first = norm.split('/')[1] ?? '';
+  if (!first) return null;
+  const upper = method.toUpperCase();
+
+  if (first === 'tasks') return 'tasks';
+  if (first.startsWith('knowledge-') || first === 'code-map') return 'knowledge';
+  if (first === 'blueprints' || first === 'instantiations') return 'blueprints';
+  // Project-mounted Phase endpoints (e.g. GET /projects/:id/phases, POST /projects/:id/phases/reorder) belong to 'phases'.
+  if (first === 'phases' || /^\/projects\/[^/]+\/phases(?:\/|$)/i.test(norm)) return 'phases';
+  if (first === 'projects') return 'projects';
+  // Stats & Analytics v2 (card 529a9c61): /stats reads the same telemetry aggregates, so it shares the area.
+  if (first === 'telemetry' || first === 'connector-holds' || first === 'stats') return 'telemetry';
+  if (
+    first === 'reports'
+    || first === 'skills'
+    || first === 'personalities'
+    || first === 'services'
+    || first === 'gateway'
+    || first === 'notifications'
+    || first === 'drift'
+    || (first === 'connectors' && (
+      norm === '/connectors/client/status'
+      || norm === '/connectors/setup'
+      || norm === '/connectors/client-state'
+      || /^\/connectors\/[^/]+\/client-state$/.test(norm)
+    ))
+  ) {
+    return 'rest';
+  }
+  if (first === 'tools') {
+    // Only the manual browse/detail reads (`relayhall_tool_list` / `relayhall_tool_get`) belong to 'rest'.
+    // Governance & anti-lockout routes (/tools/areas*, /tools/settings/*, /tools/connectors*, /tools/builtins*)
+    // stay open to their own role/session gates so admins and Tool Managers are never locked out.
+    if (
+      upper === 'GET'
+      && norm !== '/tools/areas'
+      && !norm.startsWith('/tools/areas/')
+      && !norm.startsWith('/tools/settings/')
+      && norm !== '/tools/connectors'
+      && !norm.startsWith('/tools/connectors/')
+      && !norm.startsWith('/tools/builtins/')
+    ) {
+      return 'rest';
+    }
+    return null;
+  }
+  if (
+    first === 'warrants'
+    || first === 'delegation'
+    || first === 'access-map'
+    || first === 'access-explorer'
+    || first === 'identity-links'
+    || first === 'credentials'
+  ) {
+    return 'access';
+  }
+  if (first === 'object-access') {
+    // Sharing target picker stays reachable for Connector owners/Tool Managers; point access reads/writes enforce 'access'.
+    if (upper === 'GET' && norm === '/object-access/shareable-targets') {
+      return null;
+    }
+    return 'access';
+  }
+  if (first === 'principals') {
+    // E1149: who-am-I (`GET /principals/me`) and session start-up/bootstrap (`POST /principals/me/brief`,
+    // plus dashboard shell `GET /principals/me/lenses`) are NEVER blocked by any area restriction on REST, CLI, or MCP.
+    if (
+      (upper === 'GET' && (norm === '/principals/me' || norm === '/principals/me/lenses'))
+      || (upper === 'POST' && norm === '/principals/me/brief')
+    ) {
+      return null;
+    }
+    return 'access';
+  }
+  return null;
 }
 
 export async function sharedAuthorizationMiddleware(
@@ -922,7 +1079,18 @@ export async function sharedAuthorizationMiddleware(
   // verify act, and (E767) the Report link door's link and unlink on its
   // bound Task. Apply before the route ceiling and before any handler runs.
   const actingLink = req.delegationLinks?.[0];
-  if (required === 'tasks:write' && actingLink?.kind === 'agent'
+  // TRM Shepherd execution delta v2 section 3.4: a Shepherd run (a
+  // shepherd-bound Agent) is capped to an exact allowlist of eight acts on its
+  // bound Task, on every protected router and over REST and in-process MCP
+  // alike, before the route ceiling, the point stage and any handler. It reads
+  // only the Agent's own link, the method, the path and the body, so the
+  // refusal reveals nothing about the target (section 3.4.4).
+  if (!shepherdRunActAllowed(actingLink, { method: req.method, path: mountedPath, body: req.body })) {
+    sendApiError(res, 403, 'SHEPHERD_RUN_ACT_REFUSED',
+      'A Shepherd run may only arm, park, re-arm, set model or thinking, post guidance on its bound Task, compile its Briefs and send its telemetry');
+    return;
+  }
+  if ((required === 'tasks:write' || required === 'tasks:verify') && actingLink?.kind === 'agent'
     && actingLink.boundTaskRole === 'verifier') {
     const verdict = pointAuthorizationTarget(req.method, mountedPath, req.body);
     if (!verifierTaskActAllowed(actingLink, verdict, { method: req.method, path: mountedPath })) {
@@ -939,6 +1107,26 @@ export async function sharedAuthorizationMiddleware(
     && /^\/projects\/[^/]+\/owner$/.test(normalizePathForScope(mountedPath));
   const actor = actorFromRequest(req);
   if (await refuseMalformedProjectId(req, res, actor, mountedPath, required, ownerChange)) return;
+  const toolArea = toolAreaForRestRoute(req.method, mountedPath, typeof req.headers?.host === 'string' ? req.headers.host : undefined);
+  if (toolArea && actor.authenticated) {
+    try {
+      const areaAllowed = await toolRegistryService.isAreaAllowedForActor(pool, actor, toolArea);
+      if (!areaAllowed) {
+        sendApiError(
+          res,
+          403,
+          'TOOL_AREA_RESTRICTED',
+          `Access to the '${toolArea}' tool area is restricted to its configured audience`,
+          undefined,
+          { area: toolArea },
+        );
+        return;
+      }
+    } catch {
+      sendApiError(res, 503, 'AUTHORIZATION_UNAVAILABLE', 'Tool area audience could not be evaluated');
+      return;
+    }
+  }
   // Owner writes are admin-scoped, but the early route ceiling must not
   // turn an unreadable Project's 404 into a role-dependent 403.
   const taskOwnerChange = req.method.toUpperCase() === 'PUT'
@@ -974,7 +1162,7 @@ export async function sharedAuthorizationMiddleware(
     }
   }
   catch { sendApiError(res, 503, 'AUTHORIZATION_UNAVAILABLE', 'Ownership could not be evaluated'); return; }
-  const decision = authorizationService.authorizeRoute(actor, required, mountedPath);
+  const decision = authorizationService.authorizeRoute(actor, required, mountedPath, { method: req.method, body: req.body });
   if (!decision.allowed && !accountOwnedAdmin && !objectRoleAdmin) {
     if (ownerChange) {
       try {
@@ -1060,20 +1248,44 @@ export async function sharedAuthorizationMiddleware(
     }
   }
 
+  const normalizedAckPath = normalizePathForScope(mountedPath);
+  const upperAckMethod = req.method.toUpperCase();
+  if (
+    upperAckMethod !== 'GET'
+    && upperAckMethod !== 'HEAD'
+    && (normalizedAckPath === '/tasks'
+      || normalizedAckPath.startsWith('/tasks/')
+      || /^\/(?:blueprints\/)?instantiations\/[^/]+\/setup$/.test(normalizedAckPath))
+    && req.body
+    && typeof req.body === 'object'
+    && !Array.isArray(req.body)
+    && Object.prototype.hasOwnProperty.call(req.body, 'acknowledgeShepherd')
+  ) {
+    if (typeof req.body.acknowledgeShepherd !== 'boolean') {
+      sendApiError(res, 400, 'INVALID_ACKNOWLEDGE_SHEPHERD', 'acknowledgeShepherd must be a boolean', undefined, { field: 'acknowledgeShepherd' });
+      return;
+    }
+    req.acknowledgeShepherd = req.body.acknowledgeShepherd;
+    delete req.body.acknowledgeShepherd;
+  }
+
   const target = pointAuthorizationTarget(req.method, mountedPath, req.body);
   if (!target) {
     next();
     return;
   }
   try {
+    const shepherdOnlyAlternative = target.type === 'task'
+      && target.alternativeAction === 'shepherd'
+      && isShepherdOnlyCredential(actor);
     let point = await authorizationRepository.authorizePoint(
       actor,
       target.type,
       target.identifier,
-      target.action,
+      shepherdOnlyAlternative ? target.alternativeAction! : target.action,
     );
-    if ((accountOwnedAdmin || objectRoleAdmin) && (target.action === 'admin' || criteriaOwnerPath)) point = { ...point, allowed: true, concealed: false };
-    if (!point.allowed && target.alternativeAction) {
+    if (!isShepherdOnlyCredential(actor) && (accountOwnedAdmin || objectRoleAdmin) && (target.action === 'admin' || criteriaOwnerPath)) point = { ...point, allowed: true, concealed: false };
+    if (!shepherdOnlyAlternative && !point.allowed && target.alternativeAction) {
       point = await authorizationRepository.authorizePoint(actor, target.type, target.identifier, target.alternativeAction);
     }
     // Card 5216d735 (owner ruling E311): on the Phase default-Verifier write a
@@ -1113,6 +1325,12 @@ export async function sharedAuthorizationMiddleware(
       } else {
         sendApiError(res, 403, 'FORBIDDEN', 'This identity is not authorized for the requested resource');
       }
+      return;
+    }
+    if (await shepherdRolesActRefused(actor, req.method, mountedPath, req.body, target)) {
+      await auditCharterRefusal(req, mountedPath);
+      sendApiError(res, 403, 'TASK_SHEPHERD_REQUIRED',
+        'Without tasks:write, only the current Shepherd of the Task may set its Verifier');
       return;
     }
     next();

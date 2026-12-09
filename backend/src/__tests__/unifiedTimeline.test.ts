@@ -221,6 +221,25 @@ describe('filter taxonomy (§3.6)', () => {
     expect(classify('stream', 'reported', 'handover.finish')).toBe('handover');
   });
 
+  test('E1198.1: the link door entries (Report linked / unlinked) reach Handovers & reports; only as system entries', async () => {
+    const { TASK_REPORT_LINK_STREAM_EVENTS } = await import('../services/TaskReportLinkService');
+    // Bound to the door's own constant, so a renamed event cannot drift out of the view.
+    expect([...TASK_REPORT_LINK_STREAM_EVENTS].sort()).toEqual(['task.report_linked', 'task.report_unlinked']);
+    for (const type of TASK_REPORT_LINK_STREAM_EVENTS) {
+      expect(classify('stream', 'system', type)).toBe('handover');
+      expect(classify('stream', 'reported', type)).toBeNull();
+    }
+    const task = baseTask();
+    const rows = [streamRow({ id: 'aaaaaaaa-0000-4000-8000-000000000031', provenance: 'system', event_type: 'task.report_linked',
+      content: 'Report linked', metadata: { reportId: 'bbbbbbbb-0000-4000-8000-000000000001', act: 'link', basis: 'report-link' },
+      created_at: '2026-08-08T00:00:00.000Z' })];
+    const handover = unifiedTaskTimeline.merge(task, rows, [], options({ filter: 'handover' })).events;
+    expect(handover).toHaveLength(1);
+    expect(handover[0].title).toBe('Report linked');
+    expect(handover[0].metadata.reportId).toBe('bbbbbbbb-0000-4000-8000-000000000001');
+    expect(unifiedTaskTimeline.merge(task, rows, [], options({ filter: 'system' })).events).toHaveLength(0);
+  });
+
   test('unknown, future, and plugin event types are All-only on every provenance', () => {
     expect(classify('stream', 'system', 'plugin.future')).toBeNull();
     // a FUTURE core verb is unknown until the enumerated set is extended
@@ -303,5 +322,18 @@ describe('086 dedup SQL and no write path', () => {
       expect(String(call[0])).not.toMatch(/\b(insert|update|delete|truncate|alter)\b/i);
     }
     spy.mockRestore();
+  });
+});
+
+describe('SD-A1 shepherd.override timeline mapping', () => {
+  test('maps shepherd.override system stream rows under system view with plain-word title', () => {
+    const mapped = mapStreamRow(streamRow({
+      provenance: 'system',
+      event_type: 'shepherd.override',
+      content: 'Non-Shepherd override on patch',
+      metadata: { act: 'patch', category: 'work', shepherdPrincipalId: 'cccccccc-0000-4000-8000-000000000001' },
+    }));
+    expect(mapped.title).toBe('Override of Shepherd');
+    expect(timelineView(mapped)).toBe('system');
   });
 });

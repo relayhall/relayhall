@@ -116,6 +116,76 @@ import { GROUP_STEWARD_ROLES, liveStewardRows } from '../utils/liveStewardCondit
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export const DIRECTORY_CATALOG_PAGE_DEFAULT_LIMIT = 50;
+export const DIRECTORY_CATALOG_PAGE_MAX_LIMIT = 200;
+export const DIRECTORY_CATALOG_QUERY_MAX_LENGTH = 200;
+
+export interface DirectoryCatalogPageRequest {
+  limit: number;
+  offset: number;
+  q?: string;
+}
+
+export interface DirectoryCatalogPage {
+  references: DirectoryGroupReferenceCatalogRow[];
+  total: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+}
+
+export type DirectoryCatalogPageQuery =
+  | { ok: true; page: DirectoryCatalogPageRequest | null }
+  | { ok: false; refusal: { field: 'limit' | 'offset' | 'q'; message: string } };
+
+function escapeCatalogLike(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+/**
+ * Parse `limit`, `offset`, and `q` on `GET /api/directory-group-references`.
+ * Returns `{ ok: true, page: null }` when none are supplied so unpaged callers
+ * receive the legacy `{ success, references }` response untouched.
+ */
+export function parseDirectoryCatalogQuery(query: Record<string, unknown>): DirectoryCatalogPageQuery {
+  const { limit, offset, q } = query;
+  if (limit === undefined && offset === undefined && q === undefined) {
+    return { ok: true, page: null };
+  }
+  const refuse = (field: 'limit' | 'offset' | 'q', message: string): DirectoryCatalogPageQuery => ({
+    ok: false,
+    refusal: { field, message },
+  });
+  const integer = (value: unknown, min: number, max: number): number | null =>
+    (typeof value === 'string' && /^[0-9]{1,9}$/.test(value) && Number(value) >= min && Number(value) <= max ? Number(value) : null);
+  const page: DirectoryCatalogPageRequest = {
+    limit: DIRECTORY_CATALOG_PAGE_DEFAULT_LIMIT,
+    offset: 0,
+  };
+  if (limit !== undefined) {
+    const parsed = integer(limit, 1, DIRECTORY_CATALOG_PAGE_MAX_LIMIT);
+    if (parsed === null) {
+      return refuse('limit', `limit must be an integer from 1 to ${DIRECTORY_CATALOG_PAGE_MAX_LIMIT}`);
+    }
+    page.limit = parsed;
+  }
+  if (offset !== undefined) {
+    const parsed = integer(offset, 0, 999_999_999);
+    if (parsed === null) {
+      return refuse('offset', 'offset must be an integer from 0 to 999999999');
+    }
+    page.offset = parsed;
+  }
+  if (q !== undefined) {
+    if (typeof q !== 'string') return refuse('q', 'q must be text');
+    const trimmed = q.trim();
+    if (trimmed.length > DIRECTORY_CATALOG_QUERY_MAX_LENGTH) {
+      return refuse('q', `q must be at most ${DIRECTORY_CATALOG_QUERY_MAX_LENGTH} characters`);
+    }
+    if (trimmed.length > 0) page.q = trimmed;
+  }
+  return { ok: true, page };
+}
+
 export const CARRIAGE_SOURCES = ['claim', 'scim'] as const;
 export type CarriageSource = (typeof CARRIAGE_SOURCES)[number];
 
@@ -665,27 +735,66 @@ export class DirectoryCarriageService {
     source: CarriageSource,
     actor: AuditActor,
     meta: { displayName?: string | null; scimExternalId?: string | null } = {},
+    options: {
+      mode?: 'upsert' | 'create_only' | 'update_by_id';
+      referenceId?: string;
+      prepareById?: (
+        current: { reference: DirectoryGroupReferenceRecord; scimMembers: string[] },
+        client: PoolClient,
+      ) => Promise<{
+        displayName?: string | null;
+        scimExternalId?: string | null;
+        members: string[];
+      }>;
+    } = {},
   ): Promise<CarriageWriteResult & { reference: DirectoryGroupReferenceRecord }> {
     requireUuid(identityProviderId, 'identityProviderId');
-    const ref = validateExternalGroupRef(externalGroupRef);
-    // The two optional texts are bounded HERE and not left to the CHECK
-    // constraints: a constraint violation surfaces as a 500 a SCIM client
-    // cannot act on, and the bound is the board's statement about what it
-    // will carry, so it is the board that should say it.
-    const displayName = validateOptionalText(meta.displayName, 'displayName', DISPLAY_NAME_MAX_OCTETS);
-    const scimExternalId = validateOptionalText(
-      meta.scimExternalId, 'externalId', SCIM_EXTERNAL_ID_MAX_OCTETS,
-    );
-    const wanted = [...new Set(accountPrincipalIds.map((id) => requireUuid(id, 'members')))];
+    const mode = options.mode ?? 'upsert';
     const bounds = directoryCarriageBounds();
-    if (wanted.length > bounds.scimMaxMembers) {
-      throw err(
-        413,
-        'DIRECTORY_SCIM_MEMBERS_TOO_MANY',
-        `this Group carries ${wanted.length} members and DIRECTORY_SCIM_MAX_MEMBERS is ${bounds.scimMaxMembers}: `
-          + 'the push is refused rather than truncated, because a truncated membership is a silent access change. '
-          + 'Raise the bound deliberately, or split the group at the directory.',
+    let ref = '';
+    let displayName: string | null = null;
+    let scimExternalId: string | null = null;
+    let wanted: string[] = [];
+    if (mode === 'update_by_id') {
+      if (typeof options.referenceId !== 'string' || !UUID_PATTERN.test(options.referenceId)) {
+        throw err(404, 'DIRECTORY_GROUP_REFERENCE_NOT_FOUND', 'no such Group');
+      }
+      if (!options.prepareById) {
+        wanted = [...new Set(accountPrincipalIds.map((id) => requireUuid(id, 'members')))];
+        displayName = validateOptionalText(meta.displayName, 'displayName', DISPLAY_NAME_MAX_OCTETS);
+        scimExternalId = validateOptionalText(
+          meta.scimExternalId, 'externalId', SCIM_EXTERNAL_ID_MAX_OCTETS,
+        );
+        if (wanted.length > bounds.scimMaxMembers) {
+          throw err(
+            413,
+            'DIRECTORY_SCIM_MEMBERS_TOO_MANY',
+            `this Group carries ${wanted.length} members and DIRECTORY_SCIM_MAX_MEMBERS is ${bounds.scimMaxMembers}: `
+              + 'the push is refused rather than truncated, because a truncated membership is a silent access change. '
+              + 'Raise the bound deliberately, or split the group at the directory.',
+          );
+        }
+      }
+    } else {
+      ref = validateExternalGroupRef(externalGroupRef);
+      // The two optional texts are bounded HERE and not left to the CHECK
+      // constraints: a constraint violation surfaces as a 500 a SCIM client
+      // cannot act on, and the bound is the board's statement about what it
+      // will carry, so it is the board that should say it.
+      displayName = validateOptionalText(meta.displayName, 'displayName', DISPLAY_NAME_MAX_OCTETS);
+      scimExternalId = validateOptionalText(
+        meta.scimExternalId, 'externalId', SCIM_EXTERNAL_ID_MAX_OCTETS,
       );
+      wanted = [...new Set(accountPrincipalIds.map((id) => requireUuid(id, 'members')))];
+      if (wanted.length > bounds.scimMaxMembers) {
+        throw err(
+          413,
+          'DIRECTORY_SCIM_MEMBERS_TOO_MANY',
+          `this Group carries ${wanted.length} members and DIRECTORY_SCIM_MAX_MEMBERS is ${bounds.scimMaxMembers}: `
+            + 'the push is refused rather than truncated, because a truncated membership is a silent access change. '
+            + 'Raise the bound deliberately, or split the group at the directory.',
+        );
+      }
     }
 
     const client = await pool.connect();
@@ -693,20 +802,85 @@ export class DirectoryCarriageService {
     try {
       await client.query('BEGIN');
       await takeProviderLock(client, ledger, 'shared');
+      if (mode === 'update_by_id') {
+        const initial = await client.query(
+          'SELECT * FROM directory_group_references WHERE id = $1 AND identity_provider_id = $2',
+          [options.referenceId, identityProviderId],
+        );
+        if (initial.rows.length === 0) {
+          throw err(404, 'DIRECTORY_GROUP_REFERENCE_NOT_FOUND', 'no such Group');
+        }
+        ref = mapReference(initial.rows[0]).externalGroupRef;
+      }
       await takeReferenceLocks(client, ledger, [ref]);
 
-      const references = await this.upsertReferences(client, ledger, [ref], { displayName, scimExternalId });
-      const reference = references.get(ref)!;
+      if (mode === 'create_only') {
+        const existingRef = await client.query(
+          'SELECT id FROM directory_group_references WHERE identity_provider_id = $1 AND external_group_ref = $2',
+          [identityProviderId, ref],
+        );
+        if (existingRef.rows.length > 0) {
+          throw err(
+            409,
+            'DIRECTORY_GROUP_REFERENCE_EXISTS',
+            'a Group with that reference already exists at this Identity provider; '
+              + `reconcile against /scim/v2/Groups/${String(existingRef.rows[0].id)} instead of creating a second one`,
+          );
+        }
+      }
+
+      let currentRecord: DirectoryGroupReferenceRecord | null = null;
+      if (mode === 'update_by_id') {
+        const lockedCurrent = await client.query(
+          'SELECT * FROM directory_group_references WHERE id = $1 AND identity_provider_id = $2',
+          [options.referenceId, identityProviderId],
+        );
+        if (lockedCurrent.rows.length === 0) {
+          throw err(404, 'DIRECTORY_GROUP_REFERENCE_NOT_FOUND', 'no such Group');
+        }
+        currentRecord = mapReference(lockedCurrent.rows[0]);
+      }
 
       // Only NOW are the carriers discovered — the reference lock is held, so
       // no insert can be in flight that this enumeration would miss.
+      let referenceIdForCarriers = currentRecord?.id;
+      if (!referenceIdForCarriers) {
+        const upsertedInitial = await this.upsertReferences(client, ledger, [ref], { displayName, scimExternalId });
+        currentRecord = upsertedInitial.get(ref)!;
+        referenceIdForCarriers = currentRecord.id;
+      }
       const existing = await client.query(
         `SELECT account_principal_id FROM account_directory_group_references
           WHERE directory_group_reference_id = $1 AND source = $2`,
-        [reference.id, source],
+        [referenceIdForCarriers, source],
       );
       ledger.discoveredCarriers = true;
       const carriers = existing.rows.map((row) => String(row.account_principal_id));
+      if (mode === 'update_by_id') {
+        if (options.prepareById) {
+          const prepared = await options.prepareById(
+            { reference: currentRecord!, scimMembers: carriers },
+            client,
+          );
+          displayName = validateOptionalText(prepared.displayName, 'displayName', DISPLAY_NAME_MAX_OCTETS);
+          scimExternalId = validateOptionalText(
+            prepared.scimExternalId, 'externalId', SCIM_EXTERNAL_ID_MAX_OCTETS,
+          );
+          wanted = [...new Set(prepared.members.map((id) => requireUuid(id, 'members')))];
+          if (wanted.length > bounds.scimMaxMembers) {
+            throw err(
+              413,
+              'DIRECTORY_SCIM_MEMBERS_TOO_MANY',
+              `this Group carries ${wanted.length} members and DIRECTORY_SCIM_MAX_MEMBERS is ${bounds.scimMaxMembers}: `
+                + 'the push is refused rather than truncated, because a truncated membership is a silent access change. '
+                + 'Raise the bound deliberately, or split the group at the directory.',
+            );
+          }
+        }
+        const refreshed = await this.upsertReferences(client, ledger, [ref], { displayName, scimExternalId });
+        currentRecord = refreshed.get(ref)!;
+      }
+      const reference = currentRecord!;
       const affected = [...new Set([...carriers, ...wanted])];
       await takeAccountLocks(client, ledger, affected);
 
@@ -831,6 +1005,16 @@ export class DirectoryCarriageService {
       }
       const reference = mapReference(current.rows[0]);
       await takeReferenceLocks(client, ledger, [reference.externalGroupRef]);
+
+      // Re-verify under the reference lock so a concurrent delete does not
+      // succeed or observe stale existence.
+      const stillPresent = await client.query(
+        'SELECT * FROM directory_group_references WHERE id = $1 AND identity_provider_id = $2',
+        [reference.id, identityProviderId],
+      );
+      if (stillPresent.rows.length === 0) {
+        throw err(404, 'DIRECTORY_GROUP_REFERENCE_NOT_FOUND', 'No such directory group reference');
+      }
 
       const bound = await client.query(
         'SELECT id, name FROM groups WHERE identity_provider_id = $1 AND external_group_ref = $2',
@@ -1022,6 +1206,16 @@ export class DirectoryCarriageService {
       const reference = mapReference(current.rows[0]);
       await takeReferenceLocks(client, ledger, [reference.externalGroupRef]);
 
+      // Re-verify under the reference lock so a concurrent delete does not
+      // succeed or observe stale existence.
+      const stillPresent = await client.query(
+        'SELECT * FROM directory_group_references WHERE id = $1 AND identity_provider_id = $2',
+        [reference.id, identityProviderId],
+      );
+      if (stillPresent.rows.length === 0) {
+        throw err(404, 'DIRECTORY_GROUP_REFERENCE_NOT_FOUND', 'No such directory group reference');
+      }
+
       const bound = await client.query(
         'SELECT id, name FROM groups WHERE identity_provider_id = $1 AND external_group_ref = $2',
         [identityProviderId, reference.externalGroupRef],
@@ -1112,6 +1306,17 @@ export class DirectoryCarriageService {
       }
       const reference = mapReference(current.rows[0]);
       await takeReferenceLocks(client, ledger, [reference.externalGroupRef]);
+
+      // Re-verify under the reference lock so a concurrent delete does not
+      // succeed twice or emit duplicate delete audit events.
+      const stillPresent = await client.query(
+        'SELECT * FROM directory_group_references WHERE id = $1 AND identity_provider_id = $2',
+        [reference.id, identityProviderId],
+      );
+      if (stillPresent.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return null;
+      }
 
       const carriers = await client.query(
         'SELECT DISTINCT account_principal_id FROM account_directory_group_references WHERE directory_group_reference_id = $1',
@@ -1259,6 +1464,53 @@ export class DirectoryCarriageService {
   }
 
   /**
+   * Paged, server-searched catalog projection (root vs steward).
+   * Visibility projection runs inside SQL BEFORE `q`, `COUNT(*)`, `LIMIT`, and `OFFSET`
+   * so unprojected rows never count toward `total` or appear in pages.
+   */
+  async pageReferences(scope: CatalogScope, page: DirectoryCatalogPageRequest): Promise<DirectoryCatalogPage> {
+    const projection = await this.catalogProjection(scope);
+    if (!projection) {
+      return { references: [], total: 0, hasMore: false, nextOffset: null };
+    }
+    const filterParams: unknown[] = projection.kind === 'steward'
+      ? [projection.principalId, [...GROUP_STEWARD_ROLES]]
+      : [];
+    let qCondition = '';
+    if (page.q) {
+      filterParams.push(`%${escapeCatalogLike(page.q)}%`);
+      const needle = `$${filterParams.length}`;
+      qCondition = `(COALESCE(dgr.display_name, '') ILIKE ${needle} ESCAPE '\\' OR dgr.external_group_ref ILIKE ${needle} ESCAPE '\\')`;
+    }
+
+    const pageParams = [...filterParams, page.limit + 1, page.offset];
+    const limitIdx = filterParams.length + 1;
+    const offsetIdx = filterParams.length + 2;
+
+    const selectSql = projection.kind === 'steward'
+      ? `${STEWARD_CATALOG_SELECT}${qCondition ? ` AND ${qCondition}` : ''} ORDER BY ${CATALOG_ORDER} LIMIT $${limitIdx} OFFSET $${offsetIdx}`
+      : `${CATALOG_SELECT}${qCondition ? ` WHERE ${qCondition}` : ''} ORDER BY ${CATALOG_ORDER} LIMIT $${limitIdx} OFFSET $${offsetIdx}`;
+    const countSql = projection.kind === 'steward'
+      ? `${STEWARD_PROJECTED_CTE} SELECT count(*)::int AS total FROM directory_group_references dgr WHERE ${STEWARD_CATALOG_WHERE}${qCondition ? ` AND ${qCondition}` : ''}`
+      : `SELECT count(*)::int AS total FROM directory_group_references dgr${qCondition ? ` WHERE ${qCondition}` : ''}`;
+
+    const [result, counted] = await Promise.all([
+      pool.query(selectSql, pageParams),
+      pool.query(countSql, filterParams),
+    ]);
+    const total = Number(counted.rows[0]?.total ?? 0);
+    const pageRows = result.rows.slice(0, page.limit);
+    const hasMore = result.rows.length > page.limit;
+    const nextOffset = hasMore ? page.offset + pageRows.length : null;
+    return {
+      references: pageRows.map(mapCatalogRow),
+      total,
+      hasMore,
+      nextOffset,
+    };
+  }
+
+  /**
    * One catalog row, or `null` when it is outside the projection.
    *
    * The caller answers `null` with the SAME 404 it answers for an id that does
@@ -1346,18 +1598,35 @@ export class DirectoryCarriageService {
 
   async listReferencesForProvider(
     identityProviderId: string,
-    page: { startIndex: number; count: number },
+    page: {
+      startIndex: number;
+      count: number;
+      /** A parsed SCIM filter (`parseGroupFilter`). Matched against what the
+       *  SCIM resource RENDERS: `displayName` is the display name falling back
+       *  to the ref, compared case-insensitively (`caseExact: false`);
+       *  `externalId` is the client's own identifier, compared byte-exactly. */
+      filter?: { attribute: 'displayName' | 'externalId'; value: string };
+    },
   ): Promise<{ totalResults: number; resources: Array<DirectoryGroupReferenceRecord & { members: string[] }> }> {
+    const params: unknown[] = [identityProviderId];
+    let predicate = 'identity_provider_id = $1';
+    if (page.filter?.attribute === 'displayName') {
+      params.push(page.filter.value);
+      predicate += ` AND lower(COALESCE(display_name, external_group_ref)) = lower($${params.length})`;
+    } else if (page.filter?.attribute === 'externalId') {
+      params.push(page.filter.value);
+      predicate += ` AND scim_external_id = $${params.length}`;
+    }
     const total = await pool.query(
-      'SELECT count(*)::int AS n FROM directory_group_references WHERE identity_provider_id = $1',
-      [identityProviderId],
+      `SELECT count(*)::int AS n FROM directory_group_references WHERE ${predicate}`,
+      params,
     );
     const rows = await pool.query(
       `SELECT * FROM directory_group_references
-        WHERE identity_provider_id = $1
+        WHERE ${predicate}
         ORDER BY external_group_ref
-        LIMIT $2 OFFSET $3`,
-      [identityProviderId, page.count, Math.max(page.startIndex - 1, 0)],
+        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, page.count, Math.max(page.startIndex - 1, 0)],
     );
     const resources = [];
     for (const row of rows.rows) {
@@ -1415,13 +1684,20 @@ const CATALOG_SELECT = `
  * `CATALOG_SELECT`, it names no identity at any depth (A-L35-c). It ends in a
  * WHERE clause so a point read appends `AND dgr.id = $3`.
  */
-const STEWARD_CATALOG_SELECT = `
+const STEWARD_PROJECTED_CTE = `
   WITH projected AS (
     SELECT DISTINCT member.account_principal_id
       FROM (${liveStewardRows({ group: null, account: '$1', roles: '$2::text[]' })}) live_role
       JOIN group_members member ON member.group_id = live_role.group_id
       JOIN principals carrier ON carrier.id = member.account_principal_id AND carrier.status = 'active'
-  )
+  )`;
+
+const STEWARD_CATALOG_WHERE = `EXISTS (SELECT 1 FROM account_directory_group_references carried
+                  WHERE carried.directory_group_reference_id = dgr.id
+                    AND carried.account_principal_id IN (SELECT account_principal_id FROM projected))`;
+
+const STEWARD_CATALOG_SELECT = `
+  ${STEWARD_PROJECTED_CTE}
   SELECT dgr.id, dgr.identity_provider_id, dgr.external_group_ref, dgr.display_name,
          dgr.scim_external_id, dgr.first_seen_at, dgr.last_seen_at, dgr.updated_at,
          (SELECT count(DISTINCT adgr.account_principal_id)::int
@@ -1437,9 +1713,7 @@ const STEWARD_CATALOG_SELECT = `
     LEFT JOIN groups g
       ON g.identity_provider_id = dgr.identity_provider_id
      AND g.external_group_ref = dgr.external_group_ref
-   WHERE EXISTS (SELECT 1 FROM account_directory_group_references carried
-                  WHERE carried.directory_group_reference_id = dgr.id
-                    AND carried.account_principal_id IN (SELECT account_principal_id FROM projected))`;
+   WHERE ${STEWARD_CATALOG_WHERE}`;
 
 /** Sort at READ, on (display_name NULLS LAST, ref): the provider's own order is
  *  not ours to keep, and there is no `ordinal` column to keep it in. The

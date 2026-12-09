@@ -30,7 +30,11 @@ jest.mock('../services/PrincipalService', () => ({
   },
 }));
 jest.mock('../services/AuthorizationRepository', () => ({
-  authorizationRepository: { authorizedIds: async () => new Set<string>() },
+  authorizationRepository: {
+    authorizedIds: async () => new Set<string>(),
+    // Card bb88d00b round 2: the caller-facing feed renders each type's list scope into its one statement.
+    listScope: (_actor: unknown, type: string) => ({ type, from: 'fixture_scope', id: 'fixture_scope.id', render: () => ({ sql: 'FALSE', params: [] }) }),
+  },
 }));
 import { ConnectorNotificationService } from '../services/ConnectorNotificationService';
 
@@ -112,8 +116,8 @@ describe('with the wake dispatcher wired', () => {
 
   test.each([
     ['?wake=0'], ['?wake=true'], ['?wake=1&wake=1'], ['?cursor=0&wake=1&token=x'],
-    // Owner ruling E462: 1 and 2 are the only protocols.
-    ['?wake=3'], ['?wake=02'], ['?wake=1&wake=2'],
+    // Owner ruling E462 + E1058 + E1113: 1, 2, and 3 (Decision Wake & Shepherd wakes) are the only protocols; 4 and malformed strings stay refused.
+    ['?wake=4'], ['?wake=02'], ['?wake=1&wake=2'],
   ])('refuses a malformed wake opt-in %s before authentication', async (suffix) => {
     expect(await connect(issue('hermes'), suffix)).toBe(400);
     expect(wake.attach).not.toHaveBeenCalled();
@@ -124,6 +128,13 @@ describe('with the wake dispatcher wired', () => {
     expect(await statusOf(ws)).toEqual({ type: 'wake.status', enabled: true });
     await until(() => inbox.get(ws)?.find(frame => frame.type === 'events'));
     expect(wake.attach).toHaveBeenCalledWith(expect.anything(), 'hermes');
+  });
+
+  test('a wake=3 socket registers with protocol 3 and emits wake.status', async () => {
+    const ws = await connect(issue('hermes'), '?cursor=0&wake=3') as WebSocket;
+    expect(await statusOf(ws)).toEqual({ type: 'wake.status', enabled: true });
+    await until(() => inbox.get(ws)?.find(frame => frame.type === 'events'));
+    expect(wake.attach).toHaveBeenCalledWith(expect.anything(), 'hermes', 3);
   });
 
   test('a principal that is not a published connector is told why it gets no wakes', async () => {

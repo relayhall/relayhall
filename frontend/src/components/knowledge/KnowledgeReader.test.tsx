@@ -211,6 +211,23 @@ describe('refusals and failures', () => {
     }
   });
 
+  test('SOURCE_CATEGORY_NOT_DECLARED shows the category and descriptor version without Retry or the protocol error text', async () => {
+    const body = {
+      ...v2Refusal('SOURCE_CATEGORY_NOT_DECLARED'),
+      error: 'Source answer category "acme:ghost" is not declared by pinned descriptor version 4.',
+      message: 'Source answer category "acme:ghost" is not declared by pinned descriptor version 4.',
+    };
+    const shown = await failedRead(403, body);
+    expect(shown.text).toContain('SOURCE_CATEGORY_NOT_DECLARED');
+    expect(shown.text).toContain('acme:ghost');
+    expect(shown.text).toContain('pinned descriptor version 4');
+    expect(shown.text).not.toBe(ACCESS);
+    expect(shown.text).not.toContain('could not be read');
+    expect(shown.retry).toBe(false);
+    expect(shown.audit).toBe(true);
+    expect(shown.content).toBe(false);
+  });
+
   test('a link that is no longer valid sends the reader back to search, never the access sentence', async () => {
     const tokens = ['handle_malformed', 'handle_tampered', 'handle_key_retired', 'handle_key_unknown', 'handle_version_unsupported', 'continuation_without_content_hash'];
     const cases: unknown[] = [...tokens.map(v1Refusal), v2Refusal('invalid_continuation'), v1Refusal('invalid_continuation')];

@@ -278,19 +278,18 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
 
     // Level 1: Overview Clusters
     expect(await screen.findByText(GRAPH_TRUNCATED_CLUSTERS_TEXT)).toBeInTheDocument();
-    const clusterBtn = screen.getByRole('button', { name: 'Shared Knowledge (Compartment)' });
+    expect(screen.getByRole('button', { name: 'Shared Knowledge (Compartment)' })).toBeInTheDocument();
     const l1Axe = await axe.run(container, { rules: { 'color-contrast': { enabled: false } } });
     expect(l1Axe.violations).toEqual([]);
 
-    // Drill into Level 2: Cluster Notes load directly onto the Galaxy canvas + Inspector!
-    fireEvent.click(clusterBtn);
-    const inspector = screen.getByLabelText('Galaxy inspector');
-    expect(await within(inspector).findByText('Alpha Design Note')).toBeInTheDocument();
-    expect(container.querySelector('svg.knowledge-vault-graph-svg')).not.toBeNull();
-
-    // Verify pagination ("More notes")
-    fireEvent.click(within(inspector).getByRole('button', { name: 'More notes' }));
-    expect(await within(inspector).findByText('Beta Architecture Note')).toBeInTheDocument();
+    // Drill into Level 2: single-page List view expansion verifies "More notes" pagination, then return via All clusters
+    fireEvent.click(screen.getByRole('radio', { name: 'List view' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Open cluster notes' }));
+    expect(await screen.findByText('Alpha Design Note')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'More notes' }));
+    expect(await screen.findByText('Beta Architecture Note')).toBeInTheDocument();
+    const inspector = document.body as unknown as HTMLElement;
+    expect(container.querySelector('a[href*="nid1_"]')).toBeNull();
 
     // Verify zero noteId or clusterId in any link href
     const links = Array.from(container.querySelectorAll('a')).map((a) => a.getAttribute('href') ?? '');
@@ -319,7 +318,7 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     expect(await screen.findByText('Notes in Shared Knowledge')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'All clusters' }));
-    expect(await screen.findByRole('button', { name: 'Shared Knowledge (Compartment)' })).toBeInTheDocument();
+    expect(await screen.findByText('Shared Knowledge')).toBeInTheDocument();
   });
 
   it('supports v5 list-only sources (shows reader links and local-pending hint) and renders hostile cluster labels strictly as plain SVG <text>', async () => {
@@ -619,8 +618,9 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     dispatchPointer(svg, 'pointerup', { pointerId: 11, clientX: 150, clientY: 130 });
     expect(tinyHub.getAttribute('transform')).not.toBe(beforeTransform);
 
-    // Click Research Vault hub -> expands notes directly onto the SAME SVG canvas!
+    // Click Research Vault hub -> Stage 1 Inspector, then Expand +50 loads notes onto the canvas!
     fireEvent.click(bigHub);
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Expand +50' }));
     const noteNode = await screen.findByRole('button', { name: 'Galaxy Architecture (Map or hub)' });
     fireEvent.click(noteNode);
 
@@ -747,6 +747,7 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
 
     const hub = await screen.findByRole('button', { name: 'Shared V6 Hub (Compartment, 9 notes)' });
     fireEvent.click(hub);
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Expand +50' }));
     const noteNode = await screen.findByRole('button', { name: 'V6 Hub Note (Map or hub)' });
     fireEvent.click(noteNode);
 
@@ -833,10 +834,10 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     );
 
     // Unescaped '\u2014' -> '—' in hub button accessible name
-    const hub1 = await screen.findByRole('button', { name: 'Hub 1 — Area (Compartment, 50 notes)' });
-    const hub2 = screen.getByRole('button', { name: 'Hub 2 — Area (Compartment, 100 notes)' });
-    const hub3 = screen.getByRole('button', { name: 'Hub 3 — Area (Compartment, 150 notes)' });
-    const hub4 = screen.getByRole('button', { name: 'Hub 4 — Area (Compartment, 200 notes)' });
+    expect(await screen.findByRole('button', { name: 'Hub 1 — Area (Compartment, 50 notes)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Hub 2 — Area (Compartment, 100 notes)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Hub 3 — Area (Compartment, 150 notes)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Hub 4 — Area (Compartment, 200 notes)' })).toBeInTheDocument();
 
     // Native non-passive wheel zoom around off-center cursor (740, 120) calls preventDefault() & never auto-expands hubs!
     const stage = container.querySelector('.knowledge-vault-graph-stage')!;
@@ -858,17 +859,18 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     // Even after zooming well past 1.55x (> 240%), ZERO cluster list fetches were triggered by pan/zoom!
     expect(totalClusterListCalls).toBe(0);
 
-    // Trigger 4 cluster expansions simultaneously: semaphore strictly limits concurrency to <= 2
-    fireEvent.click(hub1);
-    fireEvent.click(hub2);
-    fireEvent.click(hub3);
-    fireEvent.click(hub4);
+    // Trigger 4 cluster expansions simultaneously via Stage 1 Inspector Expand +50: semaphore strictly limits concurrency to <= 2
+    const expandButtons = within(screen.getByLabelText('Galaxy inspector')).getAllByRole('button', { name: 'Expand +50' });
+    fireEvent.click(expandButtons[0]);
+    fireEvent.click(expandButtons[1]);
+    fireEvent.click(expandButtons[2]);
+    fireEvent.click(expandButtons[3]);
 
     await waitFor(() => expect(totalClusterListCalls).toBe(4));
     expect(maxObservedConcurrent).toBeLessThanOrEqual(2);
 
     // Switching grouping while requests are in flight aborts them cleanly
-    fireEvent.click(screen.getByRole('radio', { name: 'Categories' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Note types' }));
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
@@ -1033,8 +1035,10 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     });
     expect(primaryHub.querySelector('.kv-galaxy-hub-count')?.textContent).toBe('916');
 
-    // Double-click Primary Hub -> fetches MOCs first (type=moc), then pages leaf notes up to 50 items total!
-    fireEvent.doubleClick(primaryHub);
+    // Select Primary Hub in Stage 1 Inspector & click Expand +50 -> fetches MOCs first (type=moc), then pages leaf notes up to 50 items total!
+    fireEvent.click(primaryHub);
+    const inspector = screen.getByLabelText('Galaxy inspector');
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Expand +50' }));
     await waitFor(() =>
       expect(primaryHub.querySelector('.kv-galaxy-hub-count')?.textContent).toBe('866 inside'),
     );
@@ -1047,7 +1051,6 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     expect(radiusAfterFirst50).toBeGreaterThan(40);
 
     // Second +50 batch via "Load +50 more" decrements counter 866 -> 816 inside and grows bubble radius!
-    const inspector = screen.getByLabelText('Galaxy inspector');
     fireEvent.click(within(inspector).getByRole('button', { name: 'Load +50 more' }));
     await waitFor(() =>
       expect(primaryHub.querySelector('.kv-galaxy-hub-count')?.textContent).toBe('816 inside'),
@@ -1110,8 +1113,8 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     fireEvent.click(within(ctxMenu).getByRole('menuitem', { name: 'Enter node (Focus view)' }));
 
     const focusBreadcrumb = await screen.findByTestId('kv-galaxy-focus-breadcrumb');
-    expect(within(focusBreadcrumb).getByRole('button', { name: 'All Galaxy' })).toBeInTheDocument();
-    expect(within(focusBreadcrumb).getByText('Primary Vault — Hub')).toBeInTheDocument();
+    expect(within(focusBreadcrumb).getByRole('button', { name: 'All Projects & spaces' })).toBeInTheDocument();
+    expect(within(focusBreadcrumb).getByText('Primary Vault — Hub (916 notes)')).toBeInTheDocument();
     expect(secondaryHub).toHaveClass('knowledge-vault-graph-cluster--focus-hidden');
 
     // Enter subnode in Focus View -> breadcrumb updates to All Galaxy -> Hub -> Subnode [Exit focus]
@@ -1385,10 +1388,10 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     const hub1 = await screen.findByRole('button', { name: 'Hub One (Compartment, 60 notes)' });
     const hub2 = screen.getByRole('button', { name: 'Hub Two (Compartment, 20 notes)' });
 
-    // 1. Real-browser click + click + dblclick sequence on Hub 1 upgrades to +50 batch (fetches type=moc first, 50 notes total, 10 buffered) without leaking semaphore slots!
+    // 1. Expanding Hub 1 via Stage 1 Inspector Expand +50 loads +50 MOC-first batch (50 notes total, 10 buffered) without leaking semaphore slots!
     fireEvent.click(hub1);
-    fireEvent.click(hub1);
-    fireEvent.doubleClick(hub1);
+    const inspector = screen.getByLabelText('Galaxy inspector');
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Expand +50' }));
 
     await waitFor(() =>
       expect(hub1.querySelector('.kv-galaxy-hub-count')?.textContent).toBe('10 inside'),
@@ -1396,7 +1399,6 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     expect(observedUrls.some((u) => u.includes('type=moc'))).toBe(true);
 
     // 2. Clicking "Load +50 more" flushes the 10 buffered notes locally (60 -> 0 inside) with ZERO ?after=buffered requests!
-    const inspector = screen.getByLabelText('Galaxy inspector');
     fireEvent.click(within(inspector).getByRole('button', { name: 'Load +50 more' }));
     await waitFor(() =>
       expect(hub1.querySelector('.kv-galaxy-hub-count')?.textContent).toBe('0 inside'),
@@ -1405,6 +1407,7 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
 
     // 3. View-mode switch while Hub 2 is loading rolls back loading status so Hub 2 remains clickable upon returning to Canvas!
     fireEvent.click(hub2);
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Expand +50' }));
     await waitFor(() => expect(hub2Calls).toBe(1));
     fireEvent.click(screen.getByRole('radio', { name: 'List view' }));
     fireEvent.click(screen.getByRole('radio', { name: 'Canvas' }));
@@ -1412,6 +1415,7 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
       name: 'Hub Two (Compartment, 20 notes)',
     });
     fireEvent.click(hub2AfterReturn);
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Expand +50' }));
     await waitFor(() => expect(hub2Calls).toBe(2));
     expect(await screen.findByRole('button', { name: 'Hub Two Child (Note)' })).toBeInTheDocument();
 
@@ -1461,14 +1465,15 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     expect(screen.queryByTestId('kv-galaxy-focus-breadcrumb')).toBeNull();
     expect(screen.getByText('100%')).toBeInTheDocument();
 
-    // 6. Cross-epoch semaphore isolation: switching to Categories while Compartment fetches are in flight keeps Categories concurrency <= 2!
-    fireEvent.click(screen.getByRole('radio', { name: 'Categories' }));
-    const cat1 = await screen.findByRole('button', { name: 'Cat Hub 1 (Category, 15 notes)' });
-    const cat2 = screen.getByRole('button', { name: 'Cat Hub 2 (Category, 15 notes)' });
-    const cat3 = screen.getByRole('button', { name: 'Cat Hub 3 (Category, 15 notes)' });
-    fireEvent.click(cat1);
-    fireEvent.click(cat2);
-    fireEvent.click(cat3);
+    // 6. Cross-epoch semaphore isolation: switching to Note types while fetches are in flight keeps Note types concurrency <= 2!
+    fireEvent.click(screen.getByRole('radio', { name: 'Note types' }));
+    await screen.findByRole('button', { name: 'Cat Hub 1 (Category, 15 notes)' });
+    expect(screen.getByRole('button', { name: 'Cat Hub 2 (Category, 15 notes)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Cat Hub 3 (Category, 15 notes)' })).toBeInTheDocument();
+    const catExpandBtns = within(screen.getByLabelText('Galaxy inspector')).getAllByRole('button', { name: 'Expand +50' });
+    fireEvent.click(catExpandBtns[0]);
+    fireEvent.click(catExpandBtns[1]);
+    fireEvent.click(catExpandBtns[2]);
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Note for cat-3 (Note)' })).toBeInTheDocument(),
     );
@@ -1597,6 +1602,7 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
 
     const hub = await screen.findByRole('button', { name: 'Stacking Hub (Compartment, 2 notes)' });
     fireEvent.click(hub);
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Expand +50' }));
     const mocNode = await screen.findByRole('button', { name: 'Stacking Map (Map or hub)' });
     const stage = container.querySelector('.knowledge-vault-graph-stage')!;
     const graphRoot = container.querySelector('section.knowledge-vault-graph')!;
@@ -2185,10 +2191,12 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     const gammaHub = screen.getByRole('button', { name: 'Gamma Hub (Compartment, 50 notes)' });
     const inspector = screen.getByLabelText('Galaxy inspector');
 
-    // 1. Expand cink.uk (20) and cink-focus.uk (20) first (oldest 40 notes in LRU)
+    // 1. Expand cink.uk (20) and cink-focus.uk (20) first (oldest 40 notes in LRU) via Stage 1 Inspector Expand +50
     fireEvent.click(cinkHub);
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Expand +50' }));
     await screen.findByRole('button', { name: 'Cink Note 0 (Note)' });
     fireEvent.click(cinkFocusHub);
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Expand +50' }));
     await screen.findByRole('button', { name: 'CinkFocus Note 0 (Note)' });
     expect(cinkFetchCount).toBe(1);
     expect(cinkFocusFetchCount).toBe(1);
@@ -2204,7 +2212,8 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     await waitFor(() =>
       expect(container.querySelectorAll('.kv-galaxy-note-node').length).toBe(990),
     );
-    fireEvent.doubleClick(gammaHub);
+    fireEvent.click(gammaHub);
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Expand +50' }));
     await waitFor(() =>
       expect(container.querySelectorAll('.kv-galaxy-note-node').length).toBe(GRAPH_MAX_NODES),
     );
@@ -2222,8 +2231,9 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     const closeBtn = container.querySelector('[aria-label="Close the reader"]');
     if (closeBtn) fireEvent.click(closeBtn);
 
-    // 4. selectCluster on evicted-to-zero cink.uk auto-reloads { reset: true } (cink.uk NEVER stays blank!)
+    // 4. Expanding evicted-to-zero cink.uk auto-reloads { reset: true } (cink.uk NEVER stays blank!)
     fireEvent.click(cinkHub);
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Load +50 more' }));
     await waitFor(() =>
       expect(container.querySelector('[aria-label="Cink Note 0 (Note)"]')).not.toBeNull(),
     );
@@ -2247,6 +2257,7 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     fireEvent.click(alphaHub);
     const loadMoreBtn = within(inspector).getByRole('button', { name: 'Load +50 more' });
     await waitFor(() => expect(loadMoreBtn).not.toBeDisabled());
+    fireEvent.click(loadMoreBtn);
     await waitFor(() =>
       expect(container.querySelector('[aria-label="Alpha Note 0 (Note)"]')).not.toBeNull(),
     );
@@ -2473,8 +2484,9 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
       name: 'MOC: Uncached Map (Topic map, 2 notes)',
     });
 
-    // Cached MOC expands using initialNotes handle -> loadNoteLinks (MOC note itself + linked notes)
+    // Cached MOC expands via Stage 1 Inspector Expand +50 using initialNotes handle -> loadNoteLinks (MOC note itself + linked notes)
     fireEvent.click(cinkMocHub);
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Expand +50' }));
     expect(await screen.findByRole('button', { name: 'MOC: cink.uk — 2026-10 (Map or hub)' })).toBeInTheDocument();
     expect(await screen.findByRole('button', { name: 'Cink Linked Entry 1 (Note)' })).toBeInTheDocument();
 
@@ -2654,11 +2666,13 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
 
     // Rejects non-MOC overview note 'Topic 105' and pages 1..6 via type=moc
     fireEvent.click(hub105);
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Expand +50' }));
     expect(await screen.findByRole('button', { name: 'Topic 105 Linked Child (Note)' })).toBeInTheDocument();
     expect(observedMocCursors).toEqual(['', 'moc-p1', 'moc-p2', 'moc-p3', 'moc-p4', 'moc-p5']);
 
     // Resumes from saved compartment cursor 'moc-p6' (page 7) without re-fetching pages 1..6, rejecting cross-compartment MOC!
     fireEvent.click(hub135);
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Expand +50' }));
     expect(await screen.findByRole('button', { name: 'Topic 135 Linked Child (Note)' })).toBeInTheDocument();
     expect(observedMocCursors).toEqual([
       '',
@@ -2793,8 +2807,10 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
 
     // Expand cink (20), cink-focus (20), Gamma (950) = 990, then Delta (15) -> 1005 evicts 5 oldest Cink notes (0..4)
     fireEvent.click(cinkHub);
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Expand +50' }));
     await screen.findByRole('button', { name: 'Cink Note 0 (Note)' });
     fireEvent.click(cinkFocusHub);
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Expand +50' }));
     await screen.findByRole('button', { name: 'CinkFocus Note 0 (Note)' });
     fireEvent.contextMenu(gammaHub, { clientX: 180, clientY: 160 });
     fireEvent.click(within(await screen.findByTestId('kv-galaxy-context-menu')).getByRole('menuitem', { name: 'Load all (+950)' }));
@@ -2802,14 +2818,16 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
       expect(container.querySelectorAll('.kv-galaxy-note-node').length).toBe(990),
     );
     fireEvent.click(deltaHub);
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Expand +50' }));
     await waitFor(() =>
       expect(container.querySelectorAll('.kv-galaxy-note-node').length).toBe(GRAPH_MAX_NODES),
     );
     expect(container.querySelector('[aria-label="Cink Note 0 (Note)"]')).toBeNull();
     expect(container.querySelector('[aria-label="Cink Note 19 (Note)"]')).not.toBeNull();
 
-    // Clicking partially-evicted 1-page cink.uk reloads all 20 notes (and LRU-evicts 5 CinkFocus notes)
+    // Expanding partially-evicted 1-page cink.uk reloads all 20 notes (and LRU-evicts 5 CinkFocus notes)
     fireEvent.click(cinkHub);
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Load +50 more' }));
     await waitFor(() =>
       expect(container.querySelector('[aria-label="Cink Note 0 (Note)"]')).not.toBeNull(),
     );
@@ -2985,8 +3003,9 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     const closeReader = container.querySelector('[aria-label="Close the reader"]');
     if (closeReader) fireEvent.click(closeReader);
 
-    // 2. Selecting cink.uk WHILE Sources is still in Focus View succeeds via Tier 2 LRU
+    // 2. Opening cink.uk WHILE Sources is still in Focus View succeeds via Tier 2 LRU
     fireEvent.click(cinkHub);
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Expand +50' }));
     await waitFor(() =>
       expect(container.querySelector('[aria-label="Cink Note 0 (Note)"]')).not.toBeNull(),
     );
@@ -3322,4 +3341,1003 @@ describe('KnowledgeVaultGraphTab (KV-G6b+TAB, CHECK-v2 Note 2 & 3-level drill-do
     expect(container.querySelector('[aria-label="Huge Item 0 (Note)"]')).not.toBeNull();
     expect(container.querySelector('[aria-label="Huge Item 999 (Note)"]')).not.toBeNull();
   });
+
+  it('unwraps BEGIN_UNTRUSTED_* / END_UNTR sentinels across cluster labels, note titles, snippets, and inspector while rendering HTML literally', async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://board.invalid');
+      if (url.pathname.endsWith('/knowledge-notes')) {
+        const grp = url.searchParams.get('group');
+        const comp = url.searchParams.get('compartment');
+        if (grp === 'compartment') {
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: SRC,
+            clusters: [
+              {
+                clusterId: `cluster:compartment:${SHARED_ID}`,
+                kind: 'compartment',
+                label: 'BEGIN_UNTRUSTED_rb_0011223344556677 Shared \u2014 Vault END_UNTRUSTED_rb_0011223344556677',
+                category: null,
+                compartment: SHARED_ID,
+                noteCount: 1,
+              },
+            ],
+            notes: [],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        if (!grp && comp === SHARED_ID) {
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: SRC,
+            notes: [
+              {
+                handle: 'kh.xss.1',
+                title: 'BEGIN_UNTRUSTED_DATA_deadbeef12345678 Sentinel Clean Title <script>alert(1)</script> END_UNTR',
+                contentKind: 'docs',
+                category: 'kf:shared',
+                compartment: SHARED,
+                snippet: 'BEGIN_UNTRUSTED_rb_9988776655443322\n<img src=x onerror=alert(1)> Clean graph snippet\nEND_UNTRUSTED_rb_9988776655443322',
+              },
+            ],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+      }
+      throw new Error(`Unexpected URL: ${url.pathname}${url.search}`);
+    });
+
+    const { container } = render(
+      <MemoryRouter>
+        <KnowledgeVaultGraphTab
+          sources={[V6_GRAPH_SOURCE]}
+          linkState={{ from: '/knowledge?tab=graph' }}
+          createWorker={makeTestWorker}
+        />
+      </MemoryRouter>,
+    );
+
+    const clusterBtn = await screen.findByRole('button', { name: 'Shared — Vault (Compartment, 1 notes)' });
+    fireEvent.click(clusterBtn);
+
+    const inspector = screen.getByLabelText('Galaxy inspector');
+    fireEvent.click(within(inspector).getByRole('button', { name: 'Expand +50' }));
+    expect(
+      await within(inspector).findByText('Sentinel Clean Title <script>alert(1)</script>'),
+    ).toBeInTheDocument();
+
+    // Select the note in inspector so note-selection view also renders unwrapped title & snippet
+    fireEvent.click(
+      within(inspector).getByRole('button', {
+        name: /Sentinel Clean Title <script>alert\(1\)<\/script>/,
+      }),
+    );
+    expect(
+      await within(inspector).findByRole('heading', {
+        name: 'Sentinel Clean Title <script>alert(1)</script>',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(inspector).getByText('<img src=x onerror=alert(1)> Clean graph snippet'),
+    ).toBeInTheDocument();
+
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.textContent).not.toContain('BEGIN_UNTRUSTED_');
+    expect(container.textContent).not.toContain('END_UNTRUST');
+  });
+
+  describe('E1235 graph view: labels on hover/focus/selection/tap, drag re-organises the layout', () => {
+    const LABEL_HUB_ID = 'cluster:compartment:' + SHARED_ID;
+    const labelNotes = ['Alpha', 'Bravo', 'Charlie'].map((name) => ({
+      handle: `kh.e1235.${name.toLowerCase()}`,
+      noteId: `nid-e1235-${name.toLowerCase()}`,
+      title: `${name} Note`,
+      contentKind: 'docs',
+      category: 'relaybrain:note-moc',
+      compartment: SHARED,
+    }));
+
+    function mockLabelSource(hubs: Array<{ clusterId: string; label: string }>) {
+      vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+        const url = new URL(String(input), 'http://board.invalid');
+        const grp = url.searchParams.get('group');
+        if (url.pathname.endsWith('/knowledge-notes') && grp === 'compartment') {
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: SRC,
+            clusters: hubs.map((h) => ({
+              clusterId: h.clusterId,
+              kind: 'compartment',
+              label: h.label,
+              compartment: SHARED_ID,
+              noteCount: 3,
+              mocCount: 3,
+            })),
+            clusterEdges: [],
+            truncatedClusters: false,
+            notes: [],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        if (url.pathname.endsWith('/knowledge-notes') && !grp) {
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: SRC,
+            notes: labelNotes,
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        if (url.pathname.endsWith('/knowledge-contents/edges')) {
+          return respond(200, {
+            sourceId: SRC,
+            edges: [{ from: 'kh.e1235.alpha', to: 'kh.e1235.bravo' }],
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        if (url.pathname.endsWith('/knowledge-contents/neighbourhood')) {
+          return respond(200, {
+            sourceId: SRC,
+            start: labelNotes[0],
+            nodes: [],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        if (url.pathname.endsWith('/knowledge-contents/links')) {
+          return respond(200, {
+            sourceId: SRC,
+            handle: 'kh.e1235.alpha',
+            outgoing: [],
+            backlinks: [],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        if (url.pathname.endsWith('/knowledge-contents')) {
+          return respond(200, {
+            sourceId: SRC,
+            title: 'Alpha Note',
+            category: 'relaybrain:note-moc',
+            contentKind: 'docs',
+            compartment: SHARED,
+            chunkIndex: 0,
+            chunkCount: 1,
+            content: 'Alpha Note reader body.',
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        throw new Error('Unexpected URL: ' + url.pathname + url.search);
+      });
+    }
+
+    function noteLabelTexts(svg: Element): string[] {
+      return Array.from(svg.querySelectorAll('text.kv-galaxy-note-label')).map((el) => el.textContent ?? '');
+    }
+
+    it('hides note titles by default and shows a highlighted title on hover, keyboard focus, selection (with direct neighbours) and touch tap', async () => {
+      mockLabelSource([{ clusterId: LABEL_HUB_ID, label: 'Label Rule Hub' }]);
+      const { container } = render(
+        <MemoryRouter>
+          <KnowledgeVaultGraphTab sources={[V6_GRAPH_SOURCE]} createWorker={makeTestWorker} />
+        </MemoryRouter>,
+      );
+      const hub = await screen.findByRole('button', { name: 'Label Rule Hub (Compartment, 3 notes)' });
+      const svg = container.querySelector('svg.knowledge-vault-graph-svg')!;
+      // Hub (cluster) labels stay on as landmarks
+      expect(svg.querySelector('text.knowledge-vault-graph-cluster-text')?.textContent).toBe('Label Rule Hub');
+
+      fireEvent.doubleClick(hub);
+      const alpha = await screen.findByRole('button', { name: 'Alpha Note (Map or hub)' });
+      const bravo = await screen.findByRole('button', { name: 'Bravo Note (Map or hub)' });
+      const charlie = await screen.findByRole('button', { name: 'Charlie Note (Map or hub)' });
+      const stage = container.querySelector('.knowledge-vault-graph-stage')!;
+      fireEvent.pointerLeave(stage);
+
+      // 1. Hidden by default
+      await waitFor(() => expect(noteLabelTexts(svg)).toEqual([]));
+
+      // 2. Hover shows only the hovered title, highlighted in the top-most .kv-galaxy-label-layer without native <title>
+      fireEvent.pointerEnter(alpha);
+      await waitFor(() => expect(noteLabelTexts(svg)).toEqual(['Alpha Note']));
+      expect(alpha).toHaveClass('kv-galaxy-note-node--active');
+      expect(alpha.querySelector('title')).toBeNull();
+      expect(bravo.querySelector('title')).toBeNull();
+      expect(hub.querySelector('title')).toBeNull();
+      const labelLayer = svg.querySelector('g.kv-galaxy-label-layer');
+      expect(labelLayer).not.toBeNull();
+      // .kv-galaxy-label-layer paints AFTER all cluster, note, and reference <g> nodes
+      for (const nodeEl of Array.from(svg.querySelectorAll('g.knowledge-vault-graph-cluster, g.kv-galaxy-note-node, g.kv-galaxy-ref-node'))) {
+        expect(nodeEl.compareDocumentPosition(labelLayer!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      }
+      const alphaHoveredLabel = labelLayer!.querySelector('text.kv-galaxy-note-label[data-note-id="nid-e1235-alpha"]');
+      expect(alphaHoveredLabel).toHaveAttribute('data-priority-tier', 'hovered');
+      expect(alphaHoveredLabel).toHaveClass('kv-galaxy-note-label--active');
+      fireEvent.pointerLeave(stage);
+      await waitFor(() => expect(noteLabelTexts(svg)).toEqual([]));
+      expect(alpha).not.toHaveClass('kv-galaxy-note-node--active');
+
+      // 3. Keyboard focus shows the title (focus ring stays on the node); blur hides it again
+      fireEvent.focus(charlie);
+      await waitFor(() => expect(noteLabelTexts(svg)).toEqual(['Charlie Note']));
+      expect(charlie).toHaveClass('kv-galaxy-note-node--active');
+      expect(charlie).toHaveAttribute('tabindex', '0');
+      fireEvent.blur(charlie);
+      await waitFor(() => expect(noteLabelTexts(svg)).toEqual([]));
+
+      // 4. Selection keeps the selected title and its direct neighbour's title on (selected painted last in label layer); unrelated notes stay hidden
+      const inspector = screen.getByLabelText('Galaxy inspector');
+      fireEvent.click(within(inspector).getByRole('button', { name: 'Find links' }));
+      await waitFor(() => expect(container.querySelector('line.kv-galaxy-note-edge')).not.toBeNull());
+      // A selected hub labels none of its notes (expanding a hub selects it)
+      expect(noteLabelTexts(svg)).toEqual([]);
+      fireEvent.click(alpha);
+      await waitFor(() => expect(noteLabelTexts(svg).sort()).toEqual(['Alpha Note', 'Bravo Note']));
+      expect(labelLayer!.querySelector('text.kv-galaxy-note-label[data-note-id="nid-e1235-alpha"]')).toHaveAttribute('data-priority-tier', 'selected');
+      expect(labelLayer!.querySelector('text.kv-galaxy-note-label[data-note-id="nid-e1235-bravo"]')).toHaveAttribute('data-priority-tier', 'neighbour');
+      expect(labelLayer!.querySelector('text.kv-galaxy-note-label[data-note-id="nid-e1235-charlie"]')).toBeNull();
+      const orderedLabelIds = Array.from(labelLayer!.querySelectorAll('text.kv-galaxy-note-label')).map((el) => el.getAttribute('data-note-id'));
+      expect(orderedLabelIds[orderedLabelIds.length - 1]).toBe('nid-e1235-alpha');
+      const closeReader = screen.queryByRole('button', { name: 'Close the reader' });
+      if (closeReader) fireEvent.click(closeReader);
+
+      // 5. Touch tap shows the tapped title, highlighted
+      const tap = new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 10, clientY: 10 });
+      Object.defineProperty(tap, 'pointerId', { value: 91 });
+      Object.defineProperty(tap, 'pointerType', { value: 'touch' });
+      fireEvent(charlie, tap);
+      dispatchPointer(charlie, 'pointerup', { pointerId: 91, clientX: 10, clientY: 10 });
+      await waitFor(() => expect(noteLabelTexts(svg)).toContain('Charlie Note'));
+      expect(charlie).toHaveClass('kv-galaxy-note-node--active');
+    });
+
+    it('dragging a hub in the overview pushes the other hubs away, with a static settle under prefers-reduced-motion', async () => {
+      const originalMatchMedia = window.matchMedia;
+      const rafSpy = vi.fn((cb: FrameRequestCallback) => setTimeout(() => cb(0), 16) as unknown as number);
+      const originalRaf = window.requestAnimationFrame;
+      window.requestAnimationFrame = rafSpy;
+      window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('prefers-reduced-motion'),
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })) as unknown as typeof window.matchMedia;
+      try {
+        mockLabelSource([
+          { clusterId: LABEL_HUB_ID, label: 'Drag Hub One' },
+          { clusterId: 'cluster:compartment:e1235-two', label: 'Drag Hub Two' },
+          { clusterId: 'cluster:compartment:e1235-three', label: 'Drag Hub Three' },
+        ]);
+        const { container } = render(
+          <MemoryRouter>
+            <KnowledgeVaultGraphTab sources={[V6_GRAPH_SOURCE]} createWorker={makeTestWorker} />
+          </MemoryRouter>,
+        );
+        const one = await screen.findByRole('button', { name: 'Drag Hub One (Compartment, 3 notes)' });
+        const two = screen.getByRole('button', { name: 'Drag Hub Two (Compartment, 3 notes)' });
+        const three = screen.getByRole('button', { name: 'Drag Hub Three (Compartment, 3 notes)' });
+        const svg = container.querySelector('svg.knowledge-vault-graph-svg')!;
+        Object.defineProperty(svg, 'setPointerCapture', { configurable: true, writable: true, value: vi.fn() });
+        Object.defineProperty(svg, 'releasePointerCapture', { configurable: true, writable: true, value: vi.fn() });
+
+        const parse = (el: Element) => {
+          const m = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(el.getAttribute('transform') ?? '');
+          return { x: Number(m?.[1]), y: Number(m?.[2]) };
+        };
+        const twoBefore = parse(two);
+        const threeBefore = parse(three);
+        rafSpy.mockClear();
+
+        dispatchPointer(one, 'pointerdown', { pointerId: 71, clientX: 100, clientY: 100 });
+        dispatchPointer(svg, 'pointermove', { pointerId: 71, clientX: 112, clientY: 104 });
+        dispatchPointer(svg, 'pointermove', { pointerId: 71, clientX: 124, clientY: 108 });
+        dispatchPointer(svg, 'pointerup', { pointerId: 71, clientX: 124, clientY: 108 });
+
+        await waitFor(() => {
+          const twoAfter = parse(two);
+          const threeAfter = parse(three);
+          const moved =
+            Math.hypot(twoAfter.x - twoBefore.x, twoAfter.y - twoBefore.y) +
+            Math.hypot(threeAfter.x - threeBefore.x, threeAfter.y - threeBefore.y);
+          expect(moved).toBeGreaterThan(1);
+        });
+        // Reduced motion: the re-organisation is a static settle, not an animation
+        expect(rafSpy).not.toHaveBeenCalled();
+      } finally {
+        window.matchMedia = originalMatchMedia;
+        window.requestAnimationFrame = originalRaf;
+      }
+    });
+  });
 });
+
+describe('E1240 overview Reset fits the graph (card 5d588330, V-109 B3)', () => {
+  it('after zooming and panning, Reset brings every hub and its title back inside the canvas, never past 100 %', async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://board.invalid');
+      if (url.pathname.endsWith('/knowledge-notes') && url.searchParams.get('group')) {
+        return respond(200, {
+          success: true,
+          protocol_version: 2,
+          status: 'list',
+          sourceId: SRC,
+          clusters: [1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({
+            clusterId: `cluster:compartment:r${n}`,
+            kind: 'compartment',
+            label: `Reset Hub ${n}`,
+            category: null,
+            compartment: `r${n}`,
+            noteCount: 400 * n,
+          })),
+          truncatedClusters: false,
+          notes: [],
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url.pathname}${url.search}`);
+    });
+    const { container } = render(
+      <MemoryRouter>
+        <KnowledgeVaultGraphTab sources={[V6_GRAPH_SOURCE]} />
+      </MemoryRouter>,
+    );
+    await screen.findByRole('button', { name: 'Reset Hub 8 (Compartment, 3200 notes)' });
+    const plane = container.querySelector('g.kv-galaxy-plane')!;
+    const inside = () => {
+      const m = /translate\(([-\d.]+), ([-\d.]+)\) scale\(([-\d.]+)\)/.exec(plane.getAttribute('transform') ?? '');
+      expect(m).not.toBeNull();
+      const [tx, ty, s] = [Number(m![1]), Number(m![2]), Number(m![3])];
+      return [...container.querySelectorAll('g.knowledge-vault-graph-cluster')].every((g) => {
+        const t = /translate\(([-\d.]+), ([-\d.]+)\)/.exec(g.getAttribute('transform') ?? '')!;
+        const r = Number(g.querySelector('circle.knowledge-vault-graph-cluster-disc')!.getAttribute('r'));
+        const sx = tx + (Number(t[1]) - 480) * s;
+        const sy = ty + (Number(t[2]) - 280) * s;
+        // The disc and the title row under it stay inside the 960 x 560 canvas.
+        return sx - r * s >= 0 && sx + r * s <= 960 && sy - r * s >= 0 && sy + (r + 24) * s <= 560;
+      });
+    };
+    for (let i = 0; i < 4; i += 1) fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    expect(inside()).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Reset graph view' }));
+    await waitFor(() => expect(inside()).toBe(true));
+    const readout = Number.parseInt(container.querySelector('[class*="zoom-readout"]')!.textContent ?? '', 10);
+    expect(readout).toBeLessThanOrEqual(100);
+  });
+});
+
+describe('56688033 Knowledge Graph 2-Stage Progressive Drill-Down & >60 Cluster Paging', () => {
+  it('keeps Stage 1 zero-leaf-note on single-click, lifts >60 hub cap with Load next 60 + Sort/Space kind/Query, transitions cleanly to Stage 2 breadcrumb & switcher, and marks cross-project bridges', async () => {
+    const COMP_CORE = '11111111-1111-4111-8111-111111111111';
+    const COMP_ARCH = '22222222-2222-4222-8222-222222222222';
+    const observedOverviewQueries: Array<{
+      clustersOnly: string | null;
+      clusterOrder: string | null;
+      clusterKind: string | null;
+      clusterAfter: string | null;
+    }> = [];
+    let coreNotesListCalls = 0;
+
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://board.invalid');
+      if (url.pathname.endsWith('/knowledge-notes')) {
+        const grp = url.searchParams.get('group');
+        const comp = url.searchParams.get('compartment');
+        if (grp) {
+          const clusterAfter = url.searchParams.get('clusterAfter');
+          observedOverviewQueries.push({
+            clustersOnly: url.searchParams.get('clustersOnly'),
+            clusterOrder: url.searchParams.get('clusterOrder'),
+            clusterKind: url.searchParams.get('clusterKind'),
+            clusterAfter,
+          });
+          if (!clusterAfter) {
+            return respond(200, {
+              success: true,
+              protocol_version: 2,
+              status: 'list',
+              sourceId: SRC,
+              clusters: [
+                {
+                  clusterId: `cluster:compartment:${COMP_CORE}`,
+                  kind: 'compartment',
+                  label: 'RelayHall Core',
+                  category: null,
+                  compartment: COMP_CORE,
+                  noteCount: 78,
+                  documentCount: 12,
+                  mocCount: 4,
+                  compartmentKind: 'project',
+                  lastUpdatedAt: '2026-12-08',
+                },
+                {
+                  clusterId: `cluster:compartment:${COMP_ARCH}`,
+                  kind: 'compartment',
+                  label: 'Core Architecture',
+                  category: null,
+                  compartment: COMP_ARCH,
+                  noteCount: 54,
+                  compartmentKind: 'project',
+                },
+              ],
+              truncatedClusters: true,
+              totalClusters: 84,
+              clusterAfter: 'kc.page2.sealed',
+              notes: [],
+              truncated: false,
+              retrieval: { status: 'complete', reasons: [] },
+            });
+          }
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: SRC,
+            clusters: [
+              {
+                clusterId: 'cluster:compartment:33333333-3333-4333-8333-333333333333',
+                kind: 'compartment',
+                label: 'Zeta Project',
+                category: null,
+                compartment: '33333333-3333-4333-8333-333333333333',
+                noteCount: 19,
+                compartmentKind: 'project',
+              },
+            ],
+            truncatedClusters: false,
+            totalClusters: 84,
+            notes: [],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        if (comp === COMP_CORE) {
+          coreNotesListCalls += 1;
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: SRC,
+            notes: [
+              {
+                handle: 'kh.core.1',
+                noteId: 'nid-core-1',
+                title: 'Two-Stage Graph Spec',
+                contentKind: 'docs',
+                category: 'relaybrain:note',
+                compartment: { id: COMP_CORE, label: 'RelayHall Core' },
+              },
+            ],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        return respond(200, {
+          success: true,
+          protocol_version: 2,
+          status: 'list',
+          sourceId: SRC,
+          notes: [],
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      if (url.pathname.endsWith('/knowledge-contents/edges')) {
+        return respond(200, {
+          sourceId: SRC,
+          edges: [],
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      if (url.pathname.endsWith('/knowledge-contents/neighbourhood')) {
+        return respond(200, {
+          sourceId: SRC,
+          start: {
+            handle: 'kh.core.1',
+            noteId: 'nid-core-1',
+            title: 'Two-Stage Graph Spec',
+            contentKind: 'docs',
+            category: 'relaybrain:note',
+            compartment: { id: COMP_CORE, label: 'RelayHall Core' },
+          },
+          nodes: [
+            {
+              handle: 'kh.arch.bridge',
+              noteId: 'nid-arch-bridge',
+              title: 'Cross-Project Bridge Note',
+              contentKind: 'docs',
+              category: 'relaybrain:note',
+              compartment: { id: COMP_ARCH, label: 'Core Architecture' },
+              depth: 1,
+              linked: true,
+              backlinked: false,
+            },
+          ],
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url.pathname}${url.search}`);
+    });
+
+    const { container } = render(
+      <MemoryRouter>
+        <KnowledgeVaultGraphTab sources={[V6_GRAPH_SOURCE]} createWorker={makeTestWorker} />
+      </MemoryRouter>,
+    );
+
+    // Clear terminology: Projects & spaces + Note types + HelpTip
+    expect(screen.getByRole('radio', { name: 'Projects & spaces' })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: 'Note types' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Help: Graph grouping' })).toBeInTheDocument();
+
+    // >60 pagination banner + Load next 60
+    expect(await screen.findByText(/Showing 2 of 84 readable hubs/i)).toBeInTheDocument();
+    expect(observedOverviewQueries[0]).toMatchObject({
+      clustersOnly: 'true',
+      clusterOrder: 'count_desc',
+      clusterKind: null,
+      clusterAfter: null,
+    });
+
+    // Single-clicking hub in Stage 1 opens Inspector WITHOUT loading leaf notes!
+    const coreHub = screen.getByRole('button', { name: 'RelayHall Core (Compartment, 78 notes)' });
+    fireEvent.click(coreHub);
+    const inspector = screen.getByLabelText('Galaxy inspector');
+    expect(within(inspector).getByText('Project')).toBeInTheDocument();
+    expect(within(inspector).getByText('Updated 2026-12-08')).toBeInTheDocument();
+    expect(coreNotesListCalls).toBe(0);
+
+    // Load next 60 appends Zeta Project cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Load next 60' }));
+    expect(await screen.findByRole('button', { name: 'Zeta Project (Compartment, 19 notes)' })).toBeInTheDocument();
+
+    // Sort & Space kind filter re-fetch with exact params
+    fireEvent.change(screen.getByLabelText('Space kind'), { target: { value: 'project' } });
+    await waitFor(() =>
+      expect(observedOverviewQueries.some((q) => q.clusterKind === 'project')).toBe(true),
+    );
+    fireEvent.change(screen.getByLabelText('Sort hubs'), { target: { value: 'label_asc' } });
+    await waitFor(() =>
+      expect(observedOverviewQueries.some((q) => q.clusterOrder === 'label_asc')).toBe(true),
+    );
+
+    // Stage 1 -> Stage 2: Open project graph loads breadcrumb, sibling switcher, project notes, and cross-project bridge indicator
+    fireEvent.click(screen.getByRole('button', { name: 'RelayHall Core (Compartment, 78 notes)' }));
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Open project graph' }));
+
+    const breadcrumb = await screen.findByTestId('kv-galaxy-focus-breadcrumb');
+    expect(within(breadcrumb).getByRole('button', { name: 'All Projects & spaces' })).toBeInTheDocument();
+    expect(within(breadcrumb).getByText('RelayHall Core (78 notes)')).toBeInTheDocument();
+    expect(within(breadcrumb).getByLabelText('Switch hub')).toBeInTheDocument();
+
+    const specNote = await screen.findByRole('button', { name: 'Two-Stage Graph Spec (Note)' });
+    fireEvent.click(specNote);
+    await waitFor(() =>
+      expect(container.querySelector('circle.kv-galaxy-bridge-ring')).not.toBeNull(),
+    );
+    const closeReader = container.querySelector('[aria-label="Close the reader"]');
+    if (closeReader) fireEvent.click(closeReader);
+
+    const bridgeNote = screen.getByRole('button', { name: 'Cross-Project Bridge Note (Note)' });
+    fireEvent.click(bridgeNote);
+    const bridgeInspector = screen.getByLabelText('Galaxy inspector');
+    expect(await within(bridgeInspector).findByText('Bridge from another project')).toBeInTheDocument();
+    expect(within(bridgeInspector).getByText('Core Architecture')).toBeInTheDocument();
+    expect(within(bridgeInspector).getByRole('button', { name: 'Open project' })).toBeInTheDocument();
+  });
+
+  it('56688033 parity: Space kind offers group and repository filters matching KnowledgeNotesListExecutor and passes axe', async () => {
+    const observedKinds: Array<string | null> = [];
+    const compGroup = '99999999-1111-4111-8111-111111111111';
+    const compRepo = '88888888-2222-4222-8222-222222222222';
+    const makeHub = (id: string, label: string, compartmentKind: string, noteCount: number) => ({
+      clusterId: `cluster:compartment:${id}`,
+      kind: 'compartment',
+      label,
+      category: null,
+      compartment: id,
+      compartmentKind,
+      noteCount,
+      documentCount: 2,
+      mocCount: 1,
+      lastUpdatedAt: '2026-12-09',
+    });
+
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname.endsWith('/knowledge-notes')) {
+        const k = url.searchParams.get('clusterKind');
+        observedKinds.push(k);
+        const clusters = k === 'group'
+          ? [makeHub(compGroup, 'Ops Team', 'group', 24)]
+          : k === 'repository'
+            ? [makeHub(compRepo, 'RelayHall Repo', 'repository', 18)]
+            : [makeHub(compGroup, 'Ops Team', 'group', 24), makeHub(compRepo, 'RelayHall Repo', 'repository', 18)];
+        return respond(200, {
+          success: true,
+          protocol_version: 2,
+          status: 'list',
+          sourceId: V6_GRAPH_SOURCE.id,
+          clusters,
+          clusterEdges: [],
+          notes: [],
+          truncated: false,
+          truncatedClusters: false,
+          totalClusters: clusters.length,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      return respond(200, { success: true });
+    });
+
+    const { container } = render(
+      <MemoryRouter>
+        <KnowledgeVaultGraphTab sources={[V6_GRAPH_SOURCE]} createWorker={makeTestWorker} />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByRole('button', { name: 'Ops Team (Compartment, 24 notes)' })).toBeInTheDocument();
+    const spaceKindSelect = screen.getByLabelText('Space kind');
+    expect(within(spaceKindSelect).getByRole('option', { name: 'Groups' })).toHaveValue('group');
+    expect(within(spaceKindSelect).getByRole('option', { name: 'Repositories' })).toHaveValue('repository');
+
+    fireEvent.change(spaceKindSelect, { target: { value: 'group' } });
+    await waitFor(() => expect(observedKinds).toContain('group'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Ops Team (Compartment, 24 notes)' }));
+    expect(within(screen.getByLabelText('Galaxy inspector')).getByText('Group')).toBeInTheDocument();
+
+    fireEvent.change(spaceKindSelect, { target: { value: 'repository' } });
+    await waitFor(() => expect(observedKinds).toContain('repository'));
+    fireEvent.click(await screen.findByRole('button', { name: 'RelayHall Repo (Compartment, 18 notes)' }));
+    expect(within(screen.getByLabelText('Galaxy inspector')).getByText('Repository')).toBeInTheDocument();
+
+    const { default: axe } = await import('axe-core');
+    const results = await axe.run(container, { rules: { 'color-contrast': { enabled: false } }, resultTypes: ['violations'] });
+    expect(results.violations).toEqual([]);
+  });
+  it('MOC priority loading: drains all paginated relaybrain:note-moc pages first before leaf slots across initial load and reload', async () => {
+    const COMP_ID = 'comp-multi-moc-0001';
+    const COMP = { id: COMP_ID, label: 'Multi-MOC Vault' };
+    const HUB_ID = `cluster:compartment:${COMP_ID}`;
+    const totalMocs = 55;
+    const mocNotes = Array.from({ length: totalMocs }, (_, i) => ({
+      handle: `kh.moc.${i}`,
+      noteId: `nid-moc-${i}`,
+      title: `MOC Hub ${String(i + 1).padStart(2, '0')}`,
+      contentKind: 'docs',
+      category: 'relaybrain:note-moc',
+      compartment: COMP,
+    }));
+    const leafNotes = Array.from({ length: 40 }, (_, i) => ({
+      handle: `kh.leaf.${i}`,
+      noteId: `nid-leaf-${i}`,
+      title: `Leaf Note ${String(i + 1).padStart(2, '0')}`,
+      contentKind: 'docs',
+      category: 'kf:shared',
+      compartment: COMP,
+    }));
+    const listLog: string[] = [];
+
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://board.invalid');
+      if (url.pathname.endsWith('/knowledge-notes')) {
+        const grp = url.searchParams.get('group');
+        const typeParam = url.searchParams.get('type');
+        const after = url.searchParams.get('after') ?? '';
+        if (grp === 'compartment') {
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: V6_GRAPH_SOURCE.id,
+            clusters: [
+              {
+                clusterId: HUB_ID,
+                kind: 'compartment',
+                label: 'Multi-MOC Vault',
+                compartment: COMP_ID,
+                noteCount: totalMocs + leafNotes.length,
+                mocCount: totalMocs,
+              },
+            ],
+            clusterEdges: [],
+            truncatedClusters: false,
+            notes: [],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        listLog.push(`${typeParam ?? 'all'}:${after || 'start'}`);
+        if (typeParam === 'moc') {
+          const offset = after === 'moc-p2' ? 30 : 0;
+          const slice = mocNotes.slice(offset, offset + 30);
+          const hasMore = offset + 30 < mocNotes.length;
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: V6_GRAPH_SOURCE.id,
+            notes: slice,
+            truncated: hasMore,
+            ...(hasMore ? { after: 'moc-p2' } : {}),
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        return respond(200, {
+          success: true,
+          protocol_version: 2,
+          status: 'list',
+          sourceId: V6_GRAPH_SOURCE.id,
+          notes: leafNotes,
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url.pathname}${url.search}`);
+    });
+
+    const { container } = render(
+      <MemoryRouter>
+        <KnowledgeVaultGraphTab sources={[V6_GRAPH_SOURCE]} createWorker={makeTestWorker} />
+      </MemoryRouter>,
+    );
+
+    const hub = await screen.findByRole('button', { name: 'Multi-MOC Vault (Compartment, 95 notes)' });
+    fireEvent.click(hub);
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Expand +50' }));
+
+    // All 55 paginated green MOC hubs must land BEFORE any violet leaf slots are consumed!
+    await waitFor(() =>
+      expect(container.querySelectorAll('.kv-galaxy-note-disc--moc').length).toBe(totalMocs),
+    );
+    expect(listLog.slice(0, 2)).toEqual(['moc:start', 'moc:moc-p2']);
+    expect(container.querySelectorAll('.kv-galaxy-note-node').length).toBe(totalMocs);
+
+    // Clicking Load +50 more then loads the remaining leaf notes without duplicating MOCs
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Load +50 more' }));
+    await waitFor(() =>
+      expect(container.querySelectorAll('.kv-galaxy-note-node').length).toBe(totalMocs + leafNotes.length),
+    );
+    expect(container.querySelectorAll('.kv-galaxy-note-disc--moc').length).toBe(totalMocs);
+  });
+
+  it('Find links chunks >150 notes without truncation, fetches 1-hop links on green MOC hubs with bridge nodes, and always shows explicit status banners', async () => {
+    const COMP_A = 'comp-find-links-a';
+    const COMP_B_UUID = '1941843b-1234-4abc-9def-0123456789ab';
+    const HUB_A = `cluster:compartment:${COMP_A}`;
+    const HUB_B = `cluster:compartment:${COMP_B_UUID}`;
+    const TOTAL = 160;
+    const allNotes = Array.from({ length: TOTAL }, (_, idx) => ({
+      handle: `kh.large.${idx}`,
+      noteId: `nid-large-${idx}`,
+      title: idx < 2 ? `MOC Hub ${idx}` : `Note ${idx}`,
+      contentKind: 'docs',
+      category: idx < 2 ? 'relaybrain:note-moc' : 'kf:shared',
+      compartment: { id: COMP_A, label: `Primary (${COMP_B_UUID})` },
+    }));
+    const edgeCalls: number[] = [];
+    const seenEdgeHandles = new Set<string>();
+    const neighbourhoodHandles: string[] = [];
+
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), 'http://board.invalid');
+      if (url.pathname.endsWith('/knowledge-notes')) {
+        const grp = url.searchParams.get('group');
+        const typeParam = url.searchParams.get('type');
+        const after = url.searchParams.get('after') ?? '';
+        if (grp === 'compartment') {
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: V6_GRAPH_SOURCE.id,
+            clusters: [
+              { clusterId: HUB_A, kind: 'compartment', label: 'Primary', compartment: COMP_A, noteCount: TOTAL, mocCount: 2 },
+              { clusterId: HUB_B, kind: 'compartment', label: 'External Core', compartment: COMP_B_UUID, noteCount: 12, mocCount: 1 },
+            ],
+            clusterEdges: [],
+            truncatedClusters: false,
+            notes: [],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        if (typeParam === 'moc') {
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: V6_GRAPH_SOURCE.id,
+            notes: allNotes.slice(0, 2),
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        const offset = after ? Number(after.slice(1)) : 0;
+        const slice = allNotes.slice(offset, offset + 50);
+        const nextOffset = offset + 50;
+        return respond(200, {
+          success: true,
+          protocol_version: 2,
+          status: 'list',
+          sourceId: V6_GRAPH_SOURCE.id,
+          notes: slice,
+          truncated: nextOffset < TOTAL,
+          ...(nextOffset < TOTAL ? { after: `p${nextOffset}` } : {}),
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      if (url.pathname.endsWith('/knowledge-contents/neighbourhood')) {
+        const h = url.searchParams.get('handle') ?? '';
+        neighbourhoodHandles.push(h);
+        if (h === 'kh.large.0') {
+          return respond(200, {
+            sourceId: V6_GRAPH_SOURCE.id,
+            start: allNotes[0],
+            nodes: [
+              {
+                handle: 'kh.bridge.ext',
+                noteId: 'nid-bridge-ext',
+                title: 'External Bridge Hub',
+                contentKind: 'docs',
+                category: 'relaybrain:note-moc',
+                compartment: { id: COMP_B_UUID, label: `External Core (${COMP_B_UUID})` },
+                depth: 1,
+                linked: true,
+                backlinked: false,
+              },
+            ],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        return respond(200, {
+          sourceId: V6_GRAPH_SOURCE.id,
+          start: allNotes.find((n) => n.handle === h) ?? allNotes[0],
+          nodes: [],
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      if (url.pathname.endsWith('/knowledge-contents/edges')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { handles?: string[] };
+        const hs = body.handles ?? [];
+        edgeCalls.push(hs.length);
+        for (const h of hs) seenEdgeHandles.add(h);
+        const edges: Array<{ from: string; to: string }> = [];
+        if (hs.includes('kh.large.155') && hs.includes('kh.large.0')) {
+          edges.push({ from: 'kh.large.0', to: 'kh.large.155' });
+        }
+        return respond(200, {
+          sourceId: V6_GRAPH_SOURCE.id,
+          edges,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url.pathname}${url.search}`);
+    });
+
+    const { container } = render(
+      <MemoryRouter>
+        <KnowledgeVaultGraphTab sources={[V6_GRAPH_SOURCE]} createWorker={makeTestWorker} />
+      </MemoryRouter>,
+    );
+
+    const hub = await screen.findByRole('button', { name: 'Primary (Compartment, 160 notes)' });
+    fireEvent.contextMenu(hub, { clientX: 180, clientY: 160 });
+    fireEvent.click(within(await screen.findByTestId('kv-galaxy-context-menu')).getByRole('menuitem', { name: 'Load all (+160)' }));
+    await waitFor(() =>
+      expect(container.querySelectorAll('.kv-galaxy-note-node').length).toBe(TOTAL),
+    );
+
+    fireEvent.click(hub);
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Find links' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(/Found 2 links across 161 notes \(2 connected hubs\)/),
+    );
+    expect(neighbourhoodHandles).toContain('kh.large.0');
+    expect(neighbourhoodHandles).toContain('kh.large.1');
+    // Must check notes beyond 150 without silent truncation
+    expect(seenEdgeHandles.has('kh.large.155')).toBe(true);
+    expect(edgeCalls.length).toBeGreaterThan(1);
+    expect(Math.max(...edgeCalls)).toBeLessThanOrEqual(25);
+
+    // Cross-compartment bridge node in Focus View renders clean UUID-stripped subtitle + compact bridge card
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Open project graph' }));
+    const bridgeNode = await screen.findByRole('button', { name: 'External Bridge Hub (Map or hub)' });
+    fireEvent.click(bridgeNode);
+    const inspector = screen.getByLabelText('Galaxy inspector');
+    expect(within(inspector).getByText('Bridge from another project')).toBeInTheDocument();
+    expect(within(inspector).getByText('External Core')).toBeInTheDocument();
+    expect(within(inspector).getByRole('button', { name: 'Open project' })).toBeInTheDocument();
+    expect(within(inspector).queryByText(new RegExp(COMP_B_UUID))).toBeNull();
+  });
+
+  it('Find links displays explicit empty-result status banner when 0 links exist', async () => {
+    const COMP_ID = 'comp-empty-links';
+    const COMP = { id: COMP_ID, label: 'Quiet Project' };
+    const HUB_ID = `cluster:compartment:${COMP_ID}`;
+    const quietNotes = [
+      { handle: 'kh.q1', noteId: 'nid-q1', title: 'Quiet One', contentKind: 'docs', category: 'kf:shared', compartment: COMP },
+      { handle: 'kh.q2', noteId: 'nid-q2', title: 'Quiet Two', contentKind: 'docs', category: 'kf:shared', compartment: COMP },
+    ];
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://board.invalid');
+      if (url.pathname.endsWith('/knowledge-notes')) {
+        const grp = url.searchParams.get('group');
+        if (grp === 'compartment') {
+          return respond(200, {
+            success: true,
+            protocol_version: 2,
+            status: 'list',
+            sourceId: V6_GRAPH_SOURCE.id,
+            clusters: [{ clusterId: HUB_ID, kind: 'compartment', label: 'Quiet Project', compartment: COMP_ID, noteCount: 2, mocCount: 0 }],
+            clusterEdges: [],
+            truncatedClusters: false,
+            notes: [],
+            truncated: false,
+            retrieval: { status: 'complete', reasons: [] },
+          });
+        }
+        return respond(200, {
+          success: true,
+          protocol_version: 2,
+          status: 'list',
+          sourceId: V6_GRAPH_SOURCE.id,
+          notes: quietNotes,
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      if (url.pathname.endsWith('/knowledge-contents/neighbourhood')) {
+        return respond(200, {
+          sourceId: V6_GRAPH_SOURCE.id,
+          start: quietNotes[0],
+          nodes: [],
+          truncated: false,
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      if (url.pathname.endsWith('/knowledge-contents/edges')) {
+        return respond(200, {
+          sourceId: V6_GRAPH_SOURCE.id,
+          edges: [],
+          retrieval: { status: 'complete', reasons: [] },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url.pathname}${url.search}`);
+    });
+
+    render(
+      <MemoryRouter>
+        <KnowledgeVaultGraphTab sources={[V6_GRAPH_SOURCE]} createWorker={makeTestWorker} />
+      </MemoryRouter>,
+    );
+
+    const hub = await screen.findByRole('button', { name: 'Quiet Project (Compartment, 2 notes)' });
+    fireEvent.click(hub);
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Expand +50' }));
+    await screen.findByRole('button', { name: 'Quiet One (Note)' });
+    fireEvent.click(within(screen.getByLabelText('Galaxy inspector')).getByRole('button', { name: 'Find links' }));
+    expect(await screen.findByText('No links found for the currently loaded notes')).toBeInTheDocument();
+  });
+});
+

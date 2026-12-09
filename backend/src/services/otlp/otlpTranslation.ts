@@ -86,11 +86,17 @@ export const OTLP_TRANSLATION_SUPPORT: Readonly<Record<OtlpTranslationId, 'exper
  * descriptors declare. Applied ONCE, where the product is first read
  * (`otlpProductOf`), so the declared-product check, the stored
  * `source.product`, the dedupe key and every read all see the one key. An
- * alias is added only from a recording: `codex_exec` is what every recorded
- * `codex exec` run (Codex 0.167.0-alpha.3.2) names itself.
+ * alias is added only from a recording or the producer's own shipped code:
+ * `codex_exec` is what every recorded `codex exec` run (Codex 0.167.0-alpha.3.2)
+ * names itself; `claude-code-desktop` is the `OTEL_SERVICE_NAME` the Claude
+ * desktop app injects into the Claude Code it bundles, and `cowork` the one it
+ * injects for its virtual-machine sessions. Both are the same Claude Code, so
+ * they read as `claude-code` and get its product profile (card 8da753a7).
  */
 export const OTLP_PRODUCT_ALIASES: ReadonlyMap<string, string> = new Map([
   ['codex_exec', 'codex'],
+  ['claude-code-desktop', 'claude-code'],
+  ['cowork', 'claude-code'],
 ]);
 
 /** Version of the translation rules; carried as nothing, reported on adapter health. */

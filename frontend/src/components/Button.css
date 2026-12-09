@@ -65,7 +65,7 @@
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: linear-gradient(135deg, var(--accent-color) 0%, var(--accent-color) 100%);
+  background: linear-gradient(135deg, var(--accent-hover) 0%, var(--accent-hover) 100%);
   color: var(--text-on-fill);
   box-shadow: 0 6px 20px var(--accent-soft),
     0 2px 4px var(--shadow-color-soft);
@@ -120,4 +120,49 @@
   box-shadow: 0 6px 20px var(--status-danger-soft),
     0 2px 4px var(--shadow-color-soft);
   transform: translateY(-1px);
+}
+
+.btn-full {
+  width: 100%;
+  justify-content: center;
+  padding: var(--space-3) var(--space-4);
+  font-weight: var(--font-semibold);
+}
+
+.btn-secondary.btn-full {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+}
+
+.btn-secondary.btn-full:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+  border-color: var(--border-accent);
+  transform: none;
+}
+
+.btn-full:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* Active/pressed highlight for secondary toggle & submenu triggers (22090d76) */
+.btn-secondary[aria-expanded="true"],
+.btn-secondary[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  border-color: var(--border-accent);
+  font-weight: var(--font-semibold);
+  box-shadow: 0 2px 8px var(--shadow-color-soft),
+    inset 0 0 0 1px var(--border-accent);
+}
+
+.btn-secondary[aria-expanded="true"]:hover:not(:disabled),
+.btn-secondary[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  border-color: var(--accent-hover);
+  box-shadow: 0 4px 12px var(--shadow-color),
+    inset 0 0 0 1px var(--accent-hover);
 }

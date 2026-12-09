@@ -32,11 +32,13 @@
 import { pool } from '../db/connection';
 import type { AuthorizationActor } from './AuthorizationService';
 import { authorizationRepository } from './AuthorizationRepository';
+import { projectCoveredSourcesWithProjects } from './KnowledgeProjectAccess';
 
-export type UsableBasis = 'root' | 'administrator' | 'grant' | 'selector' | 'compartment';
+export type UsableBasis = 'root' | 'administrator' | 'grant' | 'selector' | 'project' | 'compartment';
 
 export type UsableReason =
   | { basis: 'root' | 'administrator' | 'grant' | 'selector' }
+  | { basis: 'project'; projectId: string; projectName: string }
   | {
     basis: 'compartment';
     projectId: string;
@@ -48,10 +50,10 @@ export type UsableReason =
   };
 
 /** The order reasons are listed in, on every plane. */
-export const USABLE_BASIS_ORDER: readonly UsableBasis[] = ['root', 'administrator', 'grant', 'selector', 'compartment'];
+export const USABLE_BASIS_ORDER: readonly UsableBasis[] = ['root', 'administrator', 'grant', 'selector', 'project', 'compartment'];
 
 /** The predicate's bases that explain a Service in the set, and what each is called here. */
-export const USABLE_BASIS_OF: Readonly<Record<string, Exclude<UsableBasis, 'compartment'>>> = {
+export const USABLE_BASIS_OF: Readonly<Record<string, Exclude<UsableBasis, 'project' | 'compartment'>>> = {
   root: 'root',
   administrator: 'administrator',
   'account-administrator': 'administrator',
@@ -100,39 +102,62 @@ export class KnowledgeSourceUseService {
       const held = new Set((bases.get(id) ?? []).map((basis) => USABLE_BASIS_OF[basis]).filter(Boolean));
       const reasons = answer.get(id)!;
       for (const basis of USABLE_BASIS_ORDER) {
-        if (basis !== 'compartment' && held.has(basis)) reasons.push({ basis });
+        if (basis !== 'project' && basis !== 'compartment' && held.has(basis)) reasons.push({ basis });
       }
     }
 
-    if (!caller.accountId) return answer;
-    const rows = (await queryable.query(
-      `SELECT g.source_id::text AS source_id, g.project_id::text AS project_id, p.name AS project_name,
-              g.operation, g.expires_at, g.subject_type
-         FROM knowledge_compartment_grants g
-         JOIN projects p ON p.id = g.project_id
-        WHERE g.source_id = ANY($1::uuid[])
-          AND ((g.subject_type = 'user' AND g.subject_id = $2::uuid)
-               OR (g.subject_type = 'group' AND g.subject_id = ANY($3::uuid[])))
-          AND (g.expires_at IS NULL OR g.expires_at > now())
-        ORDER BY p.name, g.project_id, g.operation, g.subject_type DESC`,
-      [ids, caller.accountId, caller.groupIds],
-    )).rows;
-    if (rows.length === 0) return answer;
-    // A Project is named only where the caller's own authority reads it; a row
-    // on any other Project is not listed at all, so no Project leaks by name.
-    const readable = await authorizationRepository.authorizedIds(
-      caller.actor, 'project', [...new Set(rows.map((row) => String(row.project_id)))], 'read', queryable);
-    for (const row of rows) {
-      const projectId = String(row.project_id);
-      if (!readable.has(projectId)) continue;
-      answer.get(String(row.source_id).toLowerCase())?.push({
-        basis: 'compartment',
-        projectId,
-        projectName: String(row.project_name ?? ''),
-        operation: row.operation === 'write' ? 'write' : 'read',
-        expiresAt: iso(row.expires_at),
-        via: row.subject_type === 'group' ? 'group' : 'account',
-      });
+    const compartmentReasons = new Map<string, UsableReason[]>();
+    if (caller.accountId) {
+      const rows = (await queryable.query(
+        `SELECT g.source_id::text AS source_id, g.project_id::text AS project_id, p.name AS project_name,
+                g.operation, g.expires_at, g.subject_type
+           FROM knowledge_compartment_grants g
+           JOIN projects p ON p.id = g.project_id AND p.status = 'active'
+          WHERE g.source_id = ANY($1::uuid[])
+            AND ((g.subject_type = 'user' AND g.subject_id = $2::uuid)
+                 OR (g.subject_type = 'group' AND g.subject_id = ANY($3::uuid[])))
+            AND (g.expires_at IS NULL OR g.expires_at > now())
+          ORDER BY p.name, g.project_id, g.operation, g.subject_type DESC`,
+        [ids, caller.accountId, caller.groupIds],
+      )).rows;
+      if (rows.length > 0) {
+        // A Project is named only where the caller's own authority reads it; a row
+        // on any other Project is not listed at all, so no Project leaks by name.
+        const readable = await authorizationRepository.authorizedIds(
+          caller.actor, 'project', [...new Set(rows.map((row) => String(row.project_id)))], 'read', queryable);
+        for (const row of rows) {
+          const projectId = String(row.project_id);
+          if (!readable.has(projectId)) continue;
+          const sid = String(row.source_id).toLowerCase();
+          const list = compartmentReasons.get(sid) ?? [];
+          list.push({
+            basis: 'compartment',
+            projectId,
+            projectName: String(row.project_name ?? ''),
+            operation: row.operation === 'write' ? 'write' : 'read',
+            expiresAt: iso(row.expires_at),
+            via: row.subject_type === 'group' ? 'group' : 'account',
+          });
+          compartmentReasons.set(sid, list);
+        }
+      }
+    }
+
+    const projectCovered = caller.accountId
+      ? await projectCoveredSourcesWithProjects(caller.actor, ids, queryable)
+      : new Map();
+    for (const id of ids) {
+      const reasons = answer.get(id)!;
+      for (const project of projectCovered.get(id) ?? []) {
+        reasons.push({
+          basis: 'project',
+          projectId: project.id,
+          projectName: project.name,
+        });
+      }
+      for (const comp of compartmentReasons.get(id) ?? []) {
+        reasons.push(comp);
+      }
     }
     return answer;
   }

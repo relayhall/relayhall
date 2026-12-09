@@ -544,7 +544,7 @@ Operational ownership and alert delivery are deployment decisions.
       RELEASE_DIRTY=$(test -z "$(git status --porcelain)" && echo false || echo true) \
       RELEASE_BUILD_CONTEXT=$(basename "$(git rev-parse --show-toplevel)") \
       RELEASE_BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
-      RELAYHALL_RELEASE_VERSION=1.0.0-beta.189 \
+      RELAYHALL_RELEASE_VERSION=1.0.0-beta.255 \
       docker compose build --no-cache
       ```
 

@@ -1,4 +1,4 @@
-import type { ReactElement } from 'react';
+import { Suspense, lazy, type ReactElement } from 'react';
 import { Outlet, Route, useLocation, useParams } from 'react-router-dom';
 import {
   PHASE_PAGE_CHILD_PATH, PHASE_PAGE_SECTION, PROJECT_SECTIONS, phaseIdFromPath, projectSectionFromPath,
@@ -6,11 +6,25 @@ import {
 } from '../utils/projectRoutes';
 import { ObjectPageState } from '../components/objectPage/ObjectPageShell';
 import { useObjectPageLoader } from '../components/objectPage/useObjectPageLoader';
-import { ProjectDetailView } from '../components/projects/ProjectDetailView';
 import type { Project } from '../types/project';
-import { CharterPage } from './CharterPage';
-import { PhasesPage } from './PhasesPage';
-import { PhaseDetailPage } from './PhaseDetailPage';
+
+/*
+ * ROUTE CHUNKS (E1191, S-PERF-EDGE). App.tsx builds the Project routes from
+ * `projectDetailRoute()` below, so this module is in the main chunk. What it
+ * draws is not: the view, the Charter (Markdown and step-up), Phases and a
+ * Phase's page load on first visit, each behind a Suspense of its own so the
+ * project frame stays on screen while a sub-view loads.
+ */
+const ProjectDetailView = lazy(async () => ({ default: (await import('../components/projects/ProjectDetailView')).ProjectDetailView }));
+const CharterPage = lazy(async () => ({ default: (await import('./CharterPage')).CharterPage }));
+const PhasesPage = lazy(async () => ({ default: (await import('./PhasesPage')).PhasesPage }));
+const PhaseDetailPage = lazy(async () => ({ default: (await import('./PhaseDetailPage')).PhaseDetailPage }));
+
+const loadingProject = (
+  <div className="page-loading" role="status">
+    <span>Loading project...</span>
+  </div>
+);
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -40,13 +54,7 @@ export function ProjectDetailPage() {
     { noun: 'Project', parse: parseProject },
   );
 
-  if (state.kind === 'loading') {
-    return (
-      <div className="page-loading" role="status">
-        <span>Loading project...</span>
-      </div>
-    );
-  }
+  if (state.kind === 'loading') return loadingProject;
 
   if (state.kind === 'not-found' || state.kind === 'error') {
     return (
@@ -63,10 +71,14 @@ export function ProjectDetailPage() {
   }
 
   return (
-    <ProjectDetailView key={state.value.id} project={state.value} section={section} childPage={childPage} onUnavailable={markUnavailable}>
-      {/* The routed sub-views read the Project the page already read. */}
-      <Outlet context={state.value} />
-    </ProjectDetailView>
+    <Suspense fallback={loadingProject}>
+      <ProjectDetailView key={state.value.id} project={state.value} section={section} childPage={childPage} onUnavailable={markUnavailable}>
+        {/* The routed sub-views read the Project the page already read. */}
+        <Suspense fallback={<div className="page-loading" role="status"><span>Loading...</span></div>}>
+          <Outlet context={state.value} />
+        </Suspense>
+      </ProjectDetailView>
+    </Suspense>
   );
 }
 

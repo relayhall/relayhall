@@ -30,7 +30,11 @@ jest.mock('../services/ReportManager', () => ({
 }));
 
 jest.mock('../services/AuthorizationRepository', () => ({
-  authorizationRepository: { authorizedIds: jest.fn() },
+  authorizationRepository: {
+    authorizedIds: jest.fn(),
+    // Card bb88d00b: the handover read carries the Report list scope.
+    listScope: jest.fn((_actor: unknown, type: string) => ({ type, from: 'reports r', id: 'r.id', render: () => ({ sql: 'TRUE', params: [] }) })),
+  },
 }));
 
 jest.mock('../services/TaskManagerDB', () => ({
@@ -59,6 +63,7 @@ const mockedAuthorizedIds = authorizationRepository.authorizedIds as jest.Mock;
 // projects. Task B deliberately belongs to a DIFFERENT project than the URL.
 let charterContent: string | null = null;
 let charterLookupFails = false;
+let assignedTaskIds: string[] = [];
 
 function armPool(): void {
   const handler = async (text: string, params: any[] = []) => {
@@ -95,6 +100,9 @@ function armPool(): void {
     }
     if (sql.startsWith('SELECT * FROM project_resources')) {
       return { rows: [] };
+    }
+    if (sql.includes('FROM task_assignments')) {
+      return { rows: assignedTaskIds.map((taskId) => ({ task_id: taskId })) };
     }
     if (sql.startsWith('SELECT id FROM projects')) {
       return { rows: params[0] === PROJECT_A || params[0] === PROJECT_B ? [{ id: params[0] }] : [] };
@@ -143,6 +151,7 @@ beforeEach(() => {
   mockedReportManager.getStructuredHandoversForTask.mockResolvedValue({ reports: [], omitted: 0 });
   charterContent = null;
   charterLookupFails = false;
+  assignedTaskIds = [];
   armPool();
 });
 
@@ -187,7 +196,13 @@ describe('POST /projects/:id/brief authorization binding', () => {
     expect(result.json.brief).toContain('Keep the durable Report object.');
     expect(result.json.brief).toContain('"status": "archived"');
     expect(result.json.brief).not.toContain('free-form report body');
-    expect(mockedReportManager.getStructuredHandoversForTask).toHaveBeenCalledWith(TASK_IN_A, PROJECT_A);
+    const handoverScopeArg = mockedReportManager.getStructuredHandoversForTask.mock.calls[0]?.[2];
+    expect(handoverScopeArg).toEqual(expect.objectContaining({ conjunct: expect.any(Function) }));
+    const scopeParams: unknown[] = [];
+    const scopeSql = (handoverScopeArg as any).conjunct(scopeParams);
+    expect(scopeSql).toContain('auto_promoted');
+    expect((authorizationRepository.listScope as jest.Mock)).toHaveBeenCalledWith(expect.anything(), 'report', 'read');
+    expect((authorizationRepository.listScope as jest.Mock)).toHaveBeenCalledWith(expect.anything(), 'task', 'read');
   });
 
   it('conceals a linked Report without caller-specific Report read authority, including its count', async () => {
@@ -246,6 +261,85 @@ describe('POST /projects/:id/brief authorization binding', () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  it('conceals auto_promoted handover Reports whose source_task_id caller cannot read', async () => {
+    const TASK_HIDDEN = 'cccc3333-3333-4333-8333-333333333333';
+    mockedReportManager.getStructuredHandoversForTask.mockResolvedValue({
+      reports: [
+        {
+          id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+          title: 'HIDDEN promoted handover',
+          status: 'active',
+          auto_promoted: true,
+          source_task_id: TASK_HIDDEN,
+          source_outpost_visibility_tier: null,
+          handover: {
+            schema_version: 1,
+            decisions: ['SECRET promoted decision'],
+            assumptions: [], alternatives_rejected: [], unresolved_questions: [],
+          },
+        },
+        {
+          id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+          title: 'VISIBLE ordinary handover',
+          status: 'active',
+          auto_promoted: false,
+          source_task_id: null,
+          source_outpost_visibility_tier: null,
+          handover: {
+            schema_version: 1,
+            decisions: ['PUBLIC ordinary decision'],
+            assumptions: [], alternatives_rejected: [], unresolved_questions: [],
+          },
+        },
+      ],
+      omitted: 0,
+    });
+    mockedAuthorizedIds.mockImplementation(async (_actor: unknown, type: string, ids: string[]) => (
+      type === 'task' ? ids.filter((id) => id !== TASK_HIDDEN) : ids
+    ));
+
+    const result = await generateBrief(PROJECT_A, { taskId: TASK_IN_A });
+    expect(result.status).toBe(200);
+    expect(result.json.brief).toContain('VISIBLE ordinary handover');
+    expect(result.json.brief).toContain('PUBLIC ordinary decision');
+    expect(result.text).not.toContain('HIDDEN promoted handover');
+    expect(result.text).not.toContain('SECRET promoted decision');
+    expect(result.text).not.toContain('auto_promoted');
+    expect(result.text).not.toContain('source_outpost_visibility_tier');
+  });
+
+  it('conceals assigned-only auto_promoted handover Reports when unassigned and reveals when assigned', async () => {
+    mockedReportManager.getStructuredHandoversForTask.mockResolvedValue({
+      reports: [{
+        id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+        title: 'ASSIGNED-ONLY handover',
+        status: 'active',
+        auto_promoted: true,
+        source_task_id: TASK_IN_A,
+        source_outpost_visibility_tier: 'assigned-only',
+        handover: {
+          schema_version: 1,
+          decisions: ['Outpost assigned-only decision'],
+          assumptions: [], alternatives_rejected: [], unresolved_questions: [],
+        },
+      }],
+      omitted: 0,
+    });
+
+    const unassigned = await generateBrief(PROJECT_A, { taskId: TASK_IN_A });
+    expect(unassigned.status).toBe(200);
+    expect(unassigned.text).not.toContain('ASSIGNED-ONLY handover');
+    expect(unassigned.text).not.toContain('Outpost assigned-only decision');
+
+    assignedTaskIds = [TASK_IN_A];
+    const assigned = await generateBrief(PROJECT_A, { taskId: TASK_IN_A });
+    expect(assigned.status).toBe(200);
+    expect(assigned.json.brief).toContain('ASSIGNED-ONLY handover');
+    expect(assigned.json.brief).toContain('Outpost assigned-only decision');
+    expect(assigned.text).not.toContain('auto_promoted');
+    expect(assigned.text).not.toContain('source_outpost_visibility_tier');
   });
 
   it('fails closed with an opaque envelope when handover lookup fails', async () => {

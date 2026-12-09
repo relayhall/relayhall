@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Button } from '../Button';
 import { Select } from '../ui/Select';
-import { LINK_INDEX_PENDING_TEXT, compartmentText, failureMessage, unescapeKnowledgeTitle, type KnowledgeFailure, type KnowledgeSource } from './knowledgeModel';
+import { LINK_INDEX_PENDING_TEXT, compartmentLabel, failureMessage, type KnowledgeFailure, type KnowledgeSource } from './knowledgeModel';
+import { cleanKnowledgePreviewSnippet, cleanKnowledgeTitle } from './knowledgeSentinels';
 import { knowledgeReadPath } from './knowledgeRead';
 import { OpenInGraphLink } from './OpenInGraphLink';
 import { sourceDeclaresGraph } from './knowledgeGraph';
@@ -311,7 +312,8 @@ export function KnowledgeBrowse({ sources, initial, onFiltersChange, linkState, 
           {state.page.notes.length === 0 ? <p className="knowledge-browse-state">{BROWSE_EMPTY_TEXT[show]}</p> : (
             <ol className="knowledge-browse-list" aria-label={`Notes in ${sourceName}`}>
               {state.page.notes.map((note) => {
-                const noteTitle = unescapeKnowledgeTitle(note.title);
+                const noteTitle = cleanKnowledgeTitle(note.title);
+                const noteSnippet = note.snippet ? cleanKnowledgePreviewSnippet(note.snippet) : '';
                 return (
                 <li key={note.handle} className="knowledge-browse-item">
                   <div className="knowledge-browse-row-head">
@@ -333,8 +335,8 @@ export function KnowledgeBrowse({ sources, initial, onFiltersChange, linkState, 
                       />
                     )}
                   </div>
-                  <span className="knowledge-browse-meta">{note.category} · {compartmentText(note.compartment)}</span>
-                  {note.snippet && <p className="knowledge-browse-snippet">{note.snippet}</p>}
+                  <span className="knowledge-browse-meta">{note.category} · {compartmentLabel(note.compartment)}</span>
+                  {noteSnippet && <p className="knowledge-browse-snippet">{noteSnippet}</p>}
                 </li>
                 );
               })}

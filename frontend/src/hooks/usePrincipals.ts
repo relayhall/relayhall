@@ -20,70 +20,80 @@ interface PrincipalsResponse {
   pagination?: PrincipalsPagination;
 }
 
-/** The page size the Identities page reads `GET /principals` in (the route's
- *  maximum, card 419b1909). */
-export const PRINCIPALS_PAGE_LIMIT = 200;
-/** A walk that has not ended after this many pages is a board that keeps
- *  answering `hasMore`; it stops rather than looping. */
-const MAX_PRINCIPAL_PAGES = 500;
+/** The default page size the Identities page reads `GET /principals` in. */
+export const PRINCIPALS_PAGE_LIMIT = 50;
 
-type PageOutcome =
-  | { kind: 'ok'; principals: Principal[]; total: number | null }
-  | { kind: 'unavailable' }
-  | { kind: 'failed' };
+export interface UsePrincipalsOptions {
+  paged?: boolean;
+  enabled?: boolean;
+  limit?: number;
+  q?: string;
+  kind?: string;
+  status?: 'all' | 'active' | 'non-active';
+  sort?: 'kind' | 'handle' | 'last-seen';
+}
 
-/**
- * Card 419b1909 (subtask 2085330): read the directory through the server's
- * pages, following `pagination.nextCursor`. A board that answers without
- * `pagination` (an older one) has answered the whole list, so the walk ends.
- */
-async function readPrincipalPages(): Promise<PageOutcome> {
-  const collected: Principal[] = [];
-  let cursor: string | null = null;
-  let total: number | null = null;
-  for (let pages = 0; pages < MAX_PRINCIPAL_PAGES; pages += 1) {
-    const query = new URLSearchParams({ limit: String(PRINCIPALS_PAGE_LIMIT) });
-    if (cursor) query.set('cursor', cursor);
-    const res = await authenticatedFetch(`${API_BASE}/principals?${query.toString()}`);
-    if (res.status === 503) return { kind: 'unavailable' };
-    if (!res.ok) return { kind: 'failed' };
-    const data: PrincipalsResponse = await res.json();
-    if (Array.isArray(data.principals)) collected.push(...data.principals);
-    const page = data.pagination;
-    if (!page) return { kind: 'ok', principals: collected, total: null };
-    if (typeof page.total === 'number') total = page.total;
-    if (!page.hasMore || !page.nextCursor || page.nextCursor === cursor) {
-      return { kind: 'ok', principals: collected, total };
-    }
-    cursor = page.nextCursor;
+function buildPrincipalsPageParams(
+  options: {
+    limit: number;
+    q?: string;
+    kind?: string;
+    status?: 'all' | 'active' | 'non-active';
+    sort?: 'kind' | 'handle' | 'last-seen';
+  },
+  position?: { cursor: string | null; offset: number },
+): URLSearchParams {
+  const params = new URLSearchParams({ limit: String(options.limit) });
+  const trimmedQ = options.q?.trim();
+  if (trimmedQ) params.set('q', trimmedQ);
+  if (options.kind && options.kind !== 'all') params.set('kind', options.kind);
+  if (options.status && options.status !== 'all') params.set('status', options.status);
+  if (options.sort) params.set('sort', options.sort);
+  if (position) {
+    if (position.cursor) params.set('cursor', position.cursor);
+    else if (position.offset > 0) params.set('offset', String(position.offset));
   }
-  return { kind: 'failed' };
+  return params;
 }
 
 /**
- * Principal directory for attribution surfaces (card 60558599).
+ * Principal directory for attribution and Identities views.
  *
- * The whole set is small and bounded (seeds + one row per spawned task), so a
- * single fetch and an id/handle index beats per-card lookups. Every consumer
- * must tolerate an empty map: `/principals` answers 503 until migrations
- * 062/063 apply, and the board has to render exactly as it did before
- * identity existed rather than showing an error.
+ * When `paged: true`, fetches ONE page at a time (`limit` defaults to 50) with
+ * optional server-side `q`, `kind`, `status`, and `sort`, exposing `loadMore()`
+ * for subsequent pages via `nextCursor` or `offset`. Without `paged: true`,
+ * keeps the single unpaged read used by attribution lookups. Every consumer
+ * tolerates 503 (identity substrate pre-migration) without showing an error.
  */
-export function usePrincipals(options: { paged?: boolean } = {}) {
+export function usePrincipals(options: UsePrincipalsOptions = {}) {
   const paged = options.paged === true;
+  const enabled = options.enabled !== false;
+  const limit = options.limit ?? PRINCIPALS_PAGE_LIMIT;
+  const q = options.q ?? '';
+  const kind = options.kind ?? 'all';
+  const status = options.status ?? 'all';
+  const sort = options.sort;
+
   const [principals, setPrincipals] = useState<Principal[]>([]);
-  /** The server's count of principals this session may list; null when the
-   *  board answered the unpaged list (or the read has not finished). */
+  /** The server's count of principals matching the active filters; null when
+   *  unpaged or not yet resolved. */
   const [total, setTotal] = useState<number | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(enabled);
+  const [loadingMore, setLoadingMore] = useState(false);
   /** True when the substrate is not available (pre-migration) — not an error. */
   const [unavailable, setUnavailable] = useState(false);
   /** True when the lookup failed. Distinct from "the directory is empty". */
   const [failed, setFailed] = useState(false);
   const mounted = useRef(true);
+  const hasSettledRef = useRef(false);
   /** Generation counter: only the newest request may write state, so a slow
-   *  failure landing after a fast success cannot wipe a loaded directory. */
+   *  response landing after a filter change cannot overwrite newer results. */
   const requestSeq = useRef(0);
+  const nextCursorRef = useRef<string | null>(null);
+  const offsetRef = useRef(0);
+  const hasMoreRef = useRef(false);
+  const loadingMoreRef = useRef(false);
 
   useEffect(() => {
     mounted.current = true;
@@ -91,33 +101,53 @@ export function usePrincipals(options: { paged?: boolean } = {}) {
   }, []);
 
   const load = useCallback(async () => {
+    if (!enabled) {
+      loadingMoreRef.current = false;
+      if (mounted.current) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+      return;
+    }
+    if (!hasSettledRef.current && mounted.current) setLoading(true);
     const seq = ++requestSeq.current;
+    loadingMoreRef.current = false;
+    if (mounted.current) setLoadingMore(false);
+
     // Each outcome sets ALL three flags. Leaving one stale is how `unavailable`
     // (which renders a "not migrated" message with no retry) ended up masking a
     // later ordinary failure.
-    const settle = (next: { principals?: Principal[]; unavailable: boolean; failed: boolean }) => {
+    const settle = (next: {
+      principals?: Principal[];
+      unavailable: boolean;
+      failed: boolean;
+      total?: number | null;
+      hasMore?: boolean;
+      nextCursor?: string | null;
+    }) => {
       if (!mounted.current || seq !== requestSeq.current) return false;
-      if (next.principals) setPrincipals(next.principals);
+      if (next.principals) {
+        setPrincipals(next.principals);
+        offsetRef.current = next.principals.length;
+      }
+      if (next.total !== undefined) setTotal(next.total);
+      if (next.hasMore !== undefined) {
+        hasMoreRef.current = next.hasMore;
+        setHasMore(next.hasMore);
+      }
+      if (next.nextCursor !== undefined) nextCursorRef.current = next.nextCursor;
       setUnavailable(next.unavailable);
       setFailed(next.failed);
       return true;
     };
 
     try {
-      if (paged) {
-        const outcome = await readPrincipalPages();
-        if (outcome.kind === 'unavailable') {
-          settle({ principals: [], unavailable: true, failed: false });
-        } else if (outcome.kind === 'failed') {
-          settle({ unavailable: false, failed: true });
-        } else if (settle({ principals: outcome.principals, unavailable: false, failed: false })) {
-          setTotal(outcome.total);
-        }
-        return;
-      }
-      const res = await authenticatedFetch(`${API_BASE}/principals`);
+      const url = paged
+        ? `${API_BASE}/principals?${buildPrincipalsPageParams({ limit, q, kind, status, sort }).toString()}`
+        : `${API_BASE}/principals`;
+      const res = await authenticatedFetch(url);
       if (res.status === 503) {
-        settle({ principals: [], unavailable: true, failed: false });
+        settle({ principals: [], total: null, hasMore: false, nextCursor: null, unavailable: true, failed: false });
         return;
       }
       if (!res.ok) {
@@ -125,19 +155,74 @@ export function usePrincipals(options: { paged?: boolean } = {}) {
         return;
       }
       const data: PrincipalsResponse = await res.json();
+      const rows = Array.isArray(data.principals) ? data.principals : [];
+      const page = data.pagination;
       settle({
-        principals: Array.isArray(data.principals) ? data.principals : [],
+        principals: rows,
+        total: page && typeof page.total === 'number' ? page.total : null,
+        hasMore: Boolean(page?.hasMore),
+        nextCursor: page?.nextCursor ?? null,
         unavailable: false,
         failed: false,
       });
     } catch {
       // Attribution is decoration: a failed lookup must never break the board.
       // But it must not masquerade as an empty directory either.
-      settle({ principals: [], unavailable: false, failed: true });
+      settle({ principals: [], total: null, hasMore: false, nextCursor: null, unavailable: false, failed: true });
     } finally {
-      if (mounted.current && seq === requestSeq.current) setLoading(false);
+      if (mounted.current && seq === requestSeq.current) {
+        hasSettledRef.current = true;
+        setLoading(false);
+      }
     }
-  }, [paged]);
+  }, [paged, enabled, limit, q, kind, status, sort]);
+
+  const loadMore = useCallback(async () => {
+    if (!paged || !hasMoreRef.current || loadingMoreRef.current) return;
+    const seq = requestSeq.current;
+    loadingMoreRef.current = true;
+    if (mounted.current) setLoadingMore(true);
+    try {
+      const params = buildPrincipalsPageParams(
+        { limit, q, kind, status, sort },
+        { cursor: nextCursorRef.current, offset: offsetRef.current },
+      );
+      const res = await authenticatedFetch(`${API_BASE}/principals?${params.toString()}`);
+      if (!mounted.current || seq !== requestSeq.current) return;
+      if (!res.ok) {
+        setFailed(true);
+        return;
+      }
+      const data: PrincipalsResponse = await res.json();
+      if (!mounted.current || seq !== requestSeq.current) return;
+      const incoming = Array.isArray(data.principals) ? data.principals : [];
+      setPrincipals((prev) => {
+        const seen = new Set(prev.map((row) => row.id));
+        const merged = [...prev];
+        for (const row of incoming) {
+          if (!seen.has(row.id)) {
+            seen.add(row.id);
+            merged.push(row);
+          }
+        }
+        offsetRef.current = merged.length;
+        return merged;
+      });
+      const page = data.pagination;
+      if (page && typeof page.total === 'number') setTotal(page.total);
+      const nextMore = Boolean(page?.hasMore && (page.nextCursor || incoming.length > 0));
+      hasMoreRef.current = nextMore;
+      setHasMore(nextMore);
+      nextCursorRef.current = page?.nextCursor ?? null;
+    } catch {
+      if (mounted.current && seq === requestSeq.current) setFailed(true);
+    } finally {
+      if (seq === requestSeq.current) {
+        loadingMoreRef.current = false;
+        if (mounted.current) setLoadingMore(false);
+      }
+    }
+  }, [paged, limit, q, kind, status, sort]);
 
   useEffect(() => {
     load();
@@ -155,7 +240,19 @@ export function usePrincipals(options: { paged?: boolean } = {}) {
     return map;
   }, [principals]);
 
-  return { principals, total, byId, byHandle, loading, unavailable, failed, reload: load };
+  return {
+    principals,
+    total,
+    hasMore,
+    loading,
+    loadingMore,
+    loadMore,
+    byId,
+    byHandle,
+    unavailable,
+    failed,
+    reload: load,
+  };
 }
 
 /**
@@ -195,6 +292,14 @@ export function useMyPrincipal() {
    * by falling back rather than by treating as an empty set.
    */
   const [settingsSurfaces, setSettingsSurfaces] = useState<SettingsSurfaceVisibility[] | null | undefined>(undefined);
+  /**
+   * Does this session administer plugins? The server's answer
+   * (`GET /principals/me` -> `pluginAdministrator`, E1191), the same predicate
+   * `GET /plugin-admin` applies. `undefined` until read; `null` when the board
+   * answered without it (an older board), and the shell then asks
+   * `GET /plugin-admin` as before (`hooks/useAdminAudience`).
+   */
+  const [pluginAdministrator, setPluginAdministrator] = useState<boolean | null | undefined>(undefined);
   const [loading, setLoading] = useState(true);
 
   const [failed, setFailed] = useState(false);
@@ -212,6 +317,7 @@ export function useMyPrincipal() {
     setScopes(undefined);
     setDelegable(undefined);
     setSettingsSurfaces(undefined);
+    setPluginAdministrator(undefined);
     setAttempt(value => value + 1);
   }, []);
 
@@ -235,6 +341,7 @@ export function useMyPrincipal() {
               ? (data.settingsSurfaces as SettingsSurfaceVisibility[])
               : null,
           );
+          setPluginAdministrator(typeof data.pluginAdministrator === 'boolean' ? data.pluginAdministrator : null);
         }
       } catch {
         if (!cancelled) setFailed(true);
@@ -248,5 +355,5 @@ export function useMyPrincipal() {
     return () => { cancelled = true; };
   }, [attempt]);
 
-  return { me, scopes, delegableScopes: delegable, settingsSurfaces, loading, failed, retryAfterMs, reload };
+  return { me, scopes, delegableScopes: delegable, settingsSurfaces, pluginAdministrator, loading, failed, retryAfterMs, reload };
 }

@@ -113,6 +113,15 @@ const MIGRATION_198 = path.join(MIGRATIONS, '198_connector_object_cap_target.sql
 const MIGRATION_200 = path.join(MIGRATIONS, '200_gateway_change_targets.sql');
 // CodeMap v2 RM-1b (E961(b)): 202 restates 200's vocabulary plus knowledge.repository_rebuild; it is now the newest.
 const MIGRATION_202 = path.join(MIGRATIONS, '202_codemap_cq2_cq3_contract.sql');
+const MIGRATION_207 = path.join(MIGRATIONS, '207_tool_registry.sql');
+const MIGRATION_215 = path.join(MIGRATIONS, '215_f8_messaging_gateway_completion.sql');
+const MIGRATION_216 = path.join(MIGRATIONS, '216_rc_approvals_target_type_union.sql');
+const MIGRATION_219 = path.join(MIGRATIONS, '219_connector_selectability.sql');
+const MIGRATION_228 = path.join(MIGRATIONS, '228_execution_setting_change_requests.sql');
+// F7-QUOTA S2 (card 5908f92c): 232 restates 228's vocabulary plus principal.quota; it is now the newest.
+const MIGRATION_232 = path.join(MIGRATIONS, '232_principal_quota_overrides.sql');
+// Runner identity S1 (card 7ad3f3f0) - reserved slot 234 (233 held in RESERVED): connector.invoker_disclosure appended.
+const MIGRATION_234 = path.join(MIGRATIONS, '234_invoker_provenance_and_disclosure.sql');
 const vocabularyOf = (file: string): string[] => {
   const text = fs.readFileSync(file, 'utf8');
   const start = text.indexOf('ADD CONSTRAINT approvals_target_type_check');
@@ -136,7 +145,14 @@ describe('DD-7 census rows: the target is in every list that binds it', () => {
     expect(BUILT_TARGET_TYPES).toContain(DOCUMENT_ERASE_TARGET);
     expect(STORED_SESSION_TARGETS).toContain(DOCUMENT_ERASE_TARGET);
     expect(vocabularyOf(MIGRATION_198)).toEqual([...vocabularyOf(MIGRATION_190), 'connector.object_cap']);
-    expect(vocabularyOf(MIGRATION_202)).toEqual([...CHANGE_TARGET_TYPES]);
+    expect(vocabularyOf(MIGRATION_234)).toEqual([...CHANGE_TARGET_TYPES]);
+    expect(vocabularyOf(MIGRATION_234)).toEqual([...vocabularyOf(MIGRATION_232), 'connector.invoker_disclosure']);
+    expect(vocabularyOf(MIGRATION_232)).toEqual([...vocabularyOf(MIGRATION_228), 'principal.quota']);
+    expect(vocabularyOf(MIGRATION_228)).toEqual([...vocabularyOf(MIGRATION_219), 'task.execution_settings']);
+    expect(vocabularyOf(MIGRATION_219)).toEqual([...vocabularyOf(MIGRATION_216), 'task.connector_selection', 'service.selectability_share']);
+    expect(vocabularyOf(MIGRATION_216)).toEqual([...vocabularyOf(MIGRATION_207), 'gateway.broker_audience', 'gateway.watchdog_override']);
+    expect(vocabularyOf(MIGRATION_207)).toEqual([...vocabularyOf(MIGRATION_202), 'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set']);
+    expect(vocabularyOf(MIGRATION_215)).toEqual([...vocabularyOf(MIGRATION_202), 'gateway.broker_audience', 'gateway.watchdog_override']);
     expect(vocabularyOf(MIGRATION_202)).toEqual([...vocabularyOf(MIGRATION_200), 'knowledge.repository_rebuild']);
     expect(vocabularyOf(MIGRATION_200)).toEqual([
       ...vocabularyOf(MIGRATION_198),
@@ -259,7 +275,7 @@ describe('DD-7: one producer of a signed order admits the document target', () =
     const signed = await signKnowledgeErasureOrder({ applyContext: context, issuer, sourceId: SOURCE, refSha256: DOC_SHA });
     expect(Object.keys(signed.claims)).toEqual(['iss', 'act', 'aud', 'rid', 'src', 'rsh', 'iat', 'nbf', 'exp', 'jti']);
     expect(signed.claims).toMatchObject({ rid: APPROVAL, src: SOURCE, aud: SOURCE, rsh: DOC_SHA });
-    const other = issueKnowledgeErasureApplyContext({ targetType: 'knowledge.repository_erase', approvalId: APPROVAL, client });
+    const other = issueKnowledgeErasureApplyContext({ targetType: 'knowledge.unknown_erase', approvalId: APPROVAL, client });
     await expect(signKnowledgeErasureOrder({ applyContext: other, issuer, sourceId: SOURCE, refSha256: DOC_SHA }))
       .rejects.toMatchObject({ code: 'ERASURE_ORDER_WITHOUT_APPLY_CONTEXT' });
   });

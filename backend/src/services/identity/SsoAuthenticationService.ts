@@ -1105,26 +1105,12 @@ export class SsoAuthenticationService {
       String(row.client_private_key_key_id),
       provider.id,
     );
-    const now = Math.floor(Date.now() / 1000);
-    const header = { alg: 'RS256', typ: 'JWT' };
-    const claims = {
-      iss: provider.clientId,
-      sub: provider.clientId,
+    return signClientAssertion(pem, {
+      clientId: provider.clientId,
       // The audience is the token endpoint the DOCUMENT gave us, so an
       // assertion minted for one Identity provider is not replayable at another.
-      aud: metadata.tokenEndpoint.toString(),
-      jti: crypto.randomUUID(),
-      iat: now,
-      exp: now + 300,
-    };
-    const signingInput = `${Buffer.from(JSON.stringify(header)).toString('base64url')}.${Buffer.from(
-      JSON.stringify(claims),
-    ).toString('base64url')}`;
-    const signature = crypto.sign('sha256', Buffer.from(signingInput), {
-      key: crypto.createPrivateKey(pem),
-      padding: crypto.constants.RSA_PKCS1_PADDING,
+      audience: metadata.tokenEndpoint.toString(),
     });
-    return `${signingInput}.${signature.toString('base64url')}`;
   }
 
   /**
@@ -1145,7 +1131,14 @@ export class SsoAuthenticationService {
       if (existing.state !== 'proven') {
         // `directory` mode's expectation, met for the first time.
         const promoted = await identityLinkService.promote(provider.id, subject);
-        if (!promoted) refuse('SSO_ACCOUNT_UNAVAILABLE', 'that Identity link could not be promoted');
+        if (!promoted) {
+          const raced = await identityLinkService.findBySubject(provider.id, subject);
+          if (raced && raced.state === 'proven' && !raced.revokedAt) {
+            await this.refreshProfile(provider, raced.accountPrincipalId, claims);
+            return raced;
+          }
+          refuse('SSO_ACCOUNT_UNAVAILABLE', 'that Identity link could not be promoted');
+        }
         return promoted;
       }
       await this.refreshProfile(provider, existing.accountPrincipalId, claims);
@@ -1156,7 +1149,20 @@ export class SsoAuthenticationService {
       case 'invited':
         return this.bindByInvitation(provider, subject, claims, returnRef);
       case 'jit':
-        return this.provisionJustInTime(provider, subject, claims);
+        try {
+          return await this.provisionJustInTime(provider, subject, claims);
+        } catch (error) {
+          const isRace = (error instanceof SsoAuthenticationError && error.code === 'SSO_HANDLE_COLLISION')
+            || ((error as { code?: string } | null)?.code === '23505');
+          if (isRace) {
+            const raced = await identityLinkService.findBySubject(provider.id, subject);
+            if (raced && raced.state === 'proven' && !raced.revokedAt) {
+              await this.refreshProfile(provider, raced.accountPrincipalId, claims);
+              return raced;
+            }
+          }
+          throw error;
+        }
       case 'directory':
         // SS-22: `directory` mode binds ONLY through an `expected` link the
         // SCIM producer wrote, promoted above on the first matching login.
@@ -1322,19 +1328,27 @@ export class SsoAuthenticationService {
       refuse('SSO_CLAIM_MATCH_REFUSED', 'claim matching is refused for an Account holding an elevated role');
     }
 
-    const link = await identityLinkService.establishProven({
-      accountPrincipalId: String(account.id),
-      identityProviderId: provider.id,
-      subject,
-    });
-    await auditService.record({
-      action: 'sso.claim_match',
-      actor: anonymousActor(),
-      resourceType: 'identity_link',
-      resourceId: link.id,
-      metadata: { identity_provider_id: provider.id, account_principal_id: account.id, subject, matched_on: 'email_verified' },
-    });
-    return link;
+    try {
+      const link = await identityLinkService.establishProven({
+        accountPrincipalId: String(account.id),
+        identityProviderId: provider.id,
+        subject,
+      });
+      await auditService.record({
+        action: 'sso.claim_match',
+        actor: anonymousActor(),
+        resourceType: 'identity_link',
+        resourceId: link.id,
+        metadata: { identity_provider_id: provider.id, account_principal_id: account.id, subject, matched_on: 'email_verified' },
+      });
+      return link;
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code === '23505') {
+        const raced = await identityLinkService.findBySubject(provider.id, subject);
+        if (raced && raced.state === 'proven' && !raced.revokedAt) return raced;
+      }
+      throw error;
+    }
   }
 
 
@@ -1450,6 +1464,83 @@ function timingSafeEquals(a: string, b: string): boolean {
   const right = Buffer.from(b);
   if (left.length !== right.length) return false;
   return crypto.timingSafeEqual(left, right);
+}
+
+const PEM_PRIVATE_KEY_BLOCK = /-----BEGIN ((?:[A-Z0-9]+ )*)PRIVATE KEY-----[\s\S]*?-----END \1PRIVATE KEY-----/;
+const PEM_CERTIFICATE_BLOCK = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+
+/**
+ * The `private_key_jwt` client assertion (RFC 7523 §2.2, OIDC Core §9).
+ *
+ * ── THE CERTIFICATE, AND WHY THE HEADER CARRIES ITS THUMBPRINT ──
+ *
+ * The stored client private key is a PEM value, and it MAY carry the X.509
+ * certificate registered for it at the Identity provider, as one or more
+ * `CERTIFICATE` blocks after (or before) the key block. When it does, the
+ * header names that certificate by `x5t` (base64url SHA-1 of its DER, RFC 7515
+ * §4.1.7) and `x5t#S256` (base64url SHA-256, §4.1.8): an Identity provider
+ * that keys client credentials by certificate looks the verification key up by
+ * that thumbprint and refuses an assertion that carries none (recipe gap G5).
+ * Both are sent because providers differ in which one they read.
+ *
+ * The certificate whose public key matches the private key is the one named,
+ * so a bundle carrying a chain names the leaf; a bundle whose certificates all
+ * belong to a DIFFERENT key is refused here rather than sent, because the
+ * Identity provider would refuse it with a far less useful message. A key
+ * stored without a certificate signs exactly as before, header `{alg, typ}`.
+ *
+ * Exported for the header test; the signing input is unchanged otherwise.
+ */
+export function signClientAssertion(
+  pem: string,
+  options: { clientId: string; audience: string; now?: number },
+): string {
+  const keyBlock = PEM_PRIVATE_KEY_BLOCK.exec(pem)?.[0] ?? pem;
+  let privateKey: crypto.KeyObject;
+  try {
+    privateKey = crypto.createPrivateKey(keyBlock);
+  } catch {
+    refuse('SSO_TOKEN_EXCHANGE_FAILED', 'the stored client private key could not be read');
+  }
+  const header: Record<string, string> = { alg: 'RS256', typ: 'JWT' };
+  const certificateBlocks = pem.match(PEM_CERTIFICATE_BLOCK) ?? [];
+  if (certificateBlocks.length > 0) {
+    let matching: crypto.X509Certificate | null = null;
+    for (const block of certificateBlocks) {
+      let certificate: crypto.X509Certificate;
+      try {
+        certificate = new crypto.X509Certificate(block);
+      } catch {
+        refuse('SSO_TOKEN_EXCHANGE_FAILED', 'a certificate stored with the client private key could not be read');
+      }
+      if (certificate.checkPrivateKey(privateKey)) { matching = certificate; break; }
+    }
+    if (!matching) {
+      refuse(
+        'SSO_TOKEN_EXCHANGE_FAILED',
+        'the certificate stored with the client private key belongs to a different key',
+      );
+    }
+    header.x5t = crypto.createHash('sha1').update(matching.raw).digest('base64url');
+    header['x5t#S256'] = crypto.createHash('sha256').update(matching.raw).digest('base64url');
+  }
+  const now = options.now ?? Math.floor(Date.now() / 1000);
+  const claims = {
+    iss: options.clientId,
+    sub: options.clientId,
+    aud: options.audience,
+    jti: crypto.randomUUID(),
+    iat: now,
+    exp: now + 300,
+  };
+  const signingInput = `${Buffer.from(JSON.stringify(header)).toString('base64url')}.${Buffer.from(
+    JSON.stringify(claims),
+  ).toString('base64url')}`;
+  const signature = crypto.sign('sha256', Buffer.from(signingInput), {
+    key: privateKey,
+    padding: crypto.constants.RSA_PKCS1_PADDING,
+  });
+  return `${signingInput}.${signature.toString('base64url')}`;
 }
 
 export const ssoAuthenticationService = new SsoAuthenticationService();

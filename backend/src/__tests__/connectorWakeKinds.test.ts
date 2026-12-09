@@ -14,6 +14,13 @@ import {
 import {
   parseWakeClientFrame, parseWakeOutcome, parseWakeProtocol, WAKE_ACK_MAX_BYTES, WAKE_TRIGGER_REASON,
 } from '../utils/connectorWakeProtocol';
+import { executionDriftService } from '../services/ExecutionDriftService';
+// Card e8abb985 OL-2: these SQL fakes answer nothing about descriptor versions; the drift
+// gate itself is proven on live PostgreSQL (optionLifecycleLive.test.ts), so it is stubbed
+// to "no role needs adjustment" here, exactly as the selection check is.
+beforeEach(() => {
+  jest.spyOn(executionDriftService, 'blockingRolesForTask').mockResolvedValue([]);
+});
 
 const SERVICE = '00000000-0000-4000-8000-0000000000aa';
 const PRINCIPAL = '00000000-0000-4000-8000-0000000000bb';
@@ -24,10 +31,11 @@ const OTHER_VERIFIER = '00000000-0000-4000-8000-0000000000ef';
 const WAKE_ID = '7f1c2a9e-3b4d-4e5f-8a6b-1c2d3e4f5a6b';
 
 describe('the protocol', () => {
-  test('wake= accepts exactly 1 and 2', () => {
+  test('wake= accepts exactly 1, 2, and 3 (Decision Wake & Shepherd protocol)', () => {
     expect(parseWakeProtocol('1')).toBe(1);
     expect(parseWakeProtocol('2')).toBe(2);
-    for (const value of ['0', '3', '02', '2 ', 'true', '']) expect(parseWakeProtocol(value)).toBeNull();
+    expect(parseWakeProtocol('3')).toBe(3);
+    for (const value of ['0', '4', '02', '03', '2 ', '3 ', 'true', '']) expect(parseWakeProtocol(value)).toBeNull();
   });
 
   test('wake.outcome is a closed object with a known outcome and a code reason; refused must say why', () => {
@@ -58,6 +66,10 @@ describe('the protocol', () => {
     expect(parseWakeClientFrame(outcome, 2)).toEqual({ type: 'wake.outcome', report: { wakeId: WAKE_ID, outcome: 'started', reason: null } });
     expect(parseWakeClientFrame(ack, 1)).toEqual({ type: 'wake.ack', ack: { wakeId: WAKE_ID, telemetry: null } });
     expect(parseWakeClientFrame(ack, 2)).toEqual({ type: 'wake.ack', ack: { wakeId: WAKE_ID, telemetry: null } });
+    const decisionAck = JSON.stringify({ type: 'wake.ack', kind: 'decision', id: WAKE_ID });
+    expect(parseWakeClientFrame(decisionAck, 1)).toBeNull();
+    expect(parseWakeClientFrame(decisionAck, 2)).toBeNull();
+    expect(parseWakeClientFrame(decisionAck, 3)).toEqual({ type: 'wake.ack', decisionAck: { kind: 'decision', id: WAKE_ID, telemetry: null } });
   });
 });
 
@@ -148,6 +160,7 @@ function harness(config: Partial<typeof DEFAULT_WAKE_CONFIG> = {}) {
       if (/AS own_work/.test(sql)) {
         return { rows: (params[0] as string[]).filter((id) => state.facts.has(id)).map((id) => ({ id, ...state.facts.get(id) })) };
       }
+      if (/connector_selectability_settings/.test(sql)) return { rows: [{ connector_selectability_enforced: false }] };
       if (/FROM services/.test(sql)) return { rows: [{ id: SERVICE }] };
       if (/FROM feed_events/.test(sql)) return { rows: [{ cursor: '40' }] };
       if (/connector_subtree/.test(sql)) {
@@ -242,6 +255,7 @@ describe('wake protocol 2 in the dispatcher', () => {
     const v1 = new FakeSocket();
     const v2 = new FakeSocket();
     (h.service as any).pool.query.mockImplementation(async (sql: string, params: any[]) => {
+      if (/connector_selectability_settings/.test(sql)) return { rows: [{ connector_selectability_enforced: false }] };
       if (/FROM services/.test(sql)) return { rows: [{ id: SERVICE }] };
       if (/FROM feed_events/.test(sql)) return { rows: [{ cursor: '40' }] };
       if (/FROM tasks WHERE id = ANY/.test(sql)) return { rows: (params[0] as string[]).map((id) => ({ id })) };
@@ -416,6 +430,7 @@ describe('S4b wake folds', () => {
   test('S4b an endpoint speaks protocol 2 while ANY open socket subscribed with it, whatever subscribed last', () => {
     expect(speaksProtocol2({ sockets: new Map([[socket(WS.OPEN), 2], [socket(WS.OPEN), 1]]) })).toBe(true);
     expect(speaksProtocol2({ sockets: new Map([[socket(WS.OPEN), 1], [socket(WS.OPEN), 2]]) })).toBe(true);
+    expect(speaksProtocol2({ sockets: new Map([[socket(WS.OPEN), 3]]) })).toBe(true);
     expect(speaksProtocol2({ sockets: new Map([[socket(WS.OPEN), 1]]) })).toBe(false);
     expect(speaksProtocol2({ sockets: new Map([[socket(WS.CLOSED), 2], [socket(WS.OPEN), 1]]) })).toBe(false);
     expect(speaksProtocol2({ sockets: new Map() })).toBe(false);

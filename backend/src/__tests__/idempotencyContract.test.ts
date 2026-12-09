@@ -523,8 +523,7 @@ beforeAll(async () => {
   expect(String(probe.rows[0].db)).toBe(TEST_DB_NAME);
 
   const account = await principalService.createPrincipal({
-    handle: `retry-acct-${tag()}`, kind: 'service', role: 'admin',
-    purpose: 'fb06c930 retry-contract gate account',
+    handle: `retry-acct-${tag()}`, kind: 'human', role: 'admin',
   });
   ACCOUNT = String(account.id);
 
@@ -1386,6 +1385,30 @@ async function sharedWritersFixture(): Promise<typeof SHARED_WRITERS> {
  * this suite measures the retry seam, not plugin loading.
  */
 const RETRY_PLUGIN = 'retry-plugin';
+/**
+ * Card e8abb985 OL-4: a published Connector of the group-create fixture's admin
+ * and the preview hash of an EMPTY remap group on it, taken from the dry run
+ * by that admin's dashboard login (the apply recomputes the same hash).
+ */
+let REMAP_RETRY: { serviceId: string; previewHash: string };
+async function remapRetryFixture(): Promise<{ serviceId: string; previewHash: string }> {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { serviceRegistry } = require('../services/ServiceRegistry');
+  const adminId = GROUP_CREATE.bearer.principalId;
+  const slug = `retry-remap-${tag()}`;
+  const descriptor = { options: [{ key: 'model', label: 'Model', type: 'enum', values: [{ value: 'retry-model' }] }] };
+  const reg = await serviceRegistry.register({ slug, name: `Retry remap ${tag()}`, kind: 'connector', ownerAccountId: adminId, descriptor }, adminId);
+  await serviceRegistry.update(reg.id, { status: 'published' }, (await serviceRegistry.getByIdOrSlug(reg.id)).revision, adminId);
+  const serviceId = String(reg.id).toLowerCase();
+  const preview = await call('POST', `/services/${serviceId}/drift/remap?dryRun=true`, {
+    body: { address: 'model=retry-none', action: 'clear' }, token: GROUP_CREATE.login,
+  });
+  if (preview.status !== 200 || typeof preview.json?.previewHash !== 'string') {
+    throw new Error(`remap retry fixture: preview ${preview.status} ${preview.text.slice(0, 200)}`);
+  }
+  return { serviceId, previewHash: String(preview.json.previewHash) };
+}
+
 let PLUGINS: { userLogin: string; userBearer: Caller; adminLogin: string; adminBearer: Caller;
   policyToken: string; settingsToken: string; cleanupToken: string };
 async function pluginsFixture(): Promise<typeof PLUGINS> {
@@ -1579,6 +1602,29 @@ const BASELINE_FIXTURES: Record<string, BaselineFixture> = {
     method: 'POST', path: () => '/tasks/bulk-archive', as: () => SECOND_CREDENTIAL,
     body: () => ({ taskIds: [crypto.randomUUID()] }),
   },
+  // ── Card 5.4 (E1489, migration 237): the keyed bulk unarchive ──────────────
+  // Same credential-scoped per-Task concealment contract as `task.bulk.archive`.
+  'task.bulk.unarchive': {
+    method: 'POST', path: () => '/tasks/bulk-unarchive', as: () => SECOND_CREDENTIAL,
+    body: () => ({ taskIds: [crypto.randomUUID()] }),
+  },
+  // ── E1546 M2 (migration 242): keyed batch task update ──────────────────────
+  // Same credential-scoped per-Task concealment contract as `task.bulk.archive`.
+  'task.batch.patch': {
+    method: 'PATCH', path: () => '/tasks/batch', as: () => SECOND_CREDENTIAL,
+    body: () => ({ ids: [FIELD_GATE_TASK], updates: { notes: `batch ${tag()}` } }),
+  },
+  // ── Card e8abb985 OL-4 (design v0.2 section 6.2; D-69, migration 235): the bulk remap's apply ──
+  // Credential-scoped. The apply is a login-session act, so the committing call is
+  // a dashboard login and `as()` is a bearer of the SAME Account: its own scope,
+  // no row to replay, and the handler refuses it SESSION_ONLY on both runs - no
+  // cross-credential replay. The group is empty (an address nothing holds), so
+  // the apply writes no item and stores its answer under the operation.
+  'connector.drift.remap': {
+    method: 'POST', path: () => `/services/${REMAP_RETRY.serviceId}/drift/remap`, as: () => GROUP_CREATE.bearer,
+    first: () => GROUP_CREATE.login,
+    body: () => ({ address: 'model=retry-none', action: 'clear', expectedPreviewHash: REMAP_RETRY.previewHash }),
+  },
   // ── Card bedf50cc (E380): the five plugin operations (see pluginsFixture) ──
   'plugin.choice.put': {
     method: 'PUT', path: () => `/plugin-host/${RETRY_PLUGIN}/choice`, as: () => PLUGINS.userBearer,
@@ -1621,6 +1667,7 @@ describe('4.1.4 — the replay identity is (scope, operation, key), measured', (
   beforeAll(async () => { GROUP_CREATE = await groupCreateFixture(); });
   beforeAll(async () => { SHARED_WRITERS = await sharedWritersFixture(); });
   beforeAll(async () => { PLUGINS = await pluginsFixture(); });
+  beforeAll(async () => { REMAP_RETRY = await remapRetryFixture(); });
 
   it('a principal-scoped operation: two credentials of the SAME principal share one record', async () => {
     const key = freshKey();
@@ -1735,8 +1782,10 @@ describe('4.1.4 — the replay identity is (scope, operation, key), measured', (
     // twenty-one with the five plugin operations (card bedf50cc);
     // twenty-three with the Task Report link door (card f3322b25, migration 192);
     // twenty-four with the Phase reorder (card c3853d59, migration 193);
-    // twenty-five with the keyed bulk archive (card 2bc7b303, migration 203).
-    expect(RETURN_OPERATIONS.length).toBe(25);
+    // twenty-five with the keyed bulk archive (card 2bc7b303, migration 203);
+    // twenty-six with the bulk remap's apply (card e8abb985 OL-4, migration 235);
+    // twenty-seven with the keyed bulk unarchive (5.4 / E1489, migration 237).
+    expect(RETURN_OPERATIONS.length).toBe(28);
     // WHICH refusals count. The violation this measures is an AUTHORIZATION
     // one: a replay served where the handler's own binding would have denied
     // the caller (401/403, or a 404-concealed foreign target). A 409 uniqueness
@@ -2506,6 +2555,29 @@ const TOOL_CASES: ToolCase[] = [
     allowance: { feed_events: 1 },
     secondAnswer: (first, second) => { expect(first.status).toBe(200); expect(second.status).toBe(200); },
   },
+  {
+    tool: 'relayhall_report_restore',
+    setup: async () => {
+      const created = await call('POST', '/reports', {
+        body: { title: `oracle restore ${tag()}`, content: 'x' }, key: freshKey(),
+      });
+      const reportId = String((created.json.report ?? created.json).id);
+      const delCred = await principalService.issueCredential(
+        { principalId: PRIMARY.principalId, scopes: ['reports:read', 'reports:admin'], transport: 'any' },
+        SYSTEM_ACTOR,
+      );
+      const del = await call('DELETE', `/reports/${reportId}`, { token: delCred.fullKey });
+      expect(del.status).toBe(200);
+      return { method: 'POST', path: `/reports/${reportId}/restore`, body: {} };
+    },
+    exempt: [],
+    allowance: {},
+    secondAnswer: (first, second) => {
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(409);
+      expect(String(second.json?.code ?? second.text)).toContain('REPORT_NOT_DELETED');
+    },
+  },
   // ── the planning slice's three revision-bound Phase verbs ──────────────
   // MEASURED, not delegated: `PhaseService.withPhaseLock` proves the revision
   // BEFORE any state check and rolls back on mismatch, so the exact retry —
@@ -2684,6 +2756,7 @@ describe('4.2 — the documented-convergent set, MEASURED over the whole schema'
     relayhall_task_release: 'Retry contract: an exact retry after a successful release leaves the Task released and unchanged, and answers with that same released Task.',
     relayhall_task_finish: 'Retry contract: after a successful finish an exact retry is refused (TASK_NOT_FINISHABLE) with the Task already in Review; read the Task for the Report it created.',
     relayhall_report_update: 'Retry contract: an exact retry re-applies the same values and the Report ends in the same state; each call refreshes the Report\'s updated timestamp and emits one report.updated event.',
+    relayhall_report_restore: 'Retry contract: after a successful restore an exact retry is refused with REPORT_NOT_DELETED (409) and writes nothing; re-read the Report for current state.',
     relayhall_phase_update: 'Retry contract: revision-bound — after a successful change an exact retry carrying the old revision is refused (REVISION_MISMATCH) with the change already applied; re-read for the new revision.',
     relayhall_phase_archive: 'Retry contract: revision-bound — after a successful archive an exact retry carrying the old revision is refused (REVISION_MISMATCH) with the Phase already archived; re-read for the new revision.',
     relayhall_phase_restore: 'Retry contract: revision-bound — after a successful restore an exact retry carrying the old revision is refused (REVISION_MISMATCH) with the Phase already restored to todo; re-read for the new revision.',
@@ -2870,7 +2943,9 @@ describe('4.2 — the documented-convergent set, MEASURED over the whole schema'
       // Connector caller before any write (403, and a NOT_FOUND bulk row):
       // archive is a human or owner/Main act, which this suite does not build.
       relayhall_task_archive: 'DELEGATED: archive needs human or owner/Main archive authority, which this suite\'s Connector caller does not hold (measured: 403). The repeat that answers the current receipt without a second note or disposition change is asserted in archivePolicy ("archiving an already-archived task is an idempotent no-op"), and through this tool against a real PostgreSQL by backend/scripts/test-archive-mcp-live.js, run in the full CI tier as `npm run test:archive-mcp-live`.',
+      relayhall_task_guide: 'DELEGATED: keyed on the shared retry middleware (task.stream.append, return); composes POST /tasks/:id/stream with guidance entryType and shares the exact 4.1.4 and replay baseline.',
       relayhall_task_archive_bulk: 'DELEGATED: keyed on the shared retry middleware (task.bulk.archive, return, resumable; migration 203). The injected mid-batch failure and the same-key retry that archives only the missing Task, the complete-answer replay, the changed-request refusal and the retry under lost authority are asserted against a real PostgreSQL over REST, MCP and the CLI in taskBulkArchiveRetryLive (npm run test:bulk-archive-retry); the authority precondition through this tool by backend/scripts/test-archive-mcp-live.js (npm run test:archive-mcp-live); its cross-credential baseline in 4.1.4 here.',
+      relayhall_task_unarchive_bulk: 'DELEGATED: keyed on the shared retry middleware (task.bulk.unarchive, return, resumable). Partial-batch resumption, readBack parity and error isolation over POST /tasks/bulk-unarchive are asserted in archiveBulkUnarchive, and MCP + CLI end-to-end bulk unarchive retry & readBack against real PostgreSQL are asserted in taskBulkArchiveRetryLive (npm run test:bulk-archive-retry); its cross-credential baseline is covered in 4.1.4 here.',
     };
     // Every unmeasured entry says WHICH it is. A reason that claims a fixture is
     // impossible when it is merely unbuilt is worse than an admitted gap, so no
@@ -3187,7 +3262,9 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
   // RB-11 Governor v0 (card b796067e) mounts `knowledge.note.commit` in the
   // knowledge module.
   const ROUTE_FILES = ['routes/tasks.ts', 'routes/reports.ts', 'routes/projects.ts', 'routes/delegation.ts', 'routes/phases.ts', 'routes/knowledge.ts',
-    'routes/knowledgeSharedWriters.ts', 'routes/pluginHost.ts', 'routes/pluginAdmin.ts'];
+    'routes/knowledgeSharedWriters.ts', 'routes/pluginHost.ts', 'routes/pluginAdmin.ts',
+    // Card e8abb985 OL-4: the bulk remap's apply is keyed on the services router.
+    'routes/services.ts', 'routes/tasksBatch.ts'];
 
   const mountedOperations = (): string[] => {
     const found: string[] = [];
@@ -3213,8 +3290,10 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
     // twenty-four with the five plugin operations (bedf50cc);
     // twenty-six with the Task Report link door's two POSTs (f3322b25);
     // twenty-seven with the Phase reorder on routes/projects.ts (c3853d59);
-    // twenty-eight with the keyed bulk archive on routes/tasks.ts (2bc7b303).
-    expect(mounted.length).toBe(28);
+    // twenty-eight with the keyed bulk archive on routes/tasks.ts (2bc7b303);
+    // twenty-nine with the bulk remap's apply on routes/services.ts (e8abb985 OL-4);
+    // thirty with the keyed bulk unarchive on routes/tasks.ts (5.4 / E1489).
+    expect(mounted.length).toBe(31);
     expect(mounted).toContain('phase.create');
     expect(mounted).toContain('knowledge.note.commit');
     expect(mounted).toContain('project.groupowned.create');
@@ -3228,6 +3307,9 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
     for (const operation of ['task.report.link', 'task.report.unlink']) expect(mounted).toContain(operation);
     expect(mounted).toContain('phase.reorder');
     expect(mounted).toContain('task.bulk.archive');
+    expect(mounted).toContain('task.bulk.unarchive');
+    expect(mounted).toContain('task.batch.patch');
+    expect(mounted).toContain('connector.drift.remap');
   });
 
   it('the scope-declaration census: credential-bound keyed handlers declare credential scope', () => {
@@ -3270,6 +3352,12 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
       expect(accountedReads).toBe((source.match(/req\.credentialId/g) || []).length);
     }
     expect(credentialRoutes).toEqual([
+      // SD-C2 (card 5069f32e): Task create, role-assign, and patch pass
+      // req.credentialId when filing an on_approval Connector selection
+      // proposal; task.create and task.patch are both credential-scoped.
+      'routes/tasks.ts post /',
+      'routes/tasks.ts patch /:id/roles',
+      'routes/tasks.ts patch /:id',
       // AZ-A12 clause 10(b) (card 311229fd): the Group-owned create shape of
       // POST /projects reads the credential and session (the 9(e) standing
       // test and its step-up), so it is keyed as its OWN credential-scoped
@@ -3292,6 +3380,8 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
       // filing standing it previews is that exact credential's (AZ-31c, and
       // section 4.1 row 5's intersection). A GET that writes nothing: not keyed.
       'routes/delegation.ts get /access-requests/preview',
+      'routes/delegation.ts post /access-requests/preview-bulk',
+      'routes/delegation.ts post /access-requests/bulk',
       // AZ-A9 clause 13 (card 785e1eed P1-B-2): collecting a credential
       // request is bound to the SAME credential that filed it (§6.1's collect
       // contract). It is not retry-keyed either: the single-use lifecycle
@@ -3300,11 +3390,14 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
       'routes/delegation.ts post /access-requests/:approvalId/collect',
     ]);
     expect(unkeyedCredentialRoutes).toEqual([
+      'routes/tasks.ts patch /:id/roles',
       'routes/projects.ts get /:id/owner-access',
       'routes/projects.ts get /:id/owner-candidates',
       'routes/projects.ts put /:id/owner',
       'routes/delegation.ts post /access-requests',
       'routes/delegation.ts get /access-requests/preview',
+      'routes/delegation.ts post /access-requests/preview-bulk',
+      'routes/delegation.ts post /access-requests/bulk',
       'routes/delegation.ts post /access-requests/:approvalId/collect',
     ]);
     expect(violations).toEqual([]);
@@ -3330,8 +3423,10 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
       'relayhall_phase_reorder',
       // Card 2bc7b303 (E960 item 3, migration 203): the keyed bulk archive.
       'relayhall_task_archive_bulk',
+      // Card 2bc7b303 Gap C: the keyed bulk unarchive.
+      'relayhall_task_unarchive_bulk',
     ];
-    expect(REQUIRED).toHaveLength(20);
+    expect(REQUIRED).toHaveLength(21);
     for (const name of REQUIRED) {
       const tool = toolByName(name);
       expect({ name, found: Boolean(tool) }).toEqual({ name, found: true });
@@ -3409,12 +3504,7 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
     expect(missing.content).toContain('idempotencyKey');
   });
 
-  it('relayhall_task_move FORWARDS the key to BOTH limbs — the note is recorded ONCE (§3.11)', async () => {
-    // THE RED-PROOF DRILL WROTE THIS TEST. Row 14 removes the header from the
-    // notes limb of `relayhall_task_move`'s handler; against a suite that drove
-    // the two REST routes by hand it stayed GREEN, because the thing the row
-    // mutates — what the TOOL sends — was never executed. Driving the tool over
-    // /mcp is what makes the row a proof instead of a description.
+  it('relayhall_task_move sends ONE atomic task.patch carrying feedback — recorded ONCE on replay and ZERO on refusal (01703f1f)', async () => {
     const taskId = await makeTask();
     const key = freshKey();
     const feedback = `mcp feedback ${tag()}`;
@@ -3425,15 +3515,19 @@ describe('4.3 — the closed set, in BOTH directions, and the enforcement that i
     expect({ first: first.isError, second: second.isError }).toEqual({ first: false, second: false });
     const rows = await pool.query('SELECT notes FROM tasks WHERE id = $1', [taskId]);
     expect(String(rows.rows[0].notes ?? '').split(feedback).length - 1).toBe(1);
-    // One row per OPERATION under the one key value — they never collide, and
-    // BOTH are present, which is what says the key reached both limbs.
+    // CC-5 (§3.6) + card 01703f1f item 2: status move + feedback execute in one
+    // atomic PATCH act (`task.patch`), so a refused move leaves zero note behind.
     const records = await pool.query(
       'SELECT operation FROM operation_idempotency_records WHERE idempotency_key = $1 ORDER BY operation', [key]);
-    expect(records.rows.map((row: any) => String(row.operation)))
-      .toEqual(['task.note.append', 'task.patch']);
+    expect(records.rows.map((row: any) => String(row.operation))).toEqual(['task.patch']);
+    const refusedMove = await toolCall('relayhall_task_move',
+      { idempotencyKey: freshKey(), task: taskId, status: 'completed', feedback: `refused note ${tag()}` });
+    expect(refusedMove.isError).toBe(true);
+    const afterRefusal = await pool.query('SELECT notes FROM tasks WHERE id = $1', [taskId]);
+    expect(String(afterRefusal.rows[0].notes ?? '')).not.toContain('refused note');
     // Ruling 1's second clause, on the running surface: no feedback, no token.
     const noFeedback = await toolCall('relayhall_task_move',
-      { idempotencyKey: freshKey(), task: taskId, status: 'stuck' });
+      { idempotencyKey: freshKey(), task: taskId, status: 'review' });
     expect(noFeedback.isError).toBe(false);
     const refused = await toolCall('relayhall_task_move',
       { task: taskId, status: 'in-progress', feedback: `unkeyed ${tag()}` });
@@ -4105,13 +4199,13 @@ describe('MCP Arm/Park — real credential, database and lifecycle', () => {
     await pool.query('UPDATE tasks SET shepherd_principal_id = $1 WHERE id = $2', [shepherd.principalId, taskId]);
     await grantTask(reader, taskId, 'write'); // Object write alone cannot supply credential scope.
     for (const name of ['relayhall_task_park', 'relayhall_task_arm']) {
-      const result = await toolCall(name, { task: taskId, idempotencyKey: freshKey() }, writer.fullKey);
+      const result = await toolCall(name, { task: taskId, idempotencyKey: freshKey(), acknowledgeShepherd: true }, writer.fullKey);
       expect({ name, isError: result.isError, error: result.isError ? result.content : '' })
         .toEqual({ name, isError: false, error: '' });
     }
     expect((await toolCall('relayhall_task_park', { task: taskId, idempotencyKey: freshKey() }, shepherd.fullKey)).isError).toBe(false);
+    expect((await toolCall('relayhall_task_arm', { task: taskId, idempotencyKey: freshKey() }, shepherd.fullKey)).isError).toBe(false);
     for (const [name, caller] of [
-      ['relayhall_task_arm', shepherd],
       ['relayhall_task_arm', outsider], ['relayhall_task_park', outsider],
       ['relayhall_task_arm', reader], ['relayhall_task_park', reader],
     ] as Array<[string, Caller]>) {

@@ -3,9 +3,9 @@ import { activityApplies } from '../hooks/useTaskActivity';
 import { useTaskAgentWrites } from '../hooks/useTaskAgentWrites';
 import { sessionActivityApplies, useTaskSessionActivity } from '../hooks/useTaskSessionActivity';
 import { authenticatedFetch } from '../utils/auth';
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Archive, Brain, Eye, LayoutGrid, Map as MapIcon, MoreHorizontal, Plus, Search, type LucideIcon } from 'lucide-react';
+import React, { Suspense, lazy, useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Archive, ArchiveRestore, Brain, Eye, Layers, LayoutGrid, Map as MapIcon, MoreHorizontal, Plus, Search, type LucideIcon } from 'lucide-react';
 import { Task, TaskPriority, TaskStatus, SubtaskStatus, SubtaskTransitionDetails } from '../types/task';
 import { TaskColumn } from '../components/tasks/TaskColumn';
 import { FilterBar, TaskFilters } from '../components/tasks/FilterBar';
@@ -17,7 +17,9 @@ import {
 } from '../components/tasks/phaseFilterScope';
 import { Button } from '../components/Button';
 import { SegmentedControl } from '../components/ui/SegmentedControl';
-import { MapView } from '../components/map/MapView';
+// The Map view loads the first time it is opened (E1191, S-PERF-EDGE): with its
+// graph and plane models it was about 300 kB of the main chunk.
+const MapView = lazy(async () => ({ default: (await import('../components/map/MapView')).MapView }));
 import { IconButton } from '../components/ui/IconButton';
 import { useFocusScrollsRow } from '../components/ui/scrollRow';
 import { useLabelTips } from '../components/ui/LabelTip';
@@ -25,7 +27,11 @@ import { ConfirmationModal } from '../components/ConfirmationModal';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { useToast } from '../hooks/useToast';
 import { usePrincipals, useMyPrincipal } from '../hooks/usePrincipals';
-import { ToastContainer } from '../components/Toast';
+import { TOAST_UNTIL_CLOSED, ToastContainer } from '../components/Toast';
+import { RequestBulkChangeDrawer } from '../components/approvals/RequestBulkChangeDrawer';
+import { TimelineBatchRow } from '../components/notifications/TimelineBatchRow';
+import { fetchTimelinePage, NO_TIMELINE_FILTERS, type TimelineItem } from '../components/notifications/timeline';
+import { formatDateTime } from '../utils/dateFormat';
 import { buildSubtaskLifecycleRequest } from '../utils/subtaskLifecycle';
 import { captureTaskBoardOrigin, getTaskBoardOriginTaskId, restoreTaskBoardOrigin } from '../utils/taskBoardNavigation';
 import './TasksPage.css';
@@ -209,6 +215,15 @@ export const TasksPage: React.FC = () => {
   const { taskId: routeTaskId } = useParams<{ taskId?: string }>();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+
+  useEffect(() => {
+    if (searchParams.get('create') === '1') {
+      const forward = new URLSearchParams(searchParams);
+      forward.delete('create');
+      const qs = forward.toString();
+      navigate(qs ? `/tasks/new?${qs}` : '/tasks/new', { replace: true });
+    }
+  }, [searchParams, navigate]);
   const [boardData, setBoardData] = useState<Record<ColumnKey, ColumnData>>(createInitialBoardState);
   // THE board snapshot for synchronous decisions (RH-UI.19 + hardening
   // 76d06394). Mutating this during render would publish a snapshot that a
@@ -234,8 +249,12 @@ export const TasksPage: React.FC = () => {
   const [loadedBoardGeneration, setLoadedBoardGeneration] = useState<number | null>(null);
   const [boardError, setBoardError] = useState(false);
   const [draggedTask, setDraggedTask] = useState<Task | null>(null);
-  const [collapsedColumns, setCollapsedColumns] = useState<Set<ColumnKey>>(new Set(['ideas', 'archived']));
-  const [mobileActiveTab, setMobileActiveTab] = useState<ColumnKey>('todo');
+  const [collapsedColumns, setCollapsedColumns] = useState<Set<ColumnKey>>(() =>
+    new Set((searchParams.get('archived') === 'true' || searchParams.get('focus') === 'archived') ? ['ideas'] : ['ideas', 'archived']),
+  );
+  const [mobileActiveTab, setMobileActiveTab] = useState<ColumnKey>(() =>
+    (searchParams.get('archived') === 'true' || searchParams.get('focus') === 'archived') ? 'archived' : 'todo',
+  );
   const [isMobile, setIsMobile] = useState(false);
   // URL wins over localStorage: a deep link carries explicit intent, storage
   // only carries habit (design 986be411 §3).
@@ -263,6 +282,11 @@ export const TasksPage: React.FC = () => {
   const [phaseScopeNotice, setPhaseScopeNotice] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(() =>
     searchParams.get('archived') === 'true' || searchParams.get('focus') === 'archived');
+  const [archiveShowAllColumns, setArchiveShowAllColumns] = useState(false);
+  const [archiveActivityLoading, setArchiveActivityLoading] = useState(false);
+  const [selectedArchiveActivityKey, setSelectedArchiveActivityKey] = useState<string | null>(null);
+  const [highlightedArchiveTaskIds, setHighlightedArchiveTaskIds] = useState<Set<string>>(() => new Set());
+  const [restoringSingleArchiveId, setRestoringSingleArchiveId] = useState<string | null>(null);
   const selectedView = resolveTaskView(searchParams.get('view'));
   const [overflowOpen, setOverflowOpen] = useState(false);
   const searchToggleRef = useRef<HTMLButtonElement>(null);
@@ -336,6 +360,7 @@ export const TasksPage: React.FC = () => {
     if (!filters.statuses.length) return base;
     return COLUMNS.filter(column => filters.statuses.includes(column));
   }, [showArchived, filters.statuses]);
+
 
   // Archived is always fetched (even when hidden) so the "plus N archived"
   // count in the header stays honest.
@@ -417,7 +442,9 @@ export const TasksPage: React.FC = () => {
 
   const fetchFilterOptions = useCallback(async () => {
     try {
-      const response = await authenticatedFetch(`${API_BASE_URL}/tasks/filter-options?includeArchived=true`);
+      const response = await authenticatedFetch(
+        `${API_BASE_URL}/tasks/filter-options?includeArchived=${showArchived ? 'true' : 'false'}`
+      );
       const data = await response.json();
       if (data.success) {
         setFilterOptions({ tags: data.tags || [], projects: data.projects || [] });
@@ -425,7 +452,7 @@ export const TasksPage: React.FC = () => {
     } catch (error) {
       if (!isIntentionalAbort(error)) console.error('Failed to fetch task filter options:', error);
     }
-  }, []);
+  }, [showArchived]);
 
   const fetchBoard = useCallback(async (
     offsetOverrides?: Partial<Record<ColumnKey, number>>,
@@ -945,6 +972,7 @@ export const TasksPage: React.FC = () => {
     const focusColumn = searchParams.get('focus') as ColumnKey | null;
     if (focusColumn === 'archived') {
       setShowArchived(true);
+      setMobileActiveTab('archived');
       setCollapsedColumns(prev => {
         const next = new Set(prev);
         next.delete('archived');
@@ -1277,8 +1305,11 @@ export const TasksPage: React.FC = () => {
     });
   };
 
+  const isArchiveFocusedOnly = showArchived && !archiveShowAllColumns && filters.statuses.length === 0;
+
   const isColumnCollapsed = (column: ColumnKey): boolean => {
     if (isMobile && column === mobileActiveTab) return false;
+    if (!isMobile && isArchiveFocusedOnly) return column !== 'archived';
     return collapsedColumns.has(column);
   };
 
@@ -1304,8 +1335,16 @@ export const TasksPage: React.FC = () => {
     }
   };
 
+  const closeArchivedView = () => {
+    setShowArchived(false);
+    setArchiveShowAllColumns(false);
+    setSelectedArchiveActivityKey(null);
+    setHighlightedArchiveTaskIds(new Set());
+  };
+
   const revealArchivedColumn = () => {
     setShowArchived(true);
+    setArchiveShowAllColumns(false);
     setCollapsedColumns(prev => {
       const next = new Set(prev);
       next.delete('archived');
@@ -1323,6 +1362,7 @@ export const TasksPage: React.FC = () => {
   // loaded column window (the 6-item ceiling this replaces, d8507677 §7).
   const [bulkArchive, setBulkArchive] = useState<{ ids: string[]; total: number; scope: string; generation: number } | null>(null);
   const [bulkProgress, setBulkProgress] = useState<string | null>(null);
+  const [bulkChangeOpen, setBulkChangeOpen] = useState(false);
   // Client batch UNDER the server cap of 200: one oversized request sat
   // behind the proxy long enough to be aborted mid-flight in live QA (120
   // sequential archives), which mis-reported server-completed work as
@@ -1385,19 +1425,42 @@ export const TasksPage: React.FC = () => {
 
   // Batches above the server cap are the client's job; per-Task failures are
   // surfaced honestly (the old console-only catch retires).
-  const [archiveResults, setArchiveResults] = useState<{ sequence: number; scope: string; outcomes: BulkArchiveOutcome[]; drift: string[] } | null>(null);
+  //
+  // Card 861605b5 (owner E1434): the outcome is a toast, never a standing
+  // panel of raw ids above the board. Every archived Task already has its own
+  // "Task archived" entry in the Action Center Timeline, by title and linked,
+  // so that is the durable record the success toast points to. What did NOT
+  // go as asked (a refusal, an unconfirmed outcome, a read-back difference)
+  // stays readable in full behind the warning toast's "Details": a dialog
+  // that names each Task by title, links it, and copies the complete record.
+  // That toast stays until it is closed or Details is chosen (V-197 B1): its
+  // Details is the only way to the dialog from the toast, so it must not time
+  // out (TOAST_UNTIL_CLOSED), and once closed it remains reopenable from the
+  // Tasks toolbar while on the page (card 861605b5, subtask 2087602).
+  const [archiveDetails, setArchiveDetails] = useState<{
+    sequence: number; scope: string; outcomes: BulkArchiveOutcome[]; drift: string[]; titles: Record<string, string>;
+  } | null>(null);
+  const [archiveDetailsOpen, setArchiveDetailsOpen] = useState(false);
   const archiveResultSequence = useRef(0);
   const [archiveCopyStatus, setArchiveCopyStatus] = useState('');
-  const copyArchiveResults = async () => {
-    const result = archiveResults;
+  const copyArchiveDetails = async () => {
+    const result = archiveDetails;
     if (!result) return;
     try {
-      await navigator.clipboard.writeText(copyBulkArchiveOutcomes(result.outcomes));
-      if (archiveResultSequence.current === result.sequence) setArchiveCopyStatus('Results copied');
+      const lines = [copyBulkArchiveOutcomes(result.outcomes, result.titles), ...result.drift].filter(Boolean);
+      await navigator.clipboard.writeText(lines.join('\n'));
+      if (archiveResultSequence.current === result.sequence) setArchiveCopyStatus('Details copied');
     } catch {
-      if (archiveResultSequence.current === result.sequence) setArchiveCopyStatus('Could not copy results. Select and copy the details below.');
+      if (archiveResultSequence.current === result.sequence) setArchiveCopyStatus('Could not copy the details. Select and copy them above.');
     }
   };
+  const hasArchiveAttention = Boolean(
+    archiveDetails && (
+      archiveDetails.outcomes.some(row => !row.archived || !row.confirmed)
+      || archiveDetails.drift.length > 0
+    ),
+  );
+  const openArchiveDetails = () => { setArchiveCopyStatus(''); setArchiveDetailsOpen(true); };
 
   const runBulkArchive = async () => {
     const scope = bulkArchive;
@@ -1405,6 +1468,7 @@ export const TasksPage: React.FC = () => {
     const outcomes: BulkArchiveOutcome[] = [];
     const drift: string[] = [];
     let archived = 0;
+    let lastBatchId: string | null = null;
     const failures: Array<{ id: string; code: string; error?: string; errorId?: string }> = [];
     for (let index = 0; index < scope.ids.length; index += BULK_ARCHIVE_BATCH) {
       const batch = scope.ids.slice(index, index + BULK_ARCHIVE_BATCH);
@@ -1432,6 +1496,7 @@ export const TasksPage: React.FC = () => {
           answer = await send();
         }
         const { response, data } = answer;
+        if (typeof data?.batchId === 'string' && data.batchId) lastBatchId = data.batchId;
         drift.push(...bulkArchiveDriftLines(data));
         if (!response.ok || !data.success) {
           batch.forEach(id => { const row = bulkArchiveOutcome(id, { code: data.code ?? 'REQUEST_FAILED', errorId: data.errorId }); outcomes.push(row); failures.push({ id, code: row.code, errorId: row.references[0] }); });
@@ -1453,19 +1518,39 @@ export const TasksPage: React.FC = () => {
     setBulkProgress(null);
     setBulkArchive(null);
     setArchiveCopyStatus('');
-    setArchiveResults({ sequence: ++archiveResultSequence.current, scope: scope.scope, outcomes, drift });
-    if (archived > 0) success(`Archived ${archived} completed task${archived === 1 ? '' : 's'}`);
+    setArchiveDetailsOpen(false);
+    // Titles of the Tasks this page has loaded, read before the refresh moves
+    // them; a Task outside the loaded window is named by a short id instead.
+    const titles: Record<string, string> = {};
+    const inScope = new Set(scope.ids);
+    for (const column of COLUMNS) for (const item of boardData[column].items) {
+      if (inScope.has(item.id) && typeof item.title === 'string' && item.title.trim()) titles[item.id] = item.title;
+    }
+    setArchiveDetails({ sequence: ++archiveResultSequence.current, scope: scope.scope, outcomes, drift, titles });
+    const details = [{ label: 'Details', onClick: openArchiveDetails }];
+    if (archived > 0) {
+      const timelineTarget = lastBatchId
+        ? `/action-center?tab=timeline&type=task&batch=${encodeURIComponent(lastBatchId)}`
+        : '/action-center?tab=timeline&type=task';
+      success(`Archived ${archived} completed task${archived === 1 ? '' : 's'}`, 8000, [
+        { label: 'Show archived', onClick: revealArchivedColumn },
+        {
+          label: 'View in Timeline',
+          to: timelineTarget,
+          onClick: () => navigate(timelineTarget),
+        },
+      ]);
+    }
     if (failures.length > 0) {
       const codes = describeBulkArchiveFailures(failures);
       const denied = outcomes.filter(row => row.confirmed && !row.archived).length;
       const unknown = outcomes.filter(row => !row.confirmed).length;
       const counts = [denied ? `${denied} task${denied === 1 ? ' was' : 's were'} not archived` : '', unknown ? `${unknown} task outcome${unknown === 1 ? ' is' : 's are'} unconfirmed` : ''].filter(Boolean).join('; ');
-      warning(`${counts} (${codes}). View archive results for details.`, 10000);
+      warning(`${counts} (${codes}).`, TOAST_UNTIL_CLOSED, details);
     }
     if (drift.length > 0) {
-      warning(`The read-back found ${drift.length} difference${drift.length === 1 ? '' : 's'} between the answer and the board. View archive results for details.`, 10000);
+      warning(`The read-back found ${drift.length} difference${drift.length === 1 ? '' : 's'} between the answer and the board.`, TOAST_UNTIL_CLOSED, details);
     }
-    revealArchivedColumn();
     await refreshBoard();
   };
 
@@ -1485,6 +1570,78 @@ export const TasksPage: React.FC = () => {
     : [];
   const sessionActivity = useTaskSessionActivity(sessionActivityTasks.map(task => task.id), myPrincipal?.id ?? null);
 
+  const archiveProjectFilter = filters.projects.length === 1 ? filters.projects[0] : null;
+  const archiveActivityTimelineHref = archiveProjectFilter
+    ? `/action-center?tab=timeline&type=task&project=${encodeURIComponent(archiveProjectFilter)}`
+    : '/action-center?tab=timeline&type=task';
+
+  const [archiveRawActivityItems, setArchiveRawActivityItems] = useState<TimelineItem[]>([]);
+  const loadArchiveActivity = useCallback(async (signal?: AbortSignal) => {
+    if (initialLoading || !showArchived || selectedView !== 'board') return;
+    setArchiveActivityLoading(true);
+    try {
+      const page = await fetchTimelinePage(
+        { ...NO_TIMELINE_FILTERS, types: ['task'] },
+        { limit: 50 },
+        signal,
+      );
+      if (signal?.aborted) return;
+      const relevant = page.items.filter(item => {
+        const eventName = item.batch?.eventName ?? (typeof item.detail?.name === 'string' ? item.detail.name : '');
+        return eventName === 'task.archived' || eventName === 'task.unarchived';
+      });
+      setArchiveRawActivityItems(relevant);
+    } catch {
+      if (!signal?.aborted) setArchiveRawActivityItems([]);
+    } finally {
+      if (!signal?.aborted) setArchiveActivityLoading(false);
+    }
+  }, [initialLoading, showArchived, selectedView]);
+
+  useEffect(() => {
+    if (initialLoading || !showArchived || selectedView !== 'board') return undefined;
+    const controller = new AbortController();
+    void loadArchiveActivity(controller.signal);
+    return () => controller.abort();
+  }, [initialLoading, showArchived, selectedView, loadArchiveActivity, boardData.archived.total]);
+
+  const archiveActivityItems = useMemo(() => {
+    if (filters.projects.length === 0) return archiveRawActivityItems;
+    const projectSet = new Set(filters.projects.map(p => p.toLowerCase()));
+    return archiveRawActivityItems.filter(item => {
+      if (item.project?.id && projectSet.has(item.project.id.toLowerCase())) return true;
+      return Boolean(item.batch?.items.some(member => member.projectId && projectSet.has(member.projectId.toLowerCase())));
+    });
+  }, [archiveRawActivityItems, filters.projects]);
+
+  const highlightArchiveEntry = useCallback((key: string, taskIds: string[]) => {
+    if (selectedArchiveActivityKey === key) {
+      setSelectedArchiveActivityKey(null);
+      setHighlightedArchiveTaskIds(new Set());
+      return;
+    }
+    const nextIds = new Set(taskIds);
+    setSelectedArchiveActivityKey(key);
+    setHighlightedArchiveTaskIds(nextIds);
+    const firstId = taskIds[0];
+    if (firstId) {
+      requestAnimationFrame(() => {
+        const card = document.querySelector(`[data-status="archived"] [data-task-id="${firstId}"]`);
+        card?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      });
+    }
+  }, [selectedArchiveActivityKey]);
+
+  const handleRestoreFromActivityRow = useCallback(async (taskId: string) => {
+    setRestoringSingleArchiveId(taskId);
+    try {
+      await handleRestoreArchived(taskId);
+      await loadArchiveActivity();
+    } finally {
+      setRestoringSingleArchiveId(null);
+    }
+  }, [handleRestoreArchived, loadArchiveActivity]);
+
   if (initialLoading) {
     return (
       <div className="page-loading">
@@ -1498,32 +1655,6 @@ export const TasksPage: React.FC = () => {
     <div className="tasks-page-container fade-in">
       <ToastContainer toasts={toasts} />
       <div className="tasks-page-main">
-      {archiveResults && (
-        <section className="archive-results" aria-label="Archive results">
-          <details>
-            <summary>View archive results ({archiveResults.outcomes.length} task{archiveResults.outcomes.length === 1 ? '' : 's'})</summary>
-            <div className="archive-results-body">
-            <p>{archiveResults.scope}</p>
-            {archiveResults.drift.length > 0 && (
-              <ul aria-label="Read-back differences">{archiveResults.drift.map(line => <li key={line}>{line}</li>)}</ul>
-            )}
-            <Button onClick={copyArchiveResults}>Copy archive results</Button>
-            <p role="status" aria-live="polite">{archiveCopyStatus}</p>
-            <div className="archive-results-scroll" tabIndex={0}>
-              <ul>{archiveResults.outcomes.map(row => (
-                <li key={row.id}>
-                  <code>{row.id}</code>: {bulkArchiveOutcomeLabel(row)} — <code>{row.code}</code>
-                  {!row.archived && <>: {bulkArchiveReason(row.code).message}</>}
-                  {row.references.map(ref => <span key={ref}> (reference: <code>{ref}</code>)</span>)}
-                </li>
-              ))}</ul>
-            </div>
-            </div>
-          </details>
-        </section>
-      )}
-
-
         {/* Title row + toolbar merged (census A15, owner ruling in
             7fa7e605): ONE header row carries the title and every control —
             view switcher, Search, Show archived, Archive completed, New
@@ -1595,7 +1726,7 @@ export const TasksPage: React.FC = () => {
               <>
                 <Button
                   onClick={() => {
-                    if (showArchived) setShowArchived(false);
+                    if (showArchived) closeArchivedView();
                     else revealArchivedColumn();
                   }}
                   variant={showArchived ? 'primary' : 'secondary'}
@@ -1621,6 +1752,29 @@ export const TasksPage: React.FC = () => {
                     <span className="tasks-action-count">{boardData.completed.total}</span>
                   )}
                 </Button>
+
+                <Button
+                  onClick={() => setBulkChangeOpen(true)}
+                  variant="secondary"
+                  size="compact"
+                  icon={<Layers size={16} />}
+                  ariaLabel="Request bulk change"
+                  title="Request a bulk change across multiple tasks"
+                >
+                  Bulk change
+                </Button>
+                {hasArchiveAttention && (
+                  <Button
+                    onClick={openArchiveDetails}
+                    variant="secondary"
+                    size="compact"
+                    icon={<Archive size={16} />}
+                    ariaLabel="Archive details"
+                    title="View details from the last bulk archive"
+                  >
+                    Archive details
+                  </Button>
+                )}
               </>
             )}
 
@@ -1642,7 +1796,7 @@ export const TasksPage: React.FC = () => {
                       aria-checked={showArchived}
                       className="tasks-overflow-item"
                       onClick={() => {
-                        if (showArchived) setShowArchived(false);
+                        if (showArchived) closeArchivedView();
                         else revealArchivedColumn();
                         closeOverflow(true);
                       }}
@@ -1665,6 +1819,30 @@ export const TasksPage: React.FC = () => {
                         <span className="tasks-action-count">{boardData.completed.total}</span>
                       )}
                     </button>
+                    <button
+                      role="menuitem"
+                      className="tasks-overflow-item"
+                      onClick={() => {
+                        closeOverflow(true);
+                        setBulkChangeOpen(true);
+                      }}
+                    >
+                      <Layers size={16} aria-hidden="true" />
+                      Bulk change
+                    </button>
+                    {hasArchiveAttention && (
+                      <button
+                        role="menuitem"
+                        className="tasks-overflow-item"
+                        onClick={() => {
+                          closeOverflow(false);
+                          openArchiveDetails();
+                        }}
+                      >
+                        <Archive size={16} aria-hidden="true" />
+                        Archive details
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -1744,6 +1922,7 @@ export const TasksPage: React.FC = () => {
             {boardError ? <><span>Tasks could not be loaded.</span><Button onClick={() => refreshBoard()}>Retry</Button></> : <><div className="loading-spinner" /><span>Loading tasks...</span></>}
           </div>
         ) : selectedView === 'map' ? (
+          <Suspense fallback={<div className="page-loading" role="status"><div className="loading-spinner" aria-hidden="true" /><span>Loading map...</span></div>}>
           <MapView
             query={{
               q: filters.searchQuery || undefined,
@@ -1773,50 +1952,165 @@ export const TasksPage: React.FC = () => {
             projects={phaseCatalog.projects}
             onOpenPath={path => navigate(path)}
           />
+          </Suspense>
         ) : (
-        <div
-          className="tasks-page-board"
-          onTouchStart={isMobile ? handleTouchStart : undefined}
-          onTouchMove={isMobile ? handleTouchMove : undefined}
-          onTouchEnd={isMobile ? handleTouchEnd : undefined}
-        >
-          <div className="tasks-page-board-inner" ref={boardInnerRef} onScroll={handleBoardScroll}>
-            {(isMobile ? [mobileActiveTab] : visibleColumns).map(column => (
-              <TaskColumn
-                key={column}
-                status={column as any}
-                title={COLUMN_LABELS[column]}
-                tasks={boardData[column].items}
-                agentWrites={agentWrites}
-                sessionActivity={sessionActivity}
-                total={boardData[column].total}
-                hasMore={boardData[column].hasMore}
-                loadingMore={boardData[column].loading}
-                onLoadMore={() => loadMoreColumn(column)}
-                onDragStart={handleDragStart}
-                onDragEnd={handleDragEnd}
-                onDrop={() => handleDrop(column)}
-                onUpdateTask={handleUpdateTask}
-                onSubtaskTransition={handleSubtaskTransition}
-                onDeleteTask={handleDeleteTask}
-                onQuickAdd={handleQuickAdd}
-                collapsed={isColumnCollapsed(column)}
-                onToggleCollapse={() => handleToggleCollapse(column)}
-                isMobile={isMobile}
-                onMoveTask={handleMoveTask}
-                archiveAvailable={showArchived}
-                onArchiveTask={handleArchiveFromMenu}
-                pulsedTaskIds={pulsedTaskIds}
-                rovingTaskId={rovingActiveTaskId}
-                onOpenerFocus={setRovingTaskId}
-                onTagClick={handleTagClickWithPanel}
-                deepLinkTaskId={deepLinkTaskId}
-                onDeepLinkHandled={handleDeepLinkHandled}
-                onRestoreArchived={column === 'archived' ? handleRestoreArchived : undefined}
-                principalsById={principalsById}
-                viewerPrincipalId={myPrincipal?.id ?? null}
-              />
-            ))}
+        <div className={showArchived ? (isArchiveFocusedOnly ? 'tasks-page-board-shell tasks-page-board-shell--archive' : 'tasks-page-board-shell tasks-page-board-shell--archive tasks-page-board-shell--all-columns') : 'tasks-page-board-shell'}>
+          {showArchived && !isMobile && filters.statuses.length === 0 && (
+            <div className="tasks-archive-focus-bar" role="region" aria-label="Archived focus bar">
+              <span className="tasks-archive-focus-copy">
+                {archiveShowAllColumns
+                  ? 'Showing all columns alongside Archived'
+                  : 'Focused on Archived tasks and Archive & Activity'}
+              </span>
+              <div className="tasks-archive-focus-actions">
+                <Button
+                  variant="secondary"
+                  size="compact"
+                  onClick={() => setArchiveShowAllColumns(prev => !prev)}
+                >
+                  {archiveShowAllColumns ? 'Focus Archived' : 'Show all columns'}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="compact"
+                  onClick={closeArchivedView}
+                >
+                  Hide archived
+                </Button>
+              </div>
+            </div>
+          )}
+          <div className={showArchived ? 'tasks-page-archive-workspace' : 'tasks-page-board-only'}>
+            <div
+              className="tasks-page-board"
+              onTouchStart={isMobile ? handleTouchStart : undefined}
+              onTouchMove={isMobile ? handleTouchMove : undefined}
+              onTouchEnd={isMobile ? handleTouchEnd : undefined}
+            >
+              <div className="tasks-page-board-inner" ref={boardInnerRef} onScroll={handleBoardScroll}>
+                {(isMobile ? [mobileActiveTab] : visibleColumns).map(column => (
+                  <TaskColumn
+                    key={column}
+                    status={column as any}
+                    title={COLUMN_LABELS[column]}
+                    tasks={boardData[column].items}
+                    agentWrites={agentWrites}
+                    sessionActivity={sessionActivity}
+                    total={boardData[column].total}
+                    hasMore={boardData[column].hasMore}
+                    loadingMore={boardData[column].loading}
+                    onLoadMore={() => loadMoreColumn(column)}
+                    onDragStart={handleDragStart}
+                    onDragEnd={handleDragEnd}
+                    onDrop={() => handleDrop(column)}
+                    onUpdateTask={handleUpdateTask}
+                    onSubtaskTransition={handleSubtaskTransition}
+                    onDeleteTask={handleDeleteTask}
+                    onQuickAdd={handleQuickAdd}
+                    collapsed={isColumnCollapsed(column)}
+                    onToggleCollapse={() => handleToggleCollapse(column)}
+                    isMobile={isMobile}
+                    onMoveTask={handleMoveTask}
+                    archiveAvailable={showArchived}
+                    onArchiveTask={handleArchiveFromMenu}
+                    pulsedTaskIds={pulsedTaskIds}
+                    highlightedTaskIds={column === 'archived' ? highlightedArchiveTaskIds : undefined}
+                    rovingTaskId={rovingActiveTaskId}
+                    onOpenerFocus={setRovingTaskId}
+                    onTagClick={handleTagClickWithPanel}
+                    deepLinkTaskId={deepLinkTaskId}
+                    onDeepLinkHandled={handleDeepLinkHandled}
+                    onRestoreArchived={column === 'archived' ? handleRestoreArchived : undefined}
+                    principalsById={principalsById}
+                    viewerPrincipalId={myPrincipal?.id ?? null}
+                  />
+                ))}
+              </div>
+            </div>
+            {showArchived && (
+              <aside className="tasks-archive-drawer" aria-label="Archive and activity">
+                <div className="tasks-archive-drawer-head">
+                  <div>
+                    <h2 className="tasks-archive-drawer-title">Archive &amp; Activity</h2>
+                    {filters.projects.length > 0 && (
+                      <p className="tasks-archive-drawer-scope">Filtered to active project filter</p>
+                    )}
+                  </div>
+                  <Link className="tasks-archive-drawer-link" to={archiveActivityTimelineHref}>
+                    Full timeline
+                  </Link>
+                </div>
+                {archiveActivityLoading ? (
+                  <p className="tasks-archive-drawer-empty" role="status">Loading archive activity…</p>
+                ) : archiveActivityItems.length === 0 ? (
+                  <p className="tasks-archive-drawer-empty">No recent archive activity.</p>
+                ) : (
+                  <ol className="tasks-archive-drawer-list">
+                    {archiveActivityItems.map(entry => {
+                      if (entry.batch) {
+                        const memberIds = entry.batch.items.map(member => member.id);
+                        return (
+                          <TimelineBatchRow
+                            key={entry.key}
+                            item={entry}
+                            boardName="RelayHall"
+                            compact
+                            active={selectedArchiveActivityKey === entry.key}
+                            onSelect={() => highlightArchiveEntry(entry.key, memberIds)}
+                            onRestored={() => {
+                              void refreshBoard();
+                              void loadArchiveActivity();
+                            }}
+                          />
+                        );
+                      }
+                      const taskId = entry.object.id;
+                      const isArchivedEvent = entry.detail?.name === 'task.archived';
+                      const isSelected = selectedArchiveActivityKey === entry.key;
+                      return (
+                        <li
+                          key={entry.key}
+                          className={`tasks-archive-single-item ${isSelected ? 'tasks-archive-single-item--active' : ''}`}
+                        >
+                          <div className="tasks-archive-single-top">
+                            <Link className="tasks-archive-single-title" to={`/tasks/${encodeURIComponent(taskId)}`}>
+                              {entry.object.title || `Task ${taskId.slice(0, 8)}`}
+                            </Link>
+                            <time className="tasks-archive-single-time" dateTime={entry.at}>
+                              {formatDateTime(entry.at, entry.at)}
+                            </time>
+                          </div>
+                          <div className="tasks-archive-single-meta">
+                            <span>{entry.actor.handle ?? 'Account'} {isArchivedEvent ? 'archived' : 'restored'}</span>
+                            <div className="tasks-archive-single-actions">
+                              <Button
+                                variant="secondary"
+                                size="compact"
+                                ariaPressed={isSelected}
+                                onClick={() => highlightArchiveEntry(entry.key, [taskId])}
+                              >
+                                {isSelected ? 'Highlighted' : 'Highlight'}
+                              </Button>
+                              {isArchivedEvent && (
+                                <Button
+                                  variant="secondary"
+                                  size="compact"
+                                  icon={<ArchiveRestore size={16} />}
+                                  disabled={restoringSingleArchiveId === taskId}
+                                  onClick={() => { void handleRestoreFromActivityRow(taskId); }}
+                                >
+                                  Restore
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                )}
+              </aside>
+            )}
           </div>
         </div>
         )}
@@ -1838,6 +2132,48 @@ export const TasksPage: React.FC = () => {
         />
       )}
 
+      {archiveDetailsOpen && archiveDetails && (() => {
+        const titleOf = (id: string) => archiveDetails.titles[id] ?? `Task ${id.slice(0, 8)}`;
+        const attention = archiveDetails.outcomes.filter(row => !row.archived || !row.confirmed);
+        const archivedCount = archiveDetails.outcomes.length - attention.length;
+        return (
+          <ConfirmationModal
+            title={attention.length > 0
+              ? `${attention.length} of ${archiveDetails.outcomes.length} task${archiveDetails.outcomes.length === 1 ? '' : 's'} not archived`
+              : 'Archive read-back differences'}
+            message={(
+              <div className="archive-details">
+                <p>{archiveDetails.scope} {archivedCount} archived.</p>
+                {attention.length > 0 && (
+                  <ul className="archive-details-list" aria-label="Tasks not archived">
+                    {attention.map(row => (
+                      <li key={row.id}>
+                        <Link to={`/tasks/${row.id}`}>{titleOf(row.id)}</Link>
+                        {' '}— {bulkArchiveOutcomeLabel(row)}: {bulkArchiveReason(row.code).message}
+                        {row.references.map(ref => <span key={ref}> (reference <code>{ref}</code>)</span>)}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {archiveDetails.drift.length > 0 && (
+                  <ul className="archive-details-list" aria-label="Read-back differences">
+                    {archiveDetails.drift.map(line => <li key={line}>{line}</li>)}
+                  </ul>
+                )}
+                <p role="status" aria-live="polite">{archiveCopyStatus}</p>
+              </div>
+            )}
+            confirmLabel="Copy details"
+            cancelLabel="Done"
+            onConfirm={copyArchiveDetails}
+            onCancel={() => setArchiveDetailsOpen(false)}
+          />
+        );
+      })()}
+
+      {bulkChangeOpen && (
+        <RequestBulkChangeDrawer onClose={() => setBulkChangeOpen(false)} />
+      )}
     </div>
   );
 };

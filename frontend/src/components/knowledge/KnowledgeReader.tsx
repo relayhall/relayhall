@@ -14,11 +14,13 @@ import { noteTypeBadge } from './knowledgeNotes';
 import { splitFrontMatter } from './markdown/knowledgeFrontMatter';
 import { KnowledgeNoteProperties } from './KnowledgeNoteProperties';
 import { KnowledgeAttachmentPreview } from './KnowledgeAttachmentPreview';
+import { resolveDocumentBySha256, type ResolvedDocumentPreview } from './KnowledgeDocumentLinkDialog';
 import { SegmentedControl, type SegmentedOption } from '../ui/SegmentedControl';
 import {
-  classifyKnowledgeFailure, compartmentText, decodeWindow, unescapeKnowledgeTitle, unreachableFailure,
+  classifyKnowledgeFailure, compartmentText, decodeWindow, unreachableFailure,
   type ExplainRow, type KnowledgeContent, type KnowledgeFailure, type KnowledgeSource,
 } from './knowledgeModel';
+import { cleanKnowledgeTitle, unwrapKnowledgeSentinels } from './knowledgeSentinels';
 import './KnowledgeReader.css';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -91,6 +93,19 @@ export const KnowledgeReader: React.FC<{
   const continuation = windowCursor.handle === activeItem.handle ? windowCursor.continuation : undefined;
   const [attempt, setAttempt] = useState(0);
   const [textView, setTextView] = useState<KnowledgeTextView>('rendered');
+  const [resolvedDoc, setResolvedDoc] = useState<ResolvedDocumentPreview | null>(null);
+  const [resolveNote, setResolveNote] = useState<string>('');
+  useEffect(() => {
+    setResolvedDoc(null);
+    setResolveNote('');
+  }, [activeItem.handle]);
+  const handleResolveDocument = useCallback(async (sha256: string) => {
+    setResolveNote('');
+    setResolvedDoc(null);
+    const outcome = await resolveDocumentBySha256({ sourceId: activeItem.sourceId ?? null, sha256 });
+    if (outcome.ok) setResolvedDoc(outcome.doc);
+    else setResolveNote(outcome.message);
+  }, [activeItem.sourceId]);
   const panelRef = useRef<HTMLDivElement>(null);
   const sourcesCacheRef = useRef<KnowledgeSource[] | null>(null);
   const pagingRef = useRef<AbortController | null>(null);
@@ -230,7 +245,7 @@ export const KnowledgeReader: React.FC<{
   const content = state.status === 'ready' ? state.content : null;
   const mocPage = state.status === 'moc' ? state.page : null;
   const decoded = content ? decodeWindow(content) : null;
-  const decodedText = decoded ? decoded.text : null;
+  const decodedText = decoded ? (decoded.binary ? decoded.text : unwrapKnowledgeSentinels(decoded.text)) : null;
   const decodedBinary = decoded ? decoded.binary : true;
   // KV-8: a note's leading metadata block is split off only from a window that starts the note (offset 0) and is
   // text; a cited window from the middle of a note is never split. Raw still shows the window exactly.
@@ -243,7 +258,7 @@ export const KnowledgeReader: React.FC<{
   const inRouter = useInRouterContext();
   const fullPageSource = provenance?.sourceId || mocPage?.sourceId || activeItem.sourceId;
   const fullPagePath = fullPageSource ? knowledgeReadPath(fullPageSource, activeItem.handle) : null;
-  const displayTitle = unescapeKnowledgeTitle(activeItem.title);
+  const displayTitle = cleanKnowledgeTitle(activeItem.title);
 
   return (
     <div className="knowledge-reader-scrim" onClick={onClose} data-testid="knowledge-reader-scrim">
@@ -295,7 +310,7 @@ export const KnowledgeReader: React.FC<{
             ) : (
               <ul className="knowledge-reader-moc-list">
                 {mocPage.links.map((entry) => {
-                  const entryTitle = unescapeKnowledgeTitle(entry.title);
+                  const entryTitle = cleanKnowledgeTitle(entry.title);
                   const badge = noteTypeBadge(entry.category);
                   const compartmentLabel = compartmentText(entry.compartment);
                   const extraCategory = entry.category && badge !== entry.category ? entry.category : '';
@@ -350,10 +365,10 @@ export const KnowledgeReader: React.FC<{
                   <SegmentedControl<KnowledgeTextView> ariaLabel="Show the note as" className="knowledge-reader-view" options={TEXT_VIEW_OPTIONS} value={textView} onChange={setTextView} />
                 )}
                 {decoded.binary || textView === 'raw' ? (
-                  <pre className={`knowledge-reader-text${decoded.binary ? ' knowledge-reader-text--binary' : ''}`}>{decoded.text}</pre>
+                  <pre className={`knowledge-reader-text${decoded.binary ? ' knowledge-reader-text--binary' : ''}`}>{decodedText ?? decoded.text}</pre>
                 ) : (
-                  <Suspense fallback={<pre className="knowledge-reader-text">{decoded.text}</pre>}>
-                    <div className="knowledge-reader-rendered"><KnowledgeMarkdownView text={frontMatter?.body ?? decoded.text} headingOffset={2} /></div>
+                  <Suspense fallback={<pre className="knowledge-reader-text">{decodedText ?? decoded.text}</pre>}>
+                    <div className="knowledge-reader-rendered"><KnowledgeMarkdownView text={frontMatter?.body ?? decodedText ?? decoded.text} headingOffset={2} onResolveDocument={(sha) => void handleResolveDocument(sha)} /></div>
                   </Suspense>
                 )}
               </figure>
@@ -376,9 +391,19 @@ export const KnowledgeReader: React.FC<{
             )}
           </>
         )}
+        {resolveNote && (
+          <p className="knowledge-reader-state" role="status">{resolveNote}</p>
+        )}
+        {resolvedDoc && (
+          <KnowledgeAttachmentPreview
+            originalHandle={resolvedDoc.handle}
+            filename={resolvedDoc.filename}
+            autoLoad
+          />
+        )}
         <KnowledgeAttachmentPreview
           originalHandle={activeItem.originalHandle}
-          derivedText={decodedText ?? activeItem.derivedSnippet}
+          derivedText={decodedText ?? (activeItem.derivedSnippet ? unwrapKnowledgeSentinels(activeItem.derivedSnippet) : undefined)}
           filename={displayTitle}
           autoLoad={activeItem.autoLoadAttachment}
         />

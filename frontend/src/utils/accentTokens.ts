@@ -50,6 +50,7 @@ export const DERIVED_ACCENT_TOKENS = [
   '--accent-hover',
   '--accent-active',
   '--accent-soft',
+  '--border-accent',
   '--focus-ring-color',
 ] as const;
 
@@ -126,7 +127,6 @@ function settle(colour: Rgb): Rgb {
   return colour.map((channel) => Math.round(channel)) as Rgb;
 }
 
-const STEPS = Array.from({ length: 21 }, (_, i) => i / 20);
 /** The fill steps are searched finely: for some accents the band both fill pairs allow is narrow. */
 const FILL_STEPS = Array.from({ length: 101 }, (_, i) => i / 100);
 
@@ -170,7 +170,11 @@ export function deriveAccentTokens(accent: string, ground: AccentGround | null):
   // does. The far end is --text-primary, which the matrix already proves.
   const textGrounds = [surface, app, elevated, soft];
   const readsAsText = (c: Rgb) => textGrounds.every((g) => contrastRatio(c, g) >= 4.5);
-  const textAccent = STEPS.map((t) => settle(mix(base, text, t))).find(readsAsText) ?? text;
+  const textAccent = FILL_STEPS.map((t) => settle(mix(base, text, t))).find(readsAsText) ?? text;
+
+  const borderGrounds = [surface, app, elevated];
+  const readsAsUiBorder = (c: Rgb) => borderGrounds.every((g) => contrastRatio(c, g) >= 3);
+  const borderAccent = FILL_STEPS.map((t) => settle(mix(base, text, t))).find(readsAsUiBorder) ?? text;
 
   // A hover or active step: ink at 4.5:1 on it and 3:1 against the surface,
   // and distinct from the fill states it follows (STEP_DISTINCT). When no
@@ -203,6 +207,7 @@ export function deriveAccentTokens(accent: string, ground: AccentGround | null):
     '--accent-hover': toHex(hover),
     '--accent-active': toHex(active),
     '--accent-soft': toHex(base, ground.softAlpha),
+    '--border-accent': toHex(borderAccent),
     '--focus-ring-color': toHex(textAccent, ringAlpha),
   };
 }

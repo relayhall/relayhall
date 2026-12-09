@@ -16,6 +16,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { BlueprintSetup } from './BlueprintSetup';
 import { STEP_UP_RETRY_DESCRIPTION } from '../access/useStepUpRetry';
+import { chooseIdentityValue } from '../principals/identityPickerTestUtils';
 
 // A CPU-heavy file (machinery 9b761f09): whole-page renders, the map plane's layout or an
 // axe walk, with no clock in them. On a loaded runner every test here slows by the same
@@ -83,9 +84,11 @@ async function confirmInDialog() {
 async function confirmNewWarrantSetup() {
   render(<BlueprintSetup instantiationId="instance" />);
   fireEvent.change(screen.getByLabelText('Workflow authority'), { target: { value: 'new' } });
-  await screen.findByRole('option', { name: 'workflow-connector' });
   await screen.findByRole('option', { name: 'Reporter' });
-  fireEvent.change(screen.getByLabelText('Workflow Connector or service Account'), { target: { value: HOLDER } });
+  const holder = screen.getByLabelText('Workflow Connector or service Account');
+  fireEvent.click(holder);
+  await screen.findByRole('treeitem', { name: /^workflow-connector/ });
+  chooseIdentityValue(holder, HOLDER);
   fireEvent.change(screen.getByLabelText('Published access profile'), { target: { value: PROFILE } });
   fireEvent.change(screen.getByLabelText('Warrant expiry (UTC)'), { target: { value: '2026-11-01T12:00' } });
   fireEvent.click(screen.getByRole('button', { name: 'Preview execution setup' }));

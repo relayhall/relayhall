@@ -17,10 +17,11 @@ import type { AuthRequest } from '../middleware/auth';
 import { actorFromRequest } from '../middleware/sharedAuthorization';
 import { feedEventService } from '../services/FeedEventService';
 import { logCaughtFailure } from '../utils/secretSafeLog';
+import { pollReadCache } from '../middleware/pollCache';
 
 const router = Router();
 
-router.get('/', async (req: Request, res: Response): Promise<void> => {
+router.get('/', pollReadCache('events'), async (req: Request, res: Response): Promise<void> => {
   try {
     const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : '0';
     const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;

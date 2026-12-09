@@ -165,6 +165,7 @@ function armPool(): void {
     }
     if (sql.startsWith('SELECT DISTINCT task_id, role FROM access_vehicle_links')) return { rows: [] };
     if (sql.startsWith('UPDATE principal_credentials pc') && sql.includes('FROM gateway_obo_credentials goc')) return { rows: [], rowCount: 0 };
+    if (sql.startsWith('UPDATE connector_pairing_reservations')) return { rows: [], rowCount: 0 };
     if (sql.includes('FROM directory_provisioned_accounts d JOIN principals p')) {
       return { rows: rowsFor(sql, params).map((row) => ({ ...row, status: principalStatus[String(row.id)] ?? 'active' })) };
     }
@@ -526,14 +527,69 @@ describe('PATCH (RFC 7644 §3.5.2) over the enumerated paths', () => {
     expect(statusWrites().length).toBe(0);
   });
 
-  it('refuses an unknown path with invalidPath, and an authority attribute by path with invalidValue', async () => {
-    const unknown = await call('PATCH', `/scim/v2/Users/${NEW_ACCOUNT_ID}`, patchOps({ op: 'replace', path: 'title', value: 'Countess' }));
-    expect(unknown.status).toBe(400);
-    expect(unknown.body.scimType).toBe('invalidPath');
-    const roles = await call('PATCH', `/scim/v2/Users/${NEW_ACCOUNT_ID}`, patchOps({ op: 'add', path: 'roles', value: [{ value: 'admin' }] }));
-    expect(roles.status).toBe(400);
-    expect(roles.body.scimType).toBe('invalidValue');
-    expect(roles.body.detail).toContain('roles');
+  it('G3: IGNORES unmapped paths (the default attribute mapping of a common directory) and honours the work email', async () => {
+    const response = await call('PATCH', `/scim/v2/Users/${NEW_ACCOUNT_ID}`, patchOps(
+      { op: 'Replace', path: 'title', value: 'Countess' },
+      { op: 'Replace', path: 'name.givenName', value: 'Ada' },
+      { op: 'Replace', path: 'name.familyName', value: 'Lovelace' },
+      { op: 'Add', path: 'emails[type eq "work"].value', value: 'ada.l@example.test' },
+      { op: 'Add', path: 'addresses[type eq "work"].streetAddress', value: '1 Analytical Way' },
+      { op: 'Remove', path: 'phoneNumbers[type eq "mobile"].value' },
+      { op: 'Replace', path: 'urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber', value: '42' },
+      { op: 'Replace', path: 'urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:manager', value: { value: 'm-1' } },
+      { op: 'Replace', path: 'preferredLanguage', value: 'en' },
+    ));
+    expect(response.status).toBe(200);
+    // Honoured: the work email, through the one email this rung holds.
+    expect(statements.some((s) => s.sql.startsWith('UPDATE principals SET metadata') && s.params[1] === 'ada.l@example.test')).toBe(true);
+    // Ignored, and not echoed: the client sees exactly what was honoured.
+    expect(response.body.title).toBeUndefined();
+    expect(response.body.addresses).toBeUndefined();
+    expect(response.body.phoneNumbers).toBeUndefined();
+    expect(response.body.preferredLanguage).toBeUndefined();
+    expect(JSON.stringify(response.body)).not.toContain('enterprise');
+    // Nothing about the lifecycle moved.
+    expect(statusWrites().length).toBe(0);
+  });
+
+  it('G3: a PATCH carrying ONLY unmapped paths answers 200 and writes nothing', async () => {
+    const response = await call('PATCH', `/scim/v2/Users/${NEW_ACCOUNT_ID}`, patchOps(
+      { op: 'Replace', path: 'title', value: 'Countess' },
+      { op: 'Remove', path: 'name.givenName' },
+    ));
+    expect(response.status).toBe(200);
+    expect(response.body.active).toBe(true);
+    const writes = statements.filter((s) => /^(UPDATE|INSERT|DELETE)\b/.test(s.sql)
+      && !s.sql.startsWith('INSERT INTO directory_sync_state'));
+    expect(writes).toEqual([]);
+  });
+
+  it.each([
+    ['roles', 'roles', [{ value: 'admin' }]],
+    ['a filtered entitlement', 'entitlements[type eq "x"].value', 'admin'],
+    ['groups by sub-attribute', 'groups.value', 'g-1'],
+    ['the schema-prefixed core roles', 'urn:ietf:params:scim:schemas:core:2.0:User:roles', [{ value: 'admin' }]],
+    ['meta, readOnly', 'meta.lastModified', '2026-01-01T00:00:00Z'],
+    ['the resource id', 'id', 'someone-else'],
+    ['password, in any case', 'Password', 'x'],
+  ])('G3: an AUTHORITY path is still refused by name (%s), and writes nothing', async (_label, path, value) => {
+    const refused = await call('PATCH', `/scim/v2/Users/${NEW_ACCOUNT_ID}`, patchOps(
+      { op: 'replace', path: 'active', value: false },
+      { op: 'add', path, value },
+    ));
+    expect(refused.status).toBe(400);
+    expect(refused.body.scimType).toBe('invalidValue');
+    expect(refused.body.detail).toContain('assigns no authority');
+    // The whole message is refused: the active=false before it did not land.
+    expect(statusWrites().length).toBe(0);
+  });
+
+  it('G3: remove on a MAPPED path is still refused (the lifecycle is driven by active)', async () => {
+    const remove = await call('PATCH', `/scim/v2/Users/${NEW_ACCOUNT_ID}`, patchOps({ op: 'remove', path: 'emails' }));
+    expect(remove.status).toBe(400);
+    expect(remove.body.detail).toContain('DELETE');
+    const unknownOp = await call('PATCH', `/scim/v2/Users/${NEW_ACCOUNT_ID}`, patchOps({ op: 'move', path: 'title' }));
+    expect(unknownOp.status).toBe(400);
   });
 
   it('a non-boolean active is refused rather than coerced', async () => {
@@ -635,5 +691,68 @@ describe('the push heartbeat — "last push received" under scim:<id> (ruling 6b
     await call('POST', '/scim/v2/Users', { userName: 'grace', externalId: 'ext-grace' });
     expect(heartbeats().length).toBe(0);
     expect(statements.some((s) => /directory_sync_state/.test(s.sql))).toBe(false);
+  });
+});
+
+// ───────────────────────── G4: create a disabled Account ──────────────────
+
+describe('G4: POST with active=false creates the Account DISABLED, in one transaction', () => {
+  it.each([
+    ['boolean false', false],
+    ['the text form some clients send', 'False'],
+  ])('%s: 201, active false, the status written through the helper, the flag raised', async (_label, active) => {
+    const spy = jest.spyOn(principalService, 'updatePrincipal');
+    const response = await call('POST', '/scim/v2/Users', { userName: 'ada', externalId: 'sub-7f3a', active });
+    expect(response.status).toBe(201);
+    expect(response.body.active).toBe(false);
+    // The helper, on the transaction's client (third argument), and nothing else.
+    expect(spy).toHaveBeenCalledWith(NEW_ACCOUNT_ID, { status: 'disabled' }, expect.anything());
+    spy.mockRestore();
+    expect(statusWrites().map((s) => s.params)).toEqual([[NEW_ACCOUNT_ID, 'disabled']]);
+    expect(principalStatus[NEW_ACCOUNT_ID]).toBe('disabled');
+
+    const order = statements.map((s) => s.sql);
+    const begin = order.indexOf('BEGIN');
+    const account = order.findIndex((s) => s.startsWith('INSERT INTO principals'));
+    const status = order.findIndex((s) => s.startsWith('UPDATE principals SET status'));
+    const flag = statements.findIndex((s) => s.sql.startsWith('UPDATE directory_provisioned_accounts SET deprovision_signal') && s.params[2] === 'inactive');
+    const commit = order.indexOf('COMMIT');
+    // ONE transaction: an Account that exists active for a moment, or
+    // disabled without its flag, is unrepresentable.
+    expect(begin).toBeGreaterThanOrEqual(0);
+    expect(begin).toBeLessThan(account);
+    expect(account).toBeLessThan(status);
+    expect(status).toBeLessThan(flag);
+    expect(flag).toBeLessThan(commit);
+    const audits = statements.filter((s) => s.sql.startsWith('INSERT INTO audit_events')).map((s) => s.params[0]);
+    expect(audits).toEqual(['directory.account.provision', 'directory.account.deprovision']);
+    // The expectation is still written (directory mode), so the person can
+    // sign in once the directory enables them.
+    expect(statements.some((s) => s.sql.startsWith('INSERT INTO identity_links'))).toBe(true);
+  });
+
+  it('the directory can enable it later: active=true re-enables and clears the flag', async () => {
+    const created = await call('POST', '/scim/v2/Users', { userName: 'ada', externalId: 'sub-7f3a', active: false });
+    expect(created.status).toBe(201);
+    statements = [];
+    const enabled = await call('PATCH', `/scim/v2/Users/${NEW_ACCOUNT_ID}`, patchOps({ op: 'replace', path: 'active', value: true }));
+    expect(enabled.status).toBe(200);
+    expect(enabled.body.active).toBe(true);
+    expect(statusWrites()[0].params).toEqual([NEW_ACCOUNT_ID, 'active']);
+  });
+
+  it('active=true or absent writes no status at all', async () => {
+    const response = await call('POST', '/scim/v2/Users', { userName: 'ada', externalId: 'sub-7f3a', active: true });
+    expect(response.status).toBe(201);
+    expect(response.body.active).toBe(true);
+    expect(statusWrites().length).toBe(0);
+    expect(statements.some((s) => s.sql.startsWith('UPDATE directory_provisioned_accounts SET deprovision_signal'))).toBe(false);
+  });
+
+  it('a non-boolean active at creation is still refused rather than coerced, before any write', async () => {
+    const response = await call('POST', '/scim/v2/Users', { userName: 'ada', externalId: 'sub-7f3a', active: 'maybe' });
+    expect(response.status).toBe(400);
+    expect(response.body.scimType).toBe('invalidValue');
+    expect(statements.some((s) => s.sql.startsWith('INSERT INTO principals'))).toBe(false);
   });
 });

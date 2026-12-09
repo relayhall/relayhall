@@ -96,7 +96,7 @@ describe('(1) the /notifications route family', () => {
     expect(access.sort()).toEqual([...TIMELINE_FEED_NAMES.access].sort());
     expect([...TIMELINE_TYPES]).toEqual([
       // Owner ruling E492: the connector-hold arm, a windowed source of its own (no feed name).
-      'task', 'status', 'update', 'stuck', 'review', 'report', 'phase', 'project', 'skill', 'skill-version', 'approval', 'hold', 'access',
+      'task', 'status', 'update', 'stuck', 'review', 'report', 'phase', 'project', 'skill', 'skill-version', 'approval', 'hold', 'service', 'access',
     ]);
   });
 });
@@ -359,6 +359,81 @@ describe('(4) choice C10: the legacy file notifier is gone', () => {
     };
     walk(backend);
     walk(path.join(backend, '..', 'scripts'));
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe('(5) E1546 M1 (migration 241): dead notification tables are retired safely', () => {
+  const migrationsDir = path.join(backend, 'migrations');
+  const file = '241_drop_dead_notification_tables.sql';
+  const liveNotificationTables = [
+    'task_notification_deliveries',
+    'notification_read_marks',
+    'notification_action_seen',
+    'notification_endpoints',
+    'notification_dispatch_rate',
+  ];
+
+  it('is reserved, post-baseline, not retired, and drops strictly notification_reads and journal_run_notifications without CASCADE or COMMIT', () => {
+    const migrationPath = path.join(migrationsDir, file);
+    expect(fs.existsSync(migrationPath)).toBe(true);
+
+    const baseline = fs.readFileSync(path.join(migrationsDir, 'BASELINE'), 'utf8')
+      .split('\n').map((l) => l.trim()).filter(Boolean);
+    const retired = fs.readFileSync(path.join(migrationsDir, 'RETIRED'), 'utf8')
+      .split('\n').map((l) => l.trim()).filter(Boolean);
+    const reserved = fs.readFileSync(path.join(migrationsDir, 'RESERVED'), 'utf8');
+
+    expect(baseline).not.toContain(file);
+    expect(retired).not.toContain(file);
+    expect(reserved).toMatch(/^241\s+ag-e1546-drop-dead-notif-tables-2085231-20261209$/m);
+
+    const raw = fs.readFileSync(migrationPath, 'utf8');
+    const code = raw.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(code).not.toMatch(/\bCOMMIT\b|\bCASCADE\b/i);
+
+    const drops = [...code.matchAll(/\bDROP\s+TABLE\s+IF\s+EXISTS\s+([a-z_][a-z0-9_]*)\s*;/gi)]
+      .map((m) => m[1].toLowerCase())
+      .sort();
+    expect(drops).toEqual(['journal_run_notifications', 'notification_reads']);
+
+    const strippedStatements = code.split(';').map((s) => s.trim()).filter(Boolean);
+    expect(strippedStatements).toHaveLength(2);
+    for (const liveTable of liveNotificationTables) {
+      expect(code).not.toMatch(new RegExp(`\\b${liveTable}\\b`, 'i'));
+    }
+  });
+
+  it('leaves zero references to notification_reads or journal_run_notifications outside retired/historical migrations and test guards', () => {
+    const allowedRel = new Set([
+      'migrations/046_journal_run_notifications.sql',
+      'migrations/144_notification_read_state.sql',
+      'migrations/241_drop_dead_notification_tables.sql',
+      'migrations/RETIRED',
+      '__tests__/migrationReplayCensus.test.ts',
+      '__tests__/notificationsTimelineContract.test.ts',
+      '__tests__/notificationsTimelineLive.test.ts',
+    ]);
+    const offenders: string[] = [];
+    const scanDir = (dir: string, labelRoot: string): void => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) { scanDir(full, labelRoot); continue; }
+        if (/\.(png|jpg|jpeg|gif|webp|ico|woff2?)$/i.test(entry.name)) continue;
+        const rel = path.relative(labelRoot, full).replace(/\\/g, '/');
+        if (labelRoot === backend && allowedRel.has(rel)) continue;
+        const text = fs.readFileSync(full, 'utf8');
+        if (/\b(notification_reads|journal_run_notifications)\b/.test(text)) {
+          offenders.push(rel);
+        }
+      }
+    };
+    scanDir(backend, backend);
+    scanDir(path.join(backend, '..', 'frontend', 'src'), path.join(backend, '..'));
+    scanDir(path.join(backend, '..', 'cli', 'src'), path.join(backend, '..'));
+    scanDir(path.join(backend, '..', 'database'), path.join(backend, '..'));
+    scanDir(path.join(backend, '..', 'scripts'), path.join(backend, '..'));
     expect(offenders).toEqual([]);
   });
 });

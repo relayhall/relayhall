@@ -40,6 +40,8 @@ TOKEN_SHAPE = re.compile(r"rh_[a-z]+_[A-Za-z0-9]{6,64}\.[A-Za-z0-9_-]{20,128}")
 NAME_SHAPE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 BLOB_FILE = "token.dpapi"
 ENTROPY_PREFIX = b"RelayHall connector token v1\x00"
+ENTROPY_V2_PREFIX = b"RelayHall connector token v2\x00"
+BOARD_ID_SHAPE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
 UNSUPPORTED_PLATFORM = (
@@ -80,6 +82,12 @@ def validate_name(name):
     return name
 
 
+def validate_board_id(board_id):
+    if not isinstance(board_id, str) or not BOARD_ID_SHAPE.fullmatch(board_id):
+        raise CustodyError("board id must be 1-63 lowercase letters, digits or '-'.")
+    return board_id
+
+
 def default_root(environ=None):
     """`%LOCALAPPDATA%\\RelayHall\\connector`, the per-user folder of every connector."""
     environ = os.environ if environ is None else environ
@@ -90,8 +98,12 @@ def default_root(environ=None):
     return Path(base) / "RelayHall" / "connector"
 
 
-def entropy_for(name):
-    return ENTROPY_PREFIX + validate_name(name).encode("ascii")
+def entropy_for(name, board_id=None):
+    valid_name = validate_name(name)
+    if board_id is None:
+        return ENTROPY_PREFIX + valid_name.encode("ascii")
+    valid_board = validate_board_id(board_id)
+    return ENTROPY_V2_PREFIX + valid_board.encode("ascii") + b"\x00" + valid_name.encode("ascii")
 
 
 class WindowsDpapiCustody:
@@ -167,21 +179,25 @@ class WindowsDpapiCustody:
                 kernel32.LocalFree(blob_out.pbData)
 
     # ── the store ──────────────────────────────────────────────────────────
-    def path(self, name):
-        return self.root / validate_name(name) / BLOB_FILE
+    def path(self, name, board_id=None):
+        valid_name = validate_name(name)
+        if board_id is None:
+            return self.root / valid_name / BLOB_FILE
+        return self.root / "boards" / validate_board_id(board_id) / valid_name / BLOB_FILE
 
-    def describe(self, name):
-        return f"{self.label} blob at {self.path(name)}"
+    def describe(self, name, board_id=None):
+        return f"{self.label} blob at {self.path(name, board_id=board_id)}"
 
-    def exists(self, name):
-        return self.path(name).is_file()
+    def exists(self, name, board_id=None):
+        return self.path(name, board_id=board_id).is_file()
 
-    def store(self, name, token):
+    def store(self, name, token, board_id=None):
         token = validate_token(token)
-        target = self.path(name)
+        target = self.path(name, board_id=board_id)
         if target.is_symlink():
             raise CustodyError(f"{target} is a symbolic link; refusing to write through it. Nothing was stored.")
-        blob = self.protect(token.encode("ascii"), entropy_for(name), f"RelayHall connector {name}")
+        desc = f"RelayHall connector {board_id}/{name}" if board_id else f"RelayHall connector {name}"
+        blob = self.protect(token.encode("ascii"), entropy_for(name, board_id=board_id), desc)
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         with open(temporary, "wb") as handle:
@@ -189,27 +205,30 @@ class WindowsDpapiCustody:
         os.replace(temporary, target)
         return target
 
-    def load(self, name):
-        target = self.path(name)
+    def load(self, name, board_id=None):
+        target = self.path(name, board_id=board_id)
         try:
             blob = target.read_bytes()
         except FileNotFoundError:
             raise CustodyError(f"no token is stored for connector {name!r} ({target} is missing). "
                                "Run `relayhall connector install`.") from None
-        plaintext = self.unprotect(blob, entropy_for(name))
+        plaintext = self.unprotect(blob, entropy_for(name, board_id=board_id))
         try:
             return validate_token(plaintext.decode("ascii"))
         except (UnicodeDecodeError, CustodyError):
             raise CustodyError(f"the stored token for connector {name!r} is damaged. "
                                "Re-run `relayhall connector install`.") from None
 
-    def delete(self, name):
-        target = self.path(name)
+    def delete(self, name, board_id=None):
+        target = self.path(name, board_id=board_id)
         try:
             target.unlink()
             return True
         except FileNotFoundError:
             return False
+
+
+_UNSPECIFIED = object()
 
 
 class MemoryCustodyForTests:
@@ -221,28 +240,48 @@ class MemoryCustodyForTests:
     def __init__(self):
         self._tokens = {}
 
-    def path(self, name):
+    def _key(self, name, board_id=None):
+        valid_name = validate_name(name)
+        valid_board = validate_board_id(board_id) if board_id is not None else None
+        return (valid_board, valid_name)
+
+    def _resolve_unscoped(self, name):
+        valid_name = validate_name(name)
+        if (None, valid_name) in self._tokens:
+            return (None, valid_name)
+        matches = [key for key in self._tokens if key[1] == valid_name]
+        return matches[0] if len(matches) == 1 else None
+
+    def path(self, name, board_id=None):
         return None
 
-    def describe(self, name):
-        return f"{self.label} entry {validate_name(name)}"
+    def describe(self, name, board_id=None):
+        valid_name = validate_name(name)
+        if board_id is not None:
+            return f"{self.label} entry {validate_board_id(board_id)}/{valid_name}"
+        return f"{self.label} entry {valid_name}"
 
-    def exists(self, name):
-        return validate_name(name) in self._tokens
+    def exists(self, name, board_id=_UNSPECIFIED):
+        if board_id is _UNSPECIFIED:
+            return self._resolve_unscoped(name) is not None
+        return self._key(name, board_id) in self._tokens
 
-    def store(self, name, token):
-        self._tokens[validate_name(name)] = validate_token(token)
+    def store(self, name, token, board_id=None):
+        self._tokens[self._key(name, board_id)] = validate_token(token)
         return None
 
-    def load(self, name):
-        try:
-            return self._tokens[validate_name(name)]
-        except KeyError:
+    def load(self, name, board_id=_UNSPECIFIED):
+        key = self._resolve_unscoped(name) if board_id is _UNSPECIFIED else self._key(name, board_id)
+        if key is None or key not in self._tokens:
             raise CustodyError(f"no token is stored for connector {name!r}. "
                                "Run `relayhall connector install`.") from None
+        return self._tokens[key]
 
-    def delete(self, name):
-        return self._tokens.pop(validate_name(name), None) is not None
+    def delete(self, name, board_id=_UNSPECIFIED):
+        if board_id is _UNSPECIFIED:
+            key = self._resolve_unscoped(name)
+            return (self._tokens.pop(key, None) is not None) if key is not None else False
+        return self._tokens.pop(self._key(name, board_id), None) is not None
 
 
 def custody_for_platform(platform=None, environ=None):
@@ -251,3 +290,19 @@ def custody_for_platform(platform=None, environ=None):
     if platform == "win32":
         return WindowsDpapiCustody(default_root(environ))
     raise UnsupportedPlatform(UNSUPPORTED_PLATFORM)
+
+
+def migrate_legacy_to_board(custody, name, board_id):
+    """Move a legacy connector-only token entry into board+connector scoped custody."""
+    valid_name = validate_name(name)
+    valid_board = validate_board_id(board_id)
+    if custody.exists(valid_name, board_id=valid_board):
+        if custody.exists(valid_name, board_id=None):
+            custody.delete(valid_name, board_id=None)
+        return False
+    if not custody.exists(valid_name, board_id=None):
+        return False
+    secret = custody.load(valid_name, board_id=None)
+    custody.store(valid_name, secret, board_id=valid_board)
+    custody.delete(valid_name, board_id=None)
+    return True

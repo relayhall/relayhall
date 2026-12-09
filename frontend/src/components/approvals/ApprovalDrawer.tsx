@@ -47,6 +47,9 @@ export const ACTION_LABELS: Record<string, string> = {
   'approval.reverted': 'Reverted',
   // KA-4 part C (migration 177): a request for a new source a registration answered.
   'approval.fulfilled': 'Fulfilled',
+  'approval.bulk_queued': 'Bulk run queued',
+  'approval.bulk_completed_with_errors': 'Bulk run completed with errors',
+  'approval.bulk_failed': 'Bulk run failed',
 };
 
 /** An action this page has not learned reads as itself, never as another. */

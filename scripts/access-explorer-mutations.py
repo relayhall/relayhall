@@ -113,8 +113,16 @@ CONTROLS = [
         (SERVICE, "    if (!row || row.kind === 'group') return null;", '    if (!row) return null;')],
      {M_GROUP}),
     ('the verdict names no source', LIVE, [
-        (SERVICE, '      sources: [...new Set(entry.sources.filter((source) => row[source.column] === true).map((source) => source.basis))],',
-         '      sources: [],')],
+        (SERVICE, '      sources: [...new Set(entry.sources.filter((source) => row[source.column] === true).map((source) => source.basis))],\n'
+                  '    }));\n'
+                  '  }\n\n'
+                  '  /**\n'
+                  '   * Read-only simulation verdict',
+         '      sources: [],\n'
+         '    }));\n'
+         '  }\n\n'
+         '  /**\n'
+         '   * Read-only simulation verdict')],
      {P_MEMBER, P_PATH_B, S_THROUGH, P_ROOT, P_MEMBERS}),
     ('nomination drops the grant holders', LIVE, [
         (SERVICE, "      else nominate(grant.grantee_id, 'grant', grant.id);", '      else void grant;')],
@@ -124,8 +132,8 @@ CONTROLS = [
          '      void accountIds; void groupId;')],
      {M_LISTED, P_MEMBERS}),
     ('the object read gate is skipped', LIVE, [
-        (SERVICE, "    if (!point.allowed) throw new AccessExplorerError(404, 'RESOURCE_NOT_FOUND', 'Resource not found');",
-         '    void point;')],
+        (SERVICE, "    if (!(await canReadObjectForPage(viewer.actor, type, objectId))) {\n      throw new AccessExplorerError(404, 'RESOURCE_NOT_FOUND', 'Resource not found');\n    }",
+         "    void viewer;\n    if (false) {\n      throw new AccessExplorerError(404, 'RESOURCE_NOT_FOUND', 'Resource not found');\n    }")],
      {C_CONCEAL}),
     ("another principal's authority is shown to a non-root reader", LIVE, [
         (SERVICE, '    if (!viewer.root) {\n      const self = viewer.actor.principalId;',
@@ -158,8 +166,8 @@ CONTROLS = [
     ('LEAK A: the directory projection lists hidden principals without manage authority', LIVE, [
         (SERVICE, '      const includeHidden = viewer.manage === true;', '      const includeHidden = true;')],
      {A_HIDDEN}),
-    ("the class: a Task is named to a viewer whose point read refuses it (bound Task, SR-3's owned rows)", LIVE, [
-        (SERVICE, '      if (point.allowed) kept.push(row);', '      if (point.allowed || row) kept.push(row);')],
+    ("the class: a Task is named to a viewer whose point read refuses it (bound Task)", LIVE, [
+        (SERVICE, '      if (await canReadObjectForPage(viewer.actor, row.type as ExplorerType, row.id)) kept.push(row);', '      if ((await canReadObjectForPage(viewer.actor, row.type as ExplorerType, row.id)) || row) kept.push(row);')],
      {A_BOUND, S_READABLE}),
     ('the class: warrant registry data reaches a caller the registry refuses', LIVE, [
         (SERVICE, '    if (!viewer.loginSession || !self) return false;', '    if (!self) return false;')],
@@ -183,8 +191,8 @@ CONTROLS = [
      {M_LIVENESS, M_PARITY, M_LISTED}),
     # The fast census suite (E-1 to E-4).
     ('E-1: a principal coordinate of the shape is left unclassified', CENSUS, [
-        (SERVICE, "  'owner', 'accountOwner', 'creator', 'spawnedBy', 'claimant', 'shepherd', 'verifier', 'projectOwner',",
-         "  'owner', 'accountOwner', 'creator', 'claimant', 'shepherd', 'verifier', 'projectOwner',")],
+        (SERVICE, "  'owner', 'accountOwner', 'creator', 'spawnedBy', 'claimant', 'shepherd', 'verifier', 'intendedAssignee', 'projectOwner',",
+         "  'owner', 'accountOwner', 'creator', 'claimant', 'shepherd', 'verifier', 'intendedAssignee', 'projectOwner',")],
      {E1_KEYS}),
     ('E-2: an evaluator basis is neither nominated nor board-wide', CENSUS, [
         (SERVICE, "  'role-grant', 'assigned-connector-claim', 'delegation-chain', 'account-owner', 'account-group-owner',",

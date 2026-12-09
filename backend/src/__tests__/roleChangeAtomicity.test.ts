@@ -34,31 +34,85 @@ const TARGET = {
   status: 'active', role: 'viewer', parent_principal_id: null, legacy_identity: false,
   display_name: 'Tessa', metadata: {},
 };
-const ROWS = [ADMIN, TARGET];
+type PrincipalRow = typeof ADMIN & { clearance_epoch?: number };
+
+const SEED_ROWS: PrincipalRow[] = [ADMIN, TARGET];
+
+function cloneRows(source: Map<string, PrincipalRow>): Map<string, PrincipalRow> {
+  const copy = new Map<string, PrincipalRow>();
+  for (const [id, row] of source) copy.set(id, { ...row, metadata: { ...row.metadata } });
+  return copy;
+}
 
 const db = {
   /** Every statement, with the connection it went down. */
   log: [] as Array<{ sql: string; params: unknown[]; on: 'pool' | 'client' }>,
   /** When true the audit INSERT rejects, as a ledger under a CHECK would. */
   ledgerRejects: false,
-  /** The role the UPDATE last wrote, so a rollback can be told from a commit. */
-  written: null as string | null,
+  /** Committed table state: only mutated by autocommit writes or COMMIT (1ff5f133). */
+  committed: new Map<string, PrincipalRow>(),
+  /** Active transaction state on the checked-out client connection. */
+  tx: { active: false, staged: null as Map<string, PrincipalRow> | null },
+  resetRows() {
+    this.committed = new Map(SEED_ROWS.map((row) => [row.id, { ...row, metadata: { ...row.metadata } }]));
+    this.tx = { active: false, staged: null };
+  },
+  committedRoleOf(id: string): string | undefined {
+    return this.committed.get(id)?.role;
+  },
 };
+db.resetRows();
 
-function answer(sql: string, params: unknown[]): { rows: any[]; rowCount: number } {
+function answer(sql: string, params: unknown[], on: 'pool' | 'client'): { rows: any[]; rowCount: number } {
   const text = sql.replace(/\s+/g, ' ').trim();
-  if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(text)) return { rows: [], rowCount: 0 };
+  const tableFor = (): Map<string, PrincipalRow> => (
+    on === 'client' && db.tx.active && db.tx.staged ? db.tx.staged : db.committed
+  );
+
+  if (/^BEGIN$/i.test(text)) {
+    if (on === 'client') {
+      db.tx.active = true;
+      db.tx.staged = cloneRows(db.committed);
+    }
+    return { rows: [], rowCount: 0 };
+  }
+  if (/^COMMIT$/i.test(text)) {
+    if (on === 'client' && db.tx.active && db.tx.staged) {
+      db.committed = db.tx.staged;
+      db.tx.active = false;
+      db.tx.staged = null;
+    }
+    return { rows: [], rowCount: 0 };
+  }
+  if (/^ROLLBACK$/i.test(text)) {
+    if (on === 'client') {
+      db.tx.active = false;
+      db.tx.staged = null;
+    }
+    return { rows: [], rowCount: 0 };
+  }
   if (text.startsWith('SELECT * FROM principals WHERE id')) {
-    const row = ROWS.find((r) => r.id === params[0]);
-    return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    const row = tableFor().get(String(params[0]));
+    return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
   }
   if (text.startsWith('SELECT * FROM principals WHERE handle')) {
-    const row = ROWS.find((r) => r.handle === params[0]);
-    return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    const row = Array.from(tableFor().values()).find((r) => r.handle === params[0]);
+    return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
   }
   if (text.startsWith('UPDATE principals SET')) {
-    db.written = String(params[1]);
-    return { rows: [{ ...TARGET, role: params[1] }], rowCount: 1 };
+    // Stateful update: writes into staged snapshot if inside client tx, otherwise autocommits to db.committed.
+    const table = tableFor();
+    const row = table.get(String(params[0]));
+    if (!row) return { rows: [], rowCount: 0 };
+    const roleMatch = /\brole\s*=\s*\$(\d+)/i.exec(text);
+    const nextRole = roleMatch ? params[Number(roleMatch[1]) - 1] : params[1];
+    const updated: PrincipalRow = {
+      ...row,
+      ...(nextRole !== undefined ? { role: String(nextRole) } : {}),
+      clearance_epoch: (row.clearance_epoch ?? 0) + 1,
+    };
+    table.set(row.id, updated);
+    return { rows: [{ ...updated }], rowCount: 1 };
   }
   if (text.startsWith('INSERT INTO audit_events')) {
     if (db.ledgerRejects) throw new Error('new row violates check constraint');
@@ -77,7 +131,7 @@ function answer(sql: string, params: unknown[]): { rows: any[]; rowCount: number
 const client = {
   query: jest.fn(async (sql: string, params: unknown[] = []) => {
     db.log.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params, on: 'client' });
-    return answer(String(sql), params);
+    return answer(String(sql), params, 'client');
   }),
   release: jest.fn(),
 };
@@ -86,7 +140,7 @@ jest.mock('../db/connection', () => ({
   pool: {
     query: jest.fn(async (sql: string, params: unknown[] = []) => {
       db.log.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params, on: 'pool' });
-      return answer(String(sql), params);
+      return answer(String(sql), params, 'pool');
     }),
     connect: jest.fn(async () => client),
   },
@@ -130,7 +184,7 @@ afterAll((done) => { server.close(() => done()); });
 beforeEach(() => {
   db.log.length = 0;
   db.ledgerRejects = false;
-  db.written = null;
+  db.resetRows();
   // The production service caches reads; a row cached by the previous case
   // would answer the next one and hide the statement this suite is counting.
   principalService.invalidateHandles([ADMIN.handle, TARGET.handle]);
@@ -212,25 +266,29 @@ describe('when the ledger rejects the row', () => {
     expect(shapeOnClient().filter((step) => step === 'COMMIT')).toEqual([]);
   });
 
-  it('the rolled-back role is NOT what the read caches answer', async () => {
+  it('the rolled-back role is NOT what the read caches or committed store answer (1ff5f133)', async () => {
     // Publishing it would advertise a change that never committed, for a whole
-    // cache TTL — which is why `updatePrincipal` writes no cache on the
-    // transactional path and the route publishes only after COMMIT.
-    //
-    // The instrument is the VALUE, not whether a query ran: the route's own
-    // target lookup legitimately cached the pre-change row a moment earlier, so
-    // "it re-reads" would be measuring the wrong thing, and this case said so
-    // the first time it ran.
+    // cache TTL — and proving only the pre-seeded cache misses an autocommit
+    // write that skipped ROLLBACK. Verify both the cached answer AND a fresh
+    // post-invalidation committed-store lookup stay at 'viewer', with no open tx.
     db.ledgerRejects = true;
     await changeRole('editor');
+    expect(db.tx.active).toBe(false);
+    expect(db.committedRoleOf(TARGET.id)).toBe('viewer');
+    expect((await principalService.getPrincipalById(TARGET.id)).role).toBe('viewer');
+    principalService.invalidatePrincipals([TARGET.id]);
     expect((await principalService.getPrincipalById(TARGET.id)).role).toBe('viewer');
   });
 
-  it('...while a COMMITTED change IS published — the control for the pair', async () => {
+  it('...while a COMMITTED change IS persisted and published — the control for the pair', async () => {
     // Without this, the case above would pass just as happily against a route
-    // that never published anything at all.
+    // that never persisted or published anything at all.
     const { status } = await changeRole('editor');
     expect(status).toBe(200);
+    expect(db.tx.active).toBe(false);
+    expect(db.committedRoleOf(TARGET.id)).toBe('editor');
+    expect((await principalService.getPrincipalById(TARGET.id)).role).toBe('editor');
+    principalService.invalidatePrincipals([TARGET.id]);
     expect((await principalService.getPrincipalById(TARGET.id)).role).toBe('editor');
   });
 });
@@ -247,5 +305,31 @@ describe('a REFUSAL keeps its fire-and-forget ledger write', () => {
     });
     expect(response.status).toBe(400);
     expect(db.log.some((entry) => entry.sql.startsWith('UPDATE principals SET'))).toBe(false);
+  });
+});
+
+
+describe('the recording double genuinely measures rollback durability (1ff5f133)', () => {
+  it('an autocommit UPDATE without BEGIN survives ROLLBACK and stays visible after cache invalidation', async () => {
+    // Self-proof: if production wrote outside a transaction, ROLLBACK would NOT
+    // revert db.committed, so post-invalidation reads would observe 'editor'.
+    await client.query('UPDATE principals SET role = $2 WHERE id = $1 RETURNING *', [TARGET.id, 'editor']);
+    await client.query('ROLLBACK');
+    expect(db.committedRoleOf(TARGET.id)).toBe('editor');
+    principalService.invalidatePrincipals([TARGET.id]);
+    expect((await principalService.getPrincipalById(TARGET.id)).role).toBe('editor');
+  });
+
+  it('a transactional UPDATE is visible inside the tx but discarded cleanly on ROLLBACK', async () => {
+    await client.query('BEGIN');
+    await client.query('UPDATE principals SET role = $2 WHERE id = $1 RETURNING *', [TARGET.id, 'editor']);
+    const uncommitted = await client.query('SELECT * FROM principals WHERE id = $1', [TARGET.id]);
+    expect(uncommitted.rows[0].role).toBe('editor');
+    expect(db.committedRoleOf(TARGET.id)).toBe('viewer');
+    await client.query('ROLLBACK');
+    expect(db.tx.active).toBe(false);
+    expect(db.committedRoleOf(TARGET.id)).toBe('viewer');
+    const postRollback = await client.query('SELECT * FROM principals WHERE id = $1', [TARGET.id]);
+    expect(postRollback.rows[0].role).toBe('viewer');
   });
 });

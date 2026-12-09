@@ -11,7 +11,8 @@ import { SegmentedControl, type SegmentedOption } from '../ui/SegmentedControl';
 import { TaskCard } from '../tasks/TaskCard';
 import { useMyPrincipal } from '../../hooks/usePrincipals';
 import { useTaskAgentWrites } from '../../hooks/useTaskAgentWrites';
-import { sessionActivityApplies, useTaskSessionActivity } from '../../hooks/useTaskSessionActivity';
+import { useTaskSessionActivity } from '../../hooks/useTaskSessionActivity';
+import { LIVE_WORK_GLOW_MS, classifyMapActivityGlow, type MapActivityGlow } from './mapActivityGlow';
 import type { Task } from '../../types/task';
 import type { MapGraphQuery } from './mapGraphApi';
 import type { MapPlaneJob } from './mapPlaneWorkerClient';
@@ -257,20 +258,61 @@ const EMPTY_GRAPH = { nodes: [], edges: [], phases: [], reports: [] };
 const EMPTY_LAYOUT: PlaneLayoutResult = { elements: [], width: 0, height: 0, anchors: EMPTY_PLANE_ANCHORS };
 
 export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenReport, projects, onOpenPath }) => {
-  const { graph: loadedGraph, authorityEpoch, authorityReady, isLoading, error, pulsed, refetch } = useMapData(query);
+  const { graph: loadedGraph, authorityEpoch, authorityReady, isLoading, error, pulsed, activityRefreshEpoch, refetch } = useMapData(query);
   // One agent-writes read (contract v2) for the Map's In Progress Tasks: the
   // id set is every In Progress node the read returned, not the ones in view,
   // so panning and zooming never restart the loop.
   const { me } = useMyPrincipal();
-  const agentWriteIds = useMemo(() => loadedGraph.nodes.filter(node => node.status === 'in-progress').map(node => node.id),
-    [loadedGraph]);
-  const agentWrites = useTaskAgentWrites(agentWriteIds, me?.id ?? null);
-  // Telemetry design v3 section 4.3: one session-activity read for the Map's
-  // In Progress, Review and Stuck Tasks, on the same terms (every such node
-  // the read returned, so panning and zooming never restart the loop).
-  const sessionActivityIds = useMemo(() => loadedGraph.nodes.filter(node => sessionActivityApplies(node)).map(node => node.id),
-    [loadedGraph]);
-  const sessionActivity = useTaskSessionActivity(sessionActivityIds, me?.id ?? null);
+  const glowEligibleIds = useMemo(() => {
+    const nowAtLoad = Date.now();
+    return loadedGraph.nodes
+      .filter((node) => {
+        if (node.status === 'archived') return false;
+        if (node.status === 'completed') {
+          const updatedMs = Date.parse(node.updated);
+          return Number.isFinite(updatedMs) && (nowAtLoad - updatedMs) <= LIVE_WORK_GLOW_MS;
+        }
+        return node.status === 'ideas'
+          || node.status === 'todo'
+          || node.status === 'in-progress'
+          || node.status === 'review'
+          || node.status === 'stuck';
+      })
+      .map(node => node.id);
+  }, [loadedGraph]);
+  const agentWrites = useTaskAgentWrites(glowEligibleIds, me?.id ?? null);
+  const sessionActivity = useTaskSessionActivity(glowEligibleIds, me?.id ?? null, activityRefreshEpoch);
+  const [glowTick, setGlowTick] = useState(0);
+  const glowSnapshot = useMemo(() => {
+    const nowMs = Date.now();
+    const byId = new Map<string, MapActivityGlow>();
+    let nextExpiryMs: number | null = null;
+    for (const node of loadedGraph.nodes) {
+      const idKey = node.id.toLowerCase();
+      const glow = classifyMapActivityGlow({
+        status: node.status,
+        mapSession: sessionActivity.get(idKey) ?? null,
+        mapWrite: agentWrites.get(idKey) ?? null,
+        nodeAgent: node.agent,
+        updatedAt: node.updated,
+        nowMs,
+      });
+      byId.set(node.id, glow);
+      if (glow.expiresAtMs !== null && glow.expiresAtMs > nowMs) {
+        if (nextExpiryMs === null || glow.expiresAtMs < nextExpiryMs) {
+          nextExpiryMs = glow.expiresAtMs;
+        }
+      }
+    }
+    return { nowMs, byId, nextExpiryMs };
+  }, [loadedGraph, sessionActivity, agentWrites, glowTick]);
+
+  useEffect(() => {
+    if (glowSnapshot.nextExpiryMs === null) return;
+    const delay = Math.max(50, Math.min(glowSnapshot.nextExpiryMs - Date.now() + 25, 24 * 60 * 60 * 1000));
+    const timer = window.setTimeout(() => setGlowTick(t => t + 1), delay);
+    return () => window.clearTimeout(timer);
+  }, [glowSnapshot.nextExpiryMs]);
   // ---- tiles that open pages (E795/E796/E797) -----------------------------
   // Every opener is a real link to its page, so the browser's new-tab gestures
   // work; a plain click opens in place, through the page's router.
@@ -1654,6 +1696,31 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
   restartSwitch.current = switchOrganization;
 
 
+  const showUpdatingLayout = continuous && authorityReady && !geometryComplete && !computation.error;
+  const pendingTaskCount = computation.visible?.pendingTaskCount ?? sourceGraph.nodes.length;
+  const pendingReportCount = computation.visible?.pendingReportCount ?? sourceGraph.reports?.length ?? 0;
+  const updatingLayoutText = pendingTaskCount === 0 && pendingReportCount === 0
+    ? 'Updating layout…'
+    : `Updating layout… ${pendingTaskCount} tasks and ${pendingReportCount} reports pending.`;
+
+  const activeStatusItems: Array<{ key: string; text: string }> = [];
+  if (showUpdatingLayout) activeStatusItems.push({ key: 'layout', text: updatingLayoutText });
+  if (switchStatus) activeStatusItems.push({ key: 'switch', text: switchStatus });
+  if (reportsModeStatus) activeStatusItems.push({ key: 'reports', text: reportsModeStatus });
+  if (routing.pending) activeStatusItems.push({ key: 'routing', text: 'Calculating connections…' });
+  const hasActiveStatus = activeStatusItems.length > 0;
+  const activeStatusSummary = activeStatusItems.map(item => item.text).join(' · ');
+  const [lingerStatusLabel, setLingerStatusLabel] = useState('');
+  useEffect(() => {
+    if (hasActiveStatus) {
+      setLingerStatusLabel(activeStatusSummary);
+      return undefined;
+    }
+    if (!lingerStatusLabel) return undefined;
+    const timer = window.setTimeout(() => setLingerStatusLabel(''), 650);
+    return () => window.clearTimeout(timer);
+  }, [activeStatusSummary, hasActiveStatus, lingerStatusLabel]);
+
   // The list's height reaches the stylesheet as a custom property on the
   // section, which is also where a drag writes it between commits.
   const splitStyle = useMemo(() => (splitActive
@@ -1749,11 +1816,6 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
         <span className="map-scope-count">
           {graph.nodes.length} task{graph.nodes.length === 1 ? '' : 's'} in view
         </span>
-        {continuous && authorityReady && !geometryComplete && !computation.error ?
-          <span role="status">Updating layout… {computation.visible?.pendingTaskCount ?? sourceGraph.nodes.length} tasks and {computation.visible?.pendingReportCount ?? sourceGraph.reports?.length ?? 0} reports pending.</span> : null}
-        {switchStatus ? <span role="status">{switchStatus}</span> : null}
-        {reportsModeStatus ? <span role="status">{reportsModeStatus}</span> : null}
-        {routing.pending ? <span role="status">Calculating connections…</span> : null}
       </div>
 
       {labelTip}
@@ -1982,8 +2044,10 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
                       planeChain,
                       Boolean(planeChain?.has(edge.from) && planeChain?.has(edge.to)),
                       CHAIN_DIM.edge),
+                    strokeWidth: planeChain?.has(edge.from) && planeChain?.has(edge.to)
+                      ? undefined
+                      : Math.min(4, 2 + Math.log2(Math.max(1, edge.multiplicity))),
                   }}
-                  strokeWidth={Math.min(4, 1 + Math.log2(edge.multiplicity))}
                 >
                   <title>
                     {(edge.multiplicity === 1
@@ -2015,7 +2079,11 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
                   data-route-state={route.pending ? (routing.error ? 'failed' : 'pending') : (route.clipped ? 'clipped' : 'ready')}
                   strokeDasharray={route.pending ? '3 5' : undefined}
                   fill="none"
-                  strokeWidth={Math.min(4, 1 + Math.log2(edge.multiplicity))}
+                  style={{
+                    strokeWidth: aggregateChain?.has(edge.from) && aggregateChain?.has(edge.to)
+                      ? undefined
+                      : Math.min(4, 2 + Math.log2(Math.max(1, edge.multiplicity))),
+                  }}
                 >
                   <title>
                     {(edge.multiplicity === 1
@@ -2326,6 +2394,16 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
             // and the plane cannot move underneath the reader — the
             // composition-jump hazard b74ba787 B1 identified, one tier up.
             if (tierOf(tile.bandId, tile.laneId) !== 'task' || band === 'far') {
+              const shapeGlow = glowSnapshot.byId.get(tile.id) ?? classifyMapActivityGlow({
+                status: tile.node.status,
+                mapSession: sessionActivity.get(tile.id.toLowerCase()) ?? null,
+                mapWrite: agentWrites.get(tile.id.toLowerCase()) ?? null,
+                nodeAgent: tile.node.agent,
+                updatedAt: tile.node.updated,
+                nowMs: glowSnapshot.nowMs,
+              });
+              const shapeAgentActive = shapeGlow.tier !== 'none';
+              const shapeAgentTitle = shapeGlow.label ?? 'Active agent';
               return (
                 // E795: a real link to the Task's page (new-tab gestures work);
                 // not draggable, so a native link drag cannot steal the pan.
@@ -2342,6 +2420,8 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
                   onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onOpenTask(tile.id); } }}
                   className={`map-tile map-tile--shape${view.organization === 'organic' && tile.node.status === 'archived' ? ' map-archive-motion' : ''}${paintedTaskChain ? (paintedTaskChain.has(tile.id) ? ' map-tile--lit' : ' map-tile--dimmed') : ''}`}
                   data-status={tile.node.status}
+                  data-agent-active={shapeAgentActive ? 'true' : 'false'}
+                  data-agent-glow={shapeGlow.tier}
                   data-task={tile.id}
                   data-map-motion-id={tile.id}
                   style={{
@@ -2349,8 +2429,8 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
                     opacity: alpha * chainScale(paintedTaskChain, paintedTaskChain?.has(tile.id) ?? false, CHAIN_DIM.node),
                   }}
                 >
-                  {tile.node.agent ? (
-                    <span className="map-tile-shape-agent" title={tile.node.agent} />
+                  {shapeAgentActive ? (
+                    <span className={`map-tile-shape-agent map-tile-shape-agent--${shapeGlow.tier}`} title={shapeAgentTitle} />
                   ) : null}
                 </a>
               );
@@ -2388,6 +2468,7 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
                 density={detail.meta ? 'map-detail' : 'map-tile'}
                 mapAgent={agentWrites.get(tile.id.toLowerCase()) ?? null}
                 mapSessions={sessionActivity.get(tile.id.toLowerCase()) ?? null}
+                mapGlowNowMs={glowSnapshot.nowMs}
                 mapProgress={tile.node.progress ?? null}
                 mapDetail={detail}
                 onOpen={() => onOpenTask(tile.id)}
@@ -2588,6 +2669,20 @@ export const MapView: React.FC<MapViewProps> = ({ query, onOpenTask, onOpenRepor
             {previewGroup.count > REPORT_PREVIEW_LIMIT ? (
               <span>and {previewGroup.count - REPORT_PREVIEW_LIMIT} more; open the task to see every Report</span>
             ) : null}
+          </div>
+        ) : null}
+
+        {(hasActiveStatus || lingerStatusLabel) ? (
+          <div
+            className={`map-status-overlay${hasActiveStatus ? ' map-status-overlay--active' : ''}`}
+            data-linger-label={lingerStatusLabel || undefined}
+            aria-hidden={!hasActiveStatus || undefined}
+          >
+            {activeStatusItems.map(item => (
+              <span key={item.key} role="status" className="map-status-pill">
+                {item.text}
+              </span>
+            ))}
           </div>
         ) : null}
 

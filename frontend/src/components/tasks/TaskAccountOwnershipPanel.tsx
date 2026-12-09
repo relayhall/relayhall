@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
+import { useContext, useRef, useState } from 'react';
+import { QueryClientContext } from '@tanstack/react-query';
 import { authenticatedFetch } from '../../utils/auth';
 import { Button } from '../Button';
-import { Select } from '../ui/Select';
+import { IdentityPicker } from '../principals/IdentityPicker';
 import { PrincipalName, usePrincipalDirectory } from '../principals/principalDirectory';
 import { useStepUpRetry } from '../access/useStepUpRetry';
 import { readStepUpChallenge, sendWithStepUpRetry } from '../../utils/stepUpChallenge';
@@ -32,6 +33,7 @@ function groupOwnerLabel(ownership: Ownership): string | null {
  * Task's transfer precondition. No background refresh or automatic write retry. */
 export function TaskAccountOwnershipPanel({ taskId, hideRequestButton = false }: { taskId: string; hideRequestButton?: boolean }) {
   const { directory, loading } = usePrincipalDirectory();
+  const queryClient = useContext(QueryClientContext);
   const [snapshot, setSnapshot] = useState<Ownership | null>(null);
   const [target, setTarget] = useState('');
   const [reason, setReason] = useState('');
@@ -81,6 +83,7 @@ export function TaskAccountOwnershipPanel({ taskId, hideRequestButton = false }:
       if (!response.ok || !data.success) throw new Error(data.message || data.error || 'Ownership change was refused.');
       if (data.ownership?.taskId !== taskId || data.ownership.accountOwnerPrincipalId !== target) throw new Error('Unexpected ownership receipt. Reload to check the outcome.');
       setReceipt(data.ownership);
+      void queryClient?.invalidateQueries({ queryKey: ['task-detail', taskId] });
     } catch (err) { setError(err instanceof Error ? err.message : 'The outcome is unknown. Reload to check ownership.'); }
     finally {
       // A failed/uncertain request is never replayed against old evidence.
@@ -99,10 +102,11 @@ export function TaskAccountOwnershipPanel({ taskId, hideRequestButton = false }:
     {receipt && <p role="status">{receipt.changed === false ? 'Account ownership was already set to' : 'Account ownership changed to'} <PrincipalName id={receipt.accountOwnerPrincipalId} directory={directory} />. Reload the Task to refresh your access and details.</p>}
     {snapshot && <form onSubmit={event => { event.preventDefault(); void transfer(); }}>
       <p>Current account owner: {groupOwnerLabel(snapshot) ?? (snapshot.accountOwnerPrincipalId ? <PrincipalName id={snapshot.accountOwnerPrincipalId} directory={directory} /> : 'Unassigned')}{snapshot.explicitAccountOwnerPrincipalId === null && snapshot.accountOwnerPrincipalId ? ' (inherited from Project)' : ''}</p>
-      <label>New account owner<Select required disabled={busy || loading} value={target} onChange={event => setTarget(event.target.value)}>
-        <option value="">Select a human account</option>
-        {Array.from(directory?.values() || []).filter(p => p.kind === 'human' && p.status === 'active').map(p => <option key={p.id} value={p.id}>{p.displayName || p.handle} ({p.handle})</option>)}
-      </Select></label>
+      <label>New account owner<IdentityPicker required disabled={busy || loading} value={target} onChange={setTarget}
+        leadingOptions={[{ value: '', label: 'Select a human account' }]}
+        candidates={Array.from(directory?.values() || []).filter(p => p.kind === 'human' && p.status === 'active')}
+        labelFor={p => `${p.displayName || p.handle} (${p.handle})`}
+      /></label>
       {!loading && !directory && <p role="alert">The account directory is unavailable. Reload this page to try again.</p>}
       <label>Reason for ownership change<textarea required maxLength={2000} disabled={busy} value={reason} onChange={event => setReason(event.target.value)} /></label>
       <p>This is an audited ownership change. Only the current owner, their appointed Main, or an authorized signed-in administrator can submit it, or use Request a change.</p>

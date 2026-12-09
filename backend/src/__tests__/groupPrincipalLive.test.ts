@@ -644,10 +644,18 @@ describe('(5) drill 5 - clause 3, both directions', () => {
 
   for (const column of ['owner_principal_id', 'shepherd_principal_id', 'verifier_principal_id', 'creator_principal_id']) {
     it(`tasks.${column} refuses a Group principal; a person is admitted`, async () => {
-      const refused = await probe(`UPDATE tasks SET ${column} = $1 WHERE id = $2`, [G_REFUSALS, TASK_ID]);
+      // Migration 214 makes creator_principal_id immutable once recorded on UPDATE,
+      // so probe creator_principal_id via INSERT (rolled back) to exercise the Group backstop.
+      const runProbe = (principalId: string) => column === 'creator_principal_id'
+        ? probe(
+            'INSERT INTO tasks (title, project_id, owner_principal_id, creator_principal_id) VALUES ($1, $2, $3, $4)',
+            ['az12 creator probe', PROJECT_ID, PERSON.principalId, principalId],
+          )
+        : probe(`UPDATE tasks SET ${column} = $1 WHERE id = $2`, [principalId, TASK_ID]);
+      const refused = await runProbe(G_REFUSALS);
       expect(refused.admitted).toBe(false);
       expect(refused.message).toMatch(new RegExp(`tasks\\.${column} cannot name one`));
-      expect((await probe(`UPDATE tasks SET ${column} = $1 WHERE id = $2`, [PERSON.principalId, TASK_ID])).admitted).toBe(true);
+      expect((await runProbe(PERSON.principalId)).admitted).toBe(true);
     });
   }
 
@@ -658,17 +666,18 @@ describe('(5) drill 5 - clause 3, both directions', () => {
     expect((await probe('UPDATE reports SET author_principal_id = $1 WHERE id = $2', [PERSON.principalId, REPORT_ID])).admitted).toBe(true);
   });
 
-  it('the tasks backstop fires after trg_tasks_shepherd_fallback (BEFORE triggers fire in name order)', async () => {
+  it('the tasks backstop fires after trg_tasks_role_invariants (BEFORE triggers fire in name order)', async () => {
     const triggers = await pool.query(
       `SELECT t.tgname, p.proname FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
         WHERE t.tgrelid = 'tasks'::regclass AND NOT t.tgisinternal AND (t.tgtype & 2) = 2
         ORDER BY t.tgname`);
     const names = triggers.rows.map((row: any) => String(row.tgname));
-    const fallback = names.indexOf('trg_tasks_shepherd_fallback');
+    // Migration 214 dropped trg_tasks_shepherd_fallback and added trg_tasks_role_invariants.
+    const roleInvariants = names.indexOf('trg_tasks_role_invariants');
     const backstops = triggers.rows.filter((row: any) => row.proname === 'refuse_group_principal_actor').map((row: any) => String(row.tgname));
-    expect(fallback).toBeGreaterThanOrEqual(0);
+    expect(roleInvariants).toBeGreaterThanOrEqual(0);
     expect(backstops).toEqual(['trg_tasks_unassignable_group_principal']);
-    expect(names.indexOf(backstops[0])).toBeGreaterThan(fallback);
+    expect(names.indexOf(backstops[0])).toBeGreaterThan(roleInvariants);
   });
 
   it('the Group backstop functions write nothing: they read NEW and raise or return it', async () => {
@@ -827,8 +836,8 @@ describe('(7) drill 7 - GROUP_OWNS_OBJECTS and the terminated principal', () => 
     await pool.query('UPDATE reports SET account_owner_principal_id = $1 WHERE id = $2', [owner, reportId]);
     const refused = await call(ROOT, 'DELETE', `/groups/${owner}`);
     expect([refused.status, refused.json?.code]).toEqual([409, 'GROUP_OWNS_OBJECTS']);
-    // Card d67e6990: the Skill owner column joined the counts (none owned here).
-    expect(refused.json.details).toEqual({ owned: { projects: 1, tasks: 1, reports: 1, skills: 0 } });
+    // Cards d67e6990 & F9: the Skill and Tool owner columns joined the counts (none owned here).
+    expect(refused.json.details).toEqual({ owned: { projects: 1, tasks: 1, reports: 1, skills: 0, tools: 0 } });
     for (const id of [projectId, taskId, reportId]) expect(refused.text).not.toContain(id);
     expect(await rowOf('groups', owner)).not.toBeNull();
     expect((await pool.query('SELECT status FROM principals WHERE id = $1', [owner])).rows[0].status).toBe('active');

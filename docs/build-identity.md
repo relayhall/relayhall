@@ -49,7 +49,7 @@ value to both image builds. Docker Compose forwards it as
   The tooling should check the stricter policy pattern
   `^1\.0\.0-beta\.[1-9][0-9]*$` before it builds.
 - **Unset or empty.** The build is not a release. The writer records
-  `<package.json version>+unreleased`, today `1.0.0-beta.189+unreleased`, and
+  `<package.json version>+unreleased`, today `1.0.0-beta.255+unreleased`, and
   About labels it "unreleased build". A bare package version is never shown
   as a deployed version.
 - **Build time only.** The value reaches the manifests and, in the frontend

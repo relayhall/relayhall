@@ -29,7 +29,7 @@
 
 export type Scope =
   // work plane (§5.2)
-  | 'tasks:read' | 'tasks:write' | 'tasks:admin'
+  | 'tasks:read' | 'tasks:write' | 'tasks:verify' | 'tasks:shepherd' | 'tasks:admin'
   | 'projects:read' | 'projects:write' | 'projects:admin'
   | 'phases:read' | 'phases:write' | 'phases:admin'
   | 'reports:read' | 'reports:write' | 'reports:admin'
@@ -121,7 +121,7 @@ export type Scope =
 
 /** The complete ratified vocabulary (plus the two A12 declarations). */
 export const ALL_SCOPES: Scope[] = [
-  'tasks:read', 'tasks:write', 'tasks:admin',
+  'tasks:read', 'tasks:write', 'tasks:verify', 'tasks:shepherd', 'tasks:admin',
   'projects:read', 'projects:write', 'projects:admin',
   'phases:read', 'phases:write', 'phases:admin',
   'reports:read', 'reports:write', 'reports:admin',
@@ -204,7 +204,7 @@ export const ALL_SCOPES: Scope[] = [
  */
 export const MINTABLE_SCOPES: Scope[] = [
   'blueprints:read', 'blueprints:use', 'blueprints:write', 'blueprints:admin',
-  'tasks:read', 'tasks:write', 'tasks:admin',
+  'tasks:read', 'tasks:write', 'tasks:verify', 'tasks:shepherd', 'tasks:admin',
   'projects:read', 'projects:write', 'projects:admin',
   'phases:read', 'phases:write', 'phases:admin',
   'reports:read', 'reports:write', 'reports:admin',
@@ -418,6 +418,19 @@ export const RULES: ScopeRule[] = [
   { pattern: /^\/object-access\/[^/]+\/[^/]+$/, methods: ['GET'], scope: 'authenticated' },
   { pattern: /^\/object-access\/[^/]+\/[^/]+\/(preview|grants(?:\/[^/]+)?)$/, methods: ['POST', 'PATCH', 'DELETE'], scope: 'authenticated' },
   { pattern: /^\/principals\/me\/connectors\/[^/]+$/, methods: ['PATCH'], scope: 'authenticated' },
+  { pattern: /^\/principals\/me\/connectors\/[^/]+\/credentials$/, methods: ['POST'], scope: 'authenticated' },
+  { pattern: /^\/principals\/me\/connectors\/[^/]+\/retire$/, methods: ['POST'], scope: 'authenticated' },
+  // F7-QUOTA S2 (design v1.1 sections 4 and 6): a principal's limits. Any
+  // credential reads its OWN (self), so the route stage admits every
+  // authenticated caller and the handler decides the audience (an Account's
+  // session its subtree, an administrator session any; anything else is the
+  // same 404 as an unknown id). The writes are login-session acts decided in
+  // the handler (a raise: administrator + step-up; a lower or clear: the
+  // owning Account); a bearer is refused SESSION_ONLY there. These rules sit
+  // ABOVE the /principals family rules, which would otherwise put the read
+  // behind principals:read and the writes behind principals:admin.
+  { pattern: /^\/principals\/[^/]+\/quotas$/, methods: ['GET'], scope: 'authenticated' },
+  { pattern: /^\/principals\/[^/]+\/quotas\/[^/]+$/, methods: ['PUT', 'DELETE'], scope: 'authenticated' },
   { pattern: /^\/principals(\/|$)/, methods: ['GET'], scope: 'principals:read' },
   { pattern: /^\/principals(\/|$)/, scope: 'principals:admin' },
   // The §9.3 agent-plane credential acts (AZ-S5): reveal and revoke
@@ -566,6 +579,7 @@ export const RULES: ScopeRule[] = [
   // appearance:* vocabulary is introduced (RH-DESIGN.6 §5.1/§7).
   { pattern: /^\/appearance\/?$/, methods: ['GET'], scope: 'authenticated' },
   { pattern: /^\/appearance\/info\/?$/, methods: ['GET'], scope: 'authenticated' },
+  { pattern: /^\/appearance\/runtime\/?$/, methods: ['GET'], scope: 'authenticated' },
   { pattern: /^\/appearance(\/|$)/, scope: 'root' },
   // The caller's own display preferences are authenticated self-service, not
   // a new grantable object family. The route shape prevents cross-user access.
@@ -601,6 +615,13 @@ export const RULES: ScopeRule[] = [
   // item beyond what the caller reads is kind and id only, so the ceiling is
   // the list's own. Exact, like its neighbours.
   { pattern: /^\/notifications\/actions\/owner$/, methods: ['GET'], scope: 'tasks:read' },
+  // Card e8abb985 OL-3 (design v0.2 section 5): the queue of drifted holders
+  // over every Connector. Read only. Its ceiling is the Task family's
+  // read, as the Action Center's; each other holder kind needs its own scope
+  // IN the handler (projects:read, phases:read, blueprints:write), and the
+  // Connector detail needs a read of the Connector (services:read). EXACT:
+  // any other path or method under the mount falls to root, fail closed.
+  { pattern: /^\/drift$/, methods: ['GET'], scope: 'tasks:read' },
 
   // LENSES-c c1-B (card b5c83682; design delta C.6, gate (ii) and DD-5): the
   // steward transfer of a Task's account owner. Its ceiling is `tasks:write`
@@ -610,6 +631,9 @@ export const RULES: ScopeRule[] = [
   // (TaskAccountOwnershipService.changeAsGroupOwner); lensesGatesRegisters
   // asserts the order.
   { pattern: /^\/tasks\/[^/]+\/account-owner\/steward$/, methods: ['PUT'], scope: 'tasks:write' },
+  { pattern: /^\/tasks\/[^/]+\/namings\/[^/]+\/revoke$/, methods: ['POST'], scope: 'authenticated' },
+  // Runner identity S2 (A-3): pull signed invoker statement (`tasks:read` ceiling; assigned subtree + armed/claimed checked under Task row lock).
+  { pattern: /^\/tasks\/[^/]+\/invoker-assertion$/, methods: ['POST'], scope: 'tasks:read' },
   { pattern: /^\/tasks(\/|$)/, methods: ['GET'], scope: 'tasks:read' },
   { pattern: /^\/tasks(\/|$)/, scope: 'tasks:write' },
 
@@ -658,6 +682,10 @@ export const RULES: ScopeRule[] = [
   // owner of the Project; on a Group-owned Project only root or an
   // administrator. Listed before the family rows: the first match wins.
   { pattern: /^\/projects\/[^/]+\/default-verifier$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/projects\/[^/]+\/default-shepherd$/, methods: ['GET'], scope: 'projects:read' },
+  { pattern: /^\/projects\/[^/]+\/default-shepherd$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/projects\/[^/]+\/default-role-profiles(\/|$)/, methods: ['GET'], scope: 'projects:read' },
+  { pattern: /^\/projects\/[^/]+\/default-role-profiles(\/|$)/, methods: ['PUT'], scope: 'authenticated' },
   { pattern: /^\/projects\/[^/]+\/owner-candidates$/, methods: ['GET'], scope: 'projects:admin' },
   { pattern: /^\/projects(\/|$)/, methods: ['GET'], scope: 'projects:read' },
   { pattern: /^\/projects(\/|$)/, scope: 'projects:write' },
@@ -671,6 +699,10 @@ export const RULES: ScopeRule[] = [
   // listed before the family write rule because it is a POST that must not
   // require phases:write.
   { pattern: /^\/phases\/[^/]+\/default-verifier$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/phases\/[^/]+\/default-shepherd$/, methods: ['GET'], scope: 'phases:read' },
+  { pattern: /^\/phases\/[^/]+\/default-shepherd$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/phases\/[^/]+\/default-role-profiles(\/|$)/, methods: ['GET'], scope: 'phases:read' },
+  { pattern: /^\/phases\/[^/]+\/default-role-profiles(\/|$)/, methods: ['PUT'], scope: 'authenticated' },
   { pattern: /^\/phases\/[^/]+$/, methods: ['DELETE'], scope: 'phases:admin' },
   { pattern: /^\/phases\/[^/]+\/access$/, scope: 'phases:admin' },
   { pattern: /^\/phases\/[^/]+\/brief$/, scope: 'phases:read' },
@@ -694,7 +726,7 @@ export const RULES: ScopeRule[] = [
   // Immutable Skills registry (A14.1 / RH-P2.10): metadata is read, exact
   // SKILL.md content is use, draft/review transitions are write, and broad
   // publication/audience/retirement plus hard removal are admin.
-  { pattern: /^\/skills\/[^/]+\/versions\/[^/]+\/content$/, methods: ['GET'], scope: 'skills:use' },
+  { pattern: /^\/skills\/[^/]+\/versions\/[^/]+\/(content|files\/raw)$/, methods: ['GET'], scope: 'skills:use' },
   { pattern: /^\/skills\/[^/]+\/versions\/[^/]+\/(publish|retire)$/, scope: 'skills:admin' },
   { pattern: /^\/skills\/[^/]+\/audience$/, scope: 'skills:admin' },
   // Card d67e6990: setting a Skill's owner is registry administration.
@@ -719,7 +751,7 @@ export const RULES: ScopeRule[] = [
   // `/knowledge-queries` (§7) beside it; the JWKS route of §10.2 is
   // deliberately NOT here, because it mounts OUTSIDE the protected mesh
   // on the OAuth well-known precedent and serves public keys only.
-  { pattern: /^\/knowledge-sources\/[^/]+\/documents\/status$/, methods: ['POST'], scope: 'knowledge-contents:read' },
+  { pattern: /^\/knowledge-sources\/[^/]+\/documents\/(status|resolve)$/, methods: ['POST'], scope: 'knowledge-contents:read' },
   { pattern: /^\/knowledge-sources(\/|$)/, methods: ['GET'], scope: 'knowledge-contents:read' },
   // Candidate B: §8.2's drill-down. The SAME scope, because it discloses
   // the same object — the CONTENTS — and A21's ceiling is written against
@@ -745,7 +777,7 @@ export const RULES: ScopeRule[] = [
   // C3 of the design's test plan — and it is EXACT: the three verbs, POST
   // only. Any other path or method under `/knowledge-writes` matches no rule
   // and falls to `root`, fail closed.
-  { pattern: /^\/knowledge-writes\/documents\/propose$/, methods: ['PUT'], scope: 'knowledge-documents:write' },
+  { pattern: /^\/knowledge-writes\/(documents|media)\/propose$/, methods: ['PUT'], scope: 'knowledge-documents:write' },
   { pattern: /^\/knowledge-writes\/(propose|preview|commit)$/, methods: ['POST'], scope: 'knowledge-contents:write' },
   // Card 549cc51f (owner rulings E298, E299, E310): the shared-area writer
   // list. The LIST is a `services:read` disclosure (design section 4): every
@@ -795,6 +827,12 @@ export const RULES: ScopeRule[] = [
   // every other rh_ bearer its OWN principal's rows only. Any other path or
   // method under either mount falls to `root`.
   { pattern: /^\/knowledge-source-administration$/, methods: ['GET'], scope: 'services:read' },
+  // ATT-B5 (E1259): deployment digestion settings. GET admits services:read
+  // (handler requires administrator standing); POST preview & PUT commit are
+  // authenticated with strict administrator login session + step-up in handler.
+  { pattern: /^\/knowledge-digestion-settings$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/knowledge-digestion-settings\/[^/]+\/preview$/, methods: ['POST'], scope: 'authenticated' },
+  { pattern: /^\/knowledge-digestion-settings\/[^/]+$/, methods: ['PUT'], scope: 'authenticated' },
   { pattern: /^\/knowledge-source-status\/[^/]+$/, methods: ['GET'], scope: 'services:read' },
   // F14-3b (E497, choice C4; E548): the Access tab read, an EXACT entry at its
   // own path. Its ceiling is services:read on EVERY plane (the dashboard, REST,
@@ -816,6 +854,12 @@ export const RULES: ScopeRule[] = [
   { pattern: /^\/knowledge-source-statistics$/, methods: ['GET'], scope: 'services:read' },
   // KV-S8: Second Brain content and digestion statistics per source.
   { pattern: /^\/knowledge-source-content-statistics\/[^/]+$/, methods: ['GET'], scope: 'services:read' },
+  // Stats & Analytics v2 S1/S4 (card 529a9c61, design v0.2 section 7): the
+  // readable stats subjects, work metrics and subject comparison. services:read
+  // like the telemetry aggregate reads they extend; the handler decides the audience (estate or own).
+  { pattern: /^\/stats\/subjects$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/stats\/work$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/stats\/compare$/, methods: ['GET'], scope: 'services:read' },
   // Repository map, slice RM-1 (design section 3.2, owner ruling E538, R10):
   // the `/knowledge-repositories` family is the ONLY one that names the
   // `knowledge-repositories:*` scopes. Reads are `:read` (the handler then
@@ -857,9 +901,31 @@ export const RULES: ScopeRule[] = [
   // is why a `services:write` credential setting a knowledge endpoint is
   // refused by construction rather than by a new check (acceptance 6).
   { pattern: /^\/services\/[^/]+\/owner-plane$/, scope: 'root' },
+  // SD-C2 / SD-C3 (§3(c)) & X3 (§2.1, Q10a): selectability & execution-choices settings reads (`services:read`), admin switches (`authenticated` -> admin session + step-up), and Connector selectability / automation-mark toggles
+  { pattern: /^\/services\/selectability\/settings\/preflight$/, methods: ['GET'], scope: 'authenticated' },
+  { pattern: /^\/services\/selectability\/settings$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/services\/selectability\/settings$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/services\/execution-choices\/settings\/preflight$/, methods: ['GET'], scope: 'authenticated' },
+  { pattern: /^\/services\/execution-choices\/settings$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/services\/execution-choices\/settings$/, methods: ['GET'], scope: 'services:read' },
+  // (enforced in the route handler — bearer credentials are refused SESSION_ONLY).
+  { pattern: /^\/services\/[^/]+\/selectability(\/|$)/, scope: 'authenticated' },
+  { pattern: /^\/services\/[^/]+\/automation-mark(\/|$)/, scope: 'authenticated' },
+  // Runner identity design v0.2 A-7 & S2: a Connector's invoker disclosure.
+  // GET requires services:read (also allows Connector/owner/admin check in handler); PUT is login-session only.
+  { pattern: /^\/services\/[^/]+\/invoker-disclosure$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/services\/[^/]+\/invoker-disclosure$/, scope: 'authenticated' },
   { pattern: /^\/services\/[^/]+$/, methods: ['DELETE'], scope: 'services:admin' },
   { pattern: /^\/services\/[^/]+\/retire$/, scope: 'services:admin' },
   { pattern: /^\/services\/[^/]+\/descriptor\/versions\/[^/]+\/retire$/, scope: 'services:admin' },
+  // Card e8abb985 OL-4 (design v0.2 section 6): the bulk remap of one
+  // withdrawn address on one Connector. Its ceiling is the Connector READ, as
+  // GET /services/:id/drift: the act writes no Service. Each item is written
+  // through the ordinary writer of its holder kind, which applies that
+  // writer's own authority (tasks:write and services:invoke, the default's
+  // owner rule, the Blueprint draft's editor); the apply is a login-session
+  // act (section 6.3) and the dry run writes nothing. EXACT, POST only.
+  { pattern: /^\/services\/[^/]+\/drift\/remap$/, methods: ['POST'], scope: 'services:read' },
   { pattern: /^\/services(\/|$)/, methods: ['GET'], scope: 'services:read' },
   { pattern: /^\/services(\/|$)/, scope: 'services:write' },
 
@@ -1003,8 +1069,10 @@ export const RULES: ScopeRule[] = [
   // to `root`, exactly as it did before this card.
   { pattern: /^\/telemetry\/presence$/, methods: ['GET'], scope: 'services:read' },
   { pattern: /^\/telemetry\/sessions$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/telemetry\/sessions\/counts$/, methods: ['GET'], scope: 'services:read' },
   { pattern: /^\/telemetry\/sessions\/[^/]+$/, methods: ['GET'], scope: 'services:read' },
   { pattern: /^\/telemetry\/stats$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/telemetry\/stats\/series$/, methods: ['GET'], scope: 'services:read' },
   // Telemetry design v3 section 3.3 item 3 (E961, TQ4 A): adapter and collector
   // health per registry Connector, the same read family and the same ceiling,
   // narrowed in the handler exactly as the four reads above. GET only.
@@ -1015,6 +1083,14 @@ export const RULES: ScopeRule[] = [
   // the design names it, which the harness token carries. GET only; every
   // other /connectors path stays unmapped and fails closed to `root`.
   { pattern: /^\/connectors\/trust-policy$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/connectors\/client\/status$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/connectors\/pairing\/policy$/, methods: ['GET', 'PUT'], scope: 'authenticated' },
+  { pattern: /^\/connectors\/[^/]+\/pairing$/, methods: ['GET', 'POST', 'DELETE'], scope: 'authenticated' },
+  { pattern: /^\/connectors\/[^/]+\/pairing\/[^/]+$/, methods: ['GET', 'DELETE'], scope: 'authenticated' },
+  { pattern: /^\/connectors\/[^/]+\/pairing\/[^/]+\/(approve|deny)$/, methods: ['POST'], scope: 'authenticated' },
+  { pattern: /^\/connectors\/setup$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/connectors\/client-state$/, methods: ['POST'], scope: 'telemetry:write' },
+  { pattern: /^\/connectors\/[^/]+\/client-state$/, methods: ['GET'], scope: 'services:read' },
 
   // F8 Messaging Gateway Core/Plugin Border (E743, E944)
   { pattern: /^\/gateway\/verify$/, methods: ['POST'], scope: 'services:invoke' },
@@ -1032,10 +1108,35 @@ export const RULES: ScopeRule[] = [
   { pattern: /^\/gateway\/venues\/[^/]+\/clearance$/, methods: ['POST'], scope: ROOT_SCOPE },
   { pattern: /^\/gateway\/venues\/[^/]+\/narrow$/, methods: ['POST'], scope: 'services:admin' },
   { pattern: /^\/gateway\/venues\/[^/]+$/, methods: ['DELETE'], scope: 'services:admin' },
+  { pattern: /^\/gateway\/introspect$/, methods: ['POST'], scope: 'services:invoke' },
+  { pattern: /^\/gateway\/venues\/watchdog-report$/, methods: ['POST'], scope: 'services:invoke' },
+  { pattern: /^\/gateway\/venues\/ack-reset$/, methods: ['POST'], scope: 'services:invoke' },
+  { pattern: /^\/gateway\/venues\/watchdog$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/gateway\/venues\/[^/]+\/watchdog-override$/, methods: ['POST'], scope: ROOT_SCOPE },
+  // Runner identity S2 (A-3): invoker assertion introspection (audience Connector credential checked in handler).
+  { pattern: /^\/assertions\/invoker\/introspect$/, methods: ['POST'], scope: 'authenticated' },
+  { pattern: /^\/gateway\/confirmations$/, methods: ['POST'], scope: 'services:invoke' },
+  { pattern: /^\/gateway\/audiences$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/gateway\/audiences$/, methods: ['POST'], scope: ROOT_SCOPE },
+  { pattern: /^\/gateway\/audiences\/[^/]+$/, methods: ['DELETE'], scope: ROOT_SCOPE },
+  { pattern: /^\/gateway\/dead-letters$/, methods: ['GET'], scope: 'services:read' },
+  { pattern: /^\/gateway\/dead-letters\/[^/]+\/replay$/, methods: ['POST'], scope: ROOT_SCOPE },
   { pattern: /^\/identity-links\/platform\/me$/, methods: ['GET'], scope: 'authenticated' },
   { pattern: /^\/identity-links\/platform\/me\/[^/]+$/, methods: ['DELETE'], scope: 'authenticated' },
   { pattern: /^\/identity-links\/platform$/, methods: ['GET'], scope: 'principals:admin' },
   { pattern: /^\/identity-links\/platform\/[^/]+$/, methods: ['DELETE'], scope: 'principals:admin' },
+
+  // F9 Tool Registry v1.5 (§6.1): unified tool reads, skill-to-tool links, and session+step-up governance.
+  { pattern: /^\/tools\/connectors$/, methods: ['POST'], scope: 'authenticated' },
+  { pattern: /^\/tools\/connectors\/[^/]+\/shares$/, methods: ['GET', 'PUT'], scope: 'authenticated' },
+  { pattern: /^\/tools\/areas$/, methods: ['GET'], scope: 'authenticated' },
+  { pattern: /^\/tools\/areas\/[^/]+\/audience$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/tools\/connectors\/[^/]+\/refresh$/, methods: ['POST'], scope: 'services:write' },
+  { pattern: /^\/tools\/(connectors|builtins)\/[^/]+(\/units\/[^/]+)?\/skills\/[^/]+$/, methods: ['POST', 'DELETE'], scope: 'authenticated' },
+  { pattern: /^\/tools\/connectors\/[^/]+\/(enable|disable)$/, methods: ['POST'], scope: 'authenticated' },
+  { pattern: /^\/tools\/connectors\/[^/]+\/owner$/, methods: ['PUT'], scope: 'authenticated' },
+  { pattern: /^\/tools\/settings\/manager-group$/, methods: ['GET', 'PUT'], scope: 'authenticated' },
+  { pattern: /^\/tools(\/[^/]+)?$/, methods: ['GET'], scope: 'authenticated' },
 
   // Built-in protocol metadata, same disclosure as MCP tools/list; no object data.
   { pattern: /^\/tool-catalogue\/?$/, methods: ['GET'], scope: 'authenticated' },
@@ -1079,6 +1180,19 @@ export function scopesSatisfy(
   // is not: it is an invalid missing-ceiling state and fails closed.
   if (required === 'authenticated') return true;
   return held.includes(ROOT_SCOPE) || held.includes(required);
+}
+
+/**
+ * Shepherd delta §3(b) (SD-B1, E1298): a credential whose effective scopes
+ * include `tasks:shepherd` without `tasks:write` (and without `root`) may act
+ * on a Task only as its stored Shepherd (or a shepherd-bound Agent of it).
+ */
+export function isShepherdOnlyCredential(actor: { scopes?: string[] | null }): boolean {
+  return Boolean(
+    actor.scopes
+    && scopesSatisfy(actor.scopes, 'tasks:shepherd')
+    && !scopesSatisfy(actor.scopes, 'tasks:write'),
+  );
 }
 
 /**

@@ -223,7 +223,7 @@ test.each(AUDIT_ACTS)('AU successful %s writes one safe actor-aware row', async 
   const who = ['reject', 'retire'].includes(act) ? reviewer : author;
   expect(added[0]).toMatchObject({ action: `skill.${act.replace(/-/g, '_')}`, outcome: 'success', actor_principal_id: who.id, auth_method: 'session', resource_type: 'skill', resource_id: id });
   // Card d67e6990: a create also records the owner it wrote (the creating Account).
-  expect(Object.keys(added[0].metadata).sort()).toEqual(act === 'create' ? ['ownerPrincipalId', 'provenance', 'skillVersionId', 'version'] : act === 'create-version' ? ['provenance', 'skillVersionId', 'version'] : act === 'set-global' ? ['isGlobal'] : act === 'delete' ? ['isGlobal'] : act.startsWith('project-') ? ['projectId', 'skillVersionId'] : ['previousStatus', 'skillVersionId', 'status', 'version']);
+  expect(Object.keys(added[0].metadata).sort()).toEqual(act === 'create' ? ['bundleSha256', 'fileCount', 'ownerPrincipalId', 'provenance', 'skillVersionId', 'version'] : act === 'create-version' ? ['bundleSha256', 'fileCount', 'provenance', 'skillVersionId', 'version'] : act === 'set-global' ? ['isGlobal'] : act === 'delete' ? ['isGlobal'] : act.startsWith('project-') ? ['projectId', 'skillVersionId'] : ['previousStatus', 'skillVersionId', 'status', 'version']);
   expect(JSON.stringify(added)).not.toContain(f.marker);
 });
 test.each(AUDIT_ACTS)('AU %s audit-write failure rolls back the business write', async act => {
@@ -493,6 +493,11 @@ async function digestOf(versionId: string): Promise<string> {
   return (await pool.query('SELECT content_sha256 FROM skill_versions WHERE id = $1', [versionId])).rows[0].content_sha256;
 }
 
+async function bundleOf(versionId: string): Promise<{ bundleSha256: string; fileCount: number }> {
+  const row = (await pool.query('SELECT bundle_sha256, file_count FROM skill_version_bundles WHERE skill_version_id = $1', [versionId])).rows[0];
+  return { bundleSha256: row.bundle_sha256, fileCount: Number(row.file_count) };
+}
+
 async function statusOf(versionId: string): Promise<string> {
   return (await pool.query('SELECT status FROM skill_version_state WHERE id = $1', [versionId])).rows[0].status;
 }
@@ -547,6 +552,7 @@ async function skillInReview(by: Caller = author) {
 async function expectedPublishRow(skillId: string, publisherId: string, authMethod: string,
     versionId: string, version: number, previousPublishedVersionId: string | null) {
   const publisher = await principalRow(publisherId);
+  const bundle = await bundleOf(versionId);
   return {
     action: 'skill.publish', outcome: 'success',
     actor_principal_id: publisher.id, actor_handle: publisher.handle, auth_method: authMethod, credential_id: null,
@@ -554,6 +560,7 @@ async function expectedPublishRow(skillId: string, publisherId: string, authMeth
     metadata: {
       skillVersionId: versionId, version, previousStatus: 'review', status: 'published',
       previousPublishedVersionId, contentSha256: await digestOf(versionId),
+      bundleSha256: bundle.bundleSha256, fileCount: bundle.fileCount,
     },
   };
 }

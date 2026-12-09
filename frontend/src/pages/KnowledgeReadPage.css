@@ -360,7 +360,7 @@
   font-size: var(--text-xl);
 }
 
-@media (max-width: 1100px) {
+@media (max-width: 1023px) {
   .knowledge-read-layout {
     grid-template-columns: minmax(0, 1fr) minmax(220px, 280px);
   }
@@ -397,7 +397,7 @@
   }
 }
 
-@media (max-width: 760px) {
+@media (max-width: 768px) {
   .knowledge-read-page {
     padding: var(--space-16) var(--space-4) var(--space-4);
   }

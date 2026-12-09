@@ -330,7 +330,9 @@ export class GroupStewardService {
     groupId: string,
     caller: OwnerStandingCaller,
     codes: OwnerStandingCodes,
+    options: { readOnly?: boolean; allowManager?: boolean; outRole?: { role: GroupStewardRole } } = {},
   ): Promise<string> {
+    const lockSql = options.readOnly ? '' : ' FOR SHARE';
     if (!isLoginSessionKind(caller.authMethod)) {
       throw err(403, codes.requiresSession,
         `${codes.act} is a login-session act (AZ-18): bearer credentials, Connectors and Agents never perform it.`);
@@ -339,7 +341,7 @@ export class GroupStewardService {
       `${codes.act} requires a signed-in person who holds a live owner role in this group`);
     if (!caller.principalId || caller.chainLength > 1) throw notOwner();
     const self = await client.query(
-      'SELECT kind, status, parent_principal_id, legacy_identity FROM principals WHERE id = $1 FOR SHARE',
+      `SELECT kind, status, parent_principal_id, legacy_identity FROM principals WHERE id = $1${lockSql}`,
       [caller.principalId],
     );
     const person = self.rows[0];
@@ -347,13 +349,18 @@ export class GroupStewardService {
       || person.legacy_identity) {
       throw notOwner();
     }
-    const group = await client.query('SELECT 1 FROM groups WHERE id = $1 FOR SHARE', [groupId]);
+    const group = await client.query(`SELECT 1 FROM groups WHERE id = $1${lockSql}`, [groupId]);
     if (group.rows.length === 0) throw notOwner();
     const owner = await client.query(
-      liveStewardRows({ group: '$1', account: '$2', roles: "ARRAY['owner']::text[]", lock: true }),
+      options.allowManager
+        ? liveStewardRows({ group: '$1', account: '$2', roles: "ARRAY['owner', 'manager']::text[]", lock: false })
+        : options.readOnly
+          ? liveStewardRows({ group: '$1', account: '$2', roles: "ARRAY['owner']::text[]", lock: false })
+          : liveStewardRows({ group: '$1', account: '$2', roles: "ARRAY['owner']::text[]", lock: true }),
       [groupId, caller.principalId],
     );
     if (owner.rows.length === 0) throw notOwner();
+    if (options.outRole) options.outRole.role = owner.rows[0].role;
     return caller.principalId;
   }
 
@@ -369,27 +376,41 @@ export class GroupStewardService {
    *   - C.1's holder rules (STEWARD_INELIGIBLE, 422, with its reason); the 152
    *     trigger is the backstop.
    */
-  async requireEligibleManagerAppointee(client: Queryable, groupId: string, accountPrincipalId: string): Promise<void> {
-    const member = await client.query(
+  async requireEligibleManagerAppointee(
+    client: Queryable,
+    groupId: string,
+    accountPrincipalId: string,
+    options: { readOnly?: boolean } = {},
+  ): Promise<void> {
+    const memberQuery = (lockSuffix: string) =>
       `SELECT appointee.kind, appointee.parent_principal_id, appointee.legacy_identity, appointee.role
+         FROM group_members appointee_member
+         JOIN principals appointee ON appointee.id = appointee_member.account_principal_id AND appointee.status = 'active'
+        WHERE appointee_member.group_id = $1 AND appointee_member.account_principal_id = $2` + lockSuffix;
+    const member = options.readOnly
+      ? await client.query(memberQuery(''), [groupId, accountPrincipalId])
+      : await client.query(
+        `SELECT appointee.kind, appointee.parent_principal_id, appointee.legacy_identity, appointee.role
          FROM group_members appointee_member
          JOIN principals appointee ON appointee.id = appointee_member.account_principal_id AND appointee.status = 'active'
         WHERE appointee_member.group_id = $1 AND appointee_member.account_principal_id = $2
         FOR SHARE OF appointee_member, appointee`,
-      [groupId, accountPrincipalId],
-    );
+        [groupId, accountPrincipalId],
+      );
     if (member.rows.length === 0) {
       throw err(422, 'MANAGER_NOT_A_GROUP_MEMBER',
         'A manager is appointed from the active members of this group; that Account is not one', 'accountPrincipalId');
     }
     // A WRITER read (LC-C2): the existing row's role names the 409; never authority.
-    const existing = await client.query(
-      'SELECT role FROM group_stewards WHERE group_id = $1 AND account_principal_id = $2 FOR UPDATE',
-      [groupId, accountPrincipalId],
-    );
-    if (existing.rows.length > 0) {
-      throw err(409, 'ALREADY_A_STEWARD', `That Account already holds the ${existing.rows[0].role} role in this group`,
-        'accountPrincipalId', { role: existing.rows[0].role });
+    const existingRole = options.readOnly
+      ? (await this.list(groupId, client)).find((row) => row.accountPrincipalId === accountPrincipalId)?.role ?? null
+      : ((await client.query(
+        'SELECT role FROM group_stewards WHERE group_id = $1 AND account_principal_id = $2 FOR UPDATE',
+        [groupId, accountPrincipalId],
+      )).rows[0]?.role ?? null);
+    if (existingRole) {
+      throw err(409, 'ALREADY_A_STEWARD', `That Account already holds the ${existingRole} role in this group`,
+        'accountPrincipalId', { role: existingRole });
     }
     const reason = stewardIneligibility(member.rows[0]);
     if (reason) {
@@ -409,6 +430,39 @@ export class GroupStewardService {
    * itself: this act never writes an owner row (LC-DD-6), and it reaches no
    * administrator path (an administrator holds no live owner row, C.2).
    */
+  async checkAppointManagerAsOwner(
+    client: Queryable,
+    groupId: string,
+    accountPrincipalId: unknown,
+    caller: OwnerStandingCaller,
+  ): Promise<void> {
+    const id = canonicalGroupId(groupId);
+    await this.requireGroupOwnerStanding(client, id, caller, {
+      requiresSession: GROUP_MANAGER_APPOINT_REQUIRES_SESSION,
+      requiresOwner: GROUP_MANAGER_APPOINT_REQUIRES_OWNER,
+      act: 'Appointing a Group manager',
+    }, { readOnly: true });
+    if (accountPrincipalId !== undefined && accountPrincipalId !== null) {
+      const targetId = requirePrincipalId(accountPrincipalId, 'accountPrincipalId');
+      await this.requireEligibleManagerAppointee(client, id, targetId, { readOnly: true });
+    }
+  }
+
+  async checkGrantStewardStanding(
+    client: Queryable,
+    groupId: string,
+    caller: OwnerStandingCaller,
+  ): Promise<GroupStewardRole> {
+    const id = canonicalGroupId(groupId);
+    const outRole: { role: GroupStewardRole } = { role: 'manager' };
+    await this.requireGroupOwnerStanding(client, id, caller, {
+      requiresSession: 'STEWARD_GRANT_REQUIRES_SESSION',
+      requiresOwner: 'STEWARD_GRANT_REQUIRES_STEWARD',
+      act: 'Sharing an object as a Group steward',
+    }, { readOnly: true, allowManager: true, outRole });
+    return outRole.role;
+  }
+
   async appointManagerAsOwner(
     groupId: string,
     input: { accountPrincipalId?: unknown },

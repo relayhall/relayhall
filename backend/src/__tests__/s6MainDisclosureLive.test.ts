@@ -708,7 +708,10 @@ describe('F2 · MAIN S6 — Live Disclosure & Surface Agreement Drill (d12, m19)
     expect(roleAudit.beforeDerivedScopes).toEqual(delegableScopes(scopesForRole('user')));
     expect(roleAudit.afterDerivedScopes).toEqual(delegableScopes(scopesForRole('operator')));
 
-    // 4. task.account_disposition audit metadata (userMain creates a completed task on an owned project)
+    // 4. task.account_disposition audit metadata. Owner ruling E1417 (Q3c option C): an appointed Main
+    // Connector no longer creates a completed Task or Subtask (only the human Account Owner does), so the
+    // Main's account disposition is exercised through the archive door, which still admits its account
+    // control and records the same task.account_disposition row.
     const projRes = await call(userSession, 'POST', '/projects', {
       name: `s6-aud-proj-${tag()}`,
       description: 'S6 audit project',
@@ -716,14 +719,28 @@ describe('F2 · MAIN S6 — Live Disclosure & Surface Agreement Drill (d12, m19)
     expect(projRes.status).toBe(201);
     const projectName = projRes.json.project.name;
 
-    const taskRes = await call(userMain, 'POST', '/tasks', {
-      title: `s6-aud-task-${tag()}`,
+    const refusedTitle = `s6-aud-refused-${tag()}`;
+    const refused = await call(userMain, 'POST', '/tasks', {
+      title: refusedTitle,
       project: projectName,
       status: 'completed',
       subtasks: [{ text: 'done step', status: 'completed' }],
     });
+    expect({ status: refused.status, error: refused.json?.error }).toEqual({
+      status: 403,
+      error: 'Only an independent Verifier identity can create a completed subtask',
+    });
+    expect((await pool.query('SELECT id FROM tasks WHERE title = $1', [refusedTitle])).rowCount).toBe(0);
+
+    const taskRes = await call(userMain, 'POST', '/tasks', {
+      title: `s6-aud-task-${tag()}`,
+      project: projectName,
+      subtasks: [{ text: 'open step' }],
+    });
     expect(taskRes.status).toBe(201);
     const taskId = taskRes.json.task.id;
+    const archived = await call(userMain, 'PATCH', `/tasks/${taskId}`, { status: 'archived' });
+    expect(archived.status).toBe(200);
 
     const dispAudit = (
       await pool.query(
@@ -731,6 +748,7 @@ describe('F2 · MAIN S6 — Live Disclosure & Surface Agreement Drill (d12, m19)
         [taskId],
       )
     ).rows[0]?.metadata;
+    expect(dispAudit?.disposition).toBe('archive-or-restore');
     expect(dispAudit).toBeDefined();
     expect(dispAudit.scopeSource).toBe('account-role');
     expect(Array.isArray(dispAudit.derivedScopes)).toBe(true);

@@ -135,8 +135,17 @@ describe('F8 GatewaySecurity primitives, crypto & scope intersections', () => {
     process.env = { ...origEnv };
   });
 
-  it('enforces kill switch RELAYHALL_GATEWAY_BORDER_ENABLED=false fail-closed 503', () => {
+  it('enforces RELAYHALL_GATEWAY_BORDER_ENABLED fail-closed OFF by default and 503 unless true', () => {
     delete process.env.RELAYHALL_GATEWAY_BORDER_ENABLED;
+    expect(isGatewayBorderEnabled()).toBe(false);
+    expect(() => assertGatewayBorderEnabled()).toThrow(GatewayError);
+    try {
+      assertGatewayBorderEnabled();
+    } catch (e: any) {
+      expect(e.status).toBe(503);
+      expect(e.code).toBe('GATEWAY_BORDER_DISABLED');
+    }
+    process.env.RELAYHALL_GATEWAY_BORDER_ENABLED = 'true';
     expect(isGatewayBorderEnabled()).toBe(true);
     expect(() => assertGatewayBorderEnabled()).not.toThrow();
     process.env.RELAYHALL_GATEWAY_BORDER_ENABLED = 'false';
@@ -711,7 +720,9 @@ describe('F8 Perimeter allowlists, anti-oracle refusal & AuthorizationService in
 
   it('M-F8-8: refuses cli_session on /verifications/:id/approve-browser while allowing browser session', async () => {
     const prevAppUrl = process.env.RELAYHALL_PUBLIC_APP_URL;
+    const prevBorder = process.env.RELAYHALL_GATEWAY_BORDER_ENABLED;
     process.env.RELAYHALL_PUBLIC_APP_URL = 'https://app.relayhall.test';
+    process.env.RELAYHALL_GATEWAY_BORDER_ENABLED = 'true';
     const approveSpy = jest
       .spyOn(gatewayVerificationService, 'approveBrowser')
       .mockResolvedValue({ verification: { id: TASK_1, state: 'approved' } } as any);
@@ -780,6 +791,8 @@ describe('F8 Perimeter allowlists, anti-oracle refusal & AuthorizationService in
       inspectSpy.mockRestore();
       if (prevAppUrl === undefined) delete process.env.RELAYHALL_PUBLIC_APP_URL;
       else process.env.RELAYHALL_PUBLIC_APP_URL = prevAppUrl;
+      if (prevBorder === undefined) delete process.env.RELAYHALL_GATEWAY_BORDER_ENABLED;
+      else process.env.RELAYHALL_GATEWAY_BORDER_ENABLED = prevBorder;
     }
   });
 });

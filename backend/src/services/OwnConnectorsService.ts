@@ -26,6 +26,7 @@ import { authorizationRepository } from './AuthorizationRepository';
 import { delegationService, oauthChainFlagsSql, parseOwnExpression, type ChainLink, type DelegationChain } from './DelegationService';
 import { stepUpService } from './StepUpService';
 import { rulesCoveredWithCoordinates, sourcesFromRules, withImpliedVerbs } from '../utils/authorityContainment';
+import { DeviceNameError, sanitizeDeviceName, sanitizeReportedHostname } from '../utils/deviceName';
 
 export type CredentialUiState = 'live' | 'graced' | 'replaced' | 'expired' | 'revoked';
 
@@ -296,7 +297,21 @@ export interface OwnConnector {
     status: string;
     runtimeMode: string;
     createdAt: string | null;
+    revision?: string | null;
+    decisionWakeEnabled?: boolean;
+    selectability?: 'personal' | 'on_approval' | 'shared';
+    automationMarked?: boolean;
+    automationMarkStored?: boolean;
+    automationMarkDerived?: boolean;
+    automationMarkedByPrincipalId?: string | null;
+    automationMarkedAt?: string | null;
   };
+  deviceName?: string | null;
+  shareOsHostname?: boolean;
+  effectiveDevice?: string | null;
+  deviceSource?: 'manual' | 'reported' | null;
+  reportedHostnames?: string[];
+  multipleHostnamesDetected?: boolean;
   credentials: OwnConnectorCredential[];
   agents: OwnConnectorAgent[];
 }
@@ -398,11 +413,14 @@ export class OwnConnectorsService {
   async listForAccount(accountId: string, now: number = Date.now()): Promise<OwnConnector[]> {
     const connectorRows = await pool.query(
       `SELECT p.id, p.handle, p.display_name, p.status, p.last_seen_at, p.purpose, p.owner_control_account_id,
+              p.device_name, p.share_os_hostname,
               p.own_expression, p.bound_task_id, p.legacy_identity, p.source_tag,
               ${oauthChainFlagsSql('p')},
-              acct.role AS account_role, acct.status AS account_status, acct.legacy_identity AS account_legacy_identity,
-              s.id AS service_id, s.slug, s.name, s.description,
-              s.status AS service_status, s.runtime_mode, s.created_at AS service_created_at
+              acct.kind AS account_kind, acct.role AS account_role, acct.status AS account_status, acct.legacy_identity AS account_legacy_identity,
+              s.id AS service_id, s.slug, s.name, s.description, s.kind AS service_kind,
+              s.status AS service_status, s.runtime_mode, s.created_at AS service_created_at,
+              s.revision AS service_revision, s.decision_wake_enabled, s.selectability,
+              s.automation_marked, s.automation_marked_by_principal_id, s.automation_marked_at
          FROM principals p
          JOIN principals acct ON acct.id = p.parent_principal_id
          LEFT JOIN services s ON s.principal_id = p.id
@@ -436,6 +454,51 @@ export class OwnConnectorsService {
         ORDER BY created_at DESC`,
       [[...connectorIds, ...agentIds]],
     );
+
+    const hostnameRows = await pool.query(
+      `SELECT connector_id, hostname
+         FROM (
+           SELECT f.principal_id AS connector_id,
+                  COALESCE(NULLIF(BTRIM(f.payload->>'device'), ''), NULLIF(BTRIM(f.payload->>'hostname'), '')) AS hostname,
+                  f.received_at AS observed_at
+             FROM telemetry_frames f
+            WHERE f.principal_id = ANY($1::uuid[])
+              AND f.received_at >= NOW() - INTERVAL '30 days'
+           UNION ALL
+           SELECT r.connector_principal_id AS connector_id,
+                  COALESCE(NULLIF(BTRIM(r.claim_device_name), ''), NULLIF(BTRIM(r.used_by_device), '')) AS hostname,
+                  COALESCE(r.used_at, r.approved_at, r.claimed_at, r.created_at) AS observed_at
+             FROM connector_pairing_reservations r
+            WHERE r.connector_principal_id = ANY($1::uuid[])
+              AND r.state IN ('used', 'approved', 'awaiting_approval')
+              AND COALESCE(r.used_at, r.approved_at, r.claimed_at, r.created_at) >= NOW() - INTERVAL '30 days'
+           UNION ALL
+           SELECT pc.principal_id AS connector_id,
+                  NULLIF(BTRIM(pc.metadata->>'pairedDevice'), '') AS hostname,
+                  pc.created_at AS observed_at
+             FROM principal_credentials pc
+            WHERE pc.principal_id = ANY($1::uuid[])
+              AND pc.revoked_at IS NULL
+              AND (pc.expires_at IS NULL OR pc.expires_at > NOW())
+              AND pc.metadata ? 'pairedDevice'
+              AND pc.created_at >= NOW() - INTERVAL '30 days'
+         ) h
+        WHERE hostname IS NOT NULL
+          AND LOWER(hostname) NOT IN ('unknown', 'unknown device')
+        ORDER BY observed_at DESC`,
+      [connectorIds],
+    );
+    const hostnamesByConnector = new Map<string, string[]>();
+    for (const hRow of hostnameRows.rows) {
+      const cid = String(hRow.connector_id);
+      const cleaned = sanitizeReportedHostname(hRow.hostname);
+      if (!cleaned || cleaned.toLowerCase() === 'unknown' || cleaned.toLowerCase() === 'unknown device') continue;
+      const list = hostnamesByConnector.get(cid) ?? [];
+      if (!list.includes(cleaned) && list.length < 10) {
+        list.push(cleaned);
+        hostnamesByConnector.set(cid, list);
+      }
+    }
 
     const firstRow = connectorRows.rows[0] ?? {};
     const accountRole = firstRow.account_role === undefined || firstRow.account_role === null
@@ -542,9 +605,29 @@ export class OwnConnectorsService {
 
     return connectorRows.rows.map((row) => {
       const isRegistry = row.service_id !== null && row.service_id !== undefined;
+      const serviceKind = row.service_kind ? String(row.service_kind) : (isRegistry ? 'connector' : null);
+      const isConnectorKind = serviceKind === 'connector' || serviceKind === 'gateway';
+      const ownerKind = row.account_kind ? String(row.account_kind) : null;
+      const storedMark = Boolean(row.automation_marked);
+      const derivedMark = isConnectorKind && ownerKind !== null && ownerKind !== 'human';
+      const automationMarked = isConnectorKind ? (storedMark || derivedMark) : false;
       const sourceTag = row.source_tag === null || row.source_tag === undefined ? null : String(row.source_tag);
+      const deviceName = row.device_name === null || row.device_name === undefined ? null : String(row.device_name);
+      const shareOsHostname = row.share_os_hostname === undefined || row.share_os_hostname === null ? true : Boolean(row.share_os_hostname);
+      const rawHostnames = hostnamesByConnector.get(String(row.id)) ?? [];
+      const reportedHostnames = shareOsHostname ? rawHostnames : [];
+      const effectiveDevice = deviceName ?? (shareOsHostname ? (reportedHostnames[0] ?? null) : null);
+      const deviceSource: 'manual' | 'reported' | null = deviceName
+        ? 'manual'
+        : (shareOsHostname && reportedHostnames.length > 0 ? 'reported' : null);
       return {
         connectorOrigin: isRegistry ? 'registry' : 'oauth',
+        deviceName,
+        shareOsHostname,
+        effectiveDevice,
+        deviceSource,
+        reportedHostnames,
+        multipleHostnamesDetected: shareOsHostname && reportedHostnames.length > 1,
         objectCap: summarizeObjectCap(row.own_expression, sourceTag),
         principalId: String(row.id),
         ownerControl: row.owner_control_account_id === accountId,
@@ -562,6 +645,14 @@ export class OwnConnectorsService {
               status: String(row.service_status),
               runtimeMode: String(row.runtime_mode),
               createdAt: iso(row.service_created_at),
+              revision: row.service_revision ? String(row.service_revision) : null,
+              decisionWakeEnabled: Boolean(row.decision_wake_enabled),
+              selectability: (row.selectability as 'personal' | 'on_approval' | 'shared') ?? 'personal',
+              automationMarked,
+              automationMarkStored: isConnectorKind ? storedMark : false,
+              automationMarkDerived: isConnectorKind ? (!storedMark && derivedMark) : false,
+              automationMarkedByPrincipalId: row.automation_marked_by_principal_id ? String(row.automation_marked_by_principal_id) : null,
+              automationMarkedAt: iso(row.automation_marked_at),
             }
           : {
               id: String(row.id),
@@ -571,6 +662,14 @@ export class OwnConnectorsService {
               status: String(row.status),
               runtimeMode: 'oauth',
               createdAt: null,
+              revision: null,
+              decisionWakeEnabled: false,
+              selectability: 'personal',
+              automationMarked: false,
+              automationMarkStored: false,
+              automationMarkDerived: false,
+              automationMarkedByPrincipalId: null,
+              automationMarkedAt: null,
             },
         credentials: credentialsByPrincipal.get(String(row.id)) ?? [],
         agents: agentsByConnector.get(String(row.id)) ?? [],
@@ -733,6 +832,90 @@ export class OwnConnectorsService {
       objectCap,
       widened: !narrowing,
       ownExpression: savedParsed,
+    };
+  }
+
+  async updateDeviceSettings(
+    client: PoolClient,
+    input: {
+      connectorId: string;
+      accountPrincipalId: string;
+      deviceName?: unknown;
+      shareOsHostname?: unknown;
+      actor: AuditActor;
+    },
+  ): Promise<{ connectorId: string; deviceName: string | null; shareOsHostname: boolean }> {
+    const connRes = await client.query(
+      `SELECT id, kind, parent_principal_id, status, legacy_identity, bound_task_id, device_name, share_os_hostname
+         FROM principals
+        WHERE id = $1
+          FOR UPDATE`,
+      [input.connectorId.toLowerCase()],
+    );
+    const connector = connRes.rows[0];
+    if (
+      !connector ||
+      connector.kind !== 'service' ||
+      connector.legacy_identity ||
+      connector.bound_task_id ||
+      String(connector.parent_principal_id ?? '').toLowerCase() !== input.accountPrincipalId.toLowerCase()
+    ) {
+      throw new ConnectorObjectCapError(404, 'CONNECTOR_NOT_FOUND', 'Connector was not found under this Account');
+    }
+    if (connector.status !== 'active') {
+      throw new ConnectorObjectCapError(409, 'CONNECTOR_NOT_ACTIVE', 'Device settings can only be changed on an active Connector');
+    }
+
+    let nextDeviceName: string | null = connector.device_name ? String(connector.device_name) : null;
+    let hasDeviceName = false;
+    if (input.deviceName !== undefined) {
+      hasDeviceName = true;
+      try {
+        nextDeviceName = sanitizeDeviceName(input.deviceName, 'deviceName');
+      } catch (e) {
+        const msg = e instanceof DeviceNameError ? e.message : 'Invalid deviceName';
+        throw new ConnectorObjectCapError(422, 'INVALID_DEVICE_NAME', msg, 'deviceName');
+      }
+    }
+
+    let nextShare = connector.share_os_hostname === undefined || connector.share_os_hostname === null ? true : Boolean(connector.share_os_hostname);
+    let hasShare = false;
+    if (input.shareOsHostname !== undefined) {
+      if (typeof input.shareOsHostname !== 'boolean') {
+        throw new ConnectorObjectCapError(422, 'INVALID_DEVICE_NAME', 'shareOsHostname must be a boolean', 'shareOsHostname');
+      }
+      hasShare = true;
+      nextShare = input.shareOsHostname;
+    }
+
+    if (!hasDeviceName && !hasShare) {
+      throw new ConnectorObjectCapError(422, 'INVALID_DEVICE_NAME', 'Provide deviceName or shareOsHostname');
+    }
+
+    const updated = await client.query(
+      `UPDATE principals
+          SET device_name = $2,
+              share_os_hostname = $3,
+              updated_at = NOW()
+        WHERE id = $1
+        RETURNING device_name, share_os_hostname`,
+      [connector.id, nextDeviceName, nextShare],
+    );
+    await auditService.record({
+      action: 'connector.device.edit',
+      actor: input.actor,
+      resourceType: 'principal',
+      resourceId: String(connector.id),
+      metadata: {
+        accountPrincipalId: input.accountPrincipalId,
+        hasDeviceName: nextDeviceName !== null,
+        shareOsHostname: nextShare,
+      },
+    }, client);
+    return {
+      connectorId: String(connector.id),
+      deviceName: updated.rows[0].device_name ? String(updated.rows[0].device_name) : null,
+      shareOsHostname: Boolean(updated.rows[0].share_os_hostname),
     };
   }
 }

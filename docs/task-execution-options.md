@@ -6,8 +6,9 @@ connector-first execution profile is documented in
 
 | Field | Meaning | GUI | CLI | MCP |
 |---|---|---|---|---|
-| `model` | Basic model choice from the read-only catalogue (`GET /models/available`) | AI Execution → Model | `--model` | — |
-| `thinking` | Basic reasoning depth `low·medium·high` | AI Execution → Thinking | `--thinking` | — |
+| `model` | Basic model choice from the read-only catalogue (`GET /models/available`) | AI Execution → Model | `--model` | `model` (`relayhall_task_create` / `relayhall_task_update`) |
+| `thinking` | Reasoning effort `none·minimal·low·medium·high·xhigh·max` (Q4 A) | AI Execution → Thinking | `--thinking` / `--effort` | `thinking` / `effort` (`relayhall_task_create` / `relayhall_task_update`) |
+| `roleProfiles` | Per-role execution profiles (`implementer`, `shepherd`, `verifier`) | Task & Project/Phase settings | `--role-profile ROLE:KEY=VALUE,...` on `create` / `update`; `project`/`phase set-default-role-profile` | `roleProfiles` (`relayhall_task_create` / `relayhall_task_update`); Project/Phase defaults kept off MCP (`Q3 B`); `implementer` projects onto `executionProfile` |
 | `executionProfile.serviceId` | The target Connector (published Service, `kind=connector`) | AI Execution → Service | `--service` | `executionProfile.serviceId` |
 | `executionProfile.descriptorVersion` | The pinned immutable descriptor version | pinned automatically | `--descriptor-version` | `executionProfile.descriptorVersion` |
 | `executionProfile.options` | Descriptor-declared option values | rendered per declared type | `--option key=value` (exact string) or `key:=json` (typed) | `executionProfile.options` |

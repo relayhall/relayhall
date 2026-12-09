@@ -1339,7 +1339,7 @@ async function mintBatchTokens(
 ): Promise<void> {
   const minted = await stepUpService.mintBatch({
     principalId: caller.principal.id, sessionId: caller.sessionId as string, method, authenticatedAt,
-    deviceKey: deviceKeyOf(loginClientKey(req), req.headers['user-agent']),
+    deviceKey: deviceKeyOf(loginClientKey(req), req.headers['user-agent']), manifestHash: batch.manifestHash,
     items: batch.manifest.map((i) => ({ approvalId: i.approvalId, shownDigest: i.decisionDigest })),
   });
   for (const token of minted) {

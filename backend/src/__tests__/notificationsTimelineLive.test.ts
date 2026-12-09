@@ -63,8 +63,11 @@
 
 /* eslint-disable @typescript-eslint/no-var-requires */
 
+import fs from 'fs';
 import http from 'http';
 import crypto from 'crypto';
+import path from 'path';
+import { replayInRolledBackTransaction } from './support/migrationReplay';
 
 const TEST_DB_URL = process.env.RELAYHALL_TEST_DB_URL;
 if (!TEST_DB_URL) {
@@ -317,7 +320,7 @@ beforeAll(async () => {
   PB = await makeProject(B, `NT bravo SECRET ${tag()}`);
   // B's world is private to B: no other Account reads it through any arm.
   await pool().query("UPDATE projects SET visibility = 'private' WHERE id = $1", [PB]);
-  TB = await makeTask(B, `NT bravo SECRET task ${tag()}`, { project: PB });
+  TB = await makeTask(B, `NT bravo SECRET task ${tag()}`, { project: PB, shepherdPrincipalId: B.principalId });
   const phaseB = await call(B, 'POST', '/phases', { projectId: PB, name: `NT bravo SECRET phase ${tag()}` }, idem());
   expect(phaseB.status).toBe(201);
   PHB = String(phaseB.json.phase.id);
@@ -629,6 +632,8 @@ describe('(2) action items', () => {
       const byKind = (kind: string) => answer.items.filter((item: any) => item.kind === kind).length;
       expect(answer.counts).toEqual({
         decision: byKind('decision'), verify: byKind('verify'), stuck: byKind('stuck'), skill: byKind('skill'),
+        // Card e8abb985 OL-3: the Action Center's fifth kind, counted like the others.
+        adjust: byKind('adjust'),
         total: answer.items.length,
         unseen: answer.items.filter((item: any) => item.seen !== true).length,
       });
@@ -1123,6 +1128,42 @@ describe('(5) payloads and the acting principal', () => {
     expect(item.detail.fields).toEqual(['description', 'priority', 'title']);
   });
 
+  it('a role change records the role field names, sorted, and never a Shepherd or Verifier value', async () => {
+    const shepherd = await sessionFor(`roleshep${tag()}`, 'user');
+    const verifier = await sessionFor(`roleverif${tag()}`, 'user');
+    const task = await makeTask(A, `NT roles payload ${tag()}`);
+    const before = (await feedOf(task)).length;
+    const patched = await call(ROOT, 'PATCH', `/tasks/${task}/roles`,
+      { shepherdPrincipalId: shepherd.principalId, verifierPrincipalId: verifier.principalId });
+    expect(patched.status).toBe(200);
+    // The outside anchor: the change really landed, so the payload below is the one that follows a real role write.
+    const stored = (await pool().query(
+      'SELECT shepherd_principal_id::text AS shepherd, verifier_principal_id::text AS verifier FROM tasks WHERE id = $1', [task])).rows[0];
+    expect(stored).toEqual({ shepherd: shepherd.principalId, verifier: verifier.principalId });
+    const written = (await feedOf(task)).slice(before);
+    // The access vehicles of the new roles announce themselves too (content-free); only the role edit's own row is the subject.
+    const rows = written.filter((row) => row.name === 'task.updated');
+    expect(rows).toHaveLength(1);
+    // Names only: the one key `fields`, sorted, holding the role fields the edit set (the route's own warrant bookkeeping
+    // key may ride along as a NAME, never a value).
+    expect(Object.keys(rows[0].payload)).toEqual(['fields']);
+    expect(rows[0].payload.fields).toEqual([...rows[0].payload.fields].sort());
+    expect(rows[0].payload.fields).toEqual(expect.arrayContaining(['shepherdPrincipalId', 'verifierPrincipalId']));
+    for (const name of rows[0].payload.fields) expect(name).toMatch(/^[A-Za-z]+$/);
+    expect(rows[0].actor).toBe(ROOT.principalId);
+    // No row this change wrote, of any name, carries a Shepherd or Verifier value.
+    const recorded = JSON.stringify(written.map((row) => row.payload));
+    for (const value of [shepherd.principalId, verifier.principalId, shepherd.handle, verifier.handle]) {
+      expect(recorded).not.toContain(value);
+    }
+    const item = (await allPages(A, 'type=update')).items.find((entry) => entry.key.startsWith('feed:') && entry.object.id === task);
+    expect(item.detail.fields).toEqual(rows[0].payload.fields);
+    const served = JSON.stringify(item);
+    for (const value of [shepherd.principalId, verifier.principalId, shepherd.handle, verifier.handle]) {
+      expect(served).not.toContain(value);
+    }
+  });
+
   it('a public authored non-restricted append yields exactly one feed row naming the entry type', async () => {
     const task = await makeTask(A, `NT append ${tag()}`);
     const before = (await feedOf(task)).length;
@@ -1195,6 +1236,7 @@ describe('(5) the runtime actor census: every route-level writer records who wro
     ok(await call(ROOT, 'PATCH', `/tasks/${task}/roles`, { verifierPrincipalId: verifier.principalId }), 200);
   };
   const inReview = async (task: string): Promise<void> => {
+    await pool().query("UPDATE tasks SET status = 'review' WHERE id = $1", [task]);
     await pool().query("UPDATE subtasks SET status = 'review' WHERE task_id = $1", [task]);
   };
   const projectRevision = async (project: string): Promise<string> =>
@@ -1347,16 +1389,18 @@ describe('(5) the runtime actor census: every route-level writer records who wro
       ok(await call(V, 'POST', `/tasks/${task}/subtasks/0/approve`, {}), 200);
       return { type: 'task', id: task, name: 'task.updated' };
     }],
-    ['POST /tasks/:id/subtasks/by-id/:subtaskId/reject', () => ROOT, async () => {
+    ['POST /tasks/:id/subtasks/by-id/:subtaskId/reject', () => V, async () => {
       const task = await taskWithSubtasks(`NT census reject by id ${tag()}`, 1);
+      await verifiedBy(task, V);
       await inReview(task);
-      ok(await call(ROOT, 'POST', `/tasks/${task}/subtasks/by-id/${(await subtasksOf(task))[0]}/reject`, { note: 'not yet' }), 200);
+      ok(await call(V, 'POST', `/tasks/${task}/subtasks/by-id/${(await subtasksOf(task))[0]}/reject`, { note: 'not yet' }), 200);
       return { type: 'task', id: task, name: 'task.updated' };
     }],
-    ['POST /tasks/:id/subtasks/:index/reject', () => ROOT, async () => {
+    ['POST /tasks/:id/subtasks/:index/reject', () => V, async () => {
       const task = await taskWithSubtasks(`NT census reject by index ${tag()}`, 1);
+      await verifiedBy(task, V);
       await inReview(task);
-      ok(await call(ROOT, 'POST', `/tasks/${task}/subtasks/0/reject`, { note: 'not yet' }), 200);
+      ok(await call(V, 'POST', `/tasks/${task}/subtasks/0/reject`, { note: 'not yet' }), 200);
       return { type: 'task', id: task, name: 'task.updated' };
     }],
     ['POST /tasks/:id/subtasks/by-id/:subtaskId/skip', () => ROOT, async () => {
@@ -1469,7 +1513,7 @@ describe('(5) the runtime actor census: every route-level writer records who wro
     const mark = await maxCursor();
     const written = await write();
     const row = (await pool().query(
-      `SELECT cursor::text AS cursor, actor_principal_id::text AS actor, actor_handle FROM feed_events
+      `SELECT cursor::text AS cursor, actor_principal_id::text AS actor, actor_handle, bulk_batch_id::text AS bulk_batch_id FROM feed_events
         WHERE object_type = $1 AND object_id = $2 AND name = $3 AND cursor > $4::bigint
         ORDER BY cursor DESC LIMIT 1`, [written.type, written.id, written.name, mark])).rows[0];
     expect(`${written.name} written: ${Boolean(row)}`).toBe(`${written.name} written: true`);
@@ -1479,7 +1523,15 @@ describe('(5) the runtime actor census: every route-level writer records who wro
     }
     // And the person filter finds it: the row is in A's Timeline under that person.
     const items = (await allPages(A, `person=${who.principalId}&acl=true`)).items;
-    expect(items.map((item) => item.key)).toContain(`feed:${row.cursor}`);
+    if (row.bulk_batch_id) {
+      const batchItem = items.find((item) => item.key === `batch:${row.bulk_batch_id}:${written.name}`);
+      expect(batchItem).toBeDefined();
+      expect(batchItem.detail?.batchId).toBe(row.bulk_batch_id);
+      expect(batchItem.actor?.handle ?? null).toBe(row.actor_handle ?? null);
+      expect(batchItem.batch?.items?.some((member: any) => member.id === written.id)).toBe(true);
+    } else {
+      expect(items.map((item) => item.key)).toContain(`feed:${row.cursor}`);
+    }
   });
 });
 
@@ -1813,5 +1865,97 @@ describe('(9) "Mine" on the Task surfaces (E826): the viewer\'s whole subtree, o
     expect(await mineOf(OTHER.principalId)).not.toContain(AGENT_TASK);
     // The walk is case-blind: an upper-case id binds to the same uuid.
     expect(await mineOf(OWNER.principalId.toUpperCase())).toContain(AGENT_TASK);
+  });
+});
+
+describe('(10) E1546 M1 (migration 241): dead notification tables dropped, live notification tables intact', () => {
+  const MIGRATION_241 = fs.readFileSync(
+    path.join(__dirname, '..', 'migrations', '241_drop_dead_notification_tables.sql'),
+    'utf8',
+  );
+  const ACTIVE_TABLES = [
+    'task_notification_deliveries',
+    'notification_read_marks',
+    'notification_action_seen',
+    'notification_endpoints',
+    'notification_dispatch_rate',
+  ];
+
+  it('has removed notification_reads and journal_run_notifications while keeping all five active notification tables', async () => {
+    const res = await pool().query(
+      `SELECT
+         to_regclass('public.notification_reads') AS dead_reads,
+         to_regclass('public.journal_run_notifications') AS dead_journal,
+         to_regclass('public.task_notification_deliveries') AS live_deliveries,
+         to_regclass('public.notification_read_marks') AS live_marks,
+         to_regclass('public.notification_action_seen') AS live_seen,
+         to_regclass('public.notification_endpoints') AS live_endpoints,
+         to_regclass('public.notification_dispatch_rate') AS live_rate`,
+    );
+    const row = res.rows[0];
+    expect(row.dead_reads).toBeNull();
+    expect(row.dead_journal).toBeNull();
+    expect(row.live_deliveries).toBe('task_notification_deliveries');
+    expect(row.live_marks).toBe('notification_read_marks');
+    expect(row.live_seen).toBe('notification_action_seen');
+    expect(row.live_endpoints).toBe('notification_endpoints');
+    expect(row.live_rate).toBe('notification_dispatch_rate');
+  });
+
+  it('replays idempotently and drops recreated legacy tables inside a rolled-back transaction without altering active tables', async () => {
+    expect(MIGRATION_241).not.toMatch(/^\s*(COMMIT|BEGIN|ROLLBACK)\s*;/im);
+    await replayInRolledBackTransaction(pool(), 'migration 241 dead notification table cleanup', async (client) => {
+      // Idempotent when both dead tables are already gone.
+      await client.query(MIGRATION_241);
+      await client.query(MIGRATION_241);
+
+      // Simulate an upgraded DB that still carries legacy 046 and 144 tables + indexes.
+      await client.query(`
+        CREATE TABLE notification_reads (
+          principal_id UUID NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+          item_key     TEXT NOT NULL,
+          read_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+          PRIMARY KEY (principal_id, item_key)
+        );
+        CREATE TABLE journal_run_notifications (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          run_key CHAR(32) NOT NULL,
+          event_fingerprint CHAR(64) NOT NULL,
+          event_state TEXT NOT NULL,
+          channel_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at TIMESTAMPTZ,
+          discord_message_id TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          sent_at TIMESTAMPTZ,
+          last_error_code TEXT,
+          UNIQUE (run_key, event_fingerprint, channel_id)
+        );
+        CREATE INDEX idx_journal_run_notifications_retry ON journal_run_notifications(status, next_attempt_at);
+        CREATE INDEX idx_journal_run_notifications_sent ON journal_run_notifications(channel_id, sent_at DESC);
+      `);
+      const seeded = await client.query(
+        `SELECT to_regclass('public.notification_reads') AS dead_reads,
+                to_regclass('public.journal_run_notifications') AS dead_journal`,
+      );
+      expect(seeded.rows[0].dead_reads).toBe('notification_reads');
+      expect(seeded.rows[0].dead_journal).toBe('journal_run_notifications');
+
+      await client.query(MIGRATION_241);
+      await client.query(MIGRATION_241);
+
+      const afterDrop = await client.query(
+        `SELECT to_regclass('public.notification_reads') AS dead_reads,
+                to_regclass('public.journal_run_notifications') AS dead_journal`,
+      );
+      expect(afterDrop.rows[0].dead_reads).toBeNull();
+      expect(afterDrop.rows[0].dead_journal).toBeNull();
+
+      for (const table of ACTIVE_TABLES) {
+        const check = await client.query(`SELECT to_regclass($1) AS rel`, [`public.${table}`]);
+        expect(check.rows[0].rel).toBe(table);
+      }
+    });
   });
 });

@@ -431,9 +431,10 @@ describe('(M) migration 152 - idempotent, fresh-replay safe, pinned by name', ()
     const rows = await pool.query(
       `SELECT tgname, pg_get_triggerdef(oid) AS def FROM pg_trigger
         WHERE tgrelid = 'group_stewards'::regclass AND NOT tgisinternal ORDER BY tgname`);
-    expect(rows.rows.map((row: any) => row.tgname)).toEqual(['enforce_group_steward_holder', 'enforce_group_steward_no_update']);
-    expect(rows.rows[0].def).toMatch(/BEFORE INSERT ON public\.group_stewards FOR EACH ROW/);
-    expect(rows.rows[1].def).toMatch(/BEFORE UPDATE ON public\.group_stewards FOR EACH ROW/);
+    const byName = new Map<string, string>(rows.rows.map((row: any) => [String(row.tgname), String(row.def)]));
+    expect([...byName.keys()]).toEqual(['enforce_group_steward_holder', 'enforce_group_steward_no_update', 'trg_am_epoch_group_stewards']);
+    expect(byName.get('enforce_group_steward_holder')).toMatch(/BEFORE INSERT ON public\.group_stewards FOR EACH ROW/);
+    expect(byName.get('enforce_group_steward_no_update')).toMatch(/BEFORE UPDATE ON public\.group_stewards FOR EACH ROW/);
   });
 });
 
@@ -1129,6 +1130,56 @@ describe('(9) drill 9 - the catalog steward row (A-L35-c, A-L36) and SR-2', () =
     expect(await catalogIds(EDITOR)).toEqual([]);
     expect(await catalogIds(ROOT)).toContain(ref);
     expect(await catalogIds(ROOT_BEARER)).toEqual([]);
+  });
+
+  it('paired concealment + server search/paging: n projected + k outsider rows yield identical pages, total, hasMore, nextOffset for stewards and empty concealed pages for non-stewards/bearers', async () => {
+    const prefix = `paircat_${tag()}`;
+    const needle = `${prefix}%`;
+    const { owner, manager, member } = await team('cat-paging');
+    const inA = await reference(`alpha-${needle}`, [member]);
+    const inB = await reference(`beta-${needle}`, [manager.principalId]);
+    const decoyRef = await reference(`delta-${prefix}X`, [member]);
+    const connector = await connectorOf(owner);
+    const encodedQ = encodeURIComponent(needle);
+
+    const readStewardPages = async (who: Caller) => {
+      const p1 = await call(who, 'GET', `/directory-group-references?limit=1&offset=0&q=${encodedQ}`);
+      const p2 = await call(who, 'GET', `/directory-group-references?limit=1&offset=1&q=${encodedQ}`);
+      return { p1: p1.json, p2: p2.json };
+    };
+
+    const beforeOwner = await readStewardPages(owner);
+    expect(beforeOwner.p1).toMatchObject({ success: true, total: 2, hasMore: true, nextOffset: 1 });
+    expect(beforeOwner.p2).toMatchObject({ success: true, total: 2, hasMore: false, nextOffset: null });
+    expect([beforeOwner.p1.references[0].id, beforeOwner.p2.references[0].id].sort()).toEqual([inA, inB].sort());
+    expect(JSON.stringify(beforeOwner)).not.toContain(decoyRef);
+
+    // Insert k unprojected outsider references matching the exact same query needle
+    const outsider = await makeAccount('editor', 'cat-paging-outsider');
+    const outRef = await reference(`gamma-${needle}`, [outsider]);
+
+    const afterOwner = await readStewardPages(owner);
+    expect(afterOwner).toEqual(beforeOwner);
+    expect(JSON.stringify(afterOwner)).not.toContain(outRef);
+
+    // Non-steward session and bearer receive empty concealed paged envelope identical to an empty store
+    for (const denied of [EDITOR, connector, ROOT_BEARER]) {
+      const res = await call(denied, 'GET', `/directory-group-references?limit=25&offset=0&q=${encodedQ}`);
+      expect(res.status).toBe(200);
+      expect(res.json).toEqual({ success: true, references: [], total: 0, hasMore: false, nextOffset: null });
+    }
+
+    // Root sees all matching references including the outsider row (proves the pair is non-vacuous)
+    const rootPage = await call(ROOT, 'GET', `/directory-group-references?limit=50&offset=0&q=${encodedQ}`);
+    expect(rootPage.status).toBe(200);
+    expect(rootPage.json.references.map((r: any) => r.id)).toContain(outRef);
+    expect(rootPage.json.total).toBeGreaterThanOrEqual(3);
+
+    // Query parameter validation returns 400 INVALID_QUERY_VALUE
+    for (const [qs, field] of [['limit=201', 'limit'], ['offset=-1', 'offset'], [`q=${'x'.repeat(201)}`, 'q']] as const) {
+      const bad = await call(ROOT, 'GET', `/directory-group-references?${qs}`);
+      expect([bad.status, bad.json?.code, bad.json?.details?.field]).toEqual([400, 'INVALID_QUERY_VALUE', field]);
+    }
   });
 
   it('SR-2: a root login session sees the Group grants with grantedByPrincipalId', async () => {

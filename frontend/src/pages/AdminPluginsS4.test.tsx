@@ -69,8 +69,8 @@ const stub = (label: string) => <div>{label} page</div>;
 /** As `ADMIN_PAGES` in App.tsx for Plugins; the other pages are drilled in their own suites. */
 const ADMIN: Record<AdminPageId, ReactNode> = {
   identities: stub('Identities'), groups: stub('Groups'), directory: stub('Directory'),
-  'access-grants': stub('Access grants'), 'access-review': stub('Access review'), 'access-map': stub('Access map'), services: stub('Services'),
-  plugins: <AdminPluginsPage />, appearance: stub('Appearance'),
+  'access-grants': stub('Access grants'), 'access-review': stub('Access review'), 'access-map': stub('Access map'), services: stub('Services'), tools: stub('Tools'),
+  plugins: <AdminPluginsPage />, appearance: stub('Appearance'), digestion: stub('Digestion'), forge: null,
 };
 const SETTINGS: Record<SettingsNavEntryId, ReactNode> = {
   preferences: stub('Preferences'), connections: stub('My connections'), agents: stub('Agents and warrants'),
@@ -263,5 +263,15 @@ describe('an old deployment-setting link (design section 4 rule 5, Q-C A)', () =
     expect(screen.getByTestId('where')).toHaveTextContent('/settings/plugins?plugin=sample&setting=forged');
     expect(screen.getByText('This settings page is not available to this account.')).toBeInTheDocument();
     expect(screen.queryByTestId('settings-frame')).not.toBeInTheDocument();
+  });
+
+  test('shows Appearance Orb branding link on relayhall-orb deployment settings for admin with appearance access', async () => {
+    const ORB_SHARED = { id: 'orb-deploy', label: 'Orb defaults', scope: 'deployment', path: '/admin', capability: 'manage' };
+    plugins.list = [{ name: 'relayhall-orb', schema_version: 'rh.plugin/1', healthy: true, settings: [ORB_SHARED], hostProxyAccess: { writeCapable: true } }];
+    session(ADMIN_ROOT, true);
+    renderApp('/admin/plugins?plugin=relayhall-orb&setting=orb-deploy');
+    await settle();
+    expect(await screen.findByRole('link', { name: /Customize Orb logo & colors in Administration → Appearance/ }))
+      .toHaveAttribute('href', '/admin/appearance#orb-branding');
   });
 });

@@ -3,7 +3,7 @@ import { authenticatedFetch } from '../../utils/auth';
 import type { Project } from '../../types/project';
 import { useStepUpRetry } from '../access/useStepUpRetry';
 import { sendWithStepUpRetry } from '../../utils/stepUpChallenge';
-import { SearchableSelect, type SearchableSelectGroup, type SearchableSelectOption } from '../ui/SearchableSelect';
+import { IdentityPicker } from '../principals/IdentityPicker';
 import './ProjectOwnerPanel.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -211,42 +211,29 @@ export function ProjectOwnerPanel({ project, onChanged, onReload, onUnavailable 
         {access.allowed && project.status === 'active' ? <>
           {candidateError ? <p role="alert">Eligible Account choices are unavailable. No owner change can be submitted.</p> : <>
             <label htmlFor="project-owner-selection">Assign, transfer or clear owner</label>
-            {(() => {
-              const accountOptions: SearchableSelectOption[] = candidates.map(candidate => ({
-                value: candidate.id,
-                label: `${candidate.displayName || candidate.handle} (${candidate.handle})`,
-                keywords: [candidate.handle, candidate.displayName ?? ''],
-              }));
-              const topOptions: SearchableSelectOption[] = [
+            <IdentityPicker
+              size="standard"
+              id="project-owner-selection"
+              value={selection}
+              searchPlaceholder="Search accounts or groups…"
+              leadingOptions={[
                 { value: '', label: 'Unassigned — clear owner' },
                 ...(access.owner && !ownerOffered(access.owner.id)
                   ? [{ value: access.owner.id, label: `${ownerLabel} — current owner is no longer eligible`, disabled: true }]
                   : []),
-                ...(groups.length === 0 ? accountOptions : []),
-              ];
-              const optionGroups: SearchableSelectGroup[] | undefined = groups.length > 0 ? [
-                { label: 'Accounts', options: accountOptions },
-                {
-                  label: 'Groups',
-                  options: groups.map(group => ({
-                    value: group.id,
-                    label: `${group.name}${group.featured ? ' (featured)' : ''}`,
-                    keywords: [group.name, group.featured ? 'featured' : ''],
-                  })),
-                },
-              ] : undefined;
-              return (
-                <SearchableSelect
-                  size="standard"
-                  id="project-owner-selection"
-                  value={selection}
-                  options={topOptions}
-                  groups={optionGroups}
-                  searchPlaceholder="Search accounts or groups…"
-                  onChange={nextValue => { setSelection(nextValue); setConfirming(false); }}
-                />
-              );
-            })()}
+              ]}
+              candidates={[
+                ...candidates.map(candidate => ({ ...candidate, kind: 'human', status: 'active', parentPrincipalId: null })),
+                ...groups.map(group => ({
+                  id: group.id, kind: 'group', handle: group.name, status: 'active', parentPrincipalId: null,
+                  displayName: `${group.name}${group.featured ? ' (featured)' : ''}`,
+                })),
+              ]}
+              labelFor={candidate => (candidate.kind === 'group'
+                ? candidate.displayName || candidate.handle
+                : `${candidate.displayName || candidate.handle} (${candidate.handle})`)}
+              onChange={nextValue => { setSelection(nextValue); setConfirming(false); }}
+            />
             {access.owner && !ownerOffered(access.owner.id)
               ? <p role="note">The current owner is not an eligible new selection; choose another Account or clear ownership.</p> : null}
             {groups.length > 0 ? <p className="project-owner-note">Moving ownership to, from or between Groups asks you to confirm it is you. A Group&apos;s members read and use what it owns; its managers and owners edit it.</p> : null}

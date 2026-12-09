@@ -372,7 +372,7 @@ def test_sessions_flow_end_to_end_and_nothing_outside_the_allowlist_leaves(tmp_p
         step = by_id[f"agy:{CONV}:step:1"]
         assert step == {
             "schema_version": "rh.ai.telemetry/1.2", "event_id": f"agy:{CONV}:step:1",
-            "source": {"product": "antigravity", "adapter": "antigravity-transcript", "adapter_version": "1.0.0",
+            "source": {"product": "antigravity", "adapter": "antigravity-transcript", "adapter_version": A.ADAPTER_VERSION,
                        "mechanism": "pull", "instance_id": agy_registration()["providerAccountId"]},
             "kind": "model_call", "phase": "completed", "correlation": {"session_id": CONV, "task_ids": [TASK]},
             "occurred_at": "2026-11-20T09:00:00.123Z",

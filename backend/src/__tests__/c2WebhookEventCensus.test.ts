@@ -433,6 +433,58 @@ describe('the C2 migration holds the next free forward slot', () => {
         // Card a4ee4a62 (amendment E1006, Part 2) - reserved slot 206: the reports.visibility default and the
         // trigger production carries; no row is rewritten.
         '206_private_report_defaults.sql',
+        // F9 Tool Registry Slice 1 (E1053, ratified v1.5) - reserved slot 207: connector_tool_settings,
+        // skill_tool_links, tool_registry_settings, tool.* change targets, tool grants, and 'service' feed object type.
+        '207_tool_registry.sql',
+        '208_bulk_change_requests.sql',
+        // Decision Wake v1.1 (E1058, E1085) - reserved slot 209 (207 and 208 held in RESERVED).
+        '209_decision_wake.sql',
+        '210_telemetry_rollups.sql',
+        '211_connector_decision_wake_unflag_retire.sql',
+        // Tools Page & Area-Audience Amendment v1.6 (E1127-E1134) - reserved slot 212: tool_area_audiences, connector_tool_shares, owner column.
+        '212_tools_page_v1_6.sql',
+        // E1137 (UI/knowledge RC) - reserved slot 213: board search ordering + pg_trgm + evidence-audience indexes.
+        '213_knowledge_board_search_indexes.sql',
+        // Card f069a303 (Task Role Model v1.4, E1113) - reserved slot 214 (207-213 held in RESERVED).
+        '214_task_role_model.sql',
+        '215_f8_messaging_gateway_completion.sql',
+        '216_rc_approvals_target_type_union.sql',
+        '217_telemetry_model_session_rollups.sql',
+        '218_connector_pairing.sql',
+        '219_connector_selectability.sql',
+        '220_content_consent_records.sql',
+        '221_access_map_authority_epoch.sql',
+        '222_connector_client_state.sql',
+        // ATT-B3 (9b30eb36) - reserved slot 223 (218-222 held for parallel lanes in RESERVED).
+        '223_knowledge_document_attachments.sql',
+        // Card bfdb4229 (E1202 S1) - reserved slot 224 (218-223 held in RESERVED): additive session-days tables only.
+        '224_telemetry_stats_series.sql',
+        '225_task_list_read_indexes.sql',
+        '226_execution_choices_and_automation_mark.sql',
+        '227_role_profile_unit_inputs.sql',
+        // Execution Options v3.8 Slice X5 - reserved slot 228 (226-227 held for X3/X4 in RESERVED).
+        '228_execution_setting_change_requests.sql',
+        // Execution Options v3.8 Slice RB3 - reserved slot 229.
+        '229_role_profile_warrants.sql',
+        // Connector option lifecycle OL-3 (card e8abb985) - reserved slot 230.
+        '230_action_seen_adjust_kind.sql',
+        '231_work_metric_rollups.sql',
+        // F7-QUOTA S2 (card 5908f92c) - reserved slot 232 (230-231 held in RESERVED).
+        '232_principal_quota_overrides.sql',
+        // My requests S5 (cards aa3f2a58, 86bdd138; E1425) - reserved slot 233: step_up_tokens.manifest_hash only; no grants row.
+        '233_step_up_token_manifest_hash.sql',
+        // Runner identity S1 (card 7ad3f3f0) - reserved slot 234 (233 held in RESERVED): invoker provenance, disclosure, connector.invoker_disclosure.
+        '234_invoker_provenance_and_disclosure.sql',
+        // Connector option lifecycle OL-4 (card e8abb985; D-69, Amendment 1 A1) - reserved slot 235: the closed idempotency
+        // operation set gains connector.drift.remap (CHECKs restated from 203); no grants row.
+        '235_connector_drift_remap_retry.sql',
+      '236_connector_device_names.sql',
+      '237_bulk_archive_batch_id.sql',
+        '238_skill_attached_files.sql',
+        '239_appearance_v2_enterprise.sql',
+        '240_appearance_orb_branding.sql',
+        '241_drop_dead_notification_tables.sql',
+        '242_task_batch_idempotency.sql',
       ]);
     // A forward migration is executed, never stamped: an entry in either
     // manifest would silently skip the whole C2 schema on a fresh install.

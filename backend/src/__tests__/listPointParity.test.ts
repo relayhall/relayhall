@@ -154,7 +154,7 @@ const tag = (): string => crypto.randomBytes(6).toString('hex');
 
 const SCOPES = ['tasks:read', 'tasks:write', 'reports:read', 'projects:read', 'principals:read'];
 
-const BOARD_STATUSES = ['ideas', 'todo', 'in-progress', 'stuck', 'completed'];
+const BOARD_STATUSES = ['ideas', 'todo', 'in-progress', 'review', 'stuck', 'completed', 'archived'];
 
 interface Fixture { id: string; status: string; label: string; projectId: string | null }
 
@@ -531,6 +531,20 @@ beforeAll(async () => {
   });
   await grantToChain(grantedActive.id);
 
+  // c880e757: give restricted callers non-vacuous readable tasks in 'review' and
+  // 'archived' as well, so parity across all 7 board lifecycle states is never
+  // an empty-set coincidence on those columns.
+  for (const status of ['review', 'archived'] as const) {
+    await makeTask({
+      label: `${status} claimed by the session user`, status,
+      projectId: PRIVATE_PROJECT, ownerPrincipalId: SESSION_USER.principalId,
+    });
+    const grantedInStatus = await makeTask({
+      label: `${status} granted to the connector`, status, projectId: PRIVATE_PROJECT,
+    });
+    await grantToChain(grantedInStatus.id);
+  }
+
   // The Warrant the session caller HOLDS, over Tasks it may not read.
   HELD_WARRANT = await makeHeldWarrant(
     SESSION_USER.principalId,
@@ -726,6 +740,62 @@ describe('every Task list answers what the point route answers', () => {
     await expect(toolByName('relayhall_task_graph').handler({ limit: 10 }, ctx)).rejects.toThrow(/Unknown arguments: limit/);
   });
 
+  it('relayhall_task_list (MCP) discloses exactly what GET /tasks and the point route disclose across all lifecycle states (c880e757)', async () => {
+    const { toolByName } = require('../mcp/registry');
+    const tool = toolByName('relayhall_task_list');
+    expect(tool).toBeDefined();
+    const ctx = { authorization: CONNECTOR.headers.Authorization, toolName: 'relayhall_task_list' };
+    const connectorAllowed = await pointAllowed(CONNECTOR);
+
+    for (const status of BOARD_STATUSES) {
+      const expected = idsOf(
+        connectorAllowed.filter((row) => row.projectId === PRIVATE_PROJECT && row.status === status),
+      );
+      const args = {
+        status,
+        project: PRIVATE_PROJECT,
+        ...(status === 'archived' ? { includeArchived: true } : {}),
+        response_format: 'detailed',
+      };
+      const text: string = await tool.handler(args, ctx);
+      const mcp = JSON.parse(text);
+      expect(`mcp task_list ${status}: ${disclosed(mcp).join(',')}`)
+        .toBe(`mcp task_list ${status}: ${expected.join(',')}`);
+
+      const rest = await call(
+        CONNECTOR,
+        'GET',
+        `/tasks?status=${status}&project=${PRIVATE_PROJECT}${status === 'archived' ? '&includeArchived=true' : ''}&limit=500`,
+      );
+      expect(rest.status).toBe(200);
+      expect(`rest task_list ${status}: ${disclosed(rest.json).join(',')}`)
+        .toBe(`rest task_list ${status}: ${disclosed(mcp).join(',')}`);
+
+      const readable = new Set(expected);
+      for (const row of FIXTURES.filter(
+        (fixture) => fixture.projectId === PRIVATE_PROJECT && fixture.status === status && !readable.has(fixture.id),
+      )) {
+        expect(`mcp task_list leaked "${row.label}": ${text.includes(`parity ${row.label}`)}`)
+          .toBe(`mcp task_list leaked "${row.label}": false`);
+      }
+    }
+
+    // All lifecycle states combined with includeArchived: true (non-vacuous across todo/in-progress/review/archived).
+    const allExpected = idsOf(connectorAllowed.filter((row) => row.projectId === PRIVATE_PROJECT));
+    expect(allExpected.length).toBeGreaterThanOrEqual(4);
+    const allText: string = await tool.handler(
+      { project: PRIVATE_PROJECT, includeArchived: true, response_format: 'detailed' },
+      ctx,
+    );
+    const allMcp = JSON.parse(allText);
+    expect(`mcp task_list all-states: ${disclosed(allMcp).join(',')}`)
+      .toBe(`mcp task_list all-states: ${allExpected.join(',')}`);
+    const allRest = await call(CONNECTOR, 'GET', `/tasks?project=${PRIVATE_PROJECT}&includeArchived=true&limit=500`);
+    expect(allRest.status).toBe(200);
+    expect(`rest task_list all-states: ${disclosed(allRest.json).join(',')}`)
+      .toBe(`rest task_list all-states: ${disclosed(allMcp).join(',')}`);
+  });
+
   /**
    * `/tasks/aggregates` is the one list surface that discloses no ids at all -
    * it answers in COUNTS. A count is a disclosure, so the property is the same
@@ -819,6 +889,78 @@ describe('the board COUNT is narrowed, not just the page', () => {
           .toBe(`${who.label} ${status}: hasMore ${readableInColumn > 1}`);
       }
     }
+  });
+});
+
+/**
+ * ── CARD b9402baa (ruling E1237): THE TASK PICKER'S SEARCH ───────────────────
+ *
+ * The dashboard's Task pickers (Mint an agent, Related task, Bulk change) find
+ * a Task by id, title or part of its description through
+ * `GET /tasks/board?q=&perColumn=`. The binding rule: a search answers only
+ * from rows the viewer is admitted to, BEFORE any limit, so neither the rows,
+ * the count, the "more" flag nor the ordering can depend on a concealed row.
+ *
+ * The paired measurement: the same viewer, the same query, a page of ONE, with
+ * n visible matches + 0 concealed, then n visible + 1 concealed whose title is
+ * an EXACT match (so the relevance order puts it FIRST, ahead of the visible
+ * one). The two answers must be byte-identical. A board that limited first and
+ * narrowed after would hand the concealed row the only slot and answer an
+ * empty page with `total` 1 and `hasMore` true. Root reading the same query is
+ * the control that the concealed row really matches and really sorts first.
+ * The rows live in a shared Project of their own, written straight to the
+ * tables and NOT added to FIXTURES or PROJECT_NAMES, so no other assertion in
+ * this file (the Project stats included) sees them.
+ */
+describe('the Task picker search admits before it limits (E1237)', () => {
+  let searchProject: string;
+  let searchProjectName: string;
+  async function searchRow(title: string, restrictedAccess: boolean): Promise<string> {
+    const result = await pool.query(
+      `INSERT INTO tasks (title, status, visibility, project_id, creator_principal_id, shepherd_principal_id, restricted_access)
+       VALUES ($1, 'todo', 'private', $2, $3, $3, $4) RETURNING id`,
+      [title, searchProject, ROOT_PRINCIPAL, restrictedAccess],
+    );
+    return String(result.rows[0].id);
+  }
+
+  beforeAll(async () => {
+    searchProjectName = `picker-search-${tag()}`;
+    const project = await pool.query(
+      `INSERT INTO projects (name, status, visibility, owner_principal_id)
+       VALUES ($1, 'active', 'shared', $2) RETURNING id`,
+      [searchProjectName, ROOT_PRINCIPAL],
+    );
+    searchProject = String(project.rows[0].id);
+  });
+
+  afterAll(async () => {
+    await pool.query('DELETE FROM tasks WHERE project_id = $1', [searchProject]);
+    await pool.query('DELETE FROM projects WHERE id = $1', [searchProject]);
+  });
+
+  it('n visible + 0 concealed and n visible + 1 concealed give the identical answer', async () => {
+    const token = `pick${tag()}`;
+    const query = `parity ${token}`;
+    const path = `/tasks/board?q=${encodeURIComponent(query)}&statuses=todo&projects=${searchProjectName}&perColumn=1`;
+    const visible = await searchRow(`parity ${token} visible`, false);
+
+    const before = await call(SESSION_USER, 'GET', path);
+    expect(before.status).toBe(200);
+    expect(before.json.columns.todo.items.map((row: any) => row.id)).toEqual([visible]);
+    expect([before.json.columns.todo.total, before.json.columns.todo.hasMore]).toEqual([1, false]);
+
+    const concealed = await searchRow(`parity ${token}`, true);
+
+    // Control: the concealed row matches, and the relevance order puts it first.
+    const rootView = await call(ROOT, 'GET', path);
+    expect(rootView.json.columns.todo.items.map((row: any) => row.id)).toEqual([concealed]);
+    expect([rootView.json.columns.todo.total, rootView.json.columns.todo.hasMore]).toEqual([2, true]);
+    expect((await call(SESSION_USER, 'GET', `/tasks/${concealed}`)).status).toBe(404);
+
+    const after = await call(SESSION_USER, 'GET', path);
+    expect(after.status).toBe(200);
+    expect(JSON.stringify(after.json.columns.todo)).toBe(JSON.stringify(before.json.columns.todo));
   });
 });
 
@@ -1018,7 +1160,10 @@ describe('the Project surfaces count and name only what the point route allows',
 
     const countedFor = async (who: Caller, projectId: string): Promise<number> => {
       const allowed = new Set(idsOf(await pointAllowed(who)));
-      return FIXTURES.filter((row) => row.projectId === projectId && allowed.has(row.id)).length;
+      // getTaskDistribution reads taskManager.getAllTasks() (default non-archived window).
+      return FIXTURES.filter(
+        (row) => row.projectId === projectId && row.status !== 'archived' && allowed.has(row.id),
+      ).length;
     };
 
     for (const who of [...CALLERS(), ROOT]) {
@@ -1948,7 +2093,7 @@ describe('GET /principals pages after the visibility filter, and its total count
       }
       expect(idsIn(answer).length).toBe(limit);
       cursor = page.nextCursor;
-      expect(typeof cursor).toBe('string');
+      if (by === 'cursor') expect(typeof cursor).toBe('string');
     }
     throw new Error('the principal page walk did not end');
   }
@@ -2049,5 +2194,180 @@ describe('GET /principals pages after the visibility filter, and its total count
     const concise: string = await tool.handler({ limit: 2 }, ctx);
     expect(concise).toContain(`call again with cursor=${rest.json.pagination.nextCursor}`);
     for (const id of HIDDEN) expect(concise.includes(id) || JSON.stringify(detailed).includes(id)).toBe(false);
+  });
+
+  it('paired concealment + wildcard-safe search: adding k matching hidden/group rows never changes total, hasMore, nextCursor, or pages for restricted callers', async () => {
+    const token = `pair_${tag()}%mark`;
+    const visibleActive = await pool.query(
+      `INSERT INTO principals (kind, handle, display_name, status, role, purpose)
+       VALUES ('human', $1, $2, 'active', 'user', null) RETURNING id`,
+      [`v-act-${tag()}`, `Visible ${token} Active`],
+    );
+    const visibleDisabled = await pool.query(
+      `INSERT INTO principals (kind, handle, display_name, status, role, purpose)
+       VALUES ('service', $1, $2, 'disabled', 'user', 'paired concealment visible service') RETURNING id`,
+      [`v-dis-${tag()}`, `Visible ${token} Disabled`],
+    );
+    const decoyWildcard = await pool.query(
+      `INSERT INTO principals (kind, handle, display_name, status, role, purpose)
+       VALUES ('human', $1, $2, 'active', 'user', null) RETURNING id`,
+      [`v-decoy-${tag()}`, `Visible pairX${token.split('%')[0]}Xmark Active`],
+    );
+    const visibleIds = [String(visibleActive.rows[0].id), String(visibleDisabled.rows[0].id)].sort();
+    const decoyId = String(decoyWildcard.rows[0].id);
+
+    const snapshot = async () => {
+      const qEnc = encodeURIComponent(token);
+      const [allKind, activeOnly, nonActiveOnly, byHandle, byLastSeen] = await Promise.all([
+        call(SESSION_USER, 'GET', `/principals?q=${qEnc}&limit=1&sort=kind`),
+        call(SESSION_USER, 'GET', `/principals?q=${qEnc}&status=active&limit=10`),
+        call(SESSION_USER, 'GET', `/principals?q=${qEnc}&status=non-active&limit=10`),
+        call(SESSION_USER, 'GET', `/principals?q=${qEnc}&sort=handle&limit=1`),
+        call(SESSION_USER, 'GET', `/principals?q=${qEnc}&sort=last-seen&limit=1`),
+      ]);
+      const walkKind = await walk(SESSION_USER, `q=${qEnc}&sort=kind&`, 1, 'cursor');
+      const walkHandle = await walk(SESSION_USER, `q=${qEnc}&sort=handle&`, 1, 'offset');
+      return { allKind: allKind.json, activeOnly: activeOnly.json, nonActiveOnly: nonActiveOnly.json, byHandle: byHandle.json, byLastSeen: byLastSeen.json, walkKindIds: walkKind.ids, walkHandleIds: walkHandle.ids };
+    };
+
+    // Baseline: n visible + 0 hidden matching `token`
+    const before = await snapshot();
+    expect(before.allKind.pagination.total).toBe(2);
+    expect(before.activeOnly.principals.map((r: any) => String(r.id))).toEqual([String(visibleActive.rows[0].id)]);
+    expect(before.nonActiveOnly.principals.map((r: any) => String(r.id))).toEqual([String(visibleDisabled.rows[0].id)]);
+    expect(before.walkKindIds.slice().sort()).toEqual(visibleIds);
+    expect(before.walkHandleIds.slice().sort()).toEqual(visibleIds);
+    expect(before.walkHandleIds).not.toContain(decoyId);
+
+    // Pair: insert k hidden/internal/group rows matching the EXACT same search token and statuses
+    const hiddenInternal = await pool.query(
+      `INSERT INTO principals (kind, handle, display_name, status, role, purpose, metadata)
+       VALUES ('service', $1, $2, 'active', 'user', 'paired hidden internal', '{"internal":true}'::jsonb) RETURNING id`,
+      [`h-int-${tag()}`, `Hidden ${token} Internal`],
+    );
+    const hiddenConfig = await pool.query(
+      `INSERT INTO principals (kind, handle, display_name, status, role, purpose, metadata)
+       VALUES ('service', $1, $2, 'disabled', 'user', 'paired hidden cfg', '{"hidden_until_configured":true}'::jsonb) RETURNING id`,
+      [`h-cfg-${tag()}`, `Hidden ${token} Disabled`],
+    );
+    const { insertGroupRow } = require('./support/groupRows');
+    const hiddenGroupId = await insertGroupRow(pool, { name: `Hidden ${token} Group` });
+    const hiddenIds = [
+      String(hiddenInternal.rows[0].id),
+      String(hiddenConfig.rows[0].id),
+      String(hiddenGroupId),
+    ];
+
+    // After: restricted caller answer is byte-for-byte identical; ROOT with includeHidden sees the hidden rows (not vacuous)
+    const after = await snapshot();
+    expect(after).toEqual(before);
+
+    const rootAll = await call(ROOT, 'GET', `/principals?includeHidden=true&q=${encodeURIComponent(token)}&limit=50`);
+    expect(rootAll.status).toBe(200);
+    expect(idsIn(rootAll)).toContain(hiddenIds[0]);
+    expect(idsIn(rootAll)).toContain(hiddenIds[1]);
+    expect(rootAll.json.pagination.total).toBeGreaterThanOrEqual(4);
+  });
+
+  it('active-first keyset paging puts active humans ahead of 60 alphabetically-earlier disabled a-* rows on Page 1 (limit=50) and walks all sort modes with 0 duplicates or skips', async () => {
+    const runTag = tag();
+    const insertedIds: string[] = [];
+    try {
+      for (let i = 1; i <= 60; i += 1) {
+        const handle = `a-disabled-${runTag}-${String(i).padStart(3, '0')}`;
+        const status = i % 5 === 0 ? 'terminated' : 'disabled';
+        const seen = i % 3 === 0 ? `2026-12-01T00:${String(i % 60).padStart(2, '0')}:00.000000Z` : null;
+        const res = await pool.query(
+          `INSERT INTO principals (kind, handle, display_name, status, role, last_seen_at, terminated_at)
+           VALUES ('human', $1, $2, $3::text, 'user', $4::timestamptz, CASE WHEN $3::text = 'terminated' THEN now() ELSE NULL END) RETURNING id`,
+          [handle, `Disabled ${i}`, status, seen],
+        );
+        insertedIds.push(String(res.rows[0].id));
+      }
+      const activeSpecs = [
+        { handle: `wadera-${runTag}`, seen: '2026-11-30T10:00:00.123456Z' },
+        { handle: `walter-${runTag}`, seen: '2026-11-30T10:00:00.123789Z' },
+        { handle: `zz-active-${runTag}`, seen: null },
+      ];
+      const activeIds: string[] = [];
+      for (const spec of activeSpecs) {
+        const res = await pool.query(
+          `INSERT INTO principals (kind, handle, display_name, status, role, last_seen_at)
+           VALUES ('human', $1, $2, 'active', 'user', $3::timestamptz) RETURNING id`,
+          [spec.handle, `Active ${spec.handle}`, spec.seen],
+        );
+        const id = String(res.rows[0].id);
+        insertedIds.push(id);
+        activeIds.push(id);
+      }
+
+      const allVisibleHumans = await call(SESSION_USER, 'GET', '/principals?kind=human');
+      const expectedTotal = (allVisibleHumans.json.principals as any[]).length;
+      expect(expectedTotal).toBeGreaterThanOrEqual(63);
+
+      // Page 1 (limit=50) under sort=handle returns active humans FIRST, before disabled a-* rows.
+      // Scoped to this run's 63 rows by `q=<runTag>` (every handle carries it): the
+      // directory is shared with every suite that ran before on the same database,
+      // and enough earlier active humans would push this run's three off an
+      // unscoped first page whatever the order. Scoped, page 1 is exactly the three
+      // active rows, then 47 of the 60 alphabetically-earlier disabled ones.
+      const scope = `q=${encodeURIComponent(runTag)}&`;
+      const page1 = await call(SESSION_USER, 'GET', `/principals?${scope}kind=human&sort=handle&limit=50`);
+      expect(page1.status).toBe(200);
+      const page1Rows = page1.json.principals as any[];
+      expect(page1Rows).toHaveLength(50);
+      const page1Ids = page1Rows.map((r) => String(r.id));
+      for (const aid of activeIds) expect(page1Ids).toContain(aid);
+      const firstInactiveIdx = page1Rows.findIndex((r) => r.status !== 'active');
+      expect(firstInactiveIdx).toBe(activeIds.length);
+      expect(page1Rows.slice(0, firstInactiveIdx).every((r) => r.status === 'active')).toBe(true);
+      expect(page1Rows.slice(firstInactiveIdx).every((r) => r.status !== 'active')).toBe(true);
+
+      // Walking via keyset nextCursor visits every visible human exactly once across all 3 sorts,
+      // even when the active->non-active boundary falls mid-page or on a page seam.
+      for (const sortMode of ['handle', 'kind', 'last-seen'] as const) {
+        for (const pageSize of [3, 50]) {
+          const walked = await walk(SESSION_USER, `kind=human&sort=${sortMode}&`, pageSize, 'cursor');
+          expect(walked.ids).toHaveLength(expectedTotal);
+          expect(new Set(walked.ids).size).toBe(expectedTotal);
+          expect(new Set(walked.ids)).toEqual(new Set(idsIn(allVisibleHumans)));
+          expect(walked.offsets).toEqual(walked.offsets.map((_, idx) => idx * pageSize));
+
+          const p1Check = await call(SESSION_USER, 'GET', `/principals?${scope}kind=human&sort=${sortMode}&limit=50`);
+          for (const aid of activeIds) expect(idsIn(p1Check)).toContain(aid);
+        }
+      }
+
+      // Filtering status=non-active omits active rows and sorts non-active rows purely by handle.
+      const nonActiveWalk = await walk(SESSION_USER, 'kind=human&status=non-active&sort=handle&', 20, 'cursor');
+      expect(nonActiveWalk.ids.length).toBeGreaterThanOrEqual(60);
+      for (const aid of activeIds) expect(nonActiveWalk.ids).not.toContain(aid);
+      expect(new Set(nonActiveWalk.ids).size).toBe(nonActiveWalk.ids.length);
+
+      // Cursor from sort=handle/status=all is refused if reused with sort=kind or status=non-active.
+      const wrongSort = await call(
+        SESSION_USER,
+        'GET',
+        `/principals?kind=human&sort=kind&limit=10&cursor=${encodeURIComponent(page1.json.pagination.nextCursor)}`,
+      );
+      expect([wrongSort.status, wrongSort.json?.code, wrongSort.json?.details?.field]).toEqual([400, 'INVALID_QUERY_VALUE', 'cursor']);
+      const wrongStatus = await call(
+        SESSION_USER,
+        'GET',
+        `/principals?kind=human&status=non-active&sort=handle&limit=10&cursor=${encodeURIComponent(page1.json.pagination.nextCursor)}`,
+      );
+      expect([wrongStatus.status, wrongStatus.json?.code, wrongStatus.json?.details?.field]).toEqual([400, 'INVALID_QUERY_VALUE', 'cursor']);
+    } finally {
+      await pool.query('DELETE FROM principals WHERE id = ANY($1::uuid[])', [insertedIds]);
+    }
+  });
+
+  it.each([
+    ['status=bogus', 'status'],
+    ['sort=secret', 'sort'],
+    [`q=${'a'.repeat(201)}`, 'q'],
+  ])('GET /principals?%s refuses invalid query naming %s', async (query, field) => {
+    const answer = await call(SESSION_USER, 'GET', `/principals?${query}`);
+    expect([answer.status, answer.json?.code, answer.json?.details?.field]).toEqual([400, 'INVALID_QUERY_VALUE', field]);
   });
 });

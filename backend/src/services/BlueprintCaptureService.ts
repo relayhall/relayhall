@@ -3,7 +3,17 @@ import { pool } from '../db/connection';
 import { authorizationRepository } from './AuthorizationRepository';
 import { BlueprintRegistryService, requireBlueprintScope, type BlueprintReader } from './BlueprintRegistryService';
 import { taskManagerDB } from './TaskManagerDB';
-import { BLUEPRINT_SCHEMA, BlueprintError, blueprintDigest, currentBlueprintLimits, type BlueprintDocument } from '../utils/blueprintDocument';
+import {
+  BLUEPRINT_FORBIDDEN_LITERAL_SHAPES,
+  BLUEPRINT_SCHEMA,
+  BLUEPRINT_SCHEMA_V1_1,
+  BLUEPRINT_SCHEMA_V1_2,
+  BlueprintError,
+  blueprintDigest,
+  currentBlueprintLimits,
+  type BlueprintDocument,
+} from '../utils/blueprintDocument';
+import type { ServiceDescriptor, UnitRole } from '../utils/serviceDescriptor';
 import { blueprintReferenceRegistry } from './BlueprintReferenceRegistry';
 
 const unavailable = (): never => { throw new BlueprintError(404, 'BLUEPRINT_CAPTURE_NOT_FOUND', 'The Phase and its complete readable work are unavailable'); };
@@ -15,12 +25,24 @@ export class BlueprintCaptureService {
   constructor(private readonly registry: BlueprintRegistryService) {}
   async capture(caller: BlueprintReader, input: { phaseId: string; projectId?: string; name?: string; key?: string }) {
     requireBlueprintScope(caller, 'blueprints:write');
-    if (!input || !UUID.test(input.phaseId || '') || input.projectId !== undefined && !UUID.test(input.projectId)
+    if (!caller.actor.principalId) {
+      throw new BlueprintError(403, 'PRINCIPAL_REQUIRED', 'A resolved Principal is required');
+    }
+    if (!input || typeof input.phaseId !== 'string' || !UUID.test(input.phaseId)
+      || input.projectId !== undefined && (typeof input.projectId !== 'string' || !UUID.test(input.projectId))
       || input.name !== undefined && typeof input.name !== 'string' || input.key !== undefined && typeof input.key !== 'string') {
       throw new BlueprintError(422, 'BLUEPRINT_CAPTURE_INPUT_INVALID', 'Select a Phase and provide a text name/key');
     }
     const client = await pool.connect();
     let document: BlueprintDocument;
+    const omittedUnitInputs: Array<{
+      taskKey: string;
+      role: UnitRole;
+      unitRef: string;
+      key: string;
+      type: string;
+      label?: string;
+    }> = [];
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
       const scope = authorizationRepository.listScope(caller.actor, 'phase', 'read');
@@ -48,12 +70,76 @@ export class BlueprintCaptureService {
         phases: [{ key: 'phase-1', name: phase.name, ...(phase.goal ? { goal: phase.goal } : {}), position: 0, status: 'todo' }],
         tasks: [], humanGates: [], dependencies: [], reports: [],
       };
+      const descriptorCache = new Map<string, ServiceDescriptor>();
+      let needsV1_1 = false;
+      let needsV1_2 = false;
+      let unitInputParamSeq = 0;
+      const CREDENTIAL_WORD = /(?:password|secret|token|api[ _-]?key|private[ _-]?key|credential|passphrase)/i;
+      const captureUnitInputs = (
+        descriptor: ServiceDescriptor | undefined,
+        unitRef: string | undefined,
+        role: UnitRole,
+        taskKey: string,
+      ): Record<string, string> | undefined => {
+        if (!descriptor || !unitRef) return undefined;
+        const unit = (descriptor.units ?? []).find((u) => u.unitRef === unitRef);
+        if (!unit || !unit.inputs || unit.inputs.length === 0) return undefined;
+        const capturedInputs: Record<string, string> = {};
+        const usedKeys = new Set<string>(document.parameters.map((p) => String(p.key)));
+        for (const decl of unit.inputs) {
+          if (decl.type !== 'string') {
+            omittedUnitInputs.push({
+              taskKey,
+              role,
+              unitRef,
+              key: decl.key,
+              type: decl.type,
+              ...(decl.label ? { label: decl.label } : {}),
+            });
+            continue;
+          }
+          if (document.parameters.length >= currentBlueprintLimits().parameters) continue;
+          unitInputParamSeq += 1;
+          const rawCandidate = `${taskKey}_${role}_${decl.key}`.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+          let paramKey = /^[a-z][a-z0-9_]{0,63}$/.test(rawCandidate) && !CREDENTIAL_WORD.test(rawCandidate)
+            ? rawCandidate
+            : `unit_input_${unitInputParamSeq}`;
+          while (usedKeys.has(paramKey)) {
+            unitInputParamSeq += 1;
+            paramKey = `unit_input_${unitInputParamSeq}`;
+          }
+          usedKeys.add(paramKey);
+          const isPortableLabel = (value: unknown): value is string =>
+            typeof value === 'string'
+            && value.length > 0
+            && value.length <= 1000
+            && !CREDENTIAL_WORD.test(value)
+            && !/\{\{|\}\}/.test(value)
+            && !Object.values(BLUEPRINT_FORBIDDEN_LITERAL_SHAPES).some((pattern) => pattern.test(value));
+          const safeLabel = isPortableLabel(decl.label)
+            ? decl.label
+            : `Unit input ${unitInputParamSeq}`;
+          const safePrompt = isPortableLabel(decl.help)
+            ? decl.help
+            : `Value for ${safeLabel}`;
+          document.parameters.push({
+            key: paramKey,
+            label: safeLabel,
+            promptText: safePrompt,
+            type: 'string',
+            required: true,
+          });
+          capturedInputs[decl.key] = `{{${paramKey}}}`;
+        }
+        return Object.keys(capturedInputs).length > 0 ? capturedInputs : undefined;
+      };
       const addReference = async (kind: string, id: string, taskKey: string, service?: string, descriptorVersion?: number) => {
         const reference = await blueprintReferenceRegistry.capture(kind, id, caller, client, service);
         if (kind==='service' && descriptorVersion !== undefined) {
           const pinned=(await client.query('SELECT version,descriptor FROM service_descriptor_versions WHERE service_id=$1 AND version=$2 AND retired_at IS NULL',[id,descriptorVersion])).rows[0];
           if (!pinned) throw new BlueprintError(422,'BLUEPRINT_CAPTURE_REFERENCE_UNAVAILABLE','The Task Connector descriptor pin is unavailable','executionProfile');
           reference.minVersion=pinned.version;reference.descriptor=pinned.descriptor;
+          descriptorCache.set(`${id}:${pinned.version}`, pinned.descriptor as ServiceDescriptor);
         }
         const prior = document.references.find(row => row.kind === reference.kind && row.name === reference.name && row.service === reference.service);
         if (prior && (prior.minVersion!==reference.minVersion || blueprintDigest(prior.descriptor ?? null)!==blueprintDigest(reference.descriptor ?? null))) {
@@ -85,14 +171,63 @@ export class BlueprintCaptureService {
         }
         if (task.executionProfile) {
           const service = await addReference('service', task.executionProfile.serviceId, key, undefined, task.executionProfile.descriptorVersion);
-          captured.defaults.executionProfile = { service, options: task.executionProfile.options,
-            ...(task.executionProfile.parameters ? {parameters:task.executionProfile.parameters} : {}) };
+          const rawEpUnitRef = (task.executionProfile as { unitRef?: unknown }).unitRef;
+          const epUnitRef = typeof rawEpUnitRef === 'string' && rawEpUnitRef
+            ? rawEpUnitRef
+            : undefined;
+          const pinnedDesc = descriptorCache.get(`${task.executionProfile.serviceId}:${task.executionProfile.descriptorVersion}`);
+          const unitInputs = captureUnitInputs(pinnedDesc, epUnitRef, 'implementer', key);
+          if (epUnitRef || unitInputs) needsV1_2 = true;
+          captured.defaults.executionProfile = {
+            service,
+            ...(epUnitRef ? { unitRef: epUnitRef } : {}),
+            ...(unitInputs ? { unitInputs } : {}),
+            options: task.executionProfile.options,
+            ...(task.executionProfile.parameters ? { parameters: task.executionProfile.parameters } : {}),
+          };
+        }
+        if (task.roleProfiles) {
+          for (const rpRole of ['shepherd', 'verifier'] as const) {
+            const rp = task.roleProfiles[rpRole];
+            if (!rp || (!rp.serviceId && !rp.unitRef)) continue;
+            needsV1_1 = true;
+            const rpServiceName = rp.serviceId
+              ? await addReference('service', rp.serviceId, key, undefined, rp.descriptorVersion ?? undefined)
+              : undefined;
+            const rpDesc = rp.serviceId && rp.descriptorVersion != null
+              ? descriptorCache.get(`${rp.serviceId}:${rp.descriptorVersion}`)
+              : undefined;
+            const rpUnitRef = typeof rp.unitRef === 'string' && rp.unitRef ? rp.unitRef : undefined;
+            const rpUnitInputs = captureUnitInputs(rpDesc, rpUnitRef, rpRole, key);
+            if (rpUnitRef || rpUnitInputs) needsV1_2 = true;
+            const rpEntry: Record<string, any> = {
+              ...(rpServiceName ? { service: rpServiceName } : {}),
+              ...(rpUnitRef ? { unitRef: rpUnitRef } : {}),
+              ...(rpUnitInputs ? { unitInputs: rpUnitInputs } : {}),
+              ...(rp.model ? { model: rp.model } : {}),
+              ...(rp.effort ? { effort: rp.effort } : {}),
+              ...(rpServiceName && ((rp.options && Object.keys(rp.options).length > 0) || rpUnitRef || rpUnitInputs)
+                ? {
+                    executionProfile: {
+                      service: rpServiceName,
+                      ...(rpUnitRef ? { unitRef: rpUnitRef } : {}),
+                      ...(rpUnitInputs ? { unitInputs: rpUnitInputs } : {}),
+                      options: rp.options ?? {},
+                      ...(rp.parameters ? { parameters: rp.parameters } : {}),
+                    },
+                  }
+                : {}),
+            };
+            if (Object.keys(rpEntry).length > 0) {
+              captured.roleProfiles = { ...(captured.roleProfiles ?? {}), [rpRole]: rpEntry };
+            }
+          }
         }
         if (task.legacyExecutionProfile) throw new BlueprintError(422, 'BLUEPRINT_CAPTURE_UNSUPPORTED', 'Replace the legacy execution profile before capture', 'executionProfile');
         for (const dependency of task.dependsOn || []) if (keys.has(dependency)) document.dependencies.push({ task: key, dependsOn: keys.get(dependency)! });
         const references = (await client.query('SELECT kind,target_id,target_uri,label,metadata FROM task_references WHERE task_id=$1 ORDER BY id', [id])).rows;
         for (const reference of references) {
-          if (reference.kind === 'session') continue; // Session state is deliberately never portable.
+          if (reference.kind === 'session' || reference.kind === 'knowledge-document') continue; // Session state and knowledge documents are deliberately never portable.
           if (reference.kind === 'task' && keys.has(reference.target_id)) continue;
           const kind = reference.metadata?.capabilityKind || reference.kind;
           captured.references.push(await addReference(kind, kind==='tool' ? reference.metadata?.toolName || reference.label : reference.target_id || reference.target_uri, key, reference.metadata?.service || (kind==='tool' ? reference.target_id : undefined)));
@@ -110,9 +245,12 @@ export class BlueprintCaptureService {
       for (const reference of document.references) if (reference.descriptor) {
         reference.descriptorSha256 = blueprintDigest(reference.descriptor); delete reference.descriptor;
       }
+      if (needsV1_2) document.schemaVersion = BLUEPRINT_SCHEMA_V1_2;
+      else if (needsV1_1) document.schemaVersion = BLUEPRINT_SCHEMA_V1_1;
       await client.query('COMMIT');
     } catch (error) { await client.query('ROLLBACK'); throw error; }
     finally { client.release(); }
-    return this.registry.save(caller, document!);
+    const saved = await this.registry.save(caller, document!);
+    return omittedUnitInputs.length > 0 ? { ...saved, omittedUnitInputs } : saved;
   }
 }

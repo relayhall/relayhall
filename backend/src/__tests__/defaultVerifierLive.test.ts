@@ -577,8 +577,10 @@ describe('(D) the Review warning never blocks', () => {
   });
 
   it('never-blocking: REST finish into Review answers 200 with the warning', async () => {
-    const created = await restCreate(OWNER, { title: `DV finish ${tag()}`, project: PLAIN.id, status: 'in-progress' });
+    const created = await restCreate(OWNER, { title: `DV finish ${tag()}`, project: PLAIN.id, status: 'todo', autoStart: true });
     const id = String(created.json.task.id);
+    expect((await call(OWNER, 'POST', `/tasks/${id}/claim`, {})).status).toBe(200);
+    expect((await call(OWNER, 'PATCH', `/tasks/${id}`, { status: 'in-progress' })).status).toBe(200);
     const finished = await call(OWNER, 'POST', `/tasks/${id}/finish`, { report: { title: 'DV report', content: 'Done.' } });
     expect(finished.status).toBe(200);
     expect(finished.json).toMatchObject({ success: true, status: 'review' });
@@ -588,8 +590,11 @@ describe('(D) the Review warning never blocks', () => {
 
   it('never-blocking: MCP task_finish prints the warning line', async () => {
     const created = await mcpCall(CREATOR_TOKEN, 'relayhall_task_create',
-      { idempotencyKey: key('mcp-finish'), title: `DV mcp finish ${tag()}`, project: PLAIN.id, status: 'in-progress' });
+      { idempotencyKey: key('mcp-finish'), title: `DV mcp finish ${tag()}`, project: PLAIN.id, status: 'todo' });
     const id = /full id: ([0-9a-f-]{36})/.exec(mcpText(created))![1];
+    expect(mcpFailed(await mcpCall(CREATOR_TOKEN, 'relayhall_task_arm', { task: id, idempotencyKey: key('mcp-arm') }))).toBe(false);
+    expect(mcpFailed(await mcpCall(CREATOR_TOKEN, 'relayhall_task_claim', { task: id }))).toBe(false);
+    expect(mcpFailed(await mcpCall(CREATOR_TOKEN, 'relayhall_task_move', { task: id, status: 'in-progress' }))).toBe(false);
     const finished = await mcpCall(CREATOR_TOKEN, 'relayhall_task_finish',
       { task: id, report: { title: 'DV report', content: 'Done.' } });
     expect(mcpFailed(finished)).toBe(false);
@@ -680,8 +685,8 @@ describe('(E) MCP task_create names a Verifier only when it is a default', () =>
     const created = await restCreate(OWNER, { title: `DV patch ${tag()}`, project: PLAIN.id });
     const patched = await call(OWNER, 'PATCH', `/tasks/${created.json.task.id}`, { verifierPrincipalId: PERSON_V });
     expect([patched.status, patched.json?.code]).toEqual([400, 'SERVER_WRITTEN_FIELD']);
-    const shepherd = await call(OWNER, 'POST', '/tasks', { title: 'x', project: PLAIN.id, shepherdPrincipalId: PERSON_V });
-    expect([shepherd.status, shepherd.json?.code]).toEqual([400, 'SERVER_WRITTEN_FIELD']);
+    const shepherdPatch = await call(OWNER, 'PATCH', `/tasks/${created.json.task.id}`, { shepherdPrincipalId: PERSON_V });
+    expect([shepherdPatch.status, shepherdPatch.json?.code]).toEqual([400, 'SERVER_WRITTEN_FIELD']);
     const source = await call(OWNER, 'POST', '/tasks', { title: 'x', project: PLAIN.id, verifierSource: 'explicit' });
     expect([source.status, source.json?.code]).toEqual([400, 'SERVER_WRITTEN_FIELD']);
   });

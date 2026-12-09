@@ -439,6 +439,8 @@ describe('(1) the person\'s own Connector and the Agent under it', () => {
     const kind = (name: string) => answer.json.items.filter((item: any) => item.kind === name).length;
     expect(answer.json.counts).toEqual({
       decision: kind('decision'), verify: kind('verify'), stuck: kind('stuck'), skill: kind('skill'),
+      // Card e8abb985 OL-3: the Action Center's fifth kind, counted like the others.
+      adjust: kind('adjust'),
       total: answer.json.items.length, unseen: answer.json.items.filter((item: any) => !item.seen).length,
     });
   });
@@ -691,6 +693,13 @@ describe('(4) one source, and the Action Center\'s caps', () => {
     for (const item of own.items) {
       if (item.kind === 'decision' && holds.has(String(item.object.id))) {
         held += 1;
+        expect(`${item.key} listed: ${byKey(queue.items, item.key) !== undefined}`).toBe(`${item.key} listed: false`);
+        continue;
+      }
+      // Card e8abb985 OL-3 (design v0.2 section 4.2, C2): an `adjust` item names a Connector, so the queue lists it
+      // only where its caller reads that Connector. P_CONN holds no services:read, so no adjust item reaches it. On a
+      // fresh database the person has none; on a full-tier job database an earlier step's drifted holders give one.
+      if (item.kind === 'adjust') {
         expect(`${item.key} listed: ${byKey(queue.items, item.key) !== undefined}`).toBe(`${item.key} listed: false`);
         continue;
       }

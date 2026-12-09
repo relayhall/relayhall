@@ -115,6 +115,21 @@ export const CHANGE_TARGET_TYPES = [
   'identity.platform_link_revoke',
   // migration 202 (CodeMap design v2 RM-1b, E961(b), CQ4 / Q2 A): an Agent's request to rebuild one repository's code map now.
   'knowledge.repository_rebuild',
+  // migration 207 (F9 Tool Registry v1.5, E1053)
+  'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set',
+  // migration 215 (F8 Messaging Gateway Completion v1.1, E1116): broker audience entitlement and venue watchdog override.
+  'gateway.broker_audience',
+  'gateway.watchdog_override',
+  // migration 219 (SD-C1 Shepherd delta §3(c), E1298): Connector selection approval & share request.
+  'task.connector_selection',
+  'service.selectability_share',
+  // migration 228 (Execution Options v3.8 Slice X5, §7, §18 rows 14-15, 20): Task role execution setting change requests.
+  'task.execution_settings',
+  // migration 232 (F7-QUOTA design v1.1 section 4, slice S2): a Connector's or an Agent's request for another limit.
+  'principal.quota',
+  // migration 234 (Runner Connector and invoker identity design v0.2, A-7 and D slice S1; card 7ad3f3f0): widening what a
+  // Connector is told about the person who invoked a run, decided by an administrator only.
+  'connector.invoker_disclosure',
 ] as const;
 export type ChangeTargetType = (typeof CHANGE_TARGET_TYPES)[number];
 
@@ -142,12 +157,6 @@ export const KNOWLEDGE_SOURCE_TARGET_TYPES: readonly ChangeTargetType[] = [
  */
 export const KNOWLEDGE_CONFIGURATION_TARGET = 'knowledge.source_configuration' as const;
 
-/**
- * The targets whose approval carries `fingerprintConfirmation` (section 4.4.2):
- * the decider confirms the certificate fingerprint read from the host. The
- * approve route reads the field for these targets only and refuses it as
- * UNKNOWN_FIELD on every other item (the configuration target included).
- */
 /**
  * The knowledge-repository targets slice RM-1 builds (repository map design,
  * owner ruling E538, sections 3.4 and 9.2). Each is about ONE repository
@@ -220,6 +229,25 @@ export const KNOWLEDGE_DOCUMENT_ERASE_TARGET_TYPES: readonly ChangeTargetType[] 
 /** D1 Option A2 (E945, DQ3 Option A): set or change own_expression.objects on a non-Main Connector. */
 export const CONNECTOR_OBJECT_CAP_TARGET = 'connector.object_cap' as const;
 export const D1_OPTION_A2_TARGET_TYPES: readonly ChangeTargetType[] = [CONNECTOR_OBJECT_CAP_TARGET];
+/** SD-C1 / SD-C2 (§3(c), E1298): Connector selectability approval targets. */
+export const SD_C1_CONNECTOR_SELECTABILITY_TARGET_TYPES: readonly ChangeTargetType[] = [
+  'task.connector_selection',
+  'service.selectability_share',
+];
+/** Execution Options v3.8 Slice X5 (§7, §18 rows 14-15, 20; E1368, E1369). */
+export const TASK_EXECUTION_SETTINGS_TARGET = 'task.execution_settings' as const;
+export const EXECUTION_OPTIONS_X5_TARGET_TYPES: readonly ChangeTargetType[] = [
+  TASK_EXECUTION_SETTINGS_TARGET,
+];
+/** F7-QUOTA S2 (design v1.1 section 4, migration 232): decided by an administrator only. */
+export const F7_QUOTA_TARGET_TYPES: readonly ChangeTargetType[] = [
+  'principal.quota',
+];
+/** Runner identity S1 (design v0.2 A-7, B2; migration 234): an administrator decides, never the requester. */
+export const INVOKER_DISCLOSURE_TARGET = 'connector.invoker_disclosure' as const;
+export const RUNNER_IDENTITY_S1_TARGET_TYPES: readonly ChangeTargetType[] = [
+  INVOKER_DISCLOSURE_TARGET,
+];
 
 export function isKnowledgeRepositoryTarget(targetType: string | null | undefined): boolean {
   return typeof targetType === 'string'
@@ -227,6 +255,12 @@ export function isKnowledgeRepositoryTarget(targetType: string | null | undefine
       || (S1_KNOWLEDGE_REPOSITORY_TARGET_TYPES as readonly string[]).includes(targetType));
 }
 
+/**
+ * The targets whose approval carries `fingerprintConfirmation` (section 4.4.2):
+ * the decider confirms the certificate fingerprint read from the host. The
+ * approve route reads the field for these targets only and refuses it as
+ * UNKNOWN_FIELD on every other item (the configuration target included).
+ */
 export const FINGERPRINT_CONFIRMED_TARGETS: readonly ChangeTargetType[] = KNOWLEDGE_SOURCE_TARGET_TYPES;
 
 export function changeTargetNeedsFingerprint(targetType: string | null | undefined): boolean {
@@ -325,6 +359,10 @@ export const BUILT_TARGET_TYPES: readonly ChangeTargetType[] = [
   ...KNOWLEDGE_NOTE_ERASE_TARGET_TYPES,
   ...KNOWLEDGE_DOCUMENT_ERASE_TARGET_TYPES,
   ...D1_OPTION_A2_TARGET_TYPES,
+  ...SD_C1_CONNECTOR_SELECTABILITY_TARGET_TYPES,
+  ...EXECUTION_OPTIONS_X5_TARGET_TYPES,
+  ...F7_QUOTA_TARGET_TYPES,
+  ...RUNNER_IDENTITY_S1_TARGET_TYPES,
 ];
 
 /** The object type each S5 target is about (its targetId names one row of it). */
@@ -363,7 +401,10 @@ export const PRINCIPAL_TARGETS: readonly ChangeTargetType[] = ['identity.role', 
 export const WARRANT_TARGETS: readonly ChangeTargetType[] = ['warrant.create', 'warrant.edit', 'warrant.revoke', 'warrant.resume'];
 
 /** Where each IN type not yet built ships (section 11): none since T3 S8. */
-export const CHANGE_TARGET_SLICE: Readonly<Record<string, string>> = {};
+export const CHANGE_TARGET_SLICE: Readonly<Record<string, string>> = {
+  'task.connector_selection': 'SD-C2',
+  'service.selectability_share': 'SD-C2',
+};
 
 /**
  * The OUT target types and the declared rule for each (sections 3 and 13). A
@@ -450,6 +491,7 @@ export const OWNER_TIER_TARGETS: readonly ChangeTargetType[] = [
   'grant.rows', 'knowledge.compartment', 'project.default_verifier', 'phase.default_verifier',
   'charter.revision', 'phase.goal', 'task.roles', 'task.access', 'phase.access',
   'report.visibility', 'report.account_owner', 'group.steward', 'project.owner',
+  TASK_EXECUTION_SETTINGS_TARGET,
 ];
 
 /** The one target a Group MANAGER row decides: grant.rows with verbs in the write set (section 5.2). */
@@ -496,6 +538,12 @@ export const STORED_SESSION_TARGETS: readonly ChangeTargetType[] = [
   KNOWLEDGE_DOCUMENT_ERASE_TARGET,
   // D1 Option A2 (E945): the owning human Account decides Connector object caps on a stored session.
   CONNECTOR_OBJECT_CAP_TARGET,
+  // Execution Options v3.8 Slice X5 (E1368): decided on a stored dashboard login session with step-up.
+  TASK_EXECUTION_SETTINGS_TARGET,
+  // F7-QUOTA S2 (design v1.1 section 4, C1): an administrator decides on a stored login session with step-up.
+  'principal.quota',
+  // Runner identity S1 (design v0.2 A-7, B2): an administrator decides on a stored login session with step-up.
+  INVOKER_DISCLOSURE_TARGET,
 ];
 
 export function changeTargetAdmitsOwnerTier(targetType: string | null | undefined): boolean {

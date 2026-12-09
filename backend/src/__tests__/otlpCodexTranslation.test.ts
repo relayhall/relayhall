@@ -173,7 +173,8 @@ describe('otlp.codex on the recorded build', () => {
   });
 
   it('reads the product as codex where it is first read, and stores codex, never codex_exec', () => {
-    expect([...OTLP_PRODUCT_ALIASES]).toEqual([['codex_exec', 'codex']]);
+    expect(OTLP_PRODUCT_ALIASES.get('codex_exec')).toBe('codex');
+    expect([...OTLP_PRODUCT_ALIASES.values()].filter((product) => product === 'codex')).toEqual(['codex']);
     for (const run of RUNS) {
       for (const item of run.items) {
         expect(stringOf(item.resource.attributes.get('service.name')?.value)).toBe('codex_exec');

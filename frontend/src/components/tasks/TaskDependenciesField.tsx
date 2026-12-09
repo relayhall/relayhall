@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { Button } from '../Button';
 import { authenticatedFetch } from '../../utils/auth';
 import type { Task, TaskStatus } from '../../types/task';
+import { TASK_SEARCH_STATUSES, taskRowsFromBoard, taskSearchUrl } from '../pickers/objectPickerData';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -68,10 +69,12 @@ function useDebounced(value: string, delayMs: number) {
   return settled;
 }
 
-export function TaskDependenciesField({ taskId, access, dependencies, loading, failed }: {
+export function TaskDependenciesField({ taskId, access, dependencies, blocked, blockingTasks, loading, failed }: {
   taskId: string;
   access?: Task['dependencyAccess'] | null;
   dependencies: DependencyRow[];
+  blocked?: boolean;
+  blockingTasks?: Task['blockingTasks'];
   loading: boolean;
   failed: boolean;
 }) {
@@ -89,15 +92,30 @@ export function TaskDependenciesField({ taskId, access, dependencies, loading, f
     queryKey: ['task-detail-dependency-candidates', taskId, term],
     enabled: adding && canAdd && term.length >= 2,
     queryFn: async () => {
-      const query = new URLSearchParams({ q: term, excludeTaskId: taskId, limit: '20' });
-      const response = await authenticatedFetch(`${API_BASE_URL}/tasks?${query.toString()}`);
+      // E1237: the board's search admits rows BEFORE it limits them, so a Task
+      // this caller cannot read never takes a result slot (GET /tasks?q=&limit=
+      // limits first). The Task itself is dropped below.
+      const response = await authenticatedFetch(taskSearchUrl(term));
       const data = await readEnvelope(response);
-      if (!response.ok || !data.success) throw new Error('Tasks could not be searched.');
-      return (Array.isArray(data.tasks) ? data.tasks : []) as DependencyRow[];
+      const rows = response.ok && data.success !== false ? taskRowsFromBoard(data, TASK_SEARCH_STATUSES) : null;
+      if (!rows) throw new Error('Tasks could not be searched.');
+      return rows as DependencyRow[];
     },
   });
   const listed = new Set(dependencies.map(dependency => dependency.id.toLowerCase()));
   const offered = (candidates.data || []).filter(candidate => candidate.id.toLowerCase() !== taskId.toLowerCase() && !listed.has(candidate.id.toLowerCase()));
+  // E1244 ("A now, C later"): `blocked` is one bit across all upstream edges
+  // (including concealed blockers). Show the plain non-identifying marker only
+  // after dependencies load when no visible dependency already explains it.
+  const hasVisibleBlocker =
+    (blockingTasks?.length ?? 0) > 0 ||
+    dependencies.some(
+      (dependency) =>
+        Boolean(dependency.status) &&
+        dependency.status !== 'completed' &&
+        dependency.status !== 'archived',
+    );
+  const hiddenBlocker = Boolean(blocked) && !loading && !failed && !hasVisibleBlocker;
 
   const changed = async (message: string) => {
     setNotice(message);
@@ -127,12 +145,15 @@ export function TaskDependenciesField({ taskId, access, dependencies, loading, f
     `This Task no longer depends on ${dependency.title}.`);
 
   return <div className="task-detail-field-value">
-    {loading ? 'Loading…' : failed ? <span role="alert">Dependencies could not be loaded.</span> : dependencies.length
-      ? <ul className="task-detail-relation-list task-detail-links-editor-list">{dependencies.map(dependency => <li key={dependency.id}>
-        <span><span className={`task-detail-status-dot ${statusDot(dependency.status)}`} aria-hidden="true" /><Link className="task-detail-inline-link" to={`/tasks/${dependency.id}`}>{dependency.title}</Link></span>
-        {canRemove ? <Button variant="secondary" size="compact" disabled={busy} ariaLabel={`Remove dependency on ${dependency.title}`} onClick={() => { void remove(dependency); }}>Remove</Button> : null}
-      </li>)}</ul>
-      : 'No Dependencies'}
+    {loading ? 'Loading…' : failed ? <span role="alert">Dependencies could not be loaded.</span> : <>
+      {dependencies.length
+        ? <ul className="task-detail-relation-list task-detail-links-editor-list">{dependencies.map(dependency => <li key={dependency.id}>
+          <span><span className={`task-detail-status-dot ${statusDot(dependency.status)}`} aria-hidden="true" /><Link className="task-detail-inline-link" to={`/tasks/${dependency.id}`}>{dependency.title}</Link></span>
+          {canRemove ? <Button variant="secondary" size="compact" disabled={busy} ariaLabel={`Remove dependency on ${dependency.title}`} onClick={() => { void remove(dependency); }}>Remove</Button> : null}
+        </li>)}</ul>
+        : hiddenBlocker ? null : 'No Dependencies'}
+      {hiddenBlocker ? <p className="task-detail-empty-line">Blocked by work you cannot see.</p> : null}
+    </>}
     {canAdd && !loading && !failed ? (adding ? <div className="task-detail-field-editor">
       <label htmlFor={searchId}>Find a Task to depend on</label>
       <input id={searchId} type="search" value={search} autoComplete="off" onChange={event => setSearch(event.target.value)} />

@@ -40,8 +40,9 @@
   z-index: 5;
 }
 
+/* E1226.5: skipped is decided and done, a lighter green than completed. */
 .subtask-progress-skipped {
-  background: linear-gradient(90deg, var(--overlay-strong), var(--overlay-strong));
+  background: linear-gradient(90deg, var(--status-skipped), var(--status-skipped));
   z-index: 4;
 }
 
@@ -438,7 +439,7 @@
 }
 
 .subtask-move-btn:hover:not(:disabled) {
-  color: var(--text-info);
+  color: var(--text-accent);
 }
 
 /* Compact mode — show fewer items */

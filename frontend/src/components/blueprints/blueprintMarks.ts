@@ -18,7 +18,7 @@ const CREDENTIAL_WORD_RE = /(?:password|secret|token|api[ _-]?key|private[ _-]?k
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 export const PRIORITY_CHOICES = ['urgent', 'high', 'normal', 'low', 'someday'] as const;
-export const THINKING_CHOICES = ['low', 'medium', 'high'] as const;
+export const THINKING_CHOICES = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 export const TEXT_PARAMETER_TYPES = new Set<BlueprintParameterType>([
   'string',
@@ -32,11 +32,18 @@ export const TEXT_PARAMETER_TYPES = new Set<BlueprintParameterType>([
 export const BINDING_SLOTS: Readonly<Record<string, BlueprintParameterType>> = Object.freeze({
   'tasks.roles.shepherd': 'principal-ref',
   'tasks.roles.verifier': 'principal-ref',
+  'tasks.roles.intendedAssignee': 'principal-ref',
   'humanGates.decider': 'principal-ref',
   'target.project': 'project-ref',
   'tasks.phase': 'phase-ref',
   'tasks.defaults.personality': 'personality-ref',
   'tasks.defaults.executionProfile.service': 'service-ref',
+  'tasks.roleProfiles.implementer.service': 'service-ref',
+  'tasks.roleProfiles.shepherd.service': 'service-ref',
+  'tasks.roleProfiles.verifier.service': 'service-ref',
+  'tasks.roleProfiles.implementer.personality': 'personality-ref',
+  'tasks.roleProfiles.shepherd.personality': 'personality-ref',
+  'tasks.roleProfiles.verifier.personality': 'personality-ref',
 });
 
 const TEXT_FIELDS = new Set([
@@ -90,6 +97,7 @@ export interface FieldMarkCapability {
 
 export interface FieldMarkContext {
   descriptor?: ConnectorDescriptor | null;
+  unitRef?: string;
   targetMode?: 'new-project' | 'existing-project';
   parameterType?: BlueprintParameterType;
   choices?: string[];
@@ -141,7 +149,10 @@ export function bindingTypeForPath(path: BlueprintPath): BlueprintParameterType 
 export function isSubstitutablePath(path: BlueprintPath): boolean {
   const str = path.map(String);
   if (str.length === 0) return false;
-  if (str.includes('executionProfile') && (str.includes('options') || str.includes('parameters'))) {
+  if (str.includes('executionProfile') && (str.includes('options') || str.includes('parameters') || str.includes('unitInputs'))) {
+    return false;
+  }
+  if (str.includes('roleProfiles') && str.includes('unitInputs')) {
     return false;
   }
   if (str[0] === 'references' || str[0] === 'parameters' || str[0] === 'blueprint') {
@@ -152,8 +163,10 @@ export function isSubstitutablePath(path: BlueprintPath): boolean {
   return (
     last === 'priority' ||
     last === 'thinking' ||
+    last === 'effort' ||
     last === 'model' ||
     last === 'maxRetries' ||
+    last === 'unitRef' ||
     TEXT_FIELDS.has(last) ||
     secondLast === 'tags' ||
     secondLast === 'definitionOfDone' ||
@@ -164,13 +177,39 @@ export function isSubstitutablePath(path: BlueprintPath): boolean {
 
 export function isDescriptorOptionSlot(path: BlueprintPath): boolean {
   const str = path.map(String);
-  return (
-    str[0] === 'tasks' &&
-    /^\d+$/.test(str[1] ?? '') &&
+  if (str[0] !== 'tasks' || !/^\d+$/.test(str[1] ?? '')) return false;
+  const isDefaults =
     str[2] === 'defaults' &&
     str[3] === 'executionProfile' &&
-    ((str.length === 6 && str[4] === 'options') || (str.length === 7 && str[4] === 'parameters'))
-  );
+    ((str.length === 6 && str[4] === 'options') || (str.length === 7 && str[4] === 'parameters'));
+  const isRoleProfile =
+    str[2] === 'roleProfiles' &&
+    ['implementer', 'shepherd', 'verifier'].includes(str[3] ?? '') &&
+    str[4] === 'executionProfile' &&
+    ((str.length === 7 && str[5] === 'options') || (str.length === 8 && str[5] === 'parameters'));
+  return isDefaults || isRoleProfile;
+}
+
+export function isUnitInputSlot(path: BlueprintPath): boolean {
+  const str = path.map(String);
+  if (str[0] !== 'tasks' || !/^\d+$/.test(str[1] ?? '')) return false;
+  const isDefaults =
+    str[2] === 'defaults' &&
+    str[3] === 'executionProfile' &&
+    str[4] === 'unitInputs' &&
+    str.length === 6;
+  const isRoleExec =
+    str[2] === 'roleProfiles' &&
+    ['implementer', 'shepherd', 'verifier'].includes(str[3] ?? '') &&
+    str[4] === 'executionProfile' &&
+    str[5] === 'unitInputs' &&
+    str.length === 7;
+  const isRoleFlat =
+    str[2] === 'roleProfiles' &&
+    ['implementer', 'shepherd', 'verifier'].includes(str[3] ?? '') &&
+    str[4] === 'unitInputs' &&
+    str.length === 6;
+  return isDefaults || isRoleExec || isRoleFlat;
 }
 
 export function canMarkBlueprintField(
@@ -238,11 +277,14 @@ export function canMarkBlueprintField(
         reason: 'Connector options require their descriptor types before marking.',
       };
     }
-    const optionKey = str[5];
+    const isRoleProfile = str[2] === 'roleProfiles';
+    const optionKeyIdx = isRoleProfile ? 6 : 5;
+    const paramKeyIdx = isRoleProfile ? 7 : 6;
+    const optionKey = str[optionKeyIdx];
     const optionField = descriptor.options.find(opt => opt.key === optionKey);
     const targetField =
-      str.length === 7
-        ? optionField?.parameters?.find(param => param.key === str[6])
+      str.length === paramKeyIdx + 1
+        ? optionField?.parameters?.find(param => param.key === str[paramKeyIdx])
         : optionField;
 
     if (!targetField) {
@@ -267,6 +309,42 @@ export function canMarkBlueprintField(
     };
   }
 
+  if (isUnitInputSlot(path)) {
+    const descriptor = context.descriptor;
+    if (!descriptor) {
+      return {
+        allowed: false,
+        kind: 'descriptor-option',
+        reason: 'Unit inputs require their unit schema before marking.',
+      };
+    }
+    const inputKey = str[str.length - 1];
+    const unit = context.unitRef
+      ? descriptor.units?.find(u => u.unitRef === context.unitRef)
+      : descriptor.units?.find(u => u.inputs?.some(inp => inp.key === inputKey));
+    const targetInput = unit?.inputs?.find(inp => inp.key === inputKey);
+    if (!targetInput) {
+      return {
+        allowed: false,
+        kind: 'descriptor-option',
+        reason: 'Unit inputs require their unit schema before marking.',
+      };
+    }
+    if (targetInput.type !== 'string') {
+      return {
+        allowed: false,
+        kind: 'descriptor-option',
+        reason: `Only text unit inputs can be marked (${targetInput.type} stays fixed).`,
+      };
+    }
+    return {
+      allowed: true,
+      kind: 'descriptor-option',
+      parameterType: 'string',
+      fixedAllowed: true,
+    };
+  }
+
   if (isSubstitutablePath(path)) {
     const last = str[str.length - 1];
     const secondLast = str.length >= 2 ? str[str.length - 2] : '';
@@ -280,7 +358,7 @@ export function canMarkBlueprintField(
         fixedAllowed: true,
       };
     }
-    if (last === 'thinking') {
+    if (last === 'thinking' || last === 'effort') {
       return {
         allowed: true,
         kind: 'text',
@@ -451,40 +529,91 @@ export function buildServiceCatalogFromConnectors(
   connectors: ReadonlyArray<ConnectorSummary>,
   activeServiceName?: string | null,
   activeDescriptor?: ConnectorDescriptor | null,
+  extraDescriptors?: ReadonlyArray<{ serviceName?: string | null; descriptor?: ConnectorDescriptor | null }>,
 ): BlueprintReferenceCatalog {
   const services: Record<string, ServicePinMeta> = {};
+  const descriptorPairs = [
+    ...(activeServiceName && activeDescriptor ? [{ serviceName: activeServiceName, descriptor: activeDescriptor }] : []),
+    ...(extraDescriptors ?? []).filter((item): item is { serviceName: string; descriptor: ConnectorDescriptor } => Boolean(item.serviceName && item.descriptor)),
+  ];
   for (const connector of connectors) {
-    const isActive =
-      activeDescriptor &&
-      activeServiceName &&
-      (connector.name === activeServiceName || connector.slug === activeServiceName);
+    const matchedPair = descriptorPairs.find(
+      pair => connector.name === pair.serviceName || connector.slug === pair.serviceName,
+    );
 
     const meta: ServicePinMeta = {
-      ...(isActive && activeDescriptor.version > 0
-        ? { minVersion: activeDescriptor.version }
+      ...(matchedPair && matchedPair.descriptor.version > 0
+        ? { minVersion: matchedPair.descriptor.version }
         : connector.currentDescriptorVersion != null
           ? { minVersion: connector.currentDescriptorVersion }
           : {}),
-      ...(isActive && activeDescriptor.contentHash && SHA256_HEX_RE.test(activeDescriptor.contentHash)
-        ? { descriptorSha256: activeDescriptor.contentHash }
+      ...(matchedPair && matchedPair.descriptor.contentHash && SHA256_HEX_RE.test(matchedPair.descriptor.contentHash)
+        ? { descriptorSha256: matchedPair.descriptor.contentHash }
         : {}),
     };
 
     if (connector.name) services[connector.name] = meta;
     if (connector.slug) services[connector.slug] = meta;
   }
-  if (activeServiceName && activeDescriptor && !services[activeServiceName]) {
-    services[activeServiceName] = {
-      ...(activeDescriptor.version > 0 ? { minVersion: activeDescriptor.version } : {}),
-      ...(activeDescriptor.contentHash && SHA256_HEX_RE.test(activeDescriptor.contentHash)
-        ? { descriptorSha256: activeDescriptor.contentHash }
-        : {}),
-    };
+  for (const pair of descriptorPairs) {
+    if (!services[pair.serviceName]) {
+      services[pair.serviceName] = {
+        ...(pair.descriptor.version > 0 ? { minVersion: pair.descriptor.version } : {}),
+        ...(pair.descriptor.contentHash && SHA256_HEX_RE.test(pair.descriptor.contentHash)
+          ? { descriptorSha256: pair.descriptor.contentHash }
+          : {}),
+      };
+    }
   }
   return { services };
 }
 
 const AUTO_MANAGED_REF_KINDS = new Set(['principal', 'personality', 'service']);
+
+export function resolveBlueprintSchemaVersion(document: BlueprintDocument): string {
+  const hasNonEmptyObject = (val: unknown) =>
+    Boolean(val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val as Record<string, unknown>).length > 0);
+  let requiresV12 = false;
+  let requiresV13 = false;
+  let hasRoleProfiles = false;
+
+  for (const task of document.tasks ?? []) {
+    const defaults = (task.defaults && typeof task.defaults === 'object' ? task.defaults : null) as Record<string, unknown> | null;
+    const defExec = (defaults?.executionProfile && typeof defaults.executionProfile === 'object'
+      ? defaults.executionProfile
+      : null) as Record<string, unknown> | null;
+    if (typeof defExec?.unitRef === 'string' && defExec.unitRef.trim()) {
+      requiresV12 = true;
+    }
+    if (hasNonEmptyObject(defExec?.unitInputs)) {
+      requiresV12 = true;
+    }
+    const roleProfiles = (task.roleProfiles && typeof task.roleProfiles === 'object'
+      ? task.roleProfiles
+      : null) as Record<string, unknown> | null;
+    if (roleProfiles && Object.keys(roleProfiles).length > 0) {
+      hasRoleProfiles = true;
+      for (const rp of Object.values(roleProfiles)) {
+        const rpObj = (rp && typeof rp === 'object' ? rp : null) as Record<string, unknown> | null;
+        const rpExec = (rpObj?.executionProfile && typeof rpObj.executionProfile === 'object'
+          ? rpObj.executionProfile
+          : null) as Record<string, unknown> | null;
+        if (hasNonEmptyObject(rpObj?.unitInputs) || hasNonEmptyObject(rpExec?.unitInputs)) {
+          requiresV12 = true;
+        }
+        // F7-QUOTA C4: a role profile's quota suggestion exists in rh.blueprint/1.3 only.
+        if (hasNonEmptyObject(rpObj?.quota)) requiresV13 = true;
+      }
+    }
+  }
+
+  if (requiresV13) return 'rh.blueprint/1.3';
+  if (requiresV12) return 'rh.blueprint/1.2';
+  if (document.schemaVersion === 'rh.blueprint/1.2' || document.schemaVersion === 'rh.blueprint/1.3') {
+    return hasRoleProfiles ? 'rh.blueprint/1.1' : 'rh.blueprint/1.0';
+  }
+  return document.schemaVersion || 'rh.blueprint/1.0';
+}
 
 export function syncDocumentReferences(
   document: BlueprintDocument,
@@ -509,6 +638,7 @@ export function syncDocumentReferences(
     const roles = (task.roles && typeof task.roles === 'object' ? task.roles : {}) as Record<string, unknown>;
     addUsage('principal', roles.shepherd, taskKey);
     addUsage('principal', roles.verifier, taskKey);
+    addUsage('principal', roles.intendedAssignee, taskKey);
 
     const defaults = (task.defaults && typeof task.defaults === 'object' ? task.defaults : {}) as Record<string, unknown>;
     addUsage('personality', defaults.personality, taskKey);
@@ -518,6 +648,21 @@ export function syncDocumentReferences(
       : null) as Record<string, unknown> | null;
     if (exec) {
       addUsage('service', exec.service, taskKey);
+    }
+
+    const roleProfiles = (task.roleProfiles && typeof task.roleProfiles === 'object'
+      ? task.roleProfiles
+      : {}) as Record<string, unknown>;
+    for (const roleKey of ['implementer', 'shepherd', 'verifier'] as const) {
+      const rp = (roleProfiles[roleKey] && typeof roleProfiles[roleKey] === 'object'
+        ? roleProfiles[roleKey]
+        : null) as Record<string, unknown> | null;
+      if (!rp) continue;
+      addUsage('personality', rp.personality, taskKey);
+      const rpExec = (rp.executionProfile && typeof rp.executionProfile === 'object'
+        ? rp.executionProfile
+        : null) as Record<string, unknown> | null;
+      addUsage('service', rpExec?.service ?? rp.service, taskKey);
     }
 
     if (Array.isArray(task.references)) {
@@ -586,6 +731,7 @@ export function syncDocumentReferences(
 
   return {
     ...document,
+    schemaVersion: resolveBlueprintSchemaVersion(document),
     references: [...managedRefs, ...preservedNonManaged],
   };
 }
@@ -602,10 +748,12 @@ function defaultLabelForPath(path: BlueprintPath): string {
     constraints: 'Constraints',
     priority: 'Priority',
     thinking: 'Thinking',
+    effort: 'Effort',
     model: 'Model',
     maxRetries: 'Max retries',
     shepherd: 'Shepherd',
     verifier: 'Verifier',
+    intendedAssignee: 'Assignee',
     decider: 'Decider',
     decisionPrompt: 'Decision prompt',
     label: 'Label',
@@ -613,7 +761,8 @@ function defaultLabelForPath(path: BlueprintPath): string {
     content: 'Content',
     phase: 'Phase',
     personality: 'Personality',
-    service: 'Implementer',
+    service: 'Connector',
+    unitRef: 'Unit',
     project: 'Project',
     name: 'Name',
     goal: 'Goal',
@@ -709,20 +858,29 @@ export function setFieldMark(
     }
 
     const strPath = path.map(String);
+    const joinedPath = strPath.join('.');
     if (
       (literal === '' || literal == null) &&
-      (strPath.join('.').endsWith('.roles.shepherd') ||
-        strPath.join('.').endsWith('.roles.verifier') ||
-        strPath.join('.').endsWith('.phase') ||
-        strPath.join('.').endsWith('.defaults.personality') ||
-        strPath.join('.').endsWith('.defaults.model') ||
-        strPath.join('.').endsWith('.thinking'))
+      (joinedPath.endsWith('.roles.shepherd') ||
+        joinedPath.endsWith('.roles.verifier') ||
+        joinedPath.endsWith('.roles.intendedAssignee') ||
+        joinedPath.endsWith('.phase') ||
+        joinedPath.endsWith('.defaults.personality') ||
+        joinedPath.endsWith('.defaults.model') ||
+        joinedPath.endsWith('.defaults.effort') ||
+        joinedPath.endsWith('.defaults.executionProfile.unitRef') ||
+        joinedPath.endsWith('.thinking') ||
+        /\.roleProfiles\.(implementer|shepherd|verifier)\.(personality|model|effort|unitRef)$/.test(joinedPath))
     ) {
       literal = undefined;
     }
 
-    if (strPath.join('.').endsWith('.defaults.executionProfile.service') && (!literal || literal === '')) {
+    if (joinedPath.endsWith('.defaults.executionProfile.service') && (!literal || literal === '')) {
       nextDoc = writeAtPath(nextDoc, path.slice(0, -1), undefined);
+    } else if (/\.roleProfiles\.(implementer|shepherd|verifier)\.service$/.test(joinedPath) && (!literal || literal === '')) {
+      nextDoc = writeAtPath(nextDoc, path, undefined);
+      nextDoc = writeAtPath(nextDoc, [...path.slice(0, -1), 'executionProfile'], undefined);
+      nextDoc = writeAtPath(nextDoc, [...path.slice(0, -1), 'unitRef'], undefined);
     } else {
       nextDoc = writeAtPath(nextDoc, path, literal);
     }

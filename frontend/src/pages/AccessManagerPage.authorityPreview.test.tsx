@@ -22,7 +22,7 @@ function mount(){
  render(<InventoryPanel principals={[{id:identity,kind:'service',handle:'fixture',status:'active'} as any]} surface={surface}/>);
  fireEvent.click(screen.getByLabelText('Identity to inspect'));
  fireEvent.change(screen.getByRole('searchbox',{name:'Search Identity to inspect'}),{target:{value:'fixture'}});
- fireEvent.click(screen.getByRole('option',{name:/fixture/}));
+ fireEvent.click(screen.getByRole('treeitem',{name:/fixture/}));
  return surface;
 }
 test('omitted live key can be selected by exact UUID without enlarging the bounded history list',async()=>{

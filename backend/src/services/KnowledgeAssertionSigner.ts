@@ -39,7 +39,13 @@ import {
 const KNOWLEDGE_NOTE_ERASE_ORDER_TARGET = 'knowledge.note_erase';
 /** DD-7 (document door section 10): the document erase target signs the same order token. */
 const KNOWLEDGE_DOCUMENT_ERASE_ORDER_TARGET = 'knowledge.document_erase';
-const KNOWLEDGE_ERASURE_ORDER_TARGETS: readonly string[] = [KNOWLEDGE_NOTE_ERASE_ORDER_TARGET, KNOWLEDGE_DOCUMENT_ERASE_ORDER_TARGET];
+/** RM-4 (Q4=A): the repository erase target signs the same 0014 order token (rsh = sha256('repo:' || repositoryId)). */
+const KNOWLEDGE_REPOSITORY_ERASE_ORDER_TARGET = 'knowledge.repository_erase';
+const KNOWLEDGE_ERASURE_ORDER_TARGETS: readonly string[] = [
+  KNOWLEDGE_NOTE_ERASE_ORDER_TARGET,
+  KNOWLEDGE_DOCUMENT_ERASE_ORDER_TARGET,
+  KNOWLEDGE_REPOSITORY_ERASE_ORDER_TARGET,
+];
 
 /** §5.2: TTL default 30s, max 60s, skew budget ±10s. */
 export const ASSERTION_DEFAULT_TTL_SECONDS = 30;
@@ -126,6 +132,10 @@ function keyset(): AssertionKeyset {
   return cached;
 }
 
+export function assertionKeyset(): AssertionKeyset {
+  return keyset();
+}
+
 /**
  * The PUBLIC half of every non-retired key, as a JWK set.
  *
@@ -163,7 +173,7 @@ export interface KnowledgeAssertionClaims {
   adm?: boolean;
 }
 
-const base64url = (value: Buffer | string): string =>
+export const base64url = (value: Buffer | string): string =>
   (Buffer.isBuffer(value) ? value : Buffer.from(value, 'utf8')).toString('base64url');
 
 /**
@@ -186,8 +196,13 @@ export function pairwiseSubject(accountPrincipalId: string, sourceId: string): s
  * is the collision case: the caller refuses rather than emitting a duplicate.
  * The uniqueness is the PRIMARY KEY, not a read-then-write.
  */
-async function recordEmittedJti(jti: string, expiresAt: Date, sourceId: string): Promise<boolean> {
-  const result = await pool.query(
+export async function recordEmittedJti(
+  jti: string,
+  expiresAt: Date,
+  sourceId: string,
+  q: { query(text: string, params?: unknown[]): Promise<{ rows: any[] }> } = pool,
+): Promise<boolean> {
+  const result = await q.query(
     `INSERT INTO knowledge_assertion_jti (jti, expires_at, source_id)
      VALUES ($1, $2, $3) ON CONFLICT (jti) DO NOTHING RETURNING jti`,
     [jti, expiresAt.toISOString(), sourceId],

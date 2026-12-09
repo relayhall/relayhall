@@ -3,11 +3,13 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2, UsersRound } from 'lucide-react';
 import { Button } from '../Button';
 import { Select } from '../ui/Select';
+import { IdentityPicker } from '../principals/IdentityPicker';
 import { ConfirmationModal } from '../ConfirmationModal';
 import { principalLabel } from './accessShared';
 import type { Principal } from '../../types/task';
 import { authenticatedFetch } from '../../utils/auth';
 import { formatDateTime } from '../../utils/dateFormat';
+import { ScrollTable } from '../ui/ScrollTable';
 
 /**
  * The Group roles sub-panel (LENSES-c c1-A, card 46cfbd1d; design delta C.3
@@ -232,6 +234,7 @@ export const GroupStewardsPanel: React.FC<{
             <div className="axm-empty">No owner or manager in {groupName}.</div>
           )}
           {stewardsState === 'ready' && stewards.length > 0 && (
+            <ScrollTable caption={`Group roles in ${groupName}`}>
             <div className="axm-table" role="table" aria-label={`Group roles in ${groupName}`}>
               <div className="axm-trow axm-trow--head" role="row">
                 <span role="columnheader">Holder</span>
@@ -274,6 +277,7 @@ export const GroupStewardsPanel: React.FC<{
                 </div>
               ))}
             </div>
+            </ScrollTable>
           )}
 
           {isRoot && groupId && stewardsState === 'ready' && (
@@ -281,19 +285,16 @@ export const GroupStewardsPanel: React.FC<{
               <div className="axm-editor-grid">
                 <div className="form-group">
                   <label htmlFor="axm-stewards-account">Account</label>
-                  <Select
+                  <IdentityPicker
                     id="axm-stewards-account"
                     required
                     value={accountId}
-                    onChange={(event) => setAccountId(event.target.value)}
-                  >
-                    <option value="">Choose an Account&hellip;</option>
-                    {candidates.map((principal) => (
-                      <option key={principal.id} value={principal.id}>
-                        {principalLabel(principal)} &middot; {principal.kind}
-                      </option>
-                    ))}
-                  </Select>
+                    onChange={setAccountId}
+                    leadingOptions={[{ value: '', label: 'Choose an Account…' }]}
+                    candidates={candidates}
+                    context={principals}
+                    labelFor={(principal) => `${principalLabel(principal)} · ${principal.kind}`}
+                  />
                 </div>
                 <div className="form-group">
                   <label htmlFor="axm-stewards-role">Role</label>

@@ -358,6 +358,52 @@ test.each([
   expect(within(box).queryByRole('button', { name: /Use RelayBrain defaults/ })).toBeNull();
 });
 
+// ── E1186: a working Service registered by hand before registration bundles existed ──
+test('legacy-registered and working: the real state, the plain line, notes on the steps, and no defaults button', async () => {
+  const steps = [step('install-init-and-clock-soak', { done: true }),
+    step('register-bundle', { done: true, note: 'Registered by hand before registration bundles existed. Do not register it again.' }),
+    step('core-exporter-and-bearer', { done: true }),
+    step('apply-return-bundle-and-lifecycle-soak', { done: true, note: 'Registered by hand: there is no return bundle to import.' }),
+    step('verify-readiness', { done: true }), step('grant-read-access', { done: true })];
+  calls.routes[LIST] = json({ success: true, registrations: [], defaultConnector: connector('by-hand', steps, {
+    serviceId: 'c7cebcd6-76ac-42bd-b807-81fc5780a489', origin: 'by-hand',
+    legacySource: { registeredBeforeBundles: true, recognisedBy: 'legacy-name', serviceSlug: 'relaybrain-example', serviceName: 'RelayBrain Example',
+      working: true, lastGoodRenewalAt: '2026-11-30T09:00:00.000Z', lastReachedAt: '2026-11-30T08:59:00.000Z',
+      summary: 'RelayBrain Example (relaybrain-example) was registered by hand before registration bundles existed and is working.' },
+  }) });
+  renderPanel();
+  const box = await banner();
+  expect(within(box).getByText('Registered by hand — working')).toBeInTheDocument();
+  expect(within(box).queryByText('Available to set up')).toBeNull();
+  expect(within(box).getByTestId('ksr-default-legacy')).toHaveTextContent('RelayBrain Example (relaybrain-example) was registered by hand before registration bundles existed and is working.');
+  const items = within(box).getAllByRole('listitem');
+  expect(items.map((li) => li.getAttribute('data-step'))).toEqual(['done', 'done', 'done', 'done', 'done', 'done']);
+  expect(items[1].textContent).toContain('Do not register it again.');
+  expect(within(box).queryByRole('button', { name: /Use RelayBrain defaults/ })).toBeNull();
+  expect(screen.getByText(/No knowledge source has been registered from a bundle yet\. RelayBrain Example \(relaybrain-example\) was registered by hand before registration bundles existed/)).toBeInTheDocument();
+});
+
+test('legacy-registered but not seen working: the plain status and line, no false ticks', async () => {
+  const steps = [step('install-init-and-clock-soak', { done: true }), step('register-bundle', { done: true }), step('core-exporter-and-bearer'),
+    step('apply-return-bundle-and-lifecycle-soak', { hostOnly: true }), step('verify-readiness', { hostOnly: true }), step('grant-read-access')];
+  calls.routes[LIST] = json({ success: true, registrations: [], defaultConnector: connector('by-hand', steps, {
+    legacySource: { registeredBeforeBundles: true, recognisedBy: 'legacy-name', serviceSlug: 'relaybrain-example', serviceName: 'RelayBrain Example',
+      working: false, lastGoodRenewalAt: null, lastReachedAt: null, summary: 'RelayBrain Example (relaybrain-example) was registered by hand; not seen working yet.' },
+  }) });
+  renderPanel();
+  const box = await banner();
+  expect(within(box).getByText('Registered by hand')).toBeInTheDocument();
+  expect(within(box).getAllByRole('listitem').map((li) => li.getAttribute('data-step'))).toEqual(['done', 'done', 'to-do', 'host-only', 'host-only', 'to-do']);
+});
+
+test('nothing registered: no legacy line, the empty note as before', async () => {
+  calls.routes[LIST] = json({ success: true, defaultConnector: connector('available'), registrations: [] });
+  renderPanel();
+  const box = await banner();
+  expect(within(box).queryByTestId('ksr-default-legacy')).toBeNull();
+  expect(screen.getByText('No knowledge source has been registered from a bundle yet.')).toBeInTheDocument();
+});
+
 test('an entry placed before registration is a warning, not progress', async () => {
   calls.routes[LIST] = json({ success: true, defaultConnector: connector('available', undefined, { credentialEntryConflict: true }), registrations: [] });
   renderPanel();

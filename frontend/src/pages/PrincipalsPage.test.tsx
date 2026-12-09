@@ -50,35 +50,194 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('PrincipalsPage', () => {
-  test('reads the directory through the server pages and follows nextCursor (card 419b1909)', async () => {
-    const [first, ...rest] = directory;
+  test('queries each kind independently on All (limit=50) and pages per-kind with the full-width Load more bar', async () => {
+    const extraAgent = { id: 'agt-2', kind: 'agent', handle: 'zulu-agent', displayName: 'Zulu Agent', status: 'active', role: 'agent', provenance: 'managed' };
     const urls: string[] = [];
     mockFetch.mockImplementation(async (url: string) => {
       const target = String(url);
       urls.push(target);
       if (target.endsWith('/principals/me')) return jsonResponse({ success: true, principal: directory.find(p => p.id === 'own-1') });
-      if (target.endsWith('/principals?limit=200')) {
-        return jsonResponse({ success: true, principals: [first], pagination: {
-          limit: 200, offset: 0, sort: 'kind', returned: 1, total: directory.length, hasMore: true, nextCursor: 'pc1.second',
+      if (target.includes('kind=human')) {
+        return jsonResponse({ success: true, principals: [directory[1]], pagination: {
+          limit: 50, offset: 0, sort: 'handle', returned: 1, total: 1, hasMore: false, nextCursor: null,
         } });
       }
-      if (target.endsWith('/principals?limit=200&cursor=pc1.second')) {
-        return jsonResponse({ success: true, principals: rest, pagination: {
-          limit: 200, offset: 1, sort: 'kind', returned: rest.length, total: directory.length, hasMore: false, nextCursor: null,
+      if (target.includes('kind=service')) {
+        return jsonResponse({ success: true, principals: [directory[0]], pagination: {
+          limit: 50, offset: 0, sort: 'handle', returned: 1, total: 1, hasMore: false, nextCursor: null,
+        } });
+      }
+      if (target.includes('kind=agent') && target.includes('offset=1')) {
+        return jsonResponse({ success: true, principals: [extraAgent], pagination: {
+          limit: 50, offset: 1, sort: 'handle', returned: 1, total: 2, hasMore: false, nextCursor: null,
+        } });
+      }
+      if (target.includes('kind=agent')) {
+        return jsonResponse({ success: true, principals: [directory[2]], pagination: {
+          limit: 50, offset: 0, sort: 'handle', returned: 1, total: 2, hasMore: true, nextCursor: null,
         } });
       }
       return jsonResponse({ success: false }, false, 404);
     });
     render(<PrincipalsPage />);
-    expect(await screen.findByText('build-agent')).toBeInTheDocument();
-    // The directory's avatar span (the role acts below it name `system` in prose too).
-    expect(screen.getByText(first.handle, { selector: 'span' })).toBeInTheDocument();
+    expect(await screen.findByText('dashboard_user', { selector: 'span' })).toBeInTheDocument();
+    expect(screen.getByText('system', { selector: 'span' })).toBeInTheDocument();
+    expect(screen.getByText('build-agent', { selector: 'span' })).toBeInTheDocument();
+    expect(screen.queryByText('zulu-agent')).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 3 of 4 identities')).toBeInTheDocument();
+    expect(screen.getByText('Showing 1 of 2')).toBeInTheDocument();
+    const loadMoreBtn = screen.getByRole('button', { name: 'Load more agent identities (showing 1 of 2 — 1 remaining)' });
+    expect(loadMoreBtn.className).toContain('btn-full');
+    await userEvent.click(loadMoreBtn);
+    expect(await screen.findByText('zulu-agent')).toBeInTheDocument();
+    expect(screen.getByText('Showing 4 of 4 identities')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Load more/ })).not.toBeInTheDocument();
     const listReads = urls.filter(u => /\/principals\?/.test(u));
     expect(listReads.map(u => u.replace(/^.*\/principals/, '/principals'))).toEqual([
-      '/principals?limit=200', '/principals?limit=200&cursor=pc1.second',
+      '/principals?limit=50&kind=human&sort=handle',
+      '/principals?limit=50&kind=service&sort=handle',
+      '/principals?limit=50&kind=agent&sort=handle',
+      '/principals?limit=50&kind=agent&sort=handle&offset=1',
     ]);
     expect(urls.some(u => u.endsWith('/principals'))).toBe(false);
-    expect(document.querySelector('.principals-count')?.textContent).toBe(String(directory.length));
+    expect(document.querySelector('.principals-count')?.textContent).toBe('4');
+  });
+
+  test('renders all 4 humans and 2 services on Page 1 alongside 60 agent-* rows, and keeps humans uncrowded on Roles & passwords', async () => {
+    const humans = ['admin', 'dithus', 'wadera', 'walter'].map((handle, i) => ({
+      id: `hum-${i + 1}`,
+      kind: 'human' as const,
+      handle,
+      displayName: `Person ${handle}`,
+      status: 'active' as const,
+      role: handle === 'admin' ? 'admin' : 'user',
+      provenance: 'bootstrap' as const,
+    }));
+    const services = ['system', 'ci-connector'].map((handle, i) => ({
+      id: `svc-${i + 1}`,
+      kind: 'service' as const,
+      handle,
+      displayName: `Svc ${handle}`,
+      status: 'active' as const,
+      role: 'service',
+      provenance: 'bootstrap' as const,
+    }));
+    const agents = Array.from({ length: 60 }, (_, i) => ({
+      id: `agt-${i + 1}`,
+      kind: 'agent' as const,
+      handle: `agent-${String(i + 1).padStart(3, '0')}`,
+      displayName: `Agent ${i + 1}`,
+      status: 'active' as const,
+      role: 'agent',
+      provenance: 'managed' as const,
+    }));
+    const allRows = [...humans, ...services, ...agents];
+
+    const pageUrls: string[] = [];
+    mockFetch.mockImplementation(async (url: string) => {
+      const target = String(url);
+      if (target.endsWith('/principals/me')) {
+        return jsonResponse({ success: true, principal: humans[0] });
+      }
+      if (target.endsWith('/principals/roles')) {
+        return jsonResponse({ success: true, roles: [{ name: 'user', description: 'User' }] });
+      }
+      if (/\/principals\?/.test(target)) {
+        pageUrls.push(target);
+        const parsed = new URL(target, 'http://localhost');
+        const kind = parsed.searchParams.get('kind');
+        const limit = Number(parsed.searchParams.get('limit') || '50');
+        const offset = Number(parsed.searchParams.get('offset') || '0');
+        const filtered = kind ? allRows.filter(r => r.kind === kind) : allRows;
+        const slice = filtered.slice(offset, offset + limit);
+        return jsonResponse({
+          success: true,
+          principals: slice,
+          pagination: {
+            limit,
+            offset,
+            returned: slice.length,
+            total: filtered.length,
+            hasMore: offset + slice.length < filtered.length,
+            nextCursor: null,
+          },
+        });
+      }
+      return jsonResponse({ success: false }, false, 404);
+    });
+
+    render(<PrincipalsPage />);
+    for (const handle of ['admin', 'dithus', 'wadera', 'walter', 'system', 'ci-connector']) {
+      expect(await screen.findByRole('link', { name: `Open ${handle}` })).toBeInTheDocument();
+    }
+    expect(screen.getByRole('link', { name: 'Open agent-001' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Open agent-050' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Open agent-051' })).not.toBeInTheDocument();
+    expect(document.querySelector('.principals-count')?.textContent).toBe('66');
+    expect(screen.getByText('Showing 50 of 60')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Load more agent identities (showing 50 of 60 — 10 remaining)' })).toBeInTheDocument();
+
+    // Selecting a single kind pill disables the other kinds and queries ONLY that kind on filter changes.
+    pageUrls.length = 0;
+    await userEvent.click(screen.getByRole('button', { name: 'human' }));
+    expect(document.querySelector('.principals-count')?.textContent).toBe('4');
+    await userEvent.type(screen.getByLabelText('Search principals'), 'wad');
+    await waitFor(() => expect(pageUrls.some(u => u.includes('kind=human') && u.includes('q=wad'))).toBe(true));
+    expect(pageUrls.some(u => u.includes('kind=service'))).toBe(false);
+    expect(pageUrls.some(u => u.includes('kind=agent'))).toBe(false);
+
+    // Roles & passwords queries per kind so agent-* never crowds out humans in RolePanel or SetPasswordPanel.
+    pageUrls.length = 0;
+    await userEvent.click(screen.getByRole('tab', { name: 'Roles & passwords' }));
+    await screen.findByRole('heading', { name: /Passwords/ });
+    await waitFor(() => expect(pageUrls.some(u => u.includes('kind=human'))).toBe(true));
+    const pwTrigger = document.getElementById('axm-password-principal') as HTMLButtonElement;
+    await userEvent.click(pwTrigger);
+    expect(await screen.findByText(/dithus/)).toBeInTheDocument();
+    expect(screen.getByText(/wadera/)).toBeInTheDocument();
+    expect(screen.getByText(/walter/)).toBeInTheDocument();
+  });
+
+  test('passes server-side q, kind, status, and sort parameters to GET /principals', async () => {
+    const urls: string[] = [];
+    mockFetch.mockImplementation(async (url: string) => {
+      const target = String(url);
+      urls.push(target);
+      if (target.endsWith('/principals/me')) {
+        return jsonResponse({ success: true, principal: directory.find(p => p.id === 'own-1') });
+      }
+      return jsonResponse({
+        success: true,
+        principals: directory,
+        pagination: { limit: 50, offset: 0, sort: 'kind', returned: directory.length, total: directory.length, hasMore: false, nextCursor: null },
+      });
+    });
+    render(<PrincipalsPage />);
+    await screen.findByText('build-agent');
+    await userEvent.type(screen.getByLabelText('Search principals'), 'build');
+    await waitFor(() => expect(urls.some(u => u.includes('q=build'))).toBe(true));
+    await userEvent.click(screen.getByRole('button', { name: 'agent' }));
+    await waitFor(() => expect(urls.some(u => u.includes('kind=agent'))).toBe(true));
+    await userEvent.selectOptions(screen.getByLabelText('Status'), 'active');
+    await waitFor(() => expect(urls.some(u => u.includes('status=active'))).toBe(true));
+    await userEvent.selectOptions(screen.getByLabelText('Sort'), 'kind');
+    await waitFor(() => expect(urls.some(u => u.includes('sort=kind'))).toBe(true));
+  });
+
+  test('switches between Identities and Roles & passwords tabs cleanly', async () => {
+    routeMock();
+    render(<PrincipalsPage />);
+    await screen.findByText('build-agent');
+    expect(screen.getByRole('tab', { name: 'Identities' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByRole('heading', { name: /^Roles$/ })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('tab', { name: 'Roles & passwords' }));
+    expect(await screen.findByRole('heading', { name: /^Roles$/ })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Passwords/ })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Search principals')).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('tab', { name: 'Identities' }));
+    expect(await screen.findByText('build-agent')).toBeInTheDocument();
   });
 
   test('renders the directory grouped by kind', async () => {
@@ -216,5 +375,79 @@ describe('PrincipalsPage', () => {
     expect(handles('Non-active agent identities')).toEqual(['archive-agent-1', 'archive-agent-2']);
     await userEvent.selectOptions(screen.getByLabelText('Sort'), 'last-seen');
     expect(handles('Non-active agent identities')).toEqual(['archive-agent-2', 'archive-agent-1']);
+  });
+
+  test('renders active humans immediately at the top and shows loading state + preserves focus while Load more runs', async () => {
+    let resolvePage2!: (res: Response) => void;
+    const page2Promise = new Promise<Response>((resolve) => {
+      resolvePage2 = resolve;
+    });
+    const activeHumans = [
+      { id: 'hum-wad', kind: 'human' as const, handle: 'wadera', displayName: 'Wadera', status: 'active' as const, role: 'user', provenance: 'managed' as const },
+      { id: 'hum-wal', kind: 'human' as const, handle: 'walter', displayName: 'Walter', status: 'active' as const, role: 'admin', provenance: 'managed' as const },
+    ];
+    const disabledBatch = Array.from({ length: 48 }, (_, i) => ({
+      id: `hum-dis-${i + 1}`,
+      kind: 'human' as const,
+      handle: `c3-test-${String(i + 1).padStart(3, '0')}`,
+      displayName: null,
+      status: 'disabled' as const,
+      role: 'user',
+      provenance: 'managed' as const,
+    }));
+    const page2Rows = [
+      { id: 'hum-dis-49', kind: 'human' as const, handle: 'c3-test-049', displayName: null, status: 'disabled' as const, role: 'user', provenance: 'managed' as const },
+    ];
+    const requestedUrls: string[] = [];
+    mockFetch.mockImplementation(async (url: string) => {
+      const target = String(url);
+      requestedUrls.push(target);
+      if (target.endsWith('/principals/me')) return jsonResponse({ success: true, principal: activeHumans[1] });
+      if (target.endsWith('/principals/roles')) return jsonResponse({ success: true, roles: [{ name: 'user', description: 'User' }] });
+      if (target.includes('kind=human') && target.includes('cursor=pc1.page1')) {
+        return page2Promise;
+      }
+      if (target.includes('kind=human')) {
+        return jsonResponse({
+          success: true,
+          principals: [...activeHumans, ...disabledBatch],
+          pagination: { limit: 50, offset: 0, sort: 'handle', returned: 50, total: 109, hasMore: true, nextCursor: 'pc1.page1' },
+        });
+      }
+      return jsonResponse({
+        success: true,
+        principals: [],
+        pagination: { limit: 50, offset: 0, sort: 'handle', returned: 0, total: 0, hasMore: false, nextCursor: null },
+      });
+    });
+
+    render(<PrincipalsPage />);
+    expect(await screen.findByRole('link', { name: 'Open wadera' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Open walter' })).toBeInTheDocument();
+    const accountsTable = screen.getByRole('table', { name: 'Accounts' });
+    expect(accountsTable).toHaveTextContent('wadera');
+    expect(accountsTable).toHaveTextContent('walter');
+    expect(accountsTable).not.toHaveTextContent('c3-test-001');
+
+    const loadBtn = screen.getByRole('button', { name: 'Load more human identities (showing 50 of 109 — 59 remaining)' });
+    expect(loadBtn.className).toContain('btn-full');
+    loadBtn.focus();
+    expect(loadBtn).toHaveFocus();
+
+    await userEvent.click(loadBtn);
+    const loadingBtn = await screen.findByRole('button', { name: 'Loading more human identities…' });
+    expect(loadingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(loadingBtn).toHaveFocus();
+    // Clicking again while in-flight is ignored.
+    await userEvent.click(loadingBtn);
+    expect(requestedUrls.filter((u) => u.includes('cursor=pc1.page1'))).toHaveLength(1);
+
+    resolvePage2(jsonResponse({
+      success: true,
+      principals: page2Rows,
+      pagination: { limit: 50, offset: 50, sort: 'handle', returned: 1, total: 51, hasMore: false, nextCursor: null },
+    }));
+    expect(await screen.findByText('c3-test-049')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Load more human identities/ })).not.toBeInTheDocument();
   });
 });

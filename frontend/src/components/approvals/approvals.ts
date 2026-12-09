@@ -127,6 +127,100 @@ export interface HubOwnership {
  * renders it by its target type and never works authority out: the server
  * says who decides it and whether this session may.
  */
+
+export interface BulkSkippedCounts {
+  alreadyAtTarget: number;
+  ineligible: number;
+  unreadable?: number;
+}
+
+export interface BulkSampleItem {
+  ordinal: number;
+  objectType: 'task' | 'phase' | string;
+  objectId: string;
+  title: string;
+  projectId?: string;
+  phaseId?: string | null;
+  beforeState: Record<string, unknown>;
+  filingEligibility: string;
+  filingCode?: string | null;
+}
+
+export interface BulkSummary {
+  actionableCount: number;
+  skippedCounts: BulkSkippedCounts;
+  crossProject: boolean;
+  projectIds: string[];
+  omittedUnreadableProjectCount?: number;
+  omittedUnreadableCount?: number;
+  beforeHistogram: Record<string, number>;
+  verifierFlags?: Record<string, number>;
+  sampleItems: BulkSampleItem[];
+  snapshotHash?: string;
+}
+
+export interface BulkRunSummary {
+  id: string;
+  status: 'queued' | 'running' | 'completed' | 'completed_with_errors' | 'failed' | string;
+  totalItems: number;
+  appliedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  attemptCount: number;
+  startedAt: string | null;
+  finishedAt: string | null;
+  lastError: string | null;
+}
+
+export interface BulkDriftSummary {
+  leftSnapshotCount: number;
+  newlyMatchingCount: number | null;
+}
+
+export interface BulkPreviewResponse {
+  success: boolean;
+  eligible: boolean;
+  targetType: string;
+  bulkMode: 'explicit' | 'predicate';
+  matchedCount: number;
+  actionableCount: number;
+  skippedCounts: BulkSkippedCounts;
+  exceedsLimit: boolean;
+  limit: number;
+  crossProject: boolean;
+  projectIds: string[];
+  deciders: { rule: string };
+  beforeHistogram: Record<string, number>;
+  verifierFlags: Record<string, number>;
+  sampleItems: BulkSampleItem[];
+  bulkSelector: Record<string, unknown> | null;
+  previewHash: string | null;
+}
+
+export interface BulkItemRecord {
+  ordinal: number;
+  objectType: 'task' | 'phase' | string;
+  objectId: string;
+  title: string;
+  projectId?: string;
+  phaseId?: string | null;
+  beforeState: Record<string, unknown>;
+  filingEligibility: string;
+  filingCode: string | null;
+  applyStatus: string;
+  errorCode: string | null;
+  errorDetail: string | null;
+  appliedAt: string | null;
+}
+
+export interface BulkItemsPage {
+  items: BulkItemRecord[];
+  nextCursor: number | null;
+  totalSnapshotCount: number;
+  visibleMatchingCount: number;
+  omittedUnreadableCount: number;
+}
+
 export interface ChangeRequestFields {
   targetType: string;
   targetId: string | null;
@@ -150,6 +244,14 @@ export interface ChangeRequestFields {
   deciderStanding: string | null;
   relatedTaskId: string | null;
   relatedPhaseId: string | null;
+  bulkMode?: 'explicit' | 'predicate' | null;
+  bulkSelector?: Record<string, unknown> | null;
+  bulkSummary?: BulkSummary | null;
+  bulkTargetCount?: number | null;
+  bulkSnapshotHash?: string | null;
+  bulkDecisionDigest?: string | null;
+  bulkRun?: BulkRunSummary | null;
+  driftSummary?: BulkDriftSummary | null;
 }
 
 /** One edge of a change's relationship diff (design section 6). */
@@ -271,8 +373,17 @@ export interface ApprovalItem {
   credentialReferences?: Array<{ side: 'before' | 'after'; name: string; resolves: boolean }>;
   /** Hub view, kind `change`: the self-approval cases your administrator session lifts ('a': you, or your Connector/Agent, filed it). */
   selfCases?: string[];
+  selfApproved?: boolean;
   /** Hub view, a pending report.delete you decide (E767 amendment A1): approving would be refused because the Report is evidence on a Task you can read. */
   reportDeleteEvidence?: { blocked: boolean };
+  /** CC-2: live Task sealed-field fingerprints shown to a task.connector_selection decider. */
+  contentConsentSnapshot?: {
+    taskId: string;
+    currentDigest: string;
+    fields: Record<string, { value: unknown; sha256: string }>;
+    consentDigests: Record<string, string>;
+    requiredFields: string[];
+  } | null;
   /** The skill-review adapter's items (kind `skill-publish`). */
   skill?: { id: string; name: string; version: number; description: string; provenance: string };
   /**
@@ -452,3 +563,94 @@ export const pendingApprovals = createPolledResource<ApprovalItem[]>(async (sign
   if (!data || !Array.isArray(data.approvals)) throw new ReadFailure(response.status);
   return (data.approvals as ApprovalItem[]).filter((approval) => approval.status === 'pending');
 });
+
+export async function previewBulkChange(body: Record<string, unknown>): Promise<{ ok: boolean; status: number; data: any }> {
+  const response = await authenticatedFetch(`${API_BASE}/approvals/requests/preview-bulk`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => null);
+  return { ok: response.ok, status: response.status, data };
+}
+
+export async function fileBulkChange(body: Record<string, unknown>): Promise<{ ok: boolean; status: number; data: any }> {
+  const response = await authenticatedFetch(`${API_BASE}/approvals/requests/bulk`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => null);
+  return { ok: response.ok, status: response.status, data };
+}
+
+export async function fetchBulkItems(
+  approvalId: string,
+  params: { cursor?: number; limit?: number; filter?: string } = {},
+  signal?: AbortSignal,
+): Promise<BulkItemsPage> {
+  const qs = new URLSearchParams();
+  if (params.cursor !== undefined) qs.set('cursor', String(params.cursor));
+  if (params.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params.filter) qs.set('filter', params.filter);
+  const query = qs.toString();
+  const response = await authenticatedFetch(
+    `${API_BASE}/approvals/${encodeURIComponent(approvalId)}/bulk-items${query ? `?${query}` : ''}`,
+    { signal },
+  );
+  if (!response.ok) {
+    const err = await response.json().catch(() => null);
+    throw new Error(err?.message || `Failed to load bulk items (${response.status})`);
+  }
+  const data = await response.json();
+  return {
+    items: Array.isArray(data.items) ? data.items : [],
+    nextCursor: typeof data.nextCursor === 'number' ? data.nextCursor : null,
+    totalSnapshotCount: Number(data.totalSnapshotCount ?? 0),
+    visibleMatchingCount: Number(data.visibleMatchingCount ?? 0),
+    omittedUnreadableCount: Number(data.omittedUnreadableCount ?? 0),
+  };
+}
+
+export async function downloadBulkItemsCsv(
+  approvalId: string,
+  filter = 'all',
+): Promise<{ csv: string; omittedUnreadableCount: number }> {
+  const qs = new URLSearchParams({ format: 'csv', limit: '200', filter });
+  const response = await authenticatedFetch(
+    `${API_BASE}/approvals/${encodeURIComponent(approvalId)}/bulk-items?${qs.toString()}`,
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to export bulk items (${response.status})`);
+  }
+  const omitted = Number(response.headers.get('X-RelayHall-Omitted-Unreadable-Count') ?? '0');
+  const csv = await response.text();
+  return { csv, omittedUnreadableCount: Number.isFinite(omitted) ? omitted : 0 };
+}
+
+export function computeBulkAfterState(
+  beforeState: Record<string, unknown>,
+  requested: Record<string, unknown> | undefined,
+  filingEligibility: string,
+): Record<string, unknown> | null {
+  if (filingEligibility !== 'actionable' || !requested || Object.keys(requested).length === 0) {
+    return null;
+  }
+  return { ...beforeState, ...requested };
+}
+
+export function formatBulkStateSummary(
+  state: Record<string, unknown> | null | undefined,
+  labelOf?: (principalId: string) => string,
+): string {
+  if (!state || Object.keys(state).length === 0) return '—';
+  return Object.entries(state)
+    .map(([key, value]) => {
+      if (value === null || value === undefined || value === '') return `${key}: none`;
+      if (typeof value === 'string' && /PrincipalId$/i.test(key) && labelOf) {
+        return `${key}: ${labelOf(value)}`;
+      }
+      return `${key}: ${String(value)}`;
+    })
+    .join(', ');
+}

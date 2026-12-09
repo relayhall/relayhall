@@ -35,3 +35,27 @@ test('server rejection retains the draft and displays the refusal; revoked hint 
   rerender(<TaskSuccessCriteria task={task(false)} onSaved={refresh} />);
   expect(screen.queryByRole('button')).not.toBeInTheDocument();
 });
+// E1196.1: laid out like Notes and Description.
+test('no criteria reads as a plain line; a read-only viewer gets the list and no frame', () => {
+  render(<TaskSuccessCriteria task={{ id: 'empty-task', successCriteria: [], successCriteriaAccess: { allowed: false } } as unknown as Task} onSaved={vi.fn()} />);
+  expect(screen.getByRole('heading', { level: 3, name: 'Success criteria' })).toBeInTheDocument();
+  expect(screen.getByText('No success criteria are stored for the Verifier.')).toBeInTheDocument();
+  cleanup();
+  const { container } = render(<TaskSuccessCriteria task={{ id: 't', successCriteria: ['One', 'Two'], successCriteriaAccess: { allowed: false } } as unknown as Task} onSaved={vi.fn()} />);
+  const list = container.querySelector('ul.task-detail-structured-list');
+  expect(Array.from(list!.querySelectorAll('li')).map(item => item.textContent)).toEqual(['One', 'Two']);
+  expect(container.querySelector('.editable-frame')).toBeNull();
+});
+test('edit mode: the label sits above a full-width textarea and Save and Cancel share one row', () => {
+  const { container } = render(<TaskSuccessCriteria task={task(true)} onSaved={vi.fn()} />);
+  expect(container.querySelector('.editable-frame')).not.toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Edit success criteria' }));
+  const editor = container.querySelector('.task-detail-section-editor')!;
+  const children = Array.from(editor.children).map(child => child.tagName);
+  expect(children.slice(0, 3)).toEqual(['LABEL', 'TEXTAREA', 'DIV']);
+  const row = editor.querySelector('.task-detail-editor-actions')!;
+  expect(Array.from(row.querySelectorAll('button')).map(button => button.textContent)).toEqual(['Save success criteria', 'Cancel success criteria']);
+  expect(screen.getByLabelText('Success criteria (one check per line)')).toHaveValue('Independent evidence');
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel success criteria' }));
+  expect(screen.queryByLabelText('Success criteria (one check per line)')).toBeNull();
+});

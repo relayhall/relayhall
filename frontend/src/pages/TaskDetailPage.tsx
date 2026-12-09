@@ -1,35 +1,52 @@
 import { TaskAccountOwnershipPanel } from '../components/tasks/TaskAccountOwnershipPanel';
+import { TaskContentHoldSection } from '../components/tasks/TaskContentHoldSection';
 import { RequestChangeDrawerButton } from '../components/approvals/RequestChangeDrawer';
 import { useTaskActivity } from '../hooks/useTaskActivity';
-import { TaskActivityBadge } from '../components/tasks/TaskActivityBadge';
 import { useTaskAgentWrites } from '../hooks/useTaskAgentWrites';
-import { TaskAgentWriteLine } from '../components/tasks/TaskAgentWriteLine';
+import { TaskAgentWriteLine, agentWriteWords } from '../components/tasks/TaskAgentWriteLine';
+import { useTaskSessionActivity } from '../hooks/useTaskSessionActivity';
+import { TaskSessionLine, sessionActivityWords } from '../components/tasks/TaskSessionLine';
+import { taskWorkState } from '../components/tasks/taskWorkState';
+import { MENU_FOLD_KEYS, formsAtLevel, lastAppliedStep, planHeaderFold, rowWidthAtLevel, type FoldForm, type FoldItem, type FoldKey } from '../components/tasks/taskHeaderFold';
 import { TaskAgentSessionsPanel } from '../components/tasks/TaskAgentSessionsPanel';
-import { ContextPreview, ContextPreviewTrigger, ContextPreviewPanel } from '../components/BriefContextPreview';
+import { ContextPreview, ContextPreviewTrigger, ContextPreviewPanel, usePreviewDisclosure } from '../components/BriefContextPreview';
 import { ShareButton } from '../components/access/ShareButton';
+import { OpenInAccessMapLink, useAccessMapLinkAllowed } from '../components/accessMap/OpenInAccessMapLink';
 import { TaskTextSectionEditor as EditableSection } from '../components/tasks/TaskTextSectionEditor';
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ChevronLeft, Copy, Lock, Maximize2, Minimize2, MoreHorizontal, PanelRight } from 'lucide-react';
+import { AlertOctagon, AlertTriangle, ChevronLeft, Copy, FileText, GitFork, Info, Lock, Maximize2, Minimize2, MoreHorizontal, PanelRight, PauseCircle, RotateCcw, Share2, Undo2, UserCheck, Zap } from 'lucide-react';
 import { Link, Navigate, useHref, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { DueAtResolution, SubtaskStatus, SubtaskTransitionDetails, Task, TaskDueAtWrite, TaskExecutionProfile, TaskPriority, TaskStatus, TaskWritePayload } from '../types/task';
-import ExecutionProfileEditor from '../components/tasks/ExecutionProfileEditor';
+import { DueAtResolution, SubtaskStatus, SubtaskTransitionDetails, Task, TaskDueAtWrite, TaskPriority, TaskStatus, TaskWritePayload } from '../types/task';
+import { TaskRoleProfilesSection, type TaskRoleProfilesSectionProps } from '../components/tasks/TaskRoleProfilesSection';
+import { CREATED_PARKED_TEXT } from '../components/tasks/RoleNeedsAdjustmentNotice';
+import { formatExecutionWriteNotice } from '../components/tasks/roleProfiles';
 import TaskAccessVehicle from '../components/tasks/TaskAccessVehicle';
 import { authenticatedFetch } from '../utils/auth';
 import { TaskSuccessCriteria } from '../components/tasks/TaskSuccessCriteria';
 import { TaskDependenciesField, TaskDependentsList } from '../components/tasks/TaskDependenciesField';
-import { TaskReportLinksField } from '../components/tasks/TaskReportLinksField';
+import { TaskReportsUnified } from '../components/tasks/TaskReportLinksField';
+import { KnowledgeDocumentUpload } from '../components/knowledge/KnowledgeDocumentUpload';
+import { KnowledgeAttachmentPreview } from '../components/knowledge/KnowledgeAttachmentPreview';
+import { KnowledgeDocumentLinkDialog, UNAVAILABLE_DOCUMENT_MESSAGE, type KnowledgeDocumentAttachmentData } from '../components/knowledge/KnowledgeDocumentLinkDialog';
+import { formatBytes, uploadableDocumentSourcesOf } from '../components/knowledge/knowledgeDocumentUpload';
+import type { KnowledgeSource } from '../components/knowledge/knowledgeModel';
+import { makeIdempotencyKey } from '../utils/resources';
+import { TaskDetailColumnHeader, handleColumnExpandEscape, useCurrentSection } from '../components/tasks/TaskDetailColumn';
 import { getTaskBoardOriginBoardUrl } from '../utils/taskBoardNavigation';
 import { useRelayHallConfig } from '../contexts/RelayHallConfigContext';
 import { useOptionalToast } from '../contexts/ToastContext';
 import { taskDetailSectionsFor } from '../components/tasks/taskDetailSectionRegistry';
 import { parseTaskDetailSections } from '../components/tasks/taskDetailSections';
 import { renderTaskMarkdown } from '../components/tasks/renderTaskMarkdown';
+import { MarkdownHtml } from '../components/markdown/MarkdownHtml';
 import { SubtaskList } from '../components/tasks/SubtaskList';
+import { subtaskStatusOf } from '../components/tasks/SubtaskProgressBar';
 import { NativeReviewPanel, ReviewEvidenceBreakdown, latestTaskReviewDecision, supersessionControlTaskId, useNativeReviews } from '../components/tasks/NativeReviewPanel';
 import { NativeExecutionPanel } from '../components/tasks/NativeExecutionPanel';
 import { TaskTimeline } from '../components/tasks/TaskTimeline';
 import { PrincipalName, principalDisplayLabel, usePrincipalDirectory, type DirectoryPrincipal } from '../components/principals/principalDirectory';
+import { IdentityPicker } from '../components/principals/IdentityPicker';
 import { VerifierReviewBanner } from '../components/tasks/VerifierReviewBanner';
 import { VerificationNoneBadge, verificationModeLabel } from '../components/tasks/VerificationNoneBadge';
 import { useMyPrincipal } from '../hooks/usePrincipals';
@@ -37,8 +54,9 @@ import { useWebSocket } from '../hooks/useWebSocket';
 import { PhaseName, PhaseSelect } from '../components/tasks/PhaseSelect';
 import { Button } from '../components/Button';
 import { IconButton } from '../components/ui/IconButton';
+import { useLabelTips } from '../components/ui/LabelTip';
 import { Select } from '../components/ui/Select';
-import { DueAtInput, EditableFrame, ModelInput, PersonalitySelect, PrioritySelect, ProjectSelect, StatusSelect, TagsInput, TASK_STATUS_OPTIONS, ThinkingSelect, parseTagsInput } from '../components/tasks/taskFieldEditors';
+import { DueAtInput, EditableFrame, PrioritySelect, ProjectSelect, StatusSelect, TagsInput, TASK_STATUS_OPTIONS, parseTagsInput } from '../components/tasks/taskFieldEditors';
 import './TaskDetailPage.css';
 import { dueTone, formatDateTime, formatDateTimeLong, formatInstantUtc, formatRelativeDue } from '../utils/dateFormat';
 
@@ -88,9 +106,14 @@ export function reportPathGuidance(task: Task): string | null {
 }
 
 interface TaskReference {
+  id?: string;
   kind?: string;
   provenance?: string;
   value?: unknown;
+  label?: string;
+  target_uri?: string | null;
+  target_id?: string | null;
+  document?: KnowledgeDocumentAttachmentData;
 }
 
 export class TaskDetailRequestError extends Error {
@@ -101,6 +124,7 @@ export class TaskDetailRequestError extends Error {
      *  refusal that names `dueAt` is shown ON the deadline control rather than
      *  only in the page banner, so it is announced where it happened. */
     public readonly field?: string,
+    public readonly code?: string,
   ) {
     super(message);
   }
@@ -167,15 +191,37 @@ async function patchTaskDetail(taskId: string, updates: TaskWritePayload): Promi
   if (!response.ok || !data.success) {
     throw new TaskDetailRequestError(response.status, data.error || data.message || 'The Task update was rejected.', typeof data.details?.field === 'string' ? data.details.field : (typeof data.field === 'string' ? data.field : undefined));
   }
+  const warning = formatExecutionWriteNotice(data);
   return {
     task: (data.task || updates) as Task,
-    warning: typeof data.warning === 'string' ? data.warning : undefined,
+    warning,
     // Card 7d38a6e0: present when the deadline was sent as a wall clock plus a
     // zone. It carries the offset the server used and whether that clock was
     // ambiguous, which is the one thing a reader cannot work out for
     // themselves from an echoed UTC instant.
     dueAtResolution: (data.dueAtResolution || undefined) as DueAtResolution | undefined,
   };
+}
+
+async function transitionTaskSubtask(
+  task: Task,
+  subtaskId: string,
+  nextStatus: SubtaskStatus,
+  details?: SubtaskTransitionDetails,
+): Promise<void> {
+  const index = (task.subtasks ?? []).findIndex(subtask => subtask.id === subtaskId);
+  if (index < 0) throw new Error('The subtask no longer exists.');
+  const currentStatus = subtaskStatusOf(task.subtasks[index]);
+  let path = `${API_BASE_URL}/tasks/${encodeURIComponent(task.id)}/subtasks/by-id/${encodeURIComponent(subtaskId)}/status`;
+  let method: 'PATCH' | 'POST' = 'PATCH';
+  let body: Record<string, unknown> = { status: nextStatus, reviewNote: details?.reviewNote, blockedReason: details?.blockedReason };
+  const positionalRoot = `${API_BASE_URL}/tasks/${encodeURIComponent(task.id)}/subtasks/${index}`;
+  if (!task.ownerControl && nextStatus === 'completed') { path = `${positionalRoot}/approve`; method = 'POST'; body = {}; }
+  else if (!task.ownerControl && currentStatus === 'review' && nextStatus === 'empty') { path = `${positionalRoot}/reject`; method = 'POST'; body = { note: details?.reviewNote }; }
+  else if (!task.ownerControl && nextStatus === 'skipped') { path = `${positionalRoot}/skip`; method = 'POST'; body = {}; }
+  const response = await authenticatedFetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await readEnvelope(response);
+  if (!response.ok || !data.success) throw new Error(data.error || data.message || 'The subtask lifecycle transition was rejected.');
 }
 
 /** Report the server-selected offset for every zoned write, including folds. */
@@ -185,18 +231,212 @@ export function dueAtAmbiguityNote(resolution?: DueAtResolution): string {
     + `(UTC${resolution.offset}). If the local time happens twice, the server uses the offset after the clock change.`;
 }
 
-/** The agent-write line (contract v2), then the Assignee heartbeat line (v1),
- * which leaves the board card but stays here (owner answer Q2 A). Each has its
- * own refresh loop; the time of the write is a tab stop that shows the exact
- * time when focused. */
-function TaskDetailActivity({ task }: { task: Task }) {
+/**
+ * E1418: in the row's last-resort scroll mode (a phone too narrow for the
+ * controls that never fold) a popover inside the row would be clipped by the
+ * scroller, so it is placed against the viewport instead, under its trigger.
+ * Returns the custom properties the --viewport popover class reads.
+ */
+function useViewportPopover(
+  enabled: boolean,
+  open: boolean,
+  anchorRef: React.RefObject<HTMLElement>,
+  popoverRef: React.RefObject<HTMLElement>,
+  align: 'start' | 'end',
+): CSSProperties | undefined {
+  const [style, setStyle] = useState<CSSProperties | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!enabled || !open) { setStyle(undefined); return undefined; }
+    const place = () => {
+      const anchor = anchorRef.current;
+      const popover = popoverRef.current;
+      if (!anchor || !popover) return;
+      const box = anchor.getBoundingClientRect();
+      const viewport = document.documentElement.clientWidth || window.innerWidth;
+      const width = popover.getBoundingClientRect().width;
+      const margin = 12;
+      const left = align === 'start'
+        ? Math.min(Math.max(margin, box.left), Math.max(margin, viewport - width - margin))
+        : Math.max(margin, Math.min(box.right - width, viewport - width - margin));
+      setStyle({ '--task-header-popover-top': `${Math.round(box.bottom + 4)}px`, '--task-header-popover-left': `${Math.round(left)}px` } as CSSProperties);
+    };
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [enabled, open, anchorRef, popoverRef, align]);
+  return style;
+}
+
+/**
+ * E1418 (card 08e36f18, design 49dae6fb section 2): the header chip's inputs
+ * and its state, read once per header. The ruler and the chip share it, so the
+ * measured word is the shown word.
+ */
+function useTaskWork(task: Task) {
   const { me } = useMyPrincipal();
+  const { directory } = usePrincipalDirectory();
+  const key = task.id.toLowerCase();
   const writes = useTaskAgentWrites([task.id], me?.id ?? null);
   const activity = useTaskActivity([task], me?.id ?? null);
-  return <>
-    <TaskAgentWriteLine write={writes.get(task.id.toLowerCase())} focusableTime />
-    <TaskActivityBadge activity={activity.get(task.id.toLowerCase())} />
-  </>;
+  const sessions = useTaskSessionActivity([task.id], me?.id ?? null);
+  const write = writes.get(key);
+  const heartbeat = activity.get(key);
+  const sessionActivity = sessions.get(key);
+  const assignee = task.assigneePrincipalId ?? task.ownerPrincipalId ?? null;
+  const work = taskWorkState(task, heartbeat, sessionActivity, write, {
+    assigneeName: assignee ? principalDisplayLabel(directory?.get(assignee), assignee) : null,
+    verifierName: task.verifierPrincipalId ? principalDisplayLabel(directory?.get(task.verifierPrincipalId), task.verifierPrincipalId) : null,
+  });
+  return { work, write, sessionActivity };
+}
+
+type TaskWork = ReturnType<typeof useTaskWork>;
+
+/**
+ * Header v2 (card 650220f6), chip semantics per E1418: the chip says whether
+ * the Task is being worked (taskWorkState), with the details on hover/focus
+ * and in a click/tap popover. Board cards and the Map keep their own lines.
+ */
+function TaskDetailActivity({ taskWork, dotOnly, viewportPopover }: { taskWork: TaskWork; dotOnly: boolean; viewportPopover: boolean }) {
+  const { work, write, sessionActivity } = taskWork;
+  const [pinned, setPinned] = useState(false);
+  const [hoverOpen, setHoverOpen] = useState(false);
+  const [popoverShift, setPopoverShift] = useState(0);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  // Escape returns focus to the chip; that focus must not reopen what Escape closed.
+  const keepClosedRef = useRef(false);
+  const open = pinned || hoverOpen;
+
+  const cancelHoverClose = () => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => cancelHoverClose(), []);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+        setPinned(false);
+        setHoverOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [open]);
+
+  // The popover opens under the chip and is pulled back inside the viewport
+  // when the chip sits near its end (a phone).
+  const viewportStyle = useViewportPopover(viewportPopover, open, triggerRef, popoverRef, 'start');
+
+  useLayoutEffect(() => {
+    if (!open || viewportPopover) { setPopoverShift(0); return; }
+    const popover = popoverRef.current;
+    if (!popover) return;
+    const box = popover.getBoundingClientRect();
+    const viewport = document.documentElement.clientWidth || window.innerWidth;
+    const margin = 12;
+    const over = box.right - popoverShift - (viewport - margin);
+    const next = over > 0 ? -Math.min(over, Math.max(0, box.left - popoverShift - margin)) : 0;
+    if (Math.abs(next - popoverShift) > 0.5) setPopoverShift(next);
+  }, [open, popoverShift, viewportPopover]);
+
+  if (work.kind === 'hidden') return null;
+
+  const writeWords = work.showAgentWriteLine && write ? agentWriteWords(write) : null;
+  const sessionWords = work.showSessionLine && sessionActivity ? sessionActivityWords(sessionActivity) : null;
+  const details = [writeWords?.sentence, ...work.lines, sessionWords?.sentence, work.editedLine].filter(Boolean).join(' · ');
+  const summary = details ? `${work.label} · ${details}` : work.label;
+
+  return (
+    <div
+      ref={wrapRef}
+      className="task-header-activity"
+      onMouseEnter={() => {
+        cancelHoverClose();
+        setHoverOpen(true);
+      }}
+      onMouseLeave={() => {
+        cancelHoverClose();
+        closeTimerRef.current = window.setTimeout(() => setHoverOpen(false), 160);
+      }}
+      onFocus={() => {
+        cancelHoverClose();
+        if (keepClosedRef.current) return;
+        setHoverOpen(true);
+      }}
+      onBlur={event => {
+        keepClosedRef.current = false;
+        if (!pinned && wrapRef.current && !wrapRef.current.contains(event.relatedTarget as Node | null)) {
+          cancelHoverClose();
+          closeTimerRef.current = window.setTimeout(() => setHoverOpen(false), 120);
+        }
+      }}
+      onKeyDown={event => {
+        if (event.key === 'Escape' && open) {
+          event.stopPropagation();
+          setPinned(false);
+          setHoverOpen(false);
+          keepClosedRef.current = true;
+          triggerRef.current?.focus();
+        }
+      }}
+    >
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`task-header-activity-trigger task-activity task-header-activity-trigger--${work.tone}${dotOnly ? ' task-header-activity-trigger--dot' : ''}`}
+        aria-expanded={open}
+        aria-controls="task-header-activity-popover"
+        title={summary}
+        data-work-state={work.kind}
+        onClick={() => {
+          cancelHoverClose();
+          if (pinned) {
+            setPinned(false);
+            setHoverOpen(false);
+          } else {
+            setPinned(true);
+            setHoverOpen(false);
+          }
+        }}
+      >
+        {work.tone === 'attention'
+          ? <AlertTriangle size={16} aria-hidden="true" className="task-header-activity-icon" />
+          : <span className={`task-header-activity-dot task-header-activity-dot--${work.tone}`} aria-hidden="true" />}
+        <span className="task-header-activity-label">{work.label}</span>
+        {details ? <span className="sr-only">{` · ${details}`}</span> : null}
+      </button>
+
+      {open ? (
+        <div
+          ref={popoverRef}
+          id="task-header-activity-popover"
+          className={`task-header-activity-popover${viewportPopover ? ' task-header-popover--viewport' : ''}`}
+          role="region"
+          aria-label="Task activity details"
+          style={viewportPopover ? viewportStyle : popoverShift ? { insetInlineStart: `${popoverShift}px` } : undefined}
+        >
+          {work.showAgentWriteLine ? <TaskAgentWriteLine write={write} focusableTime /> : null}
+          {work.lines.map(line => <span key={line} className="task-header-activity-line">{line}</span>)}
+          {work.showSessionLine ? <TaskSessionLine activity={sessionActivity} /> : null}
+          {work.editedLine ? (
+            <span className="task-header-activity-line task-header-activity-line--edited" data-testid="task-header-edited-line">{work.editedLine}</span>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -216,6 +456,12 @@ function DateValue({ value }: { value?: string | null }) {
  * saved Links edit always sends the Task's report set back unchanged.
  */
 const isReportLink = (link: { type: string }) => link.type === 'report';
+
+export const REFERENCES_PREVIEW_LIMIT = 3;
+
+export function isReportReference(reference: TaskReference): boolean {
+  return (reference.kind || '').trim().toLowerCase() === 'report';
+}
 
 function TaskDetailState({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   const { taskId = '' } = useParams<{ taskId: string }>();
@@ -268,13 +514,14 @@ function TaskRegionNavigation({ route }: { route: string }) {
 }
 
 function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { task: Task; update: (updates: TaskWritePayload, onSuccess?: () => void) => void; onEditingChange: (editing: boolean) => void; dueRefusal: string | null; onDueEdited: () => void }) {
-  type RailEditor = 'project' | 'phase' | 'tags' | 'due' | 'execution' | 'shepherd' | 'verifier' | 'links';
+  type RailEditor = 'project' | 'phase' | 'tags' | 'due' | 'shepherd' | 'verifier' | 'links';
   type ProjectOption = { id: string; name: string };
   type DependencyTask = { id: string; title: string; status?: TaskStatus };
   const [activeEditor, setActiveEditor] = useState<RailEditor | null>(null);
   const [shepherdDraft, setShepherdDraft] = useState('');
   const [verifierDraft, setVerifierDraft] = useState('');
   const [rolesError, setRolesError] = useState('');
+  const [rolesNotice, setRolesNotice] = useState('');
   const [linksDraft, setLinksDraft] = useState<Array<{ type: string; title: string; url: string }>>([]);
   const [linkTitleDraft, setLinkTitleDraft] = useState('');
   const [linkUrlDraft, setLinkUrlDraft] = useState('');
@@ -282,20 +529,87 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
   const { directory } = usePrincipalDirectory();
   // Card 41e24358: "Set Verifier" on the Review banner for those the roles
   // route admits - the Task's Shepherd or an administrator (the server decides).
-  const { me, scopes: myScopes } = useMyPrincipal();
-  const canAssignRoles = Boolean(me && (me.id === task.shepherdPrincipalId
-    || ['admin', 'operator', 'orchestrator'].includes(String(me.role || '').toLowerCase())))
-    || Boolean(myScopes?.includes('root'));
-  const activePrincipals: DirectoryPrincipal[] = Array.from(directory?.values() ?? []).filter(principal => principal.status === 'active');
+  const { scopes: myScopes } = useMyPrincipal();
+  const [uploadSources, setUploadSources] = useState<KnowledgeSource[]>([]);
+  const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
+  const [linkDialogOpen, setLinkDialogOpen] = useState(false);
+  const [previewReferenceKey, setPreviewReferenceKey] = useState<string | null>(null);
+  const [referencesExpanded, setReferencesExpanded] = useState(false);
+  useEffect(() => {
+    setReferencesExpanded(false);
+    setPreviewReferenceKey(null);
+  }, [task.id]);
+  const hasTaskWriteScopes = myScopes === undefined || myScopes === null
+    || myScopes.includes('root')
+    || myScopes.includes('tasks:write');
+  const hasTaskDocScopes = myScopes === undefined || myScopes === null
+    || myScopes.includes('root')
+    || (myScopes.includes('tasks:write') && myScopes.includes('knowledge-documents:write'));
+  useEffect(() => {
+    if (!hasTaskDocScopes) {
+      setUploadSources([]);
+      return undefined;
+    }
+    let live = true;
+    void authenticatedFetch(`${API_BASE_URL}/knowledge-sources`)
+      .then((res) => (res && res.ok ? res.json() : null))
+      .then((data: { sources?: KnowledgeSource[] } | null) => {
+        if (!live) return;
+        const list = Array.isArray(data?.sources) ? uploadableDocumentSourcesOf(data.sources) : [];
+        setUploadSources(list);
+      })
+      .catch(() => {
+        if (live) setUploadSources([]);
+      });
+    return () => { live = false; };
+  }, [hasTaskDocScopes]);
+  // Card b3d8b1d5 (RELAYHAL-13): the server decides who may change the
+  // Shepherd or set the Verifier. GET /tasks/{id} carries `roleEditAccess`,
+  // asked of the roles door's own checks; no role, scope or Task identity is
+  // read here to guess. An absent hint disables both controls. Clearing the
+  // Verifier needs the Shepherd change's standing, so it follows `shepherd`.
+  const canEditShepherd = task.roleEditAccess?.shepherd?.allowed === true;
+  const canAssignRoles = task.roleEditAccess?.verifier?.allowed === true;
+  const canClearVerifier = canEditShepherd;
+  const shepherdEditDisabled = !canEditShepherd;
+  const verifierEditDisabled = !canAssignRoles;
+  const shepherdDisabledReason = 'Only the Task owner or an administrator may change the Shepherd.';
+  const verifierDisabledReason = 'Only the Task owner, Shepherd, or an administrator may change the Verifier.';
+  const allPrincipals: DirectoryPrincipal[] = Array.from(directory?.values() ?? []);
+  // v3.8 §5.3 (E1341): existing Agents are never listed in role pickers —
+  // Agents are created automatically only when needed.
+  const activePrincipals: DirectoryPrincipal[] = allPrincipals.filter(
+    principal => principal.status === 'active' && principal.kind !== 'agent',
+  );
+  const legacyAgentTrailingOption = (principalId: string | null | undefined) => {
+    if (!principalId) return [];
+    const principal = directory?.get(principalId);
+    if (!principal || principal.kind !== 'agent') return [];
+    return [{ value: principalId, label: `${principalDisplayLabel(principal, principalId)} (Agent)` }];
+  };
   const endRolesEditor = () => { setRolesError(''); endEditor(); };
   // Role assignment goes over the DEDICATED server-owned surface (§8): the
-  // generic PATCH rejects these fields; server errors surface verbatim.
-  const saveRoles = async (body: { shepherdPrincipalId?: string; verifierPrincipalId?: string | null }) => {
+  // generic PATCH rejects these fields; authorization failures map cleanly.
+  const saveRoles = async (body: { shepherdPrincipalId?: string | null; verifierPrincipalId?: string | null }) => {
     setRolesError('');
+    setRolesNotice('');
     try {
       const response = await authenticatedFetch(`${API_BASE_URL}/tasks/${task.id}/roles`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const data = await response.json().catch(() => ({}));
-      if (!response.ok || data.success === false) { setRolesError(data.message || data.error || 'The role assignment was rejected.'); return; }
+      if (!response.ok || data.success === false) {
+        const rawMsg = typeof data.message === 'string' ? data.message : typeof data.error === 'string' ? data.error : '';
+        if (response.status === 403 || data.code === 'OWNER_OR_ADMIN_REQUIRED' || /not authorized/i.test(rawMsg)) {
+          setRolesError('Only the Task owner, Shepherd, or an administrator may change this role.');
+          return;
+        }
+        setRolesError(rawMsg || 'The role assignment was rejected.');
+        return;
+      }
+      // Card 3402be18 (E1255): a person's Verifier change; the server says what followed in the profile.
+      const followed = Array.isArray(data.warnings)
+        ? data.warnings.find((warning: { code?: string; message?: string }) => warning?.code === 'VERIFIER_PROFILE_FOLLOWED')
+        : undefined;
+      if (followed?.message) setRolesNotice(String(followed.message));
       queryClient.invalidateQueries({ queryKey: ['task-detail'] });
       endEditor();
     } catch { setRolesError('The role assignment could not be sent.'); }
@@ -308,10 +622,7 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
   // will be SENT — a wall clock with its zone after an edit, the stored
   // instant verbatim when the clock was not touched.
   const [dueDraft, setDueDraft] = useState<TaskDueAtWrite>(task.dueAt ?? null);
-  const [executionDraft, setExecutionDraft] = useState<TaskExecutionProfile | null>(task.executionProfile ?? null);
-  const [modelDraft, setModelDraft] = useState(task.model || '');
-  const [thinkingDraft, setThinkingDraft] = useState(task.thinking || '');
-  const [personalityDraft, setPersonalityDraft] = useState(task.personalityId || '');
+
   const personalitiesQuery = useQuery({
     queryKey: ['task-detail-personalities'],
     queryFn: async () => {
@@ -321,7 +632,49 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
       return (data.personalities || []) as Array<{ id: string; name: string; slug: string }>;
     },
   });
-  const references = ((task as Task & { references?: TaskReference[] }).references || []);
+  const referencesQuery = useQuery({
+    queryKey: ['task-detail-references', task.id],
+    queryFn: async () => {
+      try {
+        const response = await authenticatedFetch(`${API_BASE_URL}/tasks/${task.id}/references`);
+        if (!response || !response.ok) return null;
+        const data = await readEnvelope(response);
+        if (!data || !data.success || !Array.isArray(data.references)) return null;
+        return data.references as TaskReference[];
+      } catch {
+        return null;
+      }
+    },
+  });
+  const references = referencesQuery.data ?? ((task as Task & { references?: TaskReference[] }).references || []);
+  const visibleReferences = useMemo(
+    () => references.filter((reference) => !isReportReference(reference)),
+    [references],
+  );
+  const shownReferences =
+    visibleReferences.length > REFERENCES_PREVIEW_LIMIT && !referencesExpanded
+      ? visibleReferences.slice(0, REFERENCES_PREVIEW_LIMIT)
+      : visibleReferences;
+  const nonReportLinksCount = useMemo(
+    () => (task.links || []).filter((link) => !isReportLink(link)).length,
+    [task.links],
+  );
+  const linkHandleToTask = useCallback(async (handle: string) => {
+    const response = await authenticatedFetch(`${API_BASE_URL}/tasks/${task.id}/references`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': makeIdempotencyKey(),
+      },
+      body: JSON.stringify({ kind: 'knowledge-document', handle }),
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data?.success) {
+      throw new Error(data?.message || data?.error || UNAVAILABLE_DOCUMENT_MESSAGE);
+    }
+    await queryClient.invalidateQueries({ queryKey: ['task-detail-references', task.id] });
+    await queryClient.invalidateQueries({ queryKey: ['task-detail'] });
+  }, [task.id, queryClient]);
   const executionOptions = Object.entries(task.executionProfile?.options || {});
   const projectsQuery = useQuery({
     queryKey: ['task-detail-projects'],
@@ -341,6 +694,8 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
       return { dependsOn: (data.dependsOn || []) as DependencyTask[], blockedBy: (data.blockedBy || []) as DependencyTask[] };
     },
   });
+  const textLocked = Boolean(task.textLock?.locked);
+  const textLockReason = task.textLock?.reason || 'This Task is being worked on. Its text cannot be changed until the run ends or the Task is released.';
   const projects = projectsQuery.data || [];
   const currentProject = projects.find(project => project.name === task.project);
   const beginEditor = (editor: RailEditor) => {
@@ -348,80 +703,162 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
     if (editor === 'phase') setPhaseDraft(task.phaseId || '');
     if (editor === 'tags') setTagsDraft(task.tags?.join(', ') || '');
     if (editor === 'due') { setDueDraft(task.dueAt ?? null); onDueEdited(); }
-    if (editor === 'execution') {
-      setExecutionDraft(task.executionProfile ?? null);
-      setModelDraft(task.model || '');
-      setThinkingDraft(task.thinking || '');
-      setPersonalityDraft(task.personalityId || '');
-    }
+
     setActiveEditor(editor);
     onEditingChange(true);
   };
   const endEditor = () => { setActiveEditor(null); onEditingChange(false); };
   const placement = <section className="task-detail-rail-group"><h3>Placement</h3><dl>
-    <Field label="Project">{activeEditor === 'project' ? <div className="task-detail-field-editor"><ProjectSelect projects={projects} value={projectDraft} onChange={setProjectDraft} /><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => { const selected = projects.find(project => project.id === projectDraft); update({ project: selected?.name || undefined, phaseId: selected?.name === task.project ? task.phaseId : null }); endEditor(); }}>Save Project</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Project</Button></div></div> : <EditableFrame label="Project" onEdit={() => beginEditor('project')}><span>{task.project || 'No Project'}</span></EditableFrame>}</Field>
-    <Field label="Phase">{activeEditor === 'phase' ? <div className="task-detail-field-editor"><PhaseSelect projectId={currentProject?.id || null} value={phaseDraft} currentPhase={task.phaseId ? { id: task.phaseId, name: 'Current phase' } : null} onChange={setPhaseDraft} /><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => { update({ phaseId: phaseDraft || null }); endEditor(); }}>Save Phase</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Phase</Button></div></div> : <EditableFrame label="Phase" disabled={!currentProject} onEdit={() => beginEditor('phase')}><span>{task.phaseId ? <PhaseName phaseId={task.phaseId} /> : 'No phase (backlog)'}</span></EditableFrame>}</Field>
-    <Field label="Tags">{activeEditor === 'tags' ? <div className="task-detail-field-editor"><label className="sr-only" htmlFor="task-detail-tags-editor">Tags</label><TagsInput id="task-detail-tags-editor" value={tagsDraft} onChange={setTagsDraft} /><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => { update({ tags: parseTagsInput(tagsDraft) }); endEditor(); }}>Save Tags</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Tags</Button></div></div> : <EditableFrame label="Tags" onEdit={() => beginEditor('tags')}>{task.tags?.length ? <ul className="task-detail-chip-list">{task.tags.map(tag => <li key={tag}>{tag}</li>)}</ul> : <span>No Tags</span>}</EditableFrame>}</Field>
+    <Field label="Project">{activeEditor === 'project' ? <div className="task-detail-field-editor"><ProjectSelect projects={projects} value={projectDraft} onChange={setProjectDraft} /><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => { const selected = projects.find(project => project.id === projectDraft); update({ project: selected?.name || undefined, phaseId: selected?.name === task.project ? task.phaseId : null }); endEditor(); }}>Save Project</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Project</Button></div></div> : <EditableFrame label="Project" disabled={textLocked} disabledReason={textLockReason} onEdit={() => beginEditor('project')}><span>{task.project || 'No Project'}</span></EditableFrame>}</Field>
+    <Field label="Phase">{activeEditor === 'phase' ? <div className="task-detail-field-editor"><PhaseSelect projectId={currentProject?.id || null} value={phaseDraft} currentPhase={task.phaseId ? { id: task.phaseId, name: 'Current phase' } : null} onChange={setPhaseDraft} /><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => { update({ phaseId: phaseDraft || null }); endEditor(); }}>Save Phase</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Phase</Button></div></div> : <EditableFrame label="Phase" disabled={!currentProject || textLocked} disabledReason={textLocked ? textLockReason : undefined} onEdit={() => beginEditor('phase')}><span>{task.phaseId ? <PhaseName phaseId={task.phaseId} /> : 'No phase (backlog)'}</span></EditableFrame>}</Field>
+    <Field label="Tags">{activeEditor === 'tags' ? <div className="task-detail-field-editor"><label className="sr-only" htmlFor="task-detail-tags-editor">Tags</label><TagsInput id="task-detail-tags-editor" value={tagsDraft} onChange={setTagsDraft} /><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => { update({ tags: parseTagsInput(tagsDraft) }); endEditor(); }}>Save Tags</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Tags</Button></div></div> : <EditableFrame label="Tags" disabled={textLocked} disabledReason={textLockReason} onEdit={() => beginEditor('tags')}>{task.tags?.length ? <ul className="task-detail-chip-list">{task.tags.map(tag => <li key={tag}>{tag}</li>)}</ul> : <span>No Tags</span>}</EditableFrame>}</Field>
     <Field label="Due">{activeEditor === 'due' ? <div className="task-detail-field-editor"><label className="sr-only" htmlFor="task-detail-due-editor">Due</label><DueAtInput id="task-detail-due-editor" value={task.dueAt ?? null} refusal={dueRefusal} onChange={next => { setDueDraft(next); onDueEdited(); }} /><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" disabled={dueRefusal !== null} onClick={() => { update({ dueAt: dueDraft }, endEditor); }}>Save Due</Button><Button variant="secondary" size="compact" onClick={() => { setDueDraft(null); onDueEdited(); update({ dueAt: null }, endEditor); }}>Clear Due</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Due</Button></div></div> : <EditableFrame label="Due" onEdit={() => beginEditor('due')}>{task.dueAt ? <span className={`task-detail-due task-detail-due--${dueTone(task.dueAt)}`}>{formatDateTimeLong(task.dueAt)}<span className="task-detail-due-relative">{` — ${formatRelativeDue(task.dueAt)}`}</span></span> : <span>No due date</span>}</EditableFrame>}</Field>
   </dl></section>;
   const dependencyTasks = dependenciesQuery.data?.dependsOn || [];
   const dependentTasks = dependenciesQuery.data?.blockedBy || [];
+  const effectiveOwnerId =
+    task.accountOwner?.id ??
+    task.accountOwner?.principalId ??
+    task.accountOwnerPrincipalId ??
+    null;
+  const roleTilesProps: Omit<TaskRoleProfilesSectionProps, 'role'> = {
+    task,
+    projectId: currentProject?.id ?? null,
+    personalities: personalitiesQuery.data || [],
+    onEditingChange,
+    unified: {
+      executionOptions,
+      principals: allPrincipals,
+      onSaveExecution: patch => update(patch as unknown as TaskWritePayload),
+      externalEditing: activeEditor === 'shepherd' || activeEditor === 'verifier',
+      assigneeIdentity: (
+        <div className="task-role-identity-row">
+          <span className="task-role-identity-value">
+            {(task.assigneePrincipalId ?? task.ownerPrincipalId)
+              ? <PrincipalName id={(task.assigneePrincipalId ?? task.ownerPrincipalId)!} directory={directory} />
+              : task.intendedAssigneePrincipalId
+                ? <>Intended: <PrincipalName id={task.intendedAssigneePrincipalId} directory={directory} /></>
+                : task.executionProfile?.serviceId
+                  ? 'Connector assigned'
+                  : 'Anyone who may take it'}
+          </span>
+        </div>
+      ),
+      assigneePermission: <TaskAccessVehicle taskId={task.id} />,
+      shepherdIdentity: activeEditor === 'shepherd' ? (
+        <div className="task-detail-field-editor">
+          <label className="sr-only" htmlFor="task-detail-shepherd-editor">Shepherd</label>
+          <IdentityPicker
+            id="task-detail-shepherd-editor"
+            value={shepherdDraft}
+            onChange={setShepherdDraft}
+            leadingOptions={[{ value: '', label: 'Unassigned' }]}
+            candidates={activePrincipals}
+            context={allPrincipals}
+            trailingOptions={legacyAgentTrailingOption(task.shepherdPrincipalId)}
+            labelFor={principal => principalDisplayLabel(principal, principal.id)}
+          />
+          <div className="task-detail-editor-actions">
+            <Button variant="secondary" size="compact" onClick={() => saveRoles({ shepherdPrincipalId: shepherdDraft || null })}>Save Shepherd</Button>
+            <Button variant="secondary" size="compact" onClick={endRolesEditor}>Cancel Shepherd</Button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <EditableFrame
+            label="Shepherd"
+            disabled={shepherdEditDisabled}
+            disabledReason={shepherdDisabledReason}
+            onEdit={() => { setShepherdDraft(task.shepherdPrincipalId || ''); setRolesError(''); beginEditor('shepherd'); }}
+          >
+            <span>{task.shepherdPrincipalId ? <PrincipalName id={task.shepherdPrincipalId} directory={directory} /> : 'Unassigned'}</span>
+          </EditableFrame>
+          {shepherdEditDisabled ? <p className="task-detail-hint">{shepherdDisabledReason}</p> : null}
+        </>
+      ),
+      verifierIdentity: (
+        <>
+          {activeEditor === 'verifier' ? (
+            <div className="task-detail-field-editor">
+              <label className="sr-only" htmlFor="task-detail-verifier-editor">Verifier</label>
+              <IdentityPicker
+                id="task-detail-verifier-editor"
+                value={verifierDraft}
+                onChange={setVerifierDraft}
+                leadingOptions={canClearVerifier || !task.verifierPrincipalId ? [{ value: '', label: 'Unassigned' }] : []}
+                candidates={activePrincipals}
+                context={allPrincipals}
+                trailingOptions={legacyAgentTrailingOption(task.verifierPrincipalId)}
+                labelFor={principal => principalDisplayLabel(principal, principal.id)}
+              />
+              <div className="task-detail-editor-actions">
+                <Button variant="secondary" size="compact" onClick={() => saveRoles({ verifierPrincipalId: verifierDraft || null })}>Save Verifier</Button>
+                <Button variant="secondary" size="compact" onClick={endRolesEditor}>Cancel Verifier</Button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <EditableFrame
+                label="Verifier"
+                disabled={verifierEditDisabled}
+                disabledReason={verifierDisabledReason}
+                onEdit={() => { setVerifierDraft(task.verifierPrincipalId || ''); setRolesError(''); beginEditor('verifier'); }}
+              >
+                <span>
+                  {task.verifierPrincipalId
+                    ? <><PrincipalName id={task.verifierPrincipalId} directory={directory} />{verifierSourceNote(task.verifierSource, task.phaseId)}{verificationModeLabel(task.verificationMode)}</>
+                    : task.verificationNone === true
+                      ? <VerificationNoneBadge />
+                      : 'Unassigned'}
+                </span>
+              </EditableFrame>
+              {verifierEditDisabled ? <p className="task-detail-hint">{verifierDisabledReason}</p> : null}
+            </>
+          )}
+          {rolesError ? <p className="task-detail-inline-error" role="alert">{rolesError}</p> : null}
+          {rolesNotice ? <p className="task-detail-read-only" role="status">{rolesNotice}</p> : null}
+          <VerifierReviewBanner
+            task={task}
+            verifierName={task.verifierPrincipalId ? principalDisplayLabel(directory?.get(task.verifierPrincipalId), task.verifierPrincipalId) : null}
+            onSetVerifier={canAssignRoles ? () => { setVerifierDraft(task.verifierPrincipalId || ''); setRolesError(''); beginEditor('verifier'); } : undefined}
+          />
+        </>
+      ),
+    },
+  };
   const sections: Record<string, ReactNode> = {
     placement,
     people: <section className="task-detail-rail-group"><h3>People</h3>
       <dl>
+      <Field label="Owner">{task.accountOwner?.kind === 'group' ? (task.accountOwner.displayName || 'Group') : effectiveOwnerId ? <PrincipalName id={effectiveOwnerId} directory={directory} /> : 'Unassigned'}{task.accountOwnerPrincipalId == null && effectiveOwnerId != null ? ' (inherited from Project)' : null} <Button variant="secondary" size="compact" className="task-detail-inline-link" onClick={() => { const el = document.getElementById('task-detail-account-ownership') as HTMLDetailsElement | null; const advanced = el?.closest('details.task-detail-advanced') as HTMLDetailsElement | null; if (advanced) advanced.open = true; if (el) { el.open = true; el.scrollIntoView?.({ block: 'nearest' }); const summary = el.querySelector('summary'); if (summary instanceof HTMLElement) summary.focus(); } }}>Manage access</Button></Field>
       <Field label="Creator">{task.creatorPrincipalId ? <PrincipalName id={task.creatorPrincipalId} directory={directory} /> : 'Unknown'}</Field>
-      <Field label="Assignee">{task.ownerPrincipalId ? <PrincipalName id={task.ownerPrincipalId} directory={directory} /> : 'Unassigned'}</Field>
-      <Field label="Shepherd">{activeEditor === 'shepherd' ? <div className="task-detail-field-editor"><label className="sr-only" htmlFor="task-detail-shepherd-editor">Shepherd</label><Select id="task-detail-shepherd-editor" value={shepherdDraft} onChange={event => setShepherdDraft(event.target.value)}><option value="" disabled>— Select Principal —</option>{activePrincipals.map(principal => <option key={principal.id} value={principal.id}>{principalDisplayLabel(principal, principal.id)}</option>)}</Select><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" disabled={!shepherdDraft} onClick={() => saveRoles({ shepherdPrincipalId: shepherdDraft })}>Save Shepherd</Button><Button variant="secondary" size="compact" onClick={endRolesEditor}>Cancel Shepherd</Button></div></div> : <EditableFrame label="Shepherd" onEdit={() => { setShepherdDraft(task.shepherdPrincipalId || ''); setRolesError(''); beginEditor('shepherd'); }}><span>{task.shepherdPrincipalId ? <PrincipalName id={task.shepherdPrincipalId} directory={directory} /> : 'Unassigned'}</span></EditableFrame>}</Field>
-      <Field label="Verifier">{activeEditor === 'verifier' ? <div className="task-detail-field-editor"><label className="sr-only" htmlFor="task-detail-verifier-editor">Verifier</label><Select id="task-detail-verifier-editor" value={verifierDraft} onChange={event => setVerifierDraft(event.target.value)}><option value="">Unassigned</option>{activePrincipals.map(principal => <option key={principal.id} value={principal.id}>{principalDisplayLabel(principal, principal.id)}</option>)}</Select><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => saveRoles({ verifierPrincipalId: verifierDraft || null })}>Save Verifier</Button><Button variant="secondary" size="compact" onClick={endRolesEditor}>Cancel Verifier</Button></div></div> : <EditableFrame label="Verifier" onEdit={() => { setVerifierDraft(task.verifierPrincipalId || ''); setRolesError(''); beginEditor('verifier'); }}><span>{task.verifierPrincipalId ? <><PrincipalName id={task.verifierPrincipalId} directory={directory} />{verifierSourceNote(task.verifierSource, task.phaseId)}{verificationModeLabel(task.verificationMode)}</> : task.verificationNone === true ? <VerificationNoneBadge /> : 'Unassigned'}</span></EditableFrame>}</Field>
-      {rolesError ? <p className="task-detail-inline-error" role="alert">{rolesError}</p> : null}
     </dl>
-      {/* E388: the banner follows the People list instead of pushing it down. */}
-      <VerifierReviewBanner task={task}
-        verifierName={task.verifierPrincipalId ? principalDisplayLabel(directory?.get(task.verifierPrincipalId), task.verifierPrincipalId) : null}
-        onSetVerifier={canAssignRoles ? () => { setVerifierDraft(task.verifierPrincipalId || ''); setRolesError(''); beginEditor('verifier'); } : undefined} />
       <RequestChangeDrawerButton target={{ kind: 'task', taskId: task.id, taskTitle: task.title }} />
     </section>,
-    execution: <section className="task-detail-rail-group"><h3>Execution</h3>{activeEditor === 'execution' ? <div className="task-detail-rail-editor">
-      <ExecutionProfileEditor value={executionDraft} onChange={setExecutionDraft} />
-      {!executionDraft?.serviceId && (
-        <div className="task-detail-field-editor">
-          <label>Personality<PersonalitySelect personalities={(personalitiesQuery.data || []) as any} value={personalityDraft} onChange={setPersonalityDraft} /></label>
-          <label>Model<ModelInput value={modelDraft} onChange={setModelDraft} /></label>
-          <label>Thinking<ThinkingSelect value={thinkingDraft} onChange={setThinkingDraft} /></label>
-        </div>
-      )}
-      <div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => {
-        // A connector owns execution: the board-native fields clear so a
-        // Task never carries two execution sources of truth (F4 parity).
-        // Clears are EXPLICIT JSON nulls — undefined disappears under
-        // JSON.stringify and the server only clears present properties
-        // (review 7e5fcea0 B1).
-        const patch = (executionDraft?.serviceId
-          ? { executionProfile: executionDraft, model: null, thinking: null, personalityId: null }
-          : { executionProfile: null, model: modelDraft || null, thinking: thinkingDraft || null, personalityId: personalityDraft || null }) as unknown as Partial<Task>;
-        update(patch);
-        endEditor();
-      }}>Save Execution</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel</Button></div>
-    </div> : <><EditableFrame label="Execution" onEdit={() => beginEditor('execution')}><dl>
-      <Field label="Model">{task.model || 'Not set'}</Field>
-      <Field label="Thinking">{task.thinking || 'Not set'}</Field>
-      <Field label="Personality">{typeof task.personality === 'string' ? task.personality : (task.personality as any)?.name ?? task.personalityId ?? 'Not set'}</Field>
-      <Field label="Connector">{task.executionProfile?.serviceId || 'Basic'}</Field>
-      {executionOptions.map(([key, value]) => <Field key={key} label={key}>{String(value)}</Field>)}
-      {task.legacyExecutionProfile ? <Field label="Legacy profile"><span className="task-detail-read-only">Read-only</span></Field> : null}
-    </dl></EditableFrame><TaskAccessVehicle taskId={task.id} /></>}</section>,
+    'role-assignee': <TaskRoleProfilesSection role="implementer" {...roleTilesProps} />,
+    'role-shepherd': <TaskRoleProfilesSection role="shepherd" {...roleTilesProps} />,
+    'role-verifier': <TaskRoleProfilesSection role="verifier" {...roleTilesProps} />,
     relations: <section className="task-detail-rail-group"><h3>Relations</h3><dl>
-      <Field label="Dependencies"><TaskDependenciesField taskId={task.id} access={task.dependencyAccess} dependencies={dependencyTasks} loading={dependenciesQuery.isLoading} failed={Boolean(dependenciesQuery.error)} /></Field>
+      <Field label="Dependencies"><TaskDependenciesField taskId={task.id} access={task.dependencyAccess} dependencies={dependencyTasks} blocked={task.blocked} blockingTasks={task.blockingTasks} loading={dependenciesQuery.isLoading} failed={Boolean(dependenciesQuery.error)} /></Field>
       {!dependenciesQuery.isLoading && !dependenciesQuery.error ? <Field label="Dependents"><TaskDependentsList dependents={dependentTasks} /></Field> : null}
-      <Field label="References">{references.length ? <ul className="task-detail-reference-list">{references.map((reference, index) => <li key={`${reference.kind || 'reference'}-${index}`}><strong>{reference.kind || 'reference'}</strong><span>{reference.provenance || 'system'}</span><code>{String(reference.value ?? '')}</code></li>)}</ul> : 'No References'}</Field>
+      <Field label="References">{visibleReferences.length ? <><ul className="task-detail-reference-list">{shownReferences.map((reference, index) => {
+        const refKey = reference.id || `${reference.kind || 'reference'}-${index}`;
+        if (reference.kind === 'knowledge-document') {
+          const doc = reference.document;
+          const readable = doc?.status === 'readable' && typeof doc.handle === 'string' && Boolean(doc.handle);
+          const displayName = readable ? (doc.name || reference.label || 'Document') : UNAVAILABLE_DOCUMENT_MESSAGE;
+          const previewing = previewReferenceKey === refKey && readable;
+          return <li key={refKey}><strong>Document</strong><span>{displayName}</span>{readable && doc.mediaType ? <small>{doc.mediaType}{typeof doc.byteLength === 'number' ? ` · ${formatBytes(doc.byteLength)}` : ''}</small> : null}{readable && doc.handle ? <><div className="task-detail-editor-actions"><Button variant="secondary" size="compact" ariaExpanded={previewing} onClick={() => setPreviewReferenceKey(previewing ? null : refKey)}>{previewing ? 'Hide preview' : 'Preview'}</Button></div>{previewing ? <KnowledgeAttachmentPreview originalHandle={doc.handle} filename={displayName} autoLoad /> : null}</> : null}</li>;
+        }
+        return <li key={refKey}><strong>{reference.kind || 'reference'}</strong><span>{reference.provenance || reference.label || 'system'}</span><code>{String(reference.value ?? reference.target_uri ?? reference.target_id ?? '')}</code></li>;
+      })}</ul>{visibleReferences.length > REFERENCES_PREVIEW_LIMIT ? <div className="task-detail-editor-actions"><Button variant="secondary" size="compact" ariaExpanded={referencesExpanded} onClick={() => setReferencesExpanded(current => !current)}>{referencesExpanded ? 'Show fewer references' : `Show all ${visibleReferences.length} references`}</Button></div> : null}</> : 'No References'}{(uploadSources.length > 0 && hasTaskDocScopes) || hasTaskWriteScopes ? <div className="task-detail-editor-actions">{uploadSources.length > 0 && hasTaskDocScopes ? <Button variant="secondary" size="compact" onClick={() => setUploadDialogOpen(true)}>Upload document</Button> : null}{hasTaskWriteScopes ? <Button variant="secondary" size="compact" onClick={() => setLinkDialogOpen(true)}>Link file</Button> : null}</div> : null}</Field>
       <Field label="Links">{activeEditor === 'links' ? <div className="task-detail-field-editor">
         {linksDraft.length ? <ul className="task-detail-links-editor-list">{linksDraft.map((link, index) => <li key={`${link.url}-${index}`}><span>{link.title}</span><Button variant="secondary" size="compact" ariaLabel={`Remove link ${link.title}`} onClick={() => setLinksDraft(current => current.filter((_, i) => i !== index))}>Remove</Button></li>)}</ul> : <p className="task-detail-empty-line">No Links yet.</p>}
         <label>Link title<input value={linkTitleDraft} onChange={event => setLinkTitleDraft(event.target.value)} /></label>
         <label>Link URL<input value={linkUrlDraft} onChange={event => setLinkUrlDraft(event.target.value)} /></label>
         <Button variant="secondary" size="compact" disabled={!linkTitleDraft.trim() || !linkUrlDraft.trim()} onClick={() => { setLinksDraft(current => [...current, { type: 'reference', title: linkTitleDraft.trim(), url: linkUrlDraft.trim() }]); setLinkTitleDraft(''); setLinkUrlDraft(''); }}>Add link</Button>
         <div className="task-detail-editor-actions"><Button variant="secondary" size="compact" onClick={() => { update({ links: [...linksDraft, ...(task.links || []).filter(isReportLink)] } as unknown as Partial<Task>); endEditor(); }}>Save Links</Button><Button variant="secondary" size="compact" onClick={endEditor}>Cancel Links</Button></div>
-      </div> : <EditableFrame label="Links" onEdit={() => { setLinksDraft(task.links ? task.links.filter(link => !isReportLink(link)).map(link => ({ ...link })) : []); setLinkTitleDraft(''); setLinkUrlDraft(''); beginEditor('links'); }}>{task.links?.some(link => !isReportLink(link)) ? <ul>{task.links.filter(link => !isReportLink(link)).map(link => <li key={`${link.type}-${link.url}`}><a className="task-detail-inline-link" href={link.url}>{link.title}</a></li>)}</ul> : <span>No Links</span>}</EditableFrame>}</Field>
+      </div> : <EditableFrame label="Links" disabled={textLocked} disabledReason={textLockReason} onEdit={() => { setLinksDraft(task.links ? task.links.filter(link => !isReportLink(link)).map(link => ({ ...link })) : []); setLinkTitleDraft(''); setLinkUrlDraft(''); beginEditor('links'); }}>{task.links?.some(link => !isReportLink(link)) ? <ul>{task.links.filter(link => !isReportLink(link)).map(link => <li key={`${link.type}-${link.url}`}><a className="task-detail-inline-link" href={link.url}>{link.title}</a></li>)}</ul> : <span>No Links</span>}</EditableFrame>}</Field>
     </dl></section>,
     'dates-counters': <section className="task-detail-rail-group"><h3>Dates &amp; counters</h3><dl className="task-detail-dates-grid">
       <Field label="Created"><DateValue value={task.created} /></Field><Field label="Updated"><DateValue value={task.updated} /></Field>
@@ -435,10 +872,13 @@ function LeftRail({ task, update, onEditingChange, dueRefusal, onDueEdited }: { 
       {/* E387(4): Account ownership lives here, a nested disclosure of the
           Advanced section, instead of a full-width block above the columns.
           Keyed by Task so a pending read never crosses Tasks. */}
-      <details className="task-detail-ownership-disclosure"><summary>Account ownership</summary><TaskAccountOwnershipPanel key={task.id} taskId={task.id} hideRequestButton /></details>
+      <details id="task-detail-account-ownership" className="task-detail-ownership-disclosure"><summary>Account ownership</summary><TaskAccountOwnershipPanel key={task.id} taskId={task.id} hideRequestButton /></details>
     </details>,
   };
-  return <>{taskDetailSectionsFor('left-rail').map(descriptor => <div key={descriptor.id}>{descriptor.render(task, { sections })}</div>)}</>;
+  const wideRelations =
+    visibleReferences.length >= 2 ||
+    dependencyTasks.length + dependentTasks.length + visibleReferences.length + nonReportLinksCount >= 3;
+  return <><div className="task-detail-rail-mosaic">{taskDetailSectionsFor('left-rail').map(descriptor => { const content = descriptor.render(task, { sections }); return content ? <div key={descriptor.id} className="task-detail-rail-mosaic-item" data-rail-section={descriptor.id} data-wide-relations={descriptor.id === 'relations' && wideRelations ? 'true' : undefined}>{content}</div> : null; })}</div>{uploadDialogOpen && <KnowledgeDocumentUpload sources={uploadSources} taskContext={{ taskId: task.id, taskTitle: task.title, projectId: currentProject?.id ?? null, projectName: currentProject?.name ?? task.project ?? null }} onCommitted={async (receipt) => { if (receipt.handle) await linkHandleToTask(receipt.handle); }} onClose={() => setUploadDialogOpen(false)} />}{linkDialogOpen && <KnowledgeDocumentLinkDialog title="Link document to Task" subtitle="Link a live readable knowledge document to this Task's References." onLinkHandle={linkHandleToTask} onClose={() => setLinkDialogOpen(false)} />}</>;
 }
 
 /** §8 empty states: one compact line per section — the tall five-card icon
@@ -1093,6 +1533,8 @@ function ContentRegion({ task, updatedElsewhere, onEditingChange, saveTask, refr
     },
   });
   const setEditor = (id: string | null) => { setActiveEditor(id); onEditingChange(Boolean(id)); };
+  const textLocked = Boolean(task.textLock?.locked);
+  const textLockReason = task.textLock?.reason || 'This Task is being worked on. Its text cannot be changed until the run ends or the Task is released.';
   const parsed = parseTaskDetailSections(task.description || '');
   const nativeReviewsQuery = useNativeReviews(task.id);
   const latestDecision = latestTaskReviewDecision(task.reviewHistory, nativeReviewsQuery.data);
@@ -1123,48 +1565,50 @@ function ContentRegion({ task, updatedElsewhere, onEditingChange, saveTask, refr
     void patchSubtasks((task.subtasks ?? []).map(subtask => subtask.id === subtaskId ? { ...subtask, text: newText } : { ...subtask }));
   };
   const transitionSubtask = async (subtaskId: string, nextStatus: SubtaskStatus, details?: SubtaskTransitionDetails) => {
-    const index = task.subtasks.findIndex(subtask => subtask.id === subtaskId);
-    if (index < 0) throw new Error('The subtask no longer exists.');
-    const currentStatus = task.subtasks[index].status || (task.subtasks[index].completed ? 'completed' : 'empty');
-    let path = `${API_BASE_URL}/tasks/${encodeURIComponent(task.id)}/subtasks/by-id/${encodeURIComponent(subtaskId)}/status`;
-    let method: 'PATCH' | 'POST' = 'PATCH';
-    let body: Record<string, unknown> = { status: nextStatus, reviewNote: details?.reviewNote, blockedReason: details?.blockedReason };
-    const positionalRoot = `${API_BASE_URL}/tasks/${encodeURIComponent(task.id)}/subtasks/${index}`;
-    if (!task.ownerControl && nextStatus === 'completed') { path = `${positionalRoot}/approve`; method = 'POST'; body = {}; }
-    else if (!task.ownerControl && currentStatus === 'review' && nextStatus === 'empty') { path = `${positionalRoot}/reject`; method = 'POST'; body = { note: details?.reviewNote }; }
-    else if (!task.ownerControl && nextStatus === 'skipped') { path = `${positionalRoot}/skip`; method = 'POST'; body = {}; }
-    const response = await authenticatedFetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    const data = await readEnvelope(response);
-    if (!response.ok || !data.success) throw new Error(data.error || data.message || 'The subtask lifecycle transition was rejected.');
+    await transitionTaskSubtask(task, subtaskId, nextStatus, details);
     await refreshTask();
   };
 
   const sections: Record<string, ReactNode> = {
-    description: <EditableSection id="description" heading="Description" value={task.description || ''} activeEditor={activeEditor} updatedElsewhere={updatedElsewhere} onBegin={setEditor} onEnd={() => setEditor(null)} onSave={description => saveTask({ description })}>
-      {task.description ? <div className="task-detail-markdown" dangerouslySetInnerHTML={{ __html: renderTaskMarkdown(parsed.overviewMarkdown || task.description) }} /> : <EmptySection heading="No Description" description="This Task has no Description yet." />}
-      {parsed.additionalSections.map(section => <div key={section.title} className="task-detail-additional-section"><h3>{section.title}</h3><div className="task-detail-markdown" dangerouslySetInnerHTML={{ __html: renderTaskMarkdown(section.markdown) }} /></div>)}
+    description: <EditableSection id="description" heading="Description" value={task.description || ''} activeEditor={activeEditor} updatedElsewhere={updatedElsewhere} locked={textLocked} lockReason={textLockReason} onBegin={setEditor} onEnd={() => setEditor(null)} onSave={description => saveTask({ description })}>
+      {task.description ? <MarkdownHtml className="task-detail-markdown" html={renderTaskMarkdown(parsed.overviewMarkdown || task.description)} /> : <EmptySection heading="No Description" description="This Task has no Description yet." />}
+      {parsed.additionalSections.map(section => <div key={section.title} className="task-detail-additional-section"><h3>{section.title}</h3><MarkdownHtml className="task-detail-markdown" html={renderTaskMarkdown(section.markdown)} /></div>)}
     </EditableSection>,
     // Canonical structured fields (986be411 §7, candidate A5): these sections
     // render/edit the FIELDS; the description-embedded markdown lists remain
     // only as the read-only fallback for legacy tasks (never the write path).
-    dod: <EditableSection id="dod" heading="Definition of done" value={listAsLines(task.definitionOfDone)} activeEditor={activeEditor} updatedElsewhere={updatedElsewhere} onBegin={setEditor} onEnd={() => setEditor(null)} onSave={value => saveTask({ definitionOfDone: linesAsList(value) })}>
+    dod: <EditableSection id="dod" heading="Definition of done" value={listAsLines(task.definitionOfDone)} activeEditor={activeEditor} updatedElsewhere={updatedElsewhere} locked={textLocked} lockReason={textLockReason} onBegin={setEditor} onEnd={() => setEditor(null)} onSave={value => saveTask({ definitionOfDone: linesAsList(value) })}>
       {listFrom(task.definitionOfDone).length
         ? <ul className="task-detail-structured-list">{listFrom(task.definitionOfDone).map(item => <li key={item}>{item}</li>)}</ul>
         : parsed.definitionOfDone.length
           ? <><p className="task-detail-legacy-note" role="note">Read from the Description (legacy) — editing writes the structured field.</p><ul className="task-detail-structured-list">{parsed.definitionOfDone.map(item => <li key={item}>{item}</li>)}</ul></>
           : <EmptySection heading="No Definition of done" description="No Definition of done is stored." />}
     </EditableSection>,
-    constraints: <EditableSection id="constraints" heading="Constraints" value={listAsLines(task.constraints)} activeEditor={activeEditor} updatedElsewhere={updatedElsewhere} onBegin={setEditor} onEnd={() => setEditor(null)} onSave={value => saveTask({ constraints: linesAsList(value) })}>
+    constraints: <EditableSection id="constraints" heading="Constraints" value={listAsLines(task.constraints)} activeEditor={activeEditor} updatedElsewhere={updatedElsewhere} locked={textLocked} lockReason={textLockReason} onBegin={setEditor} onEnd={() => setEditor(null)} onSave={value => saveTask({ constraints: linesAsList(value) })}>
       {listFrom(task.constraints).length
         ? <ul className="task-detail-structured-list">{listFrom(task.constraints).map(item => <li key={item}>{item}</li>)}</ul>
         : parsed.constraints.length
           ? <><p className="task-detail-legacy-note" role="note">Read from the Description (legacy) — editing writes the structured field.</p><ul className="task-detail-structured-list">{parsed.constraints.map(item => <li key={item}>{item}</li>)}</ul></>
           : <EmptySection heading="No Constraints" description="No Constraints are stored." />}
     </EditableSection>,
-    notes: <EditableSection id="notes" heading="Notes" value={task.notes || ''} activeEditor={activeEditor} updatedElsewhere={updatedElsewhere} onBegin={setEditor} onEnd={() => setEditor(null)} onSave={notes => saveTask({ notes })}><p className="task-detail-advisory" role="note">Use Notes for task-specific operational guidance. Put hard limits in Constraints. Advisory only — accountability comes from History.</p>{task.notes ? <div className="task-detail-markdown" dangerouslySetInnerHTML={{ __html: renderTaskMarkdown(task.notes) }} /> : <EmptySection heading="No Notes" description="No advisory Notes are stored." />}</EditableSection>,
-    'verifier-settings': <section className="task-detail-content-section" aria-labelledby="task-detail-verifier-heading"><h2 id="task-detail-verifier-heading">Verifier settings</h2><TaskSuccessCriteria task={task} onSaved={refreshTask} /><p>Latest decision: {nativeReviewsQuery.isPending ? 'Checking native verification…' : nativeReviewsQuery.isError ? 'Unavailable; native verification could not be read' : latestDecision} · Attempts: {task.attemptCount ?? 0} / {task.maxRetries ?? 3}</p><ReviewEvidenceBreakdown reviewHistory={task.reviewHistory} taskId={supersessionControlTaskId(task)} /><Link replace className="task-detail-inline-link" to={{ search: '?filter=handover', hash: '#task-detail-timeline' }} onClick={onViewReviewEvents}>View review events in Timeline</Link></section>,
-    subtasks: <section className="task-detail-content-section" aria-labelledby="task-detail-subtasks-heading"><h2 id="task-detail-subtasks-heading">Subtasks</h2>{task.subtasks?.length ? <SubtaskList subtasks={task.subtasks} ownerControl={task.ownerControl} onStatusChange={transitionSubtask} onEditText={renameSubtask} /> : <EmptySection description="This Task has no Subtasks." />}
-      <form className="task-detail-inline-add" aria-busy={savingSubtasks} onSubmit={event => { event.preventDefault(); void addSubtask(); }}><label className="sr-only" htmlFor="task-detail-subtask-add">Add a subtask</label><input className="form-input" id="task-detail-subtask-add" placeholder="Add a subtask" value={subtaskDraft} disabled={savingSubtasks} onChange={event => setSubtaskDraft(event.target.value)} /><Button type="submit" variant="secondary" size="compact" disabled={savingSubtasks || !subtaskDraft.trim()}>{savingSubtasks ? 'Adding subtask…' : 'Add subtask'}</Button></form>
+    notes: <EditableSection id="notes" heading="Notes" value={task.notes || ''} activeEditor={activeEditor} updatedElsewhere={updatedElsewhere} locked={textLocked} lockReason={textLockReason} onBegin={setEditor} onEnd={() => setEditor(null)} onSave={notes => saveTask({ notes })}><p className="task-detail-advisory" role="note">Use Notes for task-specific operational guidance. Put hard limits in Constraints. Advisory only — accountability comes from History.</p>{task.notes ? <MarkdownHtml className="task-detail-markdown" html={renderTaskMarkdown(task.notes)} /> : <EmptySection heading="No Notes" description="No advisory Notes are stored." />}</EditableSection>,
+    // E1196.1: laid out like Notes and Description. Success criteria first, as
+    // a readable list; then the review state grouped as one labelled block.
+    'verifier-settings': <section className="task-detail-content-section task-detail-verifier-settings" aria-labelledby="task-detail-verifier-heading"><div className="task-detail-section-heading"><h2 id="task-detail-verifier-heading">Verifier settings</h2></div>
+      {task.verificationNone === true ? <p className="task-detail-advisory" role="note">Verification: none. No Verifier reviews this Task; success criteria are kept for the record.</p> : null}
+      <TaskSuccessCriteria task={task} onSaved={refreshTask} />
+      <div className="task-detail-verifier-block">
+        <h3 className="task-detail-verifier-subheading">Review state</h3>
+        <dl className="task-detail-verifier-facts">
+          <div><dt>Latest decision</dt><dd>{nativeReviewsQuery.isPending ? 'Checking native verification…' : nativeReviewsQuery.isError ? 'Unavailable; native verification could not be read' : latestDecision}</dd></div>
+          <div><dt>Review attempts</dt><dd>{task.attemptCount ?? 0} / {task.maxRetries ?? 3}</dd></div>
+          <div><dt>Run retries</dt><dd>{task.runAttemptCount ?? 0} / {task.maxRunRetries ?? 3}</dd></div>
+        </dl>
+        <ReviewEvidenceBreakdown reviewHistory={task.reviewHistory} taskId={supersessionControlTaskId(task)} />
+        <Link replace className="task-detail-inline-link" to={{ search: '?filter=handover', hash: '#task-detail-timeline' }} onClick={onViewReviewEvents}>View review events in Timeline</Link>
+      </div></section>,
+    subtasks: <section className="task-detail-content-section" aria-labelledby="task-detail-subtasks-heading"><h2 id="task-detail-subtasks-heading">Subtasks</h2>{task.subtasks?.length ? <SubtaskList subtasks={task.subtasks} ownerControl={task.ownerControl} onStatusChange={transitionSubtask} onEditText={textLocked ? undefined : renameSubtask} /> : <EmptySection description="This Task has no Subtasks." />}
+      <form className="task-detail-inline-add" aria-busy={savingSubtasks} onSubmit={event => { event.preventDefault(); if (!textLocked) void addSubtask(); }}><label className="sr-only" htmlFor="task-detail-subtask-add">Add a subtask</label><input className="form-input" id="task-detail-subtask-add" placeholder={textLocked ? 'Subtask text locked while claimed' : 'Add a subtask'} value={subtaskDraft} disabled={savingSubtasks || textLocked} title={textLocked ? textLockReason : undefined} onChange={event => setSubtaskDraft(event.target.value)} /><Button type="submit" variant="secondary" size="compact" disabled={savingSubtasks || textLocked || !subtaskDraft.trim()}>{savingSubtasks ? 'Adding subtask…' : 'Add subtask'}</Button></form>
       <span className="sr-only" role="status">{savingSubtasks ? 'Saving subtask changes' : ''}</span>
       {subtaskEditError ? <p className="task-detail-inline-error" role="alert">{subtaskEditError}</p> : null}</section>,
     'agent-sessions': <TaskAgentSessionsPanel task={task} />,
@@ -1185,7 +1629,16 @@ function ContentRegion({ task, updatedElsewhere, onEditingChange, saveTask, refr
               ? <Button type="button" disabled={reportMutationBusy || choosingRecovery || !canChooseRecovery} onClick={()=>void chooseRecoveryVersion("pending")}>Continue uncertain save; keep other drafts</Button>
               : <><Button type="button" disabled={reportMutationBusy || choosingRecovery || !canChooseRecovery} onClick={()=>void chooseRecoveryVersion("memory")}>Continue work from this page; keep saved draft</Button><Button type="button" disabled={reportMutationBusy || choosingRecovery || !canChooseRecovery || !reportRecoveryConflict.saved.draft} onClick={()=>void chooseRecoveryVersion("saved")}>Continue saved draft; keep page work</Button></>}
           <Button type="button" disabled={copyingRecovery} onClick={()=>void copyRecoveryEvidence()}>Copy both versions for support</Button>
-          <details><summary>Technical evidence for support</summary><label>In-memory Report recovery evidence<textarea readOnly value={reportRecoveryConflict.memory} /></label><label>Repaired Report storage evidence<textarea readOnly value={reportRecoveryConflict.repaired} /></label></details></div> : null}<Button type="button" disabled={reportMutationBusy} onClick={() => { if(reportMutation.current)return; explicitReportRecovery.current = true; setIdentityRefresh(value => value + 1); }}>Recheck preserved Report storage</Button></div> : task.status === 'in-progress' && (restoreNotice || reportError) ? <p role="alert">{restoreNotice || reportError}</p> : null}{canMaintainReport && !reportRecoveryBlocked && preservedReportDrafts.length ? <section aria-label="Preserved Report drafts"><p>Other versions are kept only in this browser tab, for this sign-in and Task. Closing the tab ends this recovery copy. Restore a version to continue it; the current draft will be preserved in its place.</p>{preservedReportDrafts.map((version,index)=><div key={index}><ReadableReportVersion name={`Preserved version ${index+1}`} draft={version.draft}/><Button type="button" disabled={reportMutationBusy || choosingRecovery || reportSaving || Boolean(pendingReport)} onClick={()=>void chooseRecoveryVersion(index)}>Restore preserved version {index+1}</Button></div>)}</section> : null}{reportsQuery.isLoading ? <p role="status">Loading Reports…</p> : reportsQuery.error ? <div role="alert">{reportsQuery.error instanceof Error ? reportsQuery.error.message : 'Reports could not be loaded.'} <Button variant="secondary" size="compact" onClick={() => void reportsQuery.refetch()}>Retry</Button></div> : reportsQuery.data?.length ? <ul className="task-detail-report-list">{reportsQuery.data.map(report => <li key={report.id}><h3><Link to={`/reports/${report.id}`}>{report.title}</Link></h3><p>{report.author_actor_name || 'Unattributed'}{report.via_gateway_service_id ? ` · via gateway (${report.via_gateway_slug ?? 'gateway'})` : ''}{report.last_updated_via_gateway_service_id ? ` · Edited via gateway (${report.last_updated_via_gateway_slug ?? 'gateway'})` : ''} · <DateValue value={report.updated_at || report.updated} /></p>{report.summary ? <BoardTextQuote>{report.summary}</BoardTextQuote> : null}{report.handover ? <dl>{Object.entries(report.handover).map(([label, value]) => <div key={label}><dt>{label.replace(/_/g, ' ')}</dt><dd><HandoverBoardText value={value} /></dd></div>)}</dl> : null}</li>)}</ul> : <EmptySection heading="No Reports or handovers" description="No Reports or handovers are linked to this Task." />}<TaskReportLinksField taskId={task.id} access={task.reportLinkAccess} /></section>,
+          <details><summary>Technical evidence for support</summary><label>In-memory Report recovery evidence<textarea readOnly value={reportRecoveryConflict.memory} /></label><label>Repaired Report storage evidence<textarea readOnly value={reportRecoveryConflict.repaired} /></label></details></div> : null}<Button type="button" disabled={reportMutationBusy} onClick={() => { if(reportMutation.current)return; explicitReportRecovery.current = true; setIdentityRefresh(value => value + 1); }}>Recheck preserved Report storage</Button></div> : task.status === 'in-progress' && (restoreNotice || reportError) ? <p role="alert">{restoreNotice || reportError}</p> : null}{canMaintainReport && !reportRecoveryBlocked && preservedReportDrafts.length ? <section aria-label="Preserved Report drafts"><p>Other versions are kept only in this browser tab, for this sign-in and Task. Closing the tab ends this recovery copy. Restore a version to continue it; the current draft will be preserved in its place.</p>{preservedReportDrafts.map((version,index)=><div key={index}><ReadableReportVersion name={`Preserved version ${index+1}`} draft={version.draft}/><Button type="button" disabled={reportMutationBusy || choosingRecovery || reportSaving || Boolean(pendingReport)} onClick={()=>void chooseRecoveryVersion(index)}>Restore preserved version {index+1}</Button></div>)}</section> : null}{/* E1200: one Reports section — progress Reports, linked evidence, pinned and superseded, each labelled. */}<TaskReportsUnified
+        taskId={task.id}
+        access={task.reportLinkAccess}
+        reports={reportsQuery.data ?? []}
+        loading={reportsQuery.isLoading}
+        error={reportsQuery.error ? (reportsQuery.error instanceof Error ? reportsQuery.error.message : 'Reports could not be loaded.') : null}
+        onRetry={() => void reportsQuery.refetch()}
+        renderDetails={report => <>{report.summary ? <BoardTextQuote>{report.summary}</BoardTextQuote> : null}{report.handover ? <dl>{Object.entries(report.handover).map(([label, value]) => <div key={label}><dt>{label.replace(/_/g, ' ')}</dt><dd><HandoverBoardText value={value} /></dd></div>)}</dl> : null}</>}
+        empty={<EmptySection heading="No Reports or handovers" description="No Reports or handovers are linked to this Task." />}
+      /></section>,
   };
   return <>{taskDetailSectionsFor('content').map(descriptor => <div key={descriptor.id}>{descriptor.render(task, { sections })}</div>)}</>;
 }
@@ -1222,6 +1675,767 @@ function storeTimelineWidth(width: number) {
   try { window.localStorage.setItem(TIMELINE_WIDTH_KEY, String(width)); } catch { /* browser storage is optional */ }
 }
 
+const NOTICE_TRIGGER_CLASS = {
+  danger: 'task-detail-notices-trigger task-detail-notices-trigger--danger',
+  warning: 'task-detail-notices-trigger task-detail-notices-trigger--warning',
+  info: 'task-detail-notices-trigger task-detail-notices-trigger--info',
+} as const;
+
+const NOTICE_ITEM_CLASS = {
+  danger: 'task-detail-notices-item task-detail-notices-item--danger',
+  warning: 'task-detail-notices-item task-detail-notices-item--warning',
+  info: 'task-detail-notices-item task-detail-notices-item--info',
+} as const;
+
+/**
+ * Item A1: the Shepherd-override sentence lives in the header's notice popover
+ * (one pill, no extra header height) instead of a paragraph under the header
+ * controls. It is also announced once as a visually hidden status, so a screen
+ * reader hears it without opening the popover.
+ */
+function shepherdOverrideNoticeText(
+  task: Task,
+  directory: ReturnType<typeof usePrincipalDirectory>['directory'],
+  myId: string | null | undefined,
+): string | null {
+  if (!task.shepherdPrincipalId || task.status === 'completed' || task.status === 'archived') return null;
+  if (myId && myId === task.shepherdPrincipalId) return null;
+  const handle = directory?.get(task.shepherdPrincipalId)?.handle;
+  return `Shepherded by ${handle || 'a Shepherd'} — changes you make are recorded as a Shepherd override on the timeline.`;
+}
+
+type HeaderNotice = { key: string; tone: 'info' | 'warning' | 'danger'; text: string };
+
+/** The header's notices (the Shepherd override first) and the pill's tone and words. */
+function useHeaderNotices(task: Task, baseNotices: HeaderNotice[]) {
+  const { directory } = usePrincipalDirectory();
+  const { me } = useMyPrincipal();
+  const shepherdOverrideText = shepherdOverrideNoticeText(task, directory, me?.id);
+  const notices: HeaderNotice[] = shepherdOverrideText
+    ? [{ key: 'shepherd-override', tone: 'info', text: shepherdOverrideText }, ...baseNotices]
+    : baseNotices;
+  const hasDangerNotice = notices.some(notice => notice.tone === 'danger');
+  const hasWarningNotice = notices.some(notice => notice.tone === 'warning');
+  const tone: 'danger' | 'warning' | 'info' = hasDangerNotice ? 'danger' : hasWarningNotice ? 'warning' : 'info';
+  const label = hasDangerNotice
+    ? (notices.length === 1 ? '1 error' : `${notices.length} notices`)
+    : (notices.length === 1 ? '1 notice' : `${notices.length} notices`);
+  return { notices, tone, label, shepherdOverrideText };
+}
+
+type HeaderNotices = ReturnType<typeof useHeaderNotices>;
+
+/**
+ * E1418 step 11: folded, the pill shows its icon and the count ("2"); its name
+ * stays "2 notices". It never moves into the menu: a warning stays visible.
+ */
+function TaskHeaderNotices({ headerNotices, folded, viewportPopover }: { headerNotices: HeaderNotices; folded: boolean; viewportPopover: boolean }) {
+  const { notices, tone, label, shepherdOverrideText } = headerNotices;
+  const [noticesOpen, setNoticesOpen] = useState(false);
+  const noticesRef = useRef<HTMLDivElement>(null);
+  const noticesPopoverRef = useRef<HTMLDivElement>(null);
+  const viewportStyle = useViewportPopover(viewportPopover, noticesOpen, noticesRef, noticesPopoverRef, 'end');
+  useEffect(() => {
+    if (!noticesOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (noticesRef.current && !noticesRef.current.contains(event.target as Node)) {
+        setNoticesOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [noticesOpen]);
+
+  if (notices.length === 0) return null;
+
+  return (
+    <>
+      <div
+        className="task-detail-notices"
+        ref={noticesRef}
+        onKeyDown={event => {
+          if (event.key === 'Escape' && noticesOpen) {
+            event.stopPropagation();
+            setNoticesOpen(false);
+          }
+        }}
+      >
+        <Button
+          variant="secondary"
+          size="compact"
+          className={`${NOTICE_TRIGGER_CLASS[tone]}${folded ? ' task-header-btn--icon-only' : ''}`}
+          icon={tone === 'info' ? <Info size={16} aria-hidden="true" /> : <AlertTriangle size={16} aria-hidden="true" />}
+          ariaLabel={label}
+          ariaExpanded={noticesOpen}
+          ariaControls="task-detail-notices-popover"
+          title={notices.map(notice => notice.text).join(' • ')}
+          labelTip={folded}
+          onClick={() => setNoticesOpen(value => !value)}
+        >
+          {label}
+        </Button>
+        {noticesOpen ? (
+          <div
+            ref={noticesPopoverRef}
+            id="task-detail-notices-popover"
+            className={`task-detail-notices-popover${viewportPopover ? ' task-header-popover--viewport' : ''}`}
+            role="region"
+            aria-label="Task notices"
+            style={viewportPopover ? viewportStyle : undefined}
+          >
+            <ul className="task-detail-notices-list">
+              {notices.map(notice => (
+                <li key={notice.key} className={NOTICE_ITEM_CLASS[notice.tone]}>
+                  {notice.text}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+      </div>
+      {shepherdOverrideText ? <p className="sr-only" role="status" data-testid="task-shepherd-override-notice">{shepherdOverrideText}</p> : null}
+    </>
+  );
+}
+
+interface TaskDetailHeaderControlsProps {
+  task: Task;
+  baseNotices: HeaderNotice[];
+  armDecision?: { allowed: boolean; reason?: string | null };
+  claimDecision?: { allowed: boolean; reason?: string | null };
+  armReasonText: string | null;
+  claimReasonText: string | null;
+  stalledText: string | null;
+  mutationError: string | null;
+  operationFeedback: string | null;
+  updatePending: boolean;
+  claimPending: boolean;
+  claimError: unknown;
+  rearmPending: boolean;
+  rearmError: unknown;
+  escalatePending: boolean;
+  escalateError: unknown;
+  unarchivePending: boolean;
+  actionsOpen: boolean;
+  setActionsOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  onStatusChange: (status: TaskStatus) => void;
+  onPriorityChange: (priority: TaskPriority) => void;
+  onToggleArm: () => void;
+  onRearm: () => void;
+  onToggleReturnForm: () => void;
+  onEscalate: () => void;
+  onClaim: () => void;
+  onUnarchive: () => void;
+  onArchive: () => void;
+  onDelete: () => void;
+  onGoToTimeline: () => void;
+}
+
+/** What the row's measure decided (E1418): the fold level and the two menu-only actions. */
+interface HeaderFoldState {
+  level: number;
+  /** The controls the plan folded over, in the order of their steps (absent and undisplayed controls are not here). */
+  keys: FoldKey[];
+  last: string | null;
+  gap: number;
+  /** Copy Task ID is a menu item whenever the heading's button is not displayed. */
+  copyIdInMenu: boolean;
+  /** Below 1280 px the Timeline toggle is a menu item where the row does not display it. */
+  timelineInMenu: boolean;
+  scroll: boolean;
+  /** Option A (V-172): below 768 px Arm/Park and Claim Task may fold into the menu as the last steps. */
+  phone: boolean;
+}
+
+const INITIAL_FOLD: HeaderFoldState = { level: 0, keys: [], last: null, gap: 8, copyIdInMenu: false, timelineInMenu: false, scroll: false, phone: false };
+
+/** The live control of each fold key in the row (never a ruler copy). */
+const LIVE_FOLD_SELECTORS: Record<Exclude<FoldKey, 'labels'>, string> = {
+  context: '.element-context-trigger',
+  accessMap: 'a.open-in-access-map-link',
+  share: 'button[aria-label="Share"]',
+  copyLink: 'button[aria-label="Copy link"]',
+  timeline: 'button.task-detail-timeline-toggle',
+  rearm: 'button[aria-label="Re-arm"]',
+  markStuck: 'button[aria-label="Mark Stuck"]',
+  returnFeedback: 'button[aria-label="Return with feedback"]',
+  arm: 'button[aria-label="Arm"], button[aria-label="Park"]',
+  claim: 'button[aria-label="Claim Task"]',
+  notices: '.task-detail-notices',
+  chip: '.task-header-activity',
+};
+
+const boxWidth = (el: Element | null | undefined) => (el ? el.getBoundingClientRect().width : 0);
+
+/**
+ * The hidden ruler (E1418, design section 1; Verifier condition C3): every
+ * present control in its full and its icon form, drawn with the row's own
+ * classes so the widths are the row's widths. It is aria-hidden, inert and
+ * invisible; it carries no id, no test id and nothing focusable (buttons are
+ * disabled, the link has no href), and its words are CSS-generated from
+ * data-ruler-text, so they are not text in the document either.
+ */
+function TaskHeaderFoldRuler({ present, work, notices, armLabel, armIcon, contextLabel }: {
+  present: ReadonlySet<FoldKey>;
+  work: TaskWork['work'];
+  notices: HeaderNotices;
+  armLabel: string;
+  armIcon: ReactNode;
+  contextLabel: string;
+}) {
+  // The kit's own Button, disabled, in a measuring box (the box is the flex item, so its width is the button's).
+  const ruled = (key: FoldKey, form: 'full' | 'icon', label: string, icon: ReactNode) => (
+    <span key={key} className="task-header-fold-ruler-item" data-fold-key={key} data-fold-form={form}>
+      <Button variant="secondary" size="compact" disabled className={form === 'icon' ? 'task-header-btn--icon-only' : undefined} icon={icon}>
+        <span data-ruler-text={label} />
+      </Button>
+    </span>
+  );
+  const row = (form: 'full' | 'icon') => (
+    <div key={form} className="task-header-fold-ruler-row">
+      {present.has('chip') ? (
+        <button type="button" disabled tabIndex={-1}
+          className={`task-header-activity-trigger task-activity task-header-activity-trigger--${work.tone}${form === 'icon' ? ' task-header-activity-trigger--dot' : ''}`}
+          data-fold-key="chip" data-fold-form={form}>
+          {work.tone === 'attention'
+            ? <AlertTriangle size={16} aria-hidden="true" className="task-header-activity-icon" />
+            : <span className={`task-header-activity-dot task-header-activity-dot--${work.tone}`} />}
+          <span className="task-header-activity-label" data-ruler-text={work.label} />
+        </button>
+      ) : null}
+      {ruled('arm', form, armLabel, armIcon)}
+      {present.has('rearm') ? ruled('rearm', form, 'Re-arm', <RotateCcw size={16} aria-hidden="true" />) : null}
+      {present.has('returnFeedback') ? ruled('returnFeedback', form, 'Return with feedback', <Undo2 size={16} aria-hidden="true" />) : null}
+      {present.has('markStuck') ? ruled('markStuck', form, 'Mark Stuck', <AlertOctagon size={16} aria-hidden="true" />) : null}
+      {ruled('claim', form, 'Claim Task', <UserCheck size={16} aria-hidden="true" />)}
+      {present.has('notices') ? (
+        <span className="task-header-fold-ruler-item" data-fold-key="notices" data-fold-form={form}>
+          <Button variant="secondary" size="compact" disabled
+            className={`${NOTICE_TRIGGER_CLASS[notices.tone]}${form === 'icon' ? ' task-header-btn--icon-only' : ''}`}
+            icon={notices.tone === 'info' ? <Info size={16} aria-hidden="true" /> : <AlertTriangle size={16} aria-hidden="true" />}>
+            <span data-ruler-text={notices.label} />
+          </Button>
+        </span>
+      ) : null}
+      <button type="button" disabled tabIndex={-1}
+        className={`task-detail-timeline-toggle${form === 'icon' ? ' task-header-btn--icon-only' : ''}`}
+        data-fold-key="timeline" data-fold-form={form}>
+        <PanelRight size={20} aria-hidden="true" />
+        <span className="btn-text" data-ruler-text="Timeline" />
+      </button>
+      {ruled('copyLink', form, 'Copy link', <Copy size={16} aria-hidden="true" />)}
+      {ruled('share', form, 'Share', <Share2 size={16} aria-hidden="true" />)}
+      {present.has('accessMap') ? (
+        <a className={`btn btn-secondary btn-compact open-in-access-map-link${form === 'icon' ? ' task-header-btn--icon-only' : ''}`}
+          data-fold-key="accessMap" data-fold-form={form}>
+          <GitFork size={16} aria-hidden="true" />
+          <span data-ruler-text="Open in Access map" />
+        </a>
+      ) : null}
+      {ruled('context', form, contextLabel, <FileText size={16} aria-hidden="true" />)}
+    </div>
+  );
+  return (
+    <div className="task-header-fold-ruler" aria-hidden="true" {...{ inert: '' }}>
+      {row('full')}
+      {row('icon')}
+      <div className="task-header-fold-ruler-row">
+        <span className="task-detail-labeled-control-prefix" data-fold-key="status-prefix" data-fold-form="full" data-ruler-text="Status" />
+        <span className="task-detail-labeled-control-prefix" data-fold-key="priority-prefix" data-fold-form="full" data-ruler-text="Priority" />
+      </div>
+    </div>
+  );
+}
+
+function TaskDetailHeaderControls({
+  task,
+  baseNotices,
+  armDecision,
+  claimDecision,
+  armReasonText,
+  claimReasonText,
+  stalledText,
+  mutationError,
+  operationFeedback,
+  updatePending,
+  claimPending,
+  claimError,
+  rearmPending,
+  rearmError,
+  escalatePending,
+  escalateError,
+  unarchivePending,
+  actionsOpen,
+  setActionsOpen,
+  onStatusChange,
+  onPriorityChange,
+  onToggleArm,
+  onRearm,
+  onToggleReturnForm,
+  onEscalate,
+  onClaim,
+  onUnarchive,
+  onArchive,
+  onDelete,
+  onGoToTimeline,
+}: TaskDetailHeaderControlsProps) {
+  const controlsRef = useRef<HTMLDivElement | null>(null);
+  const [controlsEl, setControlsEl] = useState<HTMLDivElement | null>(null);
+  const setControlsNode = useCallback((node: HTMLDivElement | null) => {
+    controlsRef.current = node;
+    setControlsEl(node);
+  }, []);
+  const actionsWrapRef = useRef<HTMLDivElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const actionsMenuRef = useRef<HTMLDivElement>(null);
+  const [shareMenuOpen, setShareMenuOpen] = useState(false);
+  const [fold, setFold] = useState<HeaderFoldState>(INITIAL_FOLD);
+  const actionsMenuStyle = useViewportPopover(fold.scroll, actionsOpen, actionsWrapRef, actionsMenuRef, 'end');
+  const { open: contextOpen, toggle: toggleContext } = usePreviewDisclosure();
+  const canOpenAccessMap = useAccessMapLinkAllowed();
+  const taskWork = useTaskWork(task);
+  const headerNotices = useHeaderNotices(task, baseNotices);
+
+  const labelTipsBubble = useLabelTips(controlsEl);
+
+  useEffect(() => {
+    if (!actionsOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (actionsWrapRef.current && !actionsWrapRef.current.contains(event.target as Node)) {
+        setActionsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [actionsOpen, setActionsOpen]);
+
+  const armLabel = task.autoStart ? 'Park' : 'Arm';
+  const armIcon = task.autoStart ? <PauseCircle size={16} aria-hidden="true" /> : <Zap size={16} aria-hidden="true" />;
+  const contextLabel = contextOpen ? 'Hide context' : 'View context';
+  const showRearm = task.status === 'todo' && !(task.assigneePrincipalId ?? task.ownerPrincipalId) && (task.runAttemptCount ?? 0) < (task.maxRunRetries ?? 3) && (!task.autoStart || Boolean(task.possiblyStalledAt));
+  const isReview = task.status === 'review';
+
+  // The controls present right now; an absent control takes no fold step.
+  const presentKeys: FoldKey[] = ['context', 'share', 'copyLink', 'timeline', 'arm', 'claim', 'labels'];
+  if (canOpenAccessMap) presentKeys.push('accessMap');
+  if (showRearm) presentKeys.push('rearm');
+  if (isReview) presentKeys.push('markStuck', 'returnFeedback');
+  if (headerNotices.notices.length > 0) presentKeys.push('notices');
+  if (taskWork.work.kind !== 'hidden') presentKeys.push('chip');
+  const present = new Set(presentKeys);
+  // What the ruler draws: a change re-measures before paint.
+  const contentSignature = JSON.stringify([presentKeys.slice().sort(), task.status, task.priority, armLabel, contextLabel,
+    taskWork.work.label, taskWork.work.tone, headerNotices.label, headerNotices.tone, headerNotices.notices.length]);
+
+  const measureFold = useCallback(() => {
+    const row = controlsRef.current;
+    const ruler = row?.querySelector<HTMLElement>('.task-header-fold-ruler');
+    if (!row || !ruler) return;
+    const inRuler = (el: Element) => ruler.contains(el);
+    const live = (selector: string) => Array.from(row.querySelectorAll(selector)).find(el => !inRuler(el)) ?? null;
+    const ruled = (key: string, form: 'full' | 'icon') => boxWidth(ruler.querySelector(`[data-fold-key="${key}"][data-fold-form="${form}"]`));
+    const style = getComputedStyle(row);
+    const rowGap = parseFloat(style.columnGap) || 0;
+    const utilities = live('.task-detail-header-cluster--utilities');
+    const gap = utilities ? parseFloat(getComputedStyle(utilities).columnGap) || 0 : rowGap;
+    const available = row.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+
+    // The row's content as it is drawn now: its flow children (a cluster, or
+    // its children where the cluster is display: contents) and the row gaps.
+    const flow: Element[] = [];
+    const walk = (parent: Element) => {
+      for (const child of Array.from(parent.children)) {
+        const childStyle = getComputedStyle(child);
+        if (childStyle.display === 'contents') { walk(child); continue; }
+        if (childStyle.display === 'none' || childStyle.position === 'absolute' || childStyle.position === 'fixed') continue;
+        flow.push(child);
+      }
+    };
+    walk(row);
+    // The pinned cluster's inset exists only in the scroll mode: it is not content.
+    const scrollOnly = row.classList.contains('task-detail-page-header-controls--scroll') && utilities
+      ? parseFloat(getComputedStyle(utilities).paddingInlineStart) || 0 : 0;
+    const content = flow.reduce((sum, el) => sum + boxWidth(el), 0) + rowGap * Math.max(0, flow.length - 1) - scrollOnly;
+
+    // Each present control's width in each form, from the ruler; the labels'
+    // from the live row and the ruler's prefix copies.
+    const items: FoldItem[] = [];
+    let liveControls = 0;
+    let liveInMenu = 0;
+    const currentForms = formsAtLevel(fold.keys.map(key => ({ key, full: 0, icon: 0 })), fold.level, fold.phone);
+    for (const key of present) {
+      if (key === 'labels') {
+        const labels = Array.from(row.querySelectorAll('label.task-detail-labeled-control')).filter(el => !inRuler(el));
+        const liveWidth = labels.reduce((sum, el) => sum + boxWidth(el), 0);
+        const prefixes = labels.reduce((sum, el, index) => sum + ruled(index === 0 ? 'status-prefix' : 'priority-prefix', 'full')
+          + (parseFloat(getComputedStyle(el).columnGap) || 0), 0);
+        const bare = currentForms.get('labels') === 'icon';
+        items.push({ key, full: bare ? liveWidth + prefixes : liveWidth, icon: bare ? liveWidth : liveWidth - prefixes });
+        liveControls += liveWidth;
+        continue;
+      }
+      const full = ruled(key, 'full');
+      const icon = ruled(key, 'icon');
+      const liveEl = live(LIVE_FOLD_SELECTORS[key]);
+      if (currentForms.get(key) === 'menu') liveInMenu += 1;
+      else liveControls += boxWidth(liveEl);
+      // A control the stylesheet does not display at this width (the Timeline
+      // toggle outside 768-1279 px) takes no room and no step.
+      if (full === 0 && icon === 0) continue;
+      items.push({ key, full, icon });
+    }
+    // The frame: everything that never folds (gaps, separators, the menu
+    // button), with a gap for every control as if none were in the menu.
+    const frame = content - liveControls + gap * liveInMenu;
+    items.push({ key: 'frame', full: frame, icon: frame });
+
+    const phone = typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 767px)').matches;
+    const level = planHeaderFold(available, items, gap, phone);
+    // In scroll mode the utilities (Notices, the menu) stay pinned at the row's
+    // end; a control scrolled into view by focus stops clear of them.
+    row.style.setProperty('--task-header-pinned-width', `${Math.ceil(boxWidth(utilities))}px`);
+    const heading = row.closest('.task-detail-page-header')?.querySelector('button.task-detail-id');
+    const copyIdInMenu = !heading || getComputedStyle(heading).display === 'none';
+    const timelineHidden = ruled('timeline', 'full') === 0 && ruled('timeline', 'icon') === 0;
+    const timelineInMenu = timelineHidden && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 1279px)').matches;
+    const next: HeaderFoldState = {
+      level,
+      keys: items.filter(item => item.key !== 'frame').map(item => item.key as FoldKey),
+      last: lastAppliedStep(items, level, phone),
+      gap,
+      copyIdInMenu,
+      timelineInMenu,
+      scroll: rowWidthAtLevel(items, level, gap, phone) > available + 0.5,
+      phone,
+    };
+    setFold(previous => (previous.level === next.level && previous.keys.join() === next.keys.join() && previous.last === next.last && previous.gap === next.gap
+      && previous.copyIdInMenu === next.copyIdInMenu && previous.timelineInMenu === next.timelineInMenu && previous.scroll === next.scroll && previous.phone === next.phone
+      ? previous : next));
+    // present is rebuilt every render; contentSignature names what it holds.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contentSignature, fold.level, fold.keys, fold.phone]);
+
+  // Measure before paint whenever the content changes: no frame shows two rows.
+  useLayoutEffect(() => { measureFold(); }, [measureFold]);
+
+  // Re-plan on the row's width; re-measure when fonts load or the theme changes.
+  useEffect(() => {
+    if (!controlsEl) return undefined;
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => measureFold());
+      observer.observe(controlsEl);
+    }
+    window.addEventListener('resize', measureFold);
+    let themeObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined') {
+      themeObserver = new MutationObserver(() => measureFold());
+      themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class', 'style'] });
+    }
+    let live = true;
+    void document.fonts?.ready?.then(() => { if (live) measureFold(); });
+    return () => {
+      live = false;
+      observer?.disconnect();
+      themeObserver?.disconnect();
+      window.removeEventListener('resize', measureFold);
+    };
+  }, [controlsEl, measureFold]);
+
+  const forms = formsAtLevel(fold.keys.map(key => ({ key, full: 0, icon: 0 })), fold.level, fold.phone);
+  const formOf = (key: FoldKey): FoldForm => forms.get(key) ?? 'full';
+  const iconOnly = (key: FoldKey) => formOf(key) === 'icon';
+  const inMenu = (key: FoldKey) => formOf(key) === 'menu';
+  const iconClass = (key: FoldKey) => (iconOnly(key) ? 'task-header-btn--icon-only' : undefined);
+  const timelineMenu = inMenu('timeline') || fold.timelineInMenu;
+  const hasFoldedItems = fold.copyIdInMenu || timelineMenu || [...MENU_FOLD_KEYS, 'arm' as const, 'claim' as const].some(key => key !== 'timeline' && present.has(key) && inMenu(key));
+  const labelClass = `task-detail-labeled-control${iconOnly('labels') ? ' task-detail-labeled-control--bare' : ''}`;
+
+  return (
+    <>
+      <div
+        ref={setControlsNode}
+        className={`task-detail-page-header-controls${fold.scroll ? ' task-detail-page-header-controls--scroll' : ''}`}
+        data-header-fold={String(fold.level)}
+        data-header-fold-last={fold.last ?? undefined}
+        data-header-fold-gap={String(fold.gap)}
+      >
+        {labelTipsBubble}
+        <div className="task-detail-header-cluster">
+          <label className={labelClass}><span className="task-detail-labeled-control-prefix">Status</span><StatusSelect value={task.status as TaskStatus} disabled={updatePending} onChange={onStatusChange} /></label>
+          <label className={labelClass}><span className="task-detail-labeled-control-prefix">Priority</span><PrioritySelect value={task.priority as TaskPriority} disabled={updatePending} onChange={onPriorityChange} /></label>
+          <TaskDetailActivity taskWork={taskWork} dotOnly={iconOnly('chip')} viewportPopover={fold.scroll} />
+        </div>
+        <div className="task-detail-header-cluster">
+          {!inMenu('arm') ? (
+          <Button
+            variant="secondary"
+            size="compact"
+            className={iconClass('arm')}
+            icon={armIcon}
+            ariaLabel={armLabel}
+            title={armLabel}
+            labelTip={iconOnly('arm')}
+            disabled={updatePending || !armDecision?.allowed}
+            ariaDescribedBy={armDecision?.allowed ? undefined : 'task-arm-authority'}
+            onClick={onToggleArm}
+          >
+            {armLabel}
+          </Button>
+          ) : null}
+          {showRearm && !inMenu('rearm') ? (
+            <Button
+              variant="secondary"
+              size="compact"
+              className={iconClass('rearm')}
+              icon={<RotateCcw size={16} aria-hidden="true" />}
+              ariaLabel="Re-arm"
+              title="Re-arm"
+              labelTip={iconOnly('rearm')}
+              disabled={rearmPending}
+              onClick={onRearm}
+            >
+              Re-arm
+            </Button>
+          ) : null}
+          {isReview && !inMenu('returnFeedback') ? (
+            <Button
+              variant="secondary"
+              size="compact"
+              className={iconClass('returnFeedback')}
+              icon={<Undo2 size={16} aria-hidden="true" />}
+              ariaLabel="Return with feedback"
+              title="Return with feedback"
+              labelTip={iconOnly('returnFeedback')}
+              disabled={updatePending}
+              dataTestId="task-verifier-return-btn"
+              onClick={onToggleReturnForm}
+            >
+              Return with feedback
+            </Button>
+          ) : null}
+          {isReview && !inMenu('markStuck') ? (
+            <Button
+              variant="secondary"
+              size="compact"
+              className={iconClass('markStuck')}
+              icon={<AlertOctagon size={16} aria-hidden="true" />}
+              ariaLabel="Mark Stuck"
+              title="Mark Stuck"
+              labelTip={iconOnly('markStuck')}
+              disabled={escalatePending}
+              onClick={onEscalate}
+            >
+              Mark Stuck
+            </Button>
+          ) : null}
+          {!inMenu('claim') ? (
+          <Button
+            variant="secondary"
+            size="compact"
+            className={iconClass('claim')}
+            icon={<UserCheck size={16} aria-hidden="true" />}
+            ariaLabel="Claim Task"
+            title="Claim Task"
+            labelTip={iconOnly('claim')}
+            disabled={claimPending || !claimDecision?.allowed}
+            ariaDescribedBy={claimDecision?.allowed ? undefined : 'task-claim-authority'}
+            onClick={onClaim}
+          >
+            Claim Task
+          </Button>
+          ) : null}
+        </div>
+        <div className="task-detail-header-cluster task-detail-header-cluster--utilities">
+          <TaskHeaderNotices headerNotices={headerNotices} folded={iconOnly('notices')} viewportPopover={fold.scroll} />
+          {!timelineMenu ? (
+            <button
+              type="button"
+              className={`task-detail-timeline-toggle${iconOnly('timeline') ? ' task-header-btn--icon-only' : ''}`}
+              aria-label="Go to Timeline"
+              title="Go to Timeline"
+              aria-controls="task-detail-timeline"
+              data-label-tip={iconOnly('timeline') ? '' : undefined}
+              onClick={onGoToTimeline}
+            >
+              <PanelRight size={20} aria-hidden="true" />
+              <span className="btn-text">Timeline</span>
+            </button>
+          ) : null}
+          {!inMenu('copyLink') ? (
+            <Button
+              variant="secondary"
+              size="compact"
+              className={iconClass('copyLink')}
+              ariaLabel="Copy link"
+              title="Copy link"
+              labelTip={iconOnly('copyLink')}
+              icon={<Copy size={16} aria-hidden="true" />}
+              onClick={() => void navigator.clipboard?.writeText(window.location.href)}
+            >
+              Copy link
+            </Button>
+          ) : null}
+          <ShareButton
+            objectType="task"
+            objectId={task.id}
+            objectTitle={task.title}
+            size="compact"
+            iconOnly={iconOnly('share')}
+            hideTrigger={inMenu('share')}
+            open={inMenu('share') ? shareMenuOpen : undefined}
+            onOpenChange={inMenu('share') ? setShareMenuOpen : undefined}
+            returnFocusRef={inMenu('share') ? moreBtnRef : undefined}
+          />
+          {!inMenu('accessMap') ? (
+            <OpenInAccessMapLink nodeId={`task:${task.id}`} size="compact" iconOnly={iconOnly('accessMap')} />
+          ) : null}
+          {!inMenu('context') ? (
+            <ContextPreviewTrigger size="compact" iconOnly={iconOnly('context')} />
+          ) : null}
+          <div
+            ref={actionsWrapRef}
+            className="task-detail-actions"
+            onKeyDown={event => {
+              if (event.key === 'Escape' && actionsOpen) {
+                event.stopPropagation();
+                setActionsOpen(false);
+                moreBtnRef.current?.focus();
+              }
+            }}
+          >
+            <IconButton
+              ref={moreBtnRef}
+              size="compact"
+              ariaLabel="More Task actions"
+              ariaExpanded={actionsOpen}
+              ariaHaspopup="menu"
+              icon={<MoreHorizontal size={20} aria-hidden="true" />}
+              onClick={() => setActionsOpen(value => !value)}
+            />
+            {actionsOpen ? (
+              <div
+                ref={actionsMenuRef}
+                className={`task-detail-actions-menu${fold.scroll ? ' task-header-popover--viewport' : ''}`}
+                role="menu"
+                style={fold.scroll ? actionsMenuStyle : undefined}
+              >
+                {fold.copyIdInMenu ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(task.id);
+                      setActionsOpen(false);
+                    }}
+                  >
+                    Copy Task ID ({task.id.slice(0, 8)})
+                  </button>
+                ) : null}
+                {inMenu('context') ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={event => {
+                      setActionsOpen(false);
+                      toggleContext(event);
+                    }}
+                  >
+                    {contextLabel}
+                  </button>
+                ) : null}
+                {inMenu('accessMap') && canOpenAccessMap ? (
+                  <Link
+                    role="menuitem"
+                    className="task-detail-actions-link"
+                    to={`/access-map?node=${encodeURIComponent(`task:${task.id}`)}`}
+                    onClick={() => setActionsOpen(false)}
+                  >
+                    Open in Access map
+                  </Link>
+                ) : null}
+                {inMenu('share') ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setActionsOpen(false);
+                      setShareMenuOpen(true);
+                    }}
+                  >
+                    Share
+                  </button>
+                ) : null}
+                {inMenu('copyLink') ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(window.location.href);
+                      setActionsOpen(false);
+                    }}
+                  >
+                    Copy link
+                  </button>
+                ) : null}
+                {timelineMenu ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onGoToTimeline();
+                      setActionsOpen(false);
+                    }}
+                  >
+                    Go to Timeline
+                  </button>
+                ) : null}
+                {showRearm && inMenu('rearm') ? (
+                  <button type="button" role="menuitem" disabled={rearmPending} onClick={() => { onRearm(); setActionsOpen(false); }}>Re-arm</button>
+                ) : null}
+                {isReview && inMenu('markStuck') ? (
+                  <button type="button" role="menuitem" disabled={escalatePending} onClick={() => { setActionsOpen(false); onEscalate(); }}>Mark Stuck</button>
+                ) : null}
+                {isReview && inMenu('returnFeedback') ? (
+                  <button type="button" role="menuitem" disabled={updatePending} onClick={() => { setActionsOpen(false); onToggleReturnForm(); }}>Return with feedback</button>
+                ) : null}
+                {inMenu('arm') ? (
+                  <button type="button" role="menuitem" disabled={updatePending || !armDecision?.allowed}
+                    aria-describedby={armDecision?.allowed ? undefined : 'task-arm-authority'}
+                    onClick={() => { setActionsOpen(false); onToggleArm(); }}>{armLabel}</button>
+                ) : null}
+                {inMenu('claim') ? (
+                  <button type="button" role="menuitem" disabled={claimPending || !claimDecision?.allowed}
+                    aria-describedby={claimDecision?.allowed ? undefined : 'task-claim-authority'}
+                    onClick={() => { setActionsOpen(false); onClaim(); }}>Claim Task</button>
+                ) : null}
+                {hasFoldedItems ? <hr className="task-detail-actions-divider" /> : null}
+                {task.status === 'archived'
+                  ? <button type="button" role="menuitem" disabled={unarchivePending} onClick={() => { onUnarchive(); setActionsOpen(false); }}>Unarchive</button>
+                  : <button type="button" role="menuitem" onClick={() => { onArchive(); setActionsOpen(false); }}>Archive</button>}
+                <button type="button" role="menuitem" className="task-detail-danger" onClick={() => { onDelete(); setActionsOpen(false); }}>Delete</button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+        <TaskHeaderFoldRuler present={present} work={taskWork.work} notices={headerNotices} armLabel={armLabel} armIcon={armIcon} contextLabel={contextLabel} />
+      </div>
+      {armReasonText || claimReasonText || claimError instanceof Error || stalledText || mutationError || rearmError instanceof Error || escalateError instanceof Error || operationFeedback ? (
+        <div className="task-detail-header-captions">
+          {armReasonText ? <span id="task-arm-authority" role="status" className="task-detail-header-caption">{armReasonText}</span> : null}
+          {claimReasonText ? <span id="task-claim-authority" role="status" className="task-detail-header-caption">{claimReasonText}</span> : null}
+          {claimError instanceof Error ? <span role="alert" className="task-detail-header-caption">{claimError.message}</span> : null}
+          {stalledText ? <p className="task-detail-header-caption" role="status">{stalledText}</p> : null}
+          {mutationError ? <p className="task-detail-header-caption" role="alert">{mutationError}</p> : null}
+          {rearmError instanceof Error ? <p className="task-detail-header-caption" role="alert">{rearmError.message}</p> : null}
+          {escalateError instanceof Error ? <p className="task-detail-header-caption" role="alert">{escalateError.message}</p> : null}
+          {operationFeedback ? <p className="task-detail-header-caption" role="status">{operationFeedback}</p> : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 export function TaskDetailPage() {
   const { taskId = '' } = useParams<{ taskId: string }>();
   const location = useLocation();
@@ -1242,7 +2456,7 @@ export function TaskDetailPage() {
   const railRef = useRef<HTMLElement>(null);
   const timelineDragRef = useRef<{ startX: number; startWidth: number; pointerId: number } | null>(null);
   const [timelineWidth, setTimelineWidth] = useState<number | null>(() => readStoredTimelineWidth());
-  const [timelineExpanded, setTimelineExpanded] = useState(false);
+  const [expandedPanel, setExpandedPanel] = useState<'details' | 'work' | 'timeline' | null>(null);
   const [, setLayoutMeasure] = useState(0);
   const guardedHistoryIndexRef = useRef<number | null>(null);
   const restoringHistoryRef = useRef(false);
@@ -1252,7 +2466,16 @@ export function TaskDetailPage() {
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
   const [updatedElsewhere, setUpdatedElsewhere] = useState(false);
-  const [operationFeedback, setOperationFeedback] = useState(() => dueAtAmbiguityNote(location.state?.dueAtResolution));
+  const [operationFeedback, setOperationFeedback] = useState(() => [
+    dueAtAmbiguityNote(location.state?.dueAtResolution),
+    location.state?.createdParkedForAdjustment === true ? CREATED_PARKED_TEXT : '',
+  ].filter(Boolean).join(' '));
+  const [returnFormOpen, setReturnFormOpen] = useState(false);
+  const [returnTargetStatus, setReturnTargetStatus] = useState<'todo' | 'in-progress'>('todo');
+  const [returnFeedbackDraft, setReturnFeedbackDraft] = useState('');
+  const [completeBlockedOpen, setCompleteBlockedOpen] = useState(false);
+  const [resolvingSubtaskId, setResolvingSubtaskId] = useState<string | null>(null);
+  const [subtaskBlockerError, setSubtaskBlockerError] = useState('');
   const editorOpen = contentEditorOpen || railEditorOpen || titleEditing;
   const validTaskId = FULL_UUID_PATTERN.test(taskId);
   const taskQuery = useQuery({
@@ -1284,7 +2507,10 @@ export function TaskDetailPage() {
       else toast?.showSuccess(claimed?.status === 'in-progress' ? CLAIMED_NOTICE : CLAIMED_NOTICE + CLAIMED_NEXT_STEP);
     },
     onError: error => toast?.showError(`Claim refused: ${error instanceof Error ? error.message : 'read the current assignment and try again.'}`),
-    onSettled: () => {void queryClient.invalidateQueries({queryKey: ['task-detail', taskId]});},
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ['task-detail', taskId] });
+      void queryClient.invalidateQueries({ queryKey: ['task-timeline', taskId] });
+    },
   });
   const updateMutation = useMutation({
     mutationFn: (updates: TaskWritePayload) => patchTaskDetail(taskId, updates),
@@ -1304,7 +2530,11 @@ export function TaskDetailPage() {
       queryClient.setQueryData<Task>(['task-detail', taskId], current => ({ ...current, ...result.task } as Task));
       setOperationFeedback(result.warning || dueAtAmbiguityNote(result.dueAtResolution));
     },
-    onSettled: () => { void queryClient.invalidateQueries({ queryKey: ['task-detail', taskId] }); },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ['task-detail', taskId] });
+      void queryClient.invalidateQueries({ queryKey: ['task-content-consent', taskId] });
+      void queryClient.invalidateQueries({ queryKey: ['task-timeline', taskId] });
+    },
   });
   // Unarchive-to-prior-state (986be411 §4, E5): the server derives the
   // archived-from state; the inline status line announces where it went.
@@ -1318,15 +2548,52 @@ export function TaskDetailPage() {
     onSuccess: result => {
       queryClient.setQueryData<Task>(['task-detail', taskId], current => ({ ...current, ...result.task } as Task));
       setOperationFeedback(`Unarchived to ${TASK_STATUS_OPTIONS.find(status => status.value === result.restoredTo)?.label ?? result.restoredTo}`);
+      void queryClient.invalidateQueries({ queryKey: ['task-timeline', taskId] });
     },
   });
   const deleteMutation = useMutation({
     mutationFn: async () => {
       const response = await authenticatedFetch(`${API_BASE_URL}/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' });
       const data = await readEnvelope(response);
-      if (!response.ok || data.success === false) throw new TaskDetailRequestError(response.status, data.error || data.message || 'The Task could not be deleted.');
+      if (!response.ok || data.success === false) {
+        throw new TaskDetailRequestError(
+          response.status,
+          data.error || data.message || 'The Task could not be deleted.',
+          typeof data.details?.field === 'string' ? data.details.field : (typeof data.field === 'string' ? data.field : undefined),
+          typeof data.code === 'string' ? data.code : undefined,
+        );
+      }
     },
     onSuccess: () => navigate('/tasks', { replace: true }),
+  });
+  const rearmMutation = useMutation({
+    mutationFn: async () => {
+      const response = await authenticatedFetch(`${API_BASE_URL}/tasks/${encodeURIComponent(taskId)}/rearm`, { method: 'POST' });
+      const data = await readEnvelope(response);
+      if (!response.ok || data.success === false) throw new TaskDetailRequestError(response.status, data.error || data.message || 'The Task could not be re-armed.');
+      return data.task as Task;
+    },
+    onSuccess: nextTask => {
+      queryClient.setQueryData<Task>(['task-detail', taskId], current => ({ ...current, ...nextTask } as Task));
+      setOperationFeedback('Task re-armed');
+      void queryClient.invalidateQueries({ queryKey: ['task-detail', taskId] });
+      void queryClient.invalidateQueries({ queryKey: ['task-timeline', taskId] });
+    },
+  });
+  const escalateMutation = useMutation({
+    mutationFn: async (reason: string) => {
+      const response = await authenticatedFetch(`${API_BASE_URL}/tasks/reviewer/${encodeURIComponent(taskId)}/escalate`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason }),
+      });
+      const data = await readEnvelope(response);
+      if (!response.ok || data.success === false) throw new TaskDetailRequestError(response.status, data.error || data.message || 'The Task could not be escalated to Stuck.');
+      return data;
+    },
+    onSuccess: () => {
+      setOperationFeedback('Task escalated to Stuck');
+      void queryClient.invalidateQueries({ queryKey: ['task-detail', taskId] });
+      void queryClient.invalidateQueries({ queryKey: ['task-timeline', taskId] });
+    },
   });
 
   useEffect(() => {
@@ -1352,7 +2619,7 @@ export function TaskDetailPage() {
       setLayoutMeasure(value => value + 1);
       // Expand exists only from 1280px; below it the expanded state ends, so a
       // window widened again starts from the three columns.
-      if (window.matchMedia?.('(max-width: 1279px)').matches) setTimelineExpanded(false);
+      if (window.matchMedia?.('(max-width: 1279px)').matches) setExpandedPanel(null);
     };
     measure();
     window.addEventListener('resize', measure);
@@ -1363,6 +2630,8 @@ export function TaskDetailPage() {
     if (message.task?.id !== taskId) return;
     if (editorOpen) setUpdatedElsewhere(true);
     void queryClient.invalidateQueries({ queryKey: ['task-detail', taskId] });
+    void queryClient.invalidateQueries({ queryKey: ['task-content-consent', taskId] });
+    void queryClient.invalidateQueries({ queryKey: ['task-timeline', taskId] });
   }), [subscribe, taskId, editorOpen, queryClient]);
 
   useEffect(() => {
@@ -1400,11 +2669,29 @@ export function TaskDetailPage() {
     };
   }, [editorOpen, taskReadRefused]);
 
+  // E1295: Details, Work, and Timeline expand inline below the Task header
+  // via one shared state and keyboard-restore contract.
+  const workRef = useRef<HTMLDivElement>(null);
+  const detailsHeaderRef = useRef<HTMLDivElement>(null);
+  const workHeaderRef = useRef<HTMLDivElement>(null);
+  const detailsExpandRef = useRef<HTMLButtonElement>(null);
+  const workExpandRef = useRef<HTMLButtonElement>(null);
+  const timelineExpandRef = useRef<HTMLButtonElement>(null);
+  const restoreExpanded = useCallback(() => setExpandedPanel(null), []);
+  const toggleExpanded = useCallback((panel: 'details' | 'work' | 'timeline') => {
+    setExpandedPanel(current => (current === panel ? null : panel));
+  }, []);
+  const panelsMounted = taskQuery.data ? taskId : null;
+  const detailsSection = useCurrentSection(railRef, '.task-detail-rail-group > h3', detailsHeaderRef, panelsMounted);
+  const workSection = useCurrentSection(workRef, '.task-detail-content-section h2', workHeaderRef, panelsMounted);
+
   if (!validTaskId) return <Navigate to={`/tasks?focus=${encodeURIComponent(taskId)}`} replace />;
   if (taskQuery.isLoading) return <div className="task-detail-skeleton" role="status" aria-label="Loading Task details"><span className="sr-only">Loading Task details…</span><div aria-hidden="true" /><div aria-hidden="true" /><div aria-hidden="true" /></div>;
   if (taskReadRefused || !taskQuery.data) return <TaskDetailState error={taskQuery.error} onRetry={() => void taskQuery.refetch()} />;
 
   const task = taskQuery.data;
+  const textLocked = Boolean(task.textLock?.locked);
+  const textLockReason = task.textLock?.reason || 'This Task is being worked on. Its text cannot be changed until the run ends or the Task is released.';
   const armDecision = task.autoStart ? task.lifecycleAccess?.park : task.lifecycleAccess?.arm;
   const claimDecision = task.lifecycleAccess?.claim;
   const unarchiveError = unarchiveMutation.error instanceof Error ? unarchiveMutation.error.message : null;
@@ -1414,10 +2701,55 @@ export function TaskDetailPage() {
   const dueRefusal = updateMutation.error instanceof TaskDetailRequestError && updateMutation.error.field === 'dueAt'
     ? updateMutation.error.message
     : null;
+  const deleteRestricted =
+    deleteMutation.error instanceof TaskDetailRequestError &&
+    deleteMutation.error.code === 'TASK_DELETE_RESTRICTED' &&
+    task.status !== 'archived';
   const mutationError = unarchiveError ?? (dueRefusal ? null : updateMutation.error instanceof Error
     ? updateMutation.error.message
-    : deleteMutation.error instanceof Error ? deleteMutation.error.message : null);
+    : (!deleteRestricted && deleteMutation.error instanceof Error ? deleteMutation.error.message : null));
   const saveTask = async (updates: Partial<Task>) => { await updateMutation.mutateAsync(updates); };
+  const incompleteSubtasks = (task.subtasks ?? []).filter(subtask => {
+    const status = subtaskStatusOf(subtask);
+    return status !== 'completed' && status !== 'skipped';
+  });
+  // E1500: announce status updates and refusals via toast immediately, and on an
+  // open-subtasks completion refusal offer direct Complete / Skip actions inline.
+  const handleStatusChange = async (nextStatus: TaskStatus) => {
+    setSubtaskBlockerError('');
+    try {
+      const result = await updateMutation.mutateAsync({ status: nextStatus });
+      const resolvedStatus = result.task.status ?? nextStatus;
+      const statusLabel = TASK_STATUS_OPTIONS.find(option => option.value === resolvedStatus)?.label ?? resolvedStatus;
+      toast?.showSuccess(`Status saved: ${statusLabel}`);
+      setCompleteBlockedOpen(false);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Status update was refused.';
+      toast?.showError(`Status refused: ${message}`);
+      if (nextStatus === 'completed' && (incompleteSubtasks.length > 0 || /subtask/i.test(message))) {
+        setCompleteBlockedOpen(true);
+      }
+    }
+  };
+  const resolveSubtaskFromHeader = async (subtaskId: string, nextStatus: 'completed' | 'skipped') => {
+    if (resolvingSubtaskId) return;
+    setResolvingSubtaskId(subtaskId);
+    setSubtaskBlockerError('');
+    try {
+      await transitionTaskSubtask(task, subtaskId, nextStatus);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['task-detail', taskId] }),
+        queryClient.invalidateQueries({ queryKey: ['task-timeline', taskId] }),
+      ]);
+      toast?.showSuccess(nextStatus === 'completed' ? 'Subtask marked Completed' : 'Subtask skipped');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The subtask lifecycle transition was rejected.';
+      setSubtaskBlockerError(message);
+      toast?.showError(`Subtask refused: ${message}`);
+    } finally {
+      setResolvingSubtaskId(null);
+    }
+  };
   const layoutWidth = layoutRef.current?.getBoundingClientRect().width || window.innerWidth;
   const railWidth = railRef.current?.getBoundingClientRect().width || TIMELINE_RAIL_FALLBACK;
   // The default width is always reachable, even where the reserve would cap
@@ -1431,10 +2763,24 @@ export function TaskDetailPage() {
     if (remember) storeTimelineWidth(next);
   };
   const pageStyle = timelineWidth === null ? undefined : { '--task-detail-timeline-width': `${currentTimelineWidth}px` } as CSSProperties;
+  const armReasonText = !armDecision?.allowed ? (ARM_ACCESS_REASONS[armDecision?.reason ?? ''] ?? UNKNOWN_ARM_ACCESS) : null;
+  const claimReasonText = !claimDecision?.allowed ? (CLAIM_ACCESS_REASONS[claimDecision?.reason ?? ''] ?? UNKNOWN_CLAIM_ACCESS) : null;
+  const stalledText = task.possiblyStalledAt
+    ? `Possibly stalled (${task.possiblyStalledReason === 'lease_expired' ? 'lease expired' : 'activity stale'})`
+    : null;
+  const baseNotices: Array<{ key: string; tone: 'info' | 'warning' | 'danger'; text: string }> = [];
+  if (armReasonText) baseNotices.push({ key: 'arm', tone: 'warning', text: armReasonText });
+  if (claimReasonText) baseNotices.push({ key: 'claim', tone: 'warning', text: claimReasonText });
+  if (stalledText) baseNotices.push({ key: 'stalled', tone: 'warning', text: stalledText });
+  if (operationFeedback) baseNotices.push({ key: 'feedback', tone: 'warning', text: operationFeedback });
+  if (claimMutation.error instanceof Error) baseNotices.push({ key: 'claim-err', tone: 'danger', text: claimMutation.error.message });
+  if (mutationError) baseNotices.push({ key: 'mut-err', tone: 'danger', text: mutationError });
+  if (rearmMutation.error instanceof Error) baseNotices.push({ key: 'rearm-err', tone: 'danger', text: rearmMutation.error.message });
+  if (escalateMutation.error instanceof Error) baseNotices.push({ key: 'esc-err', tone: 'danger', text: escalateMutation.error.message });
 
   return (
     <ContextPreview kind="task" elementId={task.id} elementName={task.title}>
-    <div className={`task-detail-page task-detail-page--view${timelineExpanded ? ' task-detail-page--timeline-expanded' : ''}`} style={pageStyle}>
+    <div className={`task-detail-page task-detail-page--view${expandedPanel ? ` task-detail-page--${expandedPanel}-expanded` : ''}`} style={pageStyle}>
       <a className="task-detail-skip" href={`${route}#task-detail-work`}>Skip to Task work</a>
       <header className="task-detail-page-header" aria-label="Task identity and actions">
         <Link className="task-detail-back" to={boardReturnPath}><ChevronLeft size={16} aria-hidden="true" /> Tasks</Link>
@@ -1443,47 +2789,167 @@ export function TaskDetailPage() {
           <input id="task-detail-title-input" value={titleDraft} onChange={event => setTitleDraft(event.target.value)} />
           <Button variant="secondary" disabled={!titleDraft.trim() || updateMutation.isPending} onClick={() => void updateMutation.mutateAsync({ title: titleDraft.trim() }).then(() => setTitleEditing(false))}>Save title</Button>
           <Button variant="secondary" disabled={updateMutation.isPending} onClick={() => setTitleEditing(false)}>Cancel title edit</Button>
-        </div></> : <EditableFrame label="title" onEdit={() => { setTitleDraft(task.title); setTitleEditing(true); }}><h1 ref={titleRef} tabIndex={-1} title={task.title}>{task.title}</h1></EditableFrame>}
+        </div></> : <EditableFrame label="title" disabled={textLocked} disabledReason={textLockReason} onEdit={() => { setTitleDraft(task.title); setTitleEditing(true); }}><h1 ref={titleRef} tabIndex={-1} title={task.title}>{task.title}</h1></EditableFrame>}
           <Button variant="secondary" size="compact" className="task-detail-id" onClick={() => void navigator.clipboard?.writeText(task.id)}>{task.id.slice(0, 8)} <Copy size={16} aria-hidden="true" /><span className="sr-only">Copy Task ID</span></Button>
         </div>
-        {/* E388: three clusters - State | Lifecycle | Utilities - with the
-            Arm/Claim reason on its own caption line under the row. */}
-        <div className="task-detail-page-header-controls">
-          <div className="task-detail-header-cluster">
-            <label>Status<StatusSelect value={task.status as TaskStatus} disabled={updateMutation.isPending} onChange={status => updateMutation.mutate({ status })} /></label>
-            <label>Priority<PrioritySelect value={task.priority as TaskPriority} disabled={updateMutation.isPending} onChange={priority => updateMutation.mutate({ priority })} /></label>
-            <TaskDetailActivity task={task} />
-          </div>
-          <div className="task-detail-header-cluster">
-            <Button variant="secondary" disabled={updateMutation.isPending || !armDecision?.allowed} ariaDescribedBy={armDecision?.allowed ? undefined : 'task-arm-authority'} onClick={() => updateMutation.mutate({ autoStart: !task.autoStart })}>{task.autoStart ? 'Park' : 'Arm'}</Button>
-            <Button variant="secondary" disabled={claimMutation.isPending || !claimDecision?.allowed} ariaDescribedBy={claimDecision?.allowed ? undefined : 'task-claim-authority'} onClick={() => claimMutation.mutate()}>Claim Task</Button>
-          </div>
-          <div className="task-detail-header-cluster task-detail-header-cluster--utilities">
-            <button type="button" className="task-detail-timeline-toggle" aria-label="Go to Timeline" aria-controls="task-detail-timeline" onClick={() => { timelinePanelRef.current?.focus(); timelinePanelRef.current?.scrollIntoView({ block: 'nearest' }); }}><PanelRight size={20} aria-hidden="true" /> Timeline</button>
-            <Button variant="secondary" icon={<Copy size={16} aria-hidden="true" />} onClick={() => void navigator.clipboard?.writeText(window.location.href)}>Copy link</Button>
-            <ShareButton objectType="task" objectId={task.id} objectTitle={task.title} size="standard" />
-            <ContextPreviewTrigger size="standard" />
-            <div className="task-detail-actions"><IconButton size="standard" ariaLabel="More Task actions" ariaExpanded={actionsOpen} icon={<MoreHorizontal size={20} aria-hidden="true" />} onClick={() => setActionsOpen(value => !value)} />
-              {actionsOpen ? <div className="task-detail-actions-menu" role="menu">
-                {task.status === 'archived'
-                  ? <button type="button" role="menuitem" disabled={unarchiveMutation.isPending} onClick={() => { unarchiveMutation.mutate(); setActionsOpen(false); }}>Unarchive</button>
-                  : <button type="button" role="menuitem" onClick={() => { if (window.confirm(`Archive “${task.title}”? The Task leaves the active board but remains in Archived.`)) { updateMutation.mutate({ status: 'archived' }); setActionsOpen(false); } }}>Archive</button>}
-                <button type="button" role="menuitem" className="task-detail-danger" onClick={() => { if (window.confirm(`Delete “${task.title}” permanently? This removes the Task and cannot be undone.`)) { deleteMutation.mutate(); setActionsOpen(false); } }}>Delete</button>
-              </div> : null}
+        <TaskDetailHeaderControls
+          task={task}
+          baseNotices={baseNotices}
+          armDecision={armDecision}
+          claimDecision={claimDecision}
+          armReasonText={armReasonText}
+          claimReasonText={claimReasonText}
+          stalledText={stalledText}
+          mutationError={mutationError}
+          operationFeedback={operationFeedback}
+          updatePending={updateMutation.isPending}
+          claimPending={claimMutation.isPending}
+          claimError={claimMutation.error}
+          rearmPending={rearmMutation.isPending}
+          rearmError={rearmMutation.error}
+          escalatePending={escalateMutation.isPending}
+          escalateError={escalateMutation.error}
+          unarchivePending={unarchiveMutation.isPending}
+          actionsOpen={actionsOpen}
+          setActionsOpen={setActionsOpen}
+          onStatusChange={status => { void handleStatusChange(status); }}
+          onPriorityChange={priority => updateMutation.mutate({ priority })}
+          onToggleArm={() => updateMutation.mutate({ autoStart: !task.autoStart })}
+          onRearm={() => rearmMutation.mutate()}
+          onToggleReturnForm={() => setReturnFormOpen(open => !open)}
+          onEscalate={() => {
+            const reason = window.prompt('Reason for escalating this Task to Stuck:')?.trim();
+            if (reason) escalateMutation.mutate(reason);
+          }}
+          onClaim={() => claimMutation.mutate()}
+          onUnarchive={() => unarchiveMutation.mutate()}
+          onArchive={() => {
+            if (window.confirm(`Archive “${task.title}”? The Task leaves the active board but remains in Archived.`)) {
+              updateMutation.mutate({ status: 'archived' });
+            }
+          }}
+          onDelete={() => {
+            if (window.confirm(`Delete “${task.title}” permanently? This removes the Task and cannot be undone.`)) {
+              deleteMutation.mutate();
+            }
+          }}
+          onGoToTimeline={() => {
+            timelinePanelRef.current?.focus();
+            timelinePanelRef.current?.scrollIntoView({ block: 'nearest' });
+          }}
+        />
+        {textLocked ? <p className="task-detail-text-lock-banner" role="status" data-testid="task-text-lock-banner"><Lock size={16} aria-hidden="true" /><span>{textLockReason}</span></p> : null}
+        {task.status === 'review' && returnFormOpen ? (
+          <form
+            className="task-detail-verifier-return-form"
+            data-testid="task-verifier-return-form"
+            onSubmit={async event => {
+              event.preventDefault();
+              const trimmed = returnFeedbackDraft.trim();
+              if (!trimmed) return;
+              await updateMutation.mutateAsync({ status: returnTargetStatus, feedback: trimmed });
+              setReturnFeedbackDraft('');
+              setReturnFormOpen(false);
+            }}
+          >
+            <label>
+              Return status
+              <Select value={returnTargetStatus} onChange={event => setReturnTargetStatus(event.target.value as 'todo' | 'in-progress')}>
+                <option value="todo">To Do</option>
+                <option value="in-progress">In Progress</option>
+              </Select>
+            </label>
+            <label>
+              Feedback for worker
+              <textarea
+                rows={3}
+                value={returnFeedbackDraft}
+                onChange={event => setReturnFeedbackDraft(event.target.value)}
+                placeholder="Explain what needs fixing before the Task is accepted"
+                required
+              />
+            </label>
+            <div className="task-detail-verifier-return-actions">
+              <Button type="button" variant="secondary" size="compact" onClick={() => setReturnFormOpen(false)}>Cancel</Button>
+              <Button type="submit" size="compact" disabled={updateMutation.isPending || !returnFeedbackDraft.trim()}>Return Task</Button>
             </div>
+          </form>
+        ) : null}
+        {completeBlockedOpen && task.status !== 'completed' ? (
+          <div className="task-detail-subtask-blocker" role="alert" data-testid="task-subtask-blocker">
+            <div className="task-detail-subtask-blocker-head">
+              <strong>
+                {incompleteSubtasks.length > 0
+                  ? 'Finish or skip open subtasks before marking this Task Completed:'
+                  : 'All subtasks are resolved. You can now mark this Task Completed.'}
+              </strong>
+              <div className="task-detail-subtask-blocker-footer">
+                {incompleteSubtasks.length === 0 ? (
+                  <Button size="compact" disabled={updateMutation.isPending} onClick={() => { void handleStatusChange('completed'); }}>
+                    Complete Task
+                  </Button>
+                ) : null}
+                <Button variant="secondary" size="compact" onClick={() => setCompleteBlockedOpen(false)}>
+                  Dismiss
+                </Button>
+              </div>
+            </div>
+            {incompleteSubtasks.length > 0 ? (
+              <ul className="task-detail-subtask-blocker-list">
+                {incompleteSubtasks.map(subtask => (
+                  <li key={subtask.id || subtask.text}>
+                    <span>{subtask.text}</span>
+                    {subtask.id ? (
+                      <div className="task-detail-subtask-blocker-item-actions">
+                        <Button
+                          size="compact"
+                          disabled={resolvingSubtaskId !== null || updateMutation.isPending}
+                          onClick={() => { void resolveSubtaskFromHeader(subtask.id!, 'completed'); }}
+                        >
+                          Complete
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="compact"
+                          disabled={resolvingSubtaskId !== null || updateMutation.isPending}
+                          onClick={() => { void resolveSubtaskFromHeader(subtask.id!, 'skipped'); }}
+                        >
+                          Skip
+                        </Button>
+                      </div>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {subtaskBlockerError ? <p className="task-detail-subtask-blocker-error">{subtaskBlockerError}</p> : null}
           </div>
-          {!armDecision?.allowed && <span id="task-arm-authority" role="status" className="task-detail-header-caption">{ARM_ACCESS_REASONS[armDecision?.reason ?? ''] ?? UNKNOWN_ARM_ACCESS}</span>}
-          {!claimDecision?.allowed && <span id="task-claim-authority" role="status" className="task-detail-header-caption">{CLAIM_ACCESS_REASONS[claimDecision?.reason ?? ''] ?? UNKNOWN_CLAIM_ACCESS}</span>}
-          {claimMutation.error instanceof Error && <span role="alert" className="task-detail-header-caption">{claimMutation.error.message}</span>}
-        </div>
-        {mutationError ? <p className="task-detail-inline-error" role="alert">{mutationError}</p> : null}
-        {operationFeedback ? <p className="task-detail-inline-warning" role="status">{operationFeedback}</p> : null}
+        ) : null}
       </header>
+      <TaskContentHoldSection taskId={task.id} contentHold={task.contentHold} onFeedback={setOperationFeedback} />
+      {deleteRestricted && deleteMutation.error instanceof Error ? (
+        <div className="task-detail-delete-notice" role="alert">
+          <span>{deleteMutation.error.message}</span>
+          <div className="task-detail-delete-notice-actions">
+            <Button
+              variant="secondary"
+              size="compact"
+              disabled={updateMutation.isPending}
+              onClick={() => updateMutation.mutate({ status: 'archived' }, { onSuccess: () => { deleteMutation.reset(); setOperationFeedback('Task archived'); } })}
+            >
+              Archive Task
+            </Button>
+            <Button variant="secondary" size="compact" onClick={() => deleteMutation.reset()}>
+              Dismiss
+            </Button>
+          </div>
+        </div>
+      ) : null}
       <ContextPreviewPanel />
       <TaskRegionNavigation route={route} />
       <div ref={layoutRef} className="task-detail-layout">
-        <aside ref={railRef} id="task-detail-panel-details" tabIndex={0} role="complementary" className="task-detail-left-rail" aria-labelledby="task-detail-details-heading"><h2 id="task-detail-details-heading">Details</h2><LeftRail task={task} update={(updates, onSuccess) => updateMutation.mutate(updates, { onSuccess })} onEditingChange={setRailEditorOpen} dueRefusal={dueRefusal} onDueEdited={() => { if (updateMutation.error) updateMutation.reset(); }} /></aside>
-        <div id="task-detail-work" tabIndex={0} role="region" className="task-detail-work" aria-labelledby="task-detail-work-heading"><div id="task-detail-panel-work"><h2 id="task-detail-work-heading" className="sr-only">Work</h2><ContentRegion task={task} updatedElsewhere={updatedElsewhere} onEditingChange={setContentEditorOpen} saveTask={saveTask} refreshTask={async () => { await queryClient.invalidateQueries({ queryKey: ['task-detail', taskId] }); }} onViewReviewEvents={() => { timelinePanelRef.current?.focus(); timelinePanelRef.current?.scrollIntoView({ block: 'nearest' }); }} /></div></div>
+        <aside ref={railRef} id="task-detail-panel-details" tabIndex={0} role="complementary" className="task-detail-left-rail" aria-labelledby="task-detail-details-heading" onKeyDown={event => handleColumnExpandEscape(event, expandedPanel === 'details', restoreExpanded, detailsExpandRef)}><TaskDetailColumnHeader headingId="task-detail-details-heading" heading="Details" current={detailsSection} expanded={expandedPanel === 'details'} onToggle={() => toggleExpanded('details')} headerRef={detailsHeaderRef} controlsId="task-detail-panel-details" buttonRef={detailsExpandRef} /><LeftRail task={task} update={(updates, onSuccess) => updateMutation.mutate(updates, { onSuccess })} onEditingChange={setRailEditorOpen} dueRefusal={dueRefusal} onDueEdited={() => { if (updateMutation.error) updateMutation.reset(); }} /></aside>
+        <div ref={workRef} id="task-detail-work" tabIndex={0} role="region" className="task-detail-work" aria-labelledby="task-detail-work-heading" onKeyDown={event => handleColumnExpandEscape(event, expandedPanel === 'work', restoreExpanded, workExpandRef)}><div id="task-detail-panel-work"><TaskDetailColumnHeader headingId="task-detail-work-heading" heading="Work" headingHidden current={workSection} expanded={expandedPanel === 'work'} onToggle={() => toggleExpanded('work')} headerRef={workHeaderRef} controlsId="task-detail-work" buttonRef={workExpandRef} /><ContentRegion task={task} updatedElsewhere={updatedElsewhere} onEditingChange={setContentEditorOpen} saveTask={saveTask} refreshTask={async () => { await Promise.all([queryClient.invalidateQueries({ queryKey: ['task-detail', taskId] }), queryClient.invalidateQueries({ queryKey: ['task-timeline', taskId] })]); }} onViewReviewEvents={() => { timelinePanelRef.current?.focus(); timelinePanelRef.current?.scrollIntoView({ block: 'nearest' }); }} /></div></div>
         <div
           role="separator"
           aria-orientation="vertical"
@@ -1526,13 +2992,15 @@ export function TaskDetailPage() {
             storeTimelineWidth(currentTimelineWidth);
           }}
         />
-        <aside ref={timelinePanelRef} id="task-detail-timeline" tabIndex={0} className="task-detail-timeline" aria-labelledby="task-detail-timeline-heading" onKeyDown={event => { if (event.key === 'Escape' && timelineExpanded) setTimelineExpanded(false); }}><div id="task-detail-panel-timeline"><div className="task-detail-timeline-title"><h2 id="task-detail-timeline-heading">Timeline</h2><IconButton
+        <aside ref={timelinePanelRef} id="task-detail-timeline" tabIndex={0} className="task-detail-timeline" aria-labelledby="task-detail-timeline-heading" onKeyDown={event => handleColumnExpandEscape(event, expandedPanel === 'timeline', restoreExpanded, timelineExpandRef)}><div id="task-detail-panel-timeline"><div className="task-detail-timeline-title"><h2 id="task-detail-timeline-heading">Timeline</h2><IconButton
+          ref={timelineExpandRef}
           className="task-detail-timeline-expand"
           variant="ghost"
-          ariaLabel={timelineExpanded ? 'Restore Timeline width' : 'Expand Timeline to full width'}
-          ariaPressed={timelineExpanded}
-          icon={timelineExpanded ? <Minimize2 size={16} aria-hidden="true" /> : <Maximize2 size={16} aria-hidden="true" />}
-          onClick={() => setTimelineExpanded(value => !value)}
+          ariaLabel={expandedPanel === 'timeline' ? 'Restore Timeline width' : 'Expand Timeline to full width'}
+          ariaPressed={expandedPanel === 'timeline'}
+          ariaControls="task-detail-timeline"
+          icon={expandedPanel === 'timeline' ? <Minimize2 size={16} aria-hidden="true" /> : <Maximize2 size={16} aria-hidden="true" />}
+          onClick={() => toggleExpanded('timeline')}
         /></div><TimelineRegion task={task} /></div></aside>
       </div>
     </div>

@@ -11,7 +11,7 @@ name: relayhall
 services:
   # PostgreSQL Database
   relayhall-db:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-relayhall}
@@ -59,6 +59,8 @@ services:
       RELAYHALL_ENVIRONMENT: ${RELAYHALL_ENVIRONMENT:-production}
       # Stable operator-provisioned UUID; unset keeps versioned coordination closed.
       RELAYHALL_DEPLOYMENT_ID: ${RELAYHALL_DEPLOYMENT_ID:-}
+      # Messaging Gateway Core/Plugin Border (F8, E944; fail-closed OFF by default).
+      RELAYHALL_GATEWAY_BORDER_ENABLED: ${RELAYHALL_GATEWAY_BORDER_ENABLED:-false}
       RELAYHALL_LIFECYCLE_POLICY_MODE: ${RELAYHALL_LIFECYCLE_POLICY_MODE:-off}
       RELAYHALL_MAIN_DERIVATION: ${RELAYHALL_MAIN_DERIVATION:-off}
       RELAYHALL_LIFECYCLE_POLICY_ID: ${RELAYHALL_LIFECYCLE_POLICY_ID:-relayhall.contract-only}

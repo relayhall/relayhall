@@ -321,6 +321,62 @@ def test_a_closed_handoff_stops_the_wait_and_exchanges_nothing(monkeypatch, boar
     assert not [c for c in b.calls if c[1].endswith('/exchange')] and b.acts() == []
 
 
+@pytest.mark.parametrize('status_code,refusal_code,exit_code', [
+    (400, 'HANDOFF_STATUS_REFUSED', 6),
+    (401, 'UNAUTHORIZED', 3),
+    (403, 'HANDOFF_REQUESTER_MISMATCH', 3),
+    (404, 'NOT_FOUND', 4),
+])
+def test_terminal_status_refusal_stops_polling_on_first_poll(monkeypatch, board, status_code, refusal_code, exit_code):
+    b = board(browser=False)
+    polls = 0
+    original = b.__call__
+
+    def http_with_terminal_status(api_url, method, path, data=None, headers=None):
+        nonlocal polls
+        if path == f'/auth/cli-handoffs/{HANDOFF_ID}/status':
+            polls += 1
+            return status_code, json.dumps({'code': refusal_code, 'message': 'terminal status failure'})
+        return original(api_url, method, path, data, headers)
+
+    monkeypatch.setattr(cli, '_handoff_client', lambda: handoff.HandoffClient(
+        API, cli.get_token(), http=http_with_terminal_status, open_browser=lambda url: None))
+    code, _, err = run(monkeypatch, 'approvals', 'decide', APPROVAL, 'deny', '--reason', 'not now')
+    assert code == exit_code and refusal_code in err
+    assert polls == 1
+    assert not [c for c in b.calls if c[1].endswith('/exchange')] and b.acts() == []
+
+
+@pytest.mark.parametrize('transient_status', [None, 429, 500, 503])
+def test_transient_status_errors_keep_polling_until_callback(monkeypatch, board, transient_status):
+    b = board(browser=True)
+    original = b.__call__
+    polls = 0
+    delayed_url = None
+
+    def http_with_transient_status(api_url, method, path, data=None, headers=None):
+        nonlocal polls
+        if path == f'/auth/cli-handoffs/{HANDOFF_ID}/status':
+            polls += 1
+            if polls == 1:
+                return transient_status, '' if transient_status is None else json.dumps({'message': 'try again'})
+            if polls == 2 and delayed_url is not None:
+                b.approve_in_browser(delayed_url)
+            return 200, json.dumps({'success': True, 'state': 'pending'})
+        return original(api_url, method, path, data, headers)
+
+    def capture_browser(url):
+        nonlocal delayed_url
+        delayed_url = url
+
+    monkeypatch.setattr(cli, '_handoff_client', lambda: handoff.HandoffClient(
+        API, cli.get_token(), http=http_with_transient_status, open_browser=capture_browser))
+    code, _, err = run(monkeypatch, 'grant', 'remove', GRANT)
+    assert code == 0, err
+    assert polls >= 2
+    assert len(b.acts()) == 1
+
+
 def test_a_refused_exchange_performs_nothing(monkeypatch, board):
     b = board(exchange_answer=(400, {'code': 'HANDOFF_EXCHANGE_REFUSED', 'message': 'does not match'}))
     code, _, err = run(monkeypatch, 'approvals', 'decide', APPROVAL, 'approve')
@@ -494,6 +550,17 @@ def test_approvals_list_and_show_read_with_a_read_handoff(monkeypatch, board):
     code, _, err = run(monkeypatch, 'approvals', 'show', APPROVAL)
     assert code == 0, err
     assert b.acts()[0][1] == f'/approvals/{APPROVAL}'
+
+
+def test_approvals_mine_reads_view_mine_with_a_read_handoff(monkeypatch, board):
+    """My requests (card aa3f2a58, design section 3.2): the hand-off verb reads the same view, the same filters."""
+    b = board(act_answer=(200, {'success': True, 'view': 'mine', 'approvals': [], 'limit': 50, 'nextCursor': None}))
+    code, out, err = run(monkeypatch, 'approvals', 'mine', '--status', 'open', '--filed-by', 'agents', '--json')
+    assert code == 0, err
+    assert b.started['act'] == 'approvals.read'
+    read = b.acts()[0]
+    assert read[0] == 'GET' and read[1] == '/approvals?view=mine&status=open&filedBy=agents' and read[2] is None
+    assert json.loads(out)['view'] == 'mine'
 
 
 # ── bulk revoke binds the set ──────────────────────────────────────────────
@@ -862,7 +929,7 @@ DOCS = ROOT / 'docs' / 'cli.md'
 def registry_rows():
     text = ACTS_TS.read_text(encoding='utf-8')
     rows = re.findall(r"name: '([a-z._-]+)', method: '([A-Z]+)', template: '([^']+)'[\s\S]*?renderer: '([a-z-]+)'", text)
-    assert len(rows) == 7, rows
+    assert len(rows) == 10, rows
     return rows
 
 
@@ -874,6 +941,9 @@ CLI_VERB_FOR_ROW = {
     'knowledge.source.register': ['knowledge', 'source', 'register', '--bundle-file', '{bundle}'],
     'knowledge.shared-writer.add': ['shared-writers', 'add', ACCOUNT, '--reason', REASON],
     'knowledge.shared-writer.remove': ['shared-writers', 'remove', ACCOUNT, '--reason', REASON],
+    'knowledge.repository.rebuild': ['knowledge', 'repos', 'rebuild', GRANT],
+    'knowledge.repository.attach': ['knowledge', 'repos', 'attach', GRANT, '--target-type', 'group', '--target-id', ACCOUNT],
+    'knowledge.repository.unregister': ['knowledge', 'repos', 'unregister', GRANT],
 }
 
 
@@ -905,3 +975,35 @@ def test_every_registry_row_is_on_the_cli_rest_and_dashboard_and_off_mcp(monkeyp
         assert path in routes
     assert 'cli-handoffs' not in mcp
     assert 'MCP' in docs and 'hand-off' in docs
+
+
+@pytest.mark.skipif(not ACTS_TS.exists(), reason='the backend tree is not beside this CLI')
+def test_read_handoff_status_and_requester_flag_parity_across_four_planes(monkeypatch, board):
+    routes = ROUTES_TS.read_text(encoding='utf-8')
+    acts_ts = ACTS_TS.read_text(encoding='utf-8')
+    creds_ts = (ROOT / 'backend' / 'src' / 'routes' / 'credentials.ts').read_text(encoding='utf-8')
+    page_ts = (PAGE_DIR / 'cliHandoff.ts').read_text(encoding='utf-8')
+    target_tsx = (PAGE_DIR / 'CliHandoffTarget.tsx').read_text(encoding='utf-8')
+    control_tsx = (ROOT / 'frontend' / 'src' / 'components' / 'connections' / 'CliHandoffRequesterControl.tsx').read_text(encoding='utf-8')
+    mcp = '\n'.join(p.read_text(encoding='utf-8') for p in MCP_DIR.rglob('*.ts'))
+    cli_src = '\n'.join(p.read_text(encoding='utf-8') for p in (CLI_PATH, HERE / 'relayhall_handoff.py'))
+    docs_cli = DOCS.read_text(encoding='utf-8')
+    docs_api = (ROOT / 'docs' / 'api.md').read_text(encoding='utf-8')
+
+    # Read hand-off (`approvals.read`): CLI -> REST -> Dashboard renderer -> Docs, off MCP.
+    b = board(act_answer=(200, {'success': True, 'approvals': []}))
+    code, _, err = run(monkeypatch, 'approvals', 'list')
+    assert code == 0, err
+    assert b.started['act'] == 'approvals.read'
+    assert "READ_HANDOFF_ACT = 'approvals.read'" in acts_ts
+    assert "READ_HANDOFF_ACT = 'approvals.read'" in page_ts
+    assert "case 'approvals-read':" in target_tsx
+    assert "'/:id/status'" in routes and 'GET /approvals' in docs_cli and 'GET /auth/cli-handoffs/{id}/status' in docs_cli
+    assert 'approvals.read' not in mcp
+
+    # Requester flag (`POST /credentials/:id/cli-handoff-requester`): REST + Dashboard + docs, off CLI & MCP.
+    assert "'/:id/cli-handoff-requester'" in creds_ts
+    assert '/cli-handoff-requester' in control_tsx
+    assert 'cli-handoff-requester' in docs_api
+    assert 'cli-handoff-requester' not in cli_src
+    assert 'cli-handoff-requester' not in mcp and 'cli_handoff_requester' not in mcp

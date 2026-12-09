@@ -170,17 +170,20 @@ describe('SessionsPage', () => {
     // deliberately matched as a SET rather than as a unique node. The
     // Product filter (card 0ac41d40) offers it too, as an OPTION, which is
     // counted on its own rather than folded into the same number.
-    expect(screen.getAllByText('claude-code', { ignore: 'option, script, style' }).length).toBe(3);
-    expect(screen.getByRole('option', { name: 'claude-code' })).toBeInTheDocument();
+    // Card 3e6f46b8: a session row shows the product as an icon with its name
+    // ("Claude Code", text a reader hears); the key names it once more.
+    expect(screen.getAllByText('Claude Code', { ignore: 'option, script, style' }).length).toBeGreaterThanOrEqual(4);
+    expect(within(screen.getByRole('group', { name: 'Reporting channel filters' })).getByRole('button', { name: /^Claude Code\b/i })).toBeInTheDocument();
     // The Reporter is named on the source card AND on each of its two
     // session rows (the Reporter column, card 35b73092); with no display
     // name on the row, the handle stands in. The Reporter filter offers it
     // under the same name.
     expect(screen.getAllByText('laptop-reporter', { ignore: 'option, script, style' })).toHaveLength(3);
     expect(screen.getByRole('option', { name: 'laptop-reporter' })).toBeInTheDocument();
-    // The SHIPPED chip vocabulary, and the fourth session word beside it.
+    // The SHIPPED chip vocabulary, and the fourth session word inside the Key popover.
     expect(screen.getAllByText('Active').length).toBeGreaterThan(0);
-    expect(screen.getByText('Finished')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Key' }));
+    expect(within(screen.getByRole('region', { name: 'Session key' })).getByText('Finished')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Sessions' })).toBeInTheDocument();
     // Telemetry design v3 TQ4 A (M-FRAME-1): this source is ACTIVE on its own
     // envelopes, so its older reporter-process frame is retired, not shown
@@ -206,7 +209,7 @@ describe('SessionsPage', () => {
     wireFetch('full');
     renderPage(<SessionsPage />);
     await screen.findByRole('heading', { name: 'Reporting sources' });
-    const toggles = screen.getAllByRole('button', { expanded: false });
+    const toggles = within(screen.getByRole('table', { name: /Reported agent sessions/ })).getAllByRole('button', { expanded: false });
     expect(toggles.length).toBe(2);
     await userEvent.click(toggles[0]);
     expect(await screen.findByText('model_call')).toBeInTheDocument();
@@ -502,19 +505,19 @@ describe('SessionsPage — short sessions, the filter and paging (0ac41d40)', ()
     wireList();
     renderPage(<SessionsPage />);
     const reporter = await screen.findByRole('combobox', { name: 'Reporter' });
-    const product = screen.getByRole('combobox', { name: 'Product' });
-    // The choices are the reporters and products presence names.
+    const channelFilters = screen.getByRole('group', { name: 'Reporting channel filters' });
+    // The choices are the reporters and reporting channel chips presence names.
     expect(within(reporter).getAllByRole('option').map((o) => o.textContent))
       .toEqual(['All reporters', 'laptop-reporter', 'Workstation Claude']);
-    expect(within(product).getAllByRole('option').map((o) => o.textContent))
-      .toEqual(['All products', 'claude-code', 'mcp']);
+    expect(within(channelFilters).getAllByRole('button').map((b) => b.textContent?.replace(/\s*\(\d+\)$/, '')))
+      .toEqual(['All channels', 'Claude Code', 'MCP calls']);
 
     await userEvent.selectOptions(reporter, 'conn-2');
     await waitFor(() => expect(lastListRequest().searchParams.get('connectorId')).toBe('conn-2'));
     await waitFor(() => expect(sessionButtons()).toHaveLength(5));
     expect(screen.getByRole('button', { name: 'Show 4 short sessions' })).toBeInTheDocument();
 
-    await userEvent.selectOptions(product, 'claude-code');
+    await userEvent.click(within(channelFilters).getByRole('button', { name: /^Claude Code\b/i }));
     await waitFor(() => {
       const sent = lastListRequest().searchParams;
       expect({ connectorId: sent.get('connectorId'), sourceProduct: sent.get('sourceProduct'), offset: sent.get('offset') })
@@ -524,7 +527,7 @@ describe('SessionsPage — short sessions, the filter and paging (0ac41d40)', ()
       .toBeInTheDocument();
     // The controls are still there to undo the choice.
     expect(screen.getByRole('combobox', { name: 'Reporter' })).toHaveValue('conn-2');
-    expect(screen.getByRole('combobox', { name: 'Product' })).toHaveValue('claude-code');
+    expect(within(channelFilters).getByRole('button', { name: /^Claude Code\b/i })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('heading', { name: 'Sessions' })).toBeInTheDocument();
   });
 
@@ -663,16 +666,18 @@ describe('S-D2: the Effort columns, the Reasoning effort table and the All token
     });
   }
 
-  test('the Sessions list has an Effort column beside Models, showing only stated values from the closed list', async () => {
+  test('the Sessions list has an Effort column, showing only stated values from the closed list', async () => {
     wireSessions();
     const { container } = renderPage(<SessionsPage />);
     await screen.findByRole('heading', { name: 'Reporting sources' });
     const list = (await screen.findByText('Reported agent sessions, most recently active first')).closest('table')!;
     const headers = within(list).getAllByRole('columnheader').map((header) => header.textContent);
-    expect(headers.slice(headers.indexOf('Models'), headers.indexOf('Models') + 2)).toEqual(['Models', 'Effort']);
+    // Card 3e6f46b8: Effort moved right of the main numbers (Duration already says how long).
+    expect(headers.slice(headers.indexOf('Started'), headers.indexOf('Started') + 2)).toEqual(['Started', 'Effort']);
     const rows = within(list).getAllByRole('row').slice(1);
     expect(rows).toHaveLength(2);
-    const effortCell = (row: HTMLElement) => within(row).getAllByRole('cell')[headers.indexOf('Effort')];
+    // The Session cell is the row header, not a cell: the cells start at the second column.
+    const effortCell = (row: HTMLElement) => within(row).getAllByRole('cell')[headers.indexOf('Effort') - 1];
     expect(effortCell(rows[0])).toHaveTextContent(/^high$/);
     // No stated effort: absent stays absent.
     expect(effortCell(rows[1])).toHaveTextContent(/^—$/);
@@ -684,7 +689,7 @@ describe('S-D2: the Effort columns, the Reasoning effort table and the All token
     wireSessions();
     renderPage(<SessionsPage />);
     await screen.findByRole('heading', { name: 'Reporting sources' });
-    await userEvent.click(screen.getAllByRole('button', { expanded: false })[0]);
+    await userEvent.click(within(screen.getByRole('table', { name: /Reported agent sessions/ })).getAllByRole('button', { expanded: false })[0]);
     const timeline = (await screen.findByText('Tier-0 event timeline for session', { exact: false })).closest('table')!;
     const headers = within(timeline).getAllByRole('columnheader').map((header) => header.textContent);
     expect(headers.slice(headers.indexOf('Model'), headers.indexOf('Model') + 2)).toEqual(['Model', 'Effort']);
@@ -826,5 +831,62 @@ describe('E1089 telemetry perf fast slice: modelMixByHarness and hidden-tab poll
     const sessionCallsWhileHidden = mockFetch.mock.calls.length;
     await vi.advanceTimersByTimeAsync(TELEMETRY_POLL_MS_FOR_TEST * 2);
     expect(mockFetch.mock.calls.length).toBe(sessionCallsWhileHidden);
+  });
+});
+
+describe('E1114 keyset cursor pagination and /sessions/counts client contract', () => {
+  test('SessionsPage sends ?cursor when nextCursor is present and falls back to /sessions/counts when total is null', async () => {
+    const requestedUrls: string[] = [];
+    mockFetch.mockImplementation(async (url: string) => {
+      const path = String(url);
+      requestedUrls.push(path);
+      if (path.includes('/telemetry/presence')) {
+        return jsonResponse({ success: true, sources: [SOURCE] });
+      }
+      if (path.includes('/telemetry/sessions/counts')) {
+        return jsonResponse({
+          success: true, hiddenCount: 1, shortCount: 1, total: 2,
+          shortSession: { maxEvents: 3, minDurationMs: 120_000 },
+        });
+      }
+      if (path.includes('/telemetry/sessions?')) {
+        if (path.includes('cursor=tok-page-2')) {
+          return jsonResponse({
+            success: true,
+            sessions: [FINISHED_SESSION],
+            hiddenCount: null,
+            shortCount: null,
+            total: null,
+            offset: 0,
+            nextOffset: null,
+            nextCursor: null,
+            shortSession: { maxEvents: 3, minDurationMs: 120_000 },
+          });
+        }
+        return jsonResponse({
+          success: true,
+          sessions: [SESSION],
+          hiddenCount: null,
+          shortCount: null,
+          total: null,
+          offset: 0,
+          nextOffset: null,
+          nextCursor: 'tok-page-2',
+          shortSession: { maxEvents: 3, minDurationMs: 120_000 },
+        });
+      }
+      throw new Error(`unexpected fetch: ${path}`);
+    });
+
+    const user = userEvent.setup();
+    renderPage(<SessionsPage />);
+    expect(await screen.findByText(/showing 1 of 2 session/i)).toBeInTheDocument();
+    expect(requestedUrls.some((u) => u.includes('/telemetry/sessions/counts'))).toBe(true);
+
+    const btn = screen.getByRole('button', { name: /Load more sessions/i });
+    await user.click(btn);
+    expect(await screen.findByText(/showing 2 of 2 session/i)).toBeInTheDocument();
+    expect(screen.getByText('rhp_0123456789…')).toBeInTheDocument();
+    expect(requestedUrls.some((u) => u.includes('/telemetry/sessions?') && u.includes('cursor=tok-page-2'))).toBe(true);
   });
 });

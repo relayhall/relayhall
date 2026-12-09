@@ -69,6 +69,8 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   // finishing work: stop, keep alive, record, hand back
   "POST /tasks/:id/brief",
   "POST /tasks/:id/finish",
+  "POST /tasks/:id/invoker-assertion",
+  "POST /tasks/:id/namings/:role/revoke",
   "POST /tasks/:id/native-executions/:executionId/cancel",
   "POST /tasks/:id/native-executions/:executionId/close",
   "POST /tasks/:id/native-executions/:executionId/heartbeat",
@@ -82,10 +84,17 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   "POST /tasks/orchestration/:id/lease/:leaseId/release",
   // Report writes
   "DELETE /reports/:id",
+  "DELETE /tools/builtins/:builtinName/skills/:skillId",
+  "DELETE /tools/connectors/:serviceId/units/:unitRef/skills/:skillId",
   "PATCH /reports/:id",
   "POST /reports/",
   "POST /reports/:id/archive",
+  "POST /reports/:id/restore",
   "POST /reports/:id/unarchive",
+  "POST /services/:id/selectability/share-request",
+  // Card e8abb985 OL-4: the bulk remap. A credential (a held Connector or its Agent) can only PREVIEW it
+  // (a dry run that writes nothing, ceiling services:read); the apply is refused SESSION_ONLY to any bearer.
+  "POST /services/:id/drift/remap",
   // telemetry ingest
   "POST /telemetry/events",
   "POST /telemetry/events/batch",
@@ -96,13 +105,27 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   "POST /telemetry/otlp/v1/traces",
   "POST /telemetry/quotas",
   "POST /telemetry/service-metrics",
+  "POST /tools/builtins/:builtinName/skills/:skillId",
+  "POST /tools/connectors",
+  "POST /tools/connectors/:serviceId/disable",
+  "POST /tools/connectors/:serviceId/enable",
+  "POST /tools/connectors/:serviceId/units/:unitRef/skills/:skillId",
   // the authenticated sentinel or a read scope (the handler decides; most are login-session acts a bearer is refused)
+  // LC-L3 (E1324 §3.2): login-session acts (administrator or owning human Account session); a held bearer is refused in-handler
+  "DELETE /connectors/:id/pairing",
+  "DELETE /connectors/:id/pairing/:reservationId",
+  "POST /connectors/:id/pairing",
+  "POST /connectors/:id/pairing/:reservationId/approve",
+  "POST /connectors/:id/pairing/:reservationId/deny",
+  "PUT /connectors/pairing/policy",
   "DELETE /groups/:id/grants/:grantId",
   "DELETE /groups/:id/knowledge-writers/:accountId",
   "DELETE /groups/:id/managers/:principalId",
   "DELETE /identity-links/platform/me/:id",
   // unified object-role sharing (fce79f19): scope is `authenticated` and ObjectRoleService refuses every bearer token (OBJECT_SHARE_SESSION_ONLY)
   "DELETE /object-access/:objectType/:objectId/grants/:grantId",
+  // F7-QUOTA S2 (card 5908f92c): scope is `authenticated` and the route refuses every bearer SESSION_ONLY (V-F7Q-1)
+  "DELETE /principals/:id/quotas/:quota",
   "DELETE /principals/me/home-group",
   "PATCH /credentials/:id",
   "PATCH /object-access/:objectType/:objectId/grants/:grantId",
@@ -112,8 +135,13 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   "POST /approvals/:id/deny",
   // note erase design v1.4 section 4.3: recording an erasure receipt is a login-session act with a step-up (a held caller is a bearer, refused there)
   "POST /approvals/:id/erasure-receipt",
+  "POST /approvals/:id/revoke",
   "POST /approvals/:id/withdraw",
   "POST /approvals/requests",
+  "POST /approvals/requests/bulk",
+  "POST /approvals/requests/preview-bulk",
+  // Runner identity S2 (A-3): read-only signature and live-status verification for an existing pull statement.
+  "POST /assertions/invoker/introspect",
   "POST /connector-holds/:id/release",
   "POST /connector-holds/batch-clear",
   "POST /connector-holds/batch-set",
@@ -125,6 +153,8 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   "POST /credentials/:id/reveal",
   "POST /credentials/:id/revoke",
   "POST /delegation/access-requests",
+  "POST /delegation/access-requests/bulk",
+  "POST /delegation/access-requests/preview-bulk",
   "POST /delegation/access-requests/:approvalId/collect",
   "POST /delegation/access-requests/:approvalId/withdraw",
   "POST /gateway/access-check",
@@ -135,7 +165,11 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   "POST /groups/:id/managers",
   // backlinks and graph design v1 (slice G3): the edges read among held notes (knowledge-contents:read; the handles ride in the body)
   "POST /knowledge-contents/edges",
+  // ATT-B5 (E1259): administrator login-session-only preview (a held caller is a bearer, refused there)
+  "POST /knowledge-digestion-settings/:id/preview",
   "POST /knowledge-queries/",
+  // ATT-B3: the document sha256 resolve read (knowledge-contents:read; { sha256 } rides in the body)
+  "POST /knowledge-sources/:id/documents/resolve",
   // DD-5: the document status read (knowledge-contents:read; the sealed handle rides in the body)
   "POST /knowledge-sources/:id/documents/status",
   "POST /knowledge-shared-writers/",
@@ -151,18 +185,38 @@ const ALLOWED_WHILE_HELD: readonly string[] = [
   "POST /principals/:id/owner-control",
   "POST /principals/:id/owner-control/oauth-transition",
   "POST /principals/me/brief",
+  "POST /principals/me/connectors/:id/credentials",
+  "POST /principals/me/connectors/:id/retire",
   "POST /projects/:id/brief",
   "POST /warrants/",
   "POST /warrants/:id/resume",
   "POST /warrants/:id/revoke",
+  // ATT-B5 (E1259): administrator login-session-only + step-up write (a held caller is a bearer, refused there)
+  "PUT /knowledge-digestion-settings/:id",
+  "PUT /phases/:id/default-role-profiles/:role",
+  "PUT /phases/:id/default-shepherd",
   "PUT /phases/:id/default-verifier",
   "PUT /plugin-admin/:name/policy",
   "PUT /plugin-admin/:name/settings",
   "PUT /plugin-host/:name/choice",
   "PUT /plugin-host/:name/settings/account",
   "PUT /preferences/",
+  // F7-QUOTA S2 (card 5908f92c): scope is `authenticated` and the route refuses every bearer SESSION_ONLY (V-F7Q-1)
+  "PUT /principals/:id/quotas/:quota",
   "PUT /principals/me/home-group",
+  "PUT /projects/:id/default-role-profiles/:role",
+  "PUT /projects/:id/default-shepherd",
   "PUT /projects/:id/default-verifier",
+  "PUT /services/:id/automation-mark",
+  // Runner identity A-7 (subtask 2087613): scope `authenticated`; the route refuses every bearer (X16).
+  "PUT /services/:id/invoker-disclosure",
+  "PUT /services/:id/selectability",
+  "PUT /services/execution-choices/settings",
+  "PUT /services/selectability/settings",
+  "PUT /tools/areas/:area/audience",
+  "PUT /tools/connectors/:serviceId/owner",
+  "PUT /tools/connectors/:serviceId/shares",
+  "PUT /tools/settings/manager-group",
 ];
 
 describe('connector hold classifier census (E492, design 3.1, C2)', () => {
@@ -231,7 +285,7 @@ describe('connector hold classifier census (E492, design 3.1, C2)', () => {
     expect(refuses('POST', '/reports')).toBe(false);
     expect(refuses('GET', '/connector-holds/self')).toBe(false);
     // Slice S-D2: the four telemetry reads, on REST and through the MCP tools that dispatch to them, are reads while held.
-    for (const read of ['/telemetry/presence', '/telemetry/sessions', `/telemetry/sessions/${ID}`, '/telemetry/stats']) {
+    for (const read of ['/telemetry/presence', '/telemetry/sessions', `/telemetry/sessions/${ID}`, '/telemetry/stats', '/telemetry/stats/series']) {
       expect([read, refuses('GET', read)]).toEqual([read, false]);
     }
     expect(refuses('PATCH', `/tasks/${ID}`, { status: 'stuck', blockedReason: 'on hold', notes: 'stopped here' })).toBe(false);

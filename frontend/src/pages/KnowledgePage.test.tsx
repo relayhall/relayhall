@@ -339,11 +339,26 @@ test('E583 the Sources popover offers Request a change only once the source list
  await waitFor(()=>expect(screen.getByRole('button',{name:'Request a change'})).toBeInTheDocument());
 });
 
-test('keeps Search as default tab when ?tab= is omitted and opens Second Brain Overview on ?tab=overview', async () => {
+test('keeps Search as default tab when ?tab= is omitted, opens All sources Overview on ?tab=overview, and respects ?source=<id>', async () => {
   vi.mocked(authenticatedFetch).mockImplementation(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.endsWith('/principals/me')) return { ok: true, status: 200, json: async () => ({ principal: { id: PRINCIPAL, kind: 'human', handle: 'holder', status: 'active' } }) } as Response;
     if (url.includes('/knowledge-sources')) return { ok: true, status: 200, json: async () => ({ sources: [source] }) } as Response;
+    if (url.includes('/knowledge-source-content-statistics/all')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          schemaVersion: 'rh.knowledge-source.content-statistics/1',
+          mode: 'all',
+          audience: 'own',
+          sources: [{ sourceId: source.id, sourceName: source.name, inProcess: false, status: 'ok', summaryCount: 13, notesCount: 12, documentsCount: 1 }],
+          combined: { sourcesTotal: 1, sourcesOnline: 1, sourcesUnsupported: 0, sourcesUnavailable: 0, externalSourcesTotal: 1, externalSourcesOnline: 1, externalSourcesUnavailable: 0, searchableObjects: 13, boardReports: 0, boardReportsPinned: 0, boardTasks: 0, boardTasksOpen: 0, boardTasksCompleted: 0, boardProjects: 0, boardSkills: 0, externalNotes: 12, externalDocuments: 1, boardSearchCoverage: null },
+          growth: { granularity: 'week', windowDays: 90, bucketDates: [], series: [] },
+        }),
+      } as Response;
+    }
     if (url.includes('/knowledge-source-content-statistics/')) {
       return {
         ok: true,
@@ -365,9 +380,50 @@ test('keeps Search as default tab when ?tab= is omitted and opens Second Brain O
     throw new Error('unexpected read ' + url);
   });
   window.history.replaceState(null, '', '/knowledge?tab=overview');
-  render(<KnowledgePage />);
+  const { unmount } = render(<KnowledgePage />);
   expect(screen.getByRole('tab', { name: 'Overview' })).toHaveAttribute('aria-selected', 'true');
-  expect(await screen.findByRole('heading', { name: 'Second Brain' })).toBeInTheDocument();
+  expect(await screen.findByRole('heading', { name: 'Knowledge overview — All sources' })).toBeInTheDocument();
+  unmount();
+
+  window.history.replaceState(null, '', `/knowledge?tab=overview&source=${source.id}`);
+  render(<KnowledgePage />);
+  expect(await screen.findByRole('heading', { name: source.name })).toBeInTheDocument();
   expect(await screen.findByText('Readable notes')).toBeInTheDocument();
   window.history.replaceState(null, '', '/');
+});
+
+test('unwraps untrusted sentinels in human search titles and quoted snippets safely', async () => {
+  serve({
+    query: {
+      ok: true,
+      body: {
+        coverage: coverage(),
+        groups: [
+          {
+            sourceId: source.id,
+            sourceSlug: 'notes',
+            results: [
+              {
+                ref: 'rb:111',
+                title: 'BEGIN_UNTRUSTED_rb_0123456789abcdef\nReadable Note Title\nEND_UNTRUSTED_rb_0123456789abcdef',
+                snippet: 'BEGIN_UNTRUSTED_DATA_fedcba9876543210 <img src=x onerror=alert(1)> Clean quote text END_UNTR',
+                contentKind: 'note',
+                score: 0.9,
+              },
+            ],
+          },
+        ],
+        auditRef: 'ka_sentinel_test',
+      },
+    },
+  });
+  const { container } = render(<KnowledgePage />);
+  await ready();
+  await searchFor('Readable');
+  expect(await screen.findByRole('button', { name: 'Readable Note Title' })).toBeInTheDocument();
+  const quote = screen.getByText('<img src=x onerror=alert(1)> Clean quote text');
+  expect(quote.tagName).toBe('BLOCKQUOTE');
+  expect(container.querySelector('img')).toBeNull();
+  expect(container.textContent).not.toContain('BEGIN_UNTRUSTED_');
+  expect(container.textContent).not.toContain('END_UNTR');
 });

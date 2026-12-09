@@ -67,8 +67,10 @@ export type TaskAccessProfile = 'safe' | 'dev' | 'network' | 'browser' | 'elevat
 export interface TaskExecutionProfile {
   serviceId: string;
   descriptorVersion?: number;
+  unitRef?: string | null;
   options: Record<string, string | number | boolean>;
   parameters?: Record<string, Record<string, string | number | boolean>>;
+  unitInputs?: Record<string, string | number | boolean>;
 }
 
 /** The RETIRED pre-D-15 shape — held stored bytes, surfaced read-only. */
@@ -204,6 +206,8 @@ export interface Task {
   supersessionLinkAccess?: { allowed: boolean };
   /** Card a5ff4546 (E766): may this caller add or remove a Dependency? Display hint only; absent hides the controls. */
   dependencyAccess?: { add: { allowed: boolean; reason: string | null }; remove: { allowed: boolean; reason: string | null } };
+  /** Card b3d8b1d5 (RELAYHAL-13): may this caller change the Shepherd (and clear the Verifier), or set the Verifier, on PATCH /tasks/{id}/roles? Display hint only; absent disables the controls. */
+  roleEditAccess?: { shepherd: { allowed: boolean; reason: string | null }; verifier: { allowed: boolean; reason: string | null } };
   /** Card f3322b25 (E767): may this caller link a Report, and unlink each live one (by Report id)? Display hint only; absent hides the controls. */
   reportLinkAccess?: { link: boolean; unlink: Record<string, boolean> };
   /** Caller-scoped, current server decision; absent/error must fail closed. */
@@ -271,6 +275,7 @@ export interface Task {
   executionProfile?: TaskExecutionProfile;
   executionServiceId?: string;
   executionDescriptorVersion?: number;
+  invokerStale?: boolean;
   legacyExecutionProfile?: LegacyTaskExecutionProfile;
   successCriteria?: string | string[];
   successCriteriaAccess?: { allowed: boolean };
@@ -282,6 +287,33 @@ export interface Task {
   discordThreadUrl?: string | null;
   /** tasks.owner_principal_id (migration 063); null on historical rows with no Assignee. */
   ownerPrincipalId?: string | null;
+  assigneePrincipalId?: string | null;
+  accountOwner?: {
+    id?: string | null;
+    principalId?: string | null;
+    kind?: 'human' | 'group' | 'none' | null;
+    handle?: string;
+    displayName?: string | null;
+    source?: string;
+  } | null;
+  accountOwnerPrincipalId?: string | null;
+  intendedAssigneePrincipalId?: string | null;
+  shepherdSource?: 'explicit' | 'inherited-phase' | 'inherited-project' | null;
+  creatorSource?: string;
+  effort?: string;
+  runAttemptCount?: number;
+  maxRunRetries?: number;
+  possiblyStalledAt?: string | null;
+  possiblyStalledReason?: 'lease_expired' | 'activity_stale' | null;
+  roleProfiles?: Record<string, unknown>;
+  /** v3.8 §8.3 / RB2: pre-run Auto permission resolution per Connector-backed role. */
+  rolePermissions?: Partial<Record<'implementer' | 'shepherd' | 'verifier', {
+    mode: 'auto' | 'warrant';
+    state?: string;
+    warrant?: { id: string; name?: string | null; status?: string; expiresAt?: string | null } | null;
+    warrants?: Array<{ id: string; name?: string | null; status?: string; expiresAt?: string | null }>;
+    candidateCount?: number;
+  }>>;
   /** tasks.creator_principal_id (migration 063); null on rows created before it. */
   creatorPrincipalId?: string | null;
   /** Server-written Shepherd Task role; every migrated Task names one. */
@@ -296,10 +328,52 @@ export interface Task {
   verificationMode?: 'human' | 'service' | 'none' | 'unassigned';
   /** Card 41e24358: the live predicate, on the single-Task read only. */
   verifierUsability?: VerifierUsability | null;
+  /** CC-4: viewer-scoped lock projection when an active personal/on_approval Connector claim seals Task text. */
+  textLock?: {
+    locked: boolean;
+    reason?: string;
+    serviceId?: string;
+    ownerPrincipalId?: string;
+  };
+  /** CC-5 (5ef69aae §3.7): non-disclosing or owner-detailed content-hold state on single-Task read. */
+  contentHold?: TaskContentHold;
+  /** SD-C2 (E1292): active or most-recent Connector naming record per role, on single-Task read. */
+  roleNamings?: Partial<Record<'implementer' | 'shepherd' | 'verifier', {
+    role: string;
+    serviceId: string | null;
+    serviceName: string | null;
+    automationMarked?: boolean;
+    automationLabel?: string | null;
+    basis: string;
+    namedByPrincipalId: string | null;
+    namedByHandle: string | null;
+    inheritedFrom: string | null;
+    revertedAt: string | null;
+  }>>;
+  pendingApprovals?: Array<{
+    role: string;
+    approvalId: string;
+    serviceId: string | null;
+    serviceName: string | null;
+  }>;
+  invalidRoles?: string[];
+  selectionInvalid?: boolean;
+  wouldBeRefusedHints?: Array<{
+    role: string;
+    serviceId: string;
+    serviceName: string | null;
+    code: string;
+    reason: string;
+    amendment1Note: string;
+  }>;
+  /** Card e8abb985 OL-2 (design v0.2 §4.2): true when a role's drift holds automatic runs. */
+  executionNeedsAdjustment?: boolean;
+  /** Card e8abb985 OL-2: drifted roles only, projected per reader by the server (C2). */
+  needsAdjustment?: Partial<Record<'implementer' | 'shepherd' | 'verifier', RoleNeedsAdjustment>>;
   needsReview?: boolean;  // Set when agent completes task
   
   // Thinking level (Phase 2)
-  thinking?: 'low' | 'medium' | 'high';
+  thinking?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   thinkingAutoEstimated?: boolean;
   attemptCount?: number;
   
@@ -338,11 +412,117 @@ export interface Task {
  *     reports its policy and offset as `dueAtResolution` on every zoned write;
  *   - `null` — no deadline.
  */
-export type TaskDueAtWrite = string | { local: string; zone: string } | null;
+/** The drift classes of the Connector option lifecycle (design v0.2 §2.3). */
+export type ExecutionDriftClass =
+  | 'VERSION_RETIRED'
+  | 'UNIT_WITHDRAWN'
+  | 'CHOICE_WITHDRAWN'
+  | 'CHOICE_UNAVAILABLE'
+  | 'REQUIRED_MISSING'
+  | 'NEVER_OFFERED'
+  | 'ESTIMATE_WITHDRAWN'
+  | 'PIN_BEHIND';
+
+/** One drifted choice; sent only to a reader who can read the Connector (C2). */
+export interface RoleNeedsAdjustmentItem {
+  class: ExecutionDriftClass;
+  address: string;
+  legacyLabel: string;
+  /** Present only when the held value is a choice the descriptor declares (C3). */
+  heldValue?: string;
+  retiredInVersion?: number;
+  retiredAt?: string | null;
+  effective?: string;
+}
+
+/**
+ * The Task read's per-role drift block. A reader who cannot read the
+ * Connector gets `blocksAutoRun` and `classes` only (C2).
+ */
+export interface RoleNeedsAdjustment {
+  blocksAutoRun: boolean;
+  classes: ExecutionDriftClass[];
+  serviceId?: string;
+  currentVersion?: number;
+  pinnedVersion?: number | null;
+  items?: RoleNeedsAdjustmentItem[];
+}
+
+export type TaskDueAtWrite =string | { local: string; zone: string } | null;
 
 /** A Task write body. Identical to `Partial<Task>` except that `dueAt` may
  *  also be the `{ local, zone }` form above, which no read ever returns. */
-export type TaskWritePayload = Partial<Omit<Task, 'dueAt'>> & { dueAt?: TaskDueAtWrite };
+export interface ContentHoldWarning {
+  code: string;
+  message: string;
+}
+
+export interface TaskContentHoldFieldChange {
+  field: string;
+  since: string | null;
+  changedByPrincipalId: string | null;
+  changedByHandle: string | null;
+  keptTextCleared?: boolean;
+}
+
+export interface TaskContentHoldRoleDetail {
+  role: 'implementer' | 'shepherd' | 'verifier';
+  serviceId: string;
+  serviceName: string | null;
+  differingFields: string[];
+  since: string | null;
+  changes: TaskContentHoldFieldChange[];
+}
+
+export interface TaskContentHold {
+  held: boolean;
+  wouldHold?: boolean;
+  enforced?: boolean;
+  message?: string;
+  roles?: TaskContentHoldRoleDetail[];
+}
+
+export interface ReadableConsentFieldView {
+  consentedValue: unknown | null;
+  consentedSha256: string | null;
+  consentedByPrincipalId: string | null;
+  consentedAt: string | null;
+  keptTextCleared: boolean;
+  keptTextClearedAt: string | null;
+  keptTextClearedReason: 'discard' | 'erasure' | 'redaction' | null;
+  currentValue: unknown;
+  currentSha256: string;
+  differs: boolean;
+  since?: string | null;
+  changedByPrincipalId?: string | null;
+  changedByHandle?: string | null;
+}
+
+export interface ReadableConsentRecordView {
+  role: 'implementer' | 'shepherd' | 'verifier';
+  serviceId: string;
+  serviceName: string | null;
+  selectability: 'personal' | 'on_approval';
+  basis: string;
+  namedByPrincipalId: string | null;
+  namedAt: string;
+  consentedByPrincipalId: string | null;
+  consentedAt: string | null;
+  since: string | null;
+  differingFields: string[];
+  changes: TaskContentHoldFieldChange[];
+  fields: Record<string, ReadableConsentFieldView>;
+}
+
+export interface TaskContentConsentResponse {
+  success: boolean;
+  taskId: string;
+  enforced: boolean;
+  currentDigest: string;
+  records: ReadableConsentRecordView[];
+}
+
+export type TaskWritePayload = Partial<Omit<Task, 'dueAt'>> & { dueAt?: TaskDueAtWrite; feedback?: string };
 
 /** What the server did with a `{ local, zone }` deadline, echoed on the write
  *  response so an ambiguous wall clock is never resolved in silence. */

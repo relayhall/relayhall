@@ -33,7 +33,8 @@ export type ChangeTargetFamily =
   | 'identity_provider'
   | 'notification'
   | 'directory_group'
-  | 'gateway';
+  | 'gateway'
+  | 'tool';
 
 export interface ChangeTargetFamilyRule {
   readonly family: ChangeTargetFamily;
@@ -257,6 +258,14 @@ export const FAMILY_SCOPE_MAP: Readonly<Record<ChangeTargetFamily, ChangeTargetF
     stepUpRequired: true,
     defaultDeciderTier: 'root',
   },
+  tool: {
+    family: 'tool',
+    readScopes: ['services:read'],
+    writeScopes: ['services:write'],
+    adminScopes: ['services:admin'],
+    stepUpRequired: true,
+    defaultDeciderTier: 'administrator',
+  },
 };
 
 /**
@@ -333,6 +342,7 @@ export interface ChangeTargetDeciderSpec {
   readonly admitsOwnerTier?: boolean;
   readonly personOwnerOnly?: boolean;
   readonly admitsManagerTier?: boolean;
+  readonly admitsToolManagerGroup?: boolean;
   /** Direct-door object reach checked live at apply time (`S5_DECIDER_ACTION` shape, m27). */
   readonly objectAction?: 'write' | 'admin' | 'shepherd';
   /** Direct-door scope reach checked live at apply time (m27). */
@@ -357,6 +367,7 @@ export type ChangeTargetObjectType =
   | 'skill'
   | 'blueprint'
   | 'personality'
+  | 'tool'
   | null;
 
 export interface ChangeTargetResolveContext {
@@ -465,6 +476,7 @@ function inferFamilyFromType(type: string): ChangeTargetFamily {
     case 'blueprint':
     case 'skill':
     case 'gateway':
+    case 'tool':
     case 'personality':
     case 'connector':
     case 'appearance':
@@ -1619,7 +1631,11 @@ const INITIAL_DEFINITIONS: readonly DefineChangeTargetInput[] = [
       'sshHostKey',
       'allowPrivateAddress',
       'requireCredential',
+      'providerType',
+      'apiBaseUrl',
       'name',
+      'credentialScope',
+      'orgName',
       'allowedUrlPrefixes',
       'usableBy',
       'audienceCeiling',
@@ -2285,6 +2301,237 @@ const INITIAL_DEFINITIONS: readonly DefineChangeTargetInput[] = [
     built: true,
     summary: "Rebuild a knowledge repository's code map now",
   },
+  // ── F9 Tool Registry v1.5 (e624356a, E1053) ──
+  {
+    type: 'tool.connector.enable',
+    family: 'tool',
+    actIds: ['TL1'],
+    filerTier: 'user',
+    decider: {
+      tier: 'administrator',
+      admitsToolManagerGroup: true,
+      rule: 'Root, an administrator login session, or an active member of the local Tool Managers Group, with step-up.',
+    },
+    storedSession: true,
+    objectType: 'tool',
+    fields: ['reason'],
+    narrowableFields: [],
+    selfDecision: { mode: 'admin_step_up_only', caseC: 'none' },
+    built: true,
+    summary: 'Enable unit dispatch for a Connector tool',
+  },
+  {
+    type: 'tool.connector.disable',
+    family: 'tool',
+    actIds: ['TL2'],
+    filerTier: 'user',
+    decider: {
+      tier: 'administrator',
+      admitsToolManagerGroup: true,
+      rule: 'Root, an administrator login session, or an active member of the local Tool Managers Group, with step-up.',
+    },
+    storedSession: true,
+    objectType: 'tool',
+    fields: ['reason'],
+    narrowableFields: [],
+    selfDecision: { mode: 'admin_step_up_only', caseC: 'none' },
+    built: true,
+    summary: 'Disable unit dispatch for a Connector tool',
+  },
+  {
+    type: 'tool.connector.owner',
+    family: 'tool',
+    actIds: ['TL3'],
+    filerTier: 'administrator',
+    decider: {
+      tier: 'administrator',
+      rule: 'Root or an administrator login session, with step-up.',
+    },
+    storedSession: true,
+    objectType: 'tool',
+    fields: ['ownerPrincipalId', 'reason'],
+    narrowableFields: [],
+    selfDecision: {
+      mode: 'admin_step_up_only',
+      caseC: 'none',
+      caseDPrincipalFields: ['ownerPrincipalId'],
+      caseDGroupFields: ['ownerPrincipalId'],
+    },
+    built: true,
+    summary: 'Transfer or clear the accountable owner of a Connector tool',
+  },
+  {
+    type: 'tool.manager_group.set',
+    family: 'tool',
+    actIds: ['TL4'],
+    filerTier: 'administrator',
+    decider: {
+      tier: 'administrator',
+      rule: 'Root or an administrator login session, with step-up.',
+    },
+    storedSession: true,
+    objectType: null,
+    fields: ['managerGroupPrincipalId', 'reason'],
+    narrowableFields: [],
+    selfDecision: {
+      mode: 'admin_step_up_only',
+      caseC: 'none',
+      caseDGroupFields: ['managerGroupPrincipalId'],
+    },
+    built: true,
+    summary: 'Set or clear the local Tool Managers Group',
+  },
+  // ── F8 v1.1 (owner ruling E1116, migration 215): broker audiences & venue watchdog override ──
+  {
+    type: 'gateway.broker_audience',
+    family: 'gateway',
+    actIds: ['GW7', 'GW7b'],
+    filerTier: 'administrator',
+    decider: {
+      tier: 'root',
+      rule: 'A root login session signed in to the dashboard, with step-up: binding or revoking a gateway broker audience is root-only.',
+    },
+    storedSession: true,
+    objectType: null,
+    fields: [
+      'operation', 'audienceId', 'brokerServiceId', 'introspectorServiceId', 'gatewayServiceId',
+      'installationId', 'relevantGroupIds', 'venueSelectorMap', 'gatewaySelectorMap',
+      'subjectSelectorMode', 'reason',
+    ],
+    narrowableFields: [],
+    selfDecision: { mode: 'admin_step_up_only', caseC: 'none' },
+    built: true,
+    summary: 'Bind or revoke a gateway broker audience entitlement',
+  },
+  {
+    type: 'gateway.watchdog_override',
+    family: 'gateway',
+    actIds: ['GW8'],
+    filerTier: 'administrator',
+    decider: {
+      tier: 'root',
+      rule: 'A root login session signed in to the dashboard, with step-up: overriding a muted gateway venue watchdog is root-only.',
+    },
+    storedSession: true,
+    objectType: null,
+    fields: ['operation', 'venueBindingId', 'overrideUntil', 'reason'],
+    narrowableFields: [],
+    selfDecision: { mode: 'admin_step_up_only', caseC: 'none' },
+    built: true,
+    summary: 'Grant a time-bounded root override on a muted gateway venue watchdog',
+  },
+  // ── SD-C1 / SD-C2 (Shepherd delta §3(c), E1298, migration 219) ──
+  {
+    type: 'task.connector_selection',
+    family: 'task',
+    actIds: [],
+    filerTier: 'user',
+    decider: {
+      tier: 'account',
+      rule: "The Connector's owning human Account on its own stored login session (or an administrator login session when the Connector's owner is not a person), with step-up.",
+    },
+    storedSession: true,
+    objectType: 'service',
+    fields: ['targetType', 'targetId', 'role', 'serviceId', 'reason'],
+    narrowableFields: [],
+    selfDecision: { mode: 'account_owner_or_admin', caseC: 'none' },
+    slice: 'SD-C2',
+    built: false,
+    summary: 'Approve naming an on-approval Connector for a Task, Project, or Phase role',
+  },
+  {
+    type: 'service.selectability_share',
+    family: 'service',
+    actIds: [],
+    filerTier: 'owner',
+    decider: {
+      tier: 'administrator',
+      requiredScopes: ['services:write'],
+      rule: 'Root or an administrator signed in to the dashboard with services:write, with step-up: marking a Connector shared requires administrator approval (Q9 B, E1283).',
+    },
+    storedSession: true,
+    objectType: 'service',
+    fields: ['reason'],
+    narrowableFields: [],
+    selfDecision: { mode: 'admin_step_up_only', caseC: 'none' },
+    slice: 'SD-C2',
+    built: false,
+    summary: 'Approve setting a Connector selectability mode to shared',
+  },
+  // ── Execution Options v3.8 Slice X5 (§7, §18 rows 14-15, 20; E1368, E1369) ──
+  {
+    type: 'task.execution_settings',
+    family: 'task',
+    actIds: ['T16'],
+    filerTier: 'user',
+    decider: {
+      tier: 'owner',
+      admitsOwnerTier: true,
+      personOwnerOnly: false,
+      objectAction: 'write',
+      requiredScopes: ['tasks:write'],
+      rule: "The Task's owner, a Project owner, or root or an administrator, on a stored dashboard login session with step-up (never over MCP); if executionWarrantId is named, only someone who may also pick that Warrant.",
+    },
+    storedSession: true,
+    objectType: 'task',
+    fields: [
+      'role',
+      'serviceId',
+      'descriptorVersion',
+      'model',
+      'effort',
+      'personalityId',
+      'unitRef',
+      'unitInputs',
+      'options',
+      'parameters',
+      'executionWarrantId',
+      'reason',
+    ],
+    narrowableFields: [],
+    selfDecision: { mode: 'account_owner_or_admin', caseC: 'none' },
+    slice: 'X5',
+    built: true,
+    summary: "Change a Task role's execution settings (Connector, model, effort, unit, options, parameters, or Warrant)",
+  },
+  // ── F7-QUOTA S2 (design v1.1 section 4, C1; migration 232) ──
+  {
+    type: 'principal.quota',
+    family: 'identity',
+    actIds: ['Q1'],
+    filerTier: 'user',
+    decider: {
+      tier: 'administrator',
+      rule: 'Root, or an administrator signed in to the dashboard, with step-up. Neither the filer nor its own non-administrator Account decides it.',
+    },
+    storedSession: true,
+    objectType: 'principal',
+    fields: ['quota', 'limit', 'expiresAt', 'reason'],
+    narrowableFields: [],
+    selfDecision: { mode: 'admin_step_up_only', caseC: 'none' },
+    slice: 'F7Q-S2',
+    built: true,
+    summary: "Change a Connector's or an Agent's limit",
+  },
+  // ── Runner identity S1 (design v0.2 A-7 and B2, card 7ad3f3f0; migration 234) ──
+  {
+    type: 'connector.invoker_disclosure',
+    family: 'service',
+    actIds: [],
+    filerTier: 'user',
+    decider: {
+      tier: 'administrator',
+      rule: 'Root, or an administrator signed in to the dashboard, with step-up. The request is never decided by its requester, and a non-administrator (the Connector owner included) does not decide it.',
+    },
+    storedSession: true,
+    objectType: 'service',
+    fields: ['groupIds', 'subjectMode', 'handleDisclosed', 'pushEnabled', 'reason'],
+    narrowableFields: [],
+    selfDecision: { mode: 'admin_step_up_only', caseC: 'none' },
+    slice: 'RUNNER-S1',
+    built: true,
+    summary: 'Change what a Connector is told about the person who invoked a run',
+  },
 ];
 
 /**
@@ -2376,6 +2623,23 @@ export const DESTRUCTIVE_DECLARATIONS: Readonly<Record<string, ChangeTargetDestr
   'identity.platform_link_revoke': 'always',
   // CodeMap v2 RM-1b (CM-1, joined with W95 at the beta.171 train): Rebuild now deletes nothing.
   'knowledge.repository_rebuild': 'never',
+  // F9 Tool Registry v1.5 (e624356a, E1053)
+  'tool.connector.enable': 'never',
+  'tool.connector.disable': 'never',
+  'tool.connector.owner': 'never',
+  'tool.manager_group.set': 'never',
+  // F8 v1.1 (E1116, migration 215): broker audience revoke is destructive; watchdog override deletes nothing.
+  'gateway.broker_audience': ['revoke'],
+  'gateway.watchdog_override': 'never',
+  // SD-C1 (E1298, migration 219): Connector selection and selectability share delete nothing.
+  'task.connector_selection': 'never',
+  'service.selectability_share': 'never',
+  // Execution Options v3.8 Slice X5 (migration 228): execution setting change requests delete nothing.
+  'task.execution_settings': 'never',
+  // F7-QUOTA S2 (migration 232): a quota change deletes nothing.
+  'principal.quota': 'never',
+  // Runner identity S1 (migration 234): a disclosure change deletes nothing.
+  'connector.invoker_disclosure': 'never',
 });
 
 const INITIAL_TYPE_SET = new Set(INITIAL_DEFINITIONS.map((d) => d.type));
@@ -2421,7 +2685,7 @@ const CHANGE_TARGET_REGISTRY = new Map<string, ChangeTargetDefinition>();
  * (section 8.3 and Check Note N6).
  */
 export function defineChangeTarget(input: DefineChangeTargetInput): ChangeTargetDefinition {
-  if (!input || typeof input.type !== 'string' || !/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/.test(input.type)) {
+  if (!input || typeof input.type !== 'string' || !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(input.type)) {
     throw new Error(`defineChangeTarget: invalid target type '${String(input?.type)}'`);
   }
   const family = input.family ?? inferFamilyFromType(input.type);
@@ -2579,6 +2843,7 @@ export function selfDecisionModeAdmits(type: string | null | undefined, standing
   const def = getChangeTargetDefinition(type);
   if (!def) return true;
   if (!standing) return false;
+  if (standing === 'tool-manager' && def.decider.admitsToolManagerGroup === true) return true;
   return (SELF_DECISION_MODE_STANDINGS[def.selfDecision.mode] ?? []).includes(standing);
 }
 

@@ -9,10 +9,17 @@ import {
   AppearanceValidationError,
   AssetRejected,
   isAssetKind,
+  isUploadableAssetKind,
 } from '../services/AppearanceService';
+import {
+  isCustomJsHostEnabled,
+  MAX_FONT_BYTES,
+} from '../services/AppearanceEnterprise';
+import { StepUpError, stepUpService } from '../services/StepUpService';
 import { resolveIssuerAuthority } from '../utils/credentialAuthority';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import { isFullUuid, refuseMalformedPathId } from '../middleware/validate';
+import { bumpPollCacheGenerations } from '../middleware/pollCache';
 
 const router = Router();
 const MAX_UPLOAD_BYTES = 512 * 1024;
@@ -43,10 +50,35 @@ function logFailure(operation: string, error: unknown): string {
   return logCaughtFailure(`[Appearance Admin] ${operation} failed:`, error);
 }
 
+function actorOf(req: AuthRequest) {
+  return {
+    principalId: req.principal?.id ?? null,
+    handle: req.principal?.handle ?? req.userId ?? 'root',
+    authMethod: req.authMethod ?? 'session',
+  };
+}
+
 function respondFailure(res: Response, operation: string, error: unknown): void {
+  if (error instanceof StepUpError) {
+    res.status(error.status).json({
+      success: false,
+      error: 'Forbidden',
+      code: error.code,
+      message: error.message,
+      ...(error.challenge ? { stepUp: error.challenge } : {}),
+    });
+    return;
+  }
   if (error instanceof AppearanceValidationError) {
-    const status = error.code === 'VERSION_NOT_FOUND' ? 404 : 400;
-    res.status(status).json({ error: status === 404 ? 'Not Found' : 'Bad Request', code: error.code, message: error.message });
+    const status =
+      error.code === 'VERSION_NOT_FOUND'
+        ? 404
+        : error.code === 'CUSTOM_JS_HOST_DISABLED' || error.code === 'STEP_UP_REQUIRED'
+          ? 403
+          : error.code === 'FILE_TOO_LARGE'
+            ? 413
+            : 400;
+    res.status(status).json({ error: status === 404 ? 'Not Found' : status === 403 ? 'Forbidden' : status === 413 ? 'Payload Too Large' : 'Bad Request', code: error.code, message: error.message });
     return;
   }
   if (error instanceof AssetRejected) {
@@ -86,10 +118,22 @@ router.get('/info', async (_req: AuthRequest, res: Response) => {
   }
 });
 
+router.get('/runtime', async (_req: AuthRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const runtime = await appearanceService.getRuntimeView();
+    res.json({ success: true, data: runtime });
+  } catch (error) {
+    respondFailure(res, 'read runtime branding', error);
+  }
+});
+
 router.put('/', async (req: AuthRequest, res: Response) => {
   if (!requireRoot(req, res)) return;
   try {
-    res.json({ success: true, data: await appearanceService.save(req.body, actorId(req)) });
+    const data = await appearanceService.save(req.body, actorId(req));
+    bumpPollCacheGenerations(['board', 'telemetry']);
+    res.json({ success: true, data });
   } catch (error) {
     respondFailure(res, 'save', error);
   }
@@ -98,7 +142,9 @@ router.put('/', async (req: AuthRequest, res: Response) => {
 router.post('/reset', async (req: AuthRequest, res: Response) => {
   if (!requireRoot(req, res)) return;
   try {
-    res.json({ success: true, data: await appearanceService.reset(actorId(req)) });
+    const data = await appearanceService.reset(actorId(req));
+    bumpPollCacheGenerations(['board', 'telemetry']);
+    res.json({ success: true, data });
   } catch (error) {
     respondFailure(res, 'reset', error);
   }
@@ -119,7 +165,9 @@ router.post('/versions/:versionNo/revert', async (req: AuthRequest, res: Respons
   if (!requireRoot(req, res)) return;
   try {
     const versionNo = Number(req.params.versionNo);
-    res.json({ success: true, data: await appearanceService.revert(versionNo, actorId(req)) });
+    const data = await appearanceService.revert(versionNo, actorId(req));
+    bumpPollCacheGenerations(['board', 'telemetry']);
+    res.json({ success: true, data });
   } catch (error) {
     respondFailure(res, 'revert', error);
   }
@@ -128,10 +176,11 @@ router.post('/versions/:versionNo/revert', async (req: AuthRequest, res: Respons
 router.post('/assets/:kind', (req: AuthRequest, res: Response) => {
   if (!requireRoot(req, res)) return;
   const kind = String(req.params.kind);
-  if (!isAssetKind(kind)) {
-    res.status(404).json({ error: 'Not Found', message: 'No such asset kind' });
+  if (!isUploadableAssetKind(kind)) {
+    res.status(404).json({ error: 'Not Found', message: 'No such uploadable asset kind' });
     return;
   }
+  const maxBytes = kind === 'font-body' || kind === 'font-mono' ? MAX_FONT_BYTES : MAX_UPLOAD_BYTES;
   if (!/^multipart\/form-data(?:;|$)/i.test(String(req.headers['content-type'] || ''))) {
     res.status(415).json({ error: 'Unsupported Media Type', code: 'MULTIPART_REQUIRED', message: 'Use multipart/form-data with one file field named asset' });
     return;
@@ -139,7 +188,7 @@ router.post('/assets/:kind', (req: AuthRequest, res: Response) => {
 
   let parser: Busboy.Busboy;
   try {
-    parser = Busboy({ headers: req.headers, limits: { files: 1, fields: 0, parts: 1, fileSize: MAX_UPLOAD_BYTES } });
+    parser = Busboy({ headers: req.headers, limits: { files: 1, fields: 0, parts: 1, fileSize: maxBytes } });
   } catch {
     res.status(400).json({ error: 'Bad Request', code: 'MALFORMED_MULTIPART', message: 'Malformed multipart upload' });
     return;
@@ -174,7 +223,8 @@ router.post('/assets/:kind', (req: AuthRequest, res: Response) => {
     if (completed) return;
     completed = true;
     if (fileTooLarge) {
-      res.status(413).json({ error: 'Payload Too Large', code: 'FILE_TOO_LARGE', message: 'Appearance assets must be 512 KB or smaller' });
+      const limitLabel = kind === 'font-body' || kind === 'font-mono' ? '1 MB' : '512 KB';
+      res.status(413).json({ error: 'Payload Too Large', code: 'FILE_TOO_LARGE', message: `Appearance assets must be ${limitLabel} or smaller` });
       return;
     }
     if (invalidField || !fileSeen) {
@@ -242,6 +292,108 @@ router.get('/asset-versions/:id', async (req: AuthRequest, res: Response) => {
     res.send(asset.bytes);
   } catch (error) {
     respondFailure(res, 'read historical asset for', error);
+  }
+});
+
+router.delete('/assets/:kind', async (req: AuthRequest, res: Response) => {
+  if (!requireRoot(req, res)) return;
+  const kind = String(req.params.kind);
+  if (kind !== 'font-body' && kind !== 'font-mono') {
+    res.status(404).json({ error: 'Not Found', message: 'Only uploaded fonts can be cleared here' });
+    return;
+  }
+  try {
+    const appearance = await appearanceService.clearAsset(kind, actorId(req), actorOf(req));
+    res.json({ success: true, data: { appearance } });
+  } catch (error) {
+    respondFailure(res, `clear ${kind}`, error);
+  }
+});
+
+router.put('/custom-css', async (req: AuthRequest, res: Response) => {
+  if (!requireRoot(req, res)) return;
+  const principalId = actorId(req);
+  if (!principalId) {
+    res.status(403).json({ error: 'Forbidden', code: 'PRINCIPAL_REQUIRED', message: 'Resolved session principal is required' });
+    return;
+  }
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  try {
+    if (typeof body.stepUpToken !== 'string' || !body.stepUpToken) {
+      throw await stepUpService.consume(
+        { query: async () => ({ rows: [] }) },
+        { token: '', principalId, action: 'appearance.custom_css.save', targetId: 'singleton', authMethod: req.authMethod },
+      ).catch((e) => { throw e; });
+    }
+    const saved = await appearanceService.saveAdvancedCode({
+      kind: 'custom-css',
+      code: body.cssText,
+      principalId,
+      stepUpToken: body.stepUpToken,
+      authMethod: req.authMethod,
+      actor: actorOf(req),
+    });
+    res.json({ success: true, data: saved });
+  } catch (error) {
+    respondFailure(res, 'save custom css', error);
+  }
+});
+
+router.delete('/custom-css', async (req: AuthRequest, res: Response) => {
+  if (!requireRoot(req, res)) return;
+  try {
+    const appearance = await appearanceService.clearAsset('custom-css', actorId(req), actorOf(req));
+    res.json({ success: true, data: { appearance } });
+  } catch (error) {
+    respondFailure(res, 'clear custom css', error);
+  }
+});
+
+router.put('/custom-js', async (req: AuthRequest, res: Response) => {
+  if (!requireRoot(req, res)) return;
+  if (!isCustomJsHostEnabled()) {
+    res.status(403).json({
+      error: 'Forbidden',
+      code: 'CUSTOM_JS_HOST_DISABLED',
+      message: 'Custom JS requires host environment flag RELAYHALL_APPEARANCE_CUSTOM_JS_ENABLED=true',
+    });
+    return;
+  }
+  const principalId = actorId(req);
+  if (!principalId) {
+    res.status(403).json({ error: 'Forbidden', code: 'PRINCIPAL_REQUIRED', message: 'Resolved session principal is required' });
+    return;
+  }
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  try {
+    if (typeof body.stepUpToken !== 'string' || !body.stepUpToken) {
+      throw await stepUpService.consume(
+        { query: async () => ({ rows: [] }) },
+        { token: '', principalId, action: 'appearance.custom_js.save', targetId: 'singleton', authMethod: req.authMethod },
+      ).catch((e) => { throw e; });
+    }
+    const saved = await appearanceService.saveAdvancedCode({
+      kind: 'custom-js',
+      code: body.jsText,
+      principalId,
+      stepUpToken: body.stepUpToken,
+      authMethod: req.authMethod,
+      customJsOnLogin: typeof body.includeLogin === 'boolean' ? body.includeLogin : undefined,
+      actor: actorOf(req),
+    });
+    res.json({ success: true, data: saved });
+  } catch (error) {
+    respondFailure(res, 'save custom js', error);
+  }
+});
+
+router.delete('/custom-js', async (req: AuthRequest, res: Response) => {
+  if (!requireRoot(req, res)) return;
+  try {
+    const appearance = await appearanceService.clearAsset('custom-js', actorId(req), actorOf(req));
+    res.json({ success: true, data: { appearance } });
+  } catch (error) {
+    respondFailure(res, 'clear custom js', error);
   }
 });
 

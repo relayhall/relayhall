@@ -3,7 +3,7 @@ import type { LucideIcon } from 'lucide-react';
 import {
   Activity, Bot, CheckCircle2, CircleDot, FileCheck2, FileText, Flag,
   Handshake, History, Link2, MessageSquareText, PauseCircle, PlayCircle,
-  RefreshCw, ShieldAlert, ShieldOff, UserMinus, UserPlus,
+  RefreshCw, ShieldAlert, ShieldOff, Unlink, UserMinus, UserPlus,
 } from 'lucide-react';
 import type { TimelineEvent } from './TaskTimeline';
 import { TASK_STATUS_OPTIONS } from './taskFieldEditors';
@@ -172,10 +172,19 @@ export const TIMELINE_RENDERER_REGISTRY: Readonly<Record<string, TimelineRendere
   'task.transitioned': renderer(RefreshCw, 'task-transitioned', 'Transition detail'),
   // Owner ruling E462 S4b: verification none set or cleared.
   'task.verification_mode': renderer(ShieldOff, 'task-verification-mode', 'Verification mode detail'),
+  // TRM delta SD-A1: non-Shepherd override acknowledgement.
+  'shepherd.override': renderer(ShieldAlert, 'shepherd-override', 'Shepherd override detail'),
+  // Runner identity S2 (A-3, A-9): signed statement issue & armed snapshot staleness.
+  'invoker.assertion.issued': renderer(Activity, 'invoker-assertion-issued', 'Invoker statement detail'),
+  'invoker.stale': renderer(ShieldAlert, 'invoker-stale', 'Invoker snapshot stale detail'),
   'handover.note': renderer(MessageSquareText, 'handover-note', 'Authored note detail'),
   'handover.finish': renderer(Handshake, 'handover-finish', 'Handover detail'),
   'report.created': renderer(FileText, 'report-created', 'Report creation detail'),
   'report.linked': renderer(Link2, 'report-linked', 'Report link detail'),
+  // E1198.1: the link door's own entries (Link a Report / Unlink, the CLI,
+  // MCP, a Connector, and Reports filed with task_ids).
+  'task.report_linked': renderer(Link2, 'report-linked', 'Report link detail'),
+  'task.report_unlinked': renderer(Unlink, 'report-unlinked', 'Report unlink detail'),
   'report.auto_promoted': renderer(FileCheck2, 'report-promoted', 'Report promotion detail'),
   'review.running': renderer(Activity, 'review-running', 'Verifier run detail'),
   'review.pass': renderer(CheckCircle2, 'review-pass', 'Verifier decision detail'),

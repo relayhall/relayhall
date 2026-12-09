@@ -88,12 +88,15 @@ export interface UseMapDataResult {
   error: Error | null;
   /** Ids pulsing from a live change (§6: motion means something happened). */
   pulsed: ReadonlySet<string>;
+  /** Bumped on live `task.updated` events so Map session activity clears glow without waiting for the 30s poll. */
+  activityRefreshEpoch: number;
   refetch: () => void;
 }
 
 export function useMapData(query: MapGraphQuery): UseMapDataResult {
   const queryClient = useQueryClient();
   const [authorityEpoch, setAuthorityEpoch] = useState(0);
+  const [activityRefreshEpoch, setActivityRefreshEpoch] = useState(0);
   const [observerId] = useState(() => crypto.randomUUID());
   const queryScope = JSON.stringify(query);
   const graphKey = useMemo(() => ['map-graph', queryScope, observerId, authorityEpoch] as const,
@@ -364,8 +367,12 @@ export function useMapData(query: MapGraphQuery): UseMapDataResult {
   const { subscribe, connected } = useWebSocket();
   useEffect(() => {
     const onUpsert = (msg: { task?: Task }) => {
-      if (msg?.task?.id) patchNode(msg.task);
-      else scheduleDeltaReconcile();
+      if (msg?.task?.id) {
+        patchNode(msg.task);
+        setActivityRefreshEpoch(value => value + 1);
+      } else {
+        scheduleDeltaReconcile();
+      }
     };
     const onRemove = (msg: { task?: { id?: string }; taskId?: string; id?: string }) => {
       // The production broadcaster emits `{ id }` for deletion and archival
@@ -419,6 +426,7 @@ export function useMapData(query: MapGraphQuery): UseMapDataResult {
     isLoading: graphQuery.isLoading,
     error: (graphQuery.error as Error | null) ?? null,
     pulsed,
+    activityRefreshEpoch,
     refetch: invalidateGraph,
   };
 }

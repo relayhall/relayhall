@@ -1,4 +1,9 @@
 import crypto from 'crypto';
+import {
+  deliverOutboundWithSsrfPolicy,
+  type OutboundDeliveryRequest,
+  type OutboundDeliveryResult,
+} from '../utils/outboundHttp';
 
 /**
  * WebhookService — RH-P3.C2: signed, ID-ONLY webhook subscriptions.
@@ -100,8 +105,9 @@ export interface WebhookSubscriptionRow {
  * tree can actually emit, so the list cannot drift out of truth silently.
  */
 export const WEBHOOK_EVENTS = [
-  'task.created', 'task.updated', 'task.deleted', 'task.archived',
-  'task.ready', 'task.stuck', 'task.review_requested', 'task.acl_changed',
+  'task.created', 'task.updated', 'task.deleted', 'task.archived', 'task.unarchived',
+  'task.ready', 'task.stuck', 'task.review_requested', 'task.guidance', 'task.possibly_stalled', 'task.acl_changed',
+  'subtask.review_requested',
   // Card f3322b25 (E767): a Report linked to or unlinked from a Task. The
   // payload names the Task only, never the Report.
   'task.report_linked', 'task.report_unlinked',
@@ -111,6 +117,7 @@ export const WEBHOOK_EVENTS = [
   'skill.created', 'skill.updated', 'skill.deleted', 'skill.acl_changed',
   'personality.created', 'personality.updated', 'personality.deleted',
   'personality.acl_changed',
+  'service.units_sync_requested',
 ] as const;
 
 export type WebhookEvent = typeof WEBHOOK_EVENTS[number];
@@ -195,7 +202,10 @@ const DELIVERY_TIMEOUT_MS = 5000;
  * it) belongs to WebhookDeliveryWorker, so this class holds no database
  * handle and nothing here can advance a cursor as a side effect.
  */
+export type WebhookOutboundDeliverFn = (req: OutboundDeliveryRequest) => Promise<OutboundDeliveryResult>;
+
 export class WebhookService {
+  constructor(private readonly deliverOutbound: WebhookOutboundDeliverFn = deliverOutboundWithSsrfPolicy) {}
 
   /**
    * The ID-only body. Kept as a single function so there is exactly one place
@@ -208,6 +218,11 @@ export class WebhookService {
    * doctrine) — which is why a dropped doorbell costs latency, never work.
    */
   buildPayload(target: DeliveryTarget, events: DeliverableEvent[], deliveredAt: string): string {
+    for (const event of events) {
+      if (event.objectType === 'approval' || event.name.startsWith('approval.')) {
+        throw new Error('E1085_APPROVAL_WEBHOOK_FORBIDDEN');
+      }
+    }
     return JSON.stringify({
       // The discriminator is part of the SIGNED bytes: a receiver must never
       // have to guess whether a message is a go signal, and an observation
@@ -240,12 +255,21 @@ export class WebhookService {
    */
   async deliver(target: DeliveryTarget, body: string, highestCursor: string): Promise<DeliveryOutcome> {
     if (!target.secret) {
-      // Unreachable through the 101 services CHECK for a webhook-mode
-      // Connector; refused rather than sent unsigned if it is ever reached
-      // another way.
       return { ok: false, status: null, error: 'DELIVERY_UNSIGNED' };
     }
     if (!target.url) return { ok: false, status: null, error: 'DELIVERY_UNADDRESSED' };
+    try {
+      const parsed = JSON.parse(body) as { events?: Array<{ name?: unknown; objectType?: unknown }> };
+      if (Array.isArray(parsed?.events)) {
+        for (const ev of parsed.events) {
+          if (ev?.objectType === 'approval' || (typeof ev?.name === 'string' && ev.name.startsWith('approval.'))) {
+            return { ok: false, status: null, error: 'E1085_APPROVAL_WEBHOOK_FORBIDDEN' };
+          }
+        }
+      }
+    } catch {
+      // Non-JSON payload handled normally if non-approval
+    }
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'X-RelayHall-Plane': target.plane,
@@ -257,22 +281,19 @@ export class WebhookService {
     let lastError: string | null = null;
     let status: number | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), DELIVERY_TIMEOUT_MS);
-        try {
-          const response = await fetch(target.url, {
-            method: 'POST', headers, body, signal: controller.signal,
-          });
-          status = response.status;
-          if (response.ok) return { ok: true, status, error: null };
-          lastError = `HTTP ${response.status}`;
-        } finally {
-          clearTimeout(timer);
-        }
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-      }
+      const outcome = await this.deliverOutbound({
+        url: target.url,
+        method: 'POST',
+        headers,
+        body,
+        timeoutMs: DELIVERY_TIMEOUT_MS,
+        allowHttpInNonProd: true,
+      });
+      status = outcome.status;
+      if (outcome.ok) return { ok: true, status, error: null };
+      lastError = outcome.errorCode && outcome.errorCode !== `HTTP_${status}`
+        ? outcome.errorCode
+        : (outcome.error ?? (status ? `HTTP ${status}` : 'DELIVERY_FAILED'));
     }
     return { ok: false, status, error: lastError };
   }

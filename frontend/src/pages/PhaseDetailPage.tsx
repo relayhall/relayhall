@@ -9,6 +9,7 @@ import { PhaseForm, PHASE_STATUS_LABEL } from '../components/projects/PhaseForm'
 import { ProjectTaskList } from '../components/projects/ProjectTaskList';
 import { Button } from '../components/Button';
 import { ShareButton } from '../components/access/ShareButton';
+import { OpenInAccessMapLink } from '../components/accessMap/OpenInAccessMapLink';
 import type { Project } from '../types/project';
 import type { Task } from '../types/task';
 import type { Phase } from './PhasesPage';
@@ -152,6 +153,7 @@ export function PhaseDetailPage() {
         </h2>
         <span className="phases-status">{PHASE_STATUS_LABEL[phase.status] ?? phase.status}</span>
         <ShareButton objectType="phase" objectId={phase.id} objectTitle={phase.name} isConfidentialPhase={Boolean(phase.restrictedAccess)} parentProjectId={projectId} parentProjectName={projectName} onChanged={() => { void load(); }} />
+        <OpenInAccessMapLink nodeId={`phase:${phase.id}`} />
       </div>
 
       {notice && <div className="phases-notice" role="status">{notice}</div>}
@@ -182,6 +184,8 @@ export function PhaseDetailPage() {
           projectId={projectId}
           projectName={projectName}
           projectOwnerPrincipalId={project?.ownerPrincipalId ?? null}
+          projectDefaultShepherdPrincipalId={project?.defaultShepherdPrincipalId ?? null}
+          projectDefaultVerifierPrincipalId={project?.defaultVerifierPrincipalId ?? null}
           editing={phase}
           onSaved={() => { setNotice('Phase saved.'); void load().then(() => setFormKey(key => key + 1)); }}
           onCancel={() => { setNotice(null); setFormKey(key => key + 1); }}

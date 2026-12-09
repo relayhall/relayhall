@@ -1,4 +1,5 @@
 import React from 'react';
+import { ScrollTable } from './ui/ScrollTable';
 export interface AuthorityPreviewData {
   needsCredential?: boolean;
   envelope?: { alive: boolean; transport: string; scopes: string[] };
@@ -21,14 +22,14 @@ export const AuthorityPreviewTable: React.FC<{ access: AuthorityPreviewData }> =
     {access.needsCredential ? <p role="status">Choose a credential to preview this connector or agent.</p> : <>
       <p>Current object permissions within the scope ceiling. Transport limits, task state and approvals still apply when an action runs.</p>
       {access.envelope && <p>Authority: {access.envelope.alive ? 'active' : 'inactive'} · Connection: {access.envelope.transport}</p>}
-      {!access.resources?.length ? <p>No permitted objects in this page.</p> : <table className="axm-preview-table">
+      {!access.resources?.length ? <p>No permitted objects in this page.</p> : <ScrollTable caption="Live object permissions and their sources"><table className="axm-preview-table">
         <caption>Live object permissions and their sources</caption>
         <thead><tr><th scope="col">Object</th><th scope="col">Action</th><th scope="col">Source</th></tr></thead>
         <tbody>{access.resources.flatMap(resource => resource.actions.map(action => (
           <tr key={`${resource.id}:${action.action}`}><td><code>{resource.id}</code></td><td>{action.action}</td>
             <td>{action.sources.map(source => basisLabels[source] ?? source).join(', ')}</td></tr>
         )))}</tbody>
-      </table>}
+      </table></ScrollTable>}
     </>}
     {access.inventoryTruncated && <p role="status">Stored source inventory is limited to 50 grants and 50 profile rules.</p>}
   </div>

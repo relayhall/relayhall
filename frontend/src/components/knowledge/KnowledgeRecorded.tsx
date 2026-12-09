@@ -3,6 +3,7 @@ import { Button } from '../Button';
 import {
   audienceText, dayLabel, loadRecordedFigures, queriesTotal, RECORDED_WINDOW_TEXT, refusedText, shareText, type RecordedFigures,
 } from './knowledgeStatistics';
+import { ScrollTable } from '../ui/ScrollTable';
 
 type State =
   | { kind: 'idle' }
@@ -51,11 +52,13 @@ export function KnowledgeRecorded() {
 function RecordedView({ figures }: { figures: RecordedFigures }) {
   return <>
     <p className="knowledge-recorded-intro">{audienceText(figures.audience)} {figures.recordedBy} {RECORDED_WINDOW_TEXT}</p>
+    <ScrollTable caption="Queries per day">
     <table className="knowledge-recorded-days">
       <caption>Queries per day: {queriesTotal(figures)} in {figures.windowDays} days</caption>
       <thead><tr><th scope="col">Day</th><th scope="col">Queries</th></tr></thead>
       <tbody>{figures.days.map((day) => <tr key={day.date}><th scope="row">{dayLabel(day.date)}</th><td>{day.queries}</td></tr>)}</tbody>
     </table>
+    </ScrollTable>
     {figures.sources.length
       ? <ul className="knowledge-recorded-sources" aria-label="Share reached per source">
         {figures.sources.map((row) => {

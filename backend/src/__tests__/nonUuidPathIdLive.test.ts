@@ -75,7 +75,7 @@ const JWT_SECRET = crypto.randomBytes(32).toString('hex');
 Object.assign(process.env, {
   DB_HOST: parsed.hostname, DB_PORT: parsed.port || '5432', DB_NAME: TEST_DB_NAME,
   DB_USER: decodeURIComponent(parsed.username), DB_PASSWORD: decodeURIComponent(parsed.password),
-  NODE_ENV: 'test', RELAYHALL_SESSIONS: 'on', JWT_SECRET,
+  NODE_ENV: 'test', RELAYHALL_SESSIONS: 'on', JWT_SECRET, RELAYHALL_GATEWAY_BORDER_ENABLED: 'true',
 });
 
 const express = require('express');
@@ -123,6 +123,7 @@ const GATEWAY_ID_ROUTES = [
   'GET /gateway/verifications/:id/status', 'POST /gateway/verifications/:id/inspect',
   'POST /gateway/verifications/:id/approve-browser', 'DELETE /gateway/installations/:id',
   'POST /gateway/venues/:id/clearance', 'POST /gateway/venues/:id/narrow', 'DELETE /gateway/venues/:id',
+  'POST /gateway/venues/:id/watchdog-override', 'DELETE /gateway/audiences/:id', 'POST /gateway/dead-letters/:id/replay',
 ];
 const IDENTITY_LINK_ID_ROUTES = ['DELETE /identity-links/platform/me/:id', 'DELETE /identity-links/platform/:id'];
 
@@ -482,6 +483,8 @@ const FAMILIES: Record<string, Family> = {
       // LENSES-c c1-B (card b5c83682): the steward transfer route, guarded like its sibling.
       'PUT /projects/:id/owner/steward',
       'PUT /projects/:id/default-verifier', 'GET /projects/:id/default-verifier/candidates',
+      'PUT /projects/:id/default-shepherd', 'GET /projects/:id/default-shepherd/candidates',
+      'GET /projects/:id/default-role-profiles', 'PUT /projects/:id/default-role-profiles/:role',
       // Card c3853d59 (E832): the atomic Phase reorder, guarded like its siblings.
       'POST /projects/:id/phases/reorder',
       'GET /projects/:id', 'PATCH /projects/:id',
@@ -623,12 +626,14 @@ const FAMILIES: Record<string, Family> = {
       // LENSES-c c1-B (card b5c83682): the steward transfer route, guarded like its sibling.
       'PUT /tasks/:id/account-owner/steward',
       'POST /tasks/orchestration/:id/claim', 'POST /tasks/orchestration/:id/lease/:leaseId/heartbeat',
-      'POST /tasks/orchestration/:id/lease/:leaseId/release', 'POST /tasks/reviewer/:id/run', 'POST /tasks/reviewer/:id/reject',
+      'POST /tasks/orchestration/:id/lease/:leaseId/release', 'POST /tasks/reviewer/:id/run', 'POST /tasks/reviewer/:id/reject', 'POST /tasks/reviewer/:id/escalate',
       'POST /tasks/:id/notifications/deliver', 'GET /tasks/:id/stream', 'GET /tasks/:id/references', 'GET /tasks/:id/timeline',
       'GET /tasks/:id', 'PATCH /tasks/:id/roles', 'PATCH /tasks/:id', 'PATCH /tasks/:id/access', 'DELETE /tasks/:id',
       'POST /tasks/:id/notes', 'POST /tasks/:id/unarchive', 'POST /tasks/:id/stream', 'GET /tasks/:id/reports',
       'GET /tasks/:id/reports/:reportId', 'GET /tasks/:id/report-operations/:key', 'POST /tasks/:id/reports',
-      'POST /tasks/:id/finish', 'POST /tasks/:id/references', 'POST /tasks/:id/stream/:entryId/redact',
+      'POST /tasks/:id/finish', 'POST /tasks/:id/arm', 'POST /tasks/:id/park',
+      'POST /tasks/:id/rearm', 'POST /tasks/:id/guide',
+      'POST /tasks/:id/references', 'POST /tasks/:id/stream/:entryId/redact',
       // E767 (card f3322b25): the Report link door, guarded like its siblings.
       'GET /tasks/:id/report-links', 'POST /tasks/:id/report-links', 'POST /tasks/:id/report-links/:reportId/unlink',
       'POST /tasks/:id/archive', 'POST /tasks/:id/brief', 'POST /tasks/:id/claim', 'POST /tasks/:id/recover',
@@ -636,12 +641,19 @@ const FAMILIES: Record<string, Family> = {
       'GET /tasks/:id/dependencies', 'POST /tasks/:id/dependencies', 'DELETE /tasks/:id/dependencies/:depTaskId',
       'PATCH /tasks/:id/subtasks/by-id/:subtaskId/status', 'POST /tasks/:id/subtasks/by-id/:subtaskId/approve',
       'POST /tasks/:id/subtasks/by-id/:subtaskId/reject', 'POST /tasks/:id/subtasks/by-id/:subtaskId/skip',
+      'POST /tasks/:id/subtasks/by-id/:subtaskId/escalate',
       'PUT /tasks/:id/subtasks/by-id/:subtaskId', 'PATCH /tasks/:id/subtasks/:index/status',
       // The subtask structure verbs (card 2bc7b303), retried by key: the Task
       // id guard answers before the retry middleware reads the key.
       'POST /tasks/:id/subtasks', 'POST /tasks/:id/subtasks/reorder', 'PATCH /tasks/:id/subtasks/by-id/:subtaskId/text',
       'PUT /tasks/:id/subtasks/:index', 'POST /tasks/:id/subtasks/:index/approve', 'POST /tasks/:id/subtasks/:index/reject',
       'POST /tasks/:id/subtasks/:index/skip', 'GET /tasks/:id/subtasks/summary', 'PATCH /tasks/:id/success-criteria',
+      'GET /tasks/:id/content-consent', 'POST /tasks/:id/content-consent/discard', 'POST /tasks/:id/content-confirm',
+      'POST /tasks/:id/namings/:role/revoke',
+      // Card 9b761f09: the per-role Warrant picker read (v3.8 RB3), guarded like its siblings.
+      'GET /tasks/:id/role-warrants',
+      // Card 7ad3f3f0 / 94da35d1: Runner identity S2 pull statement, guarded like its siblings.
+      'POST /tasks/:id/invoker-assertion',
     ],
     // A root BEARER: the account-owner arm never reads a Task for a bearer
     // without a literal tasks:write scope, so this census measures the Task

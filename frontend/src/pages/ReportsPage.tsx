@@ -1,18 +1,23 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useId, useMemo, useRef } from 'react';
 import { useNavigate, useSearchParams, Link } from 'react-router-dom';
-import { ClipboardList, Folder, Inbox, Pin, Search, X } from 'lucide-react';
+import { Check, ChevronDown, ClipboardList, Filter, Folder, Inbox, Pin, Plus, Search, X } from 'lucide-react';
+import { Button } from '../components/Button';
+import { IconButton } from '../components/ui/IconButton';
+import { PageHeader } from '../components/ui/PageHeader';
 import { authenticatedFetch } from '../utils/auth';
 import './ReportsPage.css';
 import { isIntentionalAbort } from '../utils/fetchAbort';
 import { formatDate } from '../utils/dateFormat';
 import { projectPath } from '../utils/projectRoutes';
+import { ReportVisibilityBadge } from '../components/reports/ReportVisibilityBadge';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
 interface Report {
   id: string;
   title: string;
-  content: string;
+  /** Absent: the index asks for `fields=summary` (E1191); the reader fetches the body. */
+  content?: string;
   summary: string | null;
   tags: string[];
   project_id: string | null;
@@ -25,7 +30,9 @@ interface Report {
    * Report was filed. Null means the Report has none. */
   author_actor_name: string | null;
   handover: ReportHandover | null;
+  visibility?: string;
   pinned: boolean;
+  deleted_at?: string | null;
   created_at: string;
   updated_at: string;
   via_gateway_service_id?: string | null;
@@ -73,6 +80,16 @@ export const ReportsPage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState(searchParams.get('q') || '');
   const [activeTag, setActiveTag] = useState(searchParams.get('tag') || '');
   const [activeProject, setActiveProject] = useState(searchParams.get('project') || '');
+  const [includeDeleted, setIncludeDeleted] = useState(searchParams.get('include_deleted') === 'true');
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [projectSearchQuery, setProjectSearchQuery] = useState('');
+  const [projectActiveIndex, setProjectActiveIndex] = useState(0);
+
+  const projectFilterRef = useRef<HTMLDivElement>(null);
+  const projectTriggerRef = useRef<HTMLButtonElement>(null);
+  const projectSearchInputRef = useRef<HTMLInputElement>(null);
+  const projectListRef = useRef<HTMLUListElement>(null);
+  const projectListboxId = useId();
 
   const navigate = useNavigate();
 
@@ -98,9 +115,12 @@ export const ReportsPage: React.FC = () => {
       const params = new URLSearchParams();
       params.set('limit', '10');
       params.set('offset', String(offset));
+      // E1191 (S-PERF-REPORTS): the cards show the title and the summary, never the body.
+      params.set('fields', 'summary');
       if (searchQuery) params.set('q', searchQuery);
       if (activeTag) params.set('tags', activeTag);
       if (activeProject) params.set('project_id', activeProject);
+      if (includeDeleted) params.set('include_deleted', 'true');
 
       const response = await authenticatedFetch(`${API_BASE_URL}/reports?${params.toString()}`);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -124,7 +144,7 @@ export const ReportsPage: React.FC = () => {
       setLoading(false);
       setLoadingMore(false);
     }
-  }, [searchQuery, activeTag, activeProject, reports]);
+  }, [searchQuery, activeTag, activeProject, includeDeleted, reports]);
 
   // Initial load and when filters change
   useEffect(() => {
@@ -134,8 +154,9 @@ export const ReportsPage: React.FC = () => {
     if (searchQuery) params.set('q', searchQuery);
     if (activeTag) params.set('tag', activeTag);
     if (activeProject) params.set('project', activeProject);
+    if (includeDeleted) params.set('include_deleted', 'true');
     setSearchParams(params, { replace: true });
-  }, [searchQuery, activeTag, activeProject]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [searchQuery, activeTag, activeProject, includeDeleted]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -146,20 +167,193 @@ export const ReportsPage: React.FC = () => {
     setActiveTag(activeTag === tag ? '' : tag);
   };
 
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === activeProject) ?? null,
+    [projects, activeProject],
+  );
+
+  const projectOptions = useMemo(() => {
+    const needle = projectSearchQuery.trim().toLowerCase();
+    const matching = projects
+      .filter((p) => !needle || p.name.toLowerCase().includes(needle))
+      .map((p) => ({ id: p.id, name: p.name }));
+    return needle ? matching : [{ id: '', name: 'All projects' }, ...matching];
+  }, [projects, projectSearchQuery]);
+
+  const activeProjectOptionId =
+    projectMenuOpen && projectActiveIndex >= 0 && projectOptions[projectActiveIndex]
+      ? `${projectListboxId}-opt-${projectActiveIndex}`
+      : undefined;
+
+  useEffect(() => {
+    if (!projectMenuOpen) {
+      setProjectSearchQuery('');
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      projectSearchInputRef.current?.focus();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [projectMenuOpen]);
+
+  useEffect(() => {
+    if (!projectMenuOpen) return undefined;
+    const handlePointerDown = (event: MouseEvent | PointerEvent) => {
+      if (projectFilterRef.current && !projectFilterRef.current.contains(event.target as Node)) {
+        setProjectMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('mousedown', handlePointerDown);
+    };
+  }, [projectMenuOpen]);
+
+  useEffect(() => {
+    if (!projectMenuOpen || projectActiveIndex < 0) return;
+    const activeEl = document.getElementById(`${projectListboxId}-opt-${projectActiveIndex}`);
+    activeEl?.scrollIntoView?.({ block: 'nearest' });
+  }, [projectMenuOpen, projectActiveIndex, projectListboxId]);
+
+  const openProjectMenu = (preferLast = false) => {
+    setProjectSearchQuery('');
+    const baseOptions = [{ id: '', name: 'All projects' }, ...projects];
+    if (preferLast) {
+      setProjectActiveIndex(baseOptions.length - 1);
+    } else {
+      const selectedIdx = baseOptions.findIndex((opt) => opt.id === activeProject);
+      setProjectActiveIndex(selectedIdx >= 0 ? selectedIdx : 0);
+    }
+    setProjectMenuOpen(true);
+  };
+
+  const toggleProjectMenu = () => {
+    if (projectMenuOpen) {
+      setProjectMenuOpen(false);
+    } else {
+      openProjectMenu(false);
+    }
+  };
+
+  const selectProject = (projectId: string) => {
+    setActiveProject(projectId);
+    setProjectMenuOpen(false);
+    setProjectSearchQuery('');
+    projectTriggerRef.current?.focus();
+  };
+
+  const clearProjectFilter = () => {
+    setActiveProject('');
+    setProjectMenuOpen(false);
+    setProjectSearchQuery('');
+    projectTriggerRef.current?.focus();
+  };
+
+  const handleProjectSearchChange = (nextQuery: string) => {
+    setProjectSearchQuery(nextQuery);
+    const needle = nextQuery.trim().toLowerCase();
+    const matching = projects.filter((p) => !needle || p.name.toLowerCase().includes(needle));
+    const nextOptions = needle ? matching : [{ id: '', name: 'All projects' }, ...matching];
+    if (nextOptions.length === 0) {
+      setProjectActiveIndex(-1);
+    } else if (!needle && activeProject) {
+      const selectedIdx = nextOptions.findIndex((opt) => opt.id === activeProject);
+      setProjectActiveIndex(selectedIdx >= 0 ? selectedIdx : 0);
+    } else {
+      setProjectActiveIndex(0);
+    }
+  };
+
+  const handleProjectTriggerKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      if (!projectMenuOpen) openProjectMenu(false);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!projectMenuOpen) openProjectMenu(true);
+    } else if (event.key === 'Escape' && projectMenuOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      setProjectMenuOpen(false);
+    }
+  };
+
+  const handleProjectMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      setProjectMenuOpen(false);
+      projectTriggerRef.current?.focus();
+      return;
+    }
+    if (event.key === 'Tab') {
+      setProjectMenuOpen(false);
+      return;
+    }
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      if (projectOptions.length === 0) return;
+      setProjectActiveIndex((prev) => (prev < 0 ? 0 : Math.min(projectOptions.length - 1, prev + 1)));
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (projectOptions.length === 0) return;
+      setProjectActiveIndex((prev) => (prev < 0 ? projectOptions.length - 1 : Math.max(0, prev - 1)));
+      return;
+    }
+    if (event.key === 'Home') {
+      event.preventDefault();
+      if (projectOptions.length > 0) setProjectActiveIndex(0);
+      return;
+    }
+    if (event.key === 'End') {
+      event.preventDefault();
+      if (projectOptions.length > 0) setProjectActiveIndex(projectOptions.length - 1);
+      return;
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      const target = projectActiveIndex >= 0 ? projectOptions[projectActiveIndex] : undefined;
+      if (target) {
+        selectProject(target.id);
+      }
+    }
+  };
+
   const clearFilters = () => {
     setSearchQuery('');
     setActiveTag('');
     setActiveProject('');
+    setProjectMenuOpen(false);
+    setProjectSearchQuery('');
+    setIncludeDeleted(false);
   };
 
-  const hasActiveFilters = searchQuery || activeTag || activeProject;
+  const hasActiveFilters = Boolean(searchQuery || activeTag || activeProject || includeDeleted);
 
   return (
     <div className="reports-page fade-in">
-      <div className="reports-page-header">
-        <h1><ClipboardList size={16} aria-hidden="true" /> Reports</h1>
-        <span className="reports-page-count">{total} report{total !== 1 ? 's' : ''}</span>
-      </div>
+      <PageHeader
+        icon={<ClipboardList size={24} aria-hidden="true" />}
+        title="Reports"
+        meta={<span className="reports-page-count">{total} report{total !== 1 ? 's' : ''}</span>}
+        className="reports-page-header"
+        actionsClassName="reports-page-actions"
+        primaryAction={
+          <Button
+            variant="primary"
+            size="compact"
+            icon={<Plus size={16} />}
+            onClick={() => navigate('/reports/new')}
+          >
+            New Report
+          </Button>
+        }
+      />
 
       {/* Search & Filters */}
       <div className="reports-filters">
@@ -187,17 +381,108 @@ export const ReportsPage: React.FC = () => {
 
         <div className="reports-filter-row">
           {/* Project filter */}
-          <select
-            className="reports-project-filter"
-            value={activeProject}
-            onChange={(e) => setActiveProject(e.target.value)}
-            aria-label="Filter by project"
-          >
-            <option value="">All projects</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>{p.name}</option>
-            ))}
-          </select>
+          <div className="reports-project-filter" ref={projectFilterRef}>
+            <button
+              ref={projectTriggerRef}
+              type="button"
+              className={`reports-project-filter-trigger${activeProject ? ' reports-project-filter-trigger--active reports-project-filter-trigger--clearable' : ''}`}
+              aria-label="Filter by project"
+              aria-expanded={projectMenuOpen}
+              aria-haspopup="listbox"
+              aria-controls={projectMenuOpen ? projectListboxId : undefined}
+              onClick={toggleProjectMenu}
+              onKeyDown={handleProjectTriggerKeyDown}
+            >
+              <Filter size={16} aria-hidden="true" />
+              <span className="reports-project-filter-label">
+                {selectedProject ? selectedProject.name : (activeProject ? 'Selected project' : 'All projects')}
+              </span>
+              <ChevronDown size={16} className="reports-project-filter-chevron" aria-hidden="true" />
+            </button>
+            {activeProject && (
+              <IconButton
+                className="reports-project-filter-clear"
+                variant="secondary"
+                ariaLabel="Clear project filter"
+                icon={<X size={16} aria-hidden="true" />}
+                onClick={clearProjectFilter}
+              />
+            )}
+            {projectMenuOpen && (
+              <div className="reports-project-filter-menu" onKeyDown={handleProjectMenuKeyDown}>
+                <div className="reports-project-filter-search">
+                  <Search size={16} className="reports-project-filter-search-icon" aria-hidden="true" />
+                  <input
+                    ref={projectSearchInputRef}
+                    type="text"
+                    className="reports-project-filter-search-input"
+                    placeholder="Search projects..."
+                    aria-label="Search projects"
+                    aria-controls={projectListboxId}
+                    aria-activedescendant={activeProjectOptionId}
+                    value={projectSearchQuery}
+                    onChange={(e) => handleProjectSearchChange(e.target.value)}
+                    onClick={(e) => e.stopPropagation()}
+                  />
+                  {projectSearchQuery && (
+                    <IconButton
+                      className="reports-project-filter-search-clear"
+                      variant="ghost"
+                      ariaLabel="Clear project search"
+                      icon={<X size={16} aria-hidden="true" />}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleProjectSearchChange('');
+                        projectSearchInputRef.current?.focus();
+                      }}
+                    />
+                  )}
+                </div>
+                <ul
+                  id={projectListboxId}
+                  ref={projectListRef}
+                  role="listbox"
+                  aria-label="Projects"
+                  className="reports-project-filter-list"
+                >
+                  {projectOptions.length === 0 ? (
+                    <li className="reports-project-filter-empty">No matching projects</li>
+                  ) : (
+                    projectOptions.map((option, index) => {
+                      const isSelected = option.id === activeProject;
+                      const isActive = index === projectActiveIndex;
+                      return (
+                        <li
+                          key={option.id || '__all__'}
+                          id={`${projectListboxId}-opt-${index}`}
+                          role="option"
+                          aria-selected={isSelected}
+                          className={`reports-project-filter-option${isSelected ? ' reports-project-filter-option--selected' : ''}${isActive ? ' reports-project-filter-option--active' : ''}`}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onMouseEnter={() => setProjectActiveIndex(index)}
+                          onClick={() => selectProject(option.id)}
+                        >
+                          <span className="reports-project-filter-option-label">{option.name}</span>
+                          {isSelected && (
+                            <Check size={16} className="reports-project-filter-option-check" aria-hidden="true" />
+                          )}
+                        </li>
+                      );
+                    })
+                  )}
+                </ul>
+              </div>
+            )}
+          </div>
+
+          <label className="reports-deleted-toggle">
+            <input
+              type="checkbox"
+              checked={includeDeleted}
+              onChange={(e) => setIncludeDeleted(e.target.checked)}
+            />
+            <span>Include deleted</span>
+          </label>
 
           {/* Tag pills */}
           {allTags.length > 0 && (
@@ -243,13 +528,25 @@ export const ReportsPage: React.FC = () => {
             <article
               key={report.id}
               className={`report-card ${report.pinned ? 'report-card-pinned' : ''}`}
-              onClick={() => navigate(`/reports/${report.id}`)}
             >
               <div className="report-card-header">
                 <div className="report-card-title-row">
                   {report.pinned && <span className="report-pin-icon"><Pin size={16} aria-hidden="true" /></span>}
-                  <h2 className="report-card-title">{report.title}</h2>
+                  {/* E1191 S-LINKS: the title is the card's one real link; its
+                      stretched hit area covers the card, so middle-click, new
+                      tab and copy link work anywhere on it. */}
+                  <h2 className="report-card-title">
+                    <Link
+                      className="report-card-link"
+                      to={report.deleted_at ? `/reports/${report.id}?include_deleted=true` : `/reports/${report.id}`}
+                    >
+                      {report.title}
+                    </Link>
+                  </h2>
                 </div>
+                {report.deleted_at && (
+                  <span className="report-card-deleted-badge">Deleted</span>
+                )}
               </div>
 
               {report.summary && (
@@ -267,6 +564,7 @@ export const ReportsPage: React.FC = () => {
                   ))}
                 </div>
                 <div className="report-card-meta">
+                  <ReportVisibilityBadge visibility={report.visibility} projectId={report.project_id} />
                   {report.project_name && (
                     <Link
                       to={report.project_id ? projectPath(report.project_id) : `/projects?open=${encodeURIComponent(report.project_name)}`}

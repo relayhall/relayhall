@@ -58,6 +58,7 @@ import { knowledgeNoteIdField, knowledgeNoteIdReader } from './KnowledgeNoteId';
 import { readBoardObject } from './KnowledgeBoardAdapter';
 import { relayKnowledgeNotesRead, knowledgeNotesUrl, type KnowledgeNotesRelayRefusal } from './KnowledgeNotesRelay';
 import { validRef } from './KnowledgeResultValidator';
+import { admitKnowledgeItem, admitKnowledgeItems, readCompartmentPlacement, KNOWLEDGE_COMPARTMENT_PLACEMENT_KEYS, type KnowledgeCompartmentPlacement } from './KnowledgeProjectNarrowing';
 
 /** §6: depth ≤ 2. */
 export const KNOWLEDGE_NEIGHBOURHOOD_MAX_DEPTH = 2;
@@ -192,6 +193,14 @@ async function inner(
     return refuse('source_protocol_error');
   }
 
+  // ── 5b. S0a (card 029705b4): THE PROJECT-COVERAGE ALLOW-LIST, after validation and before sealing ──
+  // A start note outside a matched Project's compartment conceals the read; other nodes are dropped.
+  if (!(await admitKnowledgeItem(relayed.narrowing, page.start.placement))) {
+    await relayed.audit('not_authorized');
+    return refuse('not_authorized');
+  }
+  const admittedNodes = await admitKnowledgeItems(relayed.narrowing, page.nodes, (node) => node.placement);
+
   // ── 6. REPORT AND TASK LINKS: kept only when the CALLER may read them, dropped with no marker ──
   const references: KnowledgeNeighbourhoodReference[] = [];
   for (const reference of page.references) {
@@ -220,7 +229,7 @@ async function inner(
     status: 'neighbourhood',
     sourceId: payload.s,
     start: { ...sealSourceNote(payload, page.start, reader), references },
-    nodes: page.nodes.map((node) => ({ ...sealSourceNote(payload, node, reader), depth: node.depth, linked: node.linked, backlinked: node.backlinked })),
+    nodes: admittedNodes.map((node) => ({ ...sealSourceNote(payload, node, reader), depth: node.depth, linked: node.linked, backlinked: node.backlinked })),
     truncated: page.truncated,
     ...(page.after ? {
       after: sealKnowledgeHandle({
@@ -231,7 +240,11 @@ async function inner(
   };
 }
 
-export interface SourceNote { ref: string; title: string; contentKind: string; category: string; compartment: KnowledgeCompartment }
+export interface SourceNote {
+  ref: string; title: string; contentKind: string; category: string; compartment: KnowledgeCompartment;
+  /** S0a (card 029705b4): the source's `compartment.kind`/`.project`, for the allow-list only; never sealed or emitted. */
+  placement?: KnowledgeCompartmentPlacement;
+}
 interface SourceNode extends SourceNote { depth: number; linked: boolean; backlinked: boolean }
 interface SourcePage {
   start: SourceNote;
@@ -279,11 +292,15 @@ export function validateSourceNote(
     || typeof v.category !== 'string' || !declaredCategories.includes(v.category)
     || (filter.categories !== undefined && !filter.categories.includes(v.category))
     || !compartment || typeof compartment !== 'object' || typeof compartment.id !== 'string' || !OPAQUE_COMPARTMENT_PATTERN.test(compartment.id)
-    || Object.keys(compartment).some((key) => key !== 'id' && key !== 'label')
+    || Object.keys(compartment).some((key) => key !== 'id' && key !== 'label' && !KNOWLEDGE_COMPARTMENT_PLACEMENT_KEYS.includes(key))
     || (compartment.label !== undefined && (typeof compartment.label !== 'string' || compartment.label.length > 128))) return null;
+  // S0a: the two optional placement keys; a malformed one is a protocol error like any malformed field.
+  const placement = readCompartmentPlacement(compartment);
+  if (placement === null) return null;
   return {
     ref: v.ref, title: v.title, contentKind: v.contentKind, category: v.category,
     compartment: { id: compartment.id, ...(compartment.label !== undefined ? { label: compartment.label as string } : {}) },
+    ...(placement ? { placement } : {}),
   };
 }
 

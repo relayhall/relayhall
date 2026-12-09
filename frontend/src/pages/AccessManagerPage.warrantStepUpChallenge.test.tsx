@@ -108,9 +108,9 @@ async function createWithProfile() {
   fireEvent.change(form.getByLabelText('Name'), { target: { value: 'Main phase 10' } });
   await userEvent.click(form.getByLabelText('Holder (connector or service account)'));
   await userEvent.type(screen.getByRole('searchbox', { name: 'Search Holder (connector or service account)' }), 'Main');
-  await userEvent.click(screen.getByRole('option', { name: /Main connector/ }));
+  await userEvent.click(screen.getByRole('treeitem', { name: /Main connector/ }));
   await userEvent.selectOptions(form.getByLabelText('Anchor'), 'phase');
-  fireEvent.change(form.getByLabelText('Anchor id'), { target: { value: PHASE } });
+  fireEvent.change(form.getByLabelText('Phase id'), { target: { value: PHASE } });
   fireEvent.change(form.getByLabelText(/^Expiry/), { target: { value: '2026-11-09T12:00' } });
   await userEvent.click(form.getByLabelText(/^Ceiling profile/));
   await userEvent.type(screen.getByRole('searchbox', { name: /^Search Ceiling profile/ }), 'Reporter');

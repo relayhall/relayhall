@@ -68,6 +68,8 @@ CREDENTIAL_SUITE = 'src/__tests__/accessRequestsCredentialLive.test.ts'
 FOLLOWUPS_SUITE = 'src/__tests__/authorityEditFollowupsLive.test.ts'
 EXECUTOR = 'backend/src/services/AuthorityEditExecutor.ts'
 APPROVAL = 'backend/src/services/ApprovalService.ts'
+# eb54cfca (F7-QUOTA S2) folded the request-quota count of every door into one SQL text here.
+QUOTA = 'backend/src/services/QuotaResolver.ts'
 PRINCIPAL = 'backend/src/services/PrincipalService.ts'
 ROUTE = 'backend/src/routes/authorityEditRoute.ts'
 CREDENTIALS = 'backend/src/routes/credentials.ts'
@@ -533,9 +535,11 @@ STAGE3_CONTROLS = [
     ('hub lifetime: validation refusal does not spend step-up', APPROVAL,
      'stepUp: await stepUpService.consume(client, {',
      'stepUp: await stepUpService.consume(pool, {'),
-    ('N14: a one-act widening is excluded from the quota preview', APPROVAL,
-     "AND NOT (kind = 'authority-edit' AND COALESCE(session_evidence->>'door', '') = 'one-act')`,\n      [record.requesterPrincipalId],",
-     'AND TRUE`,\n      [record.requesterPrincipalId],'),
+    # The one carrier of the one-act exclusion since eb54cfca: REQUEST_QUOTA_COUNT_SQL, which every door
+    # (ApprovalService, ChangeRequestService, QuotaOverrideService) reads through requestQuotaStanding.
+    ('N14: a one-act widening is excluded from the quota preview', QUOTA,
+     "AND NOT (kind = 'authority-edit' AND COALESCE(session_evidence->>'door', '') = 'one-act')`;",
+     'AND TRUE`;'),
 ]
 
 SUITES = {

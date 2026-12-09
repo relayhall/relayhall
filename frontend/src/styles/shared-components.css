@@ -22,7 +22,7 @@
   line-height: var(--leading-tight);
   background: linear-gradient(
   135deg,
-  var(--status-info) 0%,
+  var(--text-accent) 0%,
   var(--accent-hover) 50%,
   var(--accent-hover) 100%
   );
@@ -186,10 +186,11 @@
 }
 
 /* pages/ProjectsPage.css */
-.projects-search .search-input:focus {
+.projects-search .search-input:focus,
+.projects-search .search-input:focus-visible {
   outline: none;
-  border-color: var(--accent-color);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-color: var(--border-accent);
+  box-shadow: var(--focus-ring);
 }
 
 /* pages/ProjectsPage.css */

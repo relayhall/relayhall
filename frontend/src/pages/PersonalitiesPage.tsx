@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { Bot, Search, Star, Plus, X } from 'lucide-react';
 import { PersonalitySummary, PERSONALITY_COLORS, formatPersonalitySource, getPersonalityColor } from '../types/personality';
 import { authenticatedFetch } from '../utils/auth';
 import { Button } from '../components/Button';
+import { PageHeader } from '../components/ui/PageHeader';
 import './PersonalitiesPage.css';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -11,7 +12,6 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 const EMPTY_DRAFT = { slug: '', name: '', description: '', category: 'custom', color: 'blue', content: '' };
 
 export const PersonalitiesPage: React.FC = () => {
-  const navigate = useNavigate();
   const [personalities, setPersonalities] = useState<PersonalitySummary[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -98,13 +98,14 @@ export const PersonalitiesPage: React.FC = () => {
 
   return (
     <div className="personalities-page">
-      <div className="personalities-header">
-        <div className="personalities-title">
-          <Bot size={24} />
-          <h1>Personalities</h1>
-          <span className="personalities-count">{personalities.length} personalities</span>
-        </div>
-        <div className="personalities-actions">
+      <PageHeader
+        icon={<Bot size={24} aria-hidden="true" />}
+        title={<h1>Personalities</h1>}
+        meta={<span className="personalities-count">{personalities.length} personalities</span>}
+        className="personalities-header"
+        titleClassName="personalities-title"
+        actionsClassName="personalities-actions"
+        primaryAction={
           <Button
             variant="primary"
             icon={<Plus size={16} />}
@@ -112,8 +113,8 @@ export const PersonalitiesPage: React.FC = () => {
           >
             New personality
           </Button>
-        </div>
-      </div>
+        }
+      />
 
       {showCreate && (
         <form className="personalities-editor" onSubmit={handleCreate} aria-busy={creating}>
@@ -279,11 +280,12 @@ export const PersonalitiesPage: React.FC = () => {
               </h2>
               <div className="personality-grid">
                 {types.map(at => (
-                  <button
+                  // E1191 S-LINKS: a real link to the Personality's page, so
+                  // middle-click, new tab and copy link work.
+                  <Link
                     key={at.id}
-                    type="button"
+                    to={`/personalities/${at.id}`}
                     className="personality-card"
-                    onClick={() => navigate(`/personalities/${at.id}`)}
                     style={{ '--personality-color': getPersonalityColor(at.color) } as React.CSSProperties}
                   >
                     <div className="personality-card-accent" />
@@ -301,7 +303,7 @@ export const PersonalitiesPage: React.FC = () => {
                         <p className="personality-card-desc">{at.description}</p>
                       )}
                     </div>
-                  </button>
+                  </Link>
                 ))}
               </div>
             </div>

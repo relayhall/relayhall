@@ -1077,6 +1077,7 @@ describe('(L) the lifetime of an approved widening (clause 6j, E94)', () => {
     const task = await taskIn(ROOT, ROOT_PROJECT);
     const filed = await fileEdit(connector, { addScopes: ['phases:read'], relatedTaskId: task });
     expect((await decide(ROOT, filed.json.approval.id, 'approve', { lifetime: KEEP })).status).toBe(200);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${task}`, { status: 'completed' })).status).toBe(200);
     await authorityEditExecutor.sweepReverts();
     expect(sorted(await scopesOf(connector.credentialId))).toEqual(sorted([...BASE_SCOPES, 'phases:read']));
@@ -1094,6 +1095,7 @@ describe('(L) the lifetime of an approved widening (clause 6j, E94)', () => {
     const task = await taskIn(ROOT, ROOT_PROJECT);
     const filed = await fileEdit(connector, { addScopes: ['phases:read'], relatedTaskId: task });
     expect(filed.status).toBe(202);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${task}`, { status: 'completed' })).status).toBe(200);
     expect((await approvalRow(filed.json.approval.id)).status).toBe('pending');
   });
@@ -1109,6 +1111,7 @@ describe('(L) the lifetime of an approved widening (clause 6j, E94)', () => {
     const agent = await mintAgent(connector, warrant, anchor, ['tasks:read', 'phases:read']);
     // A later narrowing removes reports:read (held before the widening): the revert must not bring it back.
     expect((await edit(ROOT, 'credential', connector.credentialId, { scopes: [...BASE_SCOPES, 'phases:read', 'phases:write'] })).status).toBe(200);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${task}`, { status: 'completed' })).status).toBe(200);
     expect(sorted(await scopesOf(connector.credentialId))).toEqual(sorted(BASE_SCOPES));
     const row = (await editApprovals(connector.credentialId))[0];
@@ -1206,6 +1209,7 @@ describe('(L) the lifetime of an approved widening (clause 6j, E94)', () => {
     expect(approved.json.approval.authorityEdit.lifetime).toMatchObject({ choice: 'until-task', label: 'Until this task ends', taskId: task, revertAt: null });
     await authorityEditExecutor.sweepReverts();
     expect(sorted(await scopesOf(connector.credentialId))).toEqual(sorted([...BASE_SCOPES, 'phases:read']));
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [task, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${task}`, { status: 'completed' })).status).toBe(200);
     expect(sorted(await scopesOf(connector.credentialId))).toEqual(sorted(BASE_SCOPES));
     expect((await approvalRow(filed.json.approval.id)).edit_reverted_at).not.toBeNull();
@@ -1236,6 +1240,7 @@ describe('(L) the lifetime of an approved widening (clause 6j, E94)', () => {
     }, { choice: 'until-task', taskId: ending });
     expect([widened.status, widened.json?.edit?.direction]).toEqual([200, 'widening']);
     await ride(rider, connector, warrant);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [ending, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${ending}`, { status: 'completed' })).status).toBe(200);
     const row = (await editApprovals(warrant))[0];
     expect(row.edit_reverted_at).toBeNull();
@@ -1314,6 +1319,7 @@ describe('(L) the lifetime of an approved widening (clause 6j, E94)', () => {
          $3::jsonb, $4::jsonb, $5::jsonb, 'until-task', $6, $7, $8) RETURNING id`,
       [ROOT.principalId, warrant, JSON.stringify(source.edit_before), JSON.stringify(source.edit_requested),
         JSON.stringify(source.edit_approved), ending, source.grantee_principal_id, REASON])).rows[0];
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [ending, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${ending}`, { status: 'completed' })).status).toBe(200);
     const after = await warrantRow(warrant);
     expect([after.max_total, after.ceiling_profile_version_id]).toEqual([5, pinnedB]);
@@ -1357,6 +1363,7 @@ describe('(L) the lifetime of an approved widening (clause 6j, E94)', () => {
     expect((await credentialRow(connector.credentialId)).transport).toBe('mcp');
     expect(await editApprovals(connector.credentialId)).toEqual([]);
     expect((await widen(ROOT, 'credential', connector.credentialId, { transport: 'any' }, { choice: 'until-task', taskId: ending })).status).toBe(200);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [ending, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${ending}`, { status: 'completed' })).status).toBe(200);
     expect((await credentialRow(connector.credentialId)).transport).toBe('mcp');
     expect((await editApprovals(connector.credentialId))[0]?.edit_reverted_at ?? null).not.toBeNull();
@@ -1371,6 +1378,7 @@ describe('(L) the lifetime of an approved widening (clause 6j, E94)', () => {
     expect((await widen(ROOT, 'credential', connector.credentialId, { scopes: ['tasks:read', 'projects:read', 'phases:read'] },
       { choice: 'until-task', taskId: ending })).status).toBe(200);
     expect((await edit(ROOT, 'credential', connector.credentialId, { scopes: ['phases:read'] })).status).toBe(200);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [ending, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${ending}`, { status: 'completed' })).status).toBe(200);
     expect(await scopesOf(connector.credentialId)).toEqual(['phases:read']);
     const row = (await editApprovals(connector.credentialId))[0];
@@ -1397,6 +1405,7 @@ describe('(L) the lifetime of an approved widening (clause 6j, E94)', () => {
     }, { choice: 'until-task', taskId: ending });
     expect([widened.status, widened.json?.edit?.direction, sorted(widened.json?.edit?.changed ?? [])]).toEqual([200, 'widening', ['ceiling', 'maxTotal']]);
     const narrower = widened.json.edit.after.ceilingProfileVersionId;
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [ending, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${ending}`, { status: 'completed' })).status).toBe(200);
     const row = await warrantRow(warrant);
     expect([row.max_total, row.ceiling_profile_version_id]).toEqual([5, narrower]);
@@ -1413,6 +1422,7 @@ describe('(L) the lifetime of an approved widening (clause 6j, E94)', () => {
     const warrant = await warrantFor(connector, anchor, { ceilingScopes: ['tasks:read', 'projects:read'] });
     const widened = await widen(ROOT, 'warrant', warrant, { ceilingScopes: ['tasks:read', 'phases:read'] }, { choice: 'until-task', taskId: ending });
     expect([widened.status, widened.json?.edit?.direction]).toEqual([200, 'widening']);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [ending, ROOT.principalId]);
     expect((await call(ROOT, 'PATCH', `/tasks/${ending}`, { status: 'completed' })).status).toBe(200);
     expect(parseJson((await warrantRow(warrant)).ceiling_scopes)).toEqual(['tasks:read']);
     expect((await editApprovals(warrant))[0]?.edit_reverted_at ?? null).not.toBeNull();
@@ -1764,6 +1774,7 @@ describe('(G) a grant row edited in place (clause 11)', () => {
     expect([forever.status, forever.json?.code]).toEqual([422, 'EXPIRY_REQUIRED']);
     expect((await widen(ROOT, 'grant', id, { expiresAt: inDays(60) })).status).toBe(200);
     expect((await edit(OPERATOR, 'grant', id, { expiresAt: inDays(20) })).status).toBe(403);
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [related, OWNER.principalId]);
     expect((await call(OWNER, 'PATCH', `/tasks/${related}`, { status: 'completed' })).status).toBe(200);
     expect((await pool.query('SELECT COUNT(*)::int AS n FROM grants WHERE id = $1', [id])).rows[0].n).toBe(0);
     const surface = (await pool.query(`SELECT id FROM access_surfaces WHERE key = 'settings.access-grants'`)).rows[0];

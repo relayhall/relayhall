@@ -140,9 +140,11 @@ describe('ConnectAgentCard', () => {
     expect(screen.getByTestId('installer-token').textContent).toBe('rh_dev_ab12cd34ef56.SECRETVALUE0000000000');
     expect(screen.getByText(/shown once and is never stored on the board/)).toBeInTheDocument();
 
-    // And only when the person is finished does the card fold away, because
-    // the rule that was suspended is now true.
+    // And only when the person is finished does the card fold away, after
+    // confirming the E1324 §3.3 one-time token save warning.
     await userEvent.click(screen.getByRole('button', { name: 'Done' }));
+    expect(await screen.findByText('Did you save the token before exiting?')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'I saved it, close' }));
     await waitFor(() => {
       expect(screen.queryByRole('heading', { name: /Connect your agent/ })).not.toBeInTheDocument();
     });

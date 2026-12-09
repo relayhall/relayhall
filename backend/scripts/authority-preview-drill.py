@@ -11,10 +11,18 @@ caps = root / 'src/services/ExplicitTaskActionCaps.ts'
 delegation = root / 'src/services/DelegationService.ts'
 original = {p: p.read_bytes() for p in (service, preview, caps, delegation)}
 receipts = []
+def once(s, before, after):
+    if s.count(before) != 1: raise RuntimeError('Mutation anchor must match exactly once: ' + before[:60])
+    return s.replace(before, after, 1)
 mutations = [
     ('context-source', service, lambda s: re.sub(r"addArm\('bound-task-context', `[^\n]+`\);", "addArm('bound-task-context', 'FALSE');", s), 'Agent context'),
     ('initiator-source', service, lambda s: s.replace("addArm('initiator', initiator)", "addArm('initiator', 'FALSE')"), 'acting creator'),
-    ('verifier-source', service, lambda s: s.replace("addArm('verifier', verifier)", "addArm('verifier', 'FALSE')"), 'acting verifier'),
+    # 00c12c6b (SD-C2) put the Connector selectability conjunct on both exact-Verifier arms: the read arm and the
+    # verify arm (a Task whose verification mode is none). Each control withdraws one whole arm, anchored once.
+    # The verify arm keeps its SQL and gains AND FALSE: a bare FALSE there, or skipping its branch, makes the
+    # preview statement fail with a database error (503), which is not the declared red.
+    ('verifier-source', service, lambda s: once(s, "if (verifier && action === 'read') addArm('verifier', verifierSelGuard ? `(${verifier} AND ${verifierSelGuard})` : verifier);", "if (verifier && action === 'read') addArm('verifier', 'FALSE');"), 'acting verifier'),
+    ('verifier-verify-source', service, lambda s: once(s, "addArm('verifier', verifierSelGuard ? `(${baseVerifier} AND ${verifierSelGuard})` : baseVerifier);", "addArm('verifier', `(${verifierSelGuard ? `(${baseVerifier} AND ${verifierSelGuard})` : baseVerifier} AND FALSE)`);"), 'acting verifier'),
     ('assigned-cap', service, lambda s: s.replace("${caps.join(' AND ')}", "${caps.length ? 'TRUE' : 'FALSE'}"), 'assigned Connector'),
     ('bound-final-cap', service, lambda s: s.replace("sql = `(${sql} AND ${resource.id} = ${bound})`;", "sql = `(${sql})`;"), 'Agent context'),
     ('selected-expiry', preview, lambda s: s.replace("(!selected || selected.live === true)", "(!selected || selected.id !== undefined)"), 'credential selection'),

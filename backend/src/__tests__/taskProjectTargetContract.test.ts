@@ -50,6 +50,9 @@ function harness(): { manager: TaskManagerDB; recorder: Recorder } {
       if (/^SELECT \* FROM tasks WHERE id = \$1/i.test(text)) {
         return { rows: [{ id: TASK_ID, status: 'todo', priority: 'normal', notes: null, project_id: null }] };
       }
+      if (/FROM projects WHERE id = \$1/i.test(text)) {
+        return { rows: [{ owner_principal_id: '00000000-0000-4000-8000-000000000001', default_shepherd_principal_id: null, default_max_run_retries: 3 }] };
+      }
       return { rows: [] };
     }),
     release: jest.fn(),

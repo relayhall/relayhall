@@ -194,6 +194,23 @@ def test_the_session_is_sent_as_a_cookie_by_the_session_verbs_only(board, home):
     assert len(Stub.calls) == before
 
 
+def test_approval_mine_reads_view_mine_with_every_filter(board, home):
+    """My requests (card aa3f2a58, design section 3.2): the session verb reads GET /approvals?view=mine, filters as given."""
+    sign_in(board, home)
+    listed = cli(board, home, 'approval', 'mine')
+    assert listed.returncode == 0, listed.stderr
+    assert (Stub.calls[-1]['method'], Stub.calls[-1]['path']) == ('GET', '/approvals?view=mine')
+    assert Stub.calls[-1]['cookie'] == f'relayhall_session={COOKIE}'
+    listed = cli(board, home, 'approval', 'mine', '--status', 'all', '--kind', 'credential', '--filed-by', 'connectors',
+                 '--needs', 'someone-else', '--limit', '20', '--cursor', 'abc_-1', '--target-type', 'warrant.create', '--json')
+    assert listed.returncode == 0, listed.stderr
+    assert Stub.calls[-1]['path'] == ('/approvals?view=mine&status=all&kind=credential&targetType=warrant.create'
+                                      '&filedBy=connectors&needs=someone-else&limit=20&cursor=abc_-1')
+    assert json.loads(listed.stdout) == {'success': True, 'approvals': []}
+    refused = cli(board, home, 'approval', 'mine', '--status', 'decided')
+    assert refused.returncode == 2
+
+
 def test_an_explicit_credential_wins_and_an_rh_credential_never_decides(board, home):
     sign_in(board, home)
     env = {'RELAYHALL_TOKEN': 'rh_live_drill.secret'}

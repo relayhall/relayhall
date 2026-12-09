@@ -63,7 +63,9 @@ describe('NotificationsCard is "Needs your action"', () => {
     expect(within(card).getByRole('link', { name: 'Fix the flux' })).toHaveAttribute('href', '/notifications?tab=approvals&approval=d1');
     expect(within(rows[0]).getByText('Grant request from conn-a waits for your decision')).toBeInTheDocument();
     expect(within(rows[3]).getByText('Its status is Stuck')).toBeInTheDocument();
-    expect(within(rows[0]).getByText('Waiting 3 h')).toBeInTheDocument();
+    const waitTime = within(rows[0]).getByText('Waiting 3 h');
+    expect(waitTime.tagName).toBe('TIME');
+    expect(waitTime).toHaveAttribute('aria-label', expect.stringContaining('Waiting 3 h, '));
     expect(within(card).getByRole('link', { name: 'See all 8' })).toHaveAttribute('href', '/action-center');
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual(['/api/notifications/actions']);
   });

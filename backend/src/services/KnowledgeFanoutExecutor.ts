@@ -63,19 +63,22 @@ import type { AuthRequest } from '../middleware/auth';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { filterAuthorizedResources, actorFromRequest } from '../middleware/sharedAuthorization';
 import { authorizationRepository } from '../services/AuthorizationRepository';
-import { pool } from '../db/connection';
 import { ROOT_SCOPE } from '../utils/scopeMap';
 import {
   KNOWLEDGE_CONTENT_KINDS,
   type KnowledgeContentKind,
   type ServiceDescriptor,
 } from '../utils/serviceDescriptor';
-import { isKnowledgeCapable, KNOWLEDGE_BOARD_SOURCE_SLUG } from './KnowledgeSourcePolicy';
+import { isKnowledgeCapable } from './KnowledgeSourcePolicy';
+import type { AuthorizationActor } from './AuthorizationService';
+import { loadAdmittedKnowledgeCandidates } from './KnowledgeCandidateAdmission';
 import {
   evaluateKnowledgeArms,
   isBoardSource,
   type KnowledgeSourceArmRow,
 } from './KnowledgeArmEvaluator';
+import { projectCompartmentAdmits } from './KnowledgeProjectNarrowing';
+import { projectCoveredSourcesWithProjects } from './KnowledgeProjectAccess';
 import { signKnowledgeAssertion } from './KnowledgeAssertionSigner';
 import { dialKnowledgeSource } from './KnowledgeDialClient';
 import { dialTrustFor, type EndpointTrustRow } from './KnowledgeEndpointTrust';
@@ -102,7 +105,6 @@ import {
   type KnowledgeFanoutAuditEntry,
 } from './KnowledgeAuditService';
 import {
-  KNOWLEDGE_CANDIDATE_ROWS_MAX,
   KNOWLEDGE_LEDGER_MAX_MS,
   KNOWLEDGE_FANOUT_CONCURRENCY as FANOUT_CONCURRENCY,
   knowledgeSourceBudgetMs,
@@ -366,7 +368,7 @@ export async function executeKnowledgeQuery(
   // asked). Round-5 finding F2 was exactly a PostgreSQL call with no deadline
   // on it, and these three are PostgreSQL calls.
   const rows = await clock.mustSettle(
-    loadCandidateRows(), clock.admissionRemainingMs(), 'candidate load',
+    loadCandidateRows(req, actor), clock.admissionRemainingMs(), 'candidate load',
   );
   const capable: SelectedSource[] = [];
   for (const row of rows) {
@@ -406,13 +408,42 @@ export async function executeKnowledgeQuery(
   // `root` is the A12.1 global sentinel and skips the selector; no ROLE is
   // exempt, administrators included.
   const holdsRoot = (actor.scopes ?? []).includes(ROOT_SCOPE);
+  const projectOnlyCovered = new Set<string>();
   const covered = holdsRoot
     ? visible
     : await clock.mustSettle(
-      authorizationRepository.selectorCoveredIds(actor, 'service', [...visible]),
+      authorizationRepository.selectorCoveredIds(actor, 'service', [...visible]).then((serviceCovered) => {
+        const uncovered = [...visible].filter((id) => !serviceCovered.has(id));
+        if (uncovered.length === 0) return serviceCovered;
+        return authorizationRepository
+          .selectorCoveredIds(actor, 'service', uncovered, 'read', undefined, { projectArm: true })
+          .then((withProject) => {
+            const merged = new Set<string>(serviceCovered);
+            for (const id of withProject) {
+              if (!serviceCovered.has(id)) {
+                merged.add(id);
+                projectOnlyCovered.add(id);
+              }
+            }
+            return merged;
+          });
+      }),
       clock.admissionRemainingMs(),
       'selector coverage',
     );
+
+  // ── S0a (card 029705b4) — the Projects each Project-only source's coverage matched ──
+  //
+  // Read once, here, under the admission phase like the other selection
+  // queries, so the allow-list below is a pure function of the answer. With no
+  // Project-only source the predicate answers an empty map without a query.
+  const projectMatches = await clock.mustSettle(
+    projectCoveredSourcesWithProjects(actor, [...projectOnlyCovered]).then((answer) => new Map(
+      [...answer].map(([sourceId, projects]) => [sourceId, new Set(projects.map((project) => project.id.toLowerCase())) as ReadonlySet<string>]),
+    )),
+    clock.admissionRemainingMs(),
+    'project coverage',
+  );
 
   // ── LIMB (e) — the `sources[]` NARROWING, applied before (d) ──
   //
@@ -646,7 +677,15 @@ export async function executeKnowledgeQuery(
         if (emittedBytes + readingBytes > 900 * 1024) { coverage.markTruncated(id); groupReading = undefined; }
         else { emittedBytes += readingBytes; }
       }
-      const emitted = outcome.results.map((result) => emit(result, id, source.descriptorVersion, source.protocolVersion === 2 ? normalizeKnowledgeFilter(request.kinds, source.searchCategories) : undefined, canSealDocOriginal, noteIdReader, canSealAttachmentOriginal));
+      // S0a (card 029705b4): the Project-coverage ALLOW-LIST, for relayed sources only. A
+      // Project-only caller keeps a result only when the source placed it in a matched
+      // Project's compartment; no category decides, and a result with no placement is
+      // dropped. The board's own source is exempt: every board object was already
+      // authorised per object by the shared predicate (KnowledgeBoardAdapter).
+      const safeResults = projectOnlyCovered.has(id) && !isBoardSource(source.row.slug)
+        ? narrowProjectOnlyResults(outcome.results, projectMatches.get(id) ?? NO_MATCHED_PROJECTS)
+        : outcome.results;
+      const emitted = safeResults.map((result) => emit(result, id, source.descriptorVersion, source.protocolVersion === 2 ? normalizeKnowledgeFilter(request.kinds, source.searchCategories) : undefined, canSealDocOriginal, noteIdReader, canSealAttachmentOriginal));
       const bounded = emitted.filter(result => {
         if (request.protocol_version !== 2) return true;
         const bytes = Buffer.byteLength(JSON.stringify(result));
@@ -663,7 +702,7 @@ export async function executeKnowledgeQuery(
         sourceId: id,
         sourceSlug: source.row.slug,
         outcome: 'answered',
-        resultCount: outcome.results.length,
+        resultCount: safeResults.length,
         ...(outcome.assertionJti ? { assertionJti: outcome.assertionJti } : {}),
         ...(outcome.invalid ? { invalidResults: true } : {}),
         ...(outcome.truncated ? { truncatedResults: true } : {}),
@@ -813,40 +852,27 @@ async function writeSearchAudit(
  * never drop the one source §9 guarantees is always there; the outer ordering
  * then restores §7.4's slug order, so nothing downstream sees a different
  * sequence than before.
+ *
+ * Card bb88d00b: the cap counts ADMITTED candidates
+ * (`KnowledgeCandidateAdmission`), so sources the caller may not see never
+ * use it up.
  */
-async function loadCandidateRows(): Promise<SourceRow[]> {
-  const result = await pool.query(
-    `SELECT c.id, c.slug, c.name, c.status, c.retired_at,
-            c.knowledge_query_endpoint, c.knowledge_get_endpoint,
-            c.knowledge_claims_mode, c.knowledge_subject_mode,
-            c.knowledge_relevant_groups, c.knowledge_allowed_networks,
-            c.knowledge_core_credential_ref, c.current_descriptor_version,
-            c.knowledge_endpoint_trust, c.knowledge_endpoint_certificate_pem,
-            c.knowledge_endpoint_certificate_sha256,
-            c.descriptor
-       FROM (
-         SELECT s.id, s.slug, s.name, s.status, s.retired_at,
-                s.knowledge_query_endpoint, s.knowledge_get_endpoint,
-                s.knowledge_claims_mode, s.knowledge_subject_mode,
-                s.knowledge_relevant_groups, s.knowledge_allowed_networks,
-                s.knowledge_core_credential_ref, s.current_descriptor_version,
-                s.knowledge_endpoint_trust, s.knowledge_endpoint_certificate_pem,
-                s.knowledge_endpoint_certificate_sha256,
-                v.descriptor
-           FROM services s
-           LEFT JOIN service_descriptor_versions v
-             ON v.service_id = s.id AND v.version = s.current_descriptor_version
-          WHERE s.retired_at IS NULL
-            AND s.status <> 'retired'
-            AND (s.knowledge_query_endpoint IS NOT NULL OR s.slug = $1)
-          ORDER BY (s.slug <> $1), s.slug
-          LIMIT $2
-       ) c
-      ORDER BY c.slug`,
-    [KNOWLEDGE_BOARD_SOURCE_SLUG, KNOWLEDGE_CANDIDATE_ROWS_MAX],
-  );
-  return result.rows as SourceRow[];
+async function loadCandidateRows(req: AuthRequest, actor: AuthorizationActor): Promise<SourceRow[]> {
+  // Card bb88d00b: the cap counts sources THIS caller is admitted to (limbs
+  // (a)-(c), asked per keyset batch before anything is counted), not the first
+  // 512 on the board. One promise, raced by the clock as the query was.
+  return loadAdmittedKnowledgeCandidates<SourceRow>(req, actor, CANDIDATE_COLUMNS);
 }
+
+/** The candidate row (`SourceRow`): the Service's own columns, its dial trust and its current descriptor. */
+const CANDIDATE_COLUMNS = `s.id, s.slug, s.name, s.status, s.retired_at,
+            s.knowledge_query_endpoint, s.knowledge_get_endpoint,
+            s.knowledge_claims_mode, s.knowledge_subject_mode,
+            s.knowledge_relevant_groups, s.knowledge_allowed_networks,
+            s.knowledge_core_credential_ref, s.current_descriptor_version,
+            s.knowledge_endpoint_trust, s.knowledge_endpoint_certificate_pem,
+            s.knowledge_endpoint_certificate_sha256,
+            v.descriptor`;
 
 /**
  * §5.2's arm evaluation and the ONE signing it buys, for ONE source, before
@@ -1092,6 +1118,24 @@ async function runLeg(
     truncated: validated.truncated || (source.protocolVersion === 2 && (parsed as {truncated?:unknown}).truncated === true),
     ...(jti ? { assertionJti: jti } : {}),
   };
+}
+
+/**
+ * S0a: the allow-list over one relayed source's validated results for a
+ * Project-only caller. A kept result whose `superseded.by` points outside a
+ * matched Project's compartment keeps only the word.
+ */
+const NO_MATCHED_PROJECTS: ReadonlySet<string> = new Set<string>();
+
+function narrowProjectOnlyResults(
+  results: readonly ValidatedKnowledgeResult[],
+  matchedProjectIds: ReadonlySet<string>,
+): ValidatedKnowledgeResult[] {
+  return results
+    .filter((result) => projectCompartmentAdmits(result.placement, matchedProjectIds))
+    .map((result) => (result.superseded?.by && !projectCompartmentAdmits(result.superseded.by.placement, matchedProjectIds)
+      ? { ...result, superseded: {} }
+      : result));
 }
 
 /** §8.1: every surviving `ref` leaves core sealed, and only sealed. */

@@ -758,6 +758,7 @@ describe('(6) clause 12a: revoked at task-terminal by BOTH writers, never reused
   it('updateTask: completing the related task by PATCH revokes the rows and lapses the pending sibling; reopening restores nothing', async () => {
     const R1 = await ownerTask(OWNER, `P1-B R1 ${tag()}`, PROJECT_ID);
     const pair = await approvedAndPending({ relatedTaskId: R1 });
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [R1, OWNER.principalId]);
     const completed = await call(OWNER, 'PATCH', `/tasks/${R1}`, { status: 'completed' }, { 'Idempotency-Key': key('complete') });
     expect(completed.status).toBe(200);
     await expectReaped(pair, 'TASK_TERMINAL', 'updateTask');
@@ -813,6 +814,7 @@ describe('(6) clause 12a: revoked at task-terminal by BOTH writers, never reused
        VALUES ($1, $2, $3, 'auto-grant', 'grant', $4, FALSE)`,
       [ASSIGNED, CONNECTOR.principalId, OWNER.principalId, grant.id],
     );
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [R4, OWNER.principalId]);
     const completed = await call(OWNER, 'PATCH', `/tasks/${R4}`, { status: 'completed' }, { 'Idempotency-Key': key('complete') });
     expect(completed.status).toBe(200);
     const kept = await pool.query('SELECT approval_id, provenance FROM grants WHERE id = $1', [grant.id]);
@@ -1271,6 +1273,7 @@ describe('P1-B-2 deltas on the grant kind: the repoint, the sweep, the requester
     expect(before.json.approval).toMatchObject({
       status: 'approved', revokedAt: null, createdGrants: [{ id: String(written.id), state: 'live' }],
     });
+    await pool.query("UPDATE tasks SET status = 'review', verifier_principal_id = $2 WHERE id = $1", [RELATED, OWNER.principalId]);
     const completed = await call(OWNER, 'PATCH', `/tasks/${RELATED}`, { status: 'completed' }, { 'Idempotency-Key': key('complete') });
     expect(completed.status).toBe(200);
     const after = await call(CONNECTOR, 'GET', `/delegation/access-requests/${G.id}`);
@@ -1286,17 +1289,15 @@ describe('P1-B-2 deltas on the grant kind: the repoint, the sweep, the requester
     }
   });
 
-  it('nice-to-have 6: the endpoint notice names the kind it asks about', async () => {
-    const spy = jest.spyOn(notificationEndpointService, 'dispatchException').mockResolvedValue(undefined as any);
+  it('E1085: filing a grant request dispatches ZERO outbound approval webhooks', async () => {
+    const spy = jest.spyOn(notificationEndpointService, 'dispatchException').mockResolvedValue(0);
     try {
       const CONNECTOR = await registerConnector(OWNER);
       const RELATED = await ownerTask(OWNER, `P1-B-2 related ${tag()}`, PROJECT_ID);
       const X = await ownerTask(OTHER, `P1-B-2 X ${tag()}`);
       const G = await fileOk(CONNECTOR, { requestedRules: [exactRule('task', [X], ['read'])], relatedTaskId: RELATED });
       const notices = spy.mock.calls.map((args: any[]) => args[0]).filter((notice: any) => notice.objectId === G.id);
-      expect(notices).toHaveLength(1);
-      expect(notices[0].reason).toBe(
-        `grant approval requested by connector-${CONNECTOR.label}; decide on the board: /dashboard/settings/access-manager?approval=${G.id}`);
+      expect(notices).toEqual([]);
     } finally {
       spy.mockRestore();
     }

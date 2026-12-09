@@ -685,6 +685,12 @@ export interface Connection {
   status: string;
   lastSeenAt: string | null;
   purpose: string | null;
+  deviceName?: string | null;
+  shareOsHostname?: boolean;
+  effectiveDevice?: string | null;
+  deviceSource?: 'manual' | 'reported' | null;
+  reportedHostnames?: string[];
+  multipleHostnamesDetected?: boolean;
   service: {
     id: string;
     slug: string;
@@ -693,6 +699,14 @@ export interface Connection {
     status: string;
     runtimeMode: string;
     createdAt: string | null;
+    revision?: string | null;
+    decisionWakeEnabled?: boolean;
+    selectability?: 'personal' | 'on_approval' | 'shared';
+    automationMarked?: boolean;
+    automationMarkStored?: boolean;
+    automationMarkDerived?: boolean;
+    automationMarkedByPrincipalId?: string | null;
+    automationMarkedAt?: string | null;
   };
   credentials: ConnectionCredential[];
   agents: ConnectionAgent[];
@@ -794,6 +808,7 @@ export function slugIsLegal(slug: string): boolean {
 export function connectionRefusalMessage(
   status: number,
   data: { code?: string; message?: string },
+  attemptedName?: string,
 ): string {
   switch (data?.code) {
     case 'RESERVED_SERVICE_SLUG':
@@ -805,8 +820,10 @@ export function connectionRefusalMessage(
     case 'SERVICE_SLUG_TAKEN':
       // `services.slug` is GLOBALLY unique (migration 076), not per-Account, so
       // the clash may be with somebody else's connection entirely. Saying "you
-      // already have one" would be false in exactly that case.
-      return 'That name is already taken on this board. Pick another.';
+      // already have one" would be false in exactly that case. Card 008d6ef1
+      // (Verifier K1): if it IS hers, Pair a computer adds this computer to it;
+      // a connection of its own stays one new name away, and is said as such.
+      return `That name is already taken on this board. If it is your connection and this computer should share it, open My connections > ${attemptedName?.trim() || 'that connection'} > Pair a computer. To give this computer a connection of its own, pick another name.`;
     case 'ROOT_NOT_MINTABLE':
       // The wizard cannot ask for this any more (`connectableScopes` never
       // offers it), so reaching this arm means a hand-made request or a board
@@ -839,4 +856,304 @@ export function connectionRefusalMessage(
   }
   if (status === 401 || status === 403) return 'You are not permitted to create a connection with this session.';
   return data?.message || 'The board refused the request. Nothing was created.';
+}
+
+export type PairingComputerOs = 'windows' | 'macos' | 'linux';
+export type ClientBundlePlatform = 'windows-x64' | 'darwin-arm64' | 'darwin-x64' | 'linux-x64' | 'linux-arm64';
+
+export interface ClientDistributionPlatformStatus {
+  platform: ClientBundlePlatform;
+  version: string;
+  sourceDigest: string;
+  archiveFilename: string;
+  archiveSha256: string;
+  archiveSize: number;
+  manifestSha256: string;
+  pyzFilename: string;
+  pyzSha256: string;
+  signerKind: 'publisher' | 'instance' | 'unsigned';
+  verified: boolean;
+  servable: boolean;
+  verificationNote: string;
+}
+
+export interface ClientDistributionStatus {
+  configured: boolean;
+  reason?: string;
+  message?: string;
+  trustMode?: 'publisher' | 'instance';
+  instanceKeyFingerprint: string | null;
+  platforms: ClientDistributionPlatformStatus[];
+}
+
+export interface PairingReservationStatus {
+  id: string;
+  connectorPrincipalId: string;
+  state: 'pending' | 'awaiting_approval' | 'approved' | 'used' | 'cancelled';
+  scopes: string[];
+  transport: ConnectionTransport;
+  createdAt: string;
+  expiresAt: string;
+  claimedAt: string | null;
+  deviceName: string | null;
+  deviceOs: string | null;
+  clientVersion: string | null;
+  phrase: string | null;
+  approvedAt: string | null;
+  usedAt: string | null;
+  usedByDevice: string | null;
+  cancelledAt: string | null;
+  cancelReason: string | null;
+  statusMessage: string | null;
+}
+
+export const NO_WARNING_DOES_NOT_MEAN_SAFE = 'No warning does not mean safe.';
+export const ONE_TIME_TOKEN_CLOSE_WARNING =
+  'Did you save the token before exiting? It is shown only this once. If you lose it, the only way back is a new token, and you will then need to update it in your client.';
+export const UNPAIRED_CLOSE_REMINDER =
+  'Your computer has not connected yet. The pairing code expires in a few minutes — you can finish setup now or start a fresh pairing from My connections later.';
+
+/**
+ * Card 008d6ef1 slice C (Verifier V-196 K2): the pairing prompt never tells the
+ * agent to approve its own device. The person approves it on the RelayHall page,
+ * after checking the three words the installer prints.
+ */
+export const PAIRING_PERSON_APPROVES =
+  'The installer then prints three words and waits for approval. Show me the three words. I approve this device myself on the RelayHall page; never approve it yourself.';
+
+export const CONNECTOR_READ_BOUNDARY =
+  "Read only the board, through this MCP server, and this connector's own folders (its MCP entry, its local connection skill and its state folder); never the owner's private working set, other sessions' scratchpads or other hosts.";
+
+export function detectDefaultComputerOs(): PairingComputerOs {
+  if (typeof navigator === 'undefined') return 'windows';
+  const ua = (navigator.userAgent || '').toLowerCase();
+  if (ua.includes('jsdom')) return 'windows';
+  if (ua.includes('mac os') || ua.includes('macintosh')) return 'macos';
+  if (ua.includes('linux') && !ua.includes('android')) return 'linux';
+  return 'windows';
+}
+
+export function servablePlatformForOs(
+  os: PairingComputerOs,
+  platforms: ClientDistributionPlatformStatus[],
+): ClientDistributionPlatformStatus | null {
+  const order: Record<PairingComputerOs, ClientBundlePlatform[]> = {
+    windows: ['windows-x64'],
+    macos: ['darwin-arm64', 'darwin-x64'],
+    linux: ['linux-x64', 'linux-arm64'],
+  };
+  for (const key of order[os]) {
+    const match = platforms.find((item) => item.platform === key && item.servable);
+    if (match) return match;
+  }
+  return null;
+}
+
+const VALID_BOARD_HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$/;
+const VALID_IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
+export function validateBoardOrigin(origin: string): string | null {
+  const trimmed = String(origin || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || (parsed.pathname !== '' && parsed.pathname !== '/')
+    || parsed.search !== ''
+    || parsed.hash !== ''
+    || !parsed.hostname
+  ) {
+    return null;
+  }
+  const host = parsed.hostname;
+  const isIpv6 = host.startsWith('[') && host.endsWith(']') && /^[0-9a-fA-F:]+$/.test(host.slice(1, -1));
+  if (!isIpv6 && !VALID_IPV4_RE.test(host) && !VALID_BOARD_HOSTNAME_RE.test(host)) {
+    return null;
+  }
+  return parsed.origin === trimmed ? parsed.origin : null;
+}
+
+export function assertValidBoardOrigin(origin: string): string {
+  const validated = validateBoardOrigin(origin);
+  if (!validated) {
+    throw new Error('Board origin must be a well-formed http(s) origin URL');
+  }
+  return validated;
+}
+
+export function composeBrowserDownloadGuide(input: {
+  origin: string;
+  platform: ClientBundlePlatform;
+  archiveFilename: string;
+  archiveSha256: string;
+}): {
+  title: string;
+  summary: string;
+  steps: string[];
+  noWarningStatement: string;
+} {
+  const origin = assertValidBoardOrigin(input.origin);
+  const downloadUrl = `${origin}/connectors/client/${input.platform}/${input.archiveFilename}`;
+  const isWindows = input.platform.startsWith('windows');
+  const isMac = input.platform.startsWith('darwin');
+  const hashCmd = isWindows
+    ? `Get-FileHash -Algorithm SHA256 "$HOME\\Downloads\\${input.archiveFilename}"`
+    : isMac
+      ? `shasum -a 256 ~/Downloads/${input.archiveFilename}`
+      : `sha256sum ~/Downloads/${input.archiveFilename}`;
+  const clickThrough = isWindows
+    ? 'If Windows SmartScreen shows "Windows protected your PC" after the SHA-256 hash matches, choose "More info" and then "Run anyway".'
+    : isMac
+      ? 'If macOS Gatekeeper warns on first launch after the SHA-256 hash matches, open System Settings -> Privacy & Security and allow the verified RelayHall launcher.'
+      : 'After the SHA-256 hash matches, mark the launcher executable if required (`chmod +x relayhall`).';
+  return {
+    title: 'Browser download & OS warning guide',
+    summary: `If you downloaded ${input.archiveFilename} in a browser (${downloadUrl}), verify its SHA-256 checksum BEFORE extracting or clicking through any OS warning.`,
+    steps: [
+      `1. Check the SHA-256 hash FIRST in a terminal: ${hashCmd}`,
+      `2. Confirm it equals ${input.archiveSha256} (stop and delete the file if it differs).`,
+      `3. ${clickThrough}`,
+    ],
+    noWarningStatement: `${NO_WARNING_DOES_NOT_MEAN_SAFE} A missing OS warning does not replace verifying the SHA-256 checksum and the board's signed manifest.`,
+  };
+}
+
+export function composePairingBootstrapPrompt(input: {
+  origin: string;
+  harness: HarnessKey;
+  harnessLabel: string;
+  platform: ClientBundlePlatform;
+  archiveFilename: string;
+  archiveSha256: string;
+  instanceKeyFingerprint: string;
+  pairingCode: string;
+  connectorName?: string;
+}): string {
+  const origin = assertValidBoardOrigin(input.origin);
+  const downloadUrl = `${origin}/connectors/client/${input.platform}/${input.archiveFilename}`;
+  const nameFlag = input.connectorName ? ` --name "${input.connectorName}"` : '';
+  const installArgs = `connector install --harness ${input.harness} --board ${origin} --pair-stdin --instance-key ${input.instanceKeyFingerprint}${nameFlag}`;
+  const isWindows = input.platform.startsWith('windows');
+  const isMac = input.platform.startsWith('darwin');
+
+  const downloadStep = isWindows
+    ? `Download the RelayHall client from ${downloadUrl}, verify its SHA-256 checksum with Get-FileHash -Algorithm SHA256 equals ${input.archiveSha256}, and extract it with Expand-Archive into a folder.`
+    : `Download the RelayHall client from ${downloadUrl}, verify its SHA-256 checksum with ${isMac ? 'shasum -a 256' : 'sha256sum'} equals ${input.archiveSha256}, and extract the archive into a folder.`;
+
+  const runCmd = isWindows
+    ? `'${input.pairingCode}' | & '<folder>\\relayhall.cmd' ${installArgs}`
+    : `printf '%s\\n' '${input.pairingCode}' | <folder>/relayhall ${installArgs}`;
+
+  const statusCmd = isWindows
+    ? `& '<folder>\\relayhall.cmd' connector status`
+    : `<folder>/relayhall connector status`;
+
+  return [
+    `Set up my RelayHall ${input.harnessLabel} connection to ${origin} and verify it is working:`,
+    CONNECTOR_READ_BOUNDARY,
+    `1. ${downloadStep}`,
+    `2. Before installing, run: ${statusCmd}. If it lists a connector with harness ${input.harness} and board ${origin}, stop here, change nothing, and ask me what to do.`,
+    `3. Run (piping the pairing code via stdin only, never as a command argument): ${runCmd}`,
+    `4. ${PAIRING_PERSON_APPROVES}`,
+    `5. Confirm setup with: relayhall connector check`,
+    `6. Open the "relayhall" MCP server, call relayhall_brief_compile with {"session": true}, and give me a compact readiness matrix with real ids and any remaining gaps.`,
+    `Do not arm or claim unrelated work.`,
+  ].join('\n');
+}
+
+export function composeAgentExchangeBootstrapPrompt(input: {
+  origin: string;
+  harness: HarnessKey;
+  harnessLabel: string;
+  os: PairingComputerOs;
+  pairingCode: string;
+  connectorName?: string;
+}): string {
+  const origin = assertValidBoardOrigin(input.origin);
+  const exchangeUrl = `${origin}/api/connectors/pairing/exchange`;
+  const configTarget = input.harness === 'claude-code'
+    ? '.mcp.json (using headers Authorization: "Bearer ${RELAYHALL_TOKEN}" and setting RELAYHALL_TOKEN in your local credential store/env)'
+    : input.harness === 'codex'
+      ? '~/.codex/config.toml (bearer_token_env_var = "RELAYHALL_TOKEN" and setting RELAYHALL_TOKEN in your local credential store/env)'
+      : input.harness === 'antigravity'
+        ? '~/.gemini/config/mcp_config.json (through local secure storage or MCP header config)'
+        : 'your VS Code MCP settings (through local secure storage)';
+  const nameFlag = input.connectorName ? ` --name "${input.connectorName}"` : '';
+  const cliLine = input.os === 'windows'
+    ? `'${input.pairingCode}' | relayhall connector install --harness ${input.harness} --board ${origin} --pair-stdin${nameFlag}`
+    : `printf '%s\n' '${input.pairingCode}' | relayhall connector install --harness ${input.harness} --board ${origin} --pair-stdin${nameFlag}`;
+
+  return [
+    `Set up my RelayHall ${input.harnessLabel} connection to ${origin} using this one-time onboarding exchange code (never print or log any rh_ token):`,
+    CONNECTOR_READ_BOUNDARY,
+    `1. If the \`relayhall\` CLI is available on this machine, first run \`relayhall connector status\`; if it already lists a connector for harness ${input.harness} and board ${origin}, stop and ask me. Otherwise run (piping the code via stdin only): ${cliLine}`,
+    `2. If \`relayhall\` CLI is not installed yet, exchange the one-time onboarding code '${input.pairingCode}' directly from a local shell script against POST ${exchangeUrl} with {"code":"${input.pairingCode}","deviceName":"<hostname>","deviceOs":"${input.os}"}; if HTTP 202 returns a 3-word phrase and claimSecret, print ONLY the 3-word phrase, wait and poll with claimSecret until approved, and write the returned token straight into ${configTarget} without ever printing the token to stdout or chat.`,
+    `3. ${PAIRING_PERSON_APPROVES}`,
+    `4. Open the "relayhall" MCP server at ${origin}/api/mcp, call relayhall_brief_compile with {"session": true}, and give me a compact readiness matrix with real ids and any remaining gaps.`,
+    `Do not arm or claim unrelated work.`,
+  ].join('\n');
+}
+
+export function composeManualPackFromToken(input: {
+  boardEndpoint: string;
+  secretOnce: string;
+  scopes: string[];
+}): {
+  boardEndpoint: string;
+  bootstrapLine: string;
+  bootstrapPrompt: string;
+  configurationGuidance: string[];
+  mcpConfig: { claudeCode: Record<string, unknown>; codex: string; generic: Record<string, unknown> };
+  cliEnv: string[];
+} {
+  const endpoint = input.boardEndpoint.replace(/\/+$/, '');
+  const mcpEndpoint = `${endpoint}/mcp`;
+  return {
+    boardEndpoint: endpoint,
+    bootstrapLine: `You have a RelayHall board at ${endpoint}. Authenticate with your credential and fetch everything else from it.`,
+    bootstrapPrompt: [
+      `Connect to the RelayHall MCP server "relayhall" at ${mcpEndpoint} with the credential from your secure store; never paste the credential into this chat.`,
+      CONNECTOR_READ_BOUNDARY,
+      'Call relayhall_brief_compile with {"session": true} to get your session brief.',
+      'Find the published Skill relayhall-connector-bootstrap with relayhall_skill_list, load it with relayhall_skill_get (fullContent: true) and run the onboarding it describes, using only what this harness supports.',
+      'Finish with a readiness matrix: measured results with real ids, then the remaining gaps. Do not arm or claim unrelated work.',
+    ].join('\n'),
+    configurationGuidance: [
+      `Register the MCP server as "relayhall" at ${mcpEndpoint} using the block for your client.`,
+      'Keep the credential in your client’s secret store or the RELAYHALL_TOKEN environment variable. Never put it in a prompt, a Skill, a Report or a repository.',
+      'Then paste the bootstrap prompt into a fresh session. It carries no credential, so it is safe to keep and to re-run.',
+    ],
+    mcpConfig: {
+      claudeCode: {
+        mcpServers: {
+          relayhall: {
+            type: 'http',
+            url: mcpEndpoint,
+            headers: { Authorization: `Bearer ${input.secretOnce}` },
+          },
+        },
+      },
+      codex: [
+        '[mcp_servers.relayhall]',
+        `url = "${mcpEndpoint}"`,
+        'bearer_token_env_var = "RELAYHALL_TOKEN"',
+      ].join('\n'),
+      generic: {
+        transport: 'streamable-http',
+        url: mcpEndpoint,
+        headers: { Authorization: `Bearer ${input.secretOnce}` },
+      },
+    },
+    cliEnv: [
+      `export RELAYHALL_API_URL=${endpoint}`,
+      `export RELAYHALL_TOKEN=${input.secretOnce}`,
+    ],
+  };
 }

@@ -121,13 +121,15 @@ describe('the forwarded host (b)', () => {
 describe('every proxied location (c, d)', () => {
   const locations = proxiedLocations(SOURCE);
 
-  it('the census finds the API, streaming document propose, and both WebSocket routes', () => {
+  it('the census finds the API, /.well-known/ discovery, streaming document propose, and both WebSocket routes', () => {
     expect(locations.map((l) => l.match).sort()).toEqual([
       '/api/',
       '= /api/events/ws',
       '= /api/knowledge-writes/documents/propose',
+      '= /api/knowledge-writes/media/propose',
       '= /api/ws',
       '= /ws',
+      '^~ /.well-known/',
     ].sort());
   });
 
@@ -149,7 +151,7 @@ describe('every proxied location (c, d)', () => {
   it('raw count, independent of the location census: one appended X-Forwarded-For per proxy_pass (e)', () => {
     const count = (re: RegExp) => (SOURCE.match(re) ?? []).length;
     const passes = count(/^\s*proxy_pass\s/gm);
-    expect(passes).toBe(5);
+    expect(passes).toBe(7);
     expect(count(/^\s*proxy_set_header\s+X-Forwarded-For\s+\$proxy_add_x_forwarded_for;\s*$/gm)).toBe(passes);
     expect(count(/^\s*proxy_set_header\s+X-Real-IP\s+\$remote_addr;\s*$/gm)).toBe(passes);
     expect(count(/X-Forwarded-For/gi)).toBe(passes);

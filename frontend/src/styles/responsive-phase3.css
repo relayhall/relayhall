@@ -389,3 +389,14 @@
   }
 }
 
+
+@media (max-width: 1279px) {
+  .audit-page,
+  .stats-page {
+    padding-top: calc(14px + 44px + var(--space-3));
+  }
+
+  .projects-page-header {
+    padding-top: calc(14px + 44px + var(--space-3));
+  }
+}

@@ -1,15 +1,19 @@
 import { ContextPreview, ContextPreviewTrigger, ContextPreviewPanel } from '../components/BriefContextPreview';
 import { ShareButton } from '../components/access/ShareButton';
+import { OpenInAccessMapLink } from '../components/accessMap/OpenInAccessMapLink';
 import { useState, useEffect, useRef } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
-import { ArrowLeft, Check, Copy, Download, Folder, Link2, Pencil, Pin, X } from 'lucide-react';
+import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom';
+import { ArrowLeft, Check, Copy, Download, Folder, Link2, Pencil, Pin, RotateCcw, Trash2, X } from 'lucide-react';
+import { Button } from '../components/Button';
 import { authenticatedFetch } from '../utils/auth';
 import { renderMarkdownSafe } from '../utils/renderMarkdown';
+import { MarkdownHtml } from '../components/markdown/MarkdownHtml';
 import './ReportsPage.css';
 import { isIntentionalAbort } from '../utils/fetchAbort';
 import { formatDate, formatDateTimeFull } from '../utils/dateFormat';
 import { projectPath } from '../utils/projectRoutes';
 import { RequestChangeDrawerButton } from '../components/approvals/RequestChangeDrawer';
+import { ReportVisibilityBadge } from '../components/reports/ReportVisibilityBadge';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -39,7 +43,10 @@ interface Report {
    * Report was filed. Null means the Report has none. */
   author_actor_name: string | null;
   handover: ReportHandover | null;
+  visibility?: string;
   pinned: boolean;
+  deleted_at?: string | null;
+  canDelete?: boolean;
   created_at: string;
   updated_at: string;
   via_gateway_service_id?: string | null;
@@ -70,9 +77,30 @@ const fromLines = (value: string): string[] => value
   .map(item => item.trim())
   .filter(Boolean);
 
+interface RestoreReader {
+  principalId: string;
+  kind: string;
+  handle: string;
+  displayName: string | null;
+  role: string | null;
+  retainedAccessWhileDeleted: boolean;
+}
+
+interface RestoreAccessSummary {
+  readers: RestoreReader[];
+  readAccess: {
+    visibility: string;
+    projectId: string | null;
+    totalCount: number;
+    regainedCount: number;
+  };
+}
+
 export function ReportDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const includeDeleted = searchParams.get('include_deleted') === 'true';
   const [report, setReport] = useState<Report | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -91,8 +119,38 @@ export function ReportDetailPage() {
   });
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoreSummary, setRestoreSummary] = useState<RestoreAccessSummary | null>(null);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
 
   const editTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const deleteTriggerWrapRef = useRef<HTMLSpanElement>(null);
+  const deleteDialogRef = useRef<HTMLDivElement>(null);
+  const restoreFocusOnDeleteClose = useRef(false);
+
+  useEffect(() => {
+    setRestoring(false);
+    setRestoreError(null);
+    setRestoreSummary(null);
+    setShowDeleteConfirm(false);
+    setDeleting(false);
+    setDeleteError(null);
+    setDeleteNotice(null);
+    restoreFocusOnDeleteClose.current = false;
+  }, [id]);
+
+  useEffect(() => {
+    if (showDeleteConfirm) {
+      deleteDialogRef.current?.focus();
+    } else if (restoreFocusOnDeleteClose.current) {
+      restoreFocusOnDeleteClose.current = false;
+      deleteTriggerWrapRef.current?.querySelector('button')?.focus();
+    }
+  }, [showDeleteConfirm]);
 
   useEffect(() => {
     const generation=++routeGeneration.current;
@@ -103,7 +161,7 @@ export function ReportDetailPage() {
     setError(null);
     setShowEdit(false);
 
-    authenticatedFetch(`${API_BASE_URL}/reports/${id}`)
+    authenticatedFetch(`${API_BASE_URL}/reports/${id}${includeDeleted ? '?include_deleted=true' : ''}`)
       .then(res => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();
@@ -118,7 +176,7 @@ export function ReportDetailPage() {
       })
       .finally(() => {if(current && generation===routeGeneration.current)setLoading(false);});
     return () => {current=false;++routeGeneration.current;};
-  }, [id]);
+  }, [id, includeDeleted]);
 
   const handleCopyId = async () => {
     if (!report) return;
@@ -147,6 +205,89 @@ export function ReportDetailPage() {
     });
     setSaveError(null);
     setShowEdit(true);
+  };
+
+  const handleRestore = async () => {
+    if (!report || report.id !== id || restoring) return;
+    const generation = routeGeneration.current;
+    setRestoring(true);
+    setRestoreError(null);
+    try {
+      const res = await authenticatedFetch(`${API_BASE_URL}/reports/${encodeURIComponent(report.id)}/restore`, {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.success === false) {
+        throw new Error(data.error || data.message || `HTTP ${res.status}`);
+      }
+      if (generation !== routeGeneration.current) return;
+      setDeleteNotice(null);
+      setDeleteError(null);
+      setReport(data.report || { ...report, deleted_at: null });
+      const readers: RestoreReader[] = Array.isArray(data.readers) ? data.readers : [];
+      setRestoreSummary({
+        readers,
+        readAccess: data.readAccess ?? {
+          visibility: 'default',
+          projectId: report.project_id,
+          totalCount: readers.length,
+          regainedCount: readers.filter((r) => !r.retainedAccessWhileDeleted).length,
+        },
+      });
+    } catch (err: any) {
+      if (generation === routeGeneration.current) {
+        setRestoreError(err?.message || 'The report could not be restored');
+      }
+    } finally {
+      if (generation === routeGeneration.current) {
+        setRestoring(false);
+      }
+    }
+  };
+
+  const openDeleteConfirm = () => {
+    if (!report || report.id !== id || report.deleted_at || report.canDelete !== true) return;
+    setDeleteError(null);
+    setShowDeleteConfirm(true);
+  };
+
+  const closeDeleteConfirm = () => {
+    if (deleting) return;
+    restoreFocusOnDeleteClose.current = true;
+    setShowDeleteConfirm(false);
+    setDeleteError(null);
+  };
+
+  const handleDelete = async () => {
+    if (!report || report.id !== id || deleting) return;
+    const generation = routeGeneration.current;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      const res = await authenticatedFetch(`${API_BASE_URL}/reports/${encodeURIComponent(report.id)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.success === false) {
+        throw new Error(data.error || data.message || `HTTP ${res.status}`);
+      }
+      if (generation !== routeGeneration.current) return;
+      restoreFocusOnDeleteClose.current = false;
+      setShowDeleteConfirm(false);
+      setShowEdit(false);
+      setRestoreSummary(null);
+      setRestoreError(null);
+      setDeleteNotice('Report soft-deleted. It is concealed from non-owners and non-administrators until restored.');
+      setReport((prev) => (prev ? { ...prev, deleted_at: new Date().toISOString(), canDelete: false } : prev));
+    } catch (err: any) {
+      if (generation === routeGeneration.current) {
+        setDeleteError(err?.message || 'The report could not be deleted');
+      }
+    } finally {
+      if (generation === routeGeneration.current) {
+        setDeleting(false);
+      }
+    }
   };
 
   const handleSave = async () => {
@@ -236,6 +377,7 @@ export function ReportDetailPage() {
         <div className="report-detail-actions">
           <ContextPreviewTrigger />
           <ShareButton objectType="report" objectId={report.id} objectTitle={report.title} />
+          <OpenInAccessMapLink nodeId={`report:${report.id}`} />
           <RequestChangeDrawerButton target={{ kind: 'report', reportId: report.id, reportTitle: report.title }} />
           <div className="report-detail-id-container">
             <code className="report-detail-id">{shortId}</code>
@@ -292,8 +434,85 @@ export function ReportDetailPage() {
             <Pencil size={16} />
             Edit
           </button>}
+          {!report.deleted_at && report.canDelete === true && (
+            <span ref={deleteTriggerWrapRef}>
+              <Button
+                variant="danger"
+                size="compact"
+                icon={<Trash2 size={16} aria-hidden="true" />}
+                disabled={deleting}
+                onClick={openDeleteConfirm}
+              >
+                Delete report
+              </Button>
+            </span>
+          )}
         </div>
       </nav>
+
+      {deleteNotice && (
+        <div className="report-delete-notice" role="status">
+          {deleteNotice}
+        </div>
+      )}
+
+      {report.deleted_at && (
+        <div className="report-deleted-banner" role="status">
+          <div className="report-deleted-banner-copy">
+            <strong>Deleted report</strong>
+            <span>Soft-deleted reports are visible only to their owner and administrators. Restoring returns the report to normal visibility for its current readers.</span>
+          </div>
+          <button
+            type="button"
+            className="report-restore-btn"
+            onClick={handleRestore}
+            disabled={restoring}
+          >
+            <RotateCcw size={16} aria-hidden="true" />
+            {restoring ? 'Restoring...' : 'Restore report'}
+          </button>
+        </div>
+      )}
+
+      {restoreError && (
+        <div className="report-restore-error" role="alert">
+          {restoreError}
+        </div>
+      )}
+
+      {restoreSummary && (
+        <section className="report-restore-result" aria-live="polite" aria-label="Read access restored">
+          <div className="report-restore-result-header">
+            <strong>Report restored</strong>
+            <span>
+              {restoreSummary.readAccess.totalCount} principal{restoreSummary.readAccess.totalCount === 1 ? '' : 's'} can read this report ({restoreSummary.readAccess.regainedCount} regained access)
+            </span>
+          </div>
+          {restoreSummary.readers.length === 0 ? (
+            <p className="report-restore-empty">No active principals currently hold read access.</p>
+          ) : (
+            <ul className="report-restore-readers">
+              {restoreSummary.readers.map((reader) => (
+                <li key={reader.principalId} className="report-restore-reader-item">
+                  <span className="report-restore-reader-name">
+                    {reader.displayName ? `${reader.displayName} (@${reader.handle})` : `@${reader.handle}`}
+                  </span>
+                  <span className="report-restore-reader-meta">{reader.kind}</span>
+                  <span
+                    className={`report-restore-reader-badge ${
+                      reader.retainedAccessWhileDeleted
+                        ? 'report-restore-reader-badge--retained'
+                        : 'report-restore-reader-badge--regained'
+                    }`}
+                  >
+                    {reader.retainedAccessWhileDeleted ? 'Retained while deleted' : 'Regains access'}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       {/* Header */}
       <header className="report-detail-header">
@@ -303,6 +522,7 @@ export function ReportDetailPage() {
         </div>
 
         <div className="report-detail-meta">
+          <ReportVisibilityBadge visibility={report.visibility} projectId={report.project_id} />
           {/* The attribution is the VERIFIED identity the server resolved when
               the Report was filed, never the caller-supplied `author` label -
               which is recorded unverified, defaults to the literal 'system',
@@ -401,12 +621,7 @@ export function ReportDetailPage() {
 
       {/* Content */}
       <article className="report-detail-content">
-        <div
-          className="report-markdown"
-          dangerouslySetInnerHTML={{
-            __html: renderMarkdownSafe(report.content),
-          }}
-        />
+        <MarkdownHtml className="report-markdown" html={renderMarkdownSafe(report.content)} />
       </article>
 
       {/* Linked Tasks */}
@@ -552,6 +767,63 @@ export function ReportDetailPage() {
               >
                 {saving ? 'Saving...' : 'Save Changes'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {showDeleteConfirm && !report.deleted_at && (
+        <div
+          className="report-edit-overlay"
+          onClick={(e) => { if (e.target === e.currentTarget && !deleting) closeDeleteConfirm(); }}
+          onKeyDown={(e) => { if (e.key === 'Escape' && !deleting) { e.stopPropagation(); closeDeleteConfirm(); } }}
+        >
+          <div
+            ref={deleteDialogRef}
+            className="report-edit-modal report-delete-modal"
+            role="alertdialog"
+            aria-labelledby="report-delete-title"
+            aria-describedby="report-delete-desc"
+            tabIndex={-1}
+          >
+            <div className="report-edit-header">
+              <h2 id="report-delete-title">Delete report?</h2>
+              <button
+                type="button"
+                className="report-edit-close"
+                aria-label="Close delete confirmation"
+                disabled={deleting}
+                onClick={closeDeleteConfirm}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="report-edit-body">
+              <p id="report-delete-desc" className="report-delete-copy">
+                Soft-delete &ldquo;{report.title}&rdquo;? Soft-deleted reports are hidden from non-owners and non-administrators, and can be restored later from the deleted reports view.
+              </p>
+              {deleteError && (
+                <div className="report-edit-error" role="alert">
+                  {deleteError}
+                </div>
+              )}
+            </div>
+
+            <div className="report-edit-footer">
+              <Button variant="secondary" size="compact" disabled={deleting} onClick={closeDeleteConfirm}>
+                Cancel
+              </Button>
+              <Button
+                variant="danger"
+                size="compact"
+                icon={<Trash2 size={16} aria-hidden="true" />}
+                disabled={deleting}
+                onClick={handleDelete}
+              >
+                {deleting ? 'Deleting...' : 'Confirm delete'}
+              </Button>
             </div>
           </div>
         </div>

@@ -1,10 +1,12 @@
 # Blueprint artifacts and acceptance
 
-These three portable documents implement the ratified example outlines in the companion design (§7). They are importable drafts, not installed or published registry entries. Their parameter prompts and plans are untrusted data rendered as text.
+These portable documents implement the ratified example outlines in the companion design (§7). They are importable drafts, not installed or published registry entries. Their parameter prompts and plans are untrusted data rendered as text.
 
 - `project-design.json` uses an existing Project, separate author/verifier/ratifier references, and two parked ratification arms. The outline declares owning_project optional, but existing-project instantiation still needs an actual visible selection; omitting it yields the same unavailable-target refusal as any unresolvable binding.
 - `governed-deployment.json` includes an explicit go/no-go, required deployment-runbook Skill and optional Hermes execution Service.
 - `incident-investigation.json` has the seven ratified parameters, overlapping triage/contain phases, a required incident-triage Skill, optional postmortem-template/Hermes references, and a single Announce Task shared by both fix-deployment arms.
+- `ci-pipeline-setup.json` defines an ordered CI setup Phase (`survey -> tiers -> sharding -> databases-in-ram -> limits -> rerun-helper -> runners -> measure`) backed by the `ci-design` Skill.
+- `new-project-setup.json` (version 3) provides a 3-phase Project setup workflow (`Define` -> `Set up` -> `Kick off`) with eight interview parameters (`project_name`, `project_description`, `project_goal`, `planned_phases`, `environments`, `repositories`, `working_rules`, `kickoff_decider`), nine Tasks, and the `kickoff-decision` human gate (`Start` -> `start-work`, `Revise` -> `revise-setup`) targeting `new-project`.
 
 Import each using the ordinary Blueprint import operation. Import always creates a draft. Resolve naming collisions with an explicit rename, then submit for review and publish as a different authorized Principal. Required Skills must already have reviewed published versions visible to the caller. No fixture is allowed to silently publish itself in the installation.
 

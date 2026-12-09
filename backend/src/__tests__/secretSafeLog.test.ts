@@ -202,4 +202,13 @@ describe('secret-safe source invariants', () => {
     expect(body).not.toMatch(/\bcaught\s*\.\s*(?!constructor\b)[A-Za-z_$]/);
     expect(body).toContain('Object.getOwnPropertyDescriptor');
   });
+
+  it('routes plugin proxy upstream socket errors through logCaughtFailure without logging err.message', () => {
+    const proxy = source('middleware/pluginProxy.ts');
+    const listenerStart = proxy.indexOf("proxyReq.on('error'");
+    expect(listenerStart).toBeGreaterThan(-1);
+    const listenerBlock = proxy.slice(listenerStart, proxy.indexOf('});', listenerStart) + 3);
+    expect(listenerBlock).toContain('logCaughtFailure');
+    expect(listenerBlock).not.toMatch(/err\.message|console\.(?:error|warn|log)/);
+  });
 });

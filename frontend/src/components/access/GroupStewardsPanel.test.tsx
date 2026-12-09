@@ -61,6 +61,7 @@ vi.mock('../../utils/auth', () => ({
 }));
 
 import { GroupStewardsPanel } from './GroupStewardsPanel';
+import { chooseIdentityValue, identityValues } from '../principals/identityPickerTestUtils';
 
 const principals: Principal[] = [
   { id: ADA, kind: 'human', handle: 'ada', status: 'active', role: 'editor' } as Principal,
@@ -123,11 +124,11 @@ describe('GroupStewardsPanel', () => {
     await openGroup();
     const form = await screen.findByRole('form', { name: 'Appoint a Group role' });
     const account = within(form).getByLabelText('Account');
-    const offered = within(account).getAllByRole('option').map((option) => option.getAttribute('value')).filter(Boolean);
+    const offered = identityValues(account).filter(Boolean);
     // ada and bo already hold a role; the admin, the agent and the parented Connector are not offered.
     expect(offered).toEqual([CY]);
     expect(await auditOf(container)).toBe('');
-    await userEvent.selectOptions(account, CY);
+    chooseIdentityValue(account, CY);
     await userEvent.selectOptions(within(form).getByLabelText('Role'), 'manager');
     await userEvent.click(within(form).getByRole('button', { name: 'Appoint' }));
     await waitFor(() => expect(calls.some((call) => call.method === 'POST')).toBe(true));
@@ -163,7 +164,7 @@ describe('GroupStewardsPanel', () => {
     render(<GroupStewardsPanel isRoot principals={principals} surface={surface} />);
     await openGroup();
     const form = await screen.findByRole('form', { name: 'Appoint a Group role' });
-    await userEvent.selectOptions(within(form).getByLabelText('Account'), CY);
+    chooseIdentityValue(within(form).getByLabelText('Account'), CY);
     await userEvent.selectOptions(within(form).getByLabelText('Role'), 'owner');
     await userEvent.click(within(form).getByRole('button', { name: 'Appoint' }));
     await waitFor(() => expect(surface).toHaveBeenCalledWith('error',
@@ -177,6 +178,11 @@ describe('GroupStewardsPanel', () => {
     expect(screen.getByLabelText('Group')).toHaveFocus();
     await userEvent.selectOptions(screen.getByLabelText('Group'), GROUP);
     await screen.findByRole('table', { name: 'Group roles in Engineering' });
+    // E1196: the shared table frame first: its Expand control, then its scroll region.
+    await userEvent.tab();
+    expect(screen.getByRole('button', { name: 'Expand table' })).toHaveFocus();
+    await userEvent.tab();
+    expect(screen.getByRole('region', { name: 'Group roles in Engineering (table)' })).toHaveFocus();
     await userEvent.tab();
     expect(screen.getByRole('button', { name: 'Remove the owner role of ada' })).toHaveFocus();
   });

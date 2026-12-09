@@ -2,7 +2,7 @@
 // A Resource records factual, untrusted data about where project work lives.
 // It never grants access and is never rendered as instructions.
 
-export type ResourceKind = 'repository' | 'environment' | 'workspace' | 'reference';
+export type ResourceKind = 'repository' | 'environment' | 'workspace' | 'reference' | 'document';
 export type ResourceState = 'active' | 'archived';
 export type AgentVisibility = 'hidden' | 'available';
 export type ExportPolicy = 'installation-only' | 'portable';
@@ -33,11 +33,22 @@ export interface ReferenceDetails {
   category: ReferenceCategory;
 }
 
+export interface DocumentDetails {
+  status?: 'readable' | 'unavailable';
+  handle?: string | null;
+  sourceId?: string | null;
+  name?: string | null;
+  mediaType?: string | null;
+  byteLength?: number | null;
+  message?: string | null;
+}
+
 export type ResourceDetails =
   | RepositoryDetails
   | EnvironmentDetails
   | WorkspaceDetails
-  | ReferenceDetails;
+  | ReferenceDetails
+  | DocumentDetails;
 
 export interface Resource {
   id: string;
@@ -85,6 +96,7 @@ export const RESOURCE_KIND_LABELS: Record<ResourceKind, string> = {
   environment: 'Environment',
   workspace: 'Workspace',
   reference: 'Reference',
+  document: 'Document',
 };
 
 // Plain-language kind descriptions for the add-resource picker and empty state.
@@ -93,6 +105,7 @@ export const RESOURCE_KIND_DESCRIPTIONS: Record<ResourceKind, string> = {
   environment: 'A running deployment of the project (development, staging, production...)',
   workspace: 'A filesystem path on this installation used by the project',
   reference: 'A link to documentation, research or another useful page',
+  document: 'A governed knowledge document attached to this project',
 };
 
 export const AGENT_VISIBILITY_LABELS: Record<AgentVisibility, string> = {

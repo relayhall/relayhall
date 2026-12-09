@@ -57,8 +57,14 @@ interface Queryable {
   query: (text: string, params?: any[]) => Promise<{ rows: any[] }>;
 }
 
-/** The scope every verdict route requires (scopeMap: the tasks ceiling). */
-export const VERIFIER_REQUIRED_SCOPE = 'tasks:write';
+/** Scopes accepted on a Verifier principal (tasks:verify canonical; tasks:write grandfathered/legacy). */
+export const VERIFIER_ACCEPTED_SCOPES = ['tasks:verify', 'tasks:write'] as const;
+/** Canonical scope minted for dedicated Verifier Agents (Task Role Model v1.4). */
+export const VERIFIER_REQUIRED_SCOPE = 'tasks:verify';
+
+export function hasVerifierScope(scopes: string[] | null | undefined): boolean {
+  return VERIFIER_ACCEPTED_SCOPES.some((scope) => scopesSatisfy(scopes, scope));
+}
 
 /**
  * Arms 1-3 for one principal. Never throws for a structural chain problem
@@ -90,13 +96,13 @@ export async function principalVerifierUsability(
   }
   if (!chain.alive) return { usable: false, failedArm: 'chain' };
 
-  // Arm 3: tasks:write survives, one credential at a time.
+  // Arm 3: tasks:verify (or grandfathered tasks:write) survives, one credential at a time.
   const acting = chain.links[0];
   const account = chain.links[chain.links.length - 1];
   const accountScopes = scopesForRole(account.role);
   if (!acting.parentPrincipalId && !acting.legacyIdentity) {
     // An Account: its role-derived scope set.
-    return scopesSatisfy(accountScopes, VERIFIER_REQUIRED_SCOPE)
+    return hasVerifierScope(accountScopes)
       ? { usable: true }
       : { usable: false, failedArm: 'scope' };
   }
@@ -109,9 +115,9 @@ export async function principalVerifierUsability(
   );
   for (const credential of credentials.rows) {
     const effective = delegationService.scopesInForce(chain, credential, account.role).scopes;
-    if (scopesSatisfy(effective, VERIFIER_REQUIRED_SCOPE)) return { usable: true };
+    if (hasVerifierScope(effective)) return { usable: true };
   }
-  if (acting.legacyIdentity && scopesSatisfy(scopesForRole(acting.role), VERIFIER_REQUIRED_SCOPE)) {
+  if (acting.legacyIdentity && hasVerifierScope(scopesForRole(acting.role))) {
     return { usable: true };
   }
   return { usable: false, failedArm: 'scope' };
@@ -189,7 +195,7 @@ export const VERIFIER_ARM_REASONS: Readonly<Record<VerifierFailedArm, string>> =
   none: 'no Verifier is set',
   principal: 'the Verifier principal is not active, or is a Group',
   chain: 'the Verifier principal is disabled or has no live credential on its chain',
-  scope: 'the Verifier principal lacks tasks:write',
+  scope: 'the Verifier principal lacks tasks:verify or tasks:write',
   independence: 'the Verifier is the Assignee',
 });
 

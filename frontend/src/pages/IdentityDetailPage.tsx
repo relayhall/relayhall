@@ -6,6 +6,7 @@ import { Select } from '../components/ui/Select';
 import { PrincipalAvatar } from '../components/PrincipalAvatar';
 import { RoleSelectionExplanation } from '../components/access/RoleExplanation';
 import { RequestChangeDrawerButton } from '../components/approvals/RequestChangeDrawer';
+import { OpenInAccessMapLink, hasAccessMapReadScope, principalMapNodeKind } from '../components/accessMap/OpenInAccessMapLink';
 import {
   isRoleChangeTarget, roleChangeNotice, roleChangeRefusalReason, RoleChangeConfirmation,
   ROLE_CHANGE_STEP_UP_DESCRIPTION, sendRoleChange,
@@ -17,6 +18,7 @@ import type { Principal } from '../types/task';
 import { authenticatedFetch } from '../utils/auth';
 import { assignableBy, mayChangeRoles } from '../utils/administratorSession';
 import { formatDateTime } from '../utils/dateFormat';
+import { readStepUpChallenge } from '../utils/stepUpChallenge';
 // E802 item 3: scopes wear the product's scope chip (.axm-scope), owned here.
 import './AccessManagerPage.css';
 import './IdentityDetailPage.css';
@@ -72,6 +74,15 @@ interface GrantRow {
   verb: string;
   expiresAt: string | null;
   origin?: string;
+}
+
+interface GroupMembershipRow {
+  groupId: string;
+  name: string;
+  description: string;
+  source: string;
+  stewardRole: 'owner' | 'manager' | null;
+  stewardLive: boolean;
 }
 
 interface WarrantRow {
@@ -278,6 +289,160 @@ const RoleAction: React.FC<{
   );
 };
 
+/**
+ * LIMITS (F7-QUOTA S2, design v1.1 sections 4 and 6). The effective limit of each quota with its source
+ * (override, Warrant or the deployment default), the window and, for the request quota, what is used and
+ * what is left: `GET /principals/:id/quotas`, which the board answers only for a principal this session may
+ * read. A login session sets an override with `PUT /principals/:id/quotas/:quota` and clears it with
+ * `DELETE`. The board decides who may: a lower or a clear is the owning Account's or an administrator's;
+ * a raise above the default is an administrator's, with a step-up the dialog collects when the board asks.
+ * An override's reason is another party's text and is shown as text.
+ */
+export interface QuotaLimitRow {
+  quota: string;
+  limit: number | null;
+  source: 'override' | 'warrant' | 'default';
+  expiresAt: string | null;
+  window: string;
+  enforced: boolean;
+  default: number | null;
+  max: number | null;
+  used: number | null;
+  headroom: number | null;
+  override: { limit: number; reason: string; setAt: string; expiresAt: string | null; live: boolean } | null;
+}
+
+const SETTABLE_QUOTAS = ['request_pending', 'request_daily'];
+
+const SOURCE_WORDS: Record<QuotaLimitRow['source'], string> = {
+  override: 'an override',
+  warrant: 'its Warrant',
+  default: 'the deployment default',
+};
+
+async function sendLimit(
+  path: string, method: 'PUT' | 'DELETE', body: Record<string, unknown> | null,
+  askForToken: (challenge: { action: string; targetId: string }) => Promise<string | null>,
+): Promise<{ ok: boolean; message: string }> {
+  const send = (extra: Record<string, unknown>) => authenticatedFetch(`${API_BASE}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    ...(body ? { body: JSON.stringify({ ...body, ...extra }) } : {}),
+  });
+  let response = await send({});
+  let data: Record<string, unknown> | null = await response.json().catch(() => null);
+  const challenge = readStepUpChallenge(response.status, data);
+  if (challenge && body) {
+    const token = await askForToken(challenge);
+    if (!token) return { ok: false, message: 'The raise was not sent: the confirmation was cancelled.' };
+    response = await send({ stepUpToken: token });
+    data = await response.json().catch(() => null);
+  }
+  if (!response.ok) {
+    const said = data && (data.message || data.error);
+    return { ok: false, message: said ? String(said) : `The board answered ${response.status}.` };
+  }
+  return { ok: true, message: method === 'DELETE' ? 'The override is cleared.' : 'The limit is set.' };
+}
+
+export const LimitsSection: React.FC<{ principalId: string; handle: string; session: boolean }> = ({ principalId, handle, session }) => {
+  const [version, setVersion] = useState(0);
+  const encoded = encodeURIComponent(principalId);
+  const limits = useRead<QuotaLimitRow[]>(`${principalId}:${version}`, () => readList<QuotaLimitRow>(`/principals/${encoded}/quotas`, 'quotas'));
+  const [quota, setQuota] = useState(SETTABLE_QUOTAS[0]);
+  const [limit, setLimit] = useState('');
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<{ kind: 'notice' | 'error'; message: string } | null>(null);
+  const { askForToken, retryDialog } = useStepUpRetry('Raising a limit above the deployment default is an administrator act. Confirm it is you to set it.');
+
+  const act = async (path: string, method: 'PUT' | 'DELETE', body: Record<string, unknown> | null) => {
+    setBusy(true);
+    setOutcome(null);
+    try {
+      const answer = await sendLimit(path, method, body, askForToken);
+      setOutcome({ kind: answer.ok ? 'notice' : 'error', message: answer.message });
+      if (answer.ok) { setLimit(''); setReason(''); setVersion((v) => v + 1); }
+    } catch {
+      setOutcome({ kind: 'error', message: 'The RelayHall API could not be reached.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="idd-section" aria-labelledby="idd-limits-heading">
+      <h2 id="idd-limits-heading">Limits</h2>
+      {limits.state !== 'ready' ? <ReadState read={limits} what="the limits" /> : (
+        <ul className="idd-list" aria-label={`Limits of ${handle}`}>
+          {limits.value.map((row) => (
+            <li key={row.quota} className="idd-row">
+              <code className="idd-code">{row.quota}</code>
+              <span>{row.limit === null ? 'no limit' : `${row.limit} per ${row.window}`}</span>
+              <span className="idd-muted">from {SOURCE_WORDS[row.source] ?? row.source}{row.expiresAt ? <>, until {when(row.expiresAt)}</> : null}</span>
+              {row.used !== null && <span className="idd-muted">{row.used} used, {row.headroom ?? 0} left</span>}
+              {!row.enforced && <span className="idd-muted">not counted by the core yet</span>}
+              {row.override && <span className="idd-muted">reason: {row.override.reason}{row.override.live ? '' : ' (expired)'}</span>}
+              {session && row.override && SETTABLE_QUOTAS.includes(row.quota) && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={busy}
+                  ariaLabel={`Clear the ${row.quota} override of ${handle}`}
+                  onClick={() => { void act(`/principals/${encoded}/quotas/${row.quota}`, 'DELETE', null); }}
+                >
+                  Clear
+                </Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {session && (
+        <form
+          className="idd-role-form"
+          aria-label={`Set a limit of ${handle}`}
+          onSubmit={(event) => {
+            event.preventDefault();
+            void act(`/principals/${encoded}/quotas/${quota}`, 'PUT', { limit: Number(limit), reason });
+          }}
+        >
+          <div className="form-group">
+            <label htmlFor="idd-limit-quota">Quota</label>
+            <Select id="idd-limit-quota" value={quota} onChange={(event) => setQuota(event.target.value)}>
+              {SETTABLE_QUOTAS.map((value) => <option key={value} value={value}>{value}</option>)}
+            </Select>
+          </div>
+          <div className="form-group">
+            <label htmlFor="idd-limit-value">New limit <span className="idd-muted">0 stops the act</span></label>
+            <input id="idd-limit-value" className="form-input" type="number" min={0} step={1} required value={limit} onChange={(event) => setLimit(event.target.value)} />
+          </div>
+          <div className="form-group">
+            <label htmlFor="idd-limit-reason">Reason</label>
+            <input id="idd-limit-reason" className="form-input" type="text" required maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} />
+          </div>
+          <div className="idd-actions">
+            <Button type="submit" variant="primary" disabled={busy || limit === '' || reason.trim() === ''}>
+              {busy ? 'Setting…' : 'Set limit'}
+            </Button>
+          </div>
+        </form>
+      )}
+      {outcome && (
+        <p className={outcome.kind === 'error' ? 'idd-error' : 'idd-notice'} role={outcome.kind === 'error' ? 'alert' : 'status'}>
+          {outcome.message}
+        </p>
+      )}
+      <p className="idd-muted">
+        A lower limit or a clear is the owning Account&rsquo;s or an administrator&rsquo;s act; a raise above the
+        deployment default is an administrator&rsquo;s, confirmed with a step-up. An agent asks for more with a
+        principal.quota request. Every change is audited with the before and after limits.
+      </p>
+      {retryDialog}
+    </section>
+  );
+};
+
 export const IdentityDetailPage: React.FC<{
   principal: Principal;
   directory: Principal[];
@@ -306,6 +471,7 @@ export const IdentityDetailPage: React.FC<{
 
   const credentials = useRead<CredentialRow[]>(id, () => readList<CredentialRow>(`/principals/${encoded}/credentials`, 'credentials'));
   const grants = useRead<GrantRow[]>(id, () => readList<GrantRow>(`/principals/${encoded}/grants`, 'grants'));
+  const groups = useRead<GroupMembershipRow[]>(id, () => readList<GroupMembershipRow>(`/principals/${encoded}/groups`, 'groups'));
   const warrants = useRead<WarrantRow[]>(id, async () => {
     const all = await readList<WarrantRow>('/warrants', 'warrants');
     return all.state === 'ready' ? { state: 'ready', value: all.value.filter((w) => w.holderPrincipalId === id) } : all;
@@ -337,6 +503,7 @@ export const IdentityDetailPage: React.FC<{
       <header className="idd-header">
         <PrincipalAvatar principal={principal} size="md" showLabel={false} />
         <h1 ref={heading} tabIndex={-1}>{principal.handle}</h1>
+        <OpenInAccessMapLink nodeId={`${principalMapNodeKind(principal.kind)}:${principal.id}`} allowed={hasAccessMapReadScope(scopes)} />
         <RequestChangeDrawerButton
           target={{
             kind: 'identity',
@@ -411,6 +578,28 @@ export const IdentityDetailPage: React.FC<{
           : <ul className="idd-children">{children.map((child) => <ChildIdentity key={child.id} child={child} />)}</ul>}
       </section>
 
+      <section className="idd-section" aria-labelledby="idd-groups-heading">
+        <h2 id="idd-groups-heading">Groups</h2>
+        {groups.state !== 'ready' ? <ReadState read={groups} what="the groups" /> : groups.value.length === 0 ? (
+          <p className="idd-muted">This identity is not a member of any Group this session can read.</p>
+        ) : (
+          <ul className="idd-list" aria-label={`Groups for ${principal.handle}`}>
+            {groups.value.map((group) => (
+              <li key={group.groupId} className="idd-row">
+                <Link to={`/admin/groups?group=${encodeURIComponent(group.groupId)}`}>{group.name}</Link>
+                <span className="idd-muted">member ({group.source})</span>
+                {group.stewardRole && (
+                  <span className="idd-muted">
+                    role: {group.stewardRole}{group.stewardLive ? '' : ' (inert)'}
+                  </span>
+                )}
+                <OpenInAccessMapLink nodeId={`group:${group.groupId}`} allowed={hasAccessMapReadScope(scopes)} ariaLabel={`Open in Access map: ${group.name}`} />
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
       <section className="idd-section" aria-labelledby="idd-credentials-heading">
         <h2 id="idd-credentials-heading">Credentials</h2>
         <CredentialList
@@ -444,6 +633,10 @@ export const IdentityDetailPage: React.FC<{
           on the granted-access inventory of Access review.
         </p>
       </section>
+
+      {principal.kind !== 'human' && (
+        <LimitsSection principalId={principal.id} handle={principal.handle} session={me?.kind === 'human'} />
+      )}
 
       <section className="idd-section" aria-labelledby="idd-warrants-heading">
         <h2 id="idd-warrants-heading">Warrants</h2>

@@ -40,13 +40,18 @@ MODULES = ["relayhall_connector.py", "relayhall_connector_mcp.py", "relayhall_co
            # Telemetry design v3 section 2: the Antigravity sessions collector.
            "relayhall_connector_antigravity.py",
            # Telemetry design S-B: the loopback relay and the Claude Code telemetry switch.
-           "relayhall_connector_relay.py"]
+           "relayhall_connector_relay.py",
+           "relayhall_connector_identity.py", "relayhall_connector_layout.py",
+           "relayhall_connector_local_quotas.py",
+           "relayhall_connector_setup.py", "relayhall_connector_signing.py", "relayhall_connector_update.py"]
 TOKEN_NAMES = {"token", "_token", "secret", "plaintext", "line", "credential", "_credential",
                # Slice S5: a run's Agent credential, the connector's token where the ring scrubs with it, and the
                # bearer a ring Board holds.
                "agent_secret", "connector_secret", "_bearer", "bearer",
                # Telemetry design S-B: the relay's path secret and the endpoint that carries it.
-               "path_secret", "endpoint"}
+               "path_secret", "endpoint",
+               # LC-L4: one-time pairing code and claim handle must never touch logs, stdout, stderr, or argv.
+               "pairing_code", "claim_secret"}
 # Printers, the check report's `record`, and the exception classes whose text
 # `run()` prints.
 SINK_NAMES = {"print", "say", "_note", "record", "ConnectorError", "CustodyError", "UnsupportedPlatform",
@@ -55,7 +60,8 @@ SINK_NAMES = {"print", "say", "_note", "record", "ConnectorError", "CustodyError
               # Slice S5: the ring's refusals, its event record and its local state writer.
               "RingError", "WebSocketError", "_record", "write_state", "_outcome", "_finish_decision",
               # Telemetry design S-B: the relay's and the telemetry switch's refusals, and the relay's state writer.
-              "RelayError", "TelemetryRefusal", "TelemetryUnsupported", "_write_state"}
+              "RelayError", "TelemetryRefusal", "TelemetryUnsupported", "_write_state",
+              "SigningError", "UpdateVerificationError", "DowngradePinConfirmationRequired"}
 SINK_ATTRS = {"write", "writelines", "debug", "info", "warning", "error", "exception", "critical", "log",
               "system", "popen", "run", "Popen", "call", "check_call", "check_output", "spawnv", "spawnve",
               "execv", "execve"}

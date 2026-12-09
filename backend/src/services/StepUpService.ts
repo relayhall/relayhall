@@ -17,6 +17,7 @@ import { logCaughtFailure } from '../utils/secretSafeLog';
 import type { StepUpMethod } from './stepUpMethods';
 import { currentCliHandoff } from '../utils/cliHandoffContext';
 import { STEP_UP_GRACE_SECONDS } from '../utils/stepUpGrace';
+import { currentGatewayOboContext } from '../utils/gatewayOboContext';
 
 const STEP_UP_TTL_MS = 5 * 60 * 1000;
 
@@ -33,6 +34,13 @@ export interface StepUpEvidence {
   provenance?: 'grace' | 'batch';
   sourceTokenId?: string | null;
   authenticatedAt?: string;
+  /**
+   * E1425 (design v0.2 Change 2, D3; migration 233): a batch token's manifest
+   * hash, read from its own row, so each decision's audit row names the batch
+   * it came from. Present on batch evidence only (null for a batch row minted
+   * before migration 233).
+   */
+  manifestHash?: string | null;
 }
 
 /** The binding facts of a derived token the consumer re-checks on its own row (never recorded as evidence). */
@@ -257,24 +265,26 @@ export class StepUpService {
    * W95 section 4.4 item 2: one batch token per manifest item, each bound to
    * (`approval.decide`, approvalId) with the item's shown digest, the session
    * and the sign-in instant; 5-minute TTL on the database clock. One statement,
-   * so the batch is minted whole or not at all.
+   * so the batch is minted whole or not at all. E1425 (D3, migration 233):
+   * every token of the sign-in also carries the manifest hash it was bound to.
    */
   async mintBatch(input: {
     principalId: string; sessionId: string; method: 'password' | 'oidc'; authenticatedAt: 'now' | string;
-    deviceKey: string;
+    deviceKey: string; manifestHash: string;
     items: ReadonlyArray<{ approvalId: string; shownDigest: string }>;
   }): Promise<Array<{ approvalId: string; token: string; tokenId: string; expiresAt: string }>> {
     const tokens = input.items.map(() => `rhsu_${crypto.randomBytes(32).toString('base64url')}`);
     const result = await pool.query(
       `INSERT INTO step_up_tokens
          (token_hash, principal_id, action, target_id, method, expires_at,
-          provenance, authenticated_at, session_id, shown_digest, device_key)
+          provenance, authenticated_at, session_id, shown_digest, device_key, manifest_hash)
        SELECT h.token_hash, $1::uuid, 'approval.decide', h.target_id, $3, now() + interval '5 minutes',
-              'batch', CASE WHEN $4::text = 'now' THEN now() ELSE $4::timestamptz END, $2::uuid, h.shown_digest, $8
+              'batch', CASE WHEN $4::text = 'now' THEN now() ELSE $4::timestamptz END, $2::uuid, h.shown_digest, $8, $9
          FROM unnest($5::text[], $6::text[], $7::text[]) AS h(token_hash, target_id, shown_digest)
        RETURNING id::text AS id, target_id, expires_at`,
       [input.principalId, input.sessionId, input.method, input.authenticatedAt,
-        tokens.map(hashToken), input.items.map((i) => i.approvalId), input.items.map((i) => i.shownDigest), input.deviceKey],
+        tokens.map(hashToken), input.items.map((i) => i.approvalId), input.items.map((i) => i.shownDigest), input.deviceKey,
+        input.manifestHash],
     );
     const byTarget = new Map(result.rows.map((r) => [String(r.target_id), r]));
     return input.items.map((item, index) => {
@@ -292,8 +302,11 @@ export class StepUpService {
    */
   async consume(
     queryable: { query: (text: string, params?: unknown[]) => Promise<{ rows: any[] }> },
-    input: { token: string; principalId: string; action: string; targetId: string },
+    input: { token: string; principalId: string; action: string; targetId: string; authMethod?: string },
   ): Promise<StepUpEvidence> {
+    if (currentGatewayOboContext() !== null || input.authMethod === 'gateway_obo') {
+      throw new StepUpError(403, 'GATEWAY_STEPUP_FORBIDDEN', 'Gateway OBO actors may never consume step-up tokens');
+    }
     // CLI step-up §4.4 item 5 (CS-2): the hand-off binding. Inside a CLI act
     // session only that hand-off's own step-up is spendable; everywhere else
     // only a step-up bound to no hand-off is. `IS NOT DISTINCT FROM`, never
@@ -310,7 +323,7 @@ export class StepUpService {
           AND expires_at > NOW()
           AND handoff_id IS NOT DISTINCT FROM $5::uuid
         RETURNING id, method, provenance, shown_digest, source_token_id, session_id, device_key,
-                  authenticated_at::text AS authenticated_at`,
+                  authenticated_at::text AS authenticated_at, manifest_hash`,
       [hashToken(input.token), input.principalId, input.action, input.targetId, handoffId],
     );
     if (result.rows.length === 0) {
@@ -324,6 +337,8 @@ export class StepUpService {
     if (row.provenance === 'grace' || row.provenance === 'batch') {
       evidence.provenance = row.provenance;
       if (row.provenance === 'grace') evidence.sourceTokenId = row.source_token_id ? String(row.source_token_id) : null;
+      // E1425 (D3): the batch this token was minted for, from its own row.
+      if (row.provenance === 'batch') evidence.manifestHash = row.manifest_hash ? String(row.manifest_hash) : null;
       evidence.authenticatedAt = new Date(row.authenticated_at).toISOString();
       DERIVED_BINDINGS.set(evidence, {
         provenance: row.provenance,

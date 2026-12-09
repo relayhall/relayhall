@@ -15,6 +15,8 @@ import type { Task } from '../types/task';
 import { TaskDetailPage, reportPathGuidance, validateStoredReportDraft, validatePendingReport, validatePreservedReportDrafts, validateReportRestore } from './TaskDetailPage';
 import { ToastProvider } from '../contexts/ToastContext';
 import { TasksPage } from './TasksPage';
+import { chooseIdentityValue } from '../components/principals/identityPickerTestUtils';
+import { chooseConnectorValue } from '../components/tasks/connectorTreeTestUtils';
 
 // Card 696f3bb8: loaded-runner budgets for EVERY test in this file, not one.
 // The CI runner shares its machine with the full tier and with lane jobs, and
@@ -77,7 +79,7 @@ function LocationProbe() {
   return <output data-testid="location">{location.pathname}{location.search}</output>;
 }
 
-function renderRoute(initialEntry: string) {
+function renderRoute(initialEntry: string | { pathname: string; state?: unknown }) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
@@ -134,6 +136,8 @@ const task: Task & { references: Array<{ kind: string; provenance: string; value
   links: [],
   autoStart: false,
   lifecycleAccess: { arm: { allowed: true, reason: null }, park: { allowed: true, reason: null }, claim: { allowed: false, reason: 'TASK_NOT_ARMED' } },
+  // Card b3d8b1d5: the server's role-edit hint for this viewer.
+  roleEditAccess: { shepherd: { allowed: true, reason: null }, verifier: { allowed: true, reason: null } },
   blockedBy: [],
   dependsOn: ['11111111-1111-4111-8111-111111111111'],
   blockingTasks: [{ id: '11111111-1111-4111-8111-111111111111', title: 'Dependency Task' }],
@@ -349,7 +353,9 @@ describe('TaskDetailPage routing', () => {
     expect(screen.getByRole('combobox', { name: 'Status' })).toHaveTextContent('In progress');
     expect(screen.getByRole('combobox', { name: 'Status' }).querySelectorAll('option')).toHaveLength(7);
     expect(screen.getByRole('combobox', { name: 'Priority' })).toBeInTheDocument();
-    expect(await screen.findByText('Active')).toBeInTheDocument();
+    // E1418: the chip says the work state; a To Do card with an Assignee is "Claimed" (never "Active").
+    expect(await screen.findByRole('button', { name: /^Claimed/ })).toBeInTheDocument();
+    expect(screen.queryByText('Active')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Arm' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Copy link' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'View context' }).closest('.task-detail-page-header-controls')).not.toBeNull();
@@ -376,7 +382,7 @@ describe('TaskDetailPage routing', () => {
     });
 
     renderRoute(`/tasks/${taskId}`);
-    expect(await screen.findByText('Task activity: Unknown')).toBeInTheDocument();
+    expect(screen.queryByText('Task activity: Unknown')).toBeNull();
     const native = await screen.findByRole('link', { name: 'View reported native session' });
     expect(native).toHaveAttribute('href', '/sessions?sessionRef=rhp-test&connectorId=connector-1&sourceProduct=claude-code');
     expect(screen.queryByText('No agent session')).not.toBeInTheDocument();
@@ -388,13 +394,13 @@ describe('TaskDetailPage routing', () => {
 
     const details = screen.getByRole('complementary', { name: 'Details' });
     const headings = Array.from(details.querySelectorAll('h2, h3')).map(node => node.textContent);
-    expect(headings).toEqual(['Details', 'Placement', 'People', 'Execution', 'Relations', 'Dates & counters', 'Advanced']);
+    expect(headings).toEqual(['Details', 'Placement', 'People', 'Assignee', 'Shepherd', 'Verifier', 'Relations', 'Dates & counters', 'Advanced']);
     expect(details).toHaveTextContent('ProjectRelayHall');
     // §8: principals render display names with a truthful short-id fallback —
     // these fixture ids are unresolvable, so their first 8 chars render.
-    expect(details).toHaveTextContent('Assigneeassignee');
-    expect(details).toHaveTextContent('Shepherdshepherd');
-    expect(details).toHaveTextContent('Connectorconnector-1');
+    expect(details).toHaveTextContent('Whoassignee');
+    expect(details).toHaveTextContent('shepherd');
+    await waitFor(() => expect(details).toHaveTextContent('ConnectorSafe Connector'));
     expect(details).toHaveTextContent('PersonalityBackend Architect');
     expect(details.textContent).not.toContain('[object Object]');
     expect(details).toHaveTextContent('plugin:observatory:trace');
@@ -449,22 +455,22 @@ describe('TaskDetailPage routing', () => {
     const user = userEvent.setup();
     renderRoute(`/tasks/${taskId}`);
     await screen.findByRole('heading', { level: 1, name: task.title });
-    await user.click(screen.getByRole('button', { name: 'Edit Execution' }));
-    expect(await screen.findByRole('combobox', { name: 'Service' })).toHaveValue('connector-1');
+    await user.click(screen.getByRole('button', { name: 'Edit Assignee execution' }));
+    expect(await screen.findByLabelText('Connector')).toHaveAttribute('data-value', 'connector-1');
     expect(await screen.findByRole('combobox', { name: 'Mode' })).toHaveValue('safe');
     expect(screen.getByText('Descriptor v2 — options are declared by the Connector; the board validates and never interprets them.')).toBeInTheDocument();
-    expect(screen.getByText('Save Execution')).toBeInTheDocument();
+    expect(screen.getByText('Save Assignee execution')).toBeInTheDocument();
   });
 
   test('guards real BrowserRouter Back while the production Execution editor is open', async () => {
     const user = userEvent.setup();
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
     renderBrowserRoute();
-    await user.click(await screen.findByRole('button', { name: 'Edit Execution' }));
+    await user.click(await screen.findByRole('button', { name: 'Edit Assignee execution' }));
     window.history.back();
     await waitFor(() => expect(confirm).toHaveBeenCalledWith('Discard unsaved changes?'));
     await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(`/tasks/${taskId}`));
-    expect(screen.getByRole('combobox', { name: 'Service' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Connector')).toBeInTheDocument();
   });
 
   test('guards anchor navigation and beforeunload while a section editor is open', async () => {
@@ -645,16 +651,15 @@ describe('TaskDetailPage routing', () => {
     expect(screen.getByRole('region', { name: 'Work' })).toHaveAttribute('tabindex', '0');
   });
 
-  test('keeps liveness, Copy link, and overflow operations rendered at the mobile layout', async () => {
-    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
-    window.dispatchEvent(new Event('resize'));
+  // E1418 (card 08e36f18): folding no longer follows window.innerWidth; it follows the row's measured widths,
+  // which jsdom does not lay out. The fold itself (utilities into the menu) is proven with mocked widths in
+  // TaskDetailPage.headerV2.test.tsx and in the real-browser census; this keeps the menu's standing operations.
+  test('keeps the work state and the overflow operations reachable in the header', async () => {
     const user = userEvent.setup();
     renderRoute(`/tasks/${taskId}`);
-    expect(await screen.findByText('Active')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Copy link' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'View context' }).closest('.task-detail-page-header-controls')).not.toBeNull();
+    expect(await screen.findByRole('button', { name: /^Claimed/ })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'More Task actions' }));
-    expect(screen.getByRole('menuitem', { name: 'Archive' })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: 'Archive' }).closest('.task-detail-page-header-controls')).not.toBeNull();
     expect(screen.getByRole('menuitem', { name: 'Delete' })).toBeInTheDocument();
   });
 
@@ -703,7 +708,7 @@ describe('TaskDetailPage routing', () => {
     const originalFetch = vi.mocked(authenticatedFetch).getMockImplementation()!;
     renderRoute(`/tasks/${taskId}`);
     await screen.findByRole('heading', { level: 1, name: task.title });
-    await screen.findByText('Task activity: Active');
+    await screen.findByRole('button', { name: /^Claimed/ });
     if (status === 403) {
       await userEvent.setup().click(screen.getByRole('button', { name: 'Edit Description' }));
       expect(screen.getByRole('textbox', { name: 'Description' })).toBeInTheDocument();
@@ -719,7 +724,7 @@ describe('TaskDetailPage routing', () => {
     subscription![1]({ task });
     expect(await screen.findByRole('heading', { level: 1, name: heading })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: task.title })).not.toBeInTheDocument();
-    expect(screen.queryByText('Task activity: Active')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Claimed/ })).not.toBeInTheDocument();
     expect(screen.queryByText('Description')).not.toBeInTheDocument();
     await waitFor(() => expect(document.title).not.toContain(task.title));
     const unload = new Event('beforeunload', { cancelable: true });
@@ -750,7 +755,7 @@ describe('TaskDetailPage routing', () => {
     readStatus = 200;
     subscription[1]({ task });
     await screen.findByRole('heading', { level: 1, name: task.title });
-    await screen.findByText('Task activity: Active');
+    await screen.findByRole('button', { name: /^Claimed/ });
     expect(document.title).toContain(task.title);
   });
 
@@ -898,11 +903,24 @@ describe('A6 details consistency (design 986be411 §8)', () => {
     renderRoute('/tasks/' + taskId);
     await screen.findByRole('heading', { level: 1, name: task.title });
     await user.click(screen.getByRole('button', { name: 'Edit Shepherd' }));
-    await user.selectOptions(await screen.findByLabelText('Shepherd'), '11111111-1111-4111-8111-111111111111');
+    chooseIdentityValue(await screen.findByLabelText('Shepherd'), '11111111-1111-4111-8111-111111111111');
     await user.click(screen.getByRole('button', { name: 'Save Shepherd' }));
     await waitFor(() => expect(writes.some(write => write.url.endsWith('/tasks/' + taskId + '/roles'))).toBe(true));
     const roles = writes.find(write => write.url.endsWith('/roles'))!;
     expect(roles.body).toEqual({ shepherdPrincipalId: '11111111-1111-4111-8111-111111111111' });
+  });
+
+  test('clearing the Shepherd sends an explicit null over the roles surface', async () => {
+    const writes = withPrincipals();
+    taskResponse = { ...task, shepherdPrincipalId: '11111111-1111-4111-8111-111111111111', shepherdSource: 'inherited-project' } as typeof task;
+    const user = userEvent.setup();
+    renderRoute('/tasks/' + taskId);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    await user.click(screen.getByRole('button', { name: 'Edit Shepherd' }));
+    chooseIdentityValue(await screen.findByLabelText('Shepherd'), '');
+    await user.click(screen.getByRole('button', { name: 'Save Shepherd' }));
+    await waitFor(() => expect(writes.some(write => write.url.endsWith('/roles'))).toBe(true));
+    expect(writes.find(write => write.url.endsWith('/roles'))!.body).toEqual({ shepherdPrincipalId: null });
   });
 
   test('clearing the Verifier sends an explicit null over the roles surface', async () => {
@@ -911,10 +929,48 @@ describe('A6 details consistency (design 986be411 §8)', () => {
     renderRoute('/tasks/' + taskId);
     await screen.findByRole('heading', { level: 1, name: task.title });
     await user.click(screen.getByRole('button', { name: 'Edit Verifier' }));
-    await user.selectOptions(await screen.findByLabelText('Verifier'), '');
+    chooseIdentityValue(await screen.findByLabelText('Verifier'), '');
     await user.click(screen.getByRole('button', { name: 'Save Verifier' }));
     await waitFor(() => expect(writes.some(write => write.url.endsWith('/roles'))).toBe(true));
     expect(writes.find(write => write.url.endsWith('/roles'))!.body).toEqual({ verifierPrincipalId: null });
+  });
+
+  // Card 3402be18 (E1255): a person's Verifier change answers what followed in the Verifier role profile.
+  const answerRolesWith = (warnings: unknown[]) => {
+    const inner = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const response = await inner(input as any, init as any);
+      if (String(input).endsWith('/roles')) return new Response(JSON.stringify({ success: true, task: { ...task }, warnings }), { status: 200 });
+      return response;
+    });
+  };
+
+  test('card 3402be18: the Verifier change shows what followed in the Verifier role profile', async () => {
+    const writes = withPrincipals();
+    const message = 'The Verifier role profile followed the Verifier change: the new Verifier is not a Connector, so the profile\'s Connector, unit, options and parameters were cleared. Model and effort were kept unchanged.';
+    answerRolesWith([{ code: 'VERIFIER_PROFILE_FOLLOWED', scope: 'task', action: 'cleared', serviceId: null, message }]);
+    const user = userEvent.setup();
+    renderRoute('/tasks/' + taskId);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    await user.click(screen.getByRole('button', { name: 'Edit Verifier' }));
+    chooseIdentityValue(await screen.findByLabelText('Verifier'), '11111111-1111-4111-8111-111111111111');
+    await user.click(screen.getByRole('button', { name: 'Save Verifier' }));
+    await waitFor(() => expect(writes.some(write => write.url.endsWith('/roles'))).toBe(true));
+    expect(await screen.findByText(message)).toHaveAttribute('role', 'status');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  test('card 3402be18: a Verifier change with nothing to follow shows no profile notice', async () => {
+    const writes = withPrincipals();
+    answerRolesWith([{ code: 'VERIFIER_NOT_USABLE', message: 'not usable' }]);
+    const user = userEvent.setup();
+    renderRoute('/tasks/' + taskId);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    await user.click(screen.getByRole('button', { name: 'Edit Verifier' }));
+    chooseIdentityValue(await screen.findByLabelText('Verifier'), '11111111-1111-4111-8111-111111111111');
+    await user.click(screen.getByRole('button', { name: 'Save Verifier' }));
+    await waitFor(() => expect(writes.some(write => write.url.endsWith('/roles'))).toBe(true));
+    expect(screen.queryByText(/followed the Verifier change/)).toBeNull();
   });
 
   test('resolved principals render display names, unresolved render the truthful short id', async () => {
@@ -985,7 +1041,9 @@ describe('A6 details consistency (design 986be411 §8)', () => {
     renderRoute('/tasks/' + taskId);
     await screen.findByRole('heading', { level: 1, name: task.title });
     expect(await screen.findByRole('button', { name: 'Link a Report' })).toBeInTheDocument();
-    expect(screen.getByText('No Reports are linked to this Task.')).toBeInTheDocument();
+    // E1200: one Reports section; its empty state covers linked evidence too.
+    expect(screen.getByText('No Reports or handovers are linked to this Task.')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Write a Report' })).toHaveAttribute('href', `/reports/new?task=${taskId}`);
   });
 
   test('without the server hint the Report link controls are absent and the door is not read (f3322b25)', async () => {
@@ -1019,19 +1077,38 @@ describe('Execution editor source transitions (review 7e5fcea0 B1)', () => {
     });
   };
 
-  test('switching Basic to a Connector sends explicit nulls for the board-native fields', async () => {
+  test('a Connector save sends the assignment only, never nulls for the Assignee model / thinking / personality (d7d19694, V-54 C2)', async () => {
     patchBodies.length = 0;
     capturePatch();
     const user = userEvent.setup();
     renderRoute('/tasks/' + taskId);
     await screen.findByRole('heading', { level: 1, name: task.title });
-    await user.click(screen.getByRole('button', { name: 'Edit Execution' }));
+    await user.click(screen.getByRole('button', { name: 'Edit Assignee execution' }));
     // The page fixture's profile already carries a serviceId; saving as-is is
     // the connector arm.
-    await user.click(screen.getByRole('button', { name: 'Save Execution' }));
+    await user.click(screen.getByRole('button', { name: 'Save Assignee execution' }));
     await waitFor(() => expect(patchBodies).toHaveLength(1));
-    expect(patchBodies[0]).toMatchObject({ model: null, thinking: null, personalityId: null });
-    expect(patchBodies[0].executionProfile).toMatchObject({ serviceId: 'connector-1' });
+    expect(patchBodies[0]).toEqual({ executionProfile: expect.objectContaining({ serviceId: 'connector-1' }) });
+  });
+
+  test('model and effort set in the Role execution panel survive a later Connector-only Execution save (d7d19694, V-54 C2)', async () => {
+    patchBodies.length = 0;
+    capturePatch();
+    const user = userEvent.setup();
+    renderRoute('/tasks/' + taskId);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    await user.click(screen.getByRole('button', { name: 'Edit Assignee execution' }));
+    await user.clear(screen.getByLabelText('Assignee model'));
+    await user.type(screen.getByLabelText('Assignee model'), 'bigger-model');
+    await user.selectOptions(screen.getByLabelText('Assignee effort'), 'xhigh');
+    await user.click(screen.getByRole('button', { name: 'Save Assignee execution' }));
+    await waitFor(() => expect(patchBodies).toHaveLength(1));
+    expect(patchBodies[0]).toMatchObject({ model: 'bigger-model', thinking: 'xhigh' });
+    await user.click(screen.getByRole('button', { name: 'Edit Assignee execution' }));
+    await user.click(screen.getByRole('button', { name: 'Save Assignee execution' }));
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    for (const field of ['model', 'thinking', 'personalityId']) expect(patchBodies[1]).not.toHaveProperty(field);
+    expect(patchBodies[1].executionProfile).toMatchObject({ serviceId: 'connector-1' });
   });
 
   test('switching a Connector to Basic sends executionProfile: null so the Connector actually releases', async () => {
@@ -1040,11 +1117,11 @@ describe('Execution editor source transitions (review 7e5fcea0 B1)', () => {
     const user = userEvent.setup();
     renderRoute('/tasks/' + taskId);
     await screen.findByRole('heading', { level: 1, name: task.title });
-    await user.click(screen.getByRole('button', { name: 'Edit Execution' }));
+    await user.click(screen.getByRole('button', { name: 'Edit Assignee execution' }));
     // Release the connector through the production editor control.
     const serviceSelect = await screen.findByLabelText(/Service|Connector/i).catch(() => null);
-    if (serviceSelect) await user.selectOptions(serviceSelect as HTMLElement, '');
-    await user.click(screen.getByRole('button', { name: 'Save Execution' }));
+    if (serviceSelect) chooseConnectorValue(serviceSelect as HTMLElement, '');
+    await user.click(screen.getByRole('button', { name: 'Save Assignee execution' }));
     await waitFor(() => expect(patchBodies).toHaveLength(1));
     const body = patchBodies[0];
     if (serviceSelect) {
@@ -1262,7 +1339,9 @@ describe('E388 Task detail redesign (presentation only)', () => {
     const reason = document.getElementById('task-claim-authority')!;
     expect(reason).toHaveTextContent('Arm this Task before claiming it.');
     expect(reason).toHaveClass('task-detail-header-caption');
-    expect(reason.parentElement).toBe(controls);
+    // E1418: the captions moved out of the row into the block under it (same ids and roles)
+    expect(reason.parentElement).toHaveClass('task-detail-header-captions');
+    expect(reason.parentElement!.previousElementSibling).toBe(controls);
     expect(clusters[2].compareDocumentPosition(reason) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Claim Task' })).toHaveAttribute('aria-describedby', 'task-claim-authority');
   });
@@ -1273,9 +1352,10 @@ describe('E388 Task detail redesign (presentation only)', () => {
     await screen.findByRole('heading', { level: 1, name: task.title });
     const details = screen.getByRole('complementary', { name: 'Details' });
     const banner = await within(details).findByText('No usable Verifier: none set');
-    const people = within(details).getByRole('heading', { level: 3, name: 'People' }).closest('section')!;
-    const list = people.querySelector('dl')!;
-    expect(list.compareDocumentPosition(banner) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(details).queryByRole('heading', { name: 'Execution & Roles' })).toBeNull();
+    const verifierCard = within(details).getByRole('region', { name: 'Verifier role' });
+    const editableFrame = verifierCard.querySelector('.editable-frame')!;
+    expect(editableFrame.compareDocumentPosition(banner) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     const dates = within(details).getByRole('heading', { level: 3, name: 'Dates & counters' }).closest('section')!;
     expect(dates.querySelector('dl')).toHaveClass('task-detail-dates-grid');
   });
@@ -1375,6 +1455,22 @@ describe('UI refinement pending-state boundaries', () => {
     finish(new Response(JSON.stringify({ success: true, task: { ...task, subtasks: [{ id: 'new-subtask', text: 'Keep this draft', status: 'empty' }] } }), { status: 200 }));
     await waitFor(() => expect(input).toHaveValue(''));
     expect(screen.queryByText('Subtask save refused')).not.toBeInTheDocument();
+  });
+});
+
+// Card e8abb985 OL-2b (design v0.2 §4.1 row 1): the create page's created-parked
+// flag reads on the Task page as a fixed sentence, never the server's free text.
+describe('created parked for adjustment', () => {
+  test('the flag from the create page shows the created-parked notice', async () => {
+    renderRoute({ pathname: `/tasks/${taskId}`, state: { createdParkedForAdjustment: true } });
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    expect(screen.getAllByText(/The Task was created parked: one of its roles holds a Connector choice that is no longer offered\./).length).toBeGreaterThan(0);
+  });
+
+  test('without the flag there is no created-parked notice', async () => {
+    renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    expect(screen.queryByText(/The Task was created parked/)).toBeNull();
   });
 });
 
@@ -3076,3 +3172,807 @@ describe("T4 displayed Restore entry evidence",()=>{
     const before=exact();page.unmount();page=renderRoute(`/tasks/${taskId}`);await ready();expect(exact()).toEqual(before);expect(drafts()).toContainEqual(typed);expect(drafts()).toContainEqual(b);page.unmount();
   });
 });
+
+describe('E1196.1 Verifier settings and E1198.2+3 column headers', () => {
+  test('verification none is said plainly; the review state is one grouped block with the Timeline link', async () => {
+    taskResponse = { ...task, verificationNone: true, successCriteria: [], successCriteriaAccess: { allowed: false }, attemptCount: 1, maxRetries: 3, runAttemptCount: 0, maxRunRetries: 2 } as typeof task;
+    renderRoute(`/tasks/${taskId}`);
+    const section = (await screen.findByRole('heading', { level: 2, name: 'Verifier settings' })).closest('section')!;
+    expect(within(section).getByRole('note')).toHaveTextContent('Verification: none.');
+    expect(within(section).getByText('No success criteria are stored for the Verifier.')).toBeInTheDocument();
+    expect(within(section).queryByRole('button', { name: 'Edit success criteria' })).toBeNull();
+    const block = within(section).getByRole('heading', { level: 3, name: 'Review state' }).parentElement!;
+    const facts = Array.from(block.querySelectorAll('dt')).map(term => term.textContent);
+    expect(facts).toEqual(['Latest decision', 'Review attempts', 'Run retries']);
+    expect(within(block).getByText('1 / 3')).toBeInTheDocument();
+    expect(within(block).getByText('0 / 2')).toBeInTheDocument();
+    expect(within(block).getByRole('link', { name: 'View review events in Timeline' })).toBeInTheDocument();
+  });
+
+  test('SD-A1: Shepherded badge shows handle when readable, falls back to "a Shepherd", and gates override notice', async () => {
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    let currentMe = '99999999-9999-4999-8999-999999999999';
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/principals/me')) {
+        return new Response(JSON.stringify({ success: true, principal: { id: currentMe, kind: 'human', handle: 'viewer', scopes: ['tasks:read', 'tasks:write'] } }), { status: 200 });
+      }
+      if (url.endsWith('/principals')) {
+        return new Response(JSON.stringify({ success: true, principals: [
+          { id: '11111111-1111-4111-8111-111111111111', kind: 'human', handle: 'river', displayName: 'River', status: 'active' },
+        ] }), { status: 200 });
+      }
+      return base(input as any, init as any);
+    });
+
+    // Readable Shepherd handle on active Task viewed by non-Shepherd -> override notice inside notices popover (A1), sr-only parity kept
+    taskResponse = { ...task, status: 'todo', shepherdPrincipalId: '11111111-1111-4111-8111-111111111111' };
+    const { container: c1, unmount } = renderRoute(`/tasks/${taskId}`);
+    await waitFor(() => {
+      expect(screen.queryByTestId('task-shepherd-badge')).toBeNull();
+      expect(screen.getByTestId('task-shepherd-override-notice')).toHaveTextContent('Shepherded by river');
+      expect(screen.getByTestId('task-shepherd-override-notice')).toHaveClass('sr-only');
+    });
+    expect(c1.querySelector('.task-detail-inline-notice')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /2 notices|1 notice/i }));
+    expect(await screen.findByRole('region', { name: 'Task notices' })).toHaveTextContent('Shepherded by river');
+    unmount();
+
+    // Unreadable Shepherd principal -> override notice falls back to "a Shepherd", never leaks raw UUID/shortId
+    taskResponse = { ...task, status: 'todo', shepherdPrincipalId: '33333333-4444-4555-8666-777777777777' };
+    const { unmount: unmount2 } = renderRoute(`/tasks/${taskId}`);
+    const notice2 = await screen.findByTestId('task-shepherd-override-notice');
+    expect(screen.queryByTestId('task-shepherd-badge')).toBeNull();
+    expect(notice2).toHaveTextContent('Shepherded by a Shepherd');
+    expect(notice2.textContent).not.toContain('33333333');
+    unmount2();
+
+    // Active viewer IS the Shepherd -> override notice hidden
+    currentMe = '11111111-1111-4111-8111-111111111111';
+    taskResponse = { ...task, status: 'in-progress', shepherdPrincipalId: '11111111-1111-4111-8111-111111111111' };
+    const { unmount: unmount3 } = renderRoute(`/tasks/${taskId}`);
+    await waitFor(() => {
+      expect(screen.queryByTestId('task-shepherd-badge')).toBeNull();
+      expect(screen.queryByTestId('task-shepherd-override-notice')).toBeNull();
+    });
+    unmount3();
+
+    // Completed Task viewed by non-Shepherd -> override notice hidden
+    currentMe = '99999999-9999-4999-8999-999999999999';
+    taskResponse = { ...task, status: 'completed', shepherdPrincipalId: '11111111-1111-4111-8111-111111111111' };
+    renderRoute(`/tasks/${taskId}`);
+    await waitFor(() => {
+      expect(screen.queryByTestId('task-shepherd-badge')).toBeNull();
+      expect(screen.queryByTestId('task-shepherd-override-notice')).toBeNull();
+    });
+  });
+
+  test('header clarifies passive linked sessions without Unknown badge and Agent Sessions panel explains read-only telemetry', async () => {
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    const nowIso = new Date().toISOString();
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/tasks/activity?ids=${taskId}`)) {
+        return new Response(JSON.stringify({
+          success: true,
+          observedAt: nowIso,
+          staleAfterMs: 540000,
+          activity: [{ taskId, state: 'unknown', kind: null, receivedAt: null }],
+        }), { status: 200 });
+      }
+      if (url.endsWith(`/tasks/session-activity?ids=${taskId}`)) {
+        return new Response(JSON.stringify({
+          success: true,
+          observedAt: nowIso,
+          staleAfterMs: 540000,
+          activity: [{
+            taskId,
+            state: 'active',
+            activeCount: 1,
+            idleCount: 0,
+            staleCount: 0,
+            finishedCount: 0,
+            needsAttention: false,
+            sessions: [{
+              sessionRef: 'antigravity-sess-1',
+              connectorId: null,
+              sourceProduct: 'antigravity',
+              state: 'active',
+              by: { kind: 'connector', label: 'Antigravity IDE' },
+              linkSource: 'mcp_read',
+              startedAt: nowIso,
+              lastSeenAt: nowIso,
+              lastWriteAt: null,
+              durationMs: 60000,
+              models: [],
+              efforts: [],
+              allTokens: null,
+              allTokensUnknownConvention: null,
+              cost: [],
+            }],
+            totals: {
+              wallClockMs: 60000,
+              sessionRunMs: 60000,
+              allTokens: null,
+              allTokensUnknownConvention: null,
+              models: [],
+              efforts: [],
+              cost: [],
+            },
+            truncated: false,
+          }],
+        }), { status: 200 });
+      }
+      if (url.includes(`/tasks/${taskId}/sessions`)) {
+        return new Response(JSON.stringify({
+          success: true,
+          taskId,
+          state: 'active',
+          observedAt: nowIso,
+          staleAfterMs: 540000,
+          total: 1,
+          activeCount: 1,
+          idleCount: 0,
+          staleCount: 0,
+          finishedCount: 0,
+          needsAttention: false,
+          sessions: [{
+            sessionRef: 'antigravity-sess-1',
+            connectorId: null,
+            sourceProduct: 'antigravity',
+            state: 'active',
+            by: { kind: 'connector', label: 'Antigravity IDE' },
+            linkSource: 'mcp_read',
+            startedAt: nowIso,
+            lastSeenAt: nowIso,
+            lastWriteAt: null,
+            durationMs: 60000,
+            models: [],
+            efforts: [],
+            allTokens: null,
+            allTokensUnknownConvention: null,
+            cost: [],
+          }],
+          totals: {
+            wallClockMs: 60000,
+            sessionRunMs: 60000,
+            allTokens: null,
+            allTokensUnknownConvention: null,
+            models: [],
+            efforts: [],
+            cost: [],
+          },
+          truncated: false,
+          offset: 0, limit: 50, nextOffset: null,
+        }), { status: 200 });
+      }
+      return base(input, init);
+    });
+
+    renderRoute(`/tasks/${taskId}`);
+    // E1418: a session that only read or reported is not work: the chip says the card's state ("Claimed")
+    // and its popover never presents the reference as activity; the Agent sessions panel explains it.
+    const chip = await screen.findByRole('button', { name: /^Claimed/ });
+    await userEvent.click(chip);
+    const popover = document.getElementById('task-header-activity-popover')!;
+    expect(popover).toHaveTextContent('Claimed by');
+    expect(popover).not.toHaveTextContent(/Referenced|Active|Agent wrote/);
+    expect(screen.queryByText('Task activity: Unknown')).toBeNull();
+    expect(await screen.findByTestId('task-sessions-passive-note')).toHaveTextContent(
+      'linked via read or reporter telemetry only',
+    );
+    expect(screen.getByText('MCP read (read-only)')).toBeInTheDocument();
+  });
+
+  test('Details and Work expand inline below the header; Escape restores the column and returns focus', async () => {
+    const user = userEvent.setup();
+    const { container } = renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    const page = container.querySelector('.task-detail-page');
+    expect(page).not.toBeNull();
+
+    const detailsToggle = screen.getByRole('button', { name: 'Expand Details to full width' });
+    await user.click(detailsToggle);
+    expect(page).toHaveClass('task-detail-page--details-expanded');
+    expect(screen.queryByRole('dialog', { name: 'Details' })).toBeNull();
+    expect(screen.getByRole('complementary', { name: 'Details' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Restore Details width' })).toHaveAttribute('aria-pressed', 'true');
+
+    await user.keyboard('{Escape}');
+    expect(page).not.toHaveClass('task-detail-page--details-expanded');
+    const restoredDetailsToggle = screen.getByRole('button', { name: 'Expand Details to full width' });
+    expect(restoredDetailsToggle).toHaveAttribute('aria-pressed', 'false');
+    expect(restoredDetailsToggle).toHaveFocus();
+
+    const workToggle = screen.getByRole('button', { name: 'Expand Work to full width' });
+    await user.click(workToggle);
+    expect(page).toHaveClass('task-detail-page--work-expanded');
+    expect(screen.queryByRole('dialog', { name: 'Work' })).toBeNull();
+    expect(screen.getByRole('region', { name: 'Work' })).toBeInTheDocument();
+    const restoreWork = screen.getByRole('button', { name: 'Restore Work width' });
+    expect(restoreWork).toHaveAttribute('aria-pressed', 'true');
+
+    await user.click(restoreWork);
+    expect(page).not.toHaveClass('task-detail-page--work-expanded');
+    expect(screen.getByRole('button', { name: 'Expand Work to full width' })).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  test('narrowing below 1280px collapses an expanded Details or Work column (E1295)', async () => {
+    const user = userEvent.setup();
+    let narrow = false;
+    const matchSpy = vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: query.includes('1279px') ? narrow : false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      const { container } = renderRoute(`/tasks/${taskId}`);
+      await screen.findByRole('heading', { level: 1, name: task.title });
+      const page = container.querySelector('.task-detail-page');
+      expect(page).not.toBeNull();
+
+      await user.click(screen.getByRole('button', { name: 'Expand Work to full width' }));
+      expect(page).toHaveClass('task-detail-page--work-expanded');
+
+      narrow = true;
+      fireEvent(window, new Event('resize'));
+      await waitFor(() => expect(page).not.toHaveClass('task-detail-page--work-expanded'));
+    } finally {
+      matchSpy.mockRestore();
+      fireEvent(window, new Event('resize'));
+    }
+  });
+
+  test('TaskDetailPage CSS defines inline wide-state compositions and drops fullscreen modal (E1295)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const sheet = readFileSync(resolve(__dirname, 'TaskDetailPage.css'), 'utf8');
+    expect(sheet).not.toContain('task-detail-panel--fullscreen');
+    expect(sheet).toContain('.task-detail-page--details-expanded');
+    expect(sheet).toContain('grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr))');
+    expect(sheet).toContain('grid-auto-flow: dense');
+    expect(sheet).toContain('.task-detail-page--work-expanded');
+    expect(sheet).toContain('max-width: none');
+    expect(sheet).toContain('.task-detail-column-expand');
+  });
+
+  test('header combines Status/Priority in labeled frames and opens toolbar notices popover without stacking paragraphs', async () => {
+    taskResponse = {
+      ...task,
+      possiblyStalledAt: '2026-12-02T10:00:00.000Z',
+      possiblyStalledReason: 'activity_stale',
+    } as unknown as typeof task;
+    const user = userEvent.setup();
+    renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    const labeledControls = document.querySelectorAll('.task-detail-labeled-control');
+    expect(labeledControls).toHaveLength(2);
+    const pill = screen.getByRole('button', { name: /3 notices/i });
+    expect(pill).toHaveAttribute('aria-expanded', 'false');
+    await user.click(pill);
+    expect(pill).toHaveAttribute('aria-expanded', 'true');
+    const popover = screen.getByRole('region', { name: 'Task notices' });
+    expect(popover).toHaveTextContent('Shepherded by a Shepherd');
+    expect(popover).toHaveTextContent('Arm this Task before claiming it.');
+    expect(popover).toHaveTextContent('Possibly stalled (activity stale)');
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('region', { name: 'Task notices' })).toBeNull();
+  });
+
+  test('App.css zeroes --page-inset for .main-content:has(.task-detail-page) and TaskDetailPage.css clears fixed mobile chrome below 1280px', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const appCss = readFileSync(resolve(__dirname, '../App.css'), 'utf8');
+    const pageCss = readFileSync(resolve(__dirname, 'TaskDetailPage.css'), 'utf8');
+    expect(appCss).toMatch(/\.main-content\s*\{[^}]*--page-inset:\s*var\(--space-8\)/);
+    expect(appCss).toMatch(/\.main-content:has\(\.task-detail-page\)\s*\{[^}]*--page-inset:\s*var\(--space-0\)/);
+    expect(pageCss).toMatch(/@media \(max-width: 1279px\) \{[^@]*\.task-detail-page \.task-detail-page-header \{[^}]*padding-block-start:\s*calc\(14px \+ 44px \+ var\(--space-2\)\)/);
+  });
+
+  test('Owner field reads accountOwner.id, notes project inheritance, and Manage access opens Advanced + Account ownership', async () => {
+    const user = userEvent.setup();
+    taskResponse = {
+      ...task,
+      accountOwner: { id: 'owner-human', kind: 'human', displayName: 'Alex Mercer' },
+      accountOwnerPrincipalId: null,
+    } as unknown as typeof task;
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/principals')) {
+        return new Response(JSON.stringify({
+          success: true,
+          principals: [{ id: 'owner-human', handle: 'alex', displayName: 'Alex Mercer', kind: 'human', status: 'active' }],
+        }), { status: 200 });
+      }
+      return base(input, init);
+    });
+
+    const { container } = renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    const ownerTerm = screen.getByText('Owner');
+    const ownerField = ownerTerm.closest('.task-detail-field') as HTMLElement;
+    await waitFor(() => expect(ownerField).toHaveTextContent('Alex Mercer'));
+    expect(ownerField).toHaveTextContent('(inherited from Project)');
+    expect(within(ownerField).queryByRole('link', { name: 'Manage access' })).toBeNull();
+
+    const manageBtn = within(ownerField).getByRole('button', { name: 'Manage access' });
+    const advanced = container.querySelector('details.task-detail-advanced') as HTMLDetailsElement;
+    const ownership = document.getElementById('task-detail-account-ownership') as HTMLDetailsElement;
+    expect(advanced.open).toBe(false);
+    expect(ownership.open).toBe(false);
+
+    await user.click(manageBtn);
+    expect(advanced.open).toBe(true);
+    expect(ownership.open).toBe(true);
+    expect(document.activeElement).toBe(ownership.querySelector('summary'));
+  });
+
+  test('Group accountOwner renders displayName without person directory fallback', async () => {
+    taskResponse = {
+      ...task,
+      accountOwner: { id: 'group-1', kind: 'group', displayName: 'Platform Ops' },
+      accountOwnerPrincipalId: 'group-1',
+    } as unknown as typeof task;
+    renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    const ownerField = screen.getByText('Owner').closest('.task-detail-field') as HTMLElement;
+    expect(ownerField).toHaveTextContent('Platform Ops');
+    expect(ownerField).not.toHaveTextContent('(inherited from Project)');
+  });
+
+  test('DELETE 409 TASK_DELETE_RESTRICTED shows refusal banner and inline Archive Task button', async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    const patches: Array<Record<string, unknown>> = [];
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/tasks/${taskId}`) && init?.method === 'DELETE') {
+        return new Response(JSON.stringify({
+          success: false,
+          code: 'TASK_DELETE_RESTRICTED',
+          error: 'This Task has append-only activity or linked records and cannot be permanently deleted. Archive the Task instead to remove it from active views.',
+        }), { status: 409 });
+      }
+      if (url.endsWith(`/tasks/${taskId}`) && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body));
+        patches.push(body);
+        taskResponse = { ...taskResponse, ...body };
+        return new Response(JSON.stringify({ success: true, task: taskResponse }), { status: 200 });
+      }
+      return base(input, init);
+    });
+
+    try {
+      renderRoute(`/tasks/${taskId}`);
+      await screen.findByRole('heading', { level: 1, name: task.title });
+      await user.click(screen.getByRole('button', { name: 'More Task actions' }));
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }));
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('append-only activity or linked records');
+      const archiveBtn = within(alert).getByRole('button', { name: 'Archive Task' });
+      await user.click(archiveBtn);
+      await waitFor(() => expect(patches).toEqual([{ status: 'archived' }]));
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Archive Task' })).toBeNull());
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  test('Header v2 CSS contracts: sticky header stays sticky on mobile, activity trigger uses status chip, icon-only & non-clipping utilities keep top clearance', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const css = fs.readFileSync(path.join(process.cwd(), 'src/pages/TaskDetailPage.css'), 'utf8');
+    // A2: task-detail-id stretches to the editable frame height
+    expect(css).toMatch(/\.task-detail-page--view \.task-detail-page-header button\.task-detail-id \{[^}]*align-self:\s*stretch;/);
+    // Header v2: compact status-dot activity trigger uses chip border/background
+    expect(css).toMatch(/\.task-header-activity-trigger \{[^}]*border:\s*1px solid var\(--border-default\);[^}]*background:\s*var\(--bg-surface\);/);
+    // Header v2: mobile header stays sticky (only max-height: 479px drops sticky), clears menu button, keeps 44px touch floor and non-clipping utilities
+    const mobileIdx = css.lastIndexOf('@media (max-width: 767px)');
+    const mobileTail = css.slice(mobileIdx);
+    expect(mobileTail).toContain('padding-inline: var(--space-3);');
+    expect(mobileTail).not.toContain('padding: var(--space-2)');
+    expect(mobileTail).toMatch(/\.task-detail-page--view \.task-detail-header-cluster--utilities \{[^}]*flex-wrap:\s*nowrap;[^}]*overflow:\s*visible;/);
+    expect(mobileTail).toMatch(/min-block-size:\s*44px;/);
+  });
+
+  test('v3.8 RB1 + A5: excludes existing Agents from role pickers, shows Anyone who may take it, and expands role cards 3-up', async () => {
+    const user = userEvent.setup();
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/principals/me')) {
+        return new Response(JSON.stringify({
+          success: true,
+          principal: { id: 'admin-1', kind: 'human', role: 'admin' },
+          scopes: [],
+        }), { status: 200 });
+      }
+      if (url.endsWith('/principals')) {
+        return new Response(JSON.stringify({
+          success: true,
+          principals: [
+            { id: 'human-1', kind: 'human', handle: 'alice', displayName: 'Alice Human', status: 'active', parentPrincipalId: null },
+            { id: 'agent-1', kind: 'agent', handle: 'auto-agent', displayName: 'Auto Agent', status: 'active', parentPrincipalId: 'human-1' },
+            { id: 'svc-1', kind: 'service', handle: 'runner-conn', displayName: 'Runner Connector', status: 'active', parentPrincipalId: 'human-1' },
+          ],
+        }), { status: 200 });
+      }
+      return base(input, init);
+    });
+    taskResponse = {
+      ...task,
+      assigneePrincipalId: null,
+      ownerPrincipalId: null,
+      intendedAssigneePrincipalId: null,
+      executionProfile: undefined,
+      shepherdPrincipalId: 'human-1',
+      verifierPrincipalId: 'human-1',
+    };
+    renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    expect(screen.queryByRole('heading', { level: 3, name: 'Execution & Roles' })).toBeNull();
+    const assigneeCard = screen.getByRole('region', { name: 'Assignee role' });
+    const shepherdCard = screen.getByRole('region', { name: 'Shepherd role' });
+    const verifierCard = screen.getByRole('region', { name: 'Verifier role' });
+    const placementTile = screen.getByRole('heading', { level: 3, name: 'Placement' }).closest('.task-detail-rail-mosaic-item')!;
+    // E1456: Assignee, Shepherd, and Verifier are independent top-level mosaic tiles at the same level as Placement and People.
+    for (const roleTile of [assigneeCard, shepherdCard, verifierCard]) {
+      expect(roleTile.closest('.task-detail-rail-mosaic-item')?.parentElement).toBe(placementTile.parentElement);
+    }
+    expect(within(assigneeCard).getByText('Anyone who may take it')).toBeInTheDocument();
+    expect(assigneeCard.querySelector('[data-role-part="permission"]')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Edit Shepherd' }));
+    const shepherdPicker = await screen.findByLabelText('Shepherd');
+    expect(shepherdPicker.textContent).not.toContain('Auto Agent');
+    expect(shepherdPicker.textContent).toContain('Alice Human');
+
+    const sheet = (await import('fs')).readFileSync('src/pages/TaskDetailPage.css', 'utf8');
+    expect(sheet).toMatch(/\.task-detail-page--details-expanded \.task-detail-rail-mosaic\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(19rem,\s*1fr\)\)[^}]*grid-auto-flow:\s*dense[^}]*gap:\s*var\(--space-4\)[^}]*align-items:\s*start/s);
+    expect(sheet).toMatch(/\.task-detail-page--details-expanded \.task-detail-rail-mosaic-item\[data-wide-relations="true"\]\s*\{[^}]*grid-column:\s*span 2/s);
+    expect(sheet).not.toMatch(/column-span:\s*all/);
+  });
+
+  test('RELAYHAL-13: non-owner/non-Shepherd/non-admin viewer sees disabled Shepherd & Verifier edit controls and clear 403 mapping', async () => {
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/principals/me')) {
+        return new Response(JSON.stringify({
+          success: true,
+          principal: { id: 'viewer-outsider', kind: 'human', role: 'member' },
+          scopes: [],
+        }), { status: 200 });
+      }
+      return base(input, init);
+    });
+    taskResponse = { ...task, roleEditAccess: {
+      shepherd: { allowed: false, reason: 'TASK_SHEPHERD_REQUIRED' },
+      verifier: { allowed: false, reason: 'TASK_SHEPHERD_REQUIRED' },
+    } };
+    renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    const shepherdBtn = await screen.findByRole('button', { name: 'Edit Shepherd' });
+    const verifierBtn = await screen.findByRole('button', { name: 'Edit Verifier' });
+    await waitFor(() => {
+      expect(shepherdBtn).toBeDisabled();
+      expect(verifierBtn).toBeDisabled();
+    });
+    expect(screen.getByText('Only the Task owner or an administrator may change the Shepherd.')).toBeInTheDocument();
+    expect(screen.getByText('Only the Task owner, Shepherd, or an administrator may change the Verifier.')).toBeInTheDocument();
+  });
+
+  test('RELAYHAL-13: Shepherd can open Verifier editor (while Shepherd edit stays disabled) and raw 403 maps cleanly', async () => {
+    const user = userEvent.setup();
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/principals/me')) {
+        return new Response(JSON.stringify({
+          success: true,
+          principal: { id: task.shepherdPrincipalId, kind: 'human', role: 'member' },
+          scopes: [],
+        }), { status: 200 });
+      }
+      if (url.endsWith(`/tasks/${taskId}/roles`) && init?.method === 'PATCH') {
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'This identity is not authorized for the requested resource',
+        }), { status: 403 });
+      }
+      return base(input, init);
+    });
+    taskResponse = { ...task, roleEditAccess: {
+      shepherd: { allowed: false, reason: 'OWNER_OR_ADMIN_REQUIRED' },
+      verifier: { allowed: true, reason: null },
+    } };
+    renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    const shepherdBtn = await screen.findByRole('button', { name: 'Edit Shepherd' });
+    const verifierBtn = await screen.findByRole('button', { name: 'Edit Verifier' });
+    await waitFor(() => {
+      expect(shepherdBtn).toBeDisabled();
+      expect(verifierBtn).toBeEnabled();
+    });
+    await user.click(verifierBtn);
+    await user.click(screen.getByRole('button', { name: 'Save Verifier' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Only the Task owner, Shepherd, or an administrator may change this role.');
+    expect(alert.textContent).not.toContain('This identity is not authorized for the requested resource');
+  });
+
+  // Card b3d8b1d5 (RELAYHAL-13 R3): the creator of a Task they do not own and
+  // do not shepherd. The old client guess counted the creator, the assignee
+  // and the operator role and showed live pickers the server then refused.
+  // The page now follows only the server's roleEditAccess hint.
+  const asViewer = (principal: Record<string, unknown>, scopes: string[] = []) => {
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/principals/me')) {
+        return new Response(JSON.stringify({ success: true, principal, scopes }), { status: 200 });
+      }
+      return base(input, init);
+    });
+  };
+  const denied = (reason: string) => ({ allowed: false, reason });
+
+  test.each([
+    ['the creator', { id: 'creator-1', kind: 'human', role: 'member' }],
+    ['the assignee', { id: 'assignee-1', kind: 'human', role: 'member' }],
+    ['an operator-role viewer', { id: 'viewer-operator', kind: 'human', role: 'operator' }],
+  ])('card b3d8b1d5: %s the server refuses sees both pickers disabled with the reasons', async (_label, principal) => {
+    asViewer(principal);
+    taskResponse = { ...task, assigneePrincipalId: 'assignee-1', roleEditAccess: {
+      shepherd: denied('TASK_SHEPHERD_REQUIRED'), verifier: denied('TASK_SHEPHERD_REQUIRED'),
+    } };
+    renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    expect(await screen.findByRole('button', { name: 'Edit Shepherd' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Edit Verifier' })).toBeDisabled();
+    expect(screen.getByText('Only the Task owner or an administrator may change the Shepherd.')).toBeInTheDocument();
+    expect(screen.getByText('Only the Task owner, Shepherd, or an administrator may change the Verifier.')).toBeInTheDocument();
+  });
+
+  test('card b3d8b1d5: a viewer the server admits gets live pickers whatever the client knows of them', async () => {
+    asViewer({ id: 'someone-else', kind: 'human', role: 'member' });
+    renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    expect(await screen.findByRole('button', { name: 'Edit Shepherd' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Edit Verifier' })).toBeEnabled();
+    expect(screen.queryByText('Only the Task owner or an administrator may change the Shepherd.')).toBeNull();
+    expect(screen.queryByText('Only the Task owner, Shepherd, or an administrator may change the Verifier.')).toBeNull();
+  });
+
+  test('card b3d8b1d5: an absent hint disables both pickers (fails closed)', async () => {
+    asViewer({ id: 'creator-1', kind: 'human', role: 'admin' }, ['root']);
+    const { roleEditAccess: _omitted, ...withoutHint } = task;
+    taskResponse = withoutHint as typeof task;
+    renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    expect(await screen.findByRole('button', { name: 'Edit Shepherd' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Edit Verifier' })).toBeDisabled();
+  });
+
+  test('card b3d8b1d5: a Shepherd may set but not clear a set Verifier (clearing needs the Shepherd-change standing)', async () => {
+    const user = userEvent.setup();
+    asViewer({ id: task.shepherdPrincipalId, kind: 'human', role: 'member' });
+    taskResponse = { ...task, roleEditAccess: { shepherd: denied('OWNER_OR_ADMIN_REQUIRED'), verifier: { allowed: true, reason: null } } };
+    renderRoute(`/tasks/${taskId}`);
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    await user.click(await screen.findByRole('button', { name: 'Edit Verifier' }));
+    const picker = await screen.findByLabelText('Verifier');
+    expect(picker.textContent).not.toContain('Unassigned');
+  });
+
+  test('E1470/E1485 + E1499 + E1494: mobile back-link bar, isolated ScrollTable stacking, and sticky Sessions timeline header', async () => {
+    const fs = await import('node:fs');
+    const taskSheet = fs.readFileSync('src/pages/TaskDetailPage.css', 'utf8');
+    expect(taskSheet).toMatch(/@media\s*\(max-width:\s*1279px\)[\s\S]*\.task-detail-page--view\s+\.task-detail-back\s*\{[^}]*position:\s*fixed[^}]*inset-block-start:\s*14px[^}]*inset-inline-start:\s*calc\(14px\s*\+\s*44px\s*\+\s*var\(--space-2\)\)/s);
+    expect(taskSheet).toMatch(/@media\s*\(max-width:\s*1279px\)[\s\S]*\.task-detail-page--view\s+\.task-detail-page-header\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s);
+
+    const scrollSheet = fs.readFileSync('src/components/ui/ScrollTable.css', 'utf8');
+    expect(scrollSheet).toMatch(/\.scroll-table-viewport\s*\{[^}]*position:\s*relative[^}]*z-index:\s*0[^}]*isolation:\s*isolate/s);
+    expect(scrollSheet).toMatch(/\.scroll-table-viewport\s+table\s+table\s*>\s*thead\s*>\s*tr\s*>\s*th\s*\{[^}]*position:\s*sticky[^}]*inset-block-start:\s*0[^}]*z-index:\s*4/s);
+  });
+
+  test('E1500: status updates announce toast & invalidate timeline; completion refusal offers inline subtask Complete/Skip', async () => {
+    const user = userEvent.setup();
+    let currentSubtasks: Array<{ id: string; text: string; status: 'empty' | 'completed' | 'skipped'; completed: boolean }> = [
+      { id: 'sub-1', text: 'Run smoke checks', status: 'empty', completed: false },
+      { id: 'sub-2', text: 'Optional cleanup', status: 'empty', completed: false },
+    ];
+    taskResponse = {
+      ...task,
+      ownerControl: true,
+      status: 'in-progress',
+      subtasks: currentSubtasks,
+    };
+    let timelineCalls = 0;
+    const base = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes(`/tasks/${taskId}/timeline`)) {
+        timelineCalls += 1;
+        return new Response(JSON.stringify({ success: true, events: [] }), { status: 200 });
+      }
+      if (url.includes('/subtasks/by-id/') && init?.method === 'PATCH') {
+        const subId = url.split('/subtasks/by-id/')[1].split('/')[0];
+        const body = JSON.parse(String(init.body));
+        currentSubtasks = currentSubtasks.map(item => (
+          item.id === subId
+            ? { ...item, status: body.status, completed: body.status === 'completed' }
+            : item
+        ));
+        taskResponse = { ...taskResponse, subtasks: currentSubtasks };
+        return new Response(JSON.stringify({ success: true, subtask: currentSubtasks.find(s => s.id === subId) }), { status: 200 });
+      }
+      if (url.endsWith(`/tasks/${taskId}`) && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body));
+        const hasOpen = currentSubtasks.some(s => s.status !== 'completed' && s.status !== 'skipped');
+        if (body.status === 'completed' && hasOpen) {
+          return new Response(JSON.stringify({
+            success: false,
+            error: 'A task can be completed only when every subtask is completed or skipped',
+          }), { status: 409 });
+        }
+        taskResponse = { ...taskResponse, ...body };
+        return new Response(JSON.stringify({ success: true, task: taskResponse }), { status: 200 });
+      }
+      return base(input, init);
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={[`/tasks/${taskId}`]}>
+            <Routes>
+              <Route path="/tasks" element={<LocationProbe />} />
+              <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    const initialTimelineCalls = timelineCalls;
+
+    const statusSelect = screen.getByLabelText('Status');
+    await user.selectOptions(statusSelect, 'completed');
+
+    expect(await screen.findByText(/Status refused: A task can be completed only when every subtask is completed or skipped/)).toBeInTheDocument();
+    const blocker = await screen.findByTestId('task-subtask-blocker');
+    expect(within(blocker).getByText('Run smoke checks')).toBeInTheDocument();
+    expect(within(blocker).getByText('Optional cleanup')).toBeInTheDocument();
+
+    const rows = within(blocker).getAllByRole('listitem');
+    await user.click(within(rows[0]).getByRole('button', { name: 'Complete' }));
+    await waitFor(() => expect(within(blocker).queryByText('Run smoke checks')).not.toBeInTheDocument());
+
+    await user.click(within(within(blocker).getByRole('listitem')).getByRole('button', { name: 'Skip' }));
+    const retryCompleteBtn = await within(blocker).findByRole('button', { name: 'Complete Task' });
+    await user.click(retryCompleteBtn);
+
+    await waitFor(() => expect(screen.getByText('Status saved: Completed')).toBeInTheDocument());
+    expect(screen.queryByTestId('task-subtask-blocker')).not.toBeInTheDocument();
+    expect(timelineCalls).toBeGreaterThan(initialTimelineCalls);
+  });
+  test('Relations References omits duplicate kind:report refs while retaining non-report refs and folding lists >3 with task-id reset', async () => {
+    const user = userEvent.setup();
+    const baseImpl = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    const refsFirst: Array<Record<string, unknown>> = [
+      { id: 'rep-1', kind: 'report', provenance: 'system', value: 'rep-uuid-1' },
+      { id: 'rep-2', kind: ' REPORT ', provenance: 'system', value: 'rep-uuid-2' },
+      { id: 'doc-1', kind: 'knowledge-document', document: { status: 'readable', handle: 'kh.doc.1', name: 'Runbook.md', mediaType: 'text/markdown', byteLength: 512 } },
+      { id: 'tr-1', kind: 'plugin:observatory:trace', provenance: 'reported', value: 'trace-101' },
+      { id: 'tsk-1', kind: 'task', provenance: 'linked', value: 'task-202' },
+      { id: 'url-1', kind: 'url', provenance: 'author', value: 'https://example.test/spec' },
+      { id: 'tr-2', kind: 'plugin:observatory:trace', provenance: 'reported', value: 'trace-303' },
+    ];
+    const refsSecond: Array<Record<string, unknown>> = [
+      { id: 's-1', kind: 'plugin:observatory:trace', provenance: 'reported', value: 'sec-trace-1' },
+      { id: 's-2', kind: 'plugin:observatory:trace', provenance: 'reported', value: 'sec-trace-2' },
+      { id: 's-3', kind: 'plugin:observatory:trace', provenance: 'reported', value: 'sec-trace-3' },
+      { id: 's-4', kind: 'plugin:observatory:trace', provenance: 'reported', value: 'sec-trace-4' },
+    ];
+    const refsThirdReportOnly: Array<Record<string, unknown>> = [
+      { id: 'rep-only-1', kind: 'report', provenance: 'system', value: 'rep-only' },
+    ];
+
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/tasks/${taskId}/references`)) {
+        return new Response(JSON.stringify({ success: true, references: refsFirst }), { status: 200 });
+      }
+      if (url.endsWith('/tasks/2c1c5a3e-2222-4a22-8222-222222222222/references')) {
+        return new Response(JSON.stringify({ success: true, references: refsSecond }), { status: 200 });
+      }
+      if (url.endsWith('/tasks/2c1c5a3e-3333-4a33-8333-333333333333/references')) {
+        return new Response(JSON.stringify({ success: true, references: refsThirdReportOnly }), { status: 200 });
+      }
+      if (url.endsWith('/tasks/2c1c5a3e-2222-4a22-8222-222222222222')) {
+        return new Response(JSON.stringify({ success: true, task: { ...task, id: '2c1c5a3e-2222-4a22-8222-222222222222', title: 'Second Task', references: [] } }), { status: 200 });
+      }
+      if (url.endsWith('/tasks/2c1c5a3e-3333-4a33-8333-333333333333')) {
+        return new Response(JSON.stringify({ success: true, task: { ...task, id: '2c1c5a3e-3333-4a33-8333-333333333333', title: 'Third Task', references: [] } }), { status: 200 });
+      }
+      return baseImpl(input, init);
+    });
+
+    function Switcher() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate('/tasks/2c1c5a3e-2222-4a22-8222-222222222222')}>Go second</button>
+          <button type="button" onClick={() => navigate('/tasks/2c1c5a3e-3333-4a33-8333-333333333333')}>Go third</button>
+        </>
+      );
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={[`/tasks/${taskId}`]}>
+            <Switcher />
+            <Routes>
+              <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole('heading', { level: 1, name: task.title });
+    const relationsTile = document.querySelector('.task-detail-rail-mosaic-item[data-rail-section="relations"]') as HTMLElement;
+    expect(relationsTile).not.toBeNull();
+
+    await waitFor(() => {
+      expect(within(relationsTile).getByText('Runbook.md')).toBeInTheDocument();
+      expect(relationsTile).toHaveAttribute('data-wide-relations', 'true');
+    });
+
+    // Redundant report references must be excluded
+    expect(within(relationsTile).queryByText('rep-uuid-1')).toBeNull();
+    expect(within(relationsTile).queryByText('rep-uuid-2')).toBeNull();
+
+    // Folded at REFERENCES_PREVIEW_LIMIT = 3 by default (first 3 visible, items 4-5 folded)
+    expect(within(relationsTile).getByText('trace-101')).toBeInTheDocument();
+    expect(within(relationsTile).getByText('task-202')).toBeInTheDocument();
+    expect(within(relationsTile).queryByText('https://example.test/spec')).toBeNull();
+    expect(within(relationsTile).queryByText('trace-303')).toBeNull();
+
+    const expandBtn = within(relationsTile).getByRole('button', { name: 'Show all 5 references' });
+    expect(expandBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(expandBtn);
+
+    const collapseBtn = within(relationsTile).getByRole('button', { name: 'Show fewer references' });
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(within(relationsTile).getByText('https://example.test/spec')).toBeInTheDocument();
+    expect(within(relationsTile).getByText('trace-303')).toBeInTheDocument();
+
+    // Navigating to another Task resets referencesExpanded back to folded (false)
+    await user.click(screen.getByRole('button', { name: 'Go second' }));
+    await screen.findByRole('heading', { level: 1, name: 'Second Task' });
+    const secondTile = document.querySelector('.task-detail-rail-mosaic-item[data-rail-section="relations"]') as HTMLElement;
+    const secondFoldBtn = await within(secondTile).findByRole('button', { name: 'Show all 4 references' });
+    expect(secondFoldBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(within(secondTile).queryByText('sec-trace-4')).toBeNull();
+
+    // When only report references remain, show 'No References' and omit data-wide-relations
+    await user.click(screen.getByRole('button', { name: 'Go third' }));
+    await screen.findByRole('heading', { level: 1, name: 'Third Task' });
+    const thirdTile = document.querySelector('.task-detail-rail-mosaic-item[data-rail-section="relations"]') as HTMLElement;
+    await waitFor(() => expect(within(thirdTile).getByText('No References')).toBeInTheDocument());
+    expect(thirdTile).not.toHaveAttribute('data-wide-relations');
+  });
+});
+

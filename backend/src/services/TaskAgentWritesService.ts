@@ -59,7 +59,8 @@
  * This reads rows the board wrote about calls to its own MCP server. It
  * starts nothing, sends nothing to a harness and reads no runtime.
  */
-import { pool as defaultPool } from '../db/connection';
+import { pool as mainPool, telemetryReadPool } from '../db/connection';
+const defaultPool = telemetryReadPool ?? mainPool;
 import { TELEMETRY_STALE_MS } from './TelemetryService';
 import { TASK_AGENT_WRITE_EXCLUDED_TOOLS } from './McpActionLog';
 import type { TelemetryReadScope } from './TelemetryReadScope';

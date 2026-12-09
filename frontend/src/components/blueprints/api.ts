@@ -1,7 +1,13 @@
 import { authenticatedFetch } from '../../utils/auth';
 export const BLUEPRINT_API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 export class BlueprintRequestError extends Error {
-  constructor(message: string, public code: string, public field?: string, public uncertain = false) { super(message); }
+  constructor(
+    message: string,
+    public code: string,
+    public field?: string,
+    public uncertain = false,
+    public details?: Record<string, unknown>,
+  ) { super(message); }
 }
 export async function blueprintRequest<T>(path: string, options?: RequestInit): Promise<T> {
   let response: Response;
@@ -20,8 +26,15 @@ export function blueprintAnswer<T>(response: Response, body: any): T {
     throw new BlueprintRequestError('A complete response was not received. Retry the same request.', 'RESPONSE_UNCERTAIN', undefined, true);
   }
   if (!response.ok || body.success === false) {
-    throw new BlueprintRequestError(typeof body.error === 'string' ? body.error : 'The operation could not be completed.',
-      typeof body.code === 'string' ? body.code : 'OPERATION_REFUSED', typeof body.field === 'string' ? body.field : undefined, response.status >= 500);
+    throw new BlueprintRequestError(
+      typeof body.error === 'string' ? body.error : 'The operation could not be completed.',
+      typeof body.code === 'string' ? body.code : 'OPERATION_REFUSED',
+      typeof body.field === 'string' ? body.field : undefined,
+      response.status >= 500,
+      body.details && typeof body.details === 'object' && !Array.isArray(body.details)
+        ? (body.details as Record<string, unknown>)
+        : undefined,
+    );
   }
   return body as T;
 }

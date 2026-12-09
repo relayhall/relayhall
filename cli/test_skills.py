@@ -266,8 +266,9 @@ def test_help_is_tool_silent():
     assert code == 0
     surface = (out + err).lower()
     assert "skill" in surface
-    # Registry-sense wording is gone from the top-level surface.
-    assert "tool" not in surface
+    # F9 Tool Registry (E1053) introduces singular `tool` (distinct from `skills`); retired `tools` remains absent.
+    assert "tool registry" in surface
+    assert ",tools," not in surface
 
 
 # ─── docs/skills.md canonical commands run verbatim (review 70d9a309) ───
@@ -397,3 +398,70 @@ def test_skill_owner_parses_through_main(monkeypatch):
     _, _, code = run_main(["skill", "owner", SKILL_ID, OWNER_ID, "--reason", "first use"])
     assert code is None
     assert seen["skill"] == SKILL_ID and seen["owner"] == OWNER_ID and seen["reason"] == "first use"
+
+
+# ─── skill files & download (E1514) ───
+
+def test_skill_files_lists_manifest(rest):
+    rest.queue.append({"success": True, "skills": [sample_skill()]})
+    rest.queue.append({
+        "success": True,
+        "skillId": SKILL_ID,
+        "version": 1,
+        "bundleSha256": "b" * 64,
+        "fileCount": 1,
+        "totalFileBytes": 12,
+        "files": [{"path": "install.sh", "sha256": "a" * 64, "byteSize": 12, "mime": "text/x-shellscript", "executable": True}],
+    })
+    out, _, code = run(cli.cmd_skill_files, Args(skill=SKILL_ID, version=None, json=False))
+    assert code is None
+    assert "install.sh" in out and "+x" in out and ("b" * 64) in out
+
+
+def test_skill_download_verifies_sha256_and_sets_executable(rest, monkeypatch, tmp_path):
+    import hashlib
+    payload = b"#!/usr/bin/env bash\necho ok\n"
+    digest = hashlib.sha256(payload).hexdigest()
+    rest.queue.append({"success": True, "skills": [sample_skill()]})
+    rest.queue.append({
+        "success": True, "skillId": SKILL_ID, "version": 1, "bundleSha256": "c" * 64,
+        "fileCount": 1, "totalFileBytes": len(payload),
+        "files": [{"path": "scripts/install.sh", "sha256": digest, "byteSize": len(payload), "mime": "text/x-shellscript", "executable": True}],
+    })
+    monkeypatch.setattr(cli, "api_raw", lambda method, path, timeout=30, headers=None: (payload, {}))
+    out, _, code = run(cli.cmd_skill_download, Args(skill=SKILL_ID, path=None, all=True, out=str(tmp_path), version=None, verify=True))
+    assert code is None
+    written = tmp_path / "scripts" / "install.sh"
+    assert written.read_bytes() == payload
+    assert "verified" in out
+
+
+def test_skill_download_aborts_on_sha256_mismatch(rest, monkeypatch, tmp_path):
+    rest.queue.append({"success": True, "skills": [sample_skill()]})
+    rest.queue.append({
+        "success": True, "skillId": SKILL_ID, "version": 1, "bundleSha256": "c" * 64,
+        "fileCount": 1, "totalFileBytes": 10,
+        "files": [{"path": "install.sh", "sha256": "0" * 64, "byteSize": 10, "mime": "text/x-shellscript", "executable": False}],
+    })
+    monkeypatch.setattr(cli, "api_raw", lambda method, path, timeout=30, headers=None: (b"tampered!", {}))
+    _, err, code = run(cli.cmd_skill_download, Args(skill=SKILL_ID, path="install.sh", all=False, out=str(tmp_path / "install.sh"), version=None, verify=True))
+    assert code == 1 and "mismatch" in err.lower()
+    assert not (tmp_path / "install.sh").exists()
+
+
+def test_skill_update_attaches_blobs_file_only(rest, tmp_path):
+    script = tmp_path / "bw-safe.js"
+    script.write_text("console.log('ok');\n")
+    rest.queue.append({"success": True, "skills": [sample_skill()]})
+    rest.queue.append({"success": True, "versions": [{"id": "v1", "version": 1, "status": "published"}]})
+    rest.queue.append({"success": True, "files": []})
+    rest.queue.append({"success": True, "blob": {"sha256": "d" * 64, "byteSize": 18, "mime": "application/javascript"}})
+    rest.queue.append({"success": True, "skill": sample_skill(version=2)})
+    out, _, code = run(cli.cmd_skill_update, Args(
+        skill=SKILL_ID, name=None, category=None, description=None, usage=None, usage_file=None,
+        skill_md_file=None, tags=None, keep_skill_md=True,
+        attach=[f"{script}=bw-safe.js"], attach_exec=[], detach=[], clear_files=False,
+    ))
+    assert code is None
+    assert rest.calls[3][0] == "POST" and rest.calls[3][1] == f"/skills/{SKILL_ID}/blobs"
+    assert rest.calls[4][0] == "PUT" and rest.calls[4][2]["files"] == [{"path": "bw-safe.js", "sha256": "d" * 64, "executable": False}]

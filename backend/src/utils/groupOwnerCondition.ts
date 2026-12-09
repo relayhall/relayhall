@@ -52,7 +52,7 @@ export const GROUP_EDIT_TIER_ACTIONS: readonly string[] = ['read', 'write', 'cla
  * and `reports.account_owner_principal_id`; a Phase reads its Project's
  * owner; and build 4's `skills.owner_principal_id`, M-c, migration 162, card
  * d67e6990, whose use tier is read and `use`, and edit tier write). */
-export const GROUP_OWNABLE_TYPES: readonly string[] = ['project', 'phase', 'task', 'report', 'skill', 'blueprint'];
+export const GROUP_OWNABLE_TYPES: readonly string[] = ['project', 'phase', 'task', 'report', 'skill', 'blueprint', 'tool'];
 
 /**
  * The tier an action REQUIRES through Group ownership, or null when no tier
@@ -81,26 +81,36 @@ export interface GroupOwnerInput {
  * TRUE iff `owner` names an active Group principal of which `account` is an
  * active member, and - for the edit tier - holds a LIVE owner or manager row.
  */
+/**
+ * SQL SELECT yielding active owning Group IDs for `accountParam` at `tier`.
+ * Shares the exact active-group / active-member / live-steward predicates with
+ * `groupOwnerCondition` so CTE-backed list queries cannot drift.
+ */
+export function groupOwnerCteGroupIdsSql(accountParam: string, tier: GroupOwnerTier): string {
+  const edit = tier === 'edit'
+    ? `\n   AND ${liveStewardCondition({
+      group: 'owning_group.id',
+      account: 'owning_group_account.id',
+      roles: "ARRAY['owner', 'manager']::text[]",
+    })}`
+    : '';
+  return `SELECT owning_group.id
+  FROM principals owning_group
+  JOIN group_members owning_group_member
+    ON owning_group_member.group_id = owning_group.id
+  JOIN principals owning_group_account
+    ON owning_group_account.id = owning_group_member.account_principal_id
+   AND owning_group_account.status = 'active'
+ WHERE owning_group_account.id = ${accountParam}::uuid
+   AND owning_group.kind = 'group'
+   AND owning_group.status = 'active'${edit}`;
+}
+
 export function groupOwnerCondition(input: GroupOwnerInput): string {
   const assumed = input.assumeMembership;
   if (!assumed) {
-    const edit = input.tier === 'edit'
-      ? `\n                AND ${liveStewardCondition({
-        group: 'owning_group.id',
-        account: 'owning_group_account.id',
-        roles: "ARRAY['owner', 'manager']::text[]",
-      })}`
-      : '';
-    return `EXISTS (SELECT 1 FROM principals owning_group
-               JOIN group_members owning_group_member
-                 ON owning_group_member.group_id = owning_group.id
-               JOIN principals owning_group_account
-                 ON owning_group_account.id = owning_group_member.account_principal_id
-                AND owning_group_account.status = 'active'
-              WHERE owning_group.id = ${input.owner}
-                AND owning_group.kind = 'group'
-                AND owning_group.status = 'active'
-                AND owning_group_account.id = ${input.account}::uuid${edit})`;
+    const base = groupOwnerCteGroupIdsSql(input.account, input.tier);
+    return `EXISTS (${base.replace('SELECT owning_group.id', 'SELECT 1').replace('WHERE ', `WHERE owning_group.id = ${input.owner}\n   AND `)})`;
   }
   const realEdit = input.tier === 'edit'
     ? `\n                  AND ${liveStewardCondition({

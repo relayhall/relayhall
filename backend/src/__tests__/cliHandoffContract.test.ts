@@ -4,6 +4,8 @@
  * on the fast tier. The routes, the act session and the sweeper are measured
  * over real rows in `cliHandoffsLive.test.ts`.
  */
+import fs from 'fs';
+import path from 'path';
 import { canonicalize, canonicalSha256, CanonicalJsonError } from '../utils/jcs';
 import {
   HANDOFF_ACTS, HANDOFF_BODY_LIMIT_BYTES, READ_HANDOFF_ACT, RENDERABLE_APPROVAL_KINDS, APPROVAL_APPROVE_FIELDS,
@@ -47,6 +49,7 @@ describe('the act registry (design 5, R4)', () => {
     expect(HANDOFF_ACTS.map((row) => row.name)).toEqual([
       'approval.approve', 'approval.deny', 'grant.revoke', 'grant.bulk_revoke', 'knowledge.source.register',
       'knowledge.shared-writer.add', 'knowledge.shared-writer.remove',
+      'knowledge.repository.rebuild', 'knowledge.repository.attach', 'knowledge.repository.unregister',
     ]);
     expect(READ_HANDOFF_ACT).toBe('approvals.read');
     expect(HANDOFF_ACTS.map((row) => `${row.method} ${row.template} ${row.stepUpAction}`)).toEqual([
@@ -55,6 +58,9 @@ describe('the act registry (design 5, R4)', () => {
       'POST /knowledge-source-registrations knowledge.source.register',
       'POST /knowledge-shared-writers knowledge.shared-writer.add',
       'POST /knowledge-shared-writers/remove knowledge.shared-writer.remove',
+      'POST /knowledge-repositories/:id/rebuild knowledge.repository.rebuild',
+      'POST /knowledge-repositories/:id/attachments knowledge.repository.attach',
+      'POST /knowledge-repositories/:id/unregister knowledge.repository.unregister',
     ]);
     expect(HANDOFF_BODY_LIMIT_BYTES).toBe(65536);
   });
@@ -90,7 +96,7 @@ describe('the act registry (design 5, R4)', () => {
     expect(RENDERABLE_CHANGE_TARGET_TYPES.filter((type) => (UNRENDERED_CHANGE_TARGET_TYPES as readonly string[]).includes(type))).toEqual([]);
     expect([...UNRENDERED_CHANGE_TARGET_TYPES]).toEqual(['knowledge.source_register', 'knowledge.source_certificate',
       // Repository map RM-1 (E538): no hand-off renderer for the three repository targets in RM-1.
-      'knowledge.repository_attach', 'knowledge.repository_unregister', 'knowledge.repository_erase',
+      'knowledge.repository_erase',
       // Note erase design v1.4 section 6: decided on the dashboard only.
       'knowledge.note_erase',
       // DD-7 (document door section 10): so is a document erasure.
@@ -99,7 +105,6 @@ describe('the act registry (design 5, R4)', () => {
       'knowledge.source_configuration',
       // F2-MAIN S1 tranche 1:
       'service.lifecycle', 'knowledge.source_retire',
-      'knowledge.repository_register', 'knowledge.repository_update', 'knowledge.repository_detach',
       'blueprint.lifecycle',
       // F2-MAIN T2a:
       'task.archive', 'task.delete', 'phase.delete', 'report.delete', 'task.owner_completion',
@@ -123,7 +128,18 @@ describe('the act registry (design 5, R4)', () => {
       'gateway.installation_bind', 'gateway.venue_bind', 'gateway.venue_override',
       'identity.platform_link_revoke',
       // CodeMap v2 RM-1b (E961(b)): its hand-off row and renderer ship with RM-6.
-      'knowledge.repository_rebuild']);
+      // F9 Tool Registry Slice 1 (E1053): decided via Approvals Hub / REST, no CLI hand-off renderer.
+      'tool.connector.enable', 'tool.connector.disable', 'tool.connector.owner', 'tool.manager_group.set',
+      // F8 v1.1 (E1116):
+      'gateway.broker_audience', 'gateway.watchdog_override',
+      // SD-C1 (E1298): decided on the dashboard.
+      'task.connector_selection', 'service.selectability_share',
+      // Execution Options v3.8 Slice X5 (E1368): decided on the dashboard.
+      'task.execution_settings',
+      // F7-QUOTA S2 (card 5908f92c): decided on the dashboard by an administrator.
+      'principal.quota',
+      // Runner identity S1 (card 7ad3f3f0): decided on the dashboard by an administrator.
+      'connector.invoker_disclosure']);
     for (const targetType of UNRENDERED_CHANGE_TARGET_TYPES) {
       expect(approvalRenderable({ kind: 'change', change: { targetType } })).toEqual({ ok: false, kind: `change:${targetType}` });
     }
@@ -244,5 +260,42 @@ describe('the doors (design 7.2, 9.1, 10)', () => {
     expect(counter.blocked('k')).toBeGreaterThan(0);
     now = 1000;
     expect([counter.blocked('k'), counter.hit('k')]).toEqual([0, 0]);
+  });
+
+  it('maintains deterministic four-plane parity across CLI, REST, Dashboard, and stated MCP omission', () => {
+    const repoRoot = path.resolve(__dirname, '../../..');
+    const cliMain = fs.readFileSync(path.join(repoRoot, 'cli/relayhall'), 'utf8');
+    const cliHandoff = fs.readFileSync(path.join(repoRoot, 'cli/relayhall_handoff.py'), 'utf8');
+    const frontendModel = fs.readFileSync(path.join(repoRoot, 'frontend/src/components/cliHandoff/cliHandoff.ts'), 'utf8');
+    const frontendTarget = fs.readFileSync(path.join(repoRoot, 'frontend/src/components/cliHandoff/CliHandoffTarget.tsx'), 'utf8');
+    const requesterControl = fs.readFileSync(path.join(repoRoot, 'frontend/src/components/connections/CliHandoffRequesterControl.tsx'), 'utf8');
+    const docsCli = fs.readFileSync(path.join(repoRoot, 'docs/cli.md'), 'utf8');
+
+    // Every act row + READ_HANDOFF_ACT (`approvals.read`) has a matching frontend renderer & act wording.
+    for (const renderer of [...new Set(HANDOFF_ACTS.map((row) => row.renderer)), 'approvals-read']) {
+      expect(frontendModel).toContain(`'${renderer}'`);
+      expect(frontendTarget).toContain(`case '${renderer}':`);
+    }
+    for (const act of [...HANDOFF_ACTS.map((row) => row.name), READ_HANDOFF_ACT]) {
+      expect(frontendModel).toContain(act === READ_HANDOFF_ACT ? '[READ_HANDOFF_ACT]:' : `'${act}':`);
+    }
+
+    // CLI shares the exact approve-drawer fields, code-verifier header, and hand-off verbs documented in docs/cli.md.
+    const approveFieldsMatch = /APPROVAL_APPROVE_FIELDS = \(([\s\S]*?)\)/.exec(cliMain);
+    expect(approveFieldsMatch).not.toBeNull();
+    const cliApproveFields = [...approveFieldsMatch![1].matchAll(/['"]([A-Za-z]+)['"]/g)].map((m) => m[1]);
+    expect([...cliApproveFields].sort()).toEqual([...APPROVAL_APPROVE_FIELDS].sort());
+    expect(cliHandoff.toLowerCase()).toContain(CODE_VERIFIER_HEADER.toLowerCase());
+    for (const row of HANDOFF_ACTS) {
+      expect(docsCli).toContain(row.template.replace(':id', '{id}'));
+    }
+    expect(docsCli).toContain('GET /auth/cli-handoffs/{id}/status');
+    expect(docsCli).toContain('approvals list');
+
+    // Requester flag toggle stays on REST + Dashboard (`CliHandoffRequesterControl`) and off CLI & MCP.
+    expect(requesterControl).toContain('/cli-handoff-requester');
+    expect(cliMain).not.toContain('cli-handoff-requester');
+    expect(cliHandoff).not.toContain('cli-handoff-requester');
+    expect(MCP_TOOLS.map((tool) => tool.name).filter((name) => /handoff|hand_off|cli_session|requester/.test(name))).toEqual([]);
   });
 });

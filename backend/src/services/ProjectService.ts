@@ -10,6 +10,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { ResourceContractError } from './ProjectResourceService';
 import { lifecyclePolicyService } from './LifecyclePolicyService';
 import { feedEventService } from './FeedEventService';
+import { syncTaskReadiness } from '../utils/taskReadiness';
 import type { AuditActor } from './AuditService';
 import {
   CREATION_DEFAULT_ORIGIN,
@@ -57,6 +58,9 @@ export interface Project extends BlueprintProvenanceFields {
   inboxPhaseId: string | null;
   /** Card 41e24358 (migration 155): the Verifier new cards inherit; written only by PUT /projects/:id/default-verifier. */
   defaultVerifierPrincipalId: string | null;
+  defaultShepherdPrincipalId: string | null;
+  defaultMaxRunRetries: number;
+  stallTimeoutMinutes: number;
   /** Opaque revision, rotated on every mutation; If-Match binds it. */
   revision: string;
   is_hidden?: boolean;
@@ -85,6 +89,8 @@ export interface UpdateProjectInput {
   is_hidden?: boolean;
   /** undefined leaves it unchanged; null clears it; a UUID names a Phase of THIS Project. */
   inboxPhaseId?: string | null;
+  defaultMaxRunRetries?: number;
+  stallTimeoutMinutes?: number;
 }
 
 /**
@@ -306,6 +312,9 @@ export class ProjectService {
       ...ownerFactsOf(row, row.owner_principal_id ?? null),
       inboxPhaseId: row.inbox_phase_id ?? null,
       defaultVerifierPrincipalId: row.default_verifier_principal_id ?? null,
+      defaultShepherdPrincipalId: row.default_shepherd_principal_id ?? null,
+      defaultMaxRunRetries: row.default_max_run_retries !== undefined && row.default_max_run_retries !== null ? Number(row.default_max_run_retries) : 3,
+      stallTimeoutMinutes: row.stall_timeout_minutes !== undefined && row.stall_timeout_minutes !== null ? Number(row.stall_timeout_minutes) : 30,
       revision: row.revision,
       is_hidden: row.is_hidden || false,
       created_at: row.created_at,
@@ -460,6 +469,14 @@ export class ProjectService {
         params.push(input.inboxPhaseId);
       }
 
+      if (input.defaultMaxRunRetries !== undefined) {
+        updates.push(`default_max_run_retries = $${paramIndex++}`);
+        params.push(input.defaultMaxRunRetries);
+      }
+      if (input.stallTimeoutMinutes !== undefined) {
+        updates.push(`stall_timeout_minutes = $${paramIndex++}`);
+        params.push(input.stallTimeoutMinutes);
+      }
       if (updates.length > 0) {
         params.push(id);
         await client.query(
@@ -497,6 +514,10 @@ export class ProjectService {
         });
         await client.query(
           `UPDATE projects SET status = 'archived', revision = gen_random_uuid(), updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+          [id],
+        );
+        await client.query(
+          'DELETE FROM task_readiness WHERE task_id IN (SELECT id FROM tasks WHERE project_id = $1)',
           [id],
         );
       }
@@ -539,6 +560,13 @@ export class ProjectService {
           `UPDATE projects SET status = 'active', revision = gen_random_uuid(), updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
           [id],
         );
+        const readyCandidates = await client.query(
+          `SELECT id FROM tasks WHERE project_id = $1 AND status = 'todo' AND auto_start = TRUE AND execution_service_id IS NOT NULL ORDER BY id`,
+          [id],
+        );
+        for (const candidate of readyCandidates?.rows ?? []) {
+          await syncTaskReadiness(client, String(candidate.id), null);
+        }
       }
       await client.query('COMMIT');
       return await this.getById(id);

@@ -13,6 +13,7 @@ import { ObjectPageShell, ObjectPageState } from '../components/objectPage/Objec
 import { useObjectPageLoader } from '../components/objectPage/useObjectPageLoader';
 import { ContextPreviewTrigger } from '../components/BriefContextPreview';
 import { ShareButton } from '../components/access/ShareButton';
+import { OpenInAccessMapLink } from '../components/accessMap/OpenInAccessMapLink';
 import { RequestChangeDrawerButton } from '../components/approvals/RequestChangeDrawer';
 import { SkillLinkButton } from '../components/skills/SkillLinkButton';
 import { mayWriteSkills } from '../components/skills/skillPermissions';
@@ -140,6 +141,7 @@ function SkillPageView({ skill, route, onUnavailable }: {
           <>
             {!draftPage && <ContextPreviewTrigger />}
             <ShareButton objectType="skill" objectId={current.id} objectTitle={current.name} onChanged={() => { void refreshSkill(); }} />
+            <OpenInAccessMapLink nodeId={`skill:${current.id}`} />
             <RequestChangeDrawerButton target={{ kind: 'skill', skillId: current.id, skillName: current.name }} />
             {mayWriteSkills(scopes) && !draftPage && <SkillLinkButton to={skillDraftPath(current.id)} icon={<Pencil size={16} />}>New draft</SkillLinkButton>}
           </>

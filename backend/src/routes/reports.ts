@@ -1,7 +1,9 @@
 import { ForbiddenFault, ProjectTargetNotFoundFault } from '../utils/httpErrors';
 import { logCaughtFailure } from '../utils/secretSafeLog';
 import { idempotent, lockReportCreateReceipt, prepareReportCreateResponse } from '../middleware/idempotency';
-import { actorFromRequest, authorizedReportProjectTarget } from '../middleware/sharedAuthorization';
+import { actorFromRequest, authorizedReportProjectTarget, displayActDecision } from '../middleware/sharedAuthorization';
+// Card 1528ae7b: a Report answer's task_ids name only Tasks the caller may read.
+import { narrowReportAnswer, narrowReportAnswers, readableLinkedTaskIds } from '../middleware/taskAnswer';
 import { ADMINISTRATOR_ROLES, isReportsProjectAccessEnabled } from '../services/AuthorizationService';
 import { reportsAccessDryRunService } from '../services/ReportsAccessDryRunService';
 import { auditActorFromRequest } from '../utils/auditActor';
@@ -10,7 +12,7 @@ import { pool } from '../db/connection';
 import { grantService, GrantError } from '../services/GrantService';
 // reports.ts - API endpoints for reports/notes management
 import { Router, Request, Response } from 'express';
-import { filterVisiblePromotions, filterVisibleReports } from '../services/ReportVisibility';
+import { filterVisiblePromotions, filterVisibleReports, reportListVisibility } from '../services/ReportVisibility';
 import type { AuthRequest } from '../middleware/auth';
 import { reportManager, REPORT_TEXT_LIMITS } from '../services/ReportManager';
 import { rejectInvalidReportIdParam } from '../utils/reportIds';
@@ -238,6 +240,18 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
     }
     const include_archived = req.query.include_archived === 'true';
 
+    // E1191 (S-PERF-REPORTS): `fields=summary` lists every item without its
+    // body; any other value is refused rather than silently ignored.
+    const fields = req.query.fields as string | undefined;
+    if (fields !== undefined && fields !== 'summary') {
+      res.status(400).json({
+        success: false,
+        error: "fields must be 'summary'",
+        code: 'INVALID_FIELDS',
+      });
+      return;
+    }
+
     const taskId = req.query.taskId as string | undefined;
     if (taskId !== undefined && !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(taskId)) {
       res.status(400).json({
@@ -256,10 +270,17 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
       include_deleted,
       status: status as 'active' | 'archived' | undefined,
       include_archived,
-    }, (rows) => filterVisibleReports(req as AuthRequest, rows));
+      fields: fields as 'summary' | undefined,
+    // E1191 (S-PERF-REPORTS): visibility is a conjunct of the COUNT and of the
+    // page (the shared report list scope and the promotion narrowings, the same
+    // rule as filterVisibleReports; parity: reportsListInQueryLive), instead of
+    // authorizing every matching Report in Node on every page.
+    }, reportListVisibility(req as AuthRequest));
 
     // Recheck fetched content: visibility may change after the count/page decision.
-    const reports = await filterVisibleReports(req as AuthRequest, result.reports);
+    // Card 1528ae7b: each Report's task_ids name only Tasks this caller may read.
+    const reports = await filterVisibleReports(req as AuthRequest, result.reports)
+      .then((visible) => narrowReportAnswers(req as AuthRequest, visible));
     res.json({
       success: true,
       reports,
@@ -355,7 +376,12 @@ router.get('/:id', async (req: Request, res: Response): Promise<void> => {
       res.status(404).json({ success: false, error: 'Report not found' });
       return;
     }
-    res.json({ success: true, report: visible[0] });
+    const authReq = req as AuthRequest;
+    const narrowed = await narrowReportAnswer(authReq, visible[0]);
+    const deleteDecision = !visible[0].deleted_at
+      ? await displayActDecision(authReq, 'DELETE', `/reports/${visible[0].id}`)
+      : { allowed: false, reason: null };
+    res.json({ success: true, report: { ...narrowed, canDelete: deleteDecision.allowed } });
   } catch (err) {
     const errorId = logCaughtFailure('[Reports API] Error getting report:', err);
     res.status(500).json({
@@ -449,7 +475,7 @@ router.post('/', idempotent('report.create'), validateReportBody, async (req: Re
         data.project_id = resolvedProjectId;
       }
       const report = await reportManager.create(data, reportActor(req));
-      res.status(201).json({ success: true, report });
+      res.status(201).json({ success: true, report: await narrowReportAnswer(req as AuthRequest, report) });
       return;
     }
     if (['task-stream', 'native-execution', 'native-review'].includes(origin) || (origin === 'gateway' && !currentGatewayOboContext())) {
@@ -474,7 +500,7 @@ router.post('/', idempotent('report.create'), validateReportBody, async (req: Re
       await grantService.createForReportCreator(transaction.client, report.id, authorization, audit);
       // The references are written in the same creation transaction (I2).
       for (const task of linkTasks) await taskReportLinkService.writeLink(transaction.client, task, report.id, linkActor!, 'report-create');
-      return prepareReportCreateResponse(res, transaction.client, { success: true, report });
+      return prepareReportCreateResponse(res, transaction.client, { success: true, report: await narrowReportAnswer(req as AuthRequest, report) });
     }, 'ordinary', { isolation: 'read-committed' });
     publish();
   } catch (err) {
@@ -542,12 +568,23 @@ router.patch('/:id', validateReportBody, async (req: Request, res: Response): Pr
       delete updates.task_ids;
       const existing = await reportManager.getById(req.params.id);
       if (!existing) { res.status(404).json({ success: false, error: 'Report not found' }); return; }
-      const current = new Set((existing.task_ids || []).map((id) => String(id).toLowerCase()));
-      if ([...current].some((id) => !wanted.includes(id))) {
+      // Card 1528ae7b: the caller reads only the Tasks it may read in task_ids,
+      // so a removal is judged against exactly those. A hidden linked Task is
+      // neither required in the body nor counted as removed (its link stays).
+      const visibleCurrent = await readableLinkedTaskIds(req as AuthRequest, [existing]);
+      // Already in task_ids, visible or not (V-78 C3). Every id outside the
+      // visible set still meets the link door below, so an unreadable Task is
+      // refused alike whether it is linked or not; one the door admits that is
+      // already linked (Task write standing without tasks:read) is a no-op:
+      // a second live Reference row is never written for it.
+      const alreadyLinked = new Set((existing.task_ids || []).map((id) => String(id).toLowerCase()));
+      if ([...visibleCurrent].some((id) => !wanted.includes(id.toLowerCase()))) {
         sendApiError(res, 409, 'TASK_REPORT_UNLINK_ROUTE_REQUIRED', UNLINK_ROUTE_REQUIRED_MESSAGE, undefined, { field: 'task_ids' });
         return;
       }
-      const added = wanted.filter((id) => !current.has(id));
+      // Judged against the visible set too, so a hidden linked Task named in the
+      // body meets the link door exactly as any Task the caller cannot read does.
+      const added = wanted.filter((id) => !visibleCurrent.has(id));
       if (added.length > 0) {
         const linkActor = linkDoorActor(req);
         if (!linkActor) {
@@ -565,7 +602,12 @@ router.patch('/:id', validateReportBody, async (req: Request, res: Response): Pr
           linked = updates.project_id !== undefined && isReportsProjectAccessEnabled('reportFiling')
             ? await reportManager.update(req.params.id, updates, reportActor(req), client, resolveReportProject)
             : await reportManager.update(req.params.id, updates, reportActor(req), client);
-          if (linked) for (const task of tasks) await taskReportLinkService.writeLink(client, task, req.params.id, linkActor, 'report-update');
+          if (linked) {
+            for (const task of tasks) {
+              if (alreadyLinked.has(String(task.id).toLowerCase())) continue;
+              await taskReportLinkService.writeLink(client, task, req.params.id, linkActor, 'report-update');
+            }
+          }
           await client.query('COMMIT');
         } catch (error) {
           await client.query('ROLLBACK').catch(() => undefined);
@@ -574,7 +616,7 @@ router.patch('/:id', validateReportBody, async (req: Request, res: Response): Pr
           client.release();
         }
         if (!linked) { res.status(404).json({ success: false, error: 'Report not found' }); return; }
-        res.json({ success: true, report: await reportManager.getById(req.params.id) });
+        res.json({ success: true, report: await narrowReportAnswer(req as AuthRequest, await reportManager.getById(req.params.id)) });
         return;
       }
     }
@@ -587,7 +629,7 @@ router.patch('/:id', validateReportBody, async (req: Request, res: Response): Pr
       return;
     }
 
-    res.json({ success: true, report });
+    res.json({ success: true, report: await narrowReportAnswer(req as AuthRequest, report) });
   } catch (err) {
     if (err instanceof Error && err.message === 'TASK_REPORT_ROUTE_REQUIRED') {
       res.status(409).json({ success: false, code: 'TASK_REPORT_ROUTE_REQUIRED', error: 'Maintain this Report through its Task; handed-over Reports are read-only' });
@@ -628,7 +670,7 @@ router.post('/:id/archive', async (req: Request, res: Response): Promise<void> =
       res.status(404).json({ success: false, error: 'Report not found or not active' });
       return;
     }
-    res.json({ success: true, report });
+    res.json({ success: true, report: await narrowReportAnswer(req as AuthRequest, report) });
   } catch (err) {
     if (sendFlatReviewContention(res, err)) return;
     const errorId = logCaughtFailure('[Reports API] Error archiving report:', err);
@@ -653,10 +695,57 @@ router.post('/:id/unarchive', async (req: Request, res: Response): Promise<void>
       res.status(404).json({ success: false, error: 'Report not found or not archived' });
       return;
     }
-    res.json({ success: true, report });
+    res.json({ success: true, report: await narrowReportAnswer(req as AuthRequest, report) });
   } catch (err) {
     if (sendFlatReviewContention(res, err)) return;
     const errorId = logCaughtFailure('[Reports API] Error unarchiving report:', err);
+    res.status(500).json({
+      success: false,
+      error: 'The report could not be restored',
+      code: 'REPORT_RESTORE_FAILED',
+      errorId,
+    });
+  }
+});
+
+/**
+ * POST /reports/:id/restore
+ * Owner ruling E1375 ("Owner and admins"): restore a soft-deleted report and
+ * return the list of principals who can read it afterwards.
+ */
+router.post('/:id/restore', async (req: Request, res: Response): Promise<void> => {
+  if (rejectInvalidReportIdParam(req.params.id, res)) return;
+  try {
+    const auth = req as AuthRequest;
+    const auditActor = auditActorFromRequest(auth);
+    const result = await reportManager.restore(req.params.id, {
+      ...auditActor,
+      sessionId: auth.sessionId,
+      authorization: auth.authorizationActor ?? (auth.principal?.id ? actorFromRequest(auth) : undefined),
+      legacyDashboard: !auth.principal?.id && auth.userId === 'dashboard_user',
+    });
+    if (result.status === 'not-found' || result.status === 'concealed') {
+      sendApiError(res, 404, 'RESOURCE_NOT_FOUND', 'Resource not found');
+      return;
+    }
+    if (result.status === 'forbidden') {
+      sendApiError(res, 403, 'REPORT_RESTORE_FORBIDDEN', 'Only the Report owner or an administrator may restore a deleted Report');
+      return;
+    }
+    if (result.status === 'not-deleted') {
+      sendApiError(res, 409, 'REPORT_NOT_DELETED', 'Report is not deleted');
+      return;
+    }
+    if (result.status !== 'restored') return;
+    res.json({
+      success: true,
+      report: await narrowReportAnswer(auth, result.report),
+      readers: result.readers,
+      readAccess: result.readAccess,
+    });
+  } catch (err) {
+    if (sendFlatReviewContention(res, err)) return;
+    const errorId = logCaughtFailure('[Reports API] Error restoring report:', err);
     res.status(500).json({
       success: false,
       error: 'The report could not be restored',

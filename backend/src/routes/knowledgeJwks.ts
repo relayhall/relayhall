@@ -31,8 +31,9 @@ import { logCaughtFailure } from '../utils/secretSafeLog';
 const router = Router();
 
 export const KNOWLEDGE_ASSERTION_JWKS_SUFFIX = '/knowledge-assertion-jwks';
+export const RELAYHALL_ASSERTION_JWKS_SUFFIX = '/relayhall-assertion-jwks';
 
-router.get(KNOWLEDGE_ASSERTION_JWKS_SUFFIX, (_req: Request, res: Response): void => {
+function serveAssertionJwks(_req: Request, res: Response): void {
   try {
     // A deployment that signs no assertions publishes an EMPTY key set rather
     // than a 500: "this deployment has no knowledge keys" is a true and
@@ -46,6 +47,9 @@ router.get(KNOWLEDGE_ASSERTION_JWKS_SUFFIX, (_req: Request, res: Response): void
     const errorId = logCaughtFailure('[Knowledge JWKS] serve failed:', e);
     sendApiError(res, 500, 'INTERNAL_ERROR', 'Failed to serve the knowledge assertion key set', undefined, { errorId });
   }
-});
+}
+
+router.get(KNOWLEDGE_ASSERTION_JWKS_SUFFIX, serveAssertionJwks);
+router.get(RELAYHALL_ASSERTION_JWKS_SUFFIX, serveAssertionJwks);
 
 export default router;

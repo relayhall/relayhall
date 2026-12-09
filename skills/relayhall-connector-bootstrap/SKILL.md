@@ -101,6 +101,25 @@ other harness it prints manual instructions and installs nothing: report that
 limit as it is. Never copy this Skill's text into the local file; the registry
 stays authoritative.
 
+A connector set up through pairing (the agent-first path) was installed by
+`relayhall connector install --pair-stdin`, which writes the same pointer, so
+the rules above apply unchanged. If this session is the one that ran that
+setup:
+
+- Before installing, the setup prompt has you run `connector status` from the
+  downloaded client. Stop only when one listed connector shows both the harness
+  and the board the prompt names; a connector with that harness on another
+  board, or another harness on this board, is not a match. If the installer
+  then refuses because the MCP entry belongs to another connector, it has
+  changed nothing: report that and stop.
+- The installer prints three words and waits. Show the person those words.
+  The person who owns the connection checks them and approves the device on
+  the RelayHall page (for a code made in their own terminal, they approve it
+  there); you never approve it yourself.
+- Adding another computer to a connection is the person's act too, from the
+  page or their own terminal. A connector credential cannot make a pairing
+  code: report a request for one as a gap.
+
 ## 5. Context and readiness
 
 Read the project Charter with `relayhall_charter_get` and the brief of any Task
@@ -161,10 +180,12 @@ When a granted knowledge source declares notes support:
 
 ### Documents
 
-Document bytes never travel over MCP: use the CLI to upload, verify and download
-documents (`relayhall knowledge upload <file> [--target ...] [--attached-to <handle>] [--commit]`,
-`relayhall knowledge download <handle> -o <file>`, and
-`relayhall knowledge status <handle>`), and use the MCP document tools
+Document uploads never travel over MCP; reads may (`relayhall_knowledge_source_get`
+returns authorized byte windows of 256 KiB). Use the CLI to upload, verify and download
+whole documents (`relayhall knowledge upload <file> [--target ... | --group <uuid>] [--attached-to <handle>] [--commit]`,
+`relayhall knowledge download <handle> -o <file>`,
+`relayhall knowledge status <handle>`, and
+`relayhall knowledge retire <handle>`), and use the MCP document tools
 (`relayhall_knowledge_document_preview`, `relayhall_knowledge_document_commit`,
 `relayhall_knowledge_document_retire`, `relayhall_knowledge_document_status`)
 for metadata-only review, commit, retirement and digestion status under

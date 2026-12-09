@@ -89,7 +89,11 @@ import { scopesForRole } from '../utils/identityScopes';
 import { resolveActorRole } from '../utils/taskAutomationRole';
 import { groupOwnerCondition } from '../utils/groupOwnerCondition';
 import type { AssumedGroupMembership } from '../utils/liveStewardCondition';
-import { canReadObjectForPage, EXPLORER_OBJECT_TYPES } from '../utils/objectPageScope';
+import type { SimulationAssumption } from '../utils/simulationAssumption';
+import {
+  admittedCoordinateRows, admittedSelectorRules, canReadObjectForPage, EXPLORER_OBJECT_TYPES, isExplorerObjectType,
+  readableObjectIds,
+} from '../utils/objectPageScope';
 import { ownerFactsSql } from '../utils/ownerFacts';
 import { RequestFaultError } from '../utils/httpErrors';
 import type { GrantResourceType } from './GrantService';
@@ -143,7 +147,7 @@ const NOMINATION_RANK: Record<string, number> = { grant: 1, 'object-role': 1, 'b
  * evaluator gains cannot be left out of nomination silently.
  */
 export const SHAPE_PRINCIPAL_KEYS = [
-  'owner', 'accountOwner', 'creator', 'spawnedBy', 'claimant', 'shepherd', 'verifier', 'projectOwner',
+  'owner', 'accountOwner', 'creator', 'spawnedBy', 'claimant', 'shepherd', 'verifier', 'intendedAssignee', 'projectOwner',
   'assignedClaimPrincipal',
 ] as const;
 export const SHAPE_PRINCIPAL_LIST_KEYS = ['taskEvidenceReaders'] as const;
@@ -153,6 +157,13 @@ export const SHAPE_NON_PRINCIPAL_KEYS = [
   'restrictedAccess', 'inheritanceAnchor', 'assignedClaimEligible',
   // Owner ruling E462 S4b: `verification_none`, a flag the guard SQL reads by the Task id.
   'verificationNone',
+  // Card e48fff86 (E1247): the Report tombstone column the deleted-Report gate
+  // reads. It names no principal; the gate's owner arms read `owner` and
+  // `accountOwner`, already classified.
+  'deletedAt',
+  // Card 0a0c9ef6: unjoined direct Task account-owner coordinate for CTE
+  // list reads; already nominated through `accountOwner` and `projectOwner`.
+  'directAccountOwner',
 ] as const;
 
 /**
@@ -161,12 +172,14 @@ export const SHAPE_NON_PRINCIPAL_KEYS = [
  * literal `sqlCondition` can emit and requires each to be in exactly one list.
  */
 export const NOMINATED_BASES = [
-  'owner', 'claimant', 'shepherd', 'verifier', 'legacy-verifier', 'initiator', 'task-evidence-reader',
+  'owner', 'claimant', 'shepherd', 'verifier', 'intended-assignee', 'legacy-verifier', 'initiator', 'task-evidence-reader',
   'bound-task-context', 'grant', 'profile', 'inherited-project-grant', 'group-owner', 'group-project-owner',
   'role-grant', 'assigned-connector-claim', 'delegation-chain', 'account-owner', 'account-group-owner',
   'account-group-project-owner',
   // Owner ruling E462 S4b: a bound `verifier` Agent, nominated as a bound Agent (bound-task-context).
   'verifier-agent',
+  // TRM Shepherd execution delta v2 section 3.3: a bound `shepherd` Agent (a Shepherd run), nominated the same way.
+  'shepherd-agent',
   'project-report-read',
   'object-role',
   'inherited-project-role',
@@ -304,6 +317,16 @@ export class AccessExplorerService {
   async verdict(actor: AuthorizationActor, type: ExplorerType, objectId: string, queryable: Queryable = pool)
     : Promise<ActionVerdict[]> {
     const { from, resource } = authorizationRepository.sqlResource(type as GrantResourceType);
+    return this.verdictOn(actor, from, resource, objectId, queryable);
+  }
+
+  /**
+   * The same evaluator render as `verdict`, over an explicit `{from, resource}`
+   * shape: the access map's "why" uses it for the cut-down Project shape that
+   * `project-report-read` is decided on (card a82bd9df).
+   */
+  async verdictOn(actor: AuthorizationActor, from: string, resource: AuthorizationSqlResource, objectId: string, queryable: Queryable = pool)
+    : Promise<ActionVerdict[]> {
     const params: unknown[] = [objectId];
     const columns: string[] = [];
     const plan: Array<{ action: AuthorizationAction; column: string; sources: Array<{ basis: string; column: string }> }> = [];
@@ -398,11 +421,140 @@ export class AccessExplorerService {
     }));
   }
 
+  private explorerBaseTable(type: ExplorerType): string {
+    switch (type) {
+      case 'project': return 'projects sim_obj';
+      case 'phase': return 'phases sim_obj';
+      case 'task': return 'tasks sim_obj';
+      case 'report': return 'reports sim_obj';
+      case 'skill': return 'skills sim_obj';
+      case 'blueprint': return 'blueprints sim_obj';
+      case 'personality': return 'personalities sim_obj';
+      case 'service': return 'services sim_obj';
+      case 'tool': return 'services sim_obj';
+    }
+  }
+
+  private buildAssumptionFilterSql(
+    actor: AuthorizationActor,
+    type: ExplorerType,
+    assume: SimulationAssumption,
+    simulatorActor: AuthorizationActor,
+    mode: 'delta' | 'gives',
+    simulatorArm: { possible: boolean; sql: string; baseParams: unknown[] },
+  ): { possible: boolean; from: string; whereSql: string; params: unknown[] } {
+    if (!simulatorArm.possible) {
+      return { possible: false, from: '', whereSql: 'FALSE', params: [] };
+    }
+    const reportsProjectAccess = authorizationService.isReportsProjectAccessEnabled('sqlCondition');
+    const { from, resource } = authorizationRepository.sqlResource(type as GrantResourceType, { reportsProjectAccess });
+    const params: unknown[] = [...simulatorArm.baseParams];
+
+    const afterDecision = authorizationService.sqlCondition(actor, 'read', resource, params.length + 1, {
+      reportsProjectAccess,
+      assumeSimulation: assume,
+    });
+    if (afterDecision.sql === 'FALSE') {
+      return { possible: false, from: '', whereSql: 'FALSE', params: [] };
+    }
+    const afterClause = afterDecision.sql === 'TRUE'
+      ? 'TRUE'
+      : (() => {
+        params.push(...afterDecision.params);
+        return `EXISTS (SELECT 1 FROM ${from} WHERE ${resource.id} = sim_obj.id AND (${afterDecision.sql}))`;
+      })();
+
+    // Subtract what `actor` (either the disclosable candidate in 'delta' mode
+    // or the blank standard Account in 'gives' mode) already reads before the
+    // simulated change, so pre-existing board-wide 'shared'/'public' items
+    // are never reported as newly gained by the simulated change.
+    void mode;
+    let deltaClause = '';
+    const beforeDecision = authorizationService.sqlCondition(actor, 'read', resource, params.length + 1, {
+      reportsProjectAccess,
+    });
+    if (beforeDecision.sql === 'TRUE') {
+      return { possible: false, from: '', whereSql: 'FALSE', params: [] };
+    }
+    if (beforeDecision.sql !== 'FALSE') {
+      params.push(...beforeDecision.params);
+      deltaClause = ` AND NOT EXISTS (SELECT 1 FROM ${from} WHERE ${resource.id} = sim_obj.id AND (${beforeDecision.sql}))`;
+    }
+
+    // `simulatorActor` drives `simulatorArm` (computed from sqlAdmittedObjectArm), keeping S2 & R2 parity.
+    void simulatorActor;
+    return {
+      possible: true,
+      from: this.explorerBaseTable(type),
+      whereSql: `(${simulatorArm.sql}) AND (${afterClause})${deltaClause}`,
+      params,
+    };
+  }
+
+  /**
+   * Generalized read-only set-wise counter (E1299, §B.2) removing the 48-id cut:
+   * computes COUNT(*) over candidate after-assumption (minus before when delta)
+   * intersected with simulator visibility, inside the caller's read-only TX.
+   */
+  async countWithAssumption(
+    actor: AuthorizationActor,
+    type: ExplorerType,
+    assume: SimulationAssumption,
+    simulatorActor: AuthorizationActor,
+    mode: 'delta' | 'gives',
+    simulatorArm: { possible: boolean; sql: string; baseParams: unknown[] },
+    queryable: Queryable = pool,
+  ): Promise<number> {
+    const spec = this.buildAssumptionFilterSql(actor, type, assume, simulatorActor, mode, simulatorArm);
+    if (!spec.possible) return 0;
+    const res = await queryable.query(`SELECT COUNT(*)::int AS cnt FROM ${spec.from} WHERE ${spec.whereSql}`, spec.params);
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  /**
+   * Keyset-paged simulation item reader strictly AFTER hiding (`R3`):
+   * pages `(sim_obj.id) > $afterId ORDER BY sim_obj.id ASC LIMIT $limit + 1`.
+   */
+  async pageWithAssumption(
+    actor: AuthorizationActor,
+    type: ExplorerType,
+    assume: SimulationAssumption,
+    simulatorActor: AuthorizationActor,
+    mode: 'delta' | 'gives',
+    simulatorArm: { possible: boolean; sql: string; baseParams: unknown[] },
+    afterId: string | null,
+    limit: number,
+    queryable: Queryable = pool,
+  ): Promise<{ ids: string[]; hasMore: boolean }> {
+    const spec = this.buildAssumptionFilterSql(actor, type, assume, simulatorActor, mode, simulatorArm);
+    if (!spec.possible || limit <= 0) return { ids: [], hasMore: false };
+    const params = [...spec.params];
+    let afterSql = '';
+    if (afterId) {
+      params.push(afterId);
+      afterSql = ` AND sim_obj.id > $${params.length}::uuid`;
+    }
+    params.push(limit + 1);
+    const limitIdx = params.length;
+    const res = await queryable.query(
+      `SELECT sim_obj.id::text AS id
+         FROM ${spec.from}
+        WHERE ${spec.whereSql}${afterSql}
+        ORDER BY sim_obj.id ASC
+        LIMIT $${limitIdx}`,
+      params,
+    );
+    const rows = res.rows.map((r) => String(r.id).toLowerCase());
+    const hasMore = rows.length > limit;
+    return { ids: hasMore ? rows.slice(0, limit) : rows, hasMore };
+  }
+
   /** Whether the object exists for this model (a deleted Report does not). */
   private async exists(type: ExplorerType, objectId: string): Promise<boolean> {
     const { from, resource } = authorizationRepository.sqlResource(type as GrantResourceType);
     const deleted = type === 'report' ? ' AND r.deleted_at IS NULL' : '';
-    const result = await pool.query(`SELECT 1 FROM ${from} WHERE ${resource.id} = $1::uuid${deleted} LIMIT 1`, [objectId]);
+    const kindGuard = type === 'tool' ? " AND se.kind = 'connector'" : '';
+    const result = await pool.query(`SELECT 1 FROM ${from} WHERE ${resource.id} = $1::uuid${deleted}${kindGuard} LIMIT 1`, [objectId]);
     return result.rows.length > 0;
   }
 
@@ -938,13 +1090,23 @@ export class AccessExplorerService {
     const children = await this.disclosedSummaries(viewer, childRows.rows.slice(0, EXPLORER_LIST_LIMIT).map(summaryOf));
     const chain = await delegationService.resolveChain(principalId);
     const own = chain.links[0].ownExpression;
-    const grants = await pool.query(
+    // Card 00dcd30a (V-88 C2): an explicit own() object cap names objects in
+    // its selector ids. A non-root viewer sees only the ids its own point
+    // read admits (the cap editor reads the Connector record, not this hop).
+    const ownObjects = own && Array.isArray(own.objects) && !viewer.root
+      ? await admittedSelectorRules(viewer.actor, own.objects) : own?.objects;
+    const storedGrants = (await pool.query(
       `SELECT g.id::text AS id, g.resource_type, g.resource_id::text AS resource_id, g.verb, g.expires_at, g.origin,
               (g.expires_at IS NULL OR g.expires_at > NOW()) AS live
          FROM grants g WHERE g.grantee_type = 'principal' AND g.grantee_id = $1
         ORDER BY g.resource_type, g.verb, g.id`,
       [principalId],
-    );
+    )).rows;
+    // Card 00dcd30a: a grant row names an object. A non-root viewer (itself,
+    // or a login session over its subtree) sees only the rows whose object
+    // its own point read admits, as GET /<type>/:id would answer it.
+    const grants = { rows: viewer.root ? storedGrants
+      : await admittedCoordinateRows(viewer.actor, storedGrants, (row) => ({ type: row.resource_type, id: row.resource_id })) };
     const profiles = await pool.query(
       `SELECT apa.id::text AS assignment_id, ap.id::text AS profile_id, ap.name,
               ap.published_version_id::text AS published_version_id
@@ -999,7 +1161,7 @@ export class AccessExplorerService {
           alive: chain.alive, deadReason: chain.deadReason,
           links: chain.links.map((link) => ({ principalId: link.principalId, kind: link.kind, status: link.status })),
         },
-        ownCap: own ? { scopes: own.scopes, objects: own.objects } : null,
+        ownCap: own ? { scopes: own.scopes, objects: ownObjects } : null,
         grants: grants.rows.map((row) => ({
           grantId: row.id, resourceType: row.resource_type, resourceId: row.resource_id ?? null, verb: row.verb,
           expiresAt: row.expires_at ?? null, live: row.live === true, origin: row.origin ?? 'manual',
@@ -1060,29 +1222,51 @@ export class AccessExplorerService {
       [groupId, principalId],
     )).rows[0] ?? {};
     const active = membership.status === 'active';
-    const grants = await pool.query(
+    const storedGrants = (await pool.query(
       `SELECT g.id::text AS id, g.resource_type, g.resource_id::text AS resource_id, g.verb, g.expires_at, g.origin,
               (g.expires_at IS NULL OR g.expires_at > NOW()) AS live
          FROM grants g WHERE g.grantee_type = 'group' AND g.grantee_id = $1
         ORDER BY g.resource_type, g.verb, g.id`,
       [groupId],
-    );
+    )).rows;
+    // Card 00dcd30a: a steward sees only the Group's grant rows whose object
+    // its own point read admits; a root login session sees them all.
+    const grants = { rows: rootSession ? storedGrants
+      : await admittedCoordinateRows(viewer.actor, storedGrants, (row) => ({ type: row.resource_type, id: row.resource_id })) };
     // Objects whose owner value names this Group, through the evaluator: only
     // the Group-owner arms of the member's verdict count here.
-    const owned = await pool.query(
+    const ownedSql =
       `(SELECT 'project' AS type, id::text AS id FROM projects WHERE owner_principal_id = $1)
         UNION ALL (SELECT 'task', id::text FROM tasks WHERE account_owner_principal_id = $1)
         UNION ALL (SELECT 'report', id::text FROM reports WHERE account_owner_principal_id = $1 AND deleted_at IS NULL)
         UNION ALL (SELECT 'skill', id::text FROM skills WHERE owner_principal_id = $1)
         UNION ALL (SELECT 'blueprint', id::text FROM blueprints WHERE owner_principal_id = $1)
-        ORDER BY 1, 2 LIMIT ${EXPLORER_LIST_LIMIT + 1}`,
-      [groupId],
-    );
+        UNION ALL (SELECT 'tool', cts.service_id::text FROM connector_tool_settings cts WHERE cts.owner_principal_id = $1)
+        ORDER BY 1, 2`;
+    // Card 00dcd30a (V-88 C3): a steward's list is ADMITTED BEFORE IT IS CUT.
+    // Every owned row goes through the steward's own point read (one bulk
+    // check per type), and only then is the list cut to the page and the
+    // truncation counted, so neither the window nor `ownedTruncated` depends
+    // on a row the steward may not read. A root login session reads them all.
+    let admittedOwned: Array<{ type: string; id: string }>;
+    if (rootSession) {
+      admittedOwned = (await pool.query(`${ownedSql} LIMIT ${EXPLORER_LIST_LIMIT + 1}`, [groupId])).rows
+        .map((row) => ({ type: String(row.type), id: String(row.id) }));
+    } else {
+      const all = (await pool.query(ownedSql, [groupId])).rows.map((row) => ({ type: String(row.type), id: String(row.id) }));
+      const readable = new Map<string, Set<string>>();
+      for (const type of new Set(all.map((row) => row.type))) {
+        if (isExplorerObjectType(type)) {
+          readable.set(type, await readableObjectIds(viewer.actor, type, all.filter((row) => row.type === type).map((row) => row.id)));
+        }
+      }
+      admittedOwned = all.filter((row) => readable.get(row.type)?.has(row.id.toLowerCase()) === true);
+    }
     const actor = await this.actorFor(principalId);
     const through = new Set(['group-owner', 'group-project-owner', 'account-group-owner', 'account-group-project-owner']);
     const ownedRows = [];
-    const listedOwned = owned.rows.slice(0, EXPLORER_LIST_LIMIT).map((row) => ({ type: String(row.type), id: String(row.id) }));
-    for (const row of rootSession ? listedOwned : await this.readableBy(viewer, listedOwned)) {
+    const listedOwned = admittedOwned.slice(0, EXPLORER_LIST_LIMIT);
+    for (const row of listedOwned) {
       const verdict = actor ? await this.verdict(actor, row.type as ExplorerType, String(row.id)) : [];
       ownedRows.push({
         type: row.type, id: row.id,
@@ -1102,7 +1286,7 @@ export class AccessExplorerService {
         reachesMember: active && row.live === true,
       })),
       owned: ownedRows,
-      ownedTruncated: owned.rows.length > EXPLORER_LIST_LIMIT,
+      ownedTruncated: admittedOwned.length > EXPLORER_LIST_LIMIT,
     };
   }
 }

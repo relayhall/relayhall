@@ -634,14 +634,7 @@ export const MAP_LEGEND_NOT_EXPLAINED: Readonly<Record<string, { why: string; pa
     why: 'a plain count: the words beside it say what it counts',
     paint: 'color: var(--text-tertiary)',
   },
-  '.map-lane-ring': {
-    why: 'no component renders it',
-    paint: 'background: conic-gradient(var(--status-success) var(--map-lane-progress, 0%), var(--border-subtle) 0)',
-  },
-  '.map-organic-branch': {
-    why: 'no component renders it',
-    paint: 'fill: none; stroke: var(--border-strong); stroke-width: 16px',
-  },
+
   '.map-organic-region': {
     why: 'the same meaning as a project or phase row, in the Organic layout\'s shape',
     paint: 'fill: var(--bg-surface); stroke: var(--border-strong)',
@@ -756,7 +749,7 @@ export const MAP_LEGEND_NOT_EXPLAINED: Readonly<Record<string, { why: string; pa
   },
   '.map-tile--shape:focus-visible': {
     why: 'keyboard focus ring: chrome, not a state',
-    paint: 'outline: 2px solid var(--status-info)',
+    paint: 'outline: 2px solid var(--focus-ring-color)',
   },
   '.map-tile:focus-visible': {
     why: 'keyboard focus ring: chrome, not a state',
@@ -798,6 +791,14 @@ export const MAP_LEGEND_NOT_EXPLAINED: Readonly<Record<string, { why: string; pa
     why: 'reduced motion stops the movement; the state keeps its colour',
     paint: 'animation: none',
   },
+  '@media (prefers-reduced-motion: reduce) | .map-tile-shape-agent--api-write': {
+    why: 'reduced motion stops the movement; Tier-2 api-write keeps its cyan colour',
+    paint: 'animation: none',
+  },
+  '@media (prefers-reduced-motion: reduce) | .map-tile-shape-agent--api-read': {
+    why: 'reduced motion stops the shimmer while holding Tier-2 api-read resting opacity',
+    paint: 'animation: none; opacity: 0.72',
+  },
   '@media (prefers-reduced-motion: reduce) | .task-card--map-detail[data-status="stuck"]': {
     why: 'reduced motion stops the movement; the state keeps its colour',
     paint: 'animation: none',
@@ -809,5 +810,105 @@ export const MAP_LEGEND_NOT_EXPLAINED: Readonly<Record<string, { why: string; pa
   '@media (prefers-reduced-motion: reduce) | .task-card-map-agent-dot': {
     why: 'reduced motion stops the movement; the state keeps its colour',
     paint: 'animation: none',
+  },
+  '@media (prefers-reduced-motion: reduce) | .task-card-map-agent--api-read .task-card-map-agent-dot:not(.task-card-map-agent-dot--hollow)': {
+    why: 'reduced motion stops the Tier-2 api-read dot shimmer while keeping its cyan colour',
+    paint: 'animation: none',
+  },
+  '.map-tile--shape::after': {
+    why: 'resting outer glow layer for far-zoom shapes: transparent until data-agent-active="true" (badge-agent-far)',
+    paint: 'border: clamp(1.5px, calc(2px * var(--map-plane-inverse-scale, 1)), 8px) solid transparent; background: transparent; box-shadow: none; opacity: 0',
+  },
+  '.map-tile--shape[data-agent-glow="working"]::after': {
+    why: 'outer glowing border when an agent is working now, explained by badge-agent-far (::after pseudo-element)',
+    paint: 'border-color: var(--status-success); box-shadow: 0 0 clamp(6px, calc(12px * var(--map-plane-inverse-scale, 1)), 42px) var(--status-success-soft), 0 0 clamp(14px, calc(26px * var(--map-plane-inverse-scale, 1)), 88px) color-mix(in srgb, var(--status-success) 42%, transparent); opacity: 1; animation: map-shape-agent-pulse 2.2s var(--ease-in-out) infinite',
+  },
+  '.map-tile--shape[data-agent-glow="api-write"]::after': {
+    why: 'outer breathing cyan halo for Tier-2 api-write on far-zoom shapes (::after pseudo-element, paired with badge-agent-far-api-write)',
+    paint: 'border-color: var(--status-info); box-shadow: 0 0 clamp(5px, calc(10px * var(--map-plane-inverse-scale, 1)), 34px) var(--status-info-soft), 0 0 clamp(10px, calc(18px * var(--map-plane-inverse-scale, 1)), 60px) color-mix(in srgb, var(--status-info) 34%, transparent); opacity: 0.92; animation: map-shape-api-write-breathe 2.6s var(--ease-in-out) infinite',
+  },
+  '.map-tile--shape[data-agent-glow="api-read"]::after': {
+    why: 'outer softer ice/cyan shimmer for Tier-2 api-read on far-zoom shapes (::after pseudo-element, paired with badge-agent-far-api-read)',
+    paint: 'border-color: color-mix(in srgb, var(--status-info) 68%, transparent); box-shadow: 0 0 clamp(4px, calc(7px * var(--map-plane-inverse-scale, 1)), 22px) var(--status-info-soft); opacity: 0.65; animation: map-shape-api-read-shimmer 3.2s var(--ease-in-out) infinite',
+  },
+  '@media (prefers-reduced-motion: reduce) | .map-tile--shape[data-agent-glow="working"]::after': {
+    why: 'reduced motion stops the pulse while keeping the steady active-agent glow',
+    paint: 'animation: none; opacity: 1',
+  },
+  '@media (prefers-reduced-motion: reduce) | .map-tile--shape[data-agent-glow="api-write"]::after': {
+    why: 'reduced motion stops the breathe animation while keeping the Tier-2 api-write glow',
+    paint: 'animation: none; opacity: 0.92',
+  },
+  '@media (prefers-reduced-motion: reduce) | .map-tile--shape[data-agent-glow="api-read"]::after': {
+    why: 'reduced motion stops the shimmer while keeping the softer Tier-2 api-read glow',
+    paint: 'animation: none; opacity: 0.65',
+  },
+  '.task-card--map-tile::after': {
+    why: 'resting outer glow layer for map tiles: transparent until data-agent-active="true" (badge-agent)',
+    paint: 'border: clamp(1.5px, calc(2px * var(--map-plane-inverse-scale, 1)), 8px) solid transparent; background: transparent; box-shadow: none; opacity: 0',
+  },
+  '.task-card--map-detail::after': {
+    why: 'resting outer glow layer for detailed map tiles: transparent until data-agent-active="true" (badge-agent)',
+    paint: 'border: clamp(1.5px, calc(2px * var(--map-plane-inverse-scale, 1)), 8px) solid transparent; background: transparent; box-shadow: none; opacity: 0',
+  },
+  '.task-card--map-tile[data-agent-glow="working"]::after': {
+    why: 'outer glowing border when an agent is active on the task (::after pseudo-element, paired with badge-agent)',
+    paint: 'border-color: var(--status-success); box-shadow: 0 0 clamp(6px, calc(12px * var(--map-plane-inverse-scale, 1)), 42px) var(--status-success-soft), 0 0 clamp(14px, calc(26px * var(--map-plane-inverse-scale, 1)), 88px) color-mix(in srgb, var(--status-success) 42%, transparent); opacity: 1; animation: task-card-map-agent-glow-pulse 2.2s var(--ease-in-out) infinite',
+  },
+  '.task-card--map-detail[data-agent-glow="working"]::after': {
+    why: 'outer glowing border when an agent is active on the task (::after pseudo-element, paired with badge-agent)',
+    paint: 'border-color: var(--status-success); box-shadow: 0 0 clamp(6px, calc(12px * var(--map-plane-inverse-scale, 1)), 42px) var(--status-success-soft), 0 0 clamp(14px, calc(26px * var(--map-plane-inverse-scale, 1)), 88px) color-mix(in srgb, var(--status-success) 42%, transparent); opacity: 1; animation: task-card-map-agent-glow-pulse 2.2s var(--ease-in-out) infinite',
+  },
+  '.task-card--map-tile[data-agent-glow="api-write"]::after': {
+    why: 'outer breathing cyan halo for Tier-2 api-write on map tiles (::after pseudo-element, paired with badge-agent-api-write)',
+    paint: 'border-color: var(--status-info); box-shadow: 0 0 clamp(5px, calc(10px * var(--map-plane-inverse-scale, 1)), 34px) var(--status-info-soft), 0 0 clamp(10px, calc(18px * var(--map-plane-inverse-scale, 1)), 60px) color-mix(in srgb, var(--status-info) 34%, transparent); opacity: 0.92; animation: task-card-map-api-write-breathe 2.6s var(--ease-in-out) infinite',
+  },
+  '.task-card--map-detail[data-agent-glow="api-write"]::after': {
+    why: 'outer breathing cyan halo for Tier-2 api-write on detailed map tiles (::after pseudo-element, paired with badge-agent-api-write)',
+    paint: 'border-color: var(--status-info); box-shadow: 0 0 clamp(5px, calc(10px * var(--map-plane-inverse-scale, 1)), 34px) var(--status-info-soft), 0 0 clamp(10px, calc(18px * var(--map-plane-inverse-scale, 1)), 60px) color-mix(in srgb, var(--status-info) 34%, transparent); opacity: 0.92; animation: task-card-map-api-write-breathe 2.6s var(--ease-in-out) infinite',
+  },
+  '.task-card--map-tile[data-agent-glow="api-read"]::after': {
+    why: 'outer softer ice/cyan shimmer for Tier-2 api-read on map tiles (::after pseudo-element, paired with badge-agent-api-read)',
+    paint: 'border-color: color-mix(in srgb, var(--status-info) 68%, transparent); box-shadow: 0 0 clamp(4px, calc(7px * var(--map-plane-inverse-scale, 1)), 22px) var(--status-info-soft); opacity: 0.65; animation: task-card-map-api-read-shimmer 3.2s var(--ease-in-out) infinite',
+  },
+  '.task-card--map-detail[data-agent-glow="api-read"]::after': {
+    why: 'outer softer ice/cyan shimmer for Tier-2 api-read on detailed map tiles (::after pseudo-element, paired with badge-agent-api-read)',
+    paint: 'border-color: color-mix(in srgb, var(--status-info) 68%, transparent); box-shadow: 0 0 clamp(4px, calc(7px * var(--map-plane-inverse-scale, 1)), 22px) var(--status-info-soft); opacity: 0.65; animation: task-card-map-api-read-shimmer 3.2s var(--ease-in-out) infinite',
+  },
+  '.task-card--map-tile .task-card-map-agent:not(.task-card-map-agent--quiet):not(.task-card-map-agent--api-write):not(.task-card-map-agent--api-read) .task-card-map-agent-dot:not(.task-card-map-agent-dot--hollow)': {
+    why: 'active-agent emerald glow halo on the badge-agent dot',
+    paint: 'background: var(--status-success); box-shadow: 0 0 8px var(--status-success), 0 0 14px var(--status-success-soft)',
+  },
+  '.task-card--map-detail .task-card-map-agent:not(.task-card-map-agent--quiet):not(.task-card-map-agent--api-write):not(.task-card-map-agent--api-read) .task-card-map-agent-dot:not(.task-card-map-agent-dot--hollow)': {
+    why: 'active-agent emerald glow halo on the badge-agent dot',
+    paint: 'background: var(--status-success); box-shadow: 0 0 8px var(--status-success), 0 0 14px var(--status-success-soft)',
+  },
+  '@media (prefers-reduced-motion: reduce) | .task-card--map-tile[data-agent-glow="working"]::after': {
+    why: 'reduced motion stops the pulse while keeping the steady active-agent glow',
+    paint: 'animation: none; opacity: 1',
+  },
+  '@media (prefers-reduced-motion: reduce) | .task-card--map-detail[data-agent-glow="working"]::after': {
+    why: 'reduced motion stops the pulse while keeping the steady active-agent glow',
+    paint: 'animation: none; opacity: 1',
+  },
+  '@media (prefers-reduced-motion: reduce) | .task-card--map-tile[data-agent-glow="api-write"]::after': {
+    why: 'reduced motion stops the breathe animation while keeping the Tier-2 api-write glow',
+    paint: 'animation: none; opacity: 0.92',
+  },
+  '@media (prefers-reduced-motion: reduce) | .task-card--map-detail[data-agent-glow="api-write"]::after': {
+    why: 'reduced motion stops the breathe animation while keeping the Tier-2 api-write glow',
+    paint: 'animation: none; opacity: 0.92',
+  },
+  '@media (prefers-reduced-motion: reduce) | .task-card--map-tile[data-agent-glow="api-read"]::after': {
+    why: 'reduced motion stops the shimmer while keeping the softer Tier-2 api-read glow',
+    paint: 'animation: none; opacity: 0.65',
+  },
+  '@media (prefers-reduced-motion: reduce) | .task-card--map-detail[data-agent-glow="api-read"]::after': {
+    why: 'reduced motion stops the shimmer while keeping the softer Tier-2 api-read glow',
+    paint: 'animation: none; opacity: 0.65',
+  },
+  '.map-legend-swatch .map-tile--pulsed': {
+    why: 'legend sample only: holds a steady teal border and halo so Brief teal glow never goes blank after the 1400ms pulse or under reduced motion',
+    paint: 'border-color: var(--accent-color); box-shadow: 0 0 0 4px var(--accent-soft)',
   },
 };

@@ -727,8 +727,15 @@ describe('(S) SR-3: the authority reaching one member through one Group', () => 
       expect(answer.status).toBe(200);
       const access = answer.json.access;
       expect(access.member).toEqual(expect.objectContaining({ tier: 'use', source: 'local' }));
+      // Card 00dcd30a: root sees every stored Group grant row; the steward only
+      // those naming an object its own read admits. The expired grant names
+      // Project P2, which the steward cannot read, so it is not listed to it.
+      const expectedGrants = viewer === ADMIN
+        ? [[O.grantGroupExpired, false], [O.grantGroupToG, true]]
+        : [[O.grantGroupToG, true]];
+      if (viewer !== ADMIN) expect((await call(viewer, 'GET', `/projects/${O.P2}`)).status).toBe(404);
       expect(access.grants.map((entry: any) => [entry.grantId, entry.reachesMember]).sort())
-        .toEqual([[O.grantGroupExpired, false], [O.grantGroupToG, true]].sort());
+        .toEqual(expectedGrants.sort());
       expect(access.grants.map((entry: any) => entry.grantId)).not.toContain(O.grantMemberPersonal);
       const owned = new Map(access.owned.map((entry: any) => [`${entry.type}:${entry.id}`, entry.actions]));
       expect(sorted((owned.get(`project:${O.P}`) as any[]).map((entry) => entry.action))).toEqual(sorted(['read', 'use', 'invoke']));
@@ -757,7 +764,9 @@ describe('(S) SR-3: the authority reaching one member through one Group', () => 
     const steward = await account('g3Steward');
     await join(G3, steward.id);
     await appoint(G3, steward.id, 'manager');
+    await pool.query("UPDATE principals SET status = 'active' WHERE id = $1", [G3]);
     const t3 = await task(O.P3, { accountOwner: G3 });
+    await pool.query("UPDATE principals SET status = 'disabled' WHERE id = $1", [G3]);
     const actor = await actorOf(steward);
     expect((await authorizationRepository.authorizePoint(actor, 'project', O.P3, 'read')).allowed).toBe(false);
     expect((await authorizationRepository.authorizePoint(actor, 'task', t3, 'read')).allowed).toBe(false);

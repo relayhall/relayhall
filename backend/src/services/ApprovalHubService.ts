@@ -63,6 +63,7 @@ import {
   type ChangeDeciderArm, type CredentialReach, type RelationshipEdge,
 } from './ChangeRequestService';
 import { ownerKindOf, type OwnerKind } from '../utils/ownerFacts';
+import { SEALED_FIELD_KEYS, taskContentConsentService } from './TaskContentConsentService';
 import { isLoginSessionKind } from '../utils/administratorSession';
 import { connectorHoldService, releaseRouteOf, CONNECTOR_HOLD_RELEASE_STEP_UP_ACTION } from './ConnectorHoldService';
 import {
@@ -72,6 +73,7 @@ import {
 } from './KnowledgeLifecycleExporter';
 import { lifetimeOffer, storedLifetime } from './ChangeLifetime';
 import { stepUpOffersFor, type StepUpOffer } from '../utils/stepUpGrace';
+import { bulkChangeRequestService } from './BulkChangeRequestService';
 
 
 export const SKILL_PUBLISH_KIND = 'skill-publish' as const;
@@ -409,20 +411,74 @@ interface ProjectFacts {
   ownerGroupName: string | null;
 }
 
+/**
+ * The window of the hub's skill-review and verification arms: the newest N
+ * items this session is ADMITTED to (card bb88d00b), never the newest N
+ * board-wide. A constructor argument only so a drill can lower it.
+ */
+export const HUB_LIST_WINDOW = 500;
+
 export class ApprovalHubService {
+  constructor(private readonly listWindow: number = HUB_LIST_WINDOW) {}
+
+  private async loadApprovalItems(
+    viewer: HubViewer,
+    standing: { principalId: string; isRoot: boolean; isAdministrator?: boolean },
+    statusFilter?: string,
+    kindFilter?: ApprovalKind,
+    opts?: { statusOnly?: string; limit?: number | null; decidableOnly?: boolean },
+  ): Promise<HubApprovalItem[]> {
+    const listed = await approvalService.list(standing, statusFilter, kindFilter, { limit: opts?.limit });
+    const scoped = opts?.statusOnly === 'decided' ? listed.filter((approval) => approval.status !== 'pending') : listed;
+    if (opts?.decidableOnly) {
+      const live = await approvalService.deciderLive(viewer.principalId);
+      return await Promise.all(scoped.map(async (record): Promise<HubApprovalItem> => {
+        const kind = record.kind ?? 'agent-mint';
+        const arm = kind === 'change'
+          ? await changeRequestService.decidability(pool, {
+            principalId: viewer.principalId, isRoot: viewer.isRoot, administratorOk: viewer.administratorOk, authMethod: viewer.authMethod ?? null,
+          }, record)
+          : null;
+        const deciderStanding = kind === 'change' ? arm?.standing ?? null
+          : approvalDeciderStanding({ isRoot: viewer.isRoot, administratorOk: viewer.administratorOk }, kind, record.change?.targetType ?? null);
+        return {
+          ...record,
+          refs: { task: null, phase: null, project: null },
+          ownership: { class: 'board', groups: [], basis: null, ownerKind: null, ownerHandle: null, ownerIsViewer: false },
+          relationships: null,
+          deciders: { rule: decidersRule(kind, record.change?.targetType ?? null), stepUp: true },
+          decidable: record.status === 'pending' && deciderStanding !== null && live,
+          decideVia: { approve: `/approvals/${record.id}/approve`, deny: `/approvals/${record.id}/deny`, stepUpAction: 'approval.decide' },
+        };
+      }));
+    }
+    const described = scoped.some((approval) => approval.accessRequest)
+      ? await approvalService.describeAccessRequests(scoped, standing)
+      : scoped;
+    return await this.decorate(viewer, described);
+  }
+
+  /**
+   * Pending Approval items decorated for `viewer` without the default list cap
+   * when `{ limit: null }` is passed (used by the protocol-3 decision wake).
+   */
+  async listPendingApprovals(viewer: HubViewer, opts?: { limit?: number | null; decidableOnly?: boolean }): Promise<HubApprovalItem[]> {
+    const standing = { principalId: viewer.principalId, isRoot: viewer.isRoot, isAdministrator: viewer.administratorOk };
+    return await this.loadApprovalItems(viewer, standing, 'pending', undefined, opts);
+  }
+
   async list(viewer: HubViewer, query: HubQuery): Promise<HubItem[]> {
     const standing = { principalId: viewer.principalId, isRoot: viewer.isRoot, isAdministrator: viewer.administratorOk };
     const items: HubItem[] = [];
 
     if (query.kind === undefined || (APPROVAL_KINDS as readonly string[]).includes(query.kind)) {
-      const listed = await approvalService.list(
-        standing, query.status === 'pending' ? 'pending' : undefined, query.kind as ApprovalKind | undefined,
-      );
-      const scoped = query.status === 'decided' ? listed.filter((approval) => approval.status !== 'pending') : listed;
-      const described = scoped.some((approval) => approval.accessRequest)
-        ? await approvalService.describeAccessRequests(scoped, standing)
-        : scoped;
-      items.push(...await this.decorate(viewer, described));
+      items.push(...await this.loadApprovalItems(
+        viewer,
+        standing,
+        query.status === 'pending' ? 'pending' : undefined,
+        query.kind as ApprovalKind | undefined,
+        { statusOnly: query.status },
+      ));
     }
     if ((query.kind === undefined || query.kind === SKILL_PUBLISH_KIND) && query.status !== 'decided') {
       items.push(...await this.skillReviews(viewer));
@@ -493,7 +549,7 @@ export class ApprovalHubService {
     // 5.5) and the standing arm, in the decide's own order.
     const changeArms = new Map<string, ChangeDeciderArm & { cases: string[]; selfCases: string[] }>();
     const reaches = new Map<string, CredentialReach | null>();
-    const requesterAccounts = new Map<string, string | null>();
+    const requesterAccounts = await requesterAccountIdsFor(located.map(({ record }) => record));
     // section 5.1 (2), Q20 (a): the decide refuses a decider that is not live for EVERY kind, so the hub does too.
     const live = await approvalService.deciderLive(viewer.principalId);
     for (const { record } of located) {
@@ -505,15 +561,6 @@ export class ApprovalHubService {
       if (record.change && !isRequesterSide(arm.cases)) {
         const spec = (record.change.spec.approved ?? record.change.spec.requested) as Record<string, unknown>;
         reaches.set(record.id, await changeReach(pool, record.change.targetType, record.change.spec.before, spec, record.change.targetId));
-      }
-      if (!requesterAccounts.has(record.requesterPrincipalId)) {
-        const root = (await pool.query(
-          `WITH RECURSIVE up AS (
-             SELECT id, parent_principal_id, 0 AS depth FROM principals WHERE id = $1
-             UNION ALL
-             SELECT p.id, p.parent_principal_id, up.depth + 1 FROM principals p JOIN up ON p.id = up.parent_principal_id WHERE up.depth < 8)
-           SELECT id::text AS id FROM up WHERE parent_principal_id IS NULL LIMIT 1`, [record.requesterPrincipalId])).rows[0];
-        requesterAccounts.set(record.requesterPrincipalId, root ? String(root.id) : null);
       }
     }
 
@@ -530,11 +577,33 @@ export class ApprovalHubService {
       }, record.requesterPrincipalId));
     }
 
+    const consentSnapshots = new Map<string, Record<string, unknown>>();
+    for (const { record } of located) {
+      if (record.kind !== 'change' || record.status !== 'pending' || record.change?.targetType !== 'task.connector_selection') continue;
+      const arm = changeArms.get(record.id);
+      if (!arm?.standing || isRequesterSide(arm.cases)) continue;
+      const beforeSpec = (record.change.spec.before ?? {}) as Record<string, unknown>;
+      const spec = (record.change.spec.requested ?? {}) as Record<string, unknown>;
+      if (String(spec.targetType ?? '') !== 'task' || typeof spec.targetId !== 'string') continue;
+      if (typeof beforeSpec.serviceId === 'string' && typeof spec.serviceId === 'string'
+        && beforeSpec.serviceId.toLowerCase() === spec.serviceId.toLowerCase()) continue;
+      const snap = await taskContentConsentService.readSealedTaskSnapshot(pool, String(spec.targetId));
+      if (snap) {
+        consentSnapshots.set(record.id, {
+          taskId: snap.taskId,
+          currentDigest: snap.sealedDigest,
+          fields: snap.fields,
+          consentDigests: snap.fingerprints,
+          requiredFields: [...SEALED_FIELD_KEYS],
+        });
+      }
+    }
+
     // W95: read from the stored rows, and only while a switch is on.
     const stepUpOffers = await stepUpOffersFor(pool, located
       .filter(({ record }) => record.status === 'pending').map(({ record }) => record.id));
 
-    return located.map(({ record, at }) => {
+    return await Promise.all(located.map(async ({ record, at }) => {
       const kind = record.kind ?? 'agent-mint';
       const arm = changeArms.get(record.id) ?? null;
       const standing = kind === 'change' ? arm?.standing ?? null
@@ -578,8 +647,11 @@ export class ApprovalHubService {
         );
         return { subtreeCount, holdsDecider, subtreePrincipalIds };
       })();
+      const redactedRecord = record.kind === 'change' && record.change?.bulkMode
+        ? await bulkChangeRequestService.redactApprovalRecord(viewer.actor, record, undefined, { includeDrift: true })
+        : record;
       const record2: ApprovalRecord = {
-        ...record,
+        ...redactedRecord,
         ...(terminateHubFacts && record.change ? {
           change: {
             ...record.change,
@@ -599,12 +671,13 @@ export class ApprovalHubService {
           },
         } : {}),
       };
-      const change = record.change;
+      const change = record2.change;
+      const isBulkChange = Boolean(change?.bulkMode);
       // section 6 "Where shown": the requester's own item carries the field
       // diff only — never the relationship diff, never the decider. A legacy
       // item's projection is a decider's view too.
       const requesterView = kind === 'change' ? isRequesterSide(arm?.cases ?? []) : standing === null;
-      const diff = change
+      const diff = change && !isBulkChange
         ? (() => {
           const spec = (change.spec.approved ?? change.spec.requested) as Record<string, unknown>;
           return changeDiff(change.targetType, change.spec.before, { ...change.spec.before, ...spec }, spec,
@@ -612,9 +685,9 @@ export class ApprovalHubService {
             reaches.get(record.id) ?? null);
         })()
         : null;
-      const relationships = requesterView ? null
+      const relationships = requesterView || isBulkChange ? null
         : diff ? { edges: diff.relationships, summary: diff.summary }
-          : (() => { const p = projectedRelationships(record); return { edges: p.relationships, summary: p.summary }; })();
+          : (() => { const p = projectedRelationships(record2); return { edges: p.relationships, summary: p.summary }; })();
       return {
         ...(kind === 'change' && requesterView ? changeRecordForRequester(record2) : record2),
         refs,
@@ -627,14 +700,13 @@ export class ApprovalHubService {
           view: requesterView ? 'requester' as const : 'decider' as const,
           decisionRefusal: standing === null && arm?.refusal ? { code: arm.refusal.code, message: arm.refusal.message } : null,
           requesterAccountId: requesterAccounts.get(record.requesterPrincipalId) ?? null,
-          ...(change && changeTargetNeedsFingerprint(change.targetType) ? {
-            fingerprintConfirmation: {
-              required: true as const,
-              typedRequired: String(requesterAccounts.get(record.requesterPrincipalId) ?? '').toLowerCase() === String(viewer.principalId).toLowerCase(),
-            },
-          } : {}),
+          ...(() => {
+            const fp = fingerprintConfirmationFor(record, requesterAccounts, viewer.principalId);
+            return fp ? { fingerprintConfirmation: fp } : {};
+          })(),
           ...(!requesterView && arm && arm.selfCases.length > 0 ? { selfCases: arm.selfCases } : {}),
           ...(!requesterView && deleteEvidence.has(record.id) ? { reportDeleteEvidence: deleteEvidence.get(record.id) } : {}),
+          ...(!requesterView && consentSnapshots.has(record.id) ? { contentConsentSnapshot: consentSnapshots.get(record.id) } : {}),
           // KA-3 (the E597 amendment section 4.3): a configuration item shows its
           // decider each credential reference NAME it names and whether it
           // resolves in this process, read now; never a value, never to the requester.
@@ -652,7 +724,7 @@ export class ApprovalHubService {
           stepUpAction: 'approval.decide',
         },
       };
-    });
+    }));
   }
 
   /**
@@ -664,6 +736,11 @@ export class ApprovalHubService {
    */
   private async skillReviews(viewer: HubViewer): Promise<HubSkillItem[]> {
     if (viewer.principalKind !== 'human' || !scopesSatisfy(viewer.scopes, 'skills:admin')) return [];
+    // Card bb88d00b: the write admission is IN the query, before the 500-row
+    // window, so Skills this session may not publish never use the window up
+    // (admit before page). The id filter below stays as a second check.
+    const params: unknown[] = [viewer.principalId];
+    const writableHere = authorizationRepository.admittedConjunct(viewer.actor, 'skill', 'write', 'svs.skill_id', params);
     const result = await pool.query(
       `SELECT svs.id::text AS id, svs.skill_id::text AS skill_id, svs.version, svs.description, svs.provenance,
               s.name, svs.status_actor_principal_id::text AS requester_id, rp.handle AS requester_handle,
@@ -673,9 +750,10 @@ export class ApprovalHubService {
          LEFT JOIN principals rp ON rp.id = svs.status_actor_principal_id
         WHERE svs.status = 'review'
           AND svs.created_by_principal_id IS DISTINCT FROM $1::uuid
+          AND ${writableHere}
         ORDER BY svs.status_changed_at DESC
-        LIMIT 500`,
-      [viewer.principalId],
+        LIMIT $${params.push(this.listWindow)}`,
+      params,
     );
     const writable = await authorizationRepository.authorizedIds(
       viewer.actor, 'skill', unique(result.rows.map((row: any) => String(row.skill_id))), 'write',
@@ -726,6 +804,14 @@ export class ApprovalHubService {
    * `decideVia` names no route.
    */
   private async verificationRequests(viewer: HubViewer): Promise<HubVerificationItem[]> {
+    // Card bb88d00b: the Task read admission is IN the query, before the
+    // 500-row window. It used to take the 500 newest active requests board-wide
+    // and narrow afterwards, so past 500 active requests on Tasks this session
+    // cannot read the list came back short (here, on /notifications/actions and
+    // on MCP relayhall_action_items_list). The id filter below stays as a
+    // second check of the same predicate.
+    const params: unknown[] = [];
+    const readableHere = authorizationRepository.admittedConjunct(viewer.actor, 'task', 'read', 'r.task_id', params);
     const result = await pool.query(
       `SELECT r.id::text AS id, r.task_id::text AS task_id, r.service_id::text AS service_id, s.name AS service_name,
               r.descriptor_version, r.verifier_principal_id::text AS verifier_id, vp.handle AS verifier_handle,
@@ -735,10 +821,12 @@ export class ApprovalHubService {
          JOIN services s ON s.id = r.service_id
          LEFT JOIN principals vp ON vp.id = r.verifier_principal_id
          LEFT JOIN principals rp ON rp.id = r.requested_by_principal_id
-        WHERE (r.state = 'pending' AND r.request_expires_at > NOW())
-           OR (r.state IN ('leased', 'attested') AND r.lease_expires_at > NOW())
-        ORDER BY r.created_at DESC
-        LIMIT 500`,
+        WHERE ((r.state = 'pending' AND r.request_expires_at > NOW())
+           OR (r.state IN ('leased', 'attested') AND r.lease_expires_at > NOW()))
+          AND ${readableHere}
+        ORDER BY r.created_at DESC, r.id DESC
+        LIMIT $${params.push(this.listWindow)}`,
+      params,
     );
     const readableTasks = await authorizationRepository.authorizedIds(
       viewer.actor, 'task', unique(result.rows.map((row: any) => String(row.task_id))), 'read',
@@ -1041,6 +1129,38 @@ function matchesGroup(ownership: HubOwnership, group: string): boolean {
 /** `?group=`: a class word or a Group id; anything else is refused by the route. */
 export function isHubGroupFilter(value: string): boolean {
   return HUB_GROUP_CLASSES.includes(value) || UUID_PATTERN.test(value);
+}
+
+export async function requesterAccountIdsFor(records: readonly ApprovalRecord[]): Promise<Map<string, string | null>> {
+  const requesterAccounts = new Map<string, string | null>();
+  for (const record of records) {
+    if (record.kind !== 'change') continue;
+    if (requesterAccounts.has(record.requesterPrincipalId)) continue;
+    const root = (await pool.query(
+      `WITH RECURSIVE up AS (
+         SELECT id, parent_principal_id, 0 AS depth FROM principals WHERE id = $1
+         UNION ALL
+         SELECT p.id, p.parent_principal_id, up.depth + 1 FROM principals p JOIN up ON p.id = up.parent_principal_id WHERE up.depth < 8)
+       SELECT id::text AS id FROM up WHERE parent_principal_id IS NULL LIMIT 1`,
+      [record.requesterPrincipalId],
+    )).rows[0];
+    requesterAccounts.set(record.requesterPrincipalId, root ? String(root.id) : null);
+  }
+  return requesterAccounts;
+}
+
+export function fingerprintConfirmationFor(
+  record: ApprovalRecord,
+  requesterAccounts: ReadonlyMap<string, string | null>,
+  viewerPrincipalId: string,
+): { required: true; typedRequired: boolean } | undefined {
+  if (record.kind !== 'change' || !record.change || !changeTargetNeedsFingerprint(record.change.targetType)) {
+    return undefined;
+  }
+  return {
+    required: true,
+    typedRequired: String(requesterAccounts.get(record.requesterPrincipalId) ?? '').toLowerCase() === String(viewerPrincipalId).toLowerCase(),
+  };
 }
 
 export const approvalHubService = new ApprovalHubService();

@@ -1,4 +1,7 @@
+import { useEffect, useRef, useState } from 'react';
+import { GripVertical, Minus, Plus, X } from 'lucide-react';
 import { Button } from '../Button';
+import { IconButton } from '../ui/IconButton';
 import type { MapTaskNode } from '../map/mapGraphModel';
 import type { BlueprintTileResolvedOverlay } from './blueprintUseModel';
 
@@ -19,6 +22,11 @@ export interface BlueprintTaskTileProps {
   onStartConnect?: (key: string) => void;
   onCompleteConnect?: (targetKey: string) => void;
   onCancelConnect?: () => void;
+  incomingDeps?: ReadonlyArray<string>;
+  dragTargetStatus?: 'valid' | 'invalid' | null;
+  onStartWireDrag?: (originKey: string, mode: 'add' | 'remove-or-reverse', event: React.PointerEvent) => void;
+  onRemoveDependency?: (dependsOnKey: string) => void;
+  suppressNextPortClickRef?: React.MutableRefObject<{ nodeId: string; mode: 'add' | 'remove-or-reverse' } | null>;
   onHover?: (key: string | null) => void;
   onDragStartNode?: (key: string) => void;
 }
@@ -40,31 +48,85 @@ export function BlueprintTaskTile({
   onStartConnect,
   onCompleteConnect,
   onCancelConnect,
+  incomingDeps = [],
+  dragTargetStatus = null,
+  onStartWireDrag,
+  onRemoveDependency,
+  suppressNextPortClickRef,
   onHover,
   onDragStartNode,
 }: BlueprintTaskTileProps) {
+  const [depsPopoverOpen, setDepsPopoverOpen] = useState(false);
+  const [dragHandleArmed, setDragHandleArmed] = useState(false);
+  const articleRef = useRef<HTMLElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const isGate = node.nodeKind === 'gate';
   const isConnectingSource = connectingFrom === node.id;
   const canAcceptLink = Boolean(connectingFrom && connectingFrom !== node.id);
   const isArmTarget = Boolean(pickingArm && !isGate);
   const isArmSelected = Boolean(pickingArm && !isGate && pickingArm.tasks.includes(node.id));
+  useEffect(() => {
+    if (!depsPopoverOpen) return;
+    const onDocPointerDown = (event: PointerEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(event.target as Node)) {
+        setDepsPopoverOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setDepsPopoverOpen(false);
+    };
+    document.addEventListener('pointerdown', onDocPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onDocPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [depsPopoverOpen]);
+
+  useEffect(() => {
+    if (incomingDeps.length <= 1) setDepsPopoverOpen(false);
+  }, [incomingDeps.length]);
+
+  useEffect(() => {
+    if (!dragHandleArmed) return undefined;
+    const disarm = () => {
+      if (articleRef.current) articleRef.current.draggable = false;
+      setDragHandleArmed(false);
+    };
+    window.addEventListener('pointerup', disarm);
+    window.addEventListener('pointercancel', disarm);
+    window.addEventListener('dragend', disarm);
+    window.addEventListener('blur', disarm);
+    return () => {
+      window.removeEventListener('pointerup', disarm);
+      window.removeEventListener('pointercancel', disarm);
+      window.removeEventListener('dragend', disarm);
+      window.removeEventListener('blur', disarm);
+    };
+  }, [dragHandleArmed]);
+
   const deciderLabel = resolvedOverlay?.deciderHandle
     ? `@${resolvedOverlay.deciderHandle}`
     : gateInfo?.decider || 'Unset';
 
   return (
     <article
-      className={`blueprint-tile-card${isGate ? ' blueprint-tile-card--gate' : ''}${selected ? ' blueprint-tile-card--selected' : ''}${highlighted ? ' blueprint-tile-card--highlighted' : ''}${validationError ? ' blueprint-tile-card--invalid' : ''}${canAcceptLink ? ' blueprint-tile-card--link-target' : ''}${isArmTarget ? ' blueprint-tile-card--arm-target' : ''}${isArmSelected ? ' blueprint-tile-card--arm-selected' : ''}`}
+      ref={articleRef}
+      className={`blueprint-tile-card${isGate ? ' blueprint-tile-card--gate' : ''}${selected ? ' blueprint-tile-card--selected' : ''}${highlighted ? ' blueprint-tile-card--highlighted' : ''}${validationError ? ' blueprint-tile-card--invalid' : ''}${canAcceptLink ? ' blueprint-tile-card--link-target' : ''}${isArmTarget ? ' blueprint-tile-card--arm-target' : ''}${isArmSelected ? ' blueprint-tile-card--arm-selected' : ''}${dragTargetStatus === 'valid' ? ' blueprint-tile-card--drag-valid' : ''}${dragTargetStatus === 'invalid' ? ' blueprint-tile-card--drag-invalid' : ''}`}
       data-blueprint-node={node.id}
       data-node-kind={node.nodeKind ?? 'task'}
       data-highlighted={highlighted ? 'true' : undefined}
       data-invalid={validationError ? 'true' : undefined}
-      draggable={!readOnly}
+      draggable={!readOnly && dragHandleArmed}
       onDragStart={event => {
         if (readOnly) return;
         event.dataTransfer?.setData('application/x-blueprint-node', node.id);
         event.dataTransfer?.setData('text/plain', node.id);
         onDragStartNode?.(node.id);
+      }}
+      onDragEnd={() => {
+        if (articleRef.current) articleRef.current.draggable = false;
+        setDragHandleArmed(false);
       }}
       onDragOver={event => {
         if (readOnly) return;
@@ -84,6 +146,127 @@ export function BlueprintTaskTile({
       onPointerEnter={() => onHover?.(node.id)}
       onPointerLeave={() => onHover?.(null)}
     >
+      {!readOnly && (
+        <span
+          className="blueprint-tile-port-wrap blueprint-tile-port-wrap--in"
+          data-blueprint-port="in"
+          data-port-node={node.id}
+          data-no-map-pan="true"
+          onPointerDown={event => {
+            if (event.button !== 0 && event.pointerType === 'mouse') return;
+            event.stopPropagation();
+            event.preventDefault();
+            onStartWireDrag?.(node.id, 'remove-or-reverse', event);
+          }}
+        >
+          <IconButton
+            icon={<Minus size={16} aria-hidden="true" />}
+            ariaLabel={
+              canAcceptLink
+                ? `Connect ${connectingFrom} to ${node.title} input port`
+                : incomingDeps.length === 0
+                  ? `No explicit dependencies to remove on ${node.title}`
+                  : incomingDeps.length === 1
+                    ? `Remove dependency ${incomingDeps[0]} from ${node.title}`
+                    : `Remove incoming dependencies from ${node.title} (${incomingDeps.length})`
+            }
+            ariaHaspopup={incomingDeps.length > 1 ? 'dialog' : undefined}
+            ariaExpanded={incomingDeps.length > 1 ? depsPopoverOpen : undefined}
+            className={`blueprint-tile-port blueprint-tile-port--in${incomingDeps.length > 0 ? ' blueprint-tile-port--active' : ''}${dragTargetStatus === 'valid' ? ' blueprint-tile-port--snap-valid' : ''}${dragTargetStatus === 'invalid' ? ' blueprint-tile-port--snap-invalid' : ''}`}
+            onClick={event => {
+              event.stopPropagation();
+              if (
+                suppressNextPortClickRef?.current?.nodeId === node.id &&
+                suppressNextPortClickRef.current.mode === 'remove-or-reverse'
+              ) {
+                suppressNextPortClickRef.current = null;
+                return;
+              }
+              if (canAcceptLink && onCompleteConnect) {
+                onCompleteConnect(node.id);
+                return;
+              }
+              if (incomingDeps.length === 1) {
+                onRemoveDependency?.(incomingDeps[0]);
+              } else if (incomingDeps.length > 1) {
+                setDepsPopoverOpen(prev => !prev);
+              }
+            }}
+          />
+          {depsPopoverOpen && incomingDeps.length > 1 ? (
+            <div
+              ref={popoverRef}
+              className="blueprint-tile-deps-popover"
+              data-no-map-pan="true"
+              role="dialog"
+              aria-label={`Incoming dependencies for ${node.title}`}
+              onClick={event => event.stopPropagation()}
+              onPointerDown={event => event.stopPropagation()}
+            >
+              <div className="blueprint-tile-deps-popover-head">
+                <span>Depends on</span>
+                <IconButton
+                  icon={<X size={16} aria-hidden="true" />}
+                  ariaLabel="Close dependencies menu"
+                  onClick={() => setDepsPopoverOpen(false)}
+                />
+              </div>
+              <ul className="blueprint-tile-deps-popover-list">
+                {incomingDeps.map(depKey => (
+                  <li key={depKey}>
+                    <Button
+                      variant="secondary"
+                      size="compact"
+                      ariaLabel={`Remove dependency ${depKey} from ${node.title}`}
+                      onClick={() => {
+                        onRemoveDependency?.(depKey);
+                        if (incomingDeps.length <= 2) setDepsPopoverOpen(false);
+                      }}
+                    >
+                      Remove {depKey}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </span>
+      )}
+      {!readOnly && (
+        <span
+          className="blueprint-tile-port-wrap blueprint-tile-port-wrap--out"
+          data-blueprint-port="out"
+          data-port-node={node.id}
+          data-no-map-pan="true"
+          onPointerDown={event => {
+            if (event.button !== 0 && event.pointerType === 'mouse') return;
+            event.stopPropagation();
+            event.preventDefault();
+            onStartWireDrag?.(node.id, 'add', event);
+          }}
+        >
+          <IconButton
+            icon={<Plus size={16} aria-hidden="true" />}
+            ariaLabel={`Connect dependency from ${node.title}`}
+            className={`blueprint-tile-port blueprint-tile-port--out${isConnectingSource ? ' blueprint-tile-port--active' : ''}${dragTargetStatus === 'valid' ? ' blueprint-tile-port--snap-valid' : ''}${dragTargetStatus === 'invalid' ? ' blueprint-tile-port--snap-invalid' : ''}`}
+            onClick={event => {
+              event.stopPropagation();
+              if (
+                suppressNextPortClickRef?.current?.nodeId === node.id &&
+                suppressNextPortClickRef.current.mode === 'add'
+              ) {
+                suppressNextPortClickRef.current = null;
+                return;
+              }
+              if (isConnectingSource) {
+                onCancelConnect?.();
+              } else {
+                onStartConnect?.(node.id);
+              }
+            }}
+          />
+        </span>
+      )}
       <div className="blueprint-tile-head">
         <span className="blueprint-tile-kind">{isGate ? 'Gate' : 'Task'}</span>
         {mustFillCount > 0 ? (
@@ -95,6 +278,31 @@ export function BlueprintTaskTile({
           </span>
         ) : null}
         <span className="blueprint-tile-key">{node.id}</span>
+        {!readOnly && (
+          <span
+            className="blueprint-tile-drag-handle"
+            data-no-map-pan="true"
+            data-blueprint-drag-handle={node.id}
+            title={`Move ${node.title} to another phase`}
+            aria-hidden="true"
+            onPointerDown={event => {
+              if (event.button !== 0 && event.pointerType === 'mouse') return;
+              event.stopPropagation();
+              if (articleRef.current) articleRef.current.draggable = true;
+              setDragHandleArmed(true);
+            }}
+            onPointerUp={() => {
+              if (articleRef.current) articleRef.current.draggable = false;
+              setDragHandleArmed(false);
+            }}
+            onPointerCancel={() => {
+              if (articleRef.current) articleRef.current.draggable = false;
+              setDragHandleArmed(false);
+            }}
+          >
+            <GripVertical size={16} aria-hidden="true" />
+          </span>
+        )}
       </div>
       <Button
         variant="secondary"

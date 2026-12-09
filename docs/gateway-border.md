@@ -47,8 +47,10 @@ and WebSocket endpoints.
    - Out-of-allowlist REST/MCP operations, cross-project probes, and private
      object misses under `gateway_obo` all normalize to byte-identical
      `403 GATEWAY_CLEARANCE_REFUSED`.
-   - Setting `RELAYHALL_GATEWAY_BORDER_ENABLED=false` disables `/api/gateway/*`,
-     RFC 8693 token exchange, and all `rhob_` tokens with `503 GATEWAY_BORDER_DISABLED`.
+   - **Default OFF (fail-closed):** `RELAYHALL_GATEWAY_BORDER_ENABLED` defaults to
+     disabled (`false` / unset). Unless `RELAYHALL_GATEWAY_BORDER_ENABLED=true` is
+     explicitly set, `/api/gateway/*`, RFC 8693 token exchange, all `rhob_` tokens,
+     and the startup/health gateway signature canary are disabled (`503 GATEWAY_BORDER_DISABLED`).
 
 5. **Four-Surface Attribution & Atomic Revocation.**
    - Gateway OBO writes record `via_gateway_service_id`, gateway slug, OBO

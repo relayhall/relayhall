@@ -73,6 +73,21 @@ const sampleDetail = (doc: BlueprintDocument, status: BlueprintDetail['status'] 
   projection: 'read',
 });
 
+// The draft-save route (`PATCH /blueprints/:id/versions/:n`) takes the BARE
+// document and refuses any top-level key the document contract does not name,
+// the way `validateBlueprintDocument` does (S-BP-SAVE). This stand-in answers
+// in the route's refusal shape so a wrapped body fails here as it does live;
+// the real route is measured in backend `blueprintLiveContract.test.ts`.
+const DOCUMENT_KEYS = ['schemaVersion', 'blueprint', 'parameters', 'references', 'target', 'phases', 'tasks', 'humanGates', 'reports', 'dependencies'];
+function draftRoute(init: RequestInit | undefined): Response {
+  const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+  const unknown = Object.keys(body).find(key => !DOCUMENT_KEYS.includes(key));
+  if (unknown) {
+    return json({ success: false, code: 'BLUEPRINT_DOCUMENT_REFUSED', error: 'Unknown field', field: `document.${unknown}` }, 422);
+  }
+  return json({ success: true, blueprint: sampleDetail(body as unknown as BlueprintDocument) });
+}
+
 function renderBuilder(initialPath = '/blueprints/bp-1/versions/1/build/tasks/compile') {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
@@ -112,8 +127,7 @@ describe('BlueprintBuilderPage live validation', () => {
         return json({ success: true, valid: true });
       }
       if (url.includes('/blueprints/bp-1/versions/1') && init?.method === 'PATCH') {
-        const parsed = JSON.parse(String(init.body)) as { document: BlueprintDocument };
-        return json({ success: true, blueprint: sampleDetail(parsed.document) });
+        return draftRoute(init);
       }
       if (url.includes('/blueprints/bp-1')) return json({ success: true, blueprint: sampleDetail(doc) });
       if (url.endsWith('/projects')) return json({ success: true, projects: [] });
@@ -178,8 +192,7 @@ describe('BlueprintBuilderPage live validation', () => {
         });
       }
       if (url.includes('/blueprints/bp-1/versions/1') && init?.method === 'PATCH') {
-        const parsed = JSON.parse(String(init.body)) as { document: BlueprintDocument };
-        return json({ success: true, blueprint: sampleDetail(parsed.document) });
+        return draftRoute(init);
       }
       if (url.includes('/blueprints/bp-1')) return json({ success: true, blueprint: sampleDetail(doc) });
       if (url.endsWith('/projects')) return json({ success: true, projects: [] });
@@ -270,8 +283,7 @@ describe('BlueprintBuilderPage live validation', () => {
         });
       }
       if (url.includes('/blueprints/bp-1/versions/1') && init?.method === 'PATCH') {
-        const parsed = JSON.parse(String(init.body)) as { document: BlueprintDocument };
-        return json({ success: true, blueprint: sampleDetail(parsed.document) });
+        return draftRoute(init);
       }
       if (url.includes('/blueprints/bp-1')) return json({ success: true, blueprint: sampleDetail(doc) });
       if (url.endsWith('/projects')) return json({ success: true, projects: [] });
@@ -337,9 +349,8 @@ describe('BlueprintBuilderPage live validation', () => {
         return json({ success: true, valid: true });
       }
       if (url.includes('/blueprints/bp-1/versions/1') && init?.method === 'PATCH') {
-        const parsed = JSON.parse(String(init.body)) as { document: BlueprintDocument };
-        patchBodies.push(parsed.document);
-        return json({ success: true, blueprint: sampleDetail(parsed.document) });
+        patchBodies.push(JSON.parse(String(init.body)) as BlueprintDocument);
+        return draftRoute(init);
       }
       if (url.includes('/blueprints/bp-1')) return json({ success: true, blueprint: sampleDetail(doc) });
       if (url.endsWith('/projects')) return json({ success: true, projects: [] });
@@ -392,6 +403,79 @@ describe('BlueprintBuilderPage live validation', () => {
       expect(screen.getByRole('status', { name: 'Validation status' })).toHaveTextContent('Valid'),
     );
     expect(screen.queryByText(/Write scope required/)).toBeNull();
+  });
+
+  test('autosave PATCHes the bare document (S-BP-SAVE) and a refusal names its field', async () => {
+    const doc = sampleDoc();
+    const patchBodies: Record<string, unknown>[] = [];
+    let refuse = false;
+    fetcher.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/blueprints/validate') && init?.method === 'POST') return json({ success: true, valid: true });
+      if (url.endsWith('/blueprints/bp-1/versions/1') && init?.method === 'PATCH') {
+        patchBodies.push(JSON.parse(String(init.body)));
+        if (refuse) {
+          return json({ success: false, code: 'BLUEPRINT_DOCUMENT_REFUSED', error: 'Expected text of 1..500 characters', field: 'tasks.0.title' }, 422);
+        }
+        return draftRoute(init);
+      }
+      if (url.includes('/blueprints/bp-1')) return json({ success: true, blueprint: sampleDetail(doc) });
+      if (url.endsWith('/projects')) return json({ success: true, projects: [] });
+      if (url.endsWith('/personalities')) return json({ success: true, personalities: [] });
+      if (url.endsWith('/principals')) return json({ success: true, principals: [] });
+      if (url.includes('/services')) return json({ success: true, services: [], connectors: [] });
+      return json({ success: true });
+    });
+
+    renderBuilder();
+    const titleInput = await screen.findByDisplayValue('Compile');
+    fireEvent.change(titleInput, { target: { value: 'Compile saved' } });
+    await waitFor(() => expect(patchBodies).toHaveLength(1), { timeout: 5_000 });
+    expect(Object.keys(patchBodies[0]).sort()).toEqual([...DOCUMENT_KEYS].sort());
+    expect(patchBodies[0].blueprint).toEqual(doc.blueprint);
+    expect((patchBodies[0].tasks as BlueprintDocument['tasks'])[0].title).toBe('Compile saved');
+    await waitFor(() => expect(screen.getByText('Saved')).toBeInTheDocument());
+
+    refuse = true;
+    fireEvent.change(titleInput, { target: { value: 'Compile refused' } });
+    await waitFor(() => expect(screen.getByText('Save failed')).toBeInTheDocument(), { timeout: 5_000 });
+    expect(screen.getByText('tasks.0.title: Expected text of 1..500 characters')).toBeInTheDocument();
+  });
+
+  // Card e8abb985 OL-2c (design §4.4): the server's judgement of a draft is
+  // marked under the role entry's field; labels only, never a held value (C3).
+  test("marks a draft role entry that is not in its Connector's current version under its field", async () => {
+    const doc = sampleDoc();
+    const detail: BlueprintDetail = {
+      ...sampleDetail(doc),
+      needsAdjustment: [{
+        taskKey: 'compile', role: 'implementer', field: 'defaults.executionProfile.service', checkedAtSetup: false,
+        classes: ['UNIT_WITHDRAWN'], blocksAutoRun: true, serviceId: 'svc-1', connectorName: 'Review Connector', currentVersion: 9,
+        items: [{ class: 'UNIT_WITHDRAWN', address: 'unit:review', legacyLabel: 'Review pass', retiredInVersion: 7, retiredAt: '2026-12-03T10:00:00.000Z', field: 'defaults.executionProfile.unitRef' }],
+      }, {
+        taskKey: 'package', role: 'implementer', field: 'defaults.executionProfile.service', checkedAtSetup: true, classes: [], blocksAutoRun: false,
+      }],
+    };
+    fetcher.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/blueprints/validate') && init?.method === 'POST') return json({ success: true, valid: true, warnings: [] });
+      if (url.includes('/blueprints/bp-1/versions/1') && init?.method === 'PATCH') return draftRoute(init);
+      if (url.includes('/blueprints/bp-1')) return json({ success: true, blueprint: detail });
+      if (url.endsWith('/projects')) return json({ success: true, projects: [] });
+      if (url.endsWith('/personalities')) return json({ success: true, personalities: [] });
+      if (url.endsWith('/principals')) return json({ success: true, principals: [] });
+      if (url.includes('/services')) return json({ success: true, services: [], connectors: [] });
+      return json({ success: true });
+    });
+
+    const view = renderBuilder();
+    const note = await screen.findByRole('note', { name: 'Blueprint role entry needs adjustment' });
+    expect(note).toHaveAttribute('data-drift-field', 'defaults.executionProfile.service');
+    expect(note).toHaveTextContent('Needs adjustment: Review pass is not in Review Connector v9 (withdrawn in v7, 3 Dec 2026). Pick a replacement.');
+    // The other Task's "Checked at setup" entry is not shown on this Task.
+    expect(screen.queryByText(/Checked at setup/)).toBeNull();
+    const config = { rules: { 'color-contrast': { enabled: false }, region: { enabled: false } } };
+    expect((await axe.run(view.container, config)).violations).toEqual([]);
   });
 
   test('does not call POST /blueprints/validate for read-only non-draft blueprints', async () => {
@@ -473,5 +557,42 @@ describe('BlueprintBuilderPage live validation', () => {
     expect(capturedSignal?.aborted).toBe(false);
     view.unmount();
     expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  test('RELAYHAL-18: desktop split workspace keeps inspector sticky and independently scrollable beside left map', async () => {
+    const css = (await import('node:fs')).readFileSync('src/pages/BlueprintBuilderPage.css', 'utf8');
+    const rule = css.match(/\.blueprint-builder-workspace:not\(\.blueprint-builder-workspace--inspector-expanded\)\s*>\s*\.blueprint-builder-inspector\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(rule).toMatch(/position:\s*sticky/);
+    expect(rule).toMatch(/max-height:\s*calc\(100vh - 8rem\)/);
+    expect(rule).toMatch(/overflow-y:\s*auto/);
+    expect(rule).toMatch(/overscroll-behavior:\s*contain/);
+    expect(css).toMatch(/\.blueprint-builder-workspace:not\(\.blueprint-builder-workspace--inspector-expanded\)\s*>\s*\.blueprint-builder-inspector\s*>\s*\*\s*\{[^}]*flex-shrink:\s*0/);
+  });
+
+  test('V-199: renders truncation warning banner when needsAdjustmentTruncated is true', async () => {
+    const doc = sampleDoc();
+    vi.mocked(authenticatedFetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/blueprints/bp-1')) {
+        return json({
+          success: true,
+          blueprint: {
+            ...sampleDetail(doc),
+            needsAdjustmentTruncated: true,
+            needsAdjustmentRefCap: 100,
+            needsAdjustmentWarning: 'Blueprint connector drift check evaluated the first 100 of 105 distinct connector references; remaining references were not checked.',
+          },
+        });
+      }
+      if (url.endsWith('/blueprints/validate')) return json({ success: true, valid: true, warnings: [], errors: [] });
+      if (url.endsWith('/projects')) return json({ success: true, projects: [] });
+      if (url.endsWith('/personalities')) return json({ success: true, personalities: [] });
+      if (url.endsWith('/principals')) return json({ success: true, principals: [] });
+      if (url.includes('/services')) return json({ success: true, services: [], connectors: [] });
+      return json({ success: true });
+    });
+
+    renderBuilder('/blueprints/bp-1/versions/1/build');
+    expect(await screen.findByText(/first 100 of 105 distinct connector references/i)).toBeInTheDocument();
   });
 });

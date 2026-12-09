@@ -87,7 +87,9 @@ import {
   webhookService, WebhookService, GO_SIGNAL_EVENTS,
   type WebhookSubscriptionRow, type DeliverableEvent, type DeliveryTarget,
 } from './WebhookService';
+import type { PoolClient } from 'pg';
 import { logCaughtFailure } from '../utils/secretSafeLog';
+import { auditService, type AuditActor } from './AuditService';
 import { DELIVERY_MIRRORED_PATH } from '../utils/credentialAcceptance';
 
 export interface DeliveryWorkerConfig {
@@ -110,6 +112,8 @@ export interface DeliveryWorkerConfig {
   maxConnectorsPerPass: number;
   /** Loop guard: max EVENTS per subscriber principal per window. */
   rateLimitEventsPerWindow: number;
+  maxAttempts?: number;
+  maxRetryAgeSeconds?: number;
 }
 
 export const DEFAULT_DELIVERY_CONFIG: DeliveryWorkerConfig = {
@@ -126,6 +130,8 @@ export const DEFAULT_DELIVERY_CONFIG: DeliveryWorkerConfig = {
   // `batchSize` events, so 60 POSTs/minute is up to 12,000 events/minute.
   // The event cap is what actually bounds a self-driving subscriber.
   rateLimitEventsPerWindow: 600,
+  maxAttempts: 10,
+  maxRetryAgeSeconds: 86_400,
 };
 
 export interface PassResult {
@@ -149,6 +155,7 @@ interface ConnectorDeliveryRow {
   principal_id: string;
   delivery_endpoint: string | null;
   delivery_secret: string | null;
+  delivery_secret_env?: string | null;
   delivery_cursor: string;
   consecutive_failures: number;
 }
@@ -280,7 +287,7 @@ export class WebhookDeliveryWorker {
             SET next_attempt_at = NOW() + ($2 * INTERVAL '1 second')
            FROM services s
           WHERE st.service_id = ANY($1::uuid[]) AND s.id = st.service_id
-        RETURNING st.service_id, s.principal_id, s.delivery_endpoint, s.delivery_secret,
+        RETURNING st.service_id, s.principal_id, s.delivery_endpoint, s.delivery_secret, s.delivery_secret_env,
                   st.delivery_cursor::text AS delivery_cursor, st.consecutive_failures`,
         [ids, this.config.claimLeaseSeconds],
       );
@@ -320,14 +327,15 @@ export class WebhookDeliveryWorker {
     }
 
     const page = await this.deps.feed.listSince(
-      actor, connector.delivery_cursor, this.config.batchSize,
+      actor, connector.delivery_cursor, this.config.batchSize, { basis: 'scanned' },
     );
 
     // Work delivery carries GO SIGNALS and nothing else: §2.6.4 makes
     // `task.ready` "the only 'go' signal", and everything else a Connector
     // wants to watch is observation.
     const goSignals = page.events.filter(
-      (event) => GO_SIGNAL_EVENTS.includes(event.name as typeof GO_SIGNAL_EVENTS[number])
+      (event) => String(event.objectType) !== 'approval' && !event.name.startsWith('approval.')
+        && GO_SIGNAL_EVENTS.includes(event.name as typeof GO_SIGNAL_EVENTS[number])
         && event.objectType === 'task',
     );
 
@@ -386,7 +394,7 @@ export class WebhookDeliveryWorker {
       plane: 'work',
       channelId: String(connector.service_id),
       url: connector.delivery_endpoint ?? '',
-      secret: connector.delivery_secret,
+      secret: this.resolveDeliverySecret(connector),
     };
     const deliveredAt = new Date().toISOString();
     const highestCursor = deliverable[deliverable.length - 1].cursor;
@@ -394,13 +402,22 @@ export class WebhookDeliveryWorker {
     const body = this.deps.webhooks.buildPayload(target, deliverable, deliveredAt);
     const outcome = await this.deps.webhooks.deliver(target, body, highestCursor);
 
+    const leadEvent = deliverable[0];
     if (outcome.ok) {
       result.workDeliveries += 1;
       result.deliveries += 1;
+      await this.recordOutboundDeliveryLedger('webhook_work', String(connector.service_id), `cursor:${highestCursor}`, leadEvent, true, outcome.status, null, (connector.consecutive_failures ?? 0) + 1);
       await this.settleConnector(connector, page.nextCursor, outcome.status);
     } else {
       result.failures += 1;
-      await this.recordConnectorFailure(connector, outcome.status, outcome.error);
+      const deadLettered = await this.recordConnectorFailure(connector, outcome.status, outcome.error, {
+        idempotencyKey: `cursor:${highestCursor}`,
+        event: leadEvent,
+        cursor: page.nextCursor,
+      });
+      if (!deadLettered) {
+        await this.recordOutboundDeliveryLedger('webhook_work', String(connector.service_id), `cursor:${highestCursor}`, leadEvent, false, outcome.status, outcome.error, (connector.consecutive_failures ?? 0) + 1);
+      }
     }
   }
 
@@ -535,7 +552,7 @@ export class WebhookDeliveryWorker {
     // this subscriber is not entitled to are passed over permanently instead
     // of being re-examined forever.
     const page = await this.deps.feed.listSince(
-      actor, subscription.delivery_cursor, this.config.batchSize,
+      actor, subscription.delivery_cursor, this.config.batchSize, { basis: 'scanned' },
     );
 
     // ── Loop guard 1: causation, over the subscriber's DESCENDANT subtree ──
@@ -593,33 +610,29 @@ export class WebhookDeliveryWorker {
       plane: 'observation',
       channelId: String(subscription.id),
       url: registry.delivery_endpoint ?? '',
-      secret: registry.delivery_secret,
+      secret: this.resolveDeliverySecret(registry),
     };
     const deliveredAt = new Date().toISOString();
     const highestCursor = deliverable[deliverable.length - 1].cursor;
     const body = this.deps.webhooks.buildPayload(target, deliverable, deliveredAt);
     const outcome = await this.deps.webhooks.deliver(target, body, highestCursor);
 
+    const leadEvent = deliverable[0];
     if (outcome.ok) {
       result.observationDeliveries += 1;
       result.deliveries += 1;
-      // Advance past the whole EXAMINED window, not merely the delivered
-      // rows. The skipped rows were filtered by authorization (evaluated at
-      // DELIVERY time) or by causation, and re-examining them every pass
-      // would stall the subscription permanently behind events it cannot
-      // receive.
-      //
-      // Honest limit: authorization is current-state, so a grant made AFTER
-      // this pass does not retroactively push the history it would now allow
-      // — the cursor has already moved past it. That is the declared
-      // "visibility-gain re-emission" seam from C1 (evidence 0891bbd5), owned
-      // by C5, not a property this candidate claims. A subscriber that gains
-      // access to history pulls it: the feed is the truth and accepts any
-      // cursor, not only this subscription's.
+      await this.recordOutboundDeliveryLedger('webhook_obs', String(subscription.id), `cursor:${highestCursor}`, leadEvent, true, outcome.status, null, (subscription.consecutive_failures ?? 0) + 1);
       await this.settle(subscription, page.nextCursor, outcome.status);
     } else {
       result.failures += 1;
-      await this.recordFailure(subscription, outcome.status, outcome.error);
+      const deadLettered = await this.recordFailure(subscription, outcome.status, outcome.error, {
+        idempotencyKey: `cursor:${highestCursor}`,
+        event: leadEvent,
+        cursor: page.nextCursor,
+      });
+      if (!deadLettered) {
+        await this.recordOutboundDeliveryLedger('webhook_obs', String(subscription.id), `cursor:${highestCursor}`, leadEvent, false, outcome.status, outcome.error, (subscription.consecutive_failures ?? 0) + 1);
+      }
     }
   }
 
@@ -689,9 +702,9 @@ export class WebhookDeliveryWorker {
    */
   private async connectorRegistry(
     principalId: string,
-  ): Promise<{ delivery_mode: string; delivery_endpoint: string | null; delivery_secret: string | null } | null> {
+  ): Promise<{ delivery_mode: string; delivery_endpoint: string | null; delivery_secret: string | null; delivery_secret_env?: string | null } | null> {
     const result = await this.pool.query(
-      `SELECT delivery_mode, delivery_endpoint, delivery_secret
+      `SELECT delivery_mode, delivery_endpoint, delivery_secret, delivery_secret_env
          FROM services
         WHERE principal_id = $1 AND kind = 'connector'
         LIMIT 1`,
@@ -783,12 +796,153 @@ export class WebhookDeliveryWorker {
    * Failure: durable exponential backoff, cursor UNMOVED so the batch is
    * retried rather than lost.
    */
+  private resolveDeliverySecret(row: { delivery_secret?: string | null; delivery_secret_env?: string | null }): string | null {
+    const envName = typeof row.delivery_secret_env === 'string' ? row.delivery_secret_env.trim() : '';
+    if (envName) {
+      const val = process.env[envName];
+      return val && val.length > 0 ? val : null;
+    }
+    return row.delivery_secret && row.delivery_secret.length > 0 ? row.delivery_secret : null;
+  }
+
+  private async recordOutboundDeliveryLedger(
+    channelKind: 'webhook_work' | 'webhook_obs',
+    targetId: string,
+    idempotencyKey: string,
+    event: DeliverableEvent,
+    delivered: boolean,
+    status: number | null,
+    errorCode: string | null,
+    attempts: number,
+  ): Promise<string | null> {
+    if (event.objectType === 'approval' || event.name.startsWith('approval.')) return null;
+    try {
+      const r = await this.pool.query(
+        `INSERT INTO gateway_outbound_deliveries (
+           channel_kind, target_id, idempotency_key, event_name, object_type, object_id,
+           attempts, max_attempts, delivered_at, last_http_status, last_error_code
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN NOW() ELSE NULL END, $10, $11)
+         ON CONFLICT (channel_kind, target_id, idempotency_key) DO UPDATE
+           SET attempts = EXCLUDED.attempts,
+               delivered_at = COALESCE(gateway_outbound_deliveries.delivered_at, EXCLUDED.delivered_at),
+               last_http_status = EXCLUDED.last_http_status,
+               last_error_code = EXCLUDED.last_error_code,
+               updated_at = NOW()
+         RETURNING id`,
+        [
+          channelKind,
+          targetId,
+          idempotencyKey,
+          event.name,
+          event.objectType,
+          event.objectId,
+          attempts,
+          this.config.maxAttempts ?? 10,
+          delivered,
+          status,
+          errorCode ? errorCode.slice(0, 64) : null,
+        ],
+      );
+      return r.rows[0]?.id ? String(r.rows[0].id) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async moveToDeadLetter(
+    channelKind: 'webhook_work' | 'webhook_obs',
+    targetId: string,
+    idempotencyKey: string,
+    event: DeliverableEvent,
+    attempts: number,
+    status: number | null,
+    errorCode: string | null,
+  ): Promise<void> {
+    if (event.objectType === 'approval' || event.name.startsWith('approval.')) return;
+    try {
+      const del = await this.pool.query(
+        `INSERT INTO gateway_outbound_deliveries (
+           channel_kind, target_id, idempotency_key, event_name, object_type, object_id,
+           attempts, max_attempts, dead_lettered_at, last_http_status, last_error_code
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10)
+         ON CONFLICT (channel_kind, target_id, idempotency_key) DO UPDATE
+           SET attempts = EXCLUDED.attempts,
+               dead_lettered_at = COALESCE(gateway_outbound_deliveries.dead_lettered_at, NOW()),
+               last_http_status = EXCLUDED.last_http_status,
+               last_error_code = EXCLUDED.last_error_code,
+               updated_at = NOW()
+         RETURNING id`,
+        [
+          channelKind,
+          targetId,
+          idempotencyKey,
+          event.name,
+          event.objectType,
+          event.objectId,
+          attempts,
+          this.config.maxAttempts ?? 10,
+          status,
+          errorCode ? errorCode.slice(0, 64) : null,
+        ],
+      );
+      const deliveryId = del.rows[0]?.id ? String(del.rows[0].id) : null;
+      await this.pool.query(
+        `INSERT INTO webhook_dead_letters (
+           delivery_id, channel_kind, target_id, event_name, object_type, object_id,
+           attempts, last_http_status, last_error_code
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [
+          deliveryId,
+          channelKind,
+          targetId,
+          event.name,
+          event.objectType,
+          event.objectId,
+          attempts,
+          status,
+          errorCode ? errorCode.slice(0, 64) : null,
+        ],
+      );
+    } catch (err) {
+      logCaughtFailure('[WebhookDeliveryWorker] dead-letter transition failed', err);
+    }
+  }
+
+  private async isDeliveryExpired(
+    channelKind: 'webhook_work' | 'webhook_obs',
+    targetId: string,
+    idempotencyKey?: string,
+  ): Promise<boolean> {
+    if (!idempotencyKey) return false;
+    try {
+      const ageSecs = this.config.maxRetryAgeSeconds ?? 86_400;
+      const r = await this.pool.query(
+        `SELECT 1 FROM gateway_outbound_deliveries
+          WHERE channel_kind = $1 AND target_id = $2 AND idempotency_key = $3
+            AND created_at <= NOW() - ($4 * INTERVAL '1 second')
+          LIMIT 1`,
+        [channelKind, targetId, idempotencyKey, ageSecs],
+      );
+      return r.rows.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
   private async recordFailure(
     subscription: WebhookSubscriptionRow,
     status: number | null,
     error: string | null,
-  ): Promise<void> {
+    context?: { idempotencyKey: string; event: DeliverableEvent; cursor: string },
+  ): Promise<boolean> {
     const failures = (subscription.consecutive_failures ?? 0) + 1;
+    const maxAttempts = this.config.maxAttempts ?? 10;
+    const expired = await this.isDeliveryExpired('webhook_obs', subscription.id, context?.idempotencyKey);
+    if (context && (failures >= maxAttempts || expired)) {
+      await this.moveToDeadLetter('webhook_obs', subscription.id, context.idempotencyKey, context.event, failures, status, error);
+      await this.settle(subscription, context.cursor, status);
+      return true;
+    }
     await this.pool.query(
       `UPDATE webhooks
           SET consecutive_failures = $2,
@@ -799,14 +953,23 @@ export class WebhookDeliveryWorker {
         WHERE id = $1`,
       [subscription.id, failures, this.backoffFor(failures), status, error],
     ).catch((err) => logCaughtFailure('[WebhookDeliveryWorker] failure bookkeeping failed', err));
+    return false;
   }
 
   private async recordConnectorFailure(
     connector: ConnectorDeliveryRow,
     status: number | null,
     error: string | null,
-  ): Promise<void> {
+    context?: { idempotencyKey: string; event: DeliverableEvent; cursor: string },
+  ): Promise<boolean> {
     const failures = (connector.consecutive_failures ?? 0) + 1;
+    const maxAttempts = this.config.maxAttempts ?? 10;
+    const expired = await this.isDeliveryExpired('webhook_work', connector.service_id, context?.idempotencyKey);
+    if (context && (failures >= maxAttempts || expired)) {
+      await this.moveToDeadLetter('webhook_work', connector.service_id, context.idempotencyKey, context.event, failures, status, error);
+      await this.settleConnector(connector, context.cursor, status);
+      return true;
+    }
     await this.pool.query(
       `UPDATE connector_delivery_state
           SET consecutive_failures = $2,
@@ -817,6 +980,97 @@ export class WebhookDeliveryWorker {
         WHERE service_id = $1`,
       [connector.service_id, failures, this.backoffFor(failures), status, error],
     ).catch((err) => logCaughtFailure('[WebhookDeliveryWorker] connector failure bookkeeping failed', err));
+    return false;
+  }
+
+  async listDeadLetters(filters: { includeReplayed?: boolean; limit?: number } = {}): Promise<any[]> {
+    const limit = Math.max(1, Math.min(200, Number(filters.limit ?? 50)));
+    const where = filters.includeReplayed ? '' : 'WHERE replayed_at IS NULL';
+    const r = await this.pool.query(
+      `SELECT id, delivery_id, channel_kind, target_id, event_name, object_type, object_id,
+              attempts, last_http_status, last_error_code, dead_lettered_at, replayed_at, replayed_by
+         FROM webhook_dead_letters
+         ${where}
+        ORDER BY dead_lettered_at DESC
+        LIMIT $1`,
+      [limit],
+    );
+    return r.rows.map((row) => ({
+      id: String(row.id),
+      deliveryId: row.delivery_id ? String(row.delivery_id) : null,
+      channelKind: String(row.channel_kind),
+      targetId: String(row.target_id),
+      eventName: String(row.event_name),
+      objectType: String(row.object_type),
+      objectId: String(row.object_id),
+      attempts: Number(row.attempts),
+      lastHttpStatus: row.last_http_status === null ? null : Number(row.last_http_status),
+      lastErrorCode: row.last_error_code ? String(row.last_error_code) : null,
+      deadLetteredAt: new Date(row.dead_lettered_at).toISOString(),
+      replayedAt: row.replayed_at ? new Date(row.replayed_at).toISOString() : null,
+      replayedBy: row.replayed_by ? String(row.replayed_by) : null,
+    }));
+  }
+
+  async replayDeadLetterWithin(
+    client: PoolClient,
+    deadLetterId: string,
+    actorPrincipalId: string,
+    auditActor: AuditActor,
+    extra: Record<string, unknown> = {},
+  ): Promise<{ deadLetterId: string; deliveryId: string | null; replayedAt: string }> {
+    const locked = await client.query(
+      `SELECT * FROM webhook_dead_letters WHERE id = $1 FOR UPDATE`,
+      [deadLetterId],
+    );
+    const row = locked.rows[0];
+    if (!row) {
+      throw new Error('DEAD_LETTER_NOT_FOUND');
+    }
+    if (row.replayed_at !== null) {
+      throw new Error('DEAD_LETTER_ALREADY_REPLAYED');
+    }
+    const upd = await client.query(
+      `UPDATE webhook_dead_letters SET replayed_at = NOW(), replayed_by = $2 WHERE id = $1 RETURNING replayed_at`,
+      [deadLetterId, actorPrincipalId],
+    );
+    if (row.delivery_id) {
+      await client.query(
+        `UPDATE gateway_outbound_deliveries
+            SET attempts = 0, dead_lettered_at = NULL, next_attempt_at = NOW(), last_error_code = NULL, updated_at = NOW()
+          WHERE id = $1`,
+        [row.delivery_id],
+      );
+    }
+    if (row.channel_kind === 'webhook_work') {
+      await client.query(
+        `UPDATE connector_delivery_state SET consecutive_failures = 0, next_attempt_at = NOW() WHERE service_id = $1`,
+        [row.target_id],
+      );
+    } else if (row.channel_kind === 'webhook_obs') {
+      await client.query(
+        `UPDATE webhooks SET consecutive_failures = 0, next_attempt_at = NOW() WHERE id = $1`,
+        [row.target_id],
+      );
+    }
+    await auditService.record({
+      action: 'webhook.dead_letter.replayed',
+      actor: auditActor,
+      resourceType: 'webhook_dead_letter',
+      resourceId: deadLetterId,
+      metadata: {
+        channelKind: String(row.channel_kind),
+        targetId: String(row.target_id),
+        eventName: String(row.event_name),
+        deliveryId: row.delivery_id ? String(row.delivery_id) : null,
+        ...extra,
+      },
+    }, client);
+    return {
+      deadLetterId,
+      deliveryId: row.delivery_id ? String(row.delivery_id) : null,
+      replayedAt: new Date(upd.rows[0].replayed_at).toISOString(),
+    };
   }
 
   private backoffFor(failures: number): number {

@@ -17,9 +17,12 @@ import { activeTelemetryPepperId, telemetrySessionReference } from '../utils/tel
 import { telemetryEventExpiry } from '../utils/telemetryRetention';
 import { ConflictFault, ForbiddenFault, InvalidRequestFault, NotFoundFault } from '../utils/httpErrors';
 import { exactFields, reviewDigest } from '../utils/nativeReview';
+import { shepherdAcknowledgeService } from './ShepherdAcknowledgeService';
 import { feedEventService, feedActorFields } from './FeedEventService';
 import { auditService, type AuditActor } from './AuditService';
 import { CORRELATION_ID_RE } from '../utils/telemetryEnvelopeValidator';
+import { taskContentConsentService } from './TaskContentConsentService';
+import { executionDriftService } from './ExecutionDriftService';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HASH=/^[0-9a-f]{64}$/;
@@ -117,8 +120,12 @@ export class NativeExecutionService {
       }
       await this.quarantineFence(client,taskId);
       const {derived,capability}=await this.authority(client,task,actor);
+      await taskContentConsentService.assertTaskRoleConfirmedWithin(client,taskId,'implementer');
+      // Card e8abb985 OL-2 (design §4.1, new coverage): a withdrawn Connector choice holds native execution.
+      await executionDriftService.assertNoRoleNeedsAdjustment(client,taskId,['implementer'],actor.authorization??null);
       if(task.native_epoch!==body.assignmentEpoch || task.execution_service_id!==serviceId || task.execution_descriptor_version!==body.descriptorVersion) throw new ConflictFault('Assignment pin changed');
       if((await client.query('SELECT id FROM task_native_executions WHERE task_id=$1 AND state=ANY($2::text[])',[taskId,ACTIVE])).rowCount) throw new ConflictFault('Prior execution requires reconciliation','NATIVE_EXECUTION_UNRESOLVED');
+      await shepherdAcknowledgeService.enforceInTransaction(client, task, actor, { act: 'native_execution', category: 'work' });
       const row=(await client.query(`INSERT INTO task_native_executions(task_id,assignment_epoch,actor_principal_id,connector_id,account_id,agent_id,
         service_id,descriptor_version,source_product,dispatch_key,request_digest,run_ordinal,lease_hash,lease_expires_at,hard_deadline)
         SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,COALESCE(MAX(run_ordinal),0)+1,$12,NOW()+LEAST(120,$13)*INTERVAL '1 second',NOW()+$13*INTERVAL '1 second'
@@ -133,7 +140,7 @@ export class NativeExecutionService {
     await feedEventService.emit(client,{name:'task.updated',objectType:'task',objectId:task.id,...feedActorFields(actor),projectId:task.project_id,ownerPrincipalId:task.owner_principal_id,payload:{nativeExecutionId:executionId}});
   }
   private async recoveryAuthority(client:PoolClient,task:any,row:any,actor:TaskActor) {
-    const actors=await taskAuthoritySnapshot(client,actor,task.id);
+    const actors=await taskAuthoritySnapshot(client,actor,task.id,['tasks:shepherd','tasks:write']);
     if(!actors) throw new ForbiddenFault('Current reconciliation authority required');
     for(const value of actors) {
       const action=row.actor_principal_id===actor.principalId && task.owner_principal_id===actor.principalId?'write':'shepherd';
@@ -153,6 +160,7 @@ export class NativeExecutionService {
       if(!row) throw new NotFoundFault('Execution not found');
       if(action==='cancel' || action==='reconcile') {
         await this.recoveryAuthority(client,task,row,actor);
+        await shepherdAcknowledgeService.enforceInTransaction(client, task, actor, { act: 'native_execution', category: 'work' });
         if(action==='cancel') {
           if(row.launch_key || !['opened','ownership_lost','cancelled'].includes(row.state)) throw new ConflictFault('Launch was authorized; custody reconciliation required');
           row=(await client.query("UPDATE task_native_executions SET state='cancelled',finished_at=COALESCE(finished_at,NOW()) WHERE id=$1 RETURNING *",[id])).rows[0];
@@ -185,7 +193,11 @@ export class NativeExecutionService {
         }
         const {actors}=await this.authority(client,task,actor,row);
         if(!['opened','launch_authorized','running'].includes(row.state) || new Date(row.lease_expires_at)<=new Date() || new Date(row.hard_deadline)<=new Date()) throw new ConflictFault('Execution lease unavailable; reconcile without relaunch','NATIVE_EXECUTION_LEASE_UNAVAILABLE');
+        await shepherdAcknowledgeService.enforceInTransaction(client, task, actor, { act: 'native_execution', category: 'work' });
         if(action==='authorize-launch') {
+          await taskContentConsentService.assertTaskRoleConfirmedWithin(client,taskId,'implementer');
+          // Card e8abb985 OL-2 (design §4.1, new coverage): a withdrawn Connector choice holds native execution.
+          await executionDriftService.assertNoRoleNeedsAdjustment(client,taskId,['implementer'],actor.authorization??null);
           await this.quarantineFence(client,taskId);
           if((await client.query('SELECT id FROM task_native_generations WHERE task_id=$1 LIMIT 1',[taskId])).rowCount) throw new ConflictFault('Versioned generation requires one-time consume, never replay launch');
           const launch=uuid(body.launchKey);
@@ -207,6 +219,31 @@ export class NativeExecutionService {
               for(const value of actors) if(!(await authorizationRepository.authorizedIds(value,'report',[report],'read',client)).has(report)) throw new ForbiddenFault('Result Report is restricted');
             }
             row=(await client.query("UPDATE task_native_executions SET state='closed',finished_at=NOW(),outcome=$2,report_id=$3,close_digest=$4 WHERE id=$1 RETURNING *",[id,body.outcome,report,reviewDigest(body)])).rows[0];
+            if (body.outcome === 'failed') {
+              const bumped = await client.query(
+                `UPDATE tasks
+                    SET run_attempt_count = run_attempt_count + 1,
+                        status = CASE WHEN run_attempt_count + 1 >= max_run_retries THEN 'stuck' ELSE status END,
+                        updated_at = NOW()
+                  WHERE id = $1
+                  RETURNING status, run_attempt_count, max_run_retries, project_id, owner_principal_id`,
+                [taskId],
+              );
+              const tRow = bumped.rows[0];
+              if (tRow && String(tRow.status) === 'stuck' && String(task.status) !== 'stuck') {
+                await client.query(
+                  `INSERT INTO task_stream_entries (task_id, provenance, event_type, content, author_principal_id, metadata, server_written)
+                   VALUES ($1, 'system', 'task.transitioned', $2, $3, $4, TRUE)`,
+                  [taskId, `${task.status} -> stuck`, actor.principalId ?? null, { from: task.status, to: 'stuck', reason: 'run_retries_exhausted' }],
+                );
+                await feedEventService.emit(client, {
+                  name: 'task.updated', objectType: 'task', objectId: taskId,
+                  actorPrincipalId: actor.principalId ?? null, actorHandle: actor.handle ?? null,
+                  projectId: tRow.project_id ?? null, ownerPrincipalId: tRow.owner_principal_id ?? null,
+                  payload: { status: 'stuck', previousStatus: task.status, fields: ['status'] },
+                });
+              }
+            }
           }
         }
       }
@@ -255,6 +292,7 @@ export class NativeExecutionService {
         if(prior.task_id!==taskId||prior.actor_principal_id!==actor.principalId||prior.credential_id!==actor.credentialId||prior.request_digest!==digest) throw new ConflictFault('Generation request differs');
         return this.generationPublic(prior); // Evidence only; never renew or grant launch.
       }
+      await shepherdAcknowledgeService.enforceInTransaction(client, task, actor, { act: 'native_execution', category: 'work' });
       const service=(await client.query(`SELECT s.*,d.descriptor,d.retired_at AS descriptor_retired FROM services s JOIN service_descriptor_versions d ON d.service_id=s.id AND d.version=$2 WHERE s.id=$1 FOR SHARE OF s,d`,[b.serviceId,b.descriptorVersion])).rows[0];
       const actors=await taskAuthoritySnapshot(client,actor,taskId);
       if(!actors||task.status!=='todo'||task.archived_at||task.auto_start!==true||task.verifier_principal_id===actor.principalId
@@ -272,6 +310,9 @@ export class NativeExecutionService {
       if(!derived.ok) throw new ForbiddenFault('Current registered identity unavailable');
       const capability=service?.descriptor?.nativeExecution;
       if(!service||service.status!=='published'||service.kind!=='connector'||service.retired_at||service.descriptor_retired||service.principal_id!==derived.binding.connectorId||service.current_descriptor_version!==b.descriptorVersion||capability?.protocolVersion!==1||!productIsDeclared(derived.descriptor,capability.sourceProduct)) throw new ConflictFault('Pinned registered implementation capability unavailable');
+      await taskContentConsentService.assertTaskRoleConfirmedWithin(client,taskId,'implementer');
+      // Card e8abb985 OL-2 (design §4.1, new coverage): a withdrawn Connector choice holds native execution.
+      await executionDriftService.assertNoRoleNeedsAdjustment(client,taskId,['implementer'],actor.authorization??null);
       if((await client.query("SELECT id FROM task_native_executions WHERE task_id=$1 AND state<>'closed' LIMIT 1",[taskId])).rowCount) throw new ConflictFault('Unresolved native ancestor forbids generation');
       const last=(await client.query('SELECT * FROM task_native_executions WHERE task_id=$1 ORDER BY run_ordinal DESC LIMIT 1',[taskId])).rows[0];
       if(!last) {
@@ -320,6 +361,10 @@ export class NativeExecutionService {
       const execution=(await client.query('SELECT * FROM task_native_executions WHERE id=$1 AND task_id=$2 FOR UPDATE',[b.executionId,taskId])).rows[0];
       if(!execution) throw new NotFoundFault('Execution not found');
       await this.authority(client,task,actor,execution);
+      await shepherdAcknowledgeService.enforceInTransaction(client, task, actor, { act: 'native_execution', category: 'work' });
+      await taskContentConsentService.assertTaskRoleConfirmedWithin(client,taskId,'implementer');
+      // Card e8abb985 OL-2 (design §4.1, new coverage): a withdrawn Connector choice holds native execution.
+      await executionDriftService.assertNoRoleNeedsAdjustment(client,taskId,['implementer'],actor.authorization??null);
       const clock=(await client.query('SELECT clock_timestamp() AS now')).rows[0].now;
       if(!row.claimed_at||String(row.claim_epoch)!==task.native_epoch||String(execution.assignment_epoch)!==task.native_epoch
         ||BigInt(row.reserved_epoch)+(row.reserved_owner===null?BigInt(1):BigInt(0))!==BigInt(task.native_epoch)
@@ -356,6 +401,7 @@ export class NativeExecutionService {
       if(!row||row.deployment_id!==this.deployment()||row.actor_principal_id!==actor.principalId||row.credential_id!==actor.credentialId||row.worker_instance_id!==b.workerInstanceId||row.worker_token_hash!==workerHash||row.execution_id!==b.executionId) throw new ForbiddenFault('Exact consumed generation required');
       const execution=(await client.query('SELECT * FROM task_native_executions WHERE id=$1 AND task_id=$2',[b.executionId,taskId])).rows[0];
       await this.authority(client,task,actor,execution);
+      await shepherdAcknowledgeService.enforceInTransaction(client, task, actor, { act: 'native_execution', category: 'work' });
       if(row.state!=='consumed'||row.task_digest!==this.generationTaskDigest(task)||String(row.bound_epoch)!==task.native_epoch
         ||execution?.state!=='closed'||execution.outcome!=='completed'||execution.report_id!==b.reportId
         ||!(await client.query('SELECT 1 WHERE clock_timestamp()<$1 AND clock_timestamp()<$2',[row.expires_at,execution.hard_deadline])).rowCount) throw new ConflictFault('Closed current generation within original authority required');
@@ -517,9 +563,12 @@ export class NativeExecutionService {
     validateLegacyNativeImport(body);const b=body as any;
     if(b.deploymentId!==this.deployment()||b.taskId!==taskId) throw new InvalidRequestFault('Exact deployment and Task required');
     return this.transaction(async client=>{
-      await this.task(client,taskId,actor);
+      const task=await this.task(client,taskId,actor);
       const actors=await taskAuthoritySnapshot(client,actor,taskId);
       if(!actors||actors.some(x=>!x.scopes?.includes('root'))) throw new ForbiddenFault('Current privileged owner session required');
+      if(!dryRun) {
+        await shepherdAcknowledgeService.enforceInTransaction(client, task, actor, { act: 'native_execution_quarantine', category: 'work' });
+      }
       return this.quarantineImportWithClient(client,taskId,b,actor.principalId ?? null,dryRun);
     });
   }

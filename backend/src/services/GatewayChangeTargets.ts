@@ -15,6 +15,7 @@ import type { AuditActor } from './AuditService';
 import { ApprovalError } from './ApprovalService';
 import { defineChangeTarget } from '../utils/changeTargets';
 import { isAcceptedOperation } from '../utils/changeTargetOperations';
+import { gatewayBrokerAudienceService, SUBJECT_SELECTOR_MODES, type SubjectSelectorMode } from './gateway/GatewayBrokerAudienceService';
 import { gatewayInstallationService } from './gateway/GatewayInstallationService';
 import { gatewayVenueService } from './gateway/GatewayVenueService';
 import { identityLinkService, IdentityLinkError } from './identity/IdentityLinkService';
@@ -35,6 +36,8 @@ export const GATEWAY_INSTALLATION_BIND_TARGET = 'gateway.installation_bind' as c
 export const GATEWAY_VENUE_OVERRIDE_TARGET = 'gateway.venue_override' as const;
 export const GATEWAY_VENUE_BIND_TARGET = 'gateway.venue_bind' as const;
 export const IDENTITY_PLATFORM_LINK_REVOKE_TARGET = 'identity.platform_link_revoke' as const;
+export const GATEWAY_BROKER_AUDIENCE_TARGET = 'gateway.broker_audience' as const;
+export const GATEWAY_WATCHDOG_OVERRIDE_TARGET = 'gateway.watchdog_override' as const;
 
 export const GATEWAY_INSTALLATION_BIND_FIELDS = [
   'operation', 'gatewayServiceId', 'installationId', 'platformProvider',
@@ -52,11 +55,19 @@ export const GATEWAY_VENUE_BIND_FIELDS = [
 ] as const;
 
 export const IDENTITY_PLATFORM_LINK_REVOKE_FIELDS = ['linkId', 'accountPrincipalId', 'reason'] as const;
+export const GATEWAY_BROKER_AUDIENCE_FIELDS = [
+  'operation', 'audienceId', 'brokerServiceId', 'introspectorServiceId', 'gatewayServiceId',
+  'installationId', 'relevantGroupIds', 'venueSelectorMap', 'gatewaySelectorMap',
+  'subjectSelectorMode', 'reason',
+] as const;
+export const GATEWAY_WATCHDOG_OVERRIDE_FIELDS = ['operation', 'venueBindingId', 'overrideUntil', 'reason'] as const;
 
 // W95 census item 2 (a): every operation spelling each validator below accepts.
 export const GATEWAY_INSTALLATION_BIND_OPERATIONS = ['bind', 'revoke'] as const;
 export const GATEWAY_VENUE_OVERRIDE_OPERATIONS = ['bind', 'clearance', 'override'] as const;
 export const GATEWAY_VENUE_BIND_OPERATIONS = ['narrow', 'revoke'] as const;
+export const GATEWAY_BROKER_AUDIENCE_OPERATIONS = ['bind', 'revoke'] as const;
+export const GATEWAY_WATCHDOG_OVERRIDE_OPERATIONS = ['override'] as const;
 
 type Subject = 'requester' | 'grantee' | 'decider' | 'editor' | 'target';
 
@@ -441,6 +452,154 @@ async function applyIdentityPlatformLinkRevoke(client: PoolClient, row: any, app
   } catch (e) { mapExecutorError(e); }
 }
 
+// ── 5. gateway.broker_audience (GW7, GW7b) ───────────────────────────────────
+
+async function resolveGatewayBrokerAudience({ input, change }: { input: any; change: Record<string, unknown> }) {
+  onlyKeys(change, GATEWAY_BROKER_AUDIENCE_TARGET, GATEWAY_BROKER_AUDIENCE_FIELDS);
+  if (change.operation !== undefined && !isAcceptedOperation(GATEWAY_BROKER_AUDIENCE_OPERATIONS, change.operation)) {
+    throw unknownOperation(GATEWAY_BROKER_AUDIENCE_TARGET, GATEWAY_BROKER_AUDIENCE_OPERATIONS);
+  }
+  if (change.operation === 'revoke') {
+    const audienceId = pickUuid(change.audienceId, input.targetId);
+    if (!UUID_PATTERN.test(audienceId)) throw refuse(422, 'INVALID_ID', 'audienceId must be a valid UUID', 'requester', '3.7', 'UUID required');
+    const cur = await gatewayBrokerAudienceService.getAudienceById(audienceId);
+    if (!cur || cur.revokedAt !== null) {
+      throw refuse(404, 'GATEWAY_AUDIENCE_NOT_FOUND', 'Active gateway broker audience not found', 'target', '4.2', 'active audience required');
+    }
+    const reason = typeof change.reason === 'string' && change.reason.trim() ? change.reason.trim().slice(0, 500) : 'revoked via change request';
+    return {
+      targetType: GATEWAY_BROKER_AUDIENCE_TARGET, targetId: cur.id, targetObjects: null, grantee: null,
+      before: { audienceId: cur.id, brokerServiceId: cur.brokerServiceId, gatewayServiceId: cur.gatewayServiceId, installationId: cur.installationId, revokedAt: null },
+      requested: { operation: 'revoke', audienceId: cur.id, reason },
+      objects: [{ objectId: cur.id, ownerIds: [] }],
+      scope: { projectIds: [], reportIds: [], groupIds: cur.relevantGroupIds }, lifetime: null,
+      subject: `gateway.broker_audience revoke ${cur.id}`,
+    };
+  }
+
+  const brokerServiceId = pickUuid(change.brokerServiceId, '');
+  const introspectorServiceId = pickUuid(change.introspectorServiceId, '');
+  const gatewayServiceId = pickUuid(change.gatewayServiceId, '');
+  const installationId = pickUuid(change.installationId, input.targetId);
+  if (!UUID_PATTERN.test(brokerServiceId) || !UUID_PATTERN.test(introspectorServiceId)
+    || !UUID_PATTERN.test(gatewayServiceId) || !UUID_PATTERN.test(installationId)) {
+    throw refuse(422, 'INVALID_AUDIENCE_INPUT', 'brokerServiceId, introspectorServiceId, gatewayServiceId, and installationId must be valid UUIDs', 'requester', '3.7', 'valid UUIDs required');
+  }
+  if (brokerServiceId === gatewayServiceId || introspectorServiceId === gatewayServiceId) {
+    throw refuse(422, 'INVALID_AUDIENCE_SERVICES', 'brokerServiceId and introspectorServiceId must differ from gatewayServiceId', 'requester', '3.7', 'distinct services required');
+  }
+  const mode = change.subjectSelectorMode === undefined ? 'opaque_account_ref' : String(change.subjectSelectorMode);
+  if (!(SUBJECT_SELECTOR_MODES as readonly string[]).includes(mode)) {
+    throw refuse(422, 'INVALID_SUBJECT_SELECTOR_MODE', `subjectSelectorMode must be one of ${SUBJECT_SELECTOR_MODES.join(', ')}`, 'requester', '3.7', 'valid mode required');
+  }
+  const relevantGroupIds: string[] = [];
+  if (change.relevantGroupIds !== undefined && change.relevantGroupIds !== null) {
+    if (!Array.isArray(change.relevantGroupIds)) throw refuse(422, 'INVALID_RELEVANT_GROUPS', 'relevantGroupIds must be an array', 'requester', '3.7', 'UUID array');
+    for (const g of change.relevantGroupIds) {
+      if (typeof g !== 'string' || !UUID_PATTERN.test(g)) throw refuse(422, 'INVALID_RELEVANT_GROUPS', 'invalid group UUID', 'requester', '3.7', 'valid group UUID');
+      const l = lower(g);
+      if (!relevantGroupIds.includes(l)) relevantGroupIds.push(l);
+    }
+  }
+  const dup = await pool.query(
+    'SELECT id FROM gateway_broker_audiences WHERE broker_service_id = $1 AND gateway_service_id = $2 AND installation_id = $3 AND revoked_at IS NULL LIMIT 1',
+    [brokerServiceId, gatewayServiceId, installationId],
+  );
+  if (dup.rows.length > 0) throw refuse(409, 'GATEWAY_AUDIENCE_ALREADY_BOUND', 'Active broker audience already bound', 'target', '4.2', 'no duplicate active audience');
+
+  const venueSelectorMap = change.venueSelectorMap && typeof change.venueSelectorMap === 'object' && !Array.isArray(change.venueSelectorMap)
+    ? change.venueSelectorMap : {};
+  const gatewaySelectorMap = change.gatewaySelectorMap && typeof change.gatewaySelectorMap === 'object' && !Array.isArray(change.gatewaySelectorMap)
+    ? change.gatewaySelectorMap : {};
+
+  return {
+    targetType: GATEWAY_BROKER_AUDIENCE_TARGET, targetId: installationId, targetObjects: null, grantee: null,
+    before: { audienceExists: false, brokerServiceId, gatewayServiceId, installationId },
+    requested: {
+      operation: 'bind', brokerServiceId, introspectorServiceId, gatewayServiceId, installationId,
+      relevantGroupIds, venueSelectorMap, gatewaySelectorMap, subjectSelectorMode: mode as SubjectSelectorMode,
+    },
+    objects: [{ objectId: installationId, ownerIds: [] }],
+    scope: { projectIds: [], reportIds: [], groupIds: relevantGroupIds }, lifetime: null,
+    subject: `gateway.broker_audience bind ${brokerServiceId}`,
+  };
+}
+
+async function staleGatewayBrokerAudience(client: PoolClient, row: any, spec: Record<string, any>): Promise<string | null> {
+  const req = spec.requested ?? {};
+  if (req.operation === 'revoke') {
+    const r = await client.query('SELECT revoked_at FROM gateway_broker_audiences WHERE id = $1', [String(req.audienceId ?? row.target_id)]);
+    return !r.rows[0] || r.rows[0].revoked_at !== null ? 'broker audience is no longer active' : null;
+  }
+  const inst = (await client.query('SELECT revoked_at FROM gateway_installations WHERE id = $1', [String(req.installationId ?? row.target_id)])).rows[0];
+  if (!inst || inst.revoked_at !== null) return 'gateway installation is no longer active';
+  const dup = await client.query(
+    'SELECT id FROM gateway_broker_audiences WHERE broker_service_id = $1 AND gateway_service_id = $2 AND installation_id = $3 AND revoked_at IS NULL LIMIT 1',
+    [String(req.brokerServiceId), String(req.gatewayServiceId), String(req.installationId)],
+  );
+  return dup.rows.length > 0 ? 'another active broker audience already exists for this tuple' : null;
+}
+
+async function applyGatewayBrokerAudience(client: PoolClient, row: any, approved: Record<string, any>, input: any, actor: AuditActor) {
+  try {
+    const within = { stepUp: extractStepUp(input), approvalId: String(row.id), seam: 'change-request' };
+    if (approved.operation === 'revoke') {
+      const rec = await gatewayBrokerAudienceService.revokeAudienceWithin(client, String(approved.audienceId ?? row.target_id), approved.reason, actor.principalId!, actor, within);
+      return { after: { revokedAt: rec.revokedAt, audienceId: rec.id }, effect: { operation: 'revoke', audience: rec }, revertAt: null };
+    }
+    const rec = await gatewayBrokerAudienceService.bindAudienceWithin(client, approved, actor.principalId!, actor, within);
+    return { after: { audienceExists: true, audienceId: rec.id }, effect: { operation: 'bind', audience: rec }, revertAt: null };
+  } catch (e) { mapExecutorError(e); }
+}
+
+// ── 6. gateway.watchdog_override (GW8) ───────────────────────────────────────
+
+async function resolveGatewayWatchdogOverride({ input, change }: { input: any; change: Record<string, unknown> }) {
+  onlyKeys(change, GATEWAY_WATCHDOG_OVERRIDE_TARGET, GATEWAY_WATCHDOG_OVERRIDE_FIELDS);
+  if (change.operation !== undefined && !isAcceptedOperation(GATEWAY_WATCHDOG_OVERRIDE_OPERATIONS, change.operation)) {
+    throw unknownOperation(GATEWAY_WATCHDOG_OVERRIDE_TARGET, GATEWAY_WATCHDOG_OVERRIDE_OPERATIONS);
+  }
+  const venueBindingId = pickUuid(change.venueBindingId, input.targetId);
+  if (!UUID_PATTERN.test(venueBindingId)) throw refuse(422, 'INVALID_ID', 'venueBindingId must be a valid UUID', 'requester', '3.7', 'UUID required');
+  const ex = await gatewayVenueService.getVenueById(venueBindingId);
+  if (!ex || ex.revokedAt !== null) throw refuse(404, 'GATEWAY_VENUE_NOT_FOUND', 'Active gateway venue binding not found', 'target', '4.2', 'active venue binding required');
+  const overrideDate = typeof change.overrideUntil === 'string' ? new Date(change.overrideUntil) : null;
+  const now = Date.now();
+  if (!overrideDate || !Number.isFinite(overrideDate.getTime()) || overrideDate.getTime() <= now || overrideDate.getTime() - now > 7 * 24 * 3600 * 1000) {
+    throw refuse(422, 'INVALID_OVERRIDE_UNTIL', 'overrideUntil must be a future ISO timestamp within 7 days', 'requester', '3.7', 'bounded overrideUntil required');
+  }
+  const reason = typeof change.reason === 'string' && change.reason.trim() ? change.reason.trim().slice(0, 500) : '';
+  if (!reason) throw refuse(422, 'REASON_REQUIRED', 'reason is required', 'requester', '3.7', 'reason required');
+  return {
+    targetType: GATEWAY_WATCHDOG_OVERRIDE_TARGET, targetId: ex.id, targetObjects: null, grantee: null,
+    before: { venueBindingId: ex.id, clearanceEpoch: ex.clearanceEpoch },
+    requested: { operation: 'override', venueBindingId: ex.id, overrideUntil: overrideDate.toISOString(), reason },
+    objects: [{ objectId: ex.id, ownerIds: [] }],
+    scope: { projectIds: ex.projectFilterIds ?? [], reportIds: [], groupIds: [] }, lifetime: null,
+    subject: `gateway.watchdog_override ${ex.venueKind}:${ex.venueExternalId}`,
+  };
+}
+
+async function staleGatewayWatchdogOverride(client: PoolClient, row: any, spec: Record<string, any>): Promise<string | null> {
+  const cur = (await client.query('SELECT clearance_epoch, revoked_at FROM gateway_venue_bindings WHERE id = $1', [String(spec.requested?.venueBindingId ?? row.target_id)])).rows[0];
+  if (!cur || cur.revoked_at !== null) return 'venue binding is no longer active';
+  return Number(cur.clearance_epoch) !== Number(spec.before?.clearanceEpoch) ? 'venue clearance changed since request was filed' : null;
+}
+
+async function applyGatewayWatchdogOverride(client: PoolClient, row: any, approved: Record<string, any>, input: any, actor: AuditActor) {
+  try {
+    const within = { stepUp: extractStepUp(input), approvalId: String(row.id), seam: 'change-request' };
+    const rec = await gatewayVenueService.setWatchdogOverrideWithin(
+      client,
+      { venueBindingId: approved.venueBindingId ?? row.target_id, overrideUntil: approved.overrideUntil, reason: approved.reason },
+      actor.principalId!,
+      actor,
+      within,
+    );
+    return { after: { overrideUntil: rec.overrideUntil, clearanceEpoch: rec.clearanceEpoch }, effect: { watchdog: rec }, revertAt: null };
+  } catch (e) { mapExecutorError(e); }
+}
+
 // ── Target Registration ──────────────────────────────────────────────────────
 
 defineChangeTarget({
@@ -477,4 +636,22 @@ defineChangeTarget({
   selfDecision: { mode: 'admin_step_up_only', caseC: 'none', caseDPrincipalFields: ['accountPrincipalId'] }, built: true,
   summary: 'Revoke a linked external messaging identity and all active gateway OBO sessions under it',
   resolve: resolveIdentityPlatformLinkRevoke, stale: staleIdentityPlatformLinkRevoke, apply: applyIdentityPlatformLinkRevoke,
+});
+
+defineChangeTarget({
+  type: GATEWAY_BROKER_AUDIENCE_TARGET, family: 'gateway', actIds: ['GW7', 'GW7b'], filerTier: 'administrator',
+  decider: { tier: 'root', rule: 'A root login session signed in to the dashboard, with step-up: binding or revoking a gateway broker audience is root-only.' },
+  storedSession: true, objectType: null, fields: GATEWAY_BROKER_AUDIENCE_FIELDS, narrowableFields: [],
+  selfDecision: { mode: 'admin_step_up_only', caseC: 'none' }, built: true,
+  summary: 'Bind or revoke a gateway broker audience entitlement',
+  resolve: resolveGatewayBrokerAudience, stale: staleGatewayBrokerAudience, apply: applyGatewayBrokerAudience,
+});
+
+defineChangeTarget({
+  type: GATEWAY_WATCHDOG_OVERRIDE_TARGET, family: 'gateway', actIds: ['GW8'], filerTier: 'administrator',
+  decider: { tier: 'root', rule: 'A root login session signed in to the dashboard, with step-up: overriding a muted gateway venue watchdog is root-only.' },
+  storedSession: true, objectType: null, fields: GATEWAY_WATCHDOG_OVERRIDE_FIELDS, narrowableFields: [],
+  selfDecision: { mode: 'admin_step_up_only', caseC: 'none' }, built: true,
+  summary: 'Grant a time-bounded root override on a muted gateway venue watchdog',
+  resolve: resolveGatewayWatchdogOverride, stale: staleGatewayWatchdogOverride, apply: applyGatewayWatchdogOverride,
 });

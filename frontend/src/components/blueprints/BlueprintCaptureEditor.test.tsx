@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { useState } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { TaskForm } from '../tasks/TaskForm';
@@ -16,6 +16,7 @@ import {
 import type { BlueprintDocument } from '../../types/blueprint';
 import type { ConnectorDescriptor, ConnectorSummary } from '../../hooks/useConnectorOptions';
 import { authenticatedFetch } from '../../utils/auth';
+import { chooseIdentityValue } from '../principals/identityPickerTestUtils';
 
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 
@@ -181,7 +182,7 @@ describe('capture and shared builder marking', () => {
     });
 
     // Shepherd -> Fixed writes principal handle + references[], then Can change omits default & prunes references[]
-    fireEvent.change(screen.getByLabelText('Shepherd'), { target: { value: 'alice' } });
+    chooseIdentityValue(screen.getByLabelText('Shepherd'), 'alice');
     expect(current.references).toEqual([
       { kind: 'principal', name: 'alice', requirement: 'required', usedBy: ['task-1'] },
     ]);
@@ -294,5 +295,48 @@ describe('capture and shared builder marking', () => {
       fireEvent.change(screen.getByLabelText(`${field} 1 mark`), { target: { value: 'must-fill' } });
       expect(current.tasks[0][field]).toEqual([`{{field_tasks_0_${field.toLowerCase()}_0}}`]);
     }
+  });
+
+  test('v3.8 §6.5 (X6): BlueprintCapture forwards omitted non-text unit inputs to Blueprints landing state', async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue({
+      ok: true,
+      status: 201,
+      json: async () => ({
+        success: true,
+        blueprint: { id: 'bp-cap-1', version: 1 },
+        omittedUnitInputs: [
+          {
+            taskKey: 'task-1',
+            role: 'implementer',
+            unitRef: 'deploy-web',
+            key: 'dryRun',
+            type: 'boolean',
+            label: 'Dry run',
+          },
+        ],
+      }),
+    } as Response);
+
+    function CapturedLanding() {
+      const loc = useLocation();
+      const state = loc.state as { omittedUnitInputs?: Array<{ key: string; type: string }> } | null;
+      return <div data-testid="captured-omitted">{JSON.stringify(state?.omittedUnitInputs ?? [])}</div>;
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/phases']}>
+        <Routes>
+          <Route
+            path="/phases"
+            element={<BlueprintCapture phaseId="phase-one" projectId="project-one" phaseName="Delivery" onClose={() => {}} />}
+          />
+          <Route path="/blueprints" element={<CapturedLanding />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Save draft Blueprint' }));
+    const landing = await screen.findByTestId('captured-omitted');
+    expect(landing.textContent).toContain('dryRun');
+    expect(landing.textContent).toContain('boolean');
   });
 });

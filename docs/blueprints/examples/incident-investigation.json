@@ -82,7 +82,7 @@
   "target": {
     "mode": "new-project",
     "project": {
-      "name": "Incident {{incident_number}} — {{incident_title}}"
+      "name": "Incident {{incident_number}} \u2014 {{incident_title}}"
     }
   },
   "phases": [
@@ -184,10 +184,7 @@
     {
       "key": "postmortem-review",
       "title": "Postmortem review",
-      "phase": "phase-learn",
-      "roles": {
-        "verifier": "{{incident_commander}}"
-      }
+      "phase": "phase-learn"
     }
   ],
   "humanGates": [

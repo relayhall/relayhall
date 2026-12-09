@@ -34,6 +34,7 @@ import identityProvidersRoutes from './routes/identityProviders';
 import scimRoutes from './routes/scim';
 import notificationEndpointsRoutes from './routes/notificationEndpoints';
 import notificationsRoutes from './routes/notifications';
+import driftRoutes from './routes/drift';
 import eventsRoutes from './routes/events';
 import appearanceAdminRoutes from './routes/appearanceAdmin';
 import reporterHealthRoutes from './routes/reporterHealth';
@@ -69,7 +70,9 @@ import {
   knowledgeSourceAccessRouter, knowledgeSourceAdministrationRouter, knowledgeSourceStatusRouter,
 } from './routes/knowledgeSourcePages';
 import { knowledgeStatisticsRouter } from './routes/knowledgeStatistics';
+import { statsRouter } from './routes/stats';
 import { knowledgeContentStatisticsRouter } from './routes/knowledgeContentStatistics';
+import knowledgeDigestionRouter from './routes/knowledgeDigestion';
 import { knowledgeRepositoriesRouter } from './routes/knowledgeRepositories';
 import { codeMapRouter } from './routes/codeMap';
 
@@ -77,8 +80,10 @@ import reportsRoutes from './routes/reports';
 import litellmAdminRoutes from './routes/litellmAdmin';
 import webhooksRoutes from './routes/webhooks';
 import toolCatalogueRoutes from './routes/toolCatalogue';
+import toolsRoutes from './routes/tools';
 import connectorsRoutes from './routes/connectors';
 import connectorHoldsRoutes from './routes/connectorHolds';
+import assertionsRoutes from './routes/assertions';
 import gatewayRoutes from './routes/gateway';
 import identityLinksRoutes from './routes/identityLinks';
 
@@ -99,6 +104,7 @@ export interface ProtectedRouteRegistration {
  * server.ts and its own `any` transport class.
  */
 export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
+  { path: '/tools', router: toolsRoutes, note: 'F9 Tool Registry Slice 1: unified tool reads, skill-to-tool links, and session+step-up connector tool governance' },
   { path: '/tool-catalogue', router: toolCatalogueRoutes, note: 'built-in MCP metadata only, no invocation or service records' },
   { path: '/plugin-host', router: pluginHostRoutes },
   {
@@ -167,6 +173,11 @@ export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
     note: 'Card 5854f0d6 (E394, choice C3): Needs your action and the Timeline, tasks:read; every arm narrowed IN the query by its own ceiling and list scope. One MCP tool, read only (E467: relayhall_action_items_list over GET /notifications/actions/owner). Shares no prefix with /notification-endpoints',
   },
   { path: '/phases', router: phasesRoutes },
+  {
+    path: '/drift',
+    router: driftRoutes,
+    note: 'Card e8abb985 slice OL-3 (design v0.2 section 5): the "Affected assignments" queue over every Connector, tasks:read; each holder admitted by the own read authority of the caller (filterAuthorizedResources) before it is judged or counted, descriptor detail only for a reader of the Connector (C2). Read only; one MCP tool (relayhall_connector_drift_list). The one-Connector form is GET /services/:id/drift',
+  },
   { path: '/dashboard', router: dashboardRoutes },
   { path: '/models', router: modelsRoutes },
   { path: '/litellm', router: litellmAdminRoutes },
@@ -239,9 +250,19 @@ export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
     note: 'F14-3c (E497 sections 3.1 and 3.4; E537): the status panel recorded figures, queries per UTC day and the share each source answered, aggregates of the core audit of searches and gets over seven days. services:read; root or an administrator login session reads the estate, every other login session and every rh_ bearer only the rows of its own principal for the sources of its own queryable set.',
   },
   {
+    path: '/stats',
+    router: statsRouter,
+    note: 'Stats & Analytics v2 S1/S4 (card 529a9c61, E1415, design v0.2 sections 2.3, 5 and 7): GET /stats/subjects, GET /stats/work (W1-W12), and GET /stats/compare (2-6 subjects, estate only). services:read; the audience is decided in the handler (StatsAudience.statsAudienceFor): root, an administrator login session or an administrator bearer (E612) gets estate aggregates, everyone else only its own Account (compare answers 404 STATS_SUBJECT_NOT_FOUND for any foreign or group subject). Aggregates only; the session and presence reads keep owner ruling 623632b0.',
+  },
+  {
     path: '/knowledge-source-content-statistics',
     router: knowledgeContentStatisticsRouter,
     note: 'KV-S8: Second Brain content and document digestion statistics per source (GET /knowledge-source-content-statistics/:id). services:read; root, administrator login session or administrator bearer reads the estate view, every other caller reads strictly its own readable figures.',
+  },
+  {
+    path: '/knowledge-digestion-settings',
+    router: knowledgeDigestionRouter,
+    note: 'ATT-B5 (design §6.1, §8, §10; E1259): deployment-wide digestion settings (embeddings, OCR, transcription). GET is services:read (root, administrator login session, or administrator bearer); POST /:id/preview and PUT /:id require an administrator login session + single-use step-up + explicit egress/secretRef for external providers.',
   },
   {
     path: '/knowledge-repositories',
@@ -260,6 +281,11 @@ export const PROTECTED_ROUTE_REGISTRATIONS: ProtectedRouteRegistration[] = [
     note: 'RH-P5.SSO.W4: inbound SCIM 2.0 — directory-provisioning:write (A24), Identity provider resolved from the credential',
   },
   { path: '/notification-endpoints', router: notificationEndpointsRoutes },
+  {
+    path: '/assertions',
+    router: assertionsRoutes,
+    note: 'Runner identity S2 (A-3): POST /assertions/invoker/introspect, audience Connector credential checked in handler',
+  },
   { path: '/gateway', router: gatewayRoutes, note: 'F8 (E743, E944): messaging gateway control, verification, root-only installation/clearance governance' },
   { path: '/identity-links', router: identityLinksRoutes, note: 'F8 (E743, E944): external chat platform identity link inspection and revocation' },
   { path: '/reports', router: reportsRoutes },

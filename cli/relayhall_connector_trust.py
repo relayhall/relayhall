@@ -270,12 +270,34 @@ def validate_policy(policy):
     return policy
 
 
+def _zipapp_ceiling_bytes(path, digest):
+    resolved = Path(path).resolve()
+    archive = next((parent for parent in resolved.parents if parent.name.lower().endswith(".pyz") and parent.is_file()), None)
+    if archive is None:
+        return None
+    rel = resolved.relative_to(archive).as_posix()
+    if rel != "connector_trust_policy.json":
+        return None
+    checked_bytes(archive, 16 * 1024 * 1024)
+    import zipfile
+    with zipfile.ZipFile(archive, "r") as zf:
+        info = zf.getinfo(rel)
+        need(info.file_size <= 262144, "FILE_SIZE")
+        raw = zf.read(rel)
+    need(len(raw) <= 262144, "FILE_SIZE")
+    need(hashlib.sha256(raw).hexdigest() == digest, "TRUST_POLICY_CHANGED")
+    return raw
+
+
 def load_ceiling(path=None, digest=None):
     """The release's built-in policy, pinned by sha256."""
+    explicit = path is not None
     path = Path(path or CEILING_FILE)
     digest = digest or CEILING_SHA256
-    raw = checked_bytes(path, 262144)
-    need(hashlib.sha256(raw).hexdigest() == digest, "TRUST_POLICY_CHANGED")
+    raw = None if explicit else _zipapp_ceiling_bytes(path, digest)
+    if raw is None:
+        raw = checked_bytes(path, 262144)
+        need(hashlib.sha256(raw).hexdigest() == digest, "TRUST_POLICY_CHANGED")
     try:
         policy = json.loads(raw)
     except ValueError:

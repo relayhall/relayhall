@@ -27,7 +27,7 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
  */
 export type TimelineType =
   | 'task' | 'status' | 'update' | 'stuck' | 'review' | 'report' | 'phase' | 'project' | 'skill'
-  | 'skill-version' | 'approval' | 'hold' | 'access';
+  | 'skill-version' | 'approval' | 'hold' | 'service' | 'access';
 
 /**
  * The type filter's choices: the design's labels (section 4.1). Access
@@ -47,10 +47,11 @@ export const TIMELINE_TYPE_OPTIONS: ReadonlyArray<{ value: Exclude<TimelineType,
   { value: 'skill-version', label: 'Skill version decided' },
   { value: 'approval', label: 'Approval' },
   { value: 'hold', label: 'Connector hold' },
+  { value: 'service', label: 'Connector disclosure' },
 ];
 
 /** Every URL parameter the Timeline owns (the hub owns its own; the sets are disjoint). */
-export const TIMELINE_PARAMS = ['type', 'project', 'phase', 'person', 'since', 'until', 'scope', 'acl', 'q'] as const;
+export const TIMELINE_PARAMS = ['type', 'project', 'phase', 'person', 'since', 'until', 'scope', 'acl', 'q', 'batch'] as const;
 
 /** The longest text search the route takes (owner ruling E453); a longer link is cut to it. */
 export const TIMELINE_SEARCH_MAX = 100;
@@ -72,6 +73,7 @@ export interface TimelineFilters {
   scope: 'all' | 'mine';
   /** E453: a text search over the titles and labels the caller may see, or null. */
   q: string | null;
+  batch?: string | null;
 }
 
 /** A search text as the URL and the route hold it: trimmed, at most the maximum, or null when empty. */
@@ -124,6 +126,7 @@ export function timelineFilters(params: URLSearchParams): TimelineFilters {
     until: calendarDay(params.get('until')),
     scope: params.get('scope') === 'mine' ? 'mine' : 'all',
     q: timelineSearchText(params.get('q')),
+    batch: id('batch'),
   };
 }
 
@@ -140,17 +143,18 @@ export function writeTimelineFilters(params: URLSearchParams, filters: TimelineF
   if (filters.scope === 'mine') next.set('scope', 'mine');
   if (filters.acl) next.set('acl', '1');
   if (filters.q) next.set('q', filters.q);
+  if (filters.batch) next.set('batch', filters.batch);
   return next;
 }
 
 export const NO_TIMELINE_FILTERS: TimelineFilters = {
-  types: [], acl: false, project: null, phase: null, person: null, since: null, until: null, scope: 'all', q: null,
+  types: [], acl: false, project: null, phase: null, person: null, since: null, until: null, scope: 'all', q: null, batch: null,
 };
 
 /** True when a filter narrows the list (Access changes WIDENS it, so it does not count; a search narrows). */
 export function timelineNarrowed(filters: TimelineFilters): boolean {
   return filters.types.length > 0 || Boolean(filters.project || filters.phase || filters.person
-    || filters.since || filters.until || filters.q) || filters.scope === 'mine';
+    || filters.since || filters.until || filters.q || filters.batch) || filters.scope === 'mine';
 }
 
 /** The route's query string for one page under these filters. */
@@ -167,10 +171,20 @@ export function timelineQueryString(filters: TimelineFilters, page: { before?: s
   if (filters.until) params.set('until', dayStartIso(filters.until, 1));
   if (filters.scope === 'mine') params.set('scope', 'mine');
   if (filters.q) params.set('q', filters.q);
+  if (filters.batch) params.set('batch', filters.batch);
   if (page.before) params.set('before', page.before);
   if (page.limit) params.set('limit', String(page.limit));
   const text = params.toString();
   return text ? `?${text}` : '';
+}
+
+export interface TimelineBatchMember {
+  id: string;
+  title: string | null;
+  status: string | null;
+  archiveDisposition: string | null;
+  projectId: string | null;
+  at: string;
 }
 
 export interface TimelineItem {
@@ -183,6 +197,12 @@ export interface TimelineItem {
   project: { id: string; name: string | null } | null;
   actor: { handle: string | null };
   detail: Record<string, unknown>;
+  batch?: {
+    batchId: string;
+    eventName: string;
+    count: number;
+    items: TimelineBatchMember[];
+  } | null;
 }
 
 export interface TimelineHead { feed: string | null; approvals: string | null; skills: string | null }
@@ -271,13 +291,16 @@ export async function markTimelineSeen(cursor: string): Promise<string | null> {
 }
 
 /** The feed cursor of a feed row (`feed:<cursor>`), or null for an approval or skill-version row. */
-export function feedCursorOf(item: Pick<TimelineItem, 'key'>): bigint | null {
+export function feedCursorOf(item: Pick<TimelineItem, 'key'> & { detail?: Record<string, unknown> }): bigint | null {
   const match = /^feed:(\d{1,19})$/.exec(item.key);
-  return match ? BigInt(match[1]) : null;
+  if (match) return BigInt(match[1]);
+  const raw = item.detail?.cursor;
+  return typeof raw === 'string' && /^\d{1,19}$/.test(raw) ? BigInt(raw) : null;
 }
 
 const sourceOf = (item: Pick<TimelineItem, 'key'>): 'feed' | 'approval' | 'skill' | 'other' =>
-  item.key.startsWith('feed:') ? 'feed' : item.key.startsWith('approval-event:') ? 'approval'
+  (item.key.startsWith('feed:') || item.key.startsWith('batch:')) ? 'feed'
+    : item.key.startsWith('approval-event:') ? 'approval'
     : item.key.startsWith('skill-event:') ? 'skill' : 'other';
 
 /** True when `item` is newer than the head the list was read at. */
@@ -360,6 +383,7 @@ export function timelineLink(item: TimelineItem): string | null {
     // The row has only the Skill's id, so it opens the Skill page (design section 3.3); `skillPath` encodes it.
     case 'skill': return skillPath(item.object.id);
     case 'approval': return `/action-center?tab=approvals&approval=${id}`;
+    case 'service': return str(item.detail.name) === 'service.client_updated' ? '/connections' : '/settings/services';
     default: return null;
   }
 }
@@ -374,6 +398,7 @@ export function timelineSubject(item: TimelineItem): string {
     case 'project': return 'A Project';
     case 'skill': return 'A Skill';
     case 'connector': return 'A connector';
+    case 'service': return 'A connector';
     default: return 'A Task';
   }
 }
@@ -428,6 +453,22 @@ export function timelineWhat(item: TimelineItem): string {
       // The connector-hold arm (owner ruling E492): set, cleared, released or expired, with the holder's code.
       const event = str(d.event) ?? '';
       parts.push(`${HOLD_EVENTS[event] ?? 'Hold changed'}${str(d.reasonCode) ? ` (${str(d.reasonCode)})` : ''}`);
+      break;
+    }
+    case 'service': {
+      if (str(d.name) === 'service.client_updated') {
+        const ver = str(d.installedVersion);
+        parts.push(ver
+          ? `Connector updated to version ${ver} after options were published — review options and publish`
+          : 'Connector updated after options were published — review options and publish');
+        break;
+      }
+      const widens = Array.isArray(d.widens) ? d.widens.filter((w) => typeof w === 'string') : [];
+      const narrows = Array.isArray(d.narrows) ? d.narrows.filter((n) => typeof n === 'string') : [];
+      if (widens.length > 0 && narrows.length > 0) parts.push(`Disclosure updated (${[...widens, ...narrows].join(', ')})`);
+      else if (widens.length > 0) parts.push(`Disclosure widened (${widens.join(', ')})`);
+      else if (narrows.length > 0) parts.push(`Disclosure narrowed (${narrows.join(', ')})`);
+      else parts.push('Invoker disclosure changed');
       break;
     }
     case 'access':

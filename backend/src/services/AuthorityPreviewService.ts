@@ -9,6 +9,7 @@ import { scopesForRole } from '../utils/identityScopes';
 import { scopesSatisfy } from '../utils/scopeMap';
 import { verifierTaskActAllowed } from './ExplicitTaskActionCaps';
 import { RequestFaultError } from '../utils/httpErrors';
+import { admittedCoordinateRows, admittedSelectorRules } from '../utils/objectPageScope';
 
 export const PREVIEW_TYPES = ['task', 'phase', 'project', 'report', 'skill', 'personality', 'service'] as const;
 export type PreviewType = typeof PREVIEW_TYPES[number];
@@ -90,7 +91,9 @@ export class AuthorityPreviewService {
   ) {
     const family = options.resourceType === 'personality' ? 'personalities' : `${options.resourceType}s`;
     const decisions = AUTHORIZATION_ACTIONS.filter(action => scopesSatisfy(scopes,
-      `${family}:${action === 'read' ? 'read' : action === 'admin' ? 'admin' : action === 'use' ? 'use' : action === 'invoke' ? 'invoke' : 'write'}` as any))
+      `${family}:${action === 'read' ? 'read' : action === 'admin' ? 'admin' : action === 'use' ? 'use' : action === 'invoke' ? 'invoke' : 'write'}` as any)
+      || (options.resourceType === 'task' && ((action === 'verify' && scopesSatisfy(scopes, 'tasks:verify'))
+        || (action === 'shepherd' && scopesSatisfy(scopes, 'tasks:shepherd')))))
       .filter(action => options.resourceType !== 'task' || action === 'read' || !verifierLink
         || verifierTaskActAllowed(verifierLink, { type: 'task', action, identifier: verifierLink.boundTaskId ?? '' }))
       .map(action => ({ action, ...authorizationService.sqlCondition(actor, action,
@@ -152,6 +155,26 @@ export class AuthorityPreviewService {
     };
   }
 
+  /**
+   * Card 00dcd30a: the stored inventory as the viewer's own reads admit it.
+   * A grant row is kept when it names no object (a typed wildcard), an
+   * object type with no point read, or an object the viewer reads; a
+   * profile rule keeps only the selector ids the viewer reads. Rows keep
+   * the stored order, made total by id so the window never depends on how
+   * PostgreSQL broke a tie.
+   */
+  private async admittedInventory(viewer: AuthorizationActor, inventory: {
+    grants: Array<Record<string, unknown>>; profiles: Array<Record<string, unknown>>;
+  }) {
+    const text = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
+    const grants = (await admittedCoordinateRows(viewer, inventory.grants,
+      (row) => ({ type: row.resourceType, id: row.resourceId })))
+      .sort((a, b) => text(a.resourceType).localeCompare(text(b.resourceType))
+        || text(a.verb).localeCompare(text(b.verb)) || text(a.grantId).localeCompare(text(b.grantId)));
+    const profiles = await admittedSelectorRules(viewer, inventory.profiles);
+    return { grants, profiles };
+  }
+
   async preview(principalId: string, credentialId: string | undefined, options: PreviewOptions, presenting?: AuthorizationActor) {
     if (!UUID.test(principalId) || (credentialId !== undefined && !UUID.test(credentialId))) {
       throw new AuthorityPreviewError(400, 'INVALID_PREVIEW_QUERY', 'principalId and credentialId must be exact UUIDs');
@@ -187,6 +210,13 @@ export class AuthorityPreviewService {
       delegation: chain.links.length > 1 ? { links: chain.links } : null,
     };
     const pageResult = await this.evaluateResourcePage(actor, scopes, options, principal);
+    // Card 00dcd30a: the SELF preview lists only the stored sources whose
+    // object the caller's own point read admits, narrowed BEFORE the 50-row
+    // cut so neither the window nor `inventoryTruncated` depends on a row the
+    // caller may not read (a grant naming a deleted Report, a profile
+    // selector naming another Account's Task). The what-if (root) keeps the
+    // stored rows as they are.
+    if (presenting) Object.assign(inventory, await this.admittedInventory(presenting, inventory));
     return {
       ...inventory,
       grants: inventory.grants.slice(0, 50), profiles: inventory.profiles.slice(0, 50),

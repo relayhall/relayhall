@@ -188,13 +188,13 @@ CONTROLS = [
      '    if (parsed.getTime() > requestedExpiresAt.getTime()) {',
      '    if (parsed.getTime() > requestedExpiresAt.getTime() * 2) {',
      {LONGER}),
-    ('E43 Q1 (D-03): the administrator arm is back to grant and credential only', APPROVAL,
+    ('E43 Q1 (D-03): the administrator arm is back to grant and credential only', 'backend/src/utils/approvalSelfScope.ts',
      'export const ADMINISTRATOR_DECIDED_KINDS: readonly ApprovalKind[] = [...APPROVAL_KINDS];',
      "export const ADMINISTRATOR_DECIDED_KINDS: readonly ApprovalKind[] = ['grant', 'credential'];",
      {EVERY_KIND}),
     ('0616c363: the verdict owner does not retry a verdict refused ASSIGNMENT_REFERENCE_BUSY', REVIEW,
-     '        if (!isReferenceBusy(error) || attempt > VERDICT_REFERENCE_BUSY_RETRIES) throw error;',
-     '        if (!isReferenceBusy(error) || attempt > 0) throw error;',
+     '      if (!isReferenceBusy(error) || attempt > VERDICT_REFERENCE_BUSY_RETRIES) throw error;',
+     '      if (!isReferenceBusy(error) || attempt > 0) throw error;',
      {BUSY_RETRY}, REPORT_ACCEPTANCE_SUITE),
 ]
 

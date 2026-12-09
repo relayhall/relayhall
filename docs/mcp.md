@@ -243,8 +243,12 @@ the board's own unit of work and is unrelated to the MCP Tasks extension's
 - `relayhall_principal_whoami` — who this credential acts as. Call it first.
 - `relayhall_access_preview` — your own effective object-authority sources.
 - `relayhall_access_object_get` — read-only inspection of one object's access summary (`project`, `phase`, `task`, `report`, `skill`, or `blueprint`) via `GET /object-access/:objectType/:objectId`, with unreadable parent redaction enforced.
-- `relayhall_access_map_neighbours` — bounded 1-hop active-only Permission Map expansion via `GET /access-map/neighbours` (`principals:read`), enforcing per-object page read scopes and bearer concealment.
+- `relayhall_access_map_categories` — Permission Map category list and SQL-admitted counts via `GET /access-map/categories` (`principals:read`), omitting object categories whose page read scope the caller lacks.
+- `relayhall_access_map_neighbours` — bounded 1-hop active-only Permission Map expansion via `GET /access-map/neighbours` (`principals:read`, up to 100 rows per single category edge kind or 24 mixed), enforcing per-object page read scopes, `authorizePoint` parity confirmation, and bearer concealment.
+- `relayhall_access_map_search` — bounded name search for Access map seed nodes (`GET /access-map/search`, `principals:read`), admitting every candidate before counting or setting `truncated`.
 - `relayhall_access_map_why` — Permission Map evaluator explanation (`GET /access-map/why`, `principals:read`), with nominating edges clipped strictly to what `/access-map/neighbours` discloses.
+- `relayhall_access_map_path` — complete-or-nothing shortest path search between two Permission Map elements (`GET /access-map/path`, `principals:read`) in `access` or `relation` mode, strictly bounded over admitted rows.
+- `relayhall_access_map_requirements` — Permission Map requirements check via `GET /access-map/requirements` (`principals:read`) across `action` values (`read`, `write`, `admin`, `claim`, `finish`, `verify`, `shepherd`, `release`, `use`), listing direct grants, V-121 B2 visible Groups (always `[]` on bearer credentials), and Account role ceiling upgrades with caller-admitted impact counts, answering with generic standard-account requirements (`alreadyHolds: null`) when target authority is concealed.
 - `relayhall_access_map_simulate` — read-only Group membership simulation (`GET /access-map/simulate`, `principals:read`); login-session-only (`root` login session required, always refused `403 LOGIN_SESSION_REQUIRED` over MCP bearer credentials).
 - `relayhall_warrant_list` — the Warrants you may mint under.
 - `relayhall_principal_list` — people, Connectors and Agents; Group principals are never listed. The board pages it (`limit`, then `offset` or the previous page's `nextCursor` as `cursor`); `detailed` returns the REST page with its `pagination`, whose `total` counts only principals visible to you.
@@ -337,13 +341,22 @@ Connector names and model names are untrusted data. The CLI form is
 `relayhall telemetry`.
 - `relayhall_telemetry_presence_list` — `GET /telemetry/presence`: the reporting
   sources (connector and product) with state, first and last seen, counts and
-  their declared coverage labels. `windowDays` and `limit` only narrow.
+  their declared coverage labels. `windowDays` and `limit` only narrow. `whose`
+  as on the sessions list below.
 - `relayhall_telemetry_sessions_list` — `GET /telemetry/sessions`: one page of
   sessions, newest activity first, each with `models`, `efforts` (the distinct
   stated efforts; `[]` when none), its reported tokens and `allTokens`. Short
   sessions are hidden and counted unless `includeShort` is true; `connectorId`
   and `sourceProduct` narrow, and a filter naming another Account's connector
-  reads nothing; `offset` pages (the answer gives `nextOffset`).
+  reads nothing; `offset` pages (the answer gives `nextOffset`). `whose`
+  (card 89796bca, E1432): `mine`, the default, reads the sessions of the
+  Account at the head of your credential chain; `all` reads everything you may
+  see, which is more only for root (an `admin` or `orchestrator` login
+  session), and then each row names its owning `account`. Credentials are never
+  issued with root (an issue-time rule), so over MCP `all` answers the same rows
+  as `mine`. Any other value is the route's `400 INVALID_SESSION_WHOSE`. The
+  concise answer starts "Your Account's sessions" or "Every Account's sessions"
+  from the answer's effective `whose`.
 - `relayhall_telemetry_session_get` — `GET /telemetry/sessions/{sessionRef}`:
   one session, named by all three of `sessionRef`, `connectorId` and
   `sourceProduct`, with its newest events (each with `reasoningEffort` and
@@ -355,9 +368,135 @@ Connector names and model names are untrusted data. The CLI form is
   closed-list order, then the sessions that stated none as `effort: null`; a
   session that stated two efforts counts under each), cost by currency and
   basis, and the adapter coverage.
+- `relayhall_telemetry_series_get` — `GET /telemetry/stats/series`: time-bucketed
+  usage, tokens (`allTokens` with `allTokensUnknownConvention` inside it),
+  active sessions or session-days (`null` for unrecorded history, never `0`),
+  and reported cost over rollup tables only (`range`: `24h`, `7d`, `30d`, `90d`,
+  `365d`, `all`; `by`: `harness`, `connector`, `provider`, `model`), folded to
+  top-8 + `unstated` + `other`; fails closed with `503 TELEMETRY_ROLLUPS_NOT_READY`
+  when rollups are not ready.
 
-No telemetry write, hold or budget tool exists: the Budgets holder and Account
-reads stay off MCP as above.
+**Stats audience and filters** (Stats & Analytics v2, card 529a9c61, design
+v0.2 sections 2 and 7). The two aggregate reads above answer for an audience
+the server decides, never a parameter, and say which in `audience`:
+`estate` for root, an administrator login session, or an administrator bearer
+(an administrator Account's own credential, its Main Connector, or a Connector
+of that Account holding `services:admin`; never an Agent), and `own` for
+everyone else (the Account at the head of the chain). Both take the filters
+`account` (at most 20 ids) and `group` (at most 8; the CURRENT members are
+counted), honoured for the estate only, and `connector`, `model` and `harness`
+for anyone; `relayhall_telemetry_series_get` also takes `by: account` and
+`by: group` (each Account's home group, with a `No home group` line), estate
+only (`403 STATS_ESTATE_REQUIRED` otherwise). A model filter leaves sessions
+unsplit (`unit: null`). An Account or Group the caller may not read answers
+`404 STATS_SUBJECT_NOT_FOUND`, the same body as one that does not exist; a
+malformed id is `400 INVALID_STATS_PARAMETER`. Owner ruling 623632b0 still holds
+for everything that names a session: the session list and detail, presence and
+the `coverage` block of `relayhall_telemetry_stats_get` stay the caller's own
+Account's (root reads all), administrators included.
+- `relayhall_stats_subjects_list` — `GET /stats/subjects`: the Accounts and
+  Groups whose aggregate stats you may read, i.e. exactly the ids the `account`
+  and `group` filters accept. The estate gets every active top-level Account
+  (with its home group) and every Group (with its member count); anyone else
+  gets their own Account and no Group. No argument chooses the audience.
+  Account and Group names are untrusted data. The CLI form is
+  `relayhall stats subjects`.
+- `relayhall_stats_work_get` — `GET /stats/work`: time-bucketed W1–W12 work
+  metrics (`range`: `24h`, `7d`, `30d` default, `90d`, `365d`, `all`; `by`:
+  `metric` default, `connector`, `project`, plus `account` and `group` for the
+  estate only, `403 STATS_ESTATE_REQUIRED` otherwise), with optional `account`,
+  `group`, `connector`, `project`, and `action` filters (`action` applies to W7
+  MCP actions only). Written days read from `work_metric_daily` (immutable
+  frozen/backfilled snapshots) while unwritten days read live; MCP retention
+  gaps answer `null`; fails closed with `503 WORK_ROLLUPS_NOT_READY` on ranges
+  of 30 days or longer before the first freeze or backfill. The CLI form is
+  `relayhall stats work`.
+- `relayhall_stats_compare_get` — `GET /stats/compare`: compare 2 to 6 subjects
+  (`account:<uuid>` or `group:<uuid>`) side by side across AI usage and W1–W12
+  work metrics (`overlap: true` when any Account belongs to multiple subjects;
+  Groups use current membership). Estate-only: non-administrators and unknown
+  subjects answer `404 STATS_SUBJECT_NOT_FOUND`. The CLI form is
+  `relayhall stats compare`.
+
+No hold or budget tool and no other telemetry write exists: the one telemetry
+write is the usage-quota report below, and the Budgets holder and Account reads
+stay off MCP as above.
+
+**Reported usage quotas** (F7-QUOTA design v1.1, slice S1; owner rulings E659,
+E537). The provider usage quotas a harness or its collector observes (tokens,
+requests, credits or percent per window) and reports to the core. The core
+accepts, stores, attributes and shows them; it never enforces them (a hold, set
+by the Budgets plugin or by a person, does that), and no MCP tool sets a quota
+limit or an override (named variance V-F7Q-1: an agent never lifts its own
+limit). Each tool is ONE call of the existing REST route, so the audience, the
+refusals and the concealment are the route's own. The CLI form is
+`relayhall quotas`.
+- `relayhall_usage_quota_report` — one `POST /telemetry/quotas` with one
+  `rh.usage-quota/1` snapshot, whose own fields are the tool's arguments
+  (`schemaVersion`, `sourceProduct`, `provider`, `providerAccountId`, `label`,
+  `observedAt`, optional `checkedAt` and `errorCode`, `status` and `windows`).
+  It needs `telemetry:write` and a bootstrapped credential (work plane). The
+  snapshot is stored for your own Connector (for an Agent, the nearest
+  Connector above it in its credential chain) and that Connector's Account,
+  never another's; nothing in the arguments names a connector or an Account.
+  The route refuses a credential with no Connector in its chain
+  (`403 TELEMETRY_PRINCIPAL_NO_CONNECTOR`), a product that Connector's descriptor does not declare
+  (`403 TELEMETRY_PRODUCT_NOT_DECLARED`), a snapshot it does not validate
+  (`400 INVALID_QUOTA_SNAPSHOT`) and a report over the per-connector rate
+  (`429 RATE_LIMITED`). The answer's `outcome` is `accepted`, `duplicate` (the
+  same snapshot is already stored), `older` (a newer one is stored) or
+  `conflict` (a different snapshot is already stored for the same
+  `observedAt`; REST answers `409`, which the tool returns as its answer, not
+  as an error); only `accepted` changes anything. Detailed output is the REST
+  envelope.
+- `relayhall_usage_quota_list` — one `GET /telemetry/quotas`: the latest
+  snapshot per connector, provider and provider account of the Account at the
+  head of your own credential chain (a removed one left out), newest first, at
+  most 200 (`truncated` says more exist), each with its connector, its
+  windows and `stale` (no newer report for 15 minutes). It needs
+  `services:read` (the route's ceiling) and is open before you bootstrap like
+  the other read-only introspection tools; a credential whose chain has no
+  active Account is refused `403 ACCOUNT_REQUIRED`. Another Account's quotas
+  are never listed. Detailed output is the REST envelope, field for field;
+  concise output lists each snapshot and its windows inside the untrusted-data
+  fence (labels and ids are untrusted data).
+
+**Effective limits** (F7-QUOTA design v1.1, slice S2; owner ruling E537). The
+core's own per-principal limits: the request quota (`request_pending`, open
+requests; `request_daily`, rolling 24 hours), shared by the agent-mint
+request, the access request and the change request doors. Each limit is the
+first of the principal's own unexpired override, for an Agent its Warrant's
+`agentQuota`, and the deployment default. Slice S3 counts `run_daily`: the
+Agents a Connector minted in the last 24 hours, checked at the Warrant mint
+door under a lock on the Connector, so two mints under two of its Warrants
+cannot both take the last run (unlimited by default).
+`knowledge_proposals_daily` and `knowledge_commits_daily` are listed but not
+counted by the core yet (a later slice). A refusal at a door (`429
+REQUEST_QUOTA_EXCEEDED`, `429 MINT_QUOTA_EXCEEDED` or `429
+RUN_RATE_EXCEEDED`) names the `quota`, `limit`, `used`, `window` and `source`.
+`relayhall_warrant_list` shows each Warrant's `agentQuota`; a person sets it
+when creating or editing the Warrant, and a value above the deployment default
+is an administrator's act. No MCP tool sets or clears a limit
+(named variance V-F7Q-1): a person does, on the dashboard, the CLI
+(`relayhall limits set|clear`) or REST (`PUT`/`DELETE
+/principals/{id}/quotas/{quota}`, login session; a raise above the default is
+an administrator's act with a step-up). An agent asks for more with
+`relayhall_access_request` and `targetType: principal.quota` (change
+`{quota, limit, expiresAt?}`), which only an administrator may approve
+(`403 QUOTA_RAISE_NEEDS_ADMINISTRATOR` otherwise); a principal already at its
+request quota cannot file it and gets the same `429`.
+- `relayhall_quota_get` — one `GET /principals/me/quotas` (your own, the
+  default) or `GET /principals/{principalId}/quotas`: for each quota the limit
+  in force (`null` is unlimited), its `source` (`override`, `warrant` or
+  `default`), `window`, `enforced`, the deployment `default` and `max`, what is
+  `used` now and the `headroom`, and the stored `override` (limit, reason, who
+  set it, when, expiry, `live`). Introspection plane, no scope of its own, open
+  before you bootstrap like `relayhall_principal_whoami`. Any credential reads
+  its own principal; an Account's login session reads its subtree and an
+  administrator's any; every other principal is answered
+  `404 PRINCIPAL_NOT_FOUND`, byte for byte like an unknown id. Detailed output
+  is the REST envelope; concise output fences override reasons as untrusted
+  data. The CLI form is `relayhall limits get [<principal>]`.
 
 **Tasks**
 - `relayhall_task_list`
@@ -380,10 +519,13 @@ reads stay off MCP as above.
   ordered result for each requested id, a read-back of each writable Task and
   a required `idempotencyKey` that resumes a partial batch.
 - `relayhall_task_restore` — restore an archived Task to its recorded prior state.
+- `relayhall_task_unarchive_bulk` — restore up to 200 archived Tasks to their recorded prior state, with an ordered result for each requested id, a read-back of each writable Task and a required `idempotencyKey` that resumes a partial batch.
 - `relayhall_task_arm` · `relayhall_task_park`
 - `relayhall_subtask_set`
 - `relayhall_subtask_create` · `relayhall_subtask_reorder` · `relayhall_subtask_update_text` — Subtask structure, see below.
+- `relayhall_task_content_consent_get` — read server-written content-consent records for named Connectors on a Task (`GET /tasks/{id}/content-consent`; owner chain and administrators only, 404 concealment otherwise).
 - `relayhall_task_stream_list` · `relayhall_task_timeline_get` — governed history reads, see below.
+- `relayhall_task_invoker_assertion_get` — pull the short-lived Ed25519 signed invoker statement (`rh-invoker-assertion+jwt`) for one Task assigned to the calling Connector subtree (`POST /tasks/{id}/invoker-assertion`; `tasks:read`, writes nothing; refuses `409 INVOKER_STALE` when edited after arming).
 - `relayhall_task_agent_writes_list` — `ids` (1 to 100 Task UUIDs): when an agent
   last wrote to each Task over MCP, through `GET /tasks/agent-writes`
   (task-activity contract v2, `docs/contracts/task-activity-v2.md`). Each
@@ -457,7 +599,7 @@ came from (`verifierSource`: `inherited-phase` or `inherited-project`). The
 optional `verifierPrincipalId` names one of those defaults explicitly
 (`verifierSource: explicit`): it is accepted only when it equals the Project's
 default or the default of a non-archived Phase of the same Project, and that
-principal can judge the Task (active, live chain, `tasks:write`, not the
+principal can judge the Task (active, live chain, `tasks:verify` or grandfathered `tasks:write`, not the
 Assignee); anything else is refused `VERIFIER_NOT_ALLOWED` and no Task is
 created. An inherited default that cannot judge the Task is left unset, the
 Task is still created, and the receipt prints a `warning:` line
@@ -490,10 +632,18 @@ run reserves none. The rules are in
 **Review without a usable Verifier.** `relayhall_task_move` to `review` and
 `relayhall_task_finish` are never refused for a missing or unusable Verifier:
 the move happens and the result prints a `warning:` line
-naming the reason (none set, not active, dead chain, no `tasks:write`, or the
+naming the reason (none set, not active, dead chain, no `tasks:verify` / `tasks:write`, or the
 Verifier is the Assignee). `relayhall_task_list` and `relayhall_task_graph`
 take `verifierUnusable: true` to list exactly those Tasks; over To-Do and
 Review it is the morning census.
+
+**Child Tasks of one parent.** `relayhall_task_list` takes `parentId`: a full
+Task UUID lists that Task's child Tasks, and `"null"` lists Tasks without a
+parent (`GET /tasks?parentId=`, CLI `relayhall list --parent`). A parent you
+may not read, and one that no longer exists, list no children - the same
+answer, so the list never tells you whether a hidden Task exists or which
+Tasks sit under it. Any other value is refused `INVALID_PARENT_ID` (400),
+for every caller.
 
 **Dating an assignment's grant rows.** `relayhall_task_create` and
 `relayhall_task_recover` take `roleGrantExpiresAt` beside `executionProfile`:
@@ -504,6 +654,65 @@ date is accepted from whoever makes the assignment (AZ-A10 clause 6); a past
 date is refused `INVALID_EXPIRY` and nothing is written. The create receipt
 prints the date the rows carry. The rules, refusals and the shared-row behaviour
 are in the [API usage notes](api.md#assignment-grant-expiry-az-a10-clause-6).
+
+**Per-role execution profiles.** `relayhall_task_create` and
+`relayhall_task_update` take `roleProfiles` (Task Role Model v1.4): an object
+keyed by `implementer`, `shepherd` and `verifier`, each `{serviceId,
+descriptorVersion, unitRef, options, parameters, model, effort,
+personalityId}`. The tools forward it unchanged to `POST /tasks` and
+`PATCH /tasks/{id}`, so the checks and refusals are the REST ones: a Connector
+for any role needs `services:invoke` on the credential (`PROFILE_INVOKE_REQUIRED`)
+and on the Service (`SERVICE_INVOKE_REQUIRED`) and is validated against its
+pinned descriptor (`PROFILE_*`); a `unitRef` must be runnable for the caller
+and declared by the pinned descriptor, as the implementer's unit is
+(`CONNECTOR_TOOL_DISABLED`, `CONNECTOR_TOOL_NOT_SHARED`, `TOOL_ACCESS_DENIED`,
+`INVALID_UNIT_REF`; see the authorization notes), and a bad field or a key other than the three
+roles is refused by name (`UNKNOWN_FIELD`, `INVALID_EFFORT_VALUE`,
+`INVALID_MODEL_VALUE`, `INVALID_UNIT_REF`, `INVALID_PERSONALITY_ID`,
+`PERSONALITY_NOT_FOUND`) with nothing written. A named role merges by named fields
+(present fields are written, absent fields keep their stored values, explicit
+`null` clears a field); an omitted role is left as it is. An implementer `serviceId` is the Task's
+execution assignment: it goes through the same path as `executionProfile`
+(invoke, descriptor and live-chain checks such as `ASSIGNEE_CHAIN_DEAD`, and the
+assignment's access links), and naming it beside `executionProfile` is refused
+`ROLE_PROFILE_ASSIGNMENT_CONFLICT`. An implementer profile without `serviceId`
+never changes the assignment. A verifier `serviceId` must name the Connector that is the Task's
+Verifier; otherwise the write is refused `VERIFIER_PROFILE_CONNECTOR_MISMATCH`
+(`details.field` `roleProfiles.verifier.serviceId`) with nothing written. A
+Verifier change through `relayhall_task_roles_set` while the stored verifier
+profile names another Connector follows the owner's rulings E1254 and E1255:
+a person's change (any caller that is not an Agent, a Connector credential
+with no Agent included) goes through, and in the same transaction the profile
+follows to the new Verifier's Connector, or has its Connector, unit, options
+and parameters cleared when the new Verifier is not a Connector. Model and
+effort are kept unchanged. The answer's `warnings[]` carries
+`VERIFIER_PROFILE_FOLLOWED` saying what changed. An Agent's change is refused
+`VERIFIER_PROFILE_CONNECTOR_MISMATCH` with a message that a person can make
+it. Each profile read carries a read-only
+`connectorPrincipalId`. A Shepherd without task write may send only the
+implementer's `model` and `effort`. A person Shepherd (or a Connector Shepherd
+acting as itself) may change them in either direction; a Shepherd's Agent (a
+Shepherd run, below) only raises the effort. Meltdown recovery
+(`relayhall_task_recover`, `POST /tasks/{id}/recover`: force-release and
+reassign) is a separate Shepherd act with its own checks, not a profile edit.
+An Agent bound to a Task in a role sets or edits (on `relayhall_task_create` as
+well as `relayhall_task_update`) only that role's profile: an implementer
+Agent the implementer profile (`executionProfile`, `model`, `thinking`,
+`effort` and `personalityId` included) and a verifier Agent the verifier
+profile; an Agent with no bound role sets or edits none. Anything else is
+refused `ROLE_PROFILE_OTHER_ROLE` (403) naming the field, with nothing
+written. A shepherd-bound Agent is a Shepherd
+run: its act cap refuses every `roleProfiles` body and `executionProfile`
+`SHEPHERD_RUN_ACT_REFUSED` (403) before this rule is reached, and it changes
+the implementer with the top-level `model` or `thinking` instead. Its
+`thinking` only raises the implementer's effort: a lower value is refused
+`SHEPHERD_EFFORT_LOWER_REFUSED` (403) naming the current and requested effort
+and saying that the Task's owner or an administrator can lower it; an equal value passes unchanged, and an
+unset effort ranks below `none` (see `docs/authorization.md`). People (the Task's account owner, the Project owner, administrators)
+keep their edit rights. The
+profiles come back as `roleProfiles` on `relayhall_task_get` with
+`response_format: "detailed"`. Project and Phase
+default role profiles are not set over MCP (see below).
 
 `relayhall_agent_mint` accepts `role: implementer | verifier | shepherd` on
 session, approval and warrant paths. A missing role defaults to implementer
@@ -542,6 +751,17 @@ server-verified owner/Main or other authorised restoration authority. It calls
 a caller-selected state. An already restored Task is refused; after an uncertain
 result, re-read the Task before retrying.
 
+`relayhall_task_unarchive_bulk` takes 1–200 full Task UUIDs, an optional
+`reason` and a required `idempotencyKey` of 16–128 characters (`POST /tasks/bulk-unarchive`).
+The ordered receipt reports each result, including concealed `NOT_FOUND` for an
+out-of-grant Task and explicit `NOT_ARCHIVED` or `TASK_ARCHIVE_FORBIDDEN` where
+a Task cannot be restored, plus `readBack {checked, clean, drift}`. Sending the
+same `taskIds`, `reason` and key again after a partial failure checks every Task
+again under current authority, reports the Tasks the first answer restored as
+`carried: true` without restoring them again and applies only the rest; when
+every Task is restored it returns the stored answer, and a different request with
+the same key is refused `IDEMPOTENCY_KEY_REUSED`.
+
 **Subtask structure.** `relayhall_subtask_create` adds one Subtask to a
 Task (`task`, `text`, optional 1-based `position`, default append, and optional
 `status`, default `empty`, one of the six states `relayhall_subtask_set`
@@ -556,15 +776,19 @@ receipt (the same `subtaskId` for a create) and writes nothing twice. Their
 authority is exactly `relayhall_subtask_set`'s: an identity that may not set a
 Subtask's state on the Task may not add, reorder or rename one, and a state
 other than `empty` on create meets the rule `relayhall_subtask_set` applies
-from `empty` (`completed` needs owner/Main authority). They call
+from `empty` (`completed` is a direct act of the human Account Owner, so a
+Connector or Agent bearer, an appointed Main included, is refused). They call
 `POST /tasks/{id}/subtasks`, `POST /tasks/{id}/subtasks/reorder` and
 `PATCH /tasks/{id}/subtasks/by-id/{subtaskId}/text`
 ([API usage notes](api.md#subtask-structure-add-reorder-and-edit-text)).
 
 The CLI exposes the same owner intent with
 `relayhall owner-complete-subtask TASK_ID STABLE_SUBTASK_ID --note "evidence"`.
-This is administrative completion, not independent verification; the server
-still requires actual owner/Main authority. Existing `complete-subtask` (submit
+This is administrative completion, not independent verification. It is the
+human Account Owner's direct act on a login session (owner ruling E1417): a
+Connector or Agent credential, an appointed Main included, is refused
+`403 TASK_COMPLETION_FORBIDDEN` and completes a Subtask only as the Task's
+assigned Verifier that neither claimed nor moved it to review. Existing `complete-subtask` (submit
 for review) and `approve-subtask` (Verifier approval) retain their meanings.
 `relayhall unarchive TASK_ID` uses the same provenance-preserving Task restore
 endpoint and accepts no destination state.
@@ -684,7 +908,14 @@ no Lease and claims nothing.
 **Reports**
 - `relayhall_report_search` · `relayhall_report_get` ·
   `relayhall_reports_access_dry_run` ·
-  `relayhall_report_create` · `relayhall_report_update`
+  `relayhall_report_create` · `relayhall_report_update` ·
+  `relayhall_report_restore`
+
+`relayhall_report_get` and `relayhall_report_search` take `includeDeleted`
+(REST `include_deleted`). A soft-deleted Report answers only its owner (author,
+account owner, or for reading the Account behind the Connector or Agent that
+wrote it) and administrators; for anyone else it is indistinguishable from a
+Report that never existed (`docs/authorization.md`, soft-deleted Reports).
 
 `relayhall_reports_access_dry_run` composes `GET /reports/access-dry-run` under
 `reports:read` on the read-only introspection plane (four-plane parity E537 for
@@ -785,8 +1016,55 @@ scoped `phase.reorder` operation: within the 24-hour retention window the same
 key and request return the original receipt without applying the write again.
 
 **Capability plane (read-only)**
-- `relayhall_skill_list` · `relayhall_skill_get` · `relayhall_personality_list`
-- `relayhall_service_list` · `relayhall_service_get`
+- `relayhall_skill_list` · `relayhall_skill_get` · `relayhall_skill_file_get` · `relayhall_personality_list`
+- `relayhall_service_list` · `relayhall_service_get` · `relayhall_service_descriptor_get` · `relayhall_service_descriptor_history` · `relayhall_service_descriptor_diff` · `relayhall_connector_drift_list` · `relayhall_connector_drift_remap_preview` · `relayhall_service_selectability_settings_get` · `relayhall_service_execution_choices_settings_get` · `relayhall_service_invoker_disclosure_get` · `relayhall_tool_list` · `relayhall_tool_get`
+
+  `relayhall_service_descriptor_get` reads a Connector's current or historical
+  (`version`) capability descriptor — settings, choices, `availableWhen`
+  dependencies, `units`, optional `personality: "ignored"` hint, and publish
+  warnings — under `services:read`. It returns only descriptors of Connectors
+  the caller may already read, answering identically to not-found for any
+  unreadable Service or non-Connector.
+
+  `relayhall_service_descriptor_history` reads a Connector's option history:
+  every descriptor version (publisher, time, and how many choices it added,
+  withdrew and changed) and the withdrawn-option catalog, in which each model,
+  effort, option, value, parameter, unit and unit input keeps its last label
+  and the version, time and publisher that withdrew it (`status` narrows to
+  `withdrawn` or `offered`). `relayhall_service_descriptor_diff` compares two
+  versions (`from`, `to`; default the version before the current one against
+  the current one). Both are derived from the immutable descriptor versions,
+  need `services:read`, and conceal exactly as `relayhall_service_descriptor_get`
+  does. Publishing stays off MCP.
+
+  `relayhall_connector_drift_list` reads the Affected assignments queue: the
+  open Task roles, Project and Phase defaults and Blueprint drafts the caller
+  can read whose saved Connector choice has drifted from the current
+  descriptor, grouped by Connector and withdrawn option address with counts per
+  holder kind (`serviceId` narrows to one Connector; `group` with `cursor` and
+  `limit` pages one group's holders). A holder the caller cannot read is
+  neither listed nor counted; where the caller cannot read the Connector, the
+  holders are grouped by drift class only, with no Connector, option, label,
+  version or value; a free unit input's value is never shown. It answers
+  exactly what REST answers: the one-Connector form is the Connector's own
+  read (`services:read`, concealed as not found), the every-Connector form
+  passes the `tasks:read` ceiling of `GET /drift`. Read-only: the remap's
+  apply stays off MCP. Every group with `blocksAutoRun` false (`PIN_BEHIND`, a
+  withdrawn estimate) is a notice only.
+
+  `relayhall_connector_drift_remap_preview` is the bulk remap's dry run
+  (`POST /services/{id}/drift/remap?dryRun=true`, `services:read`): for one
+  Connector, one group address and one action (`replace`, `clear`,
+  `useDefault`, `repin`), each holder the caller can read with its before,
+  after, the settings the re-pin would clear, its eligibility (`actionable`,
+  `already_at_target`, or `ineligible` with a reason such as `not_yours`) and
+  the pending change requests it would make stale, plus the `previewHash`. It
+  writes nothing. The apply is omitted from MCP by design (design v0.2 section
+  11 Q3): it is a person's act in a login session, on the dashboard or with
+  `relayhall drift remap`; an agent changes one Task through its own change
+  request. A free unit input's value is never shown.
+  `relayhall_action_items_list` lists the `adjust` kind: one item per readable
+  Connector on which holders the person may change block automatic runs.
 
 **Agent plane**
 - `relayhall_agent_mint` · `relayhall_agent_reveal` · `relayhall_agent_revoke`
@@ -944,16 +1222,28 @@ untrusted-data fence.
 
 **Knowledge documents (preview, commit, retire and status through the door)**
 
-Document bytes never travel over MCP: upload and multi-window download happen
-through the CLI (`relayhall knowledge upload`, `relayhall knowledge download`)
-or the streaming REST door (`PUT /knowledge-writes/documents/propose`,
-`GET /knowledge-contents`). The three mutating document tools sit under the
+Small document uploads (base64, up to **4 MiB** decoded) travel over MCP
+through `relayhall_knowledge_document_upload`, which feeds the same
+`PUT /knowledge-writes/documents/propose` streaming door and returns the same
+preview; larger files must still use the CLI (`relayhall knowledge upload`) or
+the streaming REST door directly. Only `relayhall_knowledge_document_upload`
+accepts the extended ~6 MiB JSON request envelope on `/mcp`; every other MCP
+tool and every REST JSON endpoint keep the 1 MiB JSON cap. Whole-file reads
+stay off MCP: `relayhall_knowledge_source_get` returns authorized byte windows
+of 256 KiB with a `nextOffset` continuation for the next window, and whole-file
+verified download is the CLI (`relayhall knowledge download`, over
+`GET /knowledge-contents`). The four mutating document tools sit under the
 separate **`knowledge-documents:write`** scope (mint-only for Agents, not in
 the harness template; `knowledge-contents:write` does not satisfy it), while
 status sits under `knowledge-contents:read`. Releasing a paused document
 (`action: "review-release"`) requires the deployment owner's login session with
 a fresh step-up token and is never offered over MCP.
 
+- `relayhall_knowledge_document_upload` decodes base64 bytes (at most 4 MiB /
+  4,194,304 bytes) and dispatches in-process binary `PUT /knowledge-writes/documents/propose`
+  with `X-RH-Document-Sha256` and `X-RH-Document-Meta` (no base64 is written to
+  telemetry, action log, retry-record, or audit tables). Commit remains a
+  separate call to `relayhall_knowledge_document_commit`.
 - `relayhall_knowledge_document_preview` composes `POST /knowledge-writes/preview`
   with `kind: "document"` and `proposalId` (plus optional `source`). It
   re-resolves the document proposal's audience against current grants and
@@ -971,12 +1261,17 @@ a fresh step-up token and is never offered over MCP.
 - `relayhall_knowledge_document_status` composes
   `POST /knowledge-sources/{id}/documents/status` with `{ handle }` in the JSON
   POST body (never in a URL). It returns `digestion_state` (`queued`,
-  `done` or `absent:<reason>`; `quarantined`, with the `review_paused` and
+  `done`, `stored-only:<reason>` or `absent:<reason>`; `quarantined`, with the `review_paused` and
   `quarantined` flags, only for the document's owner Account and
   administrators) and, once `done`, the sealed `derivedHandle` for reading
   the extracted Markdown via `relayhall_knowledge_source_get`. The resealed
   `handle` and the `derivedHandle` carry `noteId` and `derivedNoteId` beside
   them.
+- `relayhall_knowledge_document_resolve` composes
+  `POST /knowledge-sources/{id}/documents/resolve` with `{ sha256 }` in the
+  JSON POST body (`source` optional, defaults to `by-hash`). Returns a freshly
+  sealed document handle only when you can read a live copy; uniform
+  `not_found` otherwise (zero existence oracle).
 
 **The shared-area writer list (read only)**
 
@@ -1034,9 +1329,9 @@ live on every call (the Account's role must be `admin`, `operator` or
 `orchestrator`, the Account active, the Main appointment current), and every
 other credential is refused by the act's own code. Five read-only tools on the
 bootstrap-gated work plane, beside their compound's two contents reads, each a
-pure `GET` under the route's `services:read` ceiling; ids are passed as typed. No secret value is in any answer. **Stated omission (K-C10):** admin
-credentials READ only; registering a source, replacing its endpoint certificate
-and changing its settings are never performed over MCP (E549).
+pure `GET` under the route's `services:read` ceiling; ids are passed as typed. No secret value is in any answer. **Stated omission (K-C10, E1259):** admin
+credentials READ only; registering a source, replacing its endpoint certificate,
+changing its settings, and changing deployment digestion settings (`POST /knowledge-digestion-settings/{id}/preview`, `PUT /knowledge-digestion-settings/{id}`) are never performed over MCP (E549, E1259). Source `documents.digestion` flags are visible read-only on `relayhall_knowledge_source_administration_list` and `GET /knowledge-sources`.
 
 - `relayhall_knowledge_source_administration_list` composes
   `GET /knowledge-source-administration`: every capable, unretired knowledge
@@ -1400,6 +1695,31 @@ scope.
   It writes nothing: no approval, no audit row, no quota count. An object you
   cannot read answers exactly as an absent one. It is a work-plane action, so
   it needs a bootstrapped credential.
+- **Bulk change requests.** Three actions file ONE change request over many
+  Tasks or Phases, on the same bearer routes as the CLI's `access-request
+  preview-bulk`, `file-bulk` and `bulk-items`. `action: "preview_bulk"` (`POST
+  /delegation/access-requests/preview-bulk`) takes `targetType` (`task.roles`,
+  `task.access`, `phase.access` or `task.account_owner`), the `change`, and
+  either `targetIds` (up to 500 Task or Phase ids) or a typed `selector` (up to
+  5,000 matches), with `onIneligible` `reject` or `skip`. It writes nothing and
+  answers a summary (counts, Projects, deciders, sample items) and a
+  `previewHash`. `action: "file_bulk"` (`POST
+  /delegation/access-requests/bulk`) takes the same fields plus `reason`, and
+  optionally `expectedPreviewHash`: when the snapshot no longer matches that
+  hash, nothing is filed and the answer is `409 BULK_PREVIEW_STALE`. Filing
+  creates one pending request and changes no object. `action: "bulk_items"` (`GET
+  /delegation/access-requests/{approvalId}/bulk-items`, with `cursor`, `limit`
+  and `filter`) pages the items of your own bulk request, showing only the
+  objects you can still read; another requester's request answers not found.
+  While the deployment switch `RELAYHALL_BULK_CHANGE_REQUESTS` is off (the
+  default), all three are refused `404 BULK_CHANGE_REQUESTS_DISABLED`, the
+  same answer REST gives. A person decides a bulk request on the board's
+  approvals hub, signed in with step-up. MCP has no decide or apply action for
+  it. Neither `action: "file"` nor `action: "file_bulk"` takes an
+  `idempotencyKey`: `file_bulk` guards against snapshot drift with
+  `expectedPreviewHash`, `file` (`kind: "change"`) deduplicates pending targets
+  with `409 CHANGE_PENDING`, and `grant`, `credential`, and `authority-edit`
+  filings list and withdraw duplicates via `status` and `withdraw`.
 - **Who decides a change.** A person signed in to the board with step-up,
   never the requester's own Account and never over MCP: a `grant.rows` or
   `knowledge.compartment` change by root, an administrator, or the owner of
@@ -1504,6 +1824,22 @@ scope.
   `grant`, `credential` or `authority-edit` files a second request, so after
   an uncertain outcome list your requests and withdraw a duplicate. A repeated
   `withdraw` is refused `APPROVAL_NOT_PENDING` with the request already lapsed.
+- **Your requests and your Agents'.** `action: "status"` with `scope:
+  "subtree"` (the default is `own`, the list above) lists your own requests and
+  those of the Agents under you, newest 200, every kind: the same row a person
+  reads on My requests (`GET /approvals?view=mine`) — who filed it and through
+  which layer, what it asks, for whom, its state and reason, when it lapses,
+  the collect deadline and when it was collected, the deciders by role, the
+  task, phase and project (a title only where you may read it), the field diff
+  and whether you may withdraw it — without `decidableByYou`, because a bearer
+  decides nothing. It never lists a sibling Connector's requests nor your
+  Account's own; an Agent's subtree is itself. A scope other than `own` or
+  `subtree` is refused.
+
+```json
+{"name": "relayhall_access_request", "arguments": {
+  "action": "status", "scope": "subtree", "status": "pending"}}
+```
 
 ### What is deliberately absent
 
@@ -1516,12 +1852,17 @@ scope.
 - **`relayhall_task_phase_set`** is gone, folded into
   `relayhall_task_update` — send `phaseId: null` to return a Task to the
   project backlog.
-- **Task role writes on existing Tasks.** No tool assigns or changes the
-  Shepherd or Verifier of an existing Task, and no tool sets a default
-  Verifier: the roles route (`PATCH /tasks/{id}/roles`) and the default
-  routes are REST, CLI and dashboard surfaces. The one Verifier choice on MCP
-  is `relayhall_task_create`'s `verifierPrincipalId`, bounded to a default a
-  person already set.
+- **Project/Phase defaults & arbitrary Verifier assignment (`Q3 B`).** No tool
+  sets default Verifier, default Shepherd, or default role profiles
+  (`PUT /projects|phases/{id}/default-*`): those remain REST, CLI and
+  dashboard owner-plane surfaces. `relayhall_task_roles_set` exposes
+  `PATCH /tasks/{id}/roles` on MCP with `verifierPrincipalId` strictly bounded
+  to the Project's or a non-archived Phase's default Verifier (`VERIFIER_NOT_ALLOWED`
+  otherwise); arbitrary non-default Verifier assignment, reassigning or clearing Shepherd to `null`,
+  clearing Verifier to `null`, or toggling `verificationNone` stays restricted by
+  server authority (`Q1 B` / `E977` / `Q3 B`). Operational Shepherd/Verifier verbs
+  `relayhall_task_rearm`, `relayhall_task_guide`, `relayhall_review_escalate`, and
+  `relayhall_subtask_escalate` compose the corresponding server-gated routes.
 - **Lenses (RH-LENSES-d).** No tool reads `GET /principals/me/lenses`: a
   lens only decides which dashboard sections a person is offered, and an agent
   has no navigation to draw.
@@ -1585,9 +1926,13 @@ is why the list above is explicit.
 
 ## Skills and the disposable cache
 
-`relayhall_skill_list` and `relayhall_skill_get` are read-only; Skill mutation
-goes through the CLI or REST (see [skills.md](skills.md)). `fullContent`
-fetches the exact immutable SKILL.md and requires `skills:use`.
+`relayhall_skill_list`, `relayhall_skill_get`, and `relayhall_skill_file_get` are
+read-only; Skill mutation goes through the CLI or REST (see
+[skills.md](skills.md)). `relayhall_skill_get` with `fullContent: true` fetches
+the immutable `SKILL.md` plus a compact attached-file manifest (never inline
+file bytes); `relayhall_skill_file_get` reads an individual text/script file on
+demand under `skills:use` (bounded windows via `continue_from` + `ifNoneMatch`
+ETag revalidation) or returns binary metadata + REST download pointer.
 
 Both read the registry **by ownership** (see "Skill ownership"
 in [api.md](api.md)). Every Skill carries `owner_principal_id`, `owner_kind`
@@ -1659,7 +2004,7 @@ lease bounds, truthful native identity and recovery obligations.
 ### Native verification
 
 `relayhall_task_native_review` exposes `inputs`, `list`, `request`, `lease`,
-`attest`, `verdict`, `uncertain`, and `reconcile` on the canonical Task routes.
+`attest`, `verdict`, `uncertain`, `reconcile`, and `cancel` on the canonical Task routes.
 It retains the caller's `tasks:write` ceiling; each route checks the current
 independent Verifier or Shepherd, Service authority and evidence permissions.
 `relayhall_service_review_requests` pulls the caller's durable pending reviews
@@ -1693,8 +2038,12 @@ Native review `cancel` closes only never-leased pending/expired requests under c
 - `relayhall_task_report_reconcile` reads the exact committed operation using its original key and canonical request hash, with current Task READ authority. It never repeats creation.
 - `relayhall_task_report_get` reads one of a Task's progress Reports in full: its body and `content_hash`, which `relayhall_task_report_save` needs as `expectedContentHash`. It needs `tasks:read`, not `reports:read`, and serves only progress Reports of that Task that you may read. It composes `GET /tasks/:id/reports/:reportId`.
 - `relayhall_task_report_list` lists a Task's Reports as bounded summaries; `scope: "progress"` narrows it to the task-bound progress Reports a claimant continues (see [Bounded Report context](#bounded-report-context)). Association metadata alone confers no visibility. `relayhall_task_report_reconcile` keeps `response_format` and its exact JSON recovery fields.
-- `relayhall_task_native_generation` forwards the versioned reserve, publication and readback actions; deployment identity, current authority and generation pins remain mandatory.
+- `relayhall_task_native_generation` forwards the versioned `reserve`, `read`, `consume`, `publication-intent`, `quarantine-dry-run`, `quarantine`, and `quarantine-read` actions; deployment identity, current authority and generation pins remain mandatory.
 
+
+### Shepherded Tasks and `acknowledgeShepherd`
+
+Non-exempt bearers acting on an actively shepherded non-completed Task (non-`archived`, except restore) receive HTTP 409 `TASK_SHEPHERDED` when `acknowledgeShepherd: true` is omitted. The refusal names `taskId`, `shepherdPrincipalId`, `handle` when authorized to read the Shepherd principal, and `kind` only when holding `principals:read`. Re-run the call with `acknowledgeShepherd: true` after reviewing the Task to record the explicit `shepherd.override` timeline event and audit entry. Shepherd-only credentials ignore `acknowledgeShepherd`.
 
 ### Task history readers
 
@@ -1839,3 +2188,27 @@ Five tools expose the stateless Messaging Gateway border and self-service linked
 - `relayhall_gateway_access_check` (work plane, read-only): returns resolved subject, effective intersected scopes, venue `projectFilterIds`, and expiry for the calling `rhob_` credential or a presented `oboToken`.
 - `relayhall_gateway_execute` (requires an active `gateway` service credential, `services:invoke`): executes one of the 29 allowlisted MCP work-plane or read tools under an active `rhob_` OBO credential bound to the calling gateway service; out-of-allowlist tools fail closed with `403 GATEWAY_CLEARANCE_REFUSED`.
 - `relayhall_identity_links_list` (introspection plane, read-only): lists the authenticated human Account's or Main Connector's own linked chat platform identities.
+
+## Connector client distribution
+
+`relayhall_connector_client_get` (introspection plane, requires `services:read`) returns
+the board's connector client distribution status (`GET /connectors/client/status`):
+whether `RELAYHALL_CONNECTOR_SIGNING_KEY` is configured in environment memory, the
+instance key fingerprint, trust mode, and discovered per-platform versions and digests.
+Binary bundle and archive download routes (`/connectors/client/:platform/:filename` and
+`/connectors/client/:platform/app/:filename`) are intentionally **omitted** from MCP
+because MCP is not a file channel (`E537`, Connector lifecycle §13).
+## Omitted Connector Pairing Surfaces (E1324 §13)
+
+Connector pairing reservation (`POST /connectors/{id}/pairing`), pairing exchange (`POST /connectors/pairing/exchange`), and pairing device approval/policy controls are **omitted from MCP by design**: issuing credentials is absent from MCP so no agent credential can reserve, exchange, or approve pairing secrets.
+
+## CodeMap repositories, forge declarations, and structural graph reads
+
+Sixteen tools expose CodeMap repository governance and structural graph locators (`RM-5` / `E1175`):
+
+- `relayhall_knowledge_repository_list`, `relayhall_knowledge_repository_get` (`knowledge-repositories:read`, read-only): list and inspect readable registered repositories, branch policies, attachments, and sync status.
+- `relayhall_knowledge_forge_list` (`knowledge-repositories:read`, read-only): list declared forge hosts and credential metadata without secrets.
+- `relayhall_knowledge_forge_discover` (`knowledge-repositories:write`, read-only): discover repositories in an org-scoped forge credential (`usableBy`-gated; returns `503 CODEMAP_EXTENSION_NOT_ENABLED` ahead of `RM-4`).
+- `relayhall_knowledge_repository_register`, `relayhall_knowledge_repository_update`, `relayhall_knowledge_repository_attach`, `relayhall_knowledge_repository_detach`, `relayhall_knowledge_repository_rebuild`, `relayhall_knowledge_repository_unregister`, `relayhall_knowledge_repository_erase` (`knowledge-repositories:write`): file governed `knowledge.repository_*` universal change requests (`E700`; bearers never run step-up directly).
+- `relayhall_codemap_status`, `relayhall_codemap_search`, `relayhall_codemap_neighborhood`, `relayhall_codemap_path`, `relayhall_codemap_file` (`knowledge-repositories:read`, read-only): read-only structural locator endpoints (`truth_basis: "codemap_locator_only"`; zero-node files are absent from graph nodes; always verify against exact source files).
+

@@ -84,7 +84,7 @@ export const ActivityFeed: React.FC = () => {
               <li key={item.key} className="activity-feed-item">
                 <span className="activity-feed-dot" aria-hidden="true"><TimelineIcon kind={item.kind} /></span>
                 <div className="activity-feed-content">
-                  <time className="activity-feed-time" dateTime={item.at} title={formatDateTime(item.at, item.at)}>{timeAgo(item.at)}</time>
+                  <time className="activity-feed-time" dateTime={item.at} title={formatDateTime(item.at, item.at)}>{timeAgo(item.at)}<span className="sr-only">, {formatDateTime(item.at, item.at)}</span></time>
                   {link
                     ? <Link className="activity-feed-task" to={link}>{subject}</Link>
                     : <span className="activity-feed-task">{subject}</span>}

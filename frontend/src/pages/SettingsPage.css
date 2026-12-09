@@ -78,6 +78,7 @@
 
 /* Match the Sidebar overlay range so its fixed menu owns this leading space. */
 @media (max-width: 1279px) {
-  .settings-header { padding-inline-start: calc(var(--space-6) + var(--space-3)); }
+  .settings-page { padding-top: calc(14px + 44px + var(--space-3)); }
+  .settings-content .admin-page { padding-top: 0; }
   .settings-header > svg { display: none; }
 }

@@ -83,7 +83,11 @@ def in_progress(routes, task_id=TASK_ID):
 
 def test_policy_defaults_and_bounds():
     policy = ring_module.validate_policy({"schemaVersion": "rh.connector-ring/1", "enabled": True})
-    assert policy["kinds"] == {"implement": "run", "verify": "run", "stuck": "notify"}
+    # TRM Shepherd execution delta v2 section 4.1: the Shepherd kinds default to notify (no runs), and without an
+    # opt-in the ring stays on ?wake=2 (test_connector_ring_shepherd.py measures the opt-in).
+    assert policy["kinds"] == {"implement": "run", "verify": "run", "stuck": "notify", "armable": "notify",
+                               "orchestrate": "notify", "possibly_stalled": "notify", "review_waiting": "notify"}
+    assert policy["shepherdOptIn"] is False and ring_module.wake_protocol(policy) == 2
     assert (policy["maxConcurrentRuns"], policy["runTimeoutMinutes"], policy["workdirs"], policy["hold"]) == (1, 60, [], False)
     assert policy["claude"]["permissionMode"] == "acceptEdits"
     assert policy["codex"]["sandbox"] == "workspace-write"
@@ -118,7 +122,8 @@ def test_no_policy_file_means_no_ring(tmp_path):
 def test_run_scopes_never_ask_for_more_than_the_connector_holds():
     held = ["tasks:read", "tasks:write", "reports:read", "telemetry:write"]
     assert ring_module.run_scopes("implement", held) == ["tasks:read", "tasks:write", "reports:read", "telemetry:write"]
-    assert ring_module.run_scopes("verify", connector.HARNESS_SCOPES) == ring_module.VERIFY_SCOPES
+    assert ring_module.run_scopes("verify", [*connector.HARNESS_SCOPES, "tasks:verify"]) == ring_module.VERIFY_SCOPES
+    assert ring_module.run_scopes("verify", connector.HARNESS_SCOPES) == ["tasks:read", "tasks:write", "reports:read", "reports:write", "telemetry:write"]
 
 
 def test_run_scopes_refuse_an_admin_scope(monkeypatch):
@@ -1136,7 +1141,7 @@ def test_a_verify_wake_runs_a_verifier_agent_under_a_warrant_and_claims_nothing(
     ring.on_message(sock, json.dumps(wake("verify")))
     settle(ring)
     mint = s["routes"].mints[0]
-    assert (mint["role"], mint["via"], mint["requestedScopes"]) == ("verifier", "warrant", ring_module.VERIFY_SCOPES)
+    assert (mint["role"], mint["via"], mint["requestedScopes"]) == ("verifier", "warrant", ["tasks:read", "tasks:write", "reports:read", "reports:write", "telemetry:write"])
     assert s["routes"].claims == []
     assert "Verify the Task against its success criteria" in spawn.calls[0]["argv"][2]
     assert outcomes(sock) == [("started", None), ("finished", None)]
@@ -1158,6 +1163,97 @@ def test_the_local_guard_never_verifies_own_work(setup, task, policy, code):
     ring.on_message(sock, json.dumps(wake("verify")))
     settle(ring)
     assert outcomes(sock) == [("refused", code)] and s["routes"].mints == []
+
+
+
+# ── E1190 S3: the Verifier role profile's Connector (delta v2 section 4, C8) ─────────────────────────────────────
+def profiled_verify_task(service=OTHER_SERVICE, profile=None):
+    task = verify_task(service=service)
+    if profile is not None:
+        task["roleProfiles"] = {"verifier": profile}
+    return task
+
+
+@pytest.mark.parametrize("profile", [
+    # Names another connector's principal.
+    {"serviceId": OTHER_SERVICE, "connectorPrincipalId": "0bbb0000-0000-4000-8000-00000000000b", "model": "m"},
+    # Names a connector but the board gave no principal (an older board): unknown is never a match.
+    {"serviceId": OTHER_SERVICE},
+    {"serviceId": OTHER_SERVICE, "connectorPrincipalId": None},
+])
+def test_a_verifier_profile_naming_another_connector_is_refused_before_any_mint(setup, profile):
+    s = setup
+    write_ring_policy(s["rt"], HANDLE, s["workdir"], serviceId=SERVICE_ID)
+    s["routes"].add_task(profiled_verify_task(profile=profile))
+    spawn = RecordingSpawn(CLAUDE_STREAM)
+    ring, sock = started_ring(s, spawn=spawn)
+    ring.on_message(sock, json.dumps(wake("verify")))
+    settle(ring)
+    # Nothing written: no mint, no claim, no Report, no stream entry, no run; one refused outcome frame.
+    assert outcomes(sock) == [("refused", "PROFILE_CONNECTOR_MISMATCH")]
+    assert s["routes"].mints == [] and s["routes"].claims == [] and s["routes"].reports == []
+    assert s["routes"].stream == [] and spawn.calls == []
+    assert "PROFILE_CONNECTOR_MISMATCH" in ring_module.NOTIFY_PERSON
+    assert "PROFILE_CONNECTOR_MISMATCH" not in ring_module.TRANSIENT
+
+
+def test_a_verifier_only_connector_without_a_service_id_runs_a_matching_profile(setup):
+    """C8: the comparison is principal to principal, so no policy.serviceId is needed (a Task with no implementer
+    assignment, so the local own-subtree guard has nothing to resolve either)."""
+    s = setup
+    write_ring_policy(s["rt"], HANDLE, s["workdir"])
+    profile = {"serviceId": SERVICE_ID, "connectorPrincipalId": PRINCIPAL_ID.upper(), "model": "verifier-model",
+               "effort": "high"}
+    s["routes"].add_task(profiled_verify_task(service=None, profile=profile))
+    spawn = RecordingSpawn(CLAUDE_STREAM)
+    ring, sock = started_ring(s, spawn=spawn)
+    ring.on_message(sock, json.dumps(wake("verify")))
+    settle(ring)
+    assert outcomes(sock) == [("started", None), ("finished", None)]
+    argv = spawn.calls[0]["argv"]
+    # Model and effort come from the Verifier role profile.
+    assert argv[argv.index("--model") + 1] == "verifier-model"
+    assert argv[argv.index("--effort") + 1] == "high"
+
+
+def test_a_connector_free_verifier_profile_runs_with_its_model(setup):
+    s = setup
+    write_ring_policy(s["rt"], HANDLE, s["workdir"], serviceId=SERVICE_ID)
+    s["routes"].add_task(profiled_verify_task(profile={"serviceId": None, "model": "only-model"}))
+    spawn = RecordingSpawn(CLAUDE_STREAM)
+    ring, sock = started_ring(s, spawn=spawn)
+    ring.on_message(sock, json.dumps(wake("verify")))
+    settle(ring)
+    assert outcomes(sock) == [("started", None), ("finished", None)]
+    argv = spawn.calls[0]["argv"]
+    assert argv[argv.index("--model") + 1] == "only-model"
+
+
+def test_ring_passes_only_effective_model_and_effort_never_falling_back_to_unoffered_stored(setup):
+    """X1 (§4.2): when the board provides effectiveModel / effectiveEffort = None on the
+    role profile, the ring passes neither stored model nor stored effort to the harness."""
+    s = setup
+    write_ring_policy(s["rt"], HANDLE, s["workdir"], serviceId=SERVICE_ID)
+    profile = {
+        "serviceId": SERVICE_ID,
+        "connectorPrincipalId": PRINCIPAL_ID,
+        "model": "stored-unoffered-model",
+        "effort": "low",
+        "effectiveModel": None,
+        "effectiveEffort": None,
+    }
+    task = profiled_verify_task(service=None, profile=profile)
+    task["model"] = "stored-task-model"
+    task["thinking"] = "low"
+    s["routes"].add_task(task)
+    spawn = RecordingSpawn(CLAUDE_STREAM)
+    ring, sock = started_ring(s, spawn=spawn)
+    ring.on_message(sock, json.dumps(wake("verify")))
+    settle(ring)
+    assert outcomes(sock) == [("started", None), ("finished", None)]
+    argv = spawn.calls[0]["argv"]
+    assert "--model" not in argv
+    assert "--effort" not in argv
 
 
 def test_an_agent_this_connector_minted_is_its_own_subtree(setup):
@@ -1672,7 +1768,7 @@ def test_a_claude_run_posts_its_usage_under_its_agent_before_the_report_and_the_
     # Both under the run's Agent, never the connector's token; the start before the harness ran.
     assert [t["authorization"] for t in routes.telemetry] == [f"Bearer {AGENT_TOKEN}"] * 2
     assert at_spawn == [1]
-    source = {"product": "claude-code", "adapter": "relayhall-connector-ring", "adapter_version": "1.0.0",
+    source = {"product": "claude-code", "adapter": "relayhall-connector-ring", "adapter_version": ring_module.collector_module.COLLECTOR_VERSION,
               "mechanism": "push"}
     assert set(start) == ENVELOPE_KEYS
     assert dict(start, occurred_at=None) == {

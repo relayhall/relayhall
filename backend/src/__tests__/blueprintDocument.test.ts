@@ -15,6 +15,20 @@ function fixture(): BlueprintDocument {
     humanGates: [{ key: 'decision', title: 'Decision', decisionPrompt: 'Proceed or hold?', decider: '{{commander}}', arms: [{ key: 'proceed', label: 'Proceed', tasks: ['announce'] }, { key: 'hold', label: 'Hold', tasks: ['announce'] }] }],
     reports: [], dependencies: [{ task: 'after', dependsOn: 'announce' }] };
 }
+describe('S-BP-SAVE the dashboard draft-save body is the bare document (fast tier)', () => {
+  // The route hands the whole PATCH body to validateBlueprintDocument; the
+  // real route is measured in blueprintLiveContract.test.ts (real PostgreSQL).
+  const { blueprintDraftSaveRequest } = require('../../../frontend/src/components/blueprints/draftSaveRequest');
+  test('the Visual Builder request body passes the strict contract unchanged', () => {
+    const request = blueprintDraftSaveRequest('bp 1', 2, fixture());
+    expect(request).toMatchObject({ method: 'PATCH', path: '/blueprints/bp%201/versions/2' });
+    expect(validateBlueprintDocument(JSON.parse(request.body), config)).toEqual(fixture());
+  });
+  test('a wrapper or an unknown key inside the document is still refused', () => {
+    expect(() => validateBlueprintDocument({ document: fixture() }, config)).toThrow(expect.objectContaining({ code: 'BLUEPRINT_DOCUMENT_REFUSED', field: 'document.document' }));
+    expect(() => validateBlueprintDocument({ ...fixture(), extra: 1 }, config)).toThrow(expect.objectContaining({ field: 'document.extra' }));
+  });
+});
 describe('portable Blueprint documents', () => {
   test.each([1, 10])('accepts maxRetries at the Task boundary %s', maxRetries => {
     const d = fixture(); d.tasks[0].defaults = { maxRetries };
@@ -168,6 +182,101 @@ describe('BP-VALIDATE indexed element paths and unindexed list-cap preservation'
     overPhases.phases = Array.from({ length: 21 }, (_, i) => ({ key: `phase-${i}`, name: `Phase ${i}` }));
     expect(() => validateBlueprintDocument(overPhases, config)).toThrow(expect.objectContaining({
       status: 422, code: 'BLUEPRINT_DOCUMENT_REFUSED', field: 'phases',
+    }));
+  });
+});
+
+// BP-36E9FADD unified roleProfiles & unitRef tests
+describe('BP-36E9FADD roleProfiles and unitRef validation & substitution', () => {
+  test('accepts concrete and parameterized roleProfiles (service, unitRef, model, effort, personality, executionProfile) across roles', () => {
+    const d = fixture();
+    d.parameters.push(
+      { key: 'impl_unit', label: 'Impl unit', promptText: 'Which unit?', type: 'string', required: false, default: 'worker-a' },
+      { key: 'shepherd_conn', label: 'Shepherd Connector', promptText: 'Which shepherd connector?', type: 'service-ref', required: true },
+      { key: 'verifier_model', label: 'Verifier model', promptText: 'Model?', type: 'string', required: false, default: 'claude-sonnet-4' },
+      { key: 'verifier_effort', label: 'Verifier effort', promptText: 'Effort?', type: 'enum', required: false, default: 'high', constraints: { enum: ['low', 'medium', 'high', 'max'] } },
+      { key: 'intended_assignee', label: 'Intended Assignee', promptText: 'Who?', type: 'principal-ref', required: false },
+    );
+    d.references.push(
+      { kind: 'service', name: 'codex-runner', requirement: 'required', usedBy: ['triage'] },
+      { kind: 'personality', name: 'strict-reviewer', requirement: 'required', usedBy: ['triage'] },
+    );
+    d.tasks[0].roles = {
+      intendedAssignee: '{{intended_assignee}}',
+      verifier: '{{commander}}',
+    };
+    d.tasks[0].defaults = {
+      model: 'gpt-5',
+      effort: 'medium',
+      personality: 'strict-reviewer',
+      executionProfile: {
+        service: 'codex-runner',
+        unitRef: '{{impl_unit}}',
+        options: { sandbox: 'workspace-write' },
+      },
+    };
+    d.tasks[0].roleProfiles = {
+      implementer: {
+        model: 'gpt-5',
+        effort: 'medium',
+        personality: 'strict-reviewer',
+      },
+      shepherd: {
+        service: '{{shepherd_conn}}',
+        unitRef: 'reviewer-unit',
+        model: 'gpt-5-mini',
+        effort: 'low',
+      },
+      verifier: {
+        service: 'codex-runner',
+        unitRef: 'audit-unit',
+        model: '{{verifier_model}}',
+        effort: '{{verifier_effort}}',
+        personality: 'strict-reviewer',
+        executionProfile: {
+          service: 'codex-runner',
+          unitRef: 'audit-unit',
+          options: { branch: '{{incident_number}}' },
+        },
+      },
+    };
+
+    const validated = validateBlueprintDocument(d, config);
+    const sub = substituteBlueprint(validated, {
+      incident_number: 'INC-42',
+      commander: 'alice',
+      impl_unit: 'worker-b',
+      shepherd_conn: 'hermes-shepherd',
+      verifier_model: 'gpt-5-pro',
+      verifier_effort: 'max',
+      intended_assignee: 'bob',
+    });
+
+    // Binding slots (*-ref) remain placeholders after text substitution and are bound by BlueprintPlanService
+    expect(sub.tasks[0].roles.intendedAssignee).toBe('{{intended_assignee}}');
+    expect(sub.tasks[0].roleProfiles.shepherd.service).toBe('{{shepherd_conn}}');
+    expect(sub.tasks[0].defaults.executionProfile.unitRef).toBe('worker-b');
+    expect(sub.tasks[0].roleProfiles.shepherd.unitRef).toBe('reviewer-unit');
+    expect(sub.tasks[0].roleProfiles.verifier.model).toBe('gpt-5-pro');
+    expect(sub.tasks[0].roleProfiles.verifier.effort).toBe('max');
+    expect(sub.tasks[0].roleProfiles.verifier.executionProfile.options.branch).toBe('{{incident_number}}');
+  });
+
+  test('refuses invalid literal unitRef values on defaults.executionProfile and roleProfiles', () => {
+    const d1 = fixture();
+    d1.tasks[0].defaults = { executionProfile: { service: 'runner', unitRef: 'bad unit!', options: {} } };
+    expect(() => validateBlueprintDocument(d1, config)).toThrow(expect.objectContaining({
+      status: 422,
+      code: 'BLUEPRINT_DOCUMENT_REFUSED',
+      field: 'tasks.0.defaults.executionProfile.unitRef',
+    }));
+
+    const d2 = fixture();
+    d2.tasks[0].roleProfiles = { shepherd: { service: 'runner', unitRef: 'invalid space' } };
+    expect(() => validateBlueprintDocument(d2, config)).toThrow(expect.objectContaining({
+      status: 422,
+      code: 'BLUEPRINT_DOCUMENT_REFUSED',
+      field: 'tasks.0.roleProfiles.shepherd.unitRef',
     }));
   });
 });

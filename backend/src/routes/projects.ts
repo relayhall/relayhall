@@ -39,9 +39,11 @@ import { AuthRequest } from '../middleware/auth';
 import { auditActorFromRequest } from '../utils/auditActor';
 import { markSkillRefusalRecorded, wasSkillRefusalRecorded, SkillRefusalAuditError } from '../utils/skillRefusalAudit';
 import { reportManager } from '../services/ReportManager';
+import { filterVisibleReports, reportListVisibility } from '../services/ReportVisibility';
 import { lifecyclePolicyDenialEnvelope } from '../services/LifecyclePolicyService';
 import { pathUuidParam } from '../middleware/validate';
 import { setDefaultVerifier, listDefaultVerifierCandidates } from './defaultVerifierRoute';
+import { setDefaultShepherd, listDefaultShepherdCandidates, getDefaultRoleProfiles, setDefaultRoleProfile } from './defaultRoleDefaultsRoute';
 import { filterReadablePhases } from './phases';
 
 const router = Router();
@@ -156,6 +158,18 @@ function validateProjectFields(body: Record<string, unknown>, requireName: boole
       || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.inboxPhaseId))) {
     return { code: 'INVALID_PROJECT_VALUE', message: 'inboxPhaseId must be a Phase UUID, or null to clear the inbox phase' };
   }
+  if (body.defaultMaxRunRetries !== undefined) {
+    if (typeof body.defaultMaxRunRetries !== 'number' || !Number.isInteger(body.defaultMaxRunRetries)
+      || body.defaultMaxRunRetries < 0 || body.defaultMaxRunRetries > 20) {
+      return { code: 'INVALID_PROJECT_VALUE', message: 'defaultMaxRunRetries must be an integer between 0 and 20' };
+    }
+  }
+  if (body.stallTimeoutMinutes !== undefined) {
+    if (typeof body.stallTimeoutMinutes !== 'number' || !Number.isInteger(body.stallTimeoutMinutes)
+      || body.stallTimeoutMinutes < 5 || body.stallTimeoutMinutes > 1440) {
+      return { code: 'INVALID_PROJECT_VALUE', message: 'stallTimeoutMinutes must be an integer between 5 and 1440' };
+    }
+  }
   return null;
 }
 
@@ -199,7 +213,7 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
 
     if (includeStats) {
       // Fetch stats for all projects
-      const statsMap = await projectStatsService.getAllStats(authorizedTaskNarrowing(req as AuthRequest));
+      const statsMap = await projectStatsService.getAllStats(authorizedTaskNarrowing(req as AuthRequest), projects);
       const projectsWithStats = projects.map(project => ({
         ...project,
         stats: statsMap.get(project.id) || null
@@ -426,7 +440,7 @@ router.post('/:id/brief', async (req: Request, res: Response): Promise<void> => 
     await projectAuthorization.requireTaskInProject(id, taskId);
 
     // Typed, caller-visible projection only (active + available resources).
-    const context = await projectResourceService.context(id);
+    const context = await projectResourceService.context(id, req as AuthRequest);
 
     const apiBase = `http://localhost:8082/api`;
 
@@ -532,18 +546,22 @@ router.post('/:id/brief', async (req: Request, res: Response): Promise<void> => 
     // Brief. Free-form Report content is deliberately not compiled here.
     let structuredHandovers;
     try {
-      structuredHandovers = await reportManager.getStructuredHandoversForTask(taskId, id);
-      const visibleReports = await filterAuthorizedResources(
-        req as AuthRequest,
-        'read',
-        structuredHandovers.reports,
-        (report) => ({ type: 'report', id: report.id }),
+      structuredHandovers = await reportManager.getStructuredHandoversForTask(
+        taskId, id, reportListVisibility(req as AuthRequest),
       );
+      const visibleReports = (await filterVisibleReports(
+        req as AuthRequest,
+        structuredHandovers.reports,
+      )).map(({ id: reportId, title, status, handover }) => ({
+        id: reportId,
+        title,
+        status,
+        handover,
+      }));
       structuredHandovers = {
         reports: visibleReports,
-        // The repository count is computed before caller-specific Report
-        // authorization. Returning it could reveal hidden rows, so this
-        // post-query projection deliberately exposes no omitted count.
+        // The repository now admits before it counts (card bb88d00b), but this
+        // projection still exposes no omitted count: unchanged output.
         omitted: 0,
       };
     } catch {
@@ -603,7 +621,7 @@ router.get('/:id/context', async (req: Request, res: Response): Promise<void> =>
   try {
     if (!checkQueryKeys(req, res, [])) return;
     const { id } = req.params;
-    const context = await projectResourceService.context(id);
+    const context = await projectResourceService.context(id, req as AuthRequest);
     res.json({ success: true, context });
   } catch (err) {
     if (sendContractError(res, err)) return;
@@ -642,7 +660,9 @@ router.get('/:id/phases', async (req: Request, res: Response): Promise<void> => 
     let canReorder = false;
     let canReorderErrorId: string | null = null;
     try {
-      canReorder = await callerMayReorderPhases(req as AuthRequest, id, listedPhases);
+      // Card 1528ae7b: decided over the Phases this caller may READ, after the
+      // hidden ones are removed, so a hidden Phase moves no bit of the answer.
+      canReorder = await callerMayReorderPhases(req as AuthRequest, id, phases);
     } catch (hintErr) {
       canReorderErrorId = logCaughtFailure('[Projects API] The Phase reorder hint could not be decided; it falls back to false', hintErr);
     }
@@ -663,8 +683,10 @@ router.get('/:id/phases', async (req: Request, res: Response): Promise<void> => 
  * Whether this caller may reorder the Project's Phases (card c3853d59): the
  * route ceiling (phases:write), an active Project, and write on EVERY
  * non-archived Phase through the shared repository predicate. `listed` is the
- * service's unfiltered list, so a Phase the caller cannot read makes the
- * answer false rather than being skipped.
+ * list AFTER `filterReadablePhases` (card 1528ae7b): a Phase the caller cannot
+ * read is ABSENT from the hint, as it is from the list. The act itself still
+ * asks write on EVERY Phase and refuses with PHASE_REORDER_FORBIDDEN, which
+ * neither names nor counts a Phase.
  */
 async function callerMayReorderPhases(req: AuthRequest, projectId: string, listed: Array<{ id: string; status: string }>): Promise<boolean> {
   if (!scopesSatisfy(req.scopes, 'phases:write')) return false;
@@ -923,7 +945,7 @@ router.get('/:id/resources', async (req: Request, res: Response): Promise<void> 
       kind: req.query.kind as ResourceKind | undefined,
       limit,
       cursor: req.query.cursor as string | undefined,
-    });
+    }, req as AuthRequest);
     res.json({ success: true, resources: result.resources, nextCursor: result.nextCursor });
   } catch (err) {
     if (sendContractError(res, err)) return;
@@ -950,7 +972,7 @@ router.post('/:id/resources', idempotent('project.resource.create'), async (req:
     }
     // Semantic validation (422) happens in the service AFTER the concealed
     // Project binding, so body validity cannot disclose Project existence.
-    const resource = await projectResourceService.create(id, body);
+    const resource = await projectResourceService.create(id, body, req);
     res.status(201).json({ success: true, resource });
   } catch (err) {
     if (sendContractError(res, err)) return;
@@ -966,7 +988,7 @@ router.post('/:id/resources', idempotent('project.resource.create'), async (req:
 router.get('/:id/resources/:resourceId', async (req: Request, res: Response): Promise<void> => {
   try {
     if (!checkQueryKeys(req, res, [])) return;
-    const resource = await projectResourceService.get(req.params.id, req.params.resourceId);
+    const resource = await projectResourceService.get(req.params.id, req.params.resourceId, req as AuthRequest);
     res.json({ success: true, resource });
   } catch (err) {
     if (sendContractError(res, err)) return;
@@ -990,7 +1012,7 @@ router.patch('/:id/resources/:resourceId', async (req: Request, res: Response): 
       return;
     }
     const resource = await projectResourceService.patch(
-      req.params.id, req.params.resourceId, ifMatchRevision(req), body,
+      req.params.id, req.params.resourceId, ifMatchRevision(req), body, req as AuthRequest,
     );
     res.json({ success: true, resource });
   } catch (err) {
@@ -1011,7 +1033,7 @@ router.post('/:id/resources/:resourceId/archive', async (req: Request, res: Resp
       return;
     }
     const resource = await projectResourceService.archive(
-      req.params.id, req.params.resourceId, ifMatchRevision(req),
+      req.params.id, req.params.resourceId, ifMatchRevision(req), req as AuthRequest,
     );
     res.json({ success: true, resource });
   } catch (err) {
@@ -1032,7 +1054,7 @@ router.post('/:id/resources/:resourceId/restore', async (req: Request, res: Resp
       return;
     }
     const resource = await projectResourceService.restore(
-      req.params.id, req.params.resourceId, ifMatchRevision(req),
+      req.params.id, req.params.resourceId, ifMatchRevision(req), req as AuthRequest,
     );
     res.json({ success: true, resource });
   } catch (err) {
@@ -1067,6 +1089,7 @@ router.post('/:id/resources/:resourceId/replace', async (req: AuthRequest, res: 
       idempotencyKey,
       callerIdentity(req),
       body,
+      req,
     );
     res.status(201).json({
       success: true,
@@ -1608,6 +1631,26 @@ router.get('/:id/default-verifier/candidates', async (req: Request, res: Respons
   await listDefaultVerifierCandidates(req, res);
 });
 
+router.put('/:id/default-shepherd', async (req: Request, res: Response): Promise<void> => {
+  if (!checkQueryKeys(req, res, [])) return;
+  await setDefaultShepherd(req, res, 'project');
+});
+
+router.get('/:id/default-shepherd/candidates', async (req: Request, res: Response): Promise<void> => {
+  if (!checkQueryKeys(req, res, [])) return;
+  await listDefaultShepherdCandidates(req, res);
+});
+
+router.get('/:id/default-role-profiles', async (req: Request, res: Response): Promise<void> => {
+  if (!checkQueryKeys(req, res, [])) return;
+  await getDefaultRoleProfiles(req, res, 'project');
+});
+
+router.put('/:id/default-role-profiles/:role', async (req: Request, res: Response): Promise<void> => {
+  if (!checkQueryKeys(req, res, [])) return;
+  await setDefaultRoleProfile(req, res, 'project');
+});
+
 /**
  * PATCH /api/projects/:id
  * Update project details. While a Project is archived every details
@@ -1624,13 +1667,13 @@ router.patch('/:id', async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
     const body = req.body ?? {};
-    const { name, description, goal, status, is_hidden, inboxPhaseId, sourceDir, nfsDir } = body;
+    const { name, description, goal, status, is_hidden, inboxPhaseId, defaultMaxRunRetries, stallTimeoutMinutes, sourceDir, nfsDir } = body;
 
     if (sourceDir !== undefined || nfsDir !== undefined) {
       legacyGone(res, 'POST /projects/{id}/resources with kind=workspace');
       return;
     }
-    const allowed = ['name', 'description', 'goal', 'status', 'is_hidden', 'inboxPhaseId'];
+    const allowed = ['name', 'description', 'goal', 'status', 'is_hidden', 'inboxPhaseId', 'defaultMaxRunRetries', 'stallTimeoutMinutes'];
     for (const key of Object.keys(body)) {
       if (!allowed.includes(key)) {
         sendApiError(res, 400, 'UNKNOWN_FIELD', `Unknown field '${key}' in request body`);
@@ -1662,6 +1705,8 @@ router.patch('/:id', async (req: Request, res: Response): Promise<void> => {
       is_hidden,
       // Card b13e5ac9: undefined leaves the inbox phase alone, null clears it.
       inboxPhaseId,
+      defaultMaxRunRetries,
+      stallTimeoutMinutes,
     }, ifMatchRevision(req));
 
     res.json({ success: true, project });

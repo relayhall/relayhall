@@ -14,7 +14,9 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import json
 import os
+import secrets
 import sys
 import tempfile
 from importlib.machinery import SourceFileLoader
@@ -345,6 +347,110 @@ def license_attribution_problems() -> list[str]:
     return found
 
 
+def deployment_id_prefix_problems() -> list[str]:
+    """A deployment-issued identifier is caught by its prefix (P-3843).
+
+    A real Service id reached three test fixtures because it was copied from a
+    live answer. No generic rule can tell one UUID from another, so such an id
+    belongs in the PRIVATE deployment set as an id-prefix pattern, and this
+    proves that shape against the production scan: the full id, its bare
+    prefix and an upper-case spelling fail with the line named, a different
+    UUID passes, and a longer hex run that merely contains the prefix is not
+    taken for it. The prefix is drawn at random on every run, so no real
+    identifier is written here.
+    """
+    found: list[str] = []
+    prefix = secrets.token_hex(4)
+    pattern_set = json.dumps([[rf"(?<![0-9a-f]){prefix}(?![0-9a-f])", "deployment service id"]])
+    full_id = f"{prefix}-0000-4000-8000-000000000000"
+    other_id = f"{secrets.token_hex(4)}-0000-4000-8000-000000000000"
+    while other_id.startswith(prefix):
+        other_id = f"{secrets.token_hex(4)}-0000-4000-8000-000000000000"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fixture = root / "src" / "__tests__" / "source.test.ts"
+        fixture.parent.mkdir(parents=True, exist_ok=True)
+
+        # (a) Positive control: a neutral id passes, as does a longer hex run
+        # that only contains the prefix (a hash, say).
+        fixture.write_text(f"const ID = '{other_id}';\nconst HASH = 'a{prefix}b';\n")
+        code, out = run_gate_with_patterns(root, pattern_set)
+        if code != 0:
+            found.append(f"a neutral fixture id was rejected: {out.strip()}")
+            return found
+
+        # (b) The proof: the full id, the bare prefix and an upper-case
+        # spelling each fail on line 2, and line 1 (the neutral id) is not
+        # reported.
+        for spelling in (full_id, prefix, full_id.upper()):
+            fixture.write_text(f"const OTHER = '{other_id}';\nconst ID = '{spelling}';\n")
+            code, out = run_gate_with_patterns(root, pattern_set)
+            if code != 1:
+                found.append(f"a deployment id spelled {spelling!r} was ACCEPTED (exit {code})")
+            elif "src/__tests__/source.test.ts:2: deployment service id" not in out:
+                found.append(f"the failure did not name the line and label: {out.strip()}")
+            elif "src/__tests__/source.test.ts:1:" in out:
+                found.append(f"the neutral id was reported as an offender: {out.strip()}")
+    return found
+
+
+def require_deployment_patterns_problems() -> list[str]:
+    """Prove --require-deployment-patterns fails closed (exit 2) when no
+    deployment pattern set is configured, passes cleanly when configured,
+    and keeps default mode generic-only when the flag is omitted."""
+    found: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "README.md").write_text("neutral public documentation\n")
+        saved = {
+            key: os.environ.pop(key, None)
+            for key in ("RELAYHALL_RESIDUE_PATTERNS", "RELAYHALL_RESIDUE_PATTERNS_FILE")
+        }
+        argv = sys.argv
+        try:
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            sys.argv = ["check-public-residue.py", "--root", str(root)]
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                default_rc = gate.main()
+            if default_rc != 0:
+                found.append(f"default mode without flag exited {default_rc}, expected 0")
+
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            sys.argv = ["check-public-residue.py", "--root", str(root), "--require-deployment-patterns"]
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                required_rc = gate.main()
+            if required_rc != 2:
+                found.append(f"--require-deployment-patterns without patterns exited {required_rc}, expected 2")
+
+            os.environ["RELAYHALL_RESIDUE_PATTERNS"] = '[["private-deploy-only", "private deploy"]]'
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            sys.argv = ["check-public-residue.py", "--root", str(root), "--require-deployment-patterns"]
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                configured_rc = gate.main()
+            if configured_rc != 0:
+                found.append(f"--require-deployment-patterns with valid patterns exited {configured_rc}, expected 0")
+
+            (root / "leak.txt").write_text("private-deploy-only\n")
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            sys.argv = ["check-public-residue.py", "--root", str(root), "--require-deployment-patterns"]
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                caught_rc = gate.main()
+            if caught_rc != 1:
+                found.append(f"--require-deployment-patterns failed to catch residue (exit {caught_rc})")
+        finally:
+            sys.argv = argv
+            for key, prior in saved.items():
+                if prior is not None:
+                    os.environ[key] = prior
+                else:
+                    os.environ.pop(key, None)
+    return found
+
+
 def main() -> int:
     problems: list[str] = []
 
@@ -381,6 +487,8 @@ def main() -> int:
 
     problems.extend(value_scoping_problems())
     problems.extend(license_attribution_problems())
+    problems.extend(deployment_id_prefix_problems())
+    problems.extend(require_deployment_patterns_problems())
 
     if problems:
         print("Public residue gate self-test FAILED:", file=sys.stderr)
@@ -391,7 +499,7 @@ def main() -> int:
         f"Public residue gate self-test passed ({len(MUST_REJECT)} malformed sets exit 2, "
         f"{len(MUST_ACCEPT)} valid sets load, absent set stays generic-only, "
         f"{len(gate.RFC1918_FIXTURE_VALUES)} fixture-value exemptions proved value-scoped, "
-        f"the LICENSE copyright allowance proved path-, label- and line-scoped, the NUL-byte leg proved on a clean file, a poisoned one and a genuine binary, "
+        f"the LICENSE copyright allowance proved path-, label- and line-scoped, a random deployment id prefix caught in its full, bare and upper-case spellings, the NUL-byte leg proved on a clean file, a poisoned one and a genuine binary, "
         f"and the undecodable leg proved fail-closed on an extensionless 0xff file)."
     )
     return 0

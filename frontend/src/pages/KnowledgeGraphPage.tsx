@@ -2,13 +2,17 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, Compass, ExternalLink, Eye, GitBranch, Loader2, Maximize2, Minimize2, RotateCcw, Search, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { Button } from '../components/Button';
+import { HelpTip } from '../components/ui/HelpTip';
 import { IconButton } from '../components/ui/IconButton';
 import { SegmentedControl, type SegmentedOption } from '../components/ui/SegmentedControl';
 import { authenticatedFetch } from '../utils/auth';
 import type { KnowledgeSource } from '../components/knowledge/knowledgeModel';
+import { KnowledgeGraphFiltersPopover } from '../components/knowledge/KnowledgeGraphFiltersPopover';
+import { KnowledgeNodeViewerRelations } from '../components/knowledge/KnowledgeNodeViewer';
 import { KnowledgeReader, type KnowledgeReaderItem } from '../components/knowledge/KnowledgeReader';
 import { knowledgeReadPath, originFromState, originState } from '../components/knowledge/knowledgeRead';
 import { referencePath, referenceProvenanceText } from '../components/knowledge/knowledgeNotes';
+import { cleanKnowledgeTitle } from '../components/knowledge/knowledgeSentinels';
 import {
   GRAPH_EMPTY_NEIGHBOURS_TEXT,
   GRAPH_EXTEND_FAILED_TEXT,
@@ -26,10 +30,13 @@ import {
   applyNeighbourhoodToGraph,
   buildLayoutInput,
   buildPairwiseEdgeBatches,
+  classifyEdgeDirectionForSelection,
   collapseGraphBranch,
   collapsibleLeafIds,
+  createDefaultMapLayerFilters,
   dedupeHandlesForEdges,
   describeNodeRelations,
+  edgeMatchesLayerFilter,
   formatGraphReferenceSummary,
   graphNodeVisualLabel,
   isMixedDescriptorRefusal,
@@ -42,17 +49,58 @@ import {
   sourceSupportsGraphTab,
   truncateGraphLabel,
   clientPointToSvgViewBox,
-  unescapeGraphDisplayTitle,
   zoomCameraAtCursor,
   type GraphNode,
   type GraphNodeVisualKind,
   type GraphState,
+  type MapLayerFilters,
 } from '../components/knowledge/knowledgeGraph';
 import {
   KnowledgeGraphWorkerClient,
   type MinimalGraphWorker,
 } from '../components/knowledge/knowledgeGraphWorkerClient';
+import {
+  createLocalGraphDragSimulation,
+  LOCAL_DRAG_MAX_FRAMES,
+  LOCAL_DRAG_ALPHA_MIN,
+  type LocalGraphDragSimulation,
+} from '../components/knowledge/knowledgeGraphLayout';
 import './KnowledgeGraphPage.css';
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where a title goes for one node (card 5d588330): centred under the node, or
+ * above it near the bottom edge, shifted sideways only as far as needed to
+ * stay inside the canvas. It depends on that node and the camera alone.
+ */
+export function placeLocalGraphTitle(input: {
+  x: number;
+  y: number;
+  r: number;
+  width: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  fontPx: number;
+}): { x: number; y: number; anchor: 'middle' } {
+  const gap = 6;
+  const half = input.fontPx * 0.7;
+  const below = input.y + input.r + gap + half;
+  const y = below + half > input.viewportHeight - 2 ? input.y - input.r - gap - half : below;
+  const pad = 4;
+  const halfW = input.width / 2;
+  const minX = pad + halfW;
+  const maxX = input.viewportWidth - pad - halfW;
+  const x = minX > maxX ? input.viewportWidth / 2 : Math.min(maxX, Math.max(minX, input.x));
+  return { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10, anchor: 'middle' };
+}
 
 const API = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -68,6 +116,8 @@ const VIEWPORT_HEIGHT = 520;
 const ZOOM_MIN = 0.25;
 const ZOOM_MAX = 3.5;
 const ZOOM_STEP = 1.22;
+/** Canvas label size in CSS pixels (the --text-xs token). */
+const LABEL_FONT_PX = 12;
 const PAN_KEY_STEP = 36;
 
 type PageLoadState =
@@ -158,12 +208,28 @@ export function KnowledgeGraphPage({
   const [pairwiseCooldownUntil, setPairwiseCooldownUntil] = useState<number>(0);
   const [cooldownNow, setCooldownNow] = useState<number>(() => Date.now());
 
-  // Filter query + Quick peek reader state (KV-G7b).
+  // Filter query + layer toggles + Quick peek reader state (KV-G7b / F14 Line 6).
   const [searchQuery, setSearchQuery] = useState('');
+  const [layerFilters, setLayerFilters] = useState<MapLayerFilters>(() => createDefaultMapLayerFilters());
   const [quickPeekItem, setQuickPeekItem] = useState<KnowledgeReaderItem | null>(null);
 
   // SVG Pan, Zoom & node-drag camera (reusing Tasks Map's pan/zoom plane model).
   const [camera, setCamera] = useState<{ x: number; y: number; scale: number }>({ x: 0, y: 0, scale: 1 });
+  // Card 5d588330 (E1240): the viewBox follows the canvas element's size, so one
+  // viewBox unit is one CSS pixel and labels keep their real on-screen size.
+  const [viewport, setViewport] = useState<{ width: number; height: number }>({
+    width: VIEWPORT_WIDTH,
+    height: VIEWPORT_HEIGHT,
+  });
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
+  /**
+   * Fit the graph to the canvas after each settled layout of a seed, until the
+   * person moves the camera, selects or drags inside the canvas.
+   */
+  const fitOnLayoutRef = useRef(false);
   const [isDragging, setIsDragging] = useState(false);
   const stageRef = useRef<HTMLElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -178,6 +244,8 @@ export function KnowledgeGraphPage({
     moved: boolean;
   } | null>(null);
   const suppressClickIdRef = useRef<string | null>(null);
+  /** The live drag simulation (E1235: dragging a note repels the others). */
+  const dragSimRef = useRef<{ sim: LocalGraphDragSimulation; frames: number; raf: number | null } | null>(null);
 
   const workerClientRef = useRef<KnowledgeGraphWorkerClient | null>(null);
   const activeOpAbortRef = useRef<AbortController | null>(null);
@@ -250,13 +318,19 @@ export function KnowledgeGraphPage({
     };
   }, [createWorker, workerSupportedInitially]);
 
+  const fitGraphToViewRef = useRef<(target?: GraphState | null, maxScale?: number) => void>(() => undefined);
   const requestLayout = useCallback((targetState: GraphState) => {
     const client = workerClientRef.current;
     if (!client) return;
     const job = client.submit(buildLayoutInput(targetState));
     job.result
       .then((result) => {
+        const laidOut = graphRef.current ? applyLayoutPositions(graphRef.current, result.positions) : null;
         setGraph((current) => (current ? applyLayoutPositions(current, result.positions) : current));
+        if (fitOnLayoutRef.current && laidOut) {
+          // The automatic fit only ever zooms out: a small graph keeps 100 %.
+          fitGraphToViewRef.current(laidOut, 1);
+        }
       })
       .catch((err: unknown) => {
         if (err instanceof Error && err.name === 'AbortError') return;
@@ -369,6 +443,7 @@ export function KnowledgeGraphPage({
       setGraph(nextState);
       setSelectedNodeId(nextState.seedId);
       setPageState({ status: 'ready' });
+      fitOnLayoutRef.current = true;
       requestLayout(nextState);
     })().catch(() => undefined);
 
@@ -536,7 +611,7 @@ export function KnowledgeGraphPage({
         return;
       }
       if (embedded?.onRecentre) {
-        embedded.onRecentre(node.handle, node.title);
+        embedded.onRecentre(node.handle, cleanKnowledgeTitle(node.title));
         return;
       }
       navigate(knowledgeGraphPath(targetSource, node.handle), { state: originState(origin) });
@@ -630,8 +705,9 @@ export function KnowledgeGraphPage({
     }));
   }, []);
 
-  const fitGraphToView = useCallback(() => {
-    const current = graphRef.current;
+  const fitGraphToView = useCallback((target?: GraphState | null, maxScale = 1.25) => {
+    const current = target ?? graphRef.current;
+    const { width: viewWidth, height: viewHeight } = viewportRef.current;
     if (!current || current.nodes.size === 0) {
       setCamera({ x: 0, y: 0, scale: 1 });
       return;
@@ -649,8 +725,8 @@ export function KnowledgeGraphPage({
     const spanX = Math.max(160, maxX - minX);
     const spanY = Math.max(160, maxY - minY);
     const fitScale = Math.min(
-      1.25,
-      Math.max(ZOOM_MIN, Math.min((VIEWPORT_WIDTH - 80) / spanX, (VIEWPORT_HEIGHT - 80) / spanY)),
+      maxScale,
+      Math.max(ZOOM_MIN, Math.min((viewWidth - 80) / spanX, (viewHeight - 80) / spanY)),
     );
     const midX = (minX + maxX) / 2;
     const midY = (minY + maxY) / 2;
@@ -661,9 +737,47 @@ export function KnowledgeGraphPage({
     });
   }, []);
 
+  fitGraphToViewRef.current = fitGraphToView;
+
   const resetGraphView = useCallback(() => {
     setCamera({ x: 0, y: 0, scale: 1 });
   }, []);
+
+  const applySimPositions = useCallback((positions: ReadonlyArray<{ id: string; x: number; y: number }>) => {
+    setGraph((prev) => {
+      if (!prev) return prev;
+      const nextNodes = new Map(prev.nodes);
+      for (const pos of positions) {
+        const node = nextNodes.get(pos.id);
+        if (node) nextNodes.set(pos.id, { ...node, x: pos.x, y: pos.y, pinned: true });
+      }
+      return { ...prev, nodes: nextNodes };
+    });
+  }, []);
+
+  const stopDragSim = useCallback(() => {
+    const live = dragSimRef.current;
+    if (!live) return;
+    if (live.raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(live.raf);
+    live.sim.stop();
+    dragSimRef.current = null;
+  }, []);
+
+  const runDragFrame = useCallback(() => {
+    const live = dragSimRef.current;
+    if (!live) return;
+    live.raf = null;
+    applySimPositions(live.sim.tick(1));
+    live.frames += 1;
+    const dragging = nodeDragRef.current !== null;
+    if ((!dragging && live.sim.alpha() < LOCAL_DRAG_ALPHA_MIN) || live.frames >= LOCAL_DRAG_MAX_FRAMES) {
+      stopDragSim();
+      return;
+    }
+    live.raf = requestAnimationFrame(runDragFrame);
+  }, [applySimPositions, stopDragSim]);
+
+  useEffect(() => () => stopDragSim(), [stopDragSim]);
 
   const handleNodePointerDown = useCallback(
     (event: React.PointerEvent<SVGGElement>, node: GraphNode) => {
@@ -736,6 +850,26 @@ export function KnowledgeGraphPage({
           const worldDy = dy / Math.max(ZOOM_MIN, camera.scale);
           const nextX = Math.round((nodeDrag.origX + worldDx) * 100) / 100;
           const nextY = Math.round((nodeDrag.origY + worldDy) * 100) / 100;
+          // E1235: the other notes are pushed away while one is dragged.
+          if (!dragSimRef.current && graphRef.current) {
+            const current = graphRef.current;
+            dragSimRef.current = {
+              sim: createLocalGraphDragSimulation({
+                nodes: [...current.nodes.values()].map((n) => ({ id: n.id, x: n.x, y: n.y })),
+                edges: [...current.edges.values()].map((e) => ({ source: e.fromId, target: e.toId })),
+                draggedId: nodeDrag.id,
+              }),
+              frames: 0,
+              raf: null,
+            };
+          }
+          const live = dragSimRef.current;
+          if (live) {
+            live.sim.moveDragged(nextX, nextY);
+            if (!prefersReducedMotion() && live.raf === null && typeof requestAnimationFrame === 'function') {
+              live.raf = requestAnimationFrame(runDragFrame);
+            }
+          }
           setGraph((prev) => {
             if (!prev) return prev;
             const currentNode = prev.nodes.get(nodeDrag.id);
@@ -754,7 +888,7 @@ export function KnowledgeGraphPage({
       const dy = event.clientY - drag.clientY;
       setCamera((cam) => ({ ...cam, x: drag.camX + dx, y: drag.camY + dy }));
     },
-    [camera.scale],
+    [camera.scale, runDragFrame],
   );
 
   const handlePointerEnd = useCallback((event: React.PointerEvent<SVGSVGElement>) => {
@@ -765,13 +899,24 @@ export function KnowledgeGraphPage({
         suppressClickIdRef.current = null;
       }
       nodeDragRef.current = null;
+      const live = dragSimRef.current;
+      if (live) {
+        live.sim.release();
+        if (prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
+          // Reduced motion: no animation, one static settle on release.
+          applySimPositions(live.sim.settle());
+          stopDragSim();
+        } else if (live.raf === null) {
+          live.raf = requestAnimationFrame(runDragFrame);
+        }
+      }
       return;
     }
     const drag = dragStartRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     dragStartRef.current = null;
     setIsDragging(false);
-  }, []);
+  }, [applySimPositions, runDragFrame, stopDragSim]);
 
   useEffect(() => {
     if (pageState.status !== 'ready' || viewMode !== 'canvas' || workerFailed) return undefined;
@@ -786,8 +931,8 @@ export function KnowledgeGraphPage({
         event.clientX,
         event.clientY,
         rect,
-        VIEWPORT_WIDTH,
-        VIEWPORT_HEIGHT,
+        viewportRef.current.width,
+        viewportRef.current.height,
       );
       setCamera((cam) =>
         zoomCameraAtCursor(
@@ -795,8 +940,8 @@ export function KnowledgeGraphPage({
           factor,
           cursorX,
           cursorY,
-          VIEWPORT_WIDTH,
-          VIEWPORT_HEIGHT,
+          viewportRef.current.width,
+          viewportRef.current.height,
           ZOOM_MIN,
           ZOOM_MAX,
         ),
@@ -818,7 +963,7 @@ export function KnowledgeGraphPage({
         zoomBy(1 / ZOOM_STEP);
       } else if (event.key === '0') {
         event.preventDefault();
-        fitGraphToView();
+        fitGraphToView(null);
       } else if (event.altKey && event.key === 'ArrowLeft') {
         event.preventDefault();
         setCamera((cam) => ({ ...cam, x: cam.x + PAN_KEY_STEP }));
@@ -837,8 +982,34 @@ export function KnowledgeGraphPage({
   );
 
   const sourceLabel = source?.name ?? (sourceId || 'Knowledge');
-  const shownNodes = useMemo(() => (graph ? [...graph.nodes.values()] : []), [graph]);
-  const shownEdges = useMemo(() => (graph ? [...graph.edges.values()] : []), [graph]);
+  const allEdgeDirectionSet = useMemo(() => {
+    const set = new Set<string>();
+    if (!graph) return set;
+    for (const edge of graph.edges.values()) {
+      set.add(`${edge.fromId}->${edge.toId}`);
+    }
+    return set;
+  }, [graph]);
+  const shownNodes = useMemo(() => {
+    if (!graph) return [];
+    return [...graph.nodes.values()].filter(
+      (n) => n.id === graph.seedId || n.id === selectedNodeId || layerFilters.kinds[n.visualKind],
+    );
+  }, [graph, layerFilters.kinds, selectedNodeId]);
+  const shownNodeIdSet = useMemo(() => new Set(shownNodes.map((n) => n.id)), [shownNodes]);
+  const edgeFocusNodeId = selectedNodeId ?? graph?.seedId ?? null;
+  const shownEdges = useMemo(() => {
+    if (!graph) return [];
+    return [...graph.edges.values()].filter((edge) => {
+      if (!shownNodeIdSet.has(edge.fromId) || !shownNodeIdSet.has(edge.toId)) return false;
+      const role = classifyEdgeDirectionForSelection(
+        edge,
+        edgeFocusNodeId,
+        allEdgeDirectionSet.has(`${edge.toId}->${edge.fromId}`),
+      );
+      return edgeMatchesLayerFilter(role, layerFilters.edges);
+    });
+  }, [allEdgeDirectionSet, edgeFocusNodeId, graph, layerFilters.edges, shownNodeIdSet]);
   const normalizedSearch = searchQuery.trim().toLowerCase();
   const matchingNodeIds = useMemo(() => {
     if (!normalizedSearch) return null;
@@ -873,6 +1044,79 @@ export function KnowledgeGraphPage({
     () => (graph && selectedNode ? collapsibleLeafIds(graph, selectedNode.id) : []),
     [graph, selectedNode],
   );
+
+  // Keep the viewBox equal to the canvas element's CSS size (where ResizeObserver exists).
+  useEffect(() => {
+    const svgEl = svgRef.current;
+    if (!svgEl || typeof ResizeObserver === 'undefined') return undefined;
+    const update = () => {
+      const width = Math.round(svgEl.clientWidth);
+      const height = Math.round(svgEl.clientHeight);
+      if (width < 120 || height < 120) return;
+      setViewport((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(svgEl);
+    return () => observer.disconnect();
+  }, [pageState.status, viewMode, workerFailed]);
+
+  // Text width in CSS pixels, from the canvas's own font where the browser can measure it.
+  const measureLabel = useMemo(() => {
+    let ctx: CanvasRenderingContext2D | null = null;
+    let family = 'sans-serif';
+    try {
+      if (typeof document !== 'undefined' && !/jsdom/i.test(navigator.userAgent)) {
+        ctx = document.createElement('canvas').getContext('2d');
+      }
+    } catch {
+      ctx = null;
+    }
+    return (text: string, emphasised: boolean): number => {
+      if (!ctx) return Array.from(text).length * LABEL_FONT_PX * (emphasised ? 0.66 : 0.6);
+      if (svgRef.current) family = getComputedStyle(svgRef.current).fontFamily || family;
+      ctx.font = `${emphasised ? 700 : 400} ${LABEL_FONT_PX}px ${family}`;
+      return ctx.measureText(text).width * 1.06;
+    };
+  }, []);
+
+  /**
+   * Card 5d588330 (owner rulings E1235 and E1240, Dispatcher decision after
+   * V-109): the Canvas carries no text at rest. A title is drawn only for the
+   * seed note, the selected note and the hovered, keyboard-focused or tapped
+   * note, in full (the 60-character canvas cap of design 3.7), at a constant
+   * 12 px in a layer above the graph. Each title is placed from its own node
+   * and the camera only, so showing one never moves another.
+   */
+  const activeNodeId = hoveredNodeId ?? focusedNodeId;
+  const shownLabels = useMemo(() => {
+    if (!graph) return [];
+    const ids: string[] = [];
+    for (const id of [graph.seedId, selectedNode?.id, activeNodeId]) {
+      if (id && graph.nodes.has(id) && !ids.includes(id)) ids.push(id);
+    }
+    return ids
+      .map((id) => {
+        const node = graph.nodes.get(id)!;
+        const emphasised = id === activeNodeId || id === selectedNode?.id;
+        const text = truncateGraphLabel(node.title);
+        return {
+          id,
+          text,
+          emphasised,
+          ...placeLocalGraphTitle({
+            x: viewport.width / 2 + camera.x + node.x * camera.scale,
+            y: viewport.height / 2 + camera.y + node.y * camera.scale,
+            r: radiusForKind(node.visualKind) * camera.scale,
+            width: measureLabel(text, emphasised),
+            viewportWidth: viewport.width,
+            viewportHeight: viewport.height,
+            fontPx: LABEL_FONT_PX,
+          }),
+        };
+      })
+      .sort((a, b) => Number(a.emphasised) - Number(b.emphasised));
+  }, [activeNodeId, camera, graph, measureLabel, selectedNode?.id, viewport]);
 
   const isAtCap = Boolean(graph && (graph.nodes.size >= GRAPH_MAX_NODES || graph.capReached));
   const hasZeroReadableNeighbours = Boolean(graph && graph.nodes.size === 1 && shownEdges.length === 0);
@@ -953,7 +1197,16 @@ export function KnowledgeGraphPage({
           <header className="knowledge-graph-head">
             <p className="knowledge-graph-eyebrow">Knowledge graph · {sourceLabel}</p>
             <div className="knowledge-graph-title-row">
-              <h1>{seedNode.title}</h1>
+              <span className="knowledge-graph-heading-inline">
+                <h1>{cleanKnowledgeTitle(seedNode.title)}</h1>
+                <HelpTip
+                  label="Help: Knowledge relationship map"
+                  title="Reader-scoped relationship map"
+                  docPath="/docs/knowledge-search#graph"
+                >
+                  Shows notes, links, backlinks, and Task or Report references within your active Compartments.
+                </HelpTip>
+              </span>
               <p className="knowledge-graph-counter" aria-live="polite">
                 {shownNodes.length} {shownNodes.length === 1 ? 'note' : 'notes'} · {shownEdges.length}{' '}
                 {shownEdges.length === 1 ? 'link' : 'links'} shown
@@ -1021,6 +1274,10 @@ export function KnowledgeGraphPage({
                     {matchingNodeIds.size} of {shownNodes.length} matching
                   </span>
                 )}
+                <KnowledgeGraphFiltersPopover
+                  filters={layerFilters}
+                  onChange={setLayerFilters}
+                />
               </div>
               {pairwiseRunning && pairwiseProgress && (
                 <p className="knowledge-graph-progress" role="status">
@@ -1065,6 +1322,15 @@ export function KnowledgeGraphPage({
                 className="knowledge-graph-stage"
                 aria-label="Graph canvas"
                 onKeyDown={handleStageKeyDown}
+                onPointerDownCapture={() => {
+                  fitOnLayoutRef.current = false;
+                }}
+                onWheelCapture={() => {
+                  fitOnLayoutRef.current = false;
+                }}
+                onKeyDownCapture={() => {
+                  fitOnLayoutRef.current = false;
+                }}
               >
                 <div className="knowledge-graph-canvas-controls">
                   <ul className="knowledge-graph-legend" aria-label="Node kinds by category and content kind">
@@ -1102,7 +1368,7 @@ export function KnowledgeGraphPage({
                     <IconButton
                       icon={camera.scale !== 1 ? <Minimize2 size={16} aria-hidden="true" /> : <Maximize2 size={16} aria-hidden="true" />}
                       ariaLabel="Fit graph in view"
-                      onClick={fitGraphToView}
+                      onClick={() => fitGraphToView()}
                     />
                     <IconButton
                       icon={<RotateCcw size={16} aria-hidden="true" />}
@@ -1119,12 +1385,13 @@ export function KnowledgeGraphPage({
                       ? 'knowledge-graph-svg knowledge-graph-svg-dragging'
                       : 'knowledge-graph-svg'
                   }
-                  viewBox={`0 0 ${VIEWPORT_WIDTH} ${VIEWPORT_HEIGHT}`}
-                  aria-label={`Local graph centred on ${unescapeGraphDisplayTitle(seedNode.title)}`}
+                  viewBox={`0 0 ${viewport.width} ${viewport.height}`}
+                  aria-label={`Local graph centred on ${cleanKnowledgeTitle(seedNode.title)}`}
                   onPointerDown={handlePointerDown}
                   onPointerMove={handlePointerMove}
                   onPointerUp={handlePointerEnd}
                   onPointerCancel={handlePointerEnd}
+                  onLostPointerCapture={handlePointerEnd}
                 >
                   <defs>
                     <marker
@@ -1153,7 +1420,7 @@ export function KnowledgeGraphPage({
 
                   <g
                     className="knowledge-graph-plane"
-                    transform={`translate(${VIEWPORT_WIDTH / 2 + camera.x}, ${VIEWPORT_HEIGHT / 2 + camera.y}) scale(${camera.scale})`}
+                    transform={`translate(${viewport.width / 2 + camera.x}, ${viewport.height / 2 + camera.y}) scale(${camera.scale})`}
                   >
                     {shownEdges.map((edge) => {
                       const from = graph.nodes.get(edge.fromId);
@@ -1168,6 +1435,11 @@ export function KnowledgeGraphPage({
                       const y1 = dist > rFrom + rTo ? from.y + (dy / dist) * rFrom : from.y;
                       const x2 = dist > rFrom + rTo ? to.x - (dx / dist) * rTo : to.x;
                       const y2 = dist > rFrom + rTo ? to.y - (dy / dist) * rTo : to.y;
+                      const edgeRole = classifyEdgeDirectionForSelection(
+                        edge,
+                        edgeFocusNodeId,
+                        allEdgeDirectionSet.has(`${edge.toId}->${edge.fromId}`),
+                      );
                       const isActive =
                         selectedNode?.id === edge.fromId || selectedNode?.id === edge.toId;
                       const isEdgeDimmed =
@@ -1180,6 +1452,8 @@ export function KnowledgeGraphPage({
                           className={[
                             'knowledge-graph-edge',
                             isActive ? 'knowledge-graph-edge-active' : '',
+                            edgeRole === 'backlink' ? 'knowledge-graph-edge-backlink' : '',
+                            edgeRole === 'mutual' ? 'knowledge-graph-edge-mutual' : '',
                             isEdgeDimmed ? 'knowledge-graph-edge-dimmed' : '',
                           ]
                             .filter(Boolean)
@@ -1199,7 +1473,7 @@ export function KnowledgeGraphPage({
                       );
                     })}
 
-                    {shownNodes
+                    {(layerFilters.kinds.reference ? shownNodes : [])
                       .filter((node) => node.references.length > 0 && (selectedNode?.id === node.id || node.id === graph.seedId))
                       .flatMap((node) =>
                         node.references.slice(0, 6).map((ref, idx, arr) => {
@@ -1222,8 +1496,11 @@ export function KnowledgeGraphPage({
                                 x2={rx}
                                 y2={ry}
                               />
-                              <g className="knowledge-graph-ref-node" transform={`translate(${rx}, ${ry})`}>
-                                <title>{`${formatGraphReferenceSummary(ref)} (${referenceProvenanceText(ref)})`}</title>
+                              <g
+                                className="knowledge-graph-ref-node"
+                                transform={`translate(${rx}, ${ry})`}
+                                aria-label={`${formatGraphReferenceSummary(ref)} (${referenceProvenanceText(ref)})`}
+                              >
                                 <rect
                                   className="knowledge-graph-ref-pill"
                                   x={-52}
@@ -1246,12 +1523,14 @@ export function KnowledgeGraphPage({
                       const isSeed = node.id === graph.seedId;
                       const isMatch = matchingNodeIds !== null && matchingNodeIds.has(node.id);
                       const isDimmed = matchingNodeIds !== null && !isMatch;
+                      const isActive = activeNodeId === node.id;
                       const r = radiusForKind(node.visualKind);
                       return (
                         <g
                           key={node.id}
                           className={[
                             'knowledge-graph-node',
+                            isActive ? 'knowledge-graph-node-active' : '',
                             isSelected ? 'knowledge-graph-node-selected' : '',
                             isMatch ? 'knowledge-graph-node-match' : '',
                             isDimmed ? 'knowledge-graph-node-dimmed' : '',
@@ -1264,6 +1543,12 @@ export function KnowledgeGraphPage({
                           aria-label={`${node.title} (${graphNodeVisualLabel(node.visualKind)})`}
                           aria-pressed={isSelected}
                           onPointerDown={(e) => handleNodePointerDown(e, node)}
+                          onPointerEnter={(e) => {
+                            if (e.pointerType !== 'touch') setHoveredNodeId(node.id);
+                          }}
+                          onPointerLeave={() => setHoveredNodeId((prev) => (prev === node.id ? null : prev))}
+                          onFocus={() => setFocusedNodeId(node.id)}
+                          onBlur={() => setFocusedNodeId((prev) => (prev === node.id ? null : prev))}
                           onClick={(e) => {
                             e.stopPropagation();
                             if (suppressClickIdRef.current === node.id) {
@@ -1280,7 +1565,6 @@ export function KnowledgeGraphPage({
                             }
                           }}
                         >
-                          <title>{node.title}</title>
                           <circle className="knowledge-graph-focus-halo" r={r + 6} />
                           {isSeed && <circle className="knowledge-graph-seed-ring" r={r + 3} />}
                           {node.visualKind === 'document' ? (
@@ -1295,12 +1579,28 @@ export function KnowledgeGraphPage({
                           ) : (
                             <circle className={shapeClassForKind(node.visualKind)} r={r} />
                           )}
-                          <text className="knowledge-graph-node-label" y={r + 15}>
-                            {truncateGraphLabel(node.title)}
-                          </text>
                         </g>
                       );
                     })}
+                  </g>
+                  <g className="knowledge-graph-label-layer" aria-hidden="true">
+                    {shownLabels.map((label) => (
+                      <text
+                        key={label.id}
+                        className={
+                          label.emphasised
+                            ? 'knowledge-graph-node-label knowledge-graph-node-label-active'
+                            : 'knowledge-graph-node-label'
+                        }
+                        data-node-id={label.id}
+                        x={label.x}
+                        y={label.y}
+                        textAnchor={label.anchor}
+                        dominantBaseline="central"
+                      >
+                        {label.text}
+                      </text>
+                    ))}
                   </g>
                 </svg>
               </section>
@@ -1376,7 +1676,7 @@ export function KnowledgeGraphPage({
                             onClick={() =>
                               setQuickPeekItem({
                                 handle: node.handle,
-                                title: node.title,
+                                title: cleanKnowledgeTitle(node.title),
                                 sourceLabel,
                                 sourceId: sourceId || graph.sourceId,
                               })
@@ -1438,7 +1738,7 @@ export function KnowledgeGraphPage({
 
             {selectedNode && (
               <aside className="knowledge-graph-inspector" aria-label="Selected note details">
-                <h2>{selectedNode.title}</h2>
+                <h2>{cleanKnowledgeTitle(selectedNode.title)}</h2>
                 <p className="knowledge-graph-inspector-meta">
                   {graphNodeVisualLabel(selectedNode.visualKind)} · {selectedNode.category} · {selectedNode.contentKind}
                 </p>
@@ -1450,7 +1750,7 @@ export function KnowledgeGraphPage({
                     onClick={() =>
                       setQuickPeekItem({
                         handle: selectedNode.handle,
-                        title: selectedNode.title,
+                        title: cleanKnowledgeTitle(selectedNode.title),
                         sourceLabel,
                         sourceId: sourceId || graph.sourceId,
                       })
@@ -1508,57 +1808,30 @@ export function KnowledgeGraphPage({
                   )}
                 </div>
 
-                {selectedNode.references.length > 0 && (
-                  <>
-                    <h3>Tasks and reports</h3>
-                    <ul className="knowledge-graph-chips">
-                      {selectedNode.references.map((ref) => {
-                        const path = referencePath(ref);
-                        const label = referenceProvenanceText(ref);
-                        const hasEnriched = Boolean(ref.title || ref.status || ref.subtaskCount !== undefined);
-                        const content = hasEnriched ? (
-                          <>
-                            <span className="knowledge-graph-chip-title">{formatGraphReferenceSummary(ref)}</span>
-                            <span className="knowledge-graph-chip-meta">{label}</span>
-                          </>
-                        ) : (
-                          label
-                        );
-                        return (
-                          <li key={`${ref.kind}:${ref.id}:${ref.revision}`}>
-                            {path ? (
-                              <Link className="knowledge-graph-chip" to={path}>
-                                {content}
-                              </Link>
-                            ) : (
-                              <span className="knowledge-graph-chip">{content}</span>
-                            )}
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </>
-                )}
-
-                {selectedRelations.length > 0 && (
-                  <>
-                    <h3>Shown links</h3>
-                    <ul className="knowledge-graph-relations">
-                      {selectedRelations.map((rel) => (
-                        <li key={rel.peer.id} className="knowledge-graph-relation-item">
-                          <span className="knowledge-graph-relation-dir">{rel.direction}</span>
-                          <button
-                            type="button"
-                            className="knowledge-graph-relation-btn"
-                            onClick={() => setSelectedNodeId(rel.peer.id)}
-                          >
-                            {rel.peer.title}
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </>
-                )}
+                <KnowledgeNodeViewerRelations
+                  sourceId={sourceId || graph.sourceId}
+                  nodeHandle={selectedNode.handle}
+                  supportsLinks={source?.notes?.links === true}
+                  supportsBacklinks={source?.notes?.backlinks === true}
+                  references={selectedNode.references}
+                  shownConnections={selectedRelations.map((rel) => ({
+                    id: rel.peer.id,
+                    handle: rel.peer.handle,
+                    title: rel.peer.title,
+                    direction: rel.direction,
+                  }))}
+                  shownConnectionsTitle="Shown links"
+                  linkState={noteLinkState}
+                  onSelectShownNode={(item) => setSelectedNodeId(item.id)}
+                  onQuickPeekPeer={(peer) =>
+                    setQuickPeekItem({
+                      handle: peer.handle,
+                      title: peer.title,
+                      sourceLabel,
+                      sourceId: sourceId || graph.sourceId,
+                    })
+                  }
+                />
               </aside>
             )}
           </div>

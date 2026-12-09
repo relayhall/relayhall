@@ -13,8 +13,9 @@ import { ruleSummary } from '../access/accessShared';
 import { approvalKind, approvalKindLabel, type ApprovalItem, type CredentialDecision } from '../approvals/approvals';
 import { AccessRequestDetail, AuthorityEditDetail, CredentialRequestDetail } from '../approvals/ApprovalsQueue';
 import { ChangeRequestDetail, displayFingerprint, fingerprintConfirmationOf } from '../approvals/ChangeRequestDetail';
-import { APPROVAL_DECISION_FIELDS, type HandoffRendererKey } from './cliHandoff';
+import { APPROVAL_DECISION_FIELDS, type HandoffRendererKey , actWords } from './cliHandoff';
 import './CliHandoffTarget.css';
+import { ScrollTable } from '../ui/ScrollTable';
 
 const noop = (): void => undefined;
 
@@ -190,9 +191,15 @@ function GrantRevokeTarget({ view }: { view: Record<string, unknown> }) {
   );
 }
 
+export function bulkRevokeHashMismatch(view: Record<string, unknown>, stepUpTarget: string | null): boolean {
+  if (!stepUpTarget) return false;
+  return typeof view.idSetHash !== 'string' || view.idSetHash !== stepUpTarget;
+}
+
 function BulkRevokeTarget({ view, stepUpTarget }: { view: Record<string, unknown>; stepUpTarget: string | null }) {
   const results = (view.results as DryRunResult[]) ?? [];
   const redundant = results.filter((result) => result.verdict === 'redundant').length;
+  const hashMismatch = bulkRevokeHashMismatch(view, stepUpTarget);
   return (
     <>
       <h3 className="cho-heading">The live dry run, run now in this browser session</h3>
@@ -201,9 +208,15 @@ function BulkRevokeTarget({ view, stepUpTarget }: { view: Record<string, unknown
         access and will be revoked. The others are kept. The board checks every grant again when the revoke runs, and rolls
         the whole batch back if anyone&rsquo;s access would change.
       </p>
+      {hashMismatch && (
+        <p role="alert" className="cho-warning">
+          The grant set changed since your terminal started this request ({shown(view.idSetHash)} vs {stepUpTarget}), so this confirmation no longer matches. Deny this request and ask your terminal again.
+        </p>
+      )}
       {view.wouldRollBack === true && (
         <p role="alert" className="cho-warning">The simulated batch changed someone&rsquo;s access, so this revoke would be rolled back as it stands.</p>
       )}
+      <ScrollTable caption="Every grant the program named">
       <table className="cho-table">
         <caption className="cho-caption">Every grant the program named</caption>
         <thead><tr><th scope="col">Grant</th><th scope="col">What it grants</th><th scope="col">Verdict</th></tr></thead>
@@ -217,6 +230,7 @@ function BulkRevokeTarget({ view, stepUpTarget }: { view: Record<string, unknown
           ))}
         </tbody>
       </table>
+      </ScrollTable>
       <dl className="cho-facts">
         <div><dt>Id-set hash</dt><dd><code className="cho-code">{shown(view.idSetHash)}</code></dd></div>
         {stepUpTarget && <div><dt>Your confirmation is bound to</dt><dd><code className="cho-code">{stepUpTarget}</code></dd></div>}
@@ -227,6 +241,27 @@ function BulkRevokeTarget({ view, stepUpTarget }: { view: Record<string, unknown
 
 export interface FingerprintDraft { fingerprintText: string; fingerprintTicked: boolean }
 
+const HANDLED_BUNDLE_KEYS = new Set([
+  'schema', 'name', 'slug', 'description', 'endpoint', 'baseUrl',
+  'getEndpoint', 'writeEndpoint', 'descriptor', 'certificateSha256', 'certificatePem',
+]);
+
+function descriptorSummary(descriptor: unknown): string | null {
+  if (!descriptor || typeof descriptor !== 'object' || Array.isArray(descriptor)) {
+    return typeof descriptor === 'string' && descriptor ? descriptor : null;
+  }
+  const d = descriptor as Record<string, unknown>;
+  const ks = (d.knowledgeSource && typeof d.knowledgeSource === 'object' ? d.knowledgeSource : {}) as Record<string, unknown>;
+  const parts: string[] = [];
+  if (typeof d.name === 'string' && d.name) parts.push(d.name);
+  if (ks.protocolVersion !== undefined) parts.push(`protocol v${String(ks.protocolVersion)}`);
+  if (typeof ks.compartmentMode === 'string' && ks.compartmentMode) parts.push(`compartments: ${ks.compartmentMode}`);
+  if (Array.isArray(ks.categories) && ks.categories.length > 0) parts.push(`categories: ${ks.categories.map(String).join(', ')}`);
+  if (Array.isArray(ks.compartments) && ks.compartments.length > 0) parts.push(`declared compartments: ${ks.compartments.map(String).join(', ')}`);
+  if (parts.length > 0) return parts.join(' · ');
+  return JSON.stringify(descriptor);
+}
+
 function RegistrationTarget({ view, request, draft, onDraft }: {
   view: Record<string, unknown>; request: Record<string, unknown>; draft: FingerprintDraft; onDraft: (draft: FingerprintDraft) => void;
 }) {
@@ -234,15 +269,41 @@ function RegistrationTarget({ view, request, draft, onDraft }: {
   const fingerprint = typeof view.certificateSha256 === 'string' ? view.certificateSha256 : null;
   const confirmation = fingerprintConfirmationOf(fingerprint, draft, false);
   const networks = Array.isArray(view.allowedNetworks) ? (view.allowedNetworks as unknown[]).map(String).join(', ') : null;
+  const descriptorText = descriptorSummary(bundle.descriptor);
+  const extraEntries = Object.entries(bundle).filter(([key, val]) => !HANDLED_BUNDLE_KEYS.has(key) && val !== undefined && val !== null);
   return (
     <>
       <h3 className="cho-heading">The knowledge source</h3>
       <dl className="cho-facts">
         <div><dt>Name</dt><dd>{typeof bundle.name === 'string' && bundle.name ? bundle.name : 'none'}</dd></div>
+        {typeof bundle.description === 'string' && bundle.description && (
+          <div><dt>Description</dt><dd>{bundle.description}</dd></div>
+        )}
+        {typeof bundle.schema === 'string' && bundle.schema && (
+          <div><dt>Bundle schema</dt><dd><code className="cho-code">{bundle.schema}</code></dd></div>
+        )}
         <div><dt>Endpoint</dt><dd><code className="cho-code">{shown(view.endpoint)}</code></dd></div>
+        {typeof bundle.getEndpoint === 'string' && bundle.getEndpoint && (
+          <div><dt>Get endpoint</dt><dd><code className="cho-code">{bundle.getEndpoint}</code></dd></div>
+        )}
+        {typeof bundle.writeEndpoint === 'string' && bundle.writeEndpoint && (
+          <div><dt>Write endpoint</dt><dd><code className="cho-code">{bundle.writeEndpoint}</code></dd></div>
+        )}
         <div><dt>Certificate fingerprint (sha256)</dt><dd><code className="cho-code cho-fingerprint">{fingerprint ? displayFingerprint(fingerprint) : 'none'}</code></dd></div>
+        {typeof bundle.certificatePem === 'string' && bundle.certificatePem && (
+          <div><dt>Trust</dt><dd>Pinned certificate attached (certificatePem); the core trusts exactly this certificate.</dd></div>
+        )}
         <div><dt>Allowed networks</dt><dd>{networks || 'none'}</dd></div>
         <div><dt>Board address</dt><dd>{typeof view.slug === 'string' ? view.slug : 'chosen by the board'}</dd></div>
+        {typeof bundle.slug === 'string' && bundle.slug && (
+          <div><dt>Bundle slug</dt><dd><code className="cho-code">{bundle.slug}</code></dd></div>
+        )}
+        {descriptorText && (
+          <div><dt>Descriptor</dt><dd>{descriptorText}</dd></div>
+        )}
+        {extraEntries.map(([key, val]) => (
+          <div key={key}><dt>{key}</dt><dd>{shown(val)}</dd></div>
+        ))}
         {typeof request.fulfils === 'string' && <div><dt>Answers request</dt><dd><code className="cho-code">{request.fulfils}</code></dd></div>}
       </dl>
       <fieldset className="cho-confirm">
@@ -308,6 +369,15 @@ export function CliHandoffTarget({ renderer, view, act, request, stepUpTarget, d
     case 'grant-bulk-revoke': return <BulkRevokeTarget view={view} stepUpTarget={stepUpTarget} />;
     case 'knowledge-source-registration': return <RegistrationTarget view={view} request={request} draft={draft} onDraft={onDraft} />;
     case 'knowledge-shared-writer': return <SharedWriterTarget view={view} act={act} request={request} />;
+    case 'knowledge-repository-rebuild':
+    case 'knowledge-repository-attach':
+    case 'knowledge-repository-unregister':
+      return (
+        <div className="cho-detail">
+          <p>{actWords(act)}</p>
+          {typeof request?.path === 'string' && <p>Target: <code>{request.path}</code></p>}
+        </div>
+      );
     case 'approvals-read': return <ApprovalsReadTarget />;
     default: return null;
   }

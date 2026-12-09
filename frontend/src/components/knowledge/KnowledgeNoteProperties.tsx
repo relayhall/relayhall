@@ -35,7 +35,7 @@ function PropertyScalar({ value }: { value: FrontMatterScalar }) {
   if (value.kind === 'empty') return <span className="knowledge-properties-empty">Empty</span>;
   if (value.kind === 'date') {
     const shown = value.instant ? formatDateTime(value.text, value.text) : dateOnlyText(value.text);
-    if (shown !== null) return <time dateTime={value.text} title={value.text}>{shown}</time>;
+    if (shown !== null) return <time dateTime={value.text} title={value.text} aria-label={shown !== value.text ? `${shown} (${value.text})` : undefined}>{shown}</time>;
   }
   return <>{value.text}</>;
 }

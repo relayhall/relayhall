@@ -7,6 +7,7 @@ import { ActionIcon } from '../notifications/NotificationIcon';
 import {
   actionCountLabel, actionHref, actionItems, actionReason, actionSubject, waitedFor,
 } from '../notifications/notifications';
+import { formatDateTime } from '../../utils/dateFormat';
 import './NotificationsCard.css';
 
 /** How many items the dashboard card lists (design section 5: "the first 6 items"). */
@@ -65,7 +66,14 @@ export const NotificationsCard: React.FC = () => {
                     ? <Link className="notifications-card-item-task" to={href} title={subject}>{subject}</Link>
                     : <span className="notifications-card-item-task" title={subject}>{subject}</span>}
                   <span className="notifications-card-item-label">{actionReason(item)}</span>
-                  <span className="notifications-card-item-time">{waitedFor(item.since)}</span>
+                  <time
+                    className="notifications-card-item-time"
+                    dateTime={item.since}
+                    title={formatDateTime(item.since, item.since)}
+                    aria-label={`${waitedFor(item.since)}, ${formatDateTime(item.since, item.since)}`}
+                  >
+                    {waitedFor(item.since)}
+                  </time>
                 </div>
               </li>
             );

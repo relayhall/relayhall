@@ -1,5 +1,6 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import { isIntentionalAbort } from './fetchAbort';
+import { createVisibilityAwareInterval } from './visibilityPolling';
 
 /**
  * ONE READ, SHARED BY EVERY SURFACE THAT SHOWS IT (card b1e3b16d, lane L1).
@@ -50,7 +51,9 @@ export function createPolledResource<T>(
 ): PolledResource<T> {
   let state: PolledState<T> = LOADING;
   const listeners = new Set<() => void>();
-  let timer: ReturnType<typeof setInterval> | null = null;
+  // The poll pauses while the tab is hidden and re-reads once on return, for
+  // every subscriber at once (see `visibilityPolling`).
+  let stopPolling: (() => void) | null = null;
   let controller: AbortController | null = null;
   // Only the newest read may write. A slow answer that lands after a newer one
   // (or after the last subscriber left) is dropped rather than shown.
@@ -84,13 +87,13 @@ export function createPolledResource<T>(
       listeners.add(listener);
       if (listeners.size === 1) {
         void refresh();
-        timer = setInterval(() => { void refresh(); }, intervalMs);
+        stopPolling = createVisibilityAwareInterval(() => { void refresh(); }, intervalMs);
       }
       return () => {
         listeners.delete(listener);
         if (listeners.size > 0) return;
-        if (timer !== null) clearInterval(timer);
-        timer = null;
+        stopPolling?.();
+        stopPolling = null;
         generation += 1;
         controller?.abort();
         controller = null;

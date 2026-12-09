@@ -104,11 +104,50 @@
         "label": {
           "type": "string",
           "maxLength": 128
+        },
+        "kind": {
+          "enum": [
+            "personal",
+            "project",
+            "group",
+            "base"
+          ]
+        },
+        "project": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         }
       },
       "required": [
         "id"
-      ]
+      ],
+      "dependentSchemas": {
+        "project": {
+          "properties": {
+            "kind": {
+              "const": "project"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "project"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "project"
+        ]
+      }
     },
     "query": {
       "type": "object",

@@ -27,11 +27,23 @@ import type {
 
 export const GRAPH_LAYOUT_MAX_TICKS = 300;
 const LINK_DISTANCE = 118;
+/**
+ * Card 5d588330 (E1240): a note with about fifty neighbours squeezed them onto
+ * one ring. A link that touches a busy node is lengthened by the square root of
+ * that node's degree, so its neighbours get room to spread.
+ */
+const LINK_DISTANCE_PER_SQRT_DEGREE = 14;
 const LINK_STRENGTH = 0.65;
-const CHARGE_STRENGTH = -310;
-const CHARGE_DISTANCE_MAX = 520;
-const COLLIDE_RADIUS = 46;
-const GRAVITY_STRENGTH = 0.05;
+const CHARGE_STRENGTH = -360;
+const CHARGE_DISTANCE_MAX = 640;
+const COLLIDE_RADIUS = 50;
+/**
+ * The canvas is wider than tall, so the pull toward the centre is weaker across
+ * than down: the settled cloud is an ellipse that fills the canvas rather than
+ * a disc bunched in its middle.
+ */
+const GRAVITY_STRENGTH_X = 0.03;
+const GRAVITY_STRENGTH_Y = 0.06;
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
 
 interface SimNode extends SimulationNodeDatum {
@@ -116,24 +128,33 @@ export function computeKnowledgeGraphLayout(input: GraphLayoutInput): GraphLayou
   const centerY = simNodes.length > 0 ? sumY / simNodes.length : 0;
 
   const simLinks: SimLink[] = [];
+  const degree = new Map<string, number>();
   for (const edge of input.edges) {
     if (edge.source !== edge.target && knownIds.has(edge.source) && knownIds.has(edge.target)) {
       simLinks.push({ source: edge.source, target: edge.target });
+      degree.set(edge.source, (degree.get(edge.source) ?? 0) + 1);
+      degree.set(edge.target, (degree.get(edge.target) ?? 0) + 1);
     }
   }
+  const linkDistance = (link: SimLink): number => {
+    const a = typeof link.source === 'string' ? link.source : link.source.id;
+    const b = typeof link.target === 'string' ? link.target : link.target.id;
+    const busiest = Math.max(degree.get(a) ?? 1, degree.get(b) ?? 1);
+    return LINK_DISTANCE + Math.sqrt(Math.max(0, busiest - 1)) * LINK_DISTANCE_PER_SQRT_DEGREE;
+  };
 
   const simulation = forceSimulation<SimNode>(simNodes)
     .force(
       'link',
       forceLink<SimNode, SimLink>(simLinks)
         .id((d) => d.id)
-        .distance(LINK_DISTANCE)
+        .distance(linkDistance)
         .strength(LINK_STRENGTH),
     )
     .force('charge', forceManyBody<SimNode>().strength(CHARGE_STRENGTH).distanceMax(CHARGE_DISTANCE_MAX))
     .force('collide', forceCollide<SimNode>(COLLIDE_RADIUS).iterations(2))
-    .force('x', forceX<SimNode>(centerX).strength(GRAVITY_STRENGTH))
-    .force('y', forceY<SimNode>(centerY).strength(GRAVITY_STRENGTH))
+    .force('x', forceX<SimNode>(centerX).strength(GRAVITY_STRENGTH_X))
+    .force('y', forceY<SimNode>(centerY).strength(GRAVITY_STRENGTH_Y))
     .stop();
 
   simulation.tick(tickBudget);
@@ -148,6 +169,111 @@ export function computeKnowledgeGraphLayout(input: GraphLayoutInput): GraphLayou
     positions,
     ticksRun: tickBudget,
     durationMs: Math.max(0, nowMs() - startedAt),
+  };
+}
+
+/**
+ * Card 5d588330 (owner ruling E1235, "when moving some elements around, it
+ * should repel others to kind of self-organize"): the live drag simulation of
+ * the per-note Canvas. It uses the same d3-force set-up as the settled layout
+ * above (link, charge, collision, centring); the dragged note is held at the
+ * pointer and every other note is free, so its neighbours are pushed away and
+ * the graph re-organises. The page drives `tick` once per animation frame, or
+ * calls `settle` once when the person prefers reduced motion.
+ */
+export const LOCAL_DRAG_ALPHA = 0.35;
+export const LOCAL_DRAG_ALPHA_MIN = 0.02;
+/** Hard cap on animation frames per drag, including the cool-down after release. */
+export const LOCAL_DRAG_MAX_FRAMES = 240;
+
+export interface LocalGraphDragSimulation {
+  moveDragged: (x: number, y: number) => void;
+  release: () => void;
+  tick: (steps?: number) => GraphLayoutNodePosition[];
+  settle: () => GraphLayoutNodePosition[];
+  alpha: () => number;
+  stop: () => void;
+}
+
+export function createLocalGraphDragSimulation(input: {
+  nodes: ReadonlyArray<{ id: string; x: number; y: number }>;
+  edges: ReadonlyArray<{ source: string; target: string }>;
+  draggedId: string;
+}): LocalGraphDragSimulation {
+  const knownIds = new Set<string>();
+  const simNodes: SimNode[] = [];
+  let sumX = 0;
+  let sumY = 0;
+  for (const node of input.nodes) {
+    if (knownIds.has(node.id)) continue;
+    knownIds.add(node.id);
+    const x = finiteCoord(node.x, 0);
+    const y = finiteCoord(node.y, 0);
+    sumX += x;
+    sumY += y;
+    simNodes.push({ id: node.id, x, y, ...(node.id === input.draggedId ? { fx: x, fy: y } : {}) });
+  }
+  const centerX = simNodes.length > 0 ? sumX / simNodes.length : 0;
+  const centerY = simNodes.length > 0 ? sumY / simNodes.length : 0;
+  const simLinks: SimLink[] = [];
+  const degree = new Map<string, number>();
+  for (const edge of input.edges) {
+    if (edge.source !== edge.target && knownIds.has(edge.source) && knownIds.has(edge.target)) {
+      simLinks.push({ source: edge.source, target: edge.target });
+      degree.set(edge.source, (degree.get(edge.source) ?? 0) + 1);
+      degree.set(edge.target, (degree.get(edge.target) ?? 0) + 1);
+    }
+  }
+  const linkDistance = (link: SimLink): number => {
+    const a = typeof link.source === 'string' ? link.source : link.source.id;
+    const b = typeof link.target === 'string' ? link.target : link.target.id;
+    const busiest = Math.max(degree.get(a) ?? 1, degree.get(b) ?? 1);
+    return LINK_DISTANCE + Math.sqrt(Math.max(0, busiest - 1)) * LINK_DISTANCE_PER_SQRT_DEGREE;
+  };
+  const simulation = forceSimulation<SimNode>(simNodes)
+    .force(
+      'link',
+      forceLink<SimNode, SimLink>(simLinks)
+        .id((d) => d.id)
+        .distance(linkDistance)
+        .strength(LINK_STRENGTH),
+    )
+    .force('charge', forceManyBody<SimNode>().strength(CHARGE_STRENGTH).distanceMax(CHARGE_DISTANCE_MAX))
+    .force('collide', forceCollide<SimNode>(COLLIDE_RADIUS).iterations(2))
+    .force('x', forceX<SimNode>(centerX).strength(GRAVITY_STRENGTH_X))
+    .force('y', forceY<SimNode>(centerY).strength(GRAVITY_STRENGTH_Y))
+    .alpha(LOCAL_DRAG_ALPHA)
+    .alphaMin(LOCAL_DRAG_ALPHA_MIN)
+    .stop();
+  const dragged = simNodes.find((n) => n.id === input.draggedId);
+  const snapshot = (): GraphLayoutNodePosition[] =>
+    simNodes.map((n) => ({ id: n.id, x: finiteCoord(n.x, 0), y: finiteCoord(n.y, 0) }));
+  return {
+    moveDragged(x, y) {
+      if (!dragged) return;
+      dragged.fx = x;
+      dragged.fy = y;
+      dragged.x = x;
+      dragged.y = y;
+      if (simulation.alpha() < LOCAL_DRAG_ALPHA) simulation.alpha(LOCAL_DRAG_ALPHA);
+    },
+    release() {
+      // The dropped note stays where it was put.
+    },
+    tick(steps = 1) {
+      simulation.tick(Math.max(1, Math.floor(steps)));
+      return snapshot();
+    },
+    settle() {
+      let guard = 0;
+      while (simulation.alpha() >= LOCAL_DRAG_ALPHA_MIN && guard < GRAPH_LAYOUT_MAX_TICKS) {
+        simulation.tick();
+        guard += 1;
+      }
+      return snapshot();
+    },
+    alpha: () => simulation.alpha(),
+    stop: () => simulation.stop(),
   };
 }
 

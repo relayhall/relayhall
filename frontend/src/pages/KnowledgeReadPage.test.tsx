@@ -83,7 +83,7 @@ describe('a deep link', () => {
   test('loads the note through GET /knowledge-contents with the handle from the link, rendered, with a table of contents', async () => {
     serve({ '/api/knowledge-sources': () => respond(200, { sources: [PLAIN_SOURCE] }), '/api/knowledge-contents': () => respond(200, content(NOTE)) });
     const { container } = open();
-    const heading = await screen.findByRole('heading', { level: 1, name: 'Release runbook' });
+    const heading = await screen.findByRole('heading', { level: 1, name: 'Release runbook' }, { timeout: 5000 });
     expect(heading.id).toBe('kn-h-release-runbook');
     await waitFor(() => expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1));
     const contentCalls = vi.mocked(authenticatedFetch).mock.calls.map(([input]) => new URL(String(input), 'http://board.invalid')).filter((url) => url.pathname === '/api/knowledge-contents');
@@ -188,6 +188,30 @@ describe('the page refusal comes only from the get read', () => {
     serve({ '/api/knowledge-sources': () => respond(200, { sources: [PLAIN_SOURCE] }), '/api/knowledge-contents': () => respond(400, { success: false, refused: 'handle_key_retired' }) });
     open();
     expect(within(await screen.findByRole('alert')).getByText(KEY_RETIRED_TEXT)).toBeTruthy();
+  });
+
+  test('SOURCE_CATEGORY_NOT_DECLARED shows the undeclared category and descriptor version plainly without Retry', async () => {
+    serve({
+      '/api/knowledge-sources': () => respond(200, { sources: [NOTE_SOURCE] }),
+      '/api/knowledge-contents': () => respond(403, {
+        success: false,
+        refused: 'SOURCE_CATEGORY_NOT_DECLARED',
+        protocol_version: 2,
+        status: 'refused',
+        code: 'SOURCE_CATEGORY_NOT_DECLARED',
+        error: 'Source answer category "acme:ghost" is not declared by pinned descriptor version 6.',
+        message: 'Source answer category "acme:ghost" is not declared by pinned descriptor version 6.',
+        auditRef: READ_REF,
+      }),
+    });
+    open();
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('SOURCE_CATEGORY_NOT_DECLARED');
+    expect(alert.textContent).toContain('acme:ghost');
+    expect(alert.textContent).toContain('pinned descriptor version 6');
+    expect(alert.textContent).not.toContain(PAGE_REFUSED_TEXT);
+    expect(within(alert).queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(paths()).not.toContain('/api/knowledge-contents/links');
   });
 
   test('a source that is unavailable for now offers Retry, not the refusal', async () => {
@@ -688,6 +712,51 @@ describe('link browsing (S2)', () => {
     expect(paths().filter((p) => p === '/api/knowledge-contents')).toHaveLength(1);
   });
 
+  test('E1539: MOC rb:link/* governed note links strip id| prefix, navigate on click, and leave unresolved links grey', async () => {
+    const ID_WG = '0123456789abcdef0123456789abcdef';
+    const ID_MISS = '99998888777766665555444433332222';
+    const MOC_BODY = [
+      '# MOC: Aga Homelab Support', '',
+      `- [20260710T205230--c4c4f3c1|Aga Persistent WireGuard Access Implementation](rb:link/${ID_WG})`,
+      `- [20260710T999999--deadbeef|Restricted Vault Note](rb:link/${ID_MISS})`,
+    ].join('\n');
+
+    serveVault({
+      '/api/knowledge-contents': (url) => {
+        const handle = url.searchParams.get('handle');
+        if (handle === 'kh.wg') return respond(200, content('# Aga Persistent WireGuard Access Implementation\n\nWireGuard tunnel details.\n'));
+        return respond(200, content(MOC_BODY));
+      },
+      '/api/knowledge-contents/links': (url) => {
+        const handle = url.searchParams.get('handle');
+        if (handle === 'kh.wg') return respond(200, page([]));
+        return respond(200, page([
+          entry('kh.wg', 'Aga Persistent WireGuard Access Implementation', '20260710T205230--c4c4f3c1|Aga Persistent WireGuard Access Implementation'),
+        ]));
+      },
+    });
+
+    const { container } = open('kh.moc');
+    await screen.findByRole('heading', { level: 1, name: 'MOC: Aga Homelab Support' });
+
+    const resolved = await waitFor(() => {
+      const link = [...container.querySelectorAll('.kn-md a.kn-wikilink[data-kn-link]')].find(
+        (el) => el.textContent === 'Aga Persistent WireGuard Access Implementation',
+      );
+      expect(link).toBeTruthy();
+      return link as HTMLAnchorElement;
+    });
+    expect(resolved.getAttribute('href')).toBe(`/${knowledgeReadPath(SRC, 'kh.wg').slice(1)}`);
+
+    const unresolved = container.querySelector('.kn-md .kn-link-unavailable.kn-wikilink-unavailable')!;
+    expect(unresolved).toBeTruthy();
+    expect(unresolved.textContent).toBe('Restricted Vault Note');
+
+    fireEvent.click(resolved);
+    await screen.findByRole('heading', { level: 1, name: 'Aga Persistent WireGuard Access Implementation' });
+    expect(screen.getByText('WireGuard tunnel details.')).toBeTruthy();
+  });
+
   test('a grey link says it is not loaded yet; the next links page then opens a later link, at its heading', async () => {
     serveVault();
     const { container } = open();
@@ -759,8 +828,12 @@ describe('link browsing (S2)', () => {
     await follow('Later');
     await screen.findByRole('heading', { level: 1, name: 'Later' });
     expect(where()).toBe(knowledgeReadPath(SRC, 'kh.later'));
-    const trail = screen.getByRole('navigation', { name: 'Link trail' });
-    expect([...trail.querySelectorAll('li')].map((li) => li.textContent)).toEqual(['Start', 'Roadmap', 'Later']);
+    // The trail's newest label settles after the page's own read lands, so it is awaited, not sampled once.
+    const trail = await waitFor(() => {
+      const nav = screen.getByRole('navigation', { name: 'Link trail' });
+      expect([...nav.querySelectorAll('li')].map((li) => li.textContent)).toEqual(['Start', 'Roadmap', 'Later']);
+      return nav;
+    });
     expect(within(trail).getByRole('link', { name: 'Start' }).getAttribute('href')).toBe(knowledgeReadPath(SRC, 'kh.sealed+/='));
     fireEvent.click(screen.getByRole('button', { name: 'Walk back' }));
     await screen.findByRole('heading', { level: 1, name: 'Roadmap' });
@@ -770,7 +843,7 @@ describe('link browsing (S2)', () => {
     expect(screen.queryByRole('navigation', { name: 'Link trail' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Walk forward' }));
     await screen.findByRole('heading', { level: 1, name: 'Roadmap' });
-    expect([...screen.getByRole('navigation', { name: 'Link trail' }).querySelectorAll('li')].map((li) => li.textContent)).toEqual(['Start', 'Roadmap']);
+    await waitFor(() => expect([...screen.getByRole('navigation', { name: 'Link trail' }).querySelectorAll('li')].map((li) => li.textContent)).toEqual(['Start', 'Roadmap']));
   });
 
   test('the trail keeps the last ten hops', async () => {

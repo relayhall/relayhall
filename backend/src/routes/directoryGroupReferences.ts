@@ -59,6 +59,7 @@ import { isLoginSessionKind } from '../utils/administratorSession';
 import {
   directoryCarriageService,
   DirectoryCarriageError,
+  parseDirectoryCatalogQuery,
   type CatalogScope,
 } from '../services/DirectoryCarriageService';
 
@@ -112,7 +113,24 @@ function notFound(res: Response): void {
 /** GET /api/directory-group-references — the catalog (principals:read + §5.3). */
 router.get('/', async (req: Request, res: Response): Promise<void> => {
   try {
-    const references = await directoryCarriageService.listReferences(projectionScope(req as AuthRequest));
+    const paging = parseDirectoryCatalogQuery(req.query as Record<string, unknown>);
+    if (!paging.ok) {
+      sendApiError(res, 400, 'INVALID_QUERY_VALUE', paging.refusal.message, undefined, { field: paging.refusal.field });
+      return;
+    }
+    const scope = projectionScope(req as AuthRequest);
+    if (paging.page) {
+      const paged = await directoryCarriageService.pageReferences(scope, paging.page);
+      res.json({
+        success: true,
+        references: paged.references,
+        total: paged.total,
+        hasMore: paged.hasMore,
+        nextOffset: paged.nextOffset,
+      });
+      return;
+    }
+    const references = await directoryCarriageService.listReferences(scope);
     res.json({ success: true, references });
   } catch (e) {
     if (sendCarriageError(res, e)) return;

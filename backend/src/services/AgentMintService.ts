@@ -43,6 +43,14 @@ import { delegationService } from './DelegationService';
 import { accessProfileService, type ProfileRule } from './AccessProfileService';
 import { authorizationRepository } from './AuthorizationRepository';
 import { ADMINISTRATOR_ROLES, type AuthorizationActor } from './AuthorizationService';
+import {
+  canReadConnectorService,
+  connectorSelectabilityService,
+  type NamingRole,
+} from './ConnectorSelectabilityService';
+import { executionDriftService } from './ExecutionDriftService';
+import { taskContentConsentService, type ConsentRole } from './TaskContentConsentService';
+import { rolePermissionService } from './RolePermissionService';
 import type { ChainLink } from './DelegationService';
 import { isMintableScope } from '../utils/scopeMap';
 import { accessVehicleService, AssignmentAccessError, type TaskGrantRole } from './AccessVehicleService';
@@ -62,6 +70,7 @@ export class AgentMintError extends Error {
     /** T27 (§6.1): terminal failures LAPSE a bound Approval; transient
      * failures refuse WITHOUT consuming it. */
     public readonly disposition: 'terminal' | 'transient' = 'transient',
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'AgentMintError';
@@ -71,7 +80,8 @@ export class AgentMintError extends Error {
 const err = (
   status: number, code: string, message: string,
   disposition: 'terminal' | 'transient' = 'transient',
-) => new AgentMintError(status, code, message, disposition);
+  details?: Record<string, unknown>,
+) => new AgentMintError(status, code, message, disposition, details);
 
 type Queryable = { query: (text: string, params?: any[]) => Promise<{ rows: any[] }> };
 
@@ -160,20 +170,71 @@ export interface MintAuthorityRequest {
   rules: ProfileRule[];
 }
 
-export function normalizeMintRole(value: unknown, scopes: string[]): TaskGrantRole {
-  const role = value === undefined || value === null
-    ? (scopes.includes('tasks:write') ? 'implementer' : 'verifier') : value;
+export function normalizeMintRole(
+  value: unknown,
+  scopes: string[],
+  options?: { allowGrandfatheredWriteVerifier?: boolean },
+): TaskGrantRole {
+  const explicitRole = value !== undefined && value !== null;
+  const role = !explicitRole
+    ? (scopes.includes('tasks:verify')
+      ? 'verifier'
+      : scopes.includes('tasks:shepherd')
+        ? 'shepherd'
+        : scopes.includes('tasks:write')
+          ? 'implementer'
+          : 'verifier')
+    : value;
   if (role !== 'implementer' && role !== 'verifier' && role !== 'shepherd') {
     throw err(422, 'INVALID_MINT_ROLE', 'role must be implementer, verifier or shepherd', 'terminal');
   }
-  if (role === 'implementer' && !scopes.includes('tasks:write')) {
-    throw err(422, 'ROLE_SCOPE_MISMATCH', 'an implementer requires tasks:write', 'terminal');
-  }
-  if (role === 'shepherd' && scopes.includes('tasks:write')) {
-    throw err(422, 'ROLE_SCOPE_MISMATCH', 'a shepherd-role Agent has no tasks:write', 'terminal');
+  if (role === 'implementer') {
+    if (!scopes.includes('tasks:write')) {
+      throw err(422, 'ROLE_SCOPE_MISMATCH', 'an implementer requires tasks:write', 'terminal');
+    }
+    if (scopes.includes('tasks:verify') || scopes.includes('tasks:shepherd')) {
+      throw err(422, 'ROLE_SCOPE_MISMATCH', 'an implementer Agent cannot hold tasks:verify or tasks:shepherd', 'terminal');
+    }
+  } else if (role === 'verifier') {
+    if (scopes.includes('tasks:shepherd')) {
+      throw err(422, 'ROLE_SCOPE_MISMATCH', 'a verifier Agent cannot hold tasks:shepherd', 'terminal');
+    }
+    const allowWrite = options?.allowGrandfatheredWriteVerifier === true;
+    // Read-only sibling Agents (no explicit role and no tasks:verify / tasks:write / tasks:shepherd)
+    // retain 'verifier' bound_task_role without requiring tasks:verify.
+    if (explicitRole && !scopes.includes('tasks:verify') && !(allowWrite && scopes.includes('tasks:write'))) {
+      throw err(422, 'ROLE_SCOPE_MISMATCH', 'a verifier Agent requires tasks:verify', 'terminal');
+    }
+    if (scopes.includes('tasks:write') && !allowWrite) {
+      throw err(422, 'ROLE_SCOPE_MISMATCH', 'a verifier Agent cannot hold unrestricted tasks:write (mint with tasks:verify)', 'terminal');
+    }
+  } else if (role === 'shepherd') {
+    if (scopes.includes('tasks:write') || scopes.includes('tasks:verify')) {
+      throw err(422, 'ROLE_SCOPE_MISMATCH', 'a shepherd-role Agent has neither tasks:write nor tasks:verify', 'terminal');
+    }
+    if (!scopes.includes('tasks:shepherd')) {
+      throw err(422, 'ROLE_SCOPE_MISMATCH', 'a shepherd Agent requires tasks:shepherd', 'terminal');
+    }
   }
   return role;
 }
+
+/**
+ * TRM Shepherd execution delta v2 section 3.2 (leftover of Report 63621880):
+ * the role a mint request names, or the one `normalizeMintRole` derives from
+ * its scopes when it names none, is `shepherd`. It mirrors the derivation
+ * order of `normalizeMintRole` and never throws: a request that is not
+ * well formed is refused by `normalizeMintRole` itself.
+ */
+export function mintRoleIsShepherd(value: unknown, scopes: unknown): boolean {
+  if (value !== undefined && value !== null) return value === 'shepherd';
+  const held = Array.isArray(scopes) ? scopes : [];
+  return !held.includes('tasks:verify') && held.includes('tasks:shepherd');
+}
+
+/** Section 3.2: the longest Agent life a mint request may ask for. It only ever shortens: the Agent lives the lesser
+ * of the request and the Warrant's own limit, or AGENT_CREDENTIAL_DEFAULT_MAX_AGE_HOURS when the Warrant has none. */
+export const AGENT_REQUESTED_MAX_AGE_HOURS_CAP = 168;
 
 export interface MintExecutionInput {
   targetTaskId: string;
@@ -185,7 +246,8 @@ export interface MintExecutionInput {
   transport?: 'any' | 'mcp' | 'api';
   maxAgeHours?: number;
   label?: string | null;
-  role?: TaskGrantRole;
+  role?: TaskGrantRole | null;
+  allowGrandfatheredWriteVerifier?: boolean;
 }
 
 export interface MintedAgentPack {
@@ -394,7 +456,11 @@ export class AgentMintService {
 
   /** Target Task must exist and be MINTABLE: not in the ratified terminal
    * set (completed | archived — review B6). Terminal = a T27 lapse. */
-  async assertTaskMintable(queryable: { query: (t: string, p?: unknown[]) => Promise<{ rows: any[] }> }, taskId: string): Promise<void> {
+  async assertTaskMintable(
+    queryable: { query: (t: string, p?: unknown[]) => Promise<{ rows: any[] }> },
+    taskId: string,
+    options?: { role?: TaskGrantRole | null; actor?: AuthorizationActor | null; warrantId?: string | null },
+  ): Promise<void> {
     const result = await queryable.query('SELECT status FROM tasks WHERE id = $1', [taskId]);
     if (result.rows.length === 0) {
       throw err(404, 'TASK_NOT_FOUND', 'target task resolves to no row', 'terminal');
@@ -402,6 +468,68 @@ export class AgentMintService {
     const status = String(result.rows[0].status);
     if (['completed', 'archived'].includes(status)) {
       throw err(409, 'TASK_TERMINAL', `target task is ${status} — not a mintable state`, 'terminal');
+    }
+    const mintRole: TaskGrantRole = options?.role ?? 'implementer';
+    const namedWarrantId = await rolePermissionService.getNamedRoleWarrantId(queryable, taskId, mintRole);
+    if (namedWarrantId) {
+      if (!options?.warrantId) {
+        throw err(
+          409,
+          'ROLE_WARRANT_REQUIRED',
+          `the ${mintRole} role on this Task names a specific Warrant; approval-based minting is refused (§8.3)`,
+          'transient',
+        );
+      }
+      if (options.warrantId.toLowerCase() !== namedWarrantId) {
+        throw err(
+          409,
+          'ROLE_WARRANT_MISMATCH',
+          `the ${mintRole} role on this Task names a specific Warrant; minting under a different Warrant is refused (§8.3)`,
+          'transient',
+        );
+      }
+    }
+    const rolesToCheck: readonly NamingRole[] =
+      options?.role === 'shepherd'
+        ? ['shepherd']
+        : options?.role === 'verifier'
+          ? ['verifier']
+          : ['implementer'];
+    const invalid = await connectorSelectabilityService.invalidRolesForTask(queryable as any, taskId, rolesToCheck);
+    if (invalid.length > 0) {
+      const first = invalid[0];
+      const readable = options?.actor ? await canReadConnectorService(queryable as any, options.actor, first.serviceId) : false;
+      throw err(
+        409,
+        'CONNECTOR_SELECTION_INVALID',
+        readable
+          ? `Connector selection for role ${first.role} (${first.serviceId}) is no longer valid`
+          : `Connector selection for role ${first.role} is no longer valid`,
+        'transient',
+        readable ? { role: first.role, serviceId: first.serviceId } : { role: first.role },
+      );
+    }
+    // Card e8abb985 OL-2 (design §4.1): a withdrawn Connector choice on the minted role holds the mint.
+    const drifted = await executionDriftService.blockingRolesForTask(queryable as any, taskId, rolesToCheck);
+    if (drifted.length > 0) {
+      const refusal = await executionDriftService.refusalFor(queryable as any, drifted[0], options?.actor ?? null);
+      throw err(409, refusal.code, refusal.message, 'transient', refusal.details);
+    }
+    const unconfirmed = await taskContentConsentService.unconfirmedRolesForTask(
+      queryable as any,
+      taskId,
+      rolesToCheck as readonly ConsentRole[],
+    );
+    if (unconfirmed.length > 0) {
+      const first = unconfirmed[0];
+      const normalizedTaskId = taskId.toLowerCase();
+      throw err(
+        409,
+        'TASK_CONTENT_UNCONFIRMED',
+        `Task ${normalizedTaskId} content is unconfirmed for role ${first.role}`,
+        'transient',
+        { taskId: normalizedTaskId, role: first.role },
+      );
     }
   }
 
@@ -411,8 +539,8 @@ export class AgentMintService {
    * write-capable credentials is bound to the same task. Read/report
    * siblings mint freely. Transient: the slot can free.
    */
-  async assertWriterSlotFree(queryable: { query: (t: string, p?: unknown[]) => Promise<{ rows: any[] }> }, taskId: string, scopes: string[], role?: TaskGrantRole): Promise<void> {
-    const resolvedRole = normalizeMintRole(role, scopes);
+  async assertWriterSlotFree(queryable: { query: (t: string, p?: unknown[]) => Promise<{ rows: any[] }> }, taskId: string, scopes: string[], role?: TaskGrantRole | null, options?: { allowGrandfatheredWriteVerifier?: boolean }): Promise<void> {
+    const resolvedRole = normalizeMintRole(role, scopes, options);
     if (resolvedRole !== 'implementer') return;
     const result = await queryable.query(
       `SELECT p.id FROM principals p
@@ -473,7 +601,9 @@ export class AgentMintService {
    * already run every validation arm for its path.
    */
   async executeMint(client: PoolClient, input: MintExecutionInput, actor: AuditActor): Promise<MintedAgentPack> {
-    const role = normalizeMintRole(input.role, input.authority.scopes);
+    const role = normalizeMintRole(input.role, input.authority.scopes, {
+      allowGrandfatheredWriteVerifier: input.allowGrandfatheredWriteVerifier,
+    });
     const handle = `agent-${crypto.randomBytes(5).toString('hex')}`;
     const maxAgeHours = input.maxAgeHours ?? AGENT_CREDENTIAL_DEFAULT_MAX_AGE_HOURS;
     const expiresAt = new Date(Date.now() + maxAgeHours * 60 * 60 * 1000);

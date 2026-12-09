@@ -1,4 +1,13 @@
 import { TaskManagerDB } from '../services/TaskManagerDB';
+import { connectorSelectabilityService } from '../services/ConnectorSelectabilityService';
+import { taskContentConsentService } from '../services/TaskContentConsentService';
+import { executionDriftService } from '../services/ExecutionDriftService';
+// Card e8abb985 OL-2: these SQL fakes answer nothing about descriptor versions; the drift
+// gate itself is proven on live PostgreSQL (optionLifecycleLive.test.ts), so it is stubbed
+// to "no role needs adjustment" here, exactly as the selection check is.
+beforeEach(() => {
+  jest.spyOn(executionDriftService, 'blockingRolesForTask').mockResolvedValue([]);
+});
 
 const mockQuery = jest.fn();
 
@@ -87,7 +96,6 @@ describe('TaskManagerDB queryTasks search', () => {
     const tasks = await taskManager.queryTasks({
       q: 'dependency picker',
       excludeTaskId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
-      limit: 12,
     });
 
     expect(tasks).toHaveLength(1);
@@ -100,7 +108,9 @@ describe('TaskManagerDB queryTasks search', () => {
     expect(query).toContain('LEFT(REPLACE(LOWER(t.id::text), \'-\', \'\'), 8)');
     expect(query).toContain('LOWER(t.title) =');
     expect(query).toContain('t.id <>');
-    expect(query).toContain('LIMIT 12');
+    // V-72 C1 (fc7ebe9f): the unscoped reader takes no window; paging belongs
+    // to queryReadableTasks, which cuts it over admitted rows only.
+    expect(query).not.toMatch(/\bLIMIT\b|\bOFFSET\b/);
     expect(params).toEqual([
       '%dependency picker%',
       '%dependency picker%',
@@ -118,7 +128,7 @@ describe('TaskManagerDB queryTasks search', () => {
   test('normalizes hyphenless and short id searches', async () => {
     mockHydrateQueries();
 
-    await taskManager.queryTasks({ q: '1ad5375c2f1d4768a71c864f6edfeee7', limit: 5 });
+    await taskManager.queryTasks({ q: '1ad5375c2f1d4768a71c864f6edfeee7' });
 
     let [, params] = mockQuery.mock.calls[0];
     expect(params[0]).toBe('%1ad5375c2f1d4768a71c864f6edfeee7%');
@@ -130,7 +140,7 @@ describe('TaskManagerDB queryTasks search', () => {
     mockQuery.mockReset();
     mockHydrateQueries();
 
-    await taskManager.queryTasks({ q: '1ad5375c', limit: 5 });
+    await taskManager.queryTasks({ q: '1ad5375c' });
 
     [, params] = mockQuery.mock.calls[0];
     expect(params[0]).toBe('%1ad5375c%');
@@ -169,7 +179,11 @@ describe('TaskManagerDB getCurrentTask', () => {
 });
 
 describe('TaskManagerDB claim eligibility', () => {
+  afterEach(() => jest.restoreAllMocks());
   beforeEach(() => {
+    jest.spyOn(connectorSelectabilityService, 'invalidRolesForTask').mockResolvedValue([]);
+    jest.spyOn(taskContentConsentService, 'assertTaskRoleConfirmedWithin').mockResolvedValue(undefined);
+    jest.spyOn(taskContentConsentService, 'recordClaimFingerprintsWithin').mockResolvedValue(undefined);
     mockQuery.mockReset();
     // C2 added a readiness sync inside the claim transaction. This suite
     // mocks the pool query-by-query, so an unqueued call would otherwise
@@ -211,5 +225,34 @@ describe('TaskManagerDB claim eligibility', () => {
       .mockResolvedValueOnce({ rows: [{ owner_principal_id: null, auto_start: true, verifier_principal_id: null, dependency_blocked: true }] });
 
     await expect(new TaskManagerDB().claimTask(baseRow.id, 'principal-id')).resolves.toBe('dependency_blocked');
+  });
+
+  // Machinery queue 9b761f09 item (4): the claim catch-all answers 'unavailable'
+  // (the route's unchanged 503) for ANY database error, so the log line is the
+  // only place the real cause shows. It must name the class and the closed-set
+  // code, and never the driver message or a bound parameter.
+  test('a database failure during claim is unavailable and logs only class and code', async () => {
+    const { DatabaseError } = require('pg');
+    const secretish = 'rh_live_canary.SHOULD-NOT-APPEAR';
+    const timeout = Object.assign(
+      new DatabaseError(`canceling statement due to statement timeout; param ${secretish}`, 0, 'error'),
+      { code: '57014', detail: `Key (id)=(${secretish})`, parameters: [secretish] },
+    );
+    mockIdentityColumns();
+    mockQuery.mockRejectedValueOnce(timeout);
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await expect(new TaskManagerDB().claimTask(baseRow.id, secretish)).resolves.toBe('unavailable');
+      const lines = errorSpy.mock.calls.map((call) => call.map(String).join(' '));
+      const claimLines = lines.filter((line) => line.startsWith('[TaskManagerDB] claimTask failed:'));
+      expect(claimLines).toHaveLength(1);
+      expect(claimLines[0]).toMatch(/\[class=DatabaseError code=DB_STATEMENT_TIMEOUT id=[0-9a-f-]{36}\]$/);
+      for (const line of lines) {
+        expect(line).not.toContain(secretish);
+        expect(line).not.toContain('canceling statement');
+      }
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

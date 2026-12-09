@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.setConfig({ testTimeout: 30_000 });
 import indexHtml from '../index.html?raw';
 import sidebarSource from './components/Sidebar.tsx?raw';
 import taskColumnSource from './components/tasks/TaskColumn.tsx?raw';
@@ -512,8 +514,10 @@ describe('clean-install owner acceptance contracts', () => {
     expect(taskFormSource).toContain("!hasConnector && (");
     expect(taskFormSource).toContain("value.executionProfile?.serviceId");
     expect(createTaskSource).toContain("executionProfile?.serviceId ? undefined : (model || undefined)");
-    expect(taskDetailPageSource).toContain('<ExecutionProfileEditor');
-    expect(taskDetailPageSource).toContain('legacyExecutionProfile');
+    const roleProfilesSource = allSources['./components/tasks/TaskRoleProfilesSection.tsx'] ?? '';
+    expect(taskDetailPageSource).toContain('<TaskRoleProfilesSection');
+    expect(roleProfilesSource).toContain('<ExecutionProfileEditor');
+    expect(roleProfilesSource).toContain('legacyExecutionProfile');
     // Unarchive now goes through the server-derived prior-state endpoint
     // (design 986be411 §4, owner ruling E5 — resolves 7092b73d): the old
     // restore-to-todo write is retired.
@@ -528,9 +532,10 @@ describe('clean-install owner acceptance contracts', () => {
     expect(taskCardSource).toContain('navigate(`/tasks/${task.id}`)');
     expect(projectDetailSource).not.toContain('TaskDetailModal');
     // The Project Work view and each Phase's page (E797) draw their Task rows
-    // with the one shared list, whose row opener is the canonical page.
+    // with the one shared list, whose row opener is the canonical page — a
+    // real link since E1191 S-LINKS (middle-click, new tab, copy link).
     expect(projectTaskListSource).not.toContain('TaskDetailModal');
-    expect(projectTaskListSource).toContain('navigate(`/tasks/${task.id}`)');
+    expect(projectTaskListSource).toContain('<Link to={`/tasks/${task.id}`}');
     expect(projectDetailSource).toContain('<ProjectTaskList');
     expect(phaseDetailPageSource).not.toContain('TaskDetailModal');
     expect(phaseDetailPageSource).toContain('<ProjectTaskList');

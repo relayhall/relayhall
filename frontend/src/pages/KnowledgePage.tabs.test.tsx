@@ -31,7 +31,7 @@ test('the page has a Search tab, selected first, and a Sources tab, as one APG t
   render(<MemoryRouter><KnowledgePage /></MemoryRouter>);
   const tablist = screen.getByRole('tablist', { name: 'Knowledge view' });
   const tabs = Array.from(tablist.querySelectorAll('[role="tab"]')).map((t) => t.textContent);
-  expect(tabs).toEqual(['Overview', 'Search', 'Sources']);
+  expect(tabs).toEqual(['Overview', 'Search', 'Sources', 'Repositories']);
   expect(screen.getByRole('tab', { name: 'Search' })).toHaveAttribute('aria-selected', 'true');
   const panel = screen.getByRole('tabpanel');
   expect(panel).toHaveAttribute('aria-labelledby', 'knowledge-tab-search');
@@ -78,7 +78,7 @@ test('a Project owner gets an Access tab once the core says so, and it lists the
   serveAccess({ role: 'user', scopes: ['projects:read', 'projects:write'] }, { status: 200, body: ownerAnswer });
   render(<MemoryRouter><KnowledgePage /></MemoryRouter>);
   const tab = await screen.findByRole('tab', { name: 'Access' });
-  expect(Array.from(screen.getByRole('tablist', { name: 'Knowledge view' }).querySelectorAll('[role="tab"]')).map((t) => t.textContent)).toEqual(['Overview', 'Search', 'Sources', 'Access']);
+  expect(Array.from(screen.getByRole('tablist', { name: 'Knowledge view' }).querySelectorAll('[role="tab"]')).map((t) => t.textContent)).toEqual(['Overview', 'Search', 'Sources', 'Repositories', 'Access']);
   fireEvent.click(tab);
   expect(await screen.findByRole('heading', { name: 'Owned project' })).toBeInTheDocument();
   expect(screen.getByRole('tabpanel')).toHaveAttribute('aria-labelledby', 'knowledge-tab-access');
@@ -158,7 +158,7 @@ test('the Notes tab appears only when a queryable source declares notes support,
   render(<MemoryRouter><KnowledgePage /></MemoryRouter>);
   const notesTab = await screen.findByRole('tab', { name: 'Notes' });
   expect(Array.from(screen.getByRole('tablist', { name: 'Knowledge view' }).querySelectorAll('[role="tab"]')).map((t) => t.textContent))
-    .toEqual(['Overview', 'Search', 'Sources', 'Notes']);
+    .toEqual(['Overview', 'Search', 'Sources', 'Repositories', 'Notes']);
   // The Notes tab queries nothing until it is opened.
   expect(vi.mocked(authenticatedFetch).mock.calls.some(([u]) => String(u).endsWith('/knowledge-queries'))).toBe(false);
 
@@ -618,7 +618,7 @@ test('KV-G6b+TAB: Graph tab appears when s.notes?.list === true or sourceDeclare
   openKnowledge('/knowledge');
   const graphTab = await screen.findByRole('tab', { name: 'Graph' });
   expect(Array.from(screen.getByRole('tablist', { name: 'Knowledge view' }).querySelectorAll('[role="tab"]')).map((t) => t.textContent))
-    .toEqual(['Overview', 'Search', 'Sources', 'Notes', 'Graph']);
+    .toEqual(['Overview', 'Search', 'Sources', 'Repositories', 'Notes', 'Graph']);
   expect(noteListCalls).toBe(0);
 
   fireEvent.click(graphTab);
@@ -668,6 +668,7 @@ test('KV-G6b+TAB: ?tab=graph drills from Overview Clusters to Cluster Notes, pre
   expect(await screen.findByRole('tab', { name: 'Graph' })).toHaveAttribute('aria-selected', 'true');
   const clusterBtn = await screen.findByRole('button', { name: /Shared vault/i });
   fireEvent.click(clusterBtn);
+  fireEvent.click(screen.getByRole('button', { name: 'Open project graph' }));
 
   // Level 2: Cluster Notes -> Open note -> Back to Knowledge returns to ?tab=graph&source=<id>
   const openNoteLink = await screen.findByRole('link', { name: /Open in reader/i });
@@ -692,4 +693,42 @@ test('KV-G6b+TAB: ?tab=graph falls back to Search for a viewer without graph-cap
   await waitFor(() => expect(screen.getByRole('tab', { name: 'Search' })).toHaveAttribute('aria-selected', 'true'));
   expect(screen.queryByRole('tab', { name: 'Graph' })).toBeNull();
   await waitFor(() => expect(window.location.search).toBe(''));
+});
+
+test('CodeMap RM-5: Repositories tab renders CodeMap explorer output in scrollable codemap-explorer-output container', async () => {
+  const repoId = 'f1111111-1111-4111-8111-111111111111';
+  const repo = {
+    id: repoId,
+    slug: 'relayhall/very-long-repository-slug-for-narrow-mobile-wrapping-check',
+    url: 'https://git.example.test/relayhall/very-long-repository-slug-for-narrow-mobile-wrapping-check.git',
+    defaultBranch: 'main',
+    state: 'ready',
+    syncState: 'synced',
+    serviceId: SOURCE.id,
+    extraBranches: [],
+    releaseGlobs: [],
+    maxTrackedBranches: 3,
+    attachments: [],
+  };
+  vi.mocked(authenticatedFetch).mockImplementation(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith('/principals/me')) return ok({ principal: { id: 'd1111111-1111-4111-8111-111111111111', kind: 'human', handle: 'holder', status: 'active' } });
+    if (url.endsWith('/knowledge-source-administration')) return { ok: false, status: 403, json: async () => ({}) } as Response;
+    if (url.endsWith('/knowledge-sources')) return ok({ sources: [SOURCE] });
+    if (url.includes(`/knowledge-repositories/${repoId}`)) return ok({ success: true, repository: repo });
+    if (url.includes('/knowledge-repositories')) return ok({ success: true, repositories: [repo] });
+    if (url.includes(`/code-map/repos/${repoId}/status`)) {
+      return ok({ success: true, state: 'ready', longToken: 'X'.repeat(180) });
+    }
+    throw new Error('unexpected read ' + url);
+  });
+
+  openKnowledge('/knowledge?tab=repositories');
+  const openBtn = await screen.findByRole('button', { name: 'Inspect' });
+  fireEvent.click(openBtn);
+  const statusBtn = await screen.findByRole('button', { name: 'Status' });
+  fireEvent.click(statusBtn);
+  const pre = await screen.findByText(/longToken/);
+  expect(pre.tagName).toBe('PRE');
+  expect(pre).toHaveClass('codemap-explorer-output');
 });

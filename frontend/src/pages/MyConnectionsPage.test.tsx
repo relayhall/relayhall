@@ -16,7 +16,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import axe from 'axe-core';
 import { MemoryRouter } from 'react-router-dom';
@@ -52,6 +52,7 @@ const CONNECTOR_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const INSTRUCTIONS = {
   boardEndpoint: 'https://board.example/api',
   bootstrapLine: 'You have a RelayHall board at https://board.example/api.',
+  bootstrapPrompt: 'Connect to the RelayHall MCP server at https://board.example/api/mcp using the token in your secure store.',
   mcpConfig: {
     claudeCode: { mcpServers: { relayhall: { headers: { Authorization: 'Bearer <paste your connection credential here>' } } } },
     codex: '[mcp_servers.relayhall]',
@@ -169,11 +170,12 @@ describe('My connections', () => {
       if (!match) continue;
       expect(['me', CONNECTOR_ID]).toContain(match[1]);
     }
-    // This session is NOT root, so the tab never asks for the object grants it
-    // would be refused: it says so instead. The lane widened no gate to reach
-    // them (the arm that would is a bounded question, not a change it made).
+    // Direct object grants dump is replaced by the Access Map link; never fetches /grants.
     expect(urls.some((u) => u.endsWith('/grants'))).toBe(false);
-    expect(screen.getByText('Direct object grants are an administrator view in this release.')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Inspect in Access Map/ })).toHaveAttribute(
+      'href',
+      `/admin/access-map?centre=connector%3A${CONNECTOR_ID}`,
+    );
   });
 
   it('RE-SHOWS the instructions around the placeholder — never a credential', async () => {
@@ -181,6 +183,10 @@ describe('My connections', () => {
     renderPage();
     await waitFor(() => expect(screen.getByText('Laptop')).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: /Setup/ }));
+    expect(screen.getByRole('tablist', { name: 'Setup options' })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('tab', { name: /2\. Agent Bootstrap/ }));
+    expect(screen.getByTestId('setup-bootstrap-prompt')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('tab', { name: /3\. Technical details/ }));
     await waitFor(() => {
       expect(screen.getByText('Paste this into your agent and let it configure itself.')).toBeInTheDocument();
     });
@@ -217,6 +223,8 @@ describe('My connections', () => {
     renderPage();
     await waitFor(() => expect(screen.getByText('Laptop')).toBeInTheDocument());
     await userEvent.click(screen.getByRole('button', { name: /Setup/ }));
+    expect(screen.queryByTestId('install-line')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('tab', { name: /3\. Technical details/ }));
     await waitFor(() => {
       expect(screen.getByText('Paste this into your agent and let it configure itself.')).toBeInTheDocument();
     });
@@ -292,113 +300,89 @@ describe('Advanced chain disclosure and credential context', () => {
   } as Response);
   const root = response({ success: true, principal: { id: 'me', handle: 'ada', role: 'admin' }, scopes: ['root', 'tasks:read'] });
 
-  it('does not call loading, inaccessible, or failed chain details empty', async () => {
+  it('does not call loading or failed warrant chain details empty and never fetches /grants', async () => {
     let release!: (value: Response) => void;
     const pending = new Promise<Response>((resolve) => { release = resolve; });
     arm([CONNECTION], { '/warrants': pending });
     renderPage();
     await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }));
     expect(screen.getByText('Loading warrants…')).toBeInTheDocument();
-    expect(screen.getByText('Direct object grants are an administrator view in this release.')).toBeInTheDocument();
     expect(screen.queryByText('This connection holds no warrant.')).not.toBeInTheDocument();
-    expect(screen.queryByText(/No direct standing object grants/)).not.toBeInTheDocument();
     expect(fetchMock.mock.calls.some(([url]: any[]) => String(url).endsWith('/grants'))).toBe(false);
+    expect(screen.getByRole('link', { name: /Inspect in Access Map/ })).toHaveAttribute(
+      'href',
+      `/admin/access-map?centre=connector%3A${CONNECTOR_ID}`,
+    );
     await act(async () => { release(response({ success: true, warrants: [] })); });
     expect(await screen.findByText('This connection holds no warrant.')).toBeInTheDocument();
   });
 
-  it('shows loaded empty only after valid arrays, with direct-grant wording', async () => {
+  it('links to Access Map without calling /principals/:id/grants even for root sessions', async () => {
     arm([CONNECTION], { '/principals/me': root });
     renderPage();
     await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }));
     expect(await screen.findByText('This connection holds no warrant.')).toBeInTheDocument();
-    expect(await screen.findByText('No direct standing object grants were returned for this connection.')).toBeInTheDocument();
-    expect(fetchMock.mock.calls.some(([url]: any[]) => String(url).endsWith(`/principals/${CONNECTOR_ID}/grants`))).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]: any[]) => String(url).endsWith(`/principals/${CONNECTOR_ID}/grants`))).toBe(false);
+    expect(screen.getByRole('link', { name: /Inspect in Access Map/ })).toHaveAttribute(
+      'href',
+      `/admin/access-map?centre=connector%3A${CONNECTOR_ID}`,
+    );
   });
 
-  it('shows only this connection’s loaded warrants and its returned direct grant rows', async () => {
+  it('shows only this connection’s loaded warrants with active summary and Inspect in Access Map handoff', async () => {
     arm([CONNECTION], {
       '/principals/me': root,
       '/warrants': response({ success: true, warrants: [
         { id: 'w1', holderPrincipalId: CONNECTOR_ID, name: 'Task warrant', status: 'active' },
         { id: 'w2', holderPrincipalId: 'foreign', name: 'Foreign warrant', status: 'active' },
       ] }),
-      [`/principals/${CONNECTOR_ID}/grants`]: response({ success: true, grants: [
-        { id: 'g1', verb: 'read', resourceType: 'task', resourceId: null },
-      ] }),
     });
     renderPage();
     await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }));
     expect(await screen.findByText('Task warrant')).toBeInTheDocument();
-    expect(await screen.findByText('read on task (all of that type)')).toBeInTheDocument();
+    expect(screen.getByText(/Active warrants:/)).toBeInTheDocument();
     expect(screen.queryByText('Foreign warrant')).not.toBeInTheDocument();
-    expect(screen.getByText('These direct rows do not summarize inherited or effective access.')).toBeInTheDocument();
     expect(screen.queryByText('This connection holds no warrant.')).not.toBeInTheDocument();
-  });
-
-  it.each([
-    ['missing', { id: 'g1', verb: 'read', resourceType: 'task' }],
-    ['numeric', { id: 'g1', verb: 'read', resourceType: 'task', resourceId: 0 }],
-    ['blank', { id: 'g1', verb: 'read', resourceType: 'task', resourceId: '  ' }],
-  ])('does not render a %s resource id as an all-resource wildcard', async (_kind, grant) => {
-    arm([CONNECTION], {
-      '/principals/me': root,
-      [`/principals/${CONNECTOR_ID}/grants`]: response({ success: true, grants: [grant] }),
-    });
-    renderPage();
-    await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }));
-    expect(await screen.findByText('The board returned an incomplete direct-grant response.')).toBeInTheDocument();
-    expect(screen.queryByText(/all of that type/)).not.toBeInTheDocument();
   });
 
   it('does not treat a failure envelope with rows as a loaded empty result', async () => {
     arm([CONNECTION], {
       '/principals/me': root,
       '/warrants': response({ success: false, warrants: [] }),
-      [`/principals/${CONNECTOR_ID}/grants`]: response({ success: false, grants: [] }),
     });
     renderPage();
     await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }));
     expect(await screen.findByText('The board returned an incomplete warrant response.')).toBeInTheDocument();
-    expect(await screen.findByText('The board returned an incomplete direct-grant response.')).toBeInTheDocument();
     expect(screen.queryByText('This connection holds no warrant.')).not.toBeInTheDocument();
-    expect(screen.queryByText(/No direct standing object grants/)).not.toBeInTheDocument();
   });
 
   it('keeps permission refusals distinct from loaded empty results', async () => {
     arm([CONNECTION], {
       '/principals/me': root,
       '/warrants': response({}, 403),
-      [`/principals/${CONNECTOR_ID}/grants`]: response({}, 403),
     });
     renderPage();
     await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }));
     expect(await screen.findByText('The board did not disclose warrants to this session.')).toBeInTheDocument();
-    expect(await screen.findByText('The board did not disclose direct object grants to this session.')).toBeInTheDocument();
     expect(screen.queryByText('This connection holds no warrant.')).not.toBeInTheDocument();
-    expect(screen.queryByText(/No direct standing object grants/)).not.toBeInTheDocument();
   });
 
   it('keeps malformed successful responses and network failures unknown, then permits retry', async () => {
     arm([CONNECTION], {
       '/principals/me': root,
       '/warrants': response({ success: true, warrants: {} }),
-      [`/principals/${CONNECTOR_ID}/grants`]: response({ success: true, grants: null }),
     });
     renderPage();
     await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }));
     expect(await screen.findByText('The board returned an incomplete warrant response.')).toBeInTheDocument();
-    expect(await screen.findByText('The board returned an incomplete direct-grant response.')).toBeInTheDocument();
     expect(screen.queryByText('This connection holds no warrant.')).not.toBeInTheDocument();
-    expect(screen.queryByText(/No direct standing object grants/)).not.toBeInTheDocument();
     const previous = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (String(url).endsWith('/warrants') || String(url).endsWith('/grants')) throw new Error('offline');
+      if (String(url).endsWith('/warrants')) throw new Error('offline');
       return previous(url, init);
     });
     await userEvent.click(screen.getByRole('button', { name: 'Refresh details' }));
     expect(await screen.findByText('Could not read warrants from the board.')).toBeInTheDocument();
-    expect(await screen.findByText('Could not read direct object grants from the board.')).toBeInTheDocument();
     expect(screen.queryByText('This connection holds no warrant.')).not.toBeInTheDocument();
   });
 
@@ -561,6 +545,7 @@ it('lets an account owner explicitly appoint and revoke Main without replacing c
     }],
   }]);
   renderPage();
+  await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }));
   await userEvent.click(await screen.findByRole('button', { name: 'Appoint as Main' }));
   await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) =>
     String(url).endsWith('/owner-control') && JSON.parse(init.body).enabled === true)).toBe(true));
@@ -568,7 +553,6 @@ it('lets an account owner explicitly appoint and revoke Main without replacing c
   expect(await screen.findByText(/Main appointed\. MCP credentials derive your Account role; other credentials stay at their scopes recorded at issue unless lifted\./)).toBeInTheDocument();
   expect(screen.queryByText(/for your owned resources/i)).not.toBeInTheDocument();
   expect(screen.queryByText(/Existing credential limits still apply/i)).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole('button', { name: 'Advanced' }));
   expect(screen.getByText(/Scopes recorded at issue:/)).toBeInTheDocument();
   expect(screen.getByText(/Authority source:/)).toBeInTheDocument();
   expect(screen.getByText('account-role')).toBeInTheDocument();
@@ -579,8 +563,9 @@ it('shows an existing Main appointment, states per-key Main reach and re-appoint
     ok:false,status:403,json:async()=>({error:'The owning account must make this change'}),
   }});
   renderPage();
-  expect(await screen.findByText(/Keys on this Main connection:/)).toBeInTheDocument();
-  expect(screen.getByText(/Re-appointing as Main seeds non-MCP keys again, so an earlier lift on a non-MCP key must be repeated/)).toBeInTheDocument();
+  await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }));
+  expect(await screen.findByText(/Credentials on this Main connector:/)).toBeInTheDocument();
+  expect(screen.getByText(/Re-appointing as Main seeds non-MCP credentials again, so an earlier lift on a non-MCP credential must be repeated/)).toBeInTheDocument();
   await userEvent.click(await screen.findByRole('button', {name:'Remove Main appointment'}));
   expect(await screen.findByText('The owning account must make this change')).toBeInTheDocument();
 });
@@ -628,6 +613,7 @@ it('E705 / d19: Appoint as Main runs the step-up flow when challenged with STEP_
   });
   const user = userEvent.setup();
   renderPage();
+  await user.click(await screen.findByRole('button', { name: 'Advanced' }));
   await user.click(await screen.findByRole('button', { name: 'Appoint as Main' }));
   const dialog = await screen.findByRole('dialog', { name: 'Confirm edit' });
   expect(within(dialog).getByText(`principal.owner_control:${CONNECTION.principalId}`)).toBeInTheDocument();
@@ -733,6 +719,7 @@ it('S5 / d10 (E199, E200, E714): OAUTH_MAIN_TRANSITION_REQUIRED opens the OAuth 
 
   const user = userEvent.setup();
   renderPage();
+  await user.click(await screen.findByRole('button', { name: 'Advanced' }));
   await user.click(await screen.findByRole('button', { name: 'Appoint as Main' }));
 
   expect(await screen.findByRole('heading', { name: 'Review OAuth Main transition' })).toBeInTheDocument();
@@ -757,40 +744,39 @@ it('S5 / d10 (E199, E200, E714): OAUTH_MAIN_TRANSITION_REQUIRED opens the OAuth 
 });
 
 describe('connection permissions entry and live agents', () => {
-  it('keeps the multi-credential choice labelled and accessible in Setup and Advanced', async () => {
+  it('E1519: keeps the multi-credential choice in Advanced Credentials (never floating in Setup)', async () => {
     arm([multiLive()], { '/principals/me': ownerMe });
     const user = userEvent.setup();
     const { container } = renderPage();
     await user.click(await screen.findByRole('button', { name: 'Setup' }));
-    const selector = screen.getByRole('combobox', { name: 'Credential to edit' });
-    // Several credentials: the picker starts on no pick, and the permissions
-    // entry waits for one (E476 finding).
-    expect(selector).toHaveValue('');
-    expect(screen.getByRole('button', { name: 'Edit permissions' })).toBeDisabled();
-    await user.tab();
-    await user.tab();
-    expect(document.activeElement).toBe(selector);
+    expect(screen.getByRole('tablist', { name: 'Setup options' })).toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: 'Credential to edit' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit permissions' })).not.toBeInTheDocument();
     const violations = async () => (await axe.run(container, {
       rules: { 'color-contrast': { enabled: false } }, resultTypes: ['violations'],
     })).violations.map(({ id }) => id);
     expect(await violations()).toEqual([]);
+
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    const selector = screen.getByRole('combobox', { name: 'Credential to edit' });
+    // Several credentials: the picker starts on no pick inside Credentials & Technical Setup.
+    expect(selector).toHaveValue('');
     await user.selectOptions(selector, 'api-credential');
-    await user.click(screen.getByRole('button', { name: 'Edit permissions' }));
+    expect(selector).toHaveValue('api-credential');
     expect(await violations()).toEqual([]);
   });
-  it('edits the expressly selected live MCP credential after Setup, with exact-ID step-up', async () => {
+  it('edits the expressly selected live MCP credential in Advanced, with exact-ID step-up', async () => {
     arm([multiLive()], {
       '/principals/me': ownerMe,
       '/credentials/mcp-credential': { ok: true, status: 200, json: async () => ({ success: true }) },
     });
     const user = userEvent.setup();
     renderPage();
-    await user.click(await screen.findByRole('button', { name: 'Setup' }));
+    await user.click(await screen.findByRole('button', { name: 'Advanced' }));
     const selector = screen.getByRole('combobox', { name: 'Credential to edit' });
     expect(selector).toHaveValue('');
     expect(within(selector).getByRole('option', { name: /Laptop MCP · mcp · live · mcp-credential/ })).toBeInTheDocument();
     await user.selectOptions(selector, 'mcp-credential');
-    await user.click(screen.getByRole('button', { name: 'Edit permissions' }));
     expect(screen.getByText('mcp-public')).toBeInTheDocument();
     expect(screen.getByText(/mcp — accepted through the MCP endpoint/)).toBeInTheDocument();
     await user.click(screen.getByRole('checkbox', { name: 'tasks:write' }));
@@ -903,10 +889,15 @@ describe('connection permissions entry and live agents', () => {
     const transport = screen.getByRole('combobox', { name: 'Credential transport' });
     expect(within(transport).getAllByRole('option').map(option => option.getAttribute('value'))).toEqual(['any', 'mcp', 'api']);
   });
-  it('opens the permissions editor directly from Setup', async () => {
+  it('E1519: Setup opens the 3-option Connect Wizard guide with no dangling Edit permissions control', async () => {
     arm([CONNECTION]); renderPage(); const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Setup' }));
-    await user.click(screen.getByRole('button', { name: 'Edit permissions' }));
+    expect(screen.queryByRole('button', { name: 'Edit permissions' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: 'Credential to edit' })).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /1\. Step-by-step & Download/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: /2\. Agent Bootstrap/ })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /3\. Technical details/ })).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: 'Advanced' }));
     expect(screen.getByText('Scopes on this credential')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save permissions' })).toBeDisabled();
     expect(screen.queryByRole('combobox', { name: 'Credential to edit' })).not.toBeInTheDocument();
@@ -930,7 +921,8 @@ describe('one composition for every connection (E803 item 1)', () => {
   it('lists each live key of a Main connection in its own block, with its scopes as scope chips', async () => {
     arm([{ ...multiLive(['tasks:read', 'reports:read']), ownerControl: true }]);
     renderPage();
-    const block = (await screen.findByRole('heading', { level: 3, name: 'Keys on this Main connection:' })).closest('section')!;
+    await userEvent.click(await screen.findByRole('button', { name: 'Advanced' }));
+    const block = (await screen.findByRole('heading', { level: 3, name: 'Credentials on this Main connector:' })).closest('section')!;
     expect(block).toHaveClass('conn-keys');
     const chips = within(block).getByRole('list', { name: 'Scopes recorded at issue on Laptop API' });
     const scopes = within(chips).getAllByRole('listitem');
@@ -990,12 +982,354 @@ describe('one composition for every connection (E803 item 1)', () => {
     }
     expect(new Set(firstClasses).size).toBe(firstClasses.length);
     expect(new Set(assignedAreas).size).toBe(assignedAreas.length);
-    expect(firstClasses).toContain('conn-item-cap');
+    expect(firstClasses).toContain('conn-item-caps');
     expect(assignedAreas).toContain('cap');
-    expect(sheet.indexOf('.conn-item-row > .conn-item-cap')).toBeGreaterThan(sheet.indexOf('.conn-item-row > .conn-status'));
+    expect(sheet.indexOf('.conn-item-row > .conn-item-caps')).toBeGreaterThan(sheet.indexOf('.conn-item-row > .conn-status'));
     expect(rowNode.querySelector('.conn-item-cap')?.textContent).toBe('Object access: All Account items (Main)');
     const mobileBlock = sheet.slice(sheet.indexOf('@media (max-width: 640px)'));
     expect(mobileBlock).toMatch(/grid-template-areas:\s*"title state"\s+"cap cap"\s+"meta meta"\s+"tools tools"/);
-    expect(mobileBlock).toMatch(/\.conn-item-row > \.conn-item-cap \{[^}]*justify-self:\s*start;[^}]*max-width:\s*100%;[^}]*white-space:\s*normal;/);
+    expect(mobileBlock).toMatch(/\.conn-item-row > \.conn-item-caps \{[^}]*justify-self:\s*start;[^}]*max-width:\s*100%;[^}]*white-space:\s*normal;/);
   });
+
+  it('A10: wraps multiple capability badges inside .conn-item-caps without CSS Grid overlap', async () => {
+    const multiBadgeConn = {
+      ...CONNECTION,
+      service: {
+        ...CONNECTION.service,
+        selectability: 'on_approval' as const,
+        decisionWakeEnabled: true,
+        status: 'active',
+      },
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/principals/me')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, principal: { id: 'me', handle: 'ada', role: 'admin' }, scopes: ['root'], delegableScopes: ['tasks:read', 'services:read'] }) } as Response;
+      }
+      if (url.endsWith('/principals/me/connectors')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, connectors: [multiBadgeConn] }) } as Response;
+      }
+      if (url.endsWith('/projects')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, projects: [] }) } as Response;
+      }
+      if (url.endsWith('/auth/step-up/capabilities')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, canWebAuthn: false, canTotp: false }) } as Response;
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response;
+    });
+
+    render(<MemoryRouter><MyConnectionsPage /></MemoryRouter>);
+    await screen.findByText('Laptop');
+    const rowNode = document.querySelector('.conn-item-row') as HTMLElement;
+    expect(rowNode).not.toBeNull();
+
+    // Only one direct .conn-item-caps child occupies grid-area: cap (no sibling overlap)
+    const capContainers = Array.from(rowNode.children).filter((el) => el.classList.contains('conn-item-caps'));
+    expect(capContainers).toHaveLength(1);
+    const directCaps = Array.from(rowNode.children).filter((el) => el.classList.contains('conn-item-cap'));
+    expect(directCaps).toHaveLength(0);
+
+    const badges = Array.from(capContainers[0].querySelectorAll('.conn-item-cap'));
+    expect(badges.map((b) => b.textContent?.trim())).toEqual([
+      'Object access: All Account items',
+      'Selectable: on approval',
+      'Decision wake',
+    ]);
+    for (const badge of badges) {
+      expect(badge.classList.contains('conn-status')).toBe(true);
+    }
+  });
+});
+
+
+it('E1112: a flagged Connector can always be unflagged and retired from My connections', async () => {
+  const SVC_ID = '11111111-1111-4111-8111-111111111111';
+  const REV = 'rev-conn-1';
+  let flagged = true;
+  let retired = false;
+  const calls: Array<{ url: string; method: string; body?: any; headers?: any }> = [];
+
+  fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    if (method !== 'GET') calls.push({ url, method, body, headers: init?.headers });
+
+    if (url.endsWith('/principals/me')) {
+      return { ok: true, status: 200, json: async () => ({ success: true, principal: { id: 'me', handle: 'ada', role: 'admin' }, scopes: ['root'], delegableScopes: ['tasks:read', 'services:read'] }) } as Response;
+    }
+    if (url.endsWith('/principals/me/connectors')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          connectors: [{
+            ...CONNECTION,
+            connectorOrigin: 'registry',
+            status: retired ? 'disabled' : 'active',
+            service: {
+              ...CONNECTION.service,
+              id: SVC_ID,
+              status: retired ? 'retired' : 'published',
+              revision: REV,
+              decisionWakeEnabled: flagged,
+            },
+          }],
+          instructions: INSTRUCTIONS,
+          mayLoosenCredentialTransport: false,
+        }),
+      } as Response;
+    }
+    if (url.endsWith('/warrants')) return { ok: true, status: 200, json: async () => ({ success: true, warrants: [] }) } as Response;
+    if (url.includes('/grants')) return { ok: true, status: 200, json: async () => ({ success: true, grants: [] }) } as Response;
+    if (url.endsWith(`/services/${SVC_ID}/owner-plane`) && method === 'PATCH') {
+      if (!body?.stepUpToken) {
+        return {
+          ok: false,
+          status: 403,
+          json: async () => ({
+            success: false,
+            code: 'STEP_UP_REQUIRED',
+            stepUp: { error: 'insufficient_user_authentication', action: 'service.decision_wake.set', targetId: SVC_ID, methods: ['password'], expiresInSeconds: 300 },
+          }),
+        } as Response;
+      }
+      flagged = false;
+      return { ok: true, status: 200, json: async () => ({ success: true, service: { id: SVC_ID, name: 'Laptop', decisionWakeEnabled: false } }) } as Response;
+    }
+    if (url.endsWith(`/services/${SVC_ID}/retire`) && method === 'POST') {
+      retired = true;
+      flagged = false;
+      return { ok: true, status: 200, json: async () => ({ success: true, service: { id: SVC_ID, status: 'retired', decisionWakeEnabled: false } }) } as Response;
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true }) } as Response;
+  });
+
+  render(<MemoryRouter><MyConnectionsPage /></MemoryRouter>);
+  expect(await screen.findByText('Decision wake')).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Advanced' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Unflag decision wake' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Confirm edit' }));
+  expect(await screen.findByText(/Decision wake disabled for Laptop/i)).toBeInTheDocument();
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Retire connector' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Yes, retire connector' }));
+  expect(await screen.findByText(/Retired Laptop/i)).toBeInTheDocument();
+
+  expect(calls.some((c) => c.url.endsWith(`/services/${SVC_ID}/owner-plane`) && c.body?.decisionWakeEnabled === false && c.body?.stepUpToken === 'single-use')).toBe(true);
+  expect(calls.some((c) => c.url.endsWith(`/services/${SVC_ID}/retire`) && c.method === 'POST')).toBe(true);
+});
+
+it('X3 §2.1 & §10 row 24: sets, step-up removes, and displays audit trail for Automation Connector mark, hiding remove when derived', async () => {
+  const SVC_AUTO = '22222222-2222-4222-8222-222222222222';
+  const SVC_DERIVED = '33333333-3333-4333-8333-333333333333';
+  let marked = false;
+  let markedBy: string | null = null;
+  let markedAt: string | null = null;
+  const calls: Array<{ url: string; method: string; body?: any }> = [];
+
+  fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    if (method !== 'GET') calls.push({ url, method, body });
+
+    if (url.endsWith('/principals/me')) {
+      return { ok: true, status: 200, json: async () => ({ success: true, principal: { id: 'me', handle: 'ada', role: 'member' }, scopes: ['tasks:read', 'services:read'], delegableScopes: ['tasks:read', 'services:read'] }) } as Response;
+    }
+    if (url.endsWith('/principals/me/connectors')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          connectors: [
+            {
+              ...CONNECTION,
+              principalId: 'conn-person-1',
+              connectorOrigin: 'registry',
+              service: {
+                ...CONNECTION.service,
+                id: SVC_AUTO,
+                name: 'Human Laptop',
+                automationMarked: marked,
+                automationMarkStored: marked,
+                automationMarkDerived: false,
+                automationMarkedByPrincipalId: markedBy,
+                automationMarkedAt: markedAt,
+              },
+            },
+            {
+              ...CONNECTION,
+              principalId: 'conn-derived-1',
+              handle: 'org-runner',
+              connectorOrigin: 'registry',
+              service: {
+                ...CONNECTION.service,
+                id: SVC_DERIVED,
+                slug: 'org-runner',
+                name: 'Org Runner',
+                automationMarked: true,
+                automationMarkStored: false,
+                automationMarkDerived: true,
+                automationMarkedByPrincipalId: null,
+                automationMarkedAt: null,
+              },
+            },
+          ],
+          instructions: INSTRUCTIONS,
+          mayLoosenCredentialTransport: false,
+        }),
+      } as Response;
+    }
+    if (url.endsWith('/warrants')) return { ok: true, status: 200, json: async () => ({ success: true, warrants: [] }) } as Response;
+    if (url.includes('/grants')) return { ok: true, status: 200, json: async () => ({ success: true, grants: [] }) } as Response;
+    if (url.endsWith(`/services/${SVC_AUTO}/automation-mark`) && method === 'PUT') {
+      if (body?.automationMarked === false && !body?.stepUpToken) {
+        return {
+          ok: false,
+          status: 403,
+          json: async () => ({
+            success: false,
+            code: 'STEP_UP_REQUIRED',
+            stepUp: { error: 'insufficient_user_authentication', action: 'service.automation_mark.remove', targetId: SVC_AUTO, methods: ['password'], expiresInSeconds: 300 },
+          }),
+        } as Response;
+      }
+      marked = Boolean(body?.automationMarked);
+      markedBy = 'me';
+      markedAt = '2026-12-04T10:15:00.000Z';
+      return { ok: true, status: 200, json: async () => ({ success: true, automationMarked: marked }) } as Response;
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true }) } as Response;
+  });
+
+  render(<MemoryRouter><MyConnectionsPage /></MemoryRouter>);
+  expect(await screen.findByText('Human Laptop')).toBeInTheDocument();
+  expect(screen.getByText('Automation Connector (non-person owner)')).toBeInTheDocument();
+  for (const advBtn of screen.getAllByRole('button', { name: 'Advanced' })) {
+    fireEvent.click(advBtn);
+  }
+  expect(screen.getByText(/Permanently marked as an Automation Connector/i)).toBeInTheDocument();
+
+  // Set mark (no step-up needed)
+  fireEvent.click(screen.getByRole('button', { name: 'Mark as Automation Connector' }));
+  expect(await screen.findByText(/Human Laptop is now marked as an Automation Connector/i)).toBeInTheDocument();
+  expect(await screen.findByText(/Automation mark set by you on/i)).toBeInTheDocument();
+  // Only the non-derived connector gets the Remove button
+  const removeButtons = screen.getAllByRole('button', { name: 'Remove automation mark' });
+  expect(removeButtons).toHaveLength(1);
+
+  // Remove mark requires step-up
+  fireEvent.click(removeButtons[0]);
+  fireEvent.click(await screen.findByRole('button', { name: 'Confirm edit' }));
+  expect(await screen.findByText(/Removed the Automation Connector mark from Human Laptop/i)).toBeInTheDocument();
+  expect(calls.some((c) => c.url.endsWith(`/services/${SVC_AUTO}/automation-mark`) && c.body?.automationMarked === false && c.body?.stepUpToken === 'single-use')).toBe(true);
+});
+
+it('cc4f503e: regular non-root owner sees Retire connector on own registry connector, retires via /principals/me/connectors/:id/retire, and hides on retired or OAuth connectors', async () => {
+  const CONN_ID = '44444444-4444-4444-8444-444444444444';
+  const SVC_ID = '55555555-5555-4555-8555-555555555555';
+  const OAUTH_CONN_ID = '66666666-6666-4666-8666-666666666666';
+  const REV = 'rev-qa-2';
+  let retired = false;
+  const calls: Array<{ url: string; method: string; headers?: HeadersInit }> = [];
+
+  fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    if (method !== 'GET') calls.push({ url, method, headers: init?.headers });
+
+    if (url.endsWith('/principals/me')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          principal: { id: 'p-qa2', handle: 'test-qa-2', role: 'user' },
+          scopes: ['tasks:read', 'tasks:write'],
+          delegableScopes: ['tasks:read'],
+        }),
+      } as Response;
+    }
+    if (url.endsWith('/principals/me/connectors')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          connectors: [
+            {
+              ...CONNECTION,
+              principalId: CONN_ID,
+              handle: 'test-qa-2-connector',
+              displayName: 'QA2 Laptop',
+              connectorOrigin: 'registry',
+              status: retired ? 'disabled' : 'active',
+              service: {
+                ...CONNECTION.service,
+                id: SVC_ID,
+                slug: 'qa2-laptop',
+                name: 'QA2 Laptop',
+                status: retired ? 'retired' : 'published',
+                revision: REV,
+              },
+            },
+            {
+              ...CONNECTION,
+              principalId: OAUTH_CONN_ID,
+              handle: 'qa2-oauth',
+              displayName: 'QA2 OAuth Client',
+              connectorOrigin: 'oauth',
+              status: 'active',
+              service: {
+                ...CONNECTION.service,
+                id: 'oauth:qa2-oauth',
+                slug: 'qa2-oauth',
+                name: 'QA2 OAuth Client',
+                status: 'published',
+                runtimeMode: 'oauth',
+                revision: null,
+              },
+            },
+          ],
+          instructions: INSTRUCTIONS,
+          mayLoosenCredentialTransport: false,
+        }),
+      } as Response;
+    }
+    if (url.endsWith('/warrants')) return { ok: true, status: 200, json: async () => ({ success: true, warrants: [] }) } as Response;
+    if (url.includes('/grants')) return { ok: true, status: 200, json: async () => ({ success: true, grants: [] }) } as Response;
+    if (url.endsWith(`/principals/me/connectors/${CONN_ID}/retire`) && method === 'POST') {
+      retired = true;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, service: { id: SVC_ID, status: 'retired', decisionWakeEnabled: false } }),
+      } as Response;
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true }) } as Response;
+  });
+
+  render(<MemoryRouter><MyConnectionsPage /></MemoryRouter>);
+  expect(await screen.findByText('QA2 Laptop')).toBeInTheDocument();
+  expect(screen.getByText('QA2 OAuth Client')).toBeInTheDocument();
+  for (const advBtn of screen.getAllByRole('button', { name: 'Advanced' })) {
+    fireEvent.click(advBtn);
+  }
+  expect(screen.getByText(/Retiring disables this connector permanently, revokes its credentials, and clears any decision wake flag\./i)).toBeInTheDocument();
+
+  const retireButtons = screen.getAllByRole('button', { name: 'Retire connector' });
+  expect(retireButtons).toHaveLength(1);
+
+  fireEvent.click(retireButtons[0]);
+  expect(screen.getByRole('alertdialog', { name: 'Retire QA2 Laptop?' })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Yes, retire connector' }));
+
+  expect(await screen.findByText(/Retired QA2 Laptop\. Decision wake is cleared and credentials are revoked\./i)).toBeInTheDocument();
+  expect(calls.some((c) => c.url.endsWith(`/principals/me/connectors/${CONN_ID}/retire`) && c.method === 'POST')).toBe(true);
+  expect(calls.some((c) => c.url.includes(`/services/${SVC_ID}/retire`))).toBe(false);
+  expect(screen.queryByRole('button', { name: 'Retire connector' })).not.toBeInTheDocument();
 });

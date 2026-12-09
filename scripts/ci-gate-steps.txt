@@ -6,6 +6,12 @@
 # gate cannot be dropped, and cannot be quietly duplicated into both tiers
 # either. Adding a gate means adding its name here in the same commit.
 #
+# E1230 (drill cadence N2) added a third tier, ci-drills.yml (the mutation
+# drills, nightly, on dispatch and on ci-drills/** pushes). The rule is the
+# same: each name appears exactly once across ALL the workflows. Splitting a
+# "live and mutation controls" step into its live half (ci-full.yml) and its
+# mutation half (ci-drills.yml) replaced its one name with two, here.
+#
 # The shared bootstrap steps are deliberately absent: `Wait for PostgreSQL to
 # accept connections`, `Bring up the contract database (base schema +
 # migrations)` and `Install backend dependencies` run once per job by design,
@@ -25,6 +31,7 @@ Check publication allowlist matches the tree
 Test setup and backup failure boundaries
 Prove a fresh install provisions its key sets
 Prove the fresh-install test itself
+Prove install-stack and setup E1124/E1126 contracts
 Keep every file LF in a core.autocrlf=true clone
 Prove the line-endings gate itself
 Test publication failure boundaries
@@ -64,10 +71,18 @@ Check the brand asset set
 Prove the brand-asset gate itself
 Pin every Node image to a patched release by digest
 Prove the Node base-image gate itself
+Enforce dependency licence policy (F5 N8)
+Prove the dependency licence gate itself
+Verify CycloneDX 1.6 SBOMs and source-offer boundary
+Prove the SBOM and source-offer gate itself
+Enforce container npm ci, non-Node digest pins, and OCI labels
+Prove the container packaging gate itself
 Reject private deployment residue
 Prove the residue gate's pattern loader
 Validate Compose configuration
 List/point authorization parity (08f42f36)
+SETGOV seed-census fast backstop and projection oracles (6cd12685, E1158)
+SETGOV executed seed projection against PostgreSQL 16 (6cd12685)
 Project-bounded selector form, live (95572530)
 Task create/move target Project authorization (9c177e6a)
 Project to Task Grant inheritance
@@ -81,7 +96,9 @@ Mint target authorization (45e7110a)
 Grant and credential requests file, decide, collect and revoke, live (785e1eed P1-B, P1-B-2)
 Internal execution keys are never request fields, live (7c77fcf3)
 Server-written Task columns are never request fields, live (c3880767)
+Success criteria mutation drill (c3880767)
 Approvals hub view, live (b1e3b16d)
+My requests chain, live (aa3f2a58)
 Assignment grant expiry, live (785e1eed P2-B)
 Grant and credential request mutation controls (785e1eed P1-B, P1-B-2)
 Report link authorization (aad1894b, 91af25a6)
@@ -92,12 +109,15 @@ Telemetry receiver limits, two-client race (beac9c79)
 MCP-derived agent sessions (35b73092)
 Day-one connection acceptance (6e25ae48, 3f145fa3)
 The password act (bc5cd9f0)
+Charter approval audit mutation drill (bc5cd9f0)
 Step-up through the Identity provider (a3e76724)
 CLI hand-off schema, live (E560 CS-1)
 CLI hand-off routes and act session, live (E560 CS-2)
+Connector pairing reservation and single-use exchange, live (E1324 LC-L3)
 CLI hand-off mutation controls (E560 CS-2)
 Step-up grace window and batch approval, live (W95 0ea090b2)
 Step-up grace window and batch approval mutation controls (W95 0ea090b2)
+Step-up batch credential and Warrant approval, live (E1425 S5)
 Knowledge fan-out set and board authorization (0b4b779b)
 Directory group carriage, live (74e02a05)
 Task write-field contract (9c3a1aa4, 7d38a6e0)
@@ -108,11 +128,13 @@ Retry contract against a real PostgreSQL (fb06c930, owner ruling 94ecf329)
 Dependency graph concurrency and Brief authorization
 Blueprint document policy and census real-red controls (7e202fca)
 Blueprint canonical runtime and gate real-red controls (7e202fca)
+Blueprint descriptor and setup, live (7e202fca)
 Blueprint MCP real-red controls in isolated source (7e202fca)
 Three clean Blueprint installations and portability (7e202fca)
 Prove the SSO login-drill oracles (cba66ebb, 533db731)
 Prove the SETGOV drill oracles (bbec04de, annex 85a2218d)
 Immutable Personality versions and production API contract
+Personality live mutation controls
 Boot check on the compiled build (the artefact the container runs)
 Prove the SETGOV contract census and its normaliser anchor (bbec04de)
 Prove the orchestration-configuration drill oracles (590c638a)
@@ -120,7 +142,8 @@ Orchestration configuration reaches the compiled process (590c638a)
 Native verification evidence, authority and session correlation (6b8af7d6)
 Native verification session privacy mutation controls (1444cc80)
 Task activity attribution, authority and isolation, live (b595b3b0)
-Task agent writes, live and mutation controls (62fc7bef)
+Task agent writes, live (62fc7bef)
+Task agent writes mutation controls (62fc7bef)
 Task session linkage, live (dac2ca71)
 Reviewer supersession link, verify act and Report read, live (3ed090df)
 Task Report link door, soft unlink and evidence protection, live (f3322b25)
@@ -160,7 +183,8 @@ Notifications and Timeline, live (5854f0d6)
 Action Center queue for agents, live (E467)
 Knowledge write door through the router and MCP, live (b796067e)
 Knowledge default search scope through the router and MCP, live (40e0e542)
-Shared-area writer list, live and mutation controls (549cc51f)
+Shared-area writer list, live (549cc51f)
+Shared-area writer list mutation controls (549cc51f)
 Knowledge search console door, live (F14 1fd5de08)
 Knowledge Sources tab reads, live (F14-3a)
 Knowledge Access tab read, live (F14-3b)
@@ -196,10 +220,14 @@ Subtask structure verbs through the router and MCP, live (2bc7b303)
 Phase reorder over REST, MCP and the CLI, live (c3853d59)
 Keyed bulk archive retry and read-back, live (2bc7b303)
 Map Reports display: per-Account counts and the stored mode, live (742fae98)
-Plugin availability and settings, live and mutation controls (bedf50cc)
-Example plugin contract proof, live and mutation controls (bedf50cc)
-Knowledge source registration, live and mutation controls (08792425)
-Knowledge repositories, live and mutation controls (9c73ea38)
+Plugin availability and settings, live (bedf50cc)
+Plugin availability and settings mutation controls (bedf50cc)
+Example plugin contract proof, live (bedf50cc)
+Example plugin contract proof mutation controls (bedf50cc)
+Knowledge source registration, live (08792425)
+Knowledge source registration mutation controls (08792425)
+Knowledge repositories, live (9c73ea38)
+Knowledge repositories mutation controls (9c73ea38)
 Non-UUID path ids refused by name through the router and MCP, live (bc847bd0)
 Agent mint ceiling mutation controls (785e1eed)
 Authority edits in place, live (1a38270d)
@@ -259,10 +287,27 @@ Connector ring mutation controls (E462 S5)
 Verification modes per Task, live (E462 S4b)
 Task authorization planner cost at board size, live (9b761f09)
 Verification modes mutation controls (E462 S4b)
+Shepherd run mutation controls (E1190 S4)
 Connector holds, live (E492 H1)
+Quota overrides, live (F7-QUOTA S2)
+Runner invoker identity, live (runner identity S1)
 Connector holds mutation controls (E492 H1)
 Task authorization planner cost mutation controls (9b761f09)
 Connector hold enrolment mutation controls (E492 H2)
 K8s multi-replica PG LISTEN/NOTIFY /ws fan-out & migration lock, live (eeb383da)
+K8s two-process PG16 multi-replica smoke, live (eeb383da)
 Unified sharing and delegated object roles, live (fce79f19)
+Project-derived knowledge source coverage, live (PAK M K2)
 Messaging gateway core/plugin border and attribution, live (F8)
+Task role profile cross-role guard, live (E1190 S5)
+Check mutation drill anchors (--describe)
+Prove the drill-anchor gate itself
+Verify committed connector signature manifests
+Enforce Blueprints example catalogue size budget
+Connector selectability clearing mutation controls (SD-C2b)
+Content consent acts mutation controls (82ac79c4 CC-2)
+Review lifecycle defects mutation controls (01703f1f)
+Role profile cross-role mutation controls (da785162)
+Check HelpTip documentation articles and anchors
+Prove the HelpTip doc-anchor gate itself
+Invoker disclosure mutation controls (7ad3f3f0)

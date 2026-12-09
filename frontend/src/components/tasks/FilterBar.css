@@ -4,8 +4,8 @@
 
 /* Active Tag Filter Indicator */
 .filter-bar-tag-active:is(.filter-bar) {
-  border-color: var(--status-info);
-  box-shadow: 0 0 0 1px var(--status-info-soft);
+  border-color: var(--border-accent);
+  box-shadow: 0 0 0 1px var(--accent-soft);
 }
 
 .filter-bar-active-tags {
@@ -14,10 +14,10 @@
   gap: var(--space-2);
   flex-wrap: wrap;
   padding: var(--space-2) var(--space-3);
-  background: var(--status-info-soft);
-  color: var(--text-on-fill);
+  background: var(--accent-soft);
+  color: var(--text-primary);
   border-radius: 6px;
-  border: 1px solid var(--status-info-soft);
+  border: 1px solid var(--border-subtle);
 }
 
 .filter-bar-active-tags-label {
@@ -35,11 +35,11 @@
   padding: var(--space-1) var(--space-2);
   /* A second translucent tint drops light-theme information ink below AA. */
   background: var(--bg-elevated);
-  border: 1px solid var(--status-info);
+  border: 1px solid var(--border-accent);
   border-radius: 12px;
   font-size: var(--text-xs);
   font-weight: 600;
-  color: var(--text-info);
+  color: var(--text-accent);
 }
 
 .filter-bar-active-tag-remove {
@@ -48,7 +48,7 @@
   justify-content: center;
   background: transparent;
   border: none;
-  color: var(--text-info);
+  color: var(--text-accent);
   cursor: pointer;
   padding: 0;
   margin-left: 2px;
@@ -115,10 +115,11 @@
   transition: border-color var(--transition-base) var(--ease-out), box-shadow var(--transition-base) var(--ease-out);
 }
 
-.filter-bar-search-input:focus {
+.filter-bar-search-input:focus,
+.filter-bar-search-input:focus-visible {
   outline: none;
-  border-color: var(--accent-color);
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  border-color: var(--border-accent);
+  box-shadow: var(--focus-ring);
 }
 
 .filter-bar-search-input::placeholder {
@@ -218,7 +219,7 @@
 .filter-dropdown-button--active:is(.filter-dropdown-button) {
   background: var(--accent-color);
   border-color: var(--accent-color);
-  color: var(--bg-app);
+  color: var(--text-on-fill);
 }
 
 .filter-badge {
@@ -237,7 +238,7 @@
 
 .filter-dropdown-button--active:is(.filter-dropdown-button) .filter-badge {
   background: var(--scrim-weak);
-  color: var(--bg-app);
+  color: var(--text-on-fill);
 }
 
 .filter-dropdown-menu {
@@ -290,9 +291,11 @@
   transition: border-color 0.15s;
 }
 
-.filter-dropdown-search-input:focus {
+.filter-dropdown-search-input:focus,
+.filter-dropdown-search-input:focus-visible {
   outline: none;
-  border-color: var(--accent-color);
+  border-color: var(--border-accent);
+  box-shadow: var(--focus-ring);
 }
 
 .filter-dropdown-search-input::placeholder {
@@ -386,7 +389,7 @@
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
   background: var(--bg-app);
-  border: 1px solid var(--status-info);
+  border: 1px solid var(--border-accent);
   border-radius: 6px;
   color: var(--text-secondary);
   font-size: var(--text-xs);
@@ -560,8 +563,8 @@
 }
 
 .filter-ownership-toggle--active:is(.filter-ownership-toggle) {
-  border-color: var(--accent-color, var(--status-info));
-  color: var(--accent-color, var(--text-info));
+  border-color: var(--border-accent);
+  color: var(--text-accent);
 }
 
 .filter-owner-select {

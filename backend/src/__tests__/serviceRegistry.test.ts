@@ -17,6 +17,7 @@ jest.mock('../db/connection', () => ({
 jest.mock('../services/AuditService', () => ({ auditService: { record: jest.fn() } }));
 
 import { pool } from '../db/connection';
+import { auditService } from '../services/AuditService';
 import {
   ServiceRegistry,
   ServiceRegistryError,
@@ -31,6 +32,7 @@ interface FakeState {
   head: any | null;
   versions: any[];
   mutations: string[];
+  sqls: string[];
 }
 
 let state: FakeState;
@@ -94,10 +96,11 @@ function armPool(): void {
     }
     if (sql.startsWith('UPDATE services')) {
       state.mutations.push('UPDATE service');
+      state.sqls.push(`SQL:${sql}`);
       // The service layer only asserts on returned rows' mapped fields the
       // tests inspect; reflect status/retired transitions coarsely.
       if (sql.includes("status = 'retired'")) {
-        state.head = headRow({ ...state.head, status: 'retired', retired_at: 'now', revision: 'rotated' });
+        state.head = headRow({ ...state.head, status: 'retired', retired_at: 'now', decision_wake_enabled: false, decision_wake_account_principal_id: null, revision: 'rotated' });
       } else if (sql.includes('current_descriptor_version = $2')) {
         state.head = headRow({ ...state.head, current_descriptor_version: params[1], revision: 'rotated' });
       } else if (/SET status = \$2/.test(sql)) {
@@ -107,11 +110,20 @@ function armPool(): void {
       }
       return { rows: [state.head] };
     }
-    if (sql.startsWith('SELECT content_hash FROM service_descriptor_versions')) {
+    if (sql.startsWith('SELECT content_hash, descriptor FROM service_descriptor_versions')) {
+      // OL-1 (card e8abb985): the publish reads the previous head's body for its diff.
       const found = state.versions.find(
         (v) => v.service_id === params[0] && v.version === params[1],
       );
-      return { rows: found ? [{ content_hash: found.content_hash }] : [] };
+      return { rows: found ? [{ content_hash: found.content_hash, descriptor: found.descriptor }] : [] };
+    }
+    if (sql.startsWith('SELECT COUNT(*)::int AS n, MAX(retired_at) AS last_retired FROM service_descriptor_versions')) {
+      const mine = state.versions.filter((v) => v.service_id === params[0]);
+      const retired = mine.map((v) => v.retired_at).filter(Boolean).sort();
+      return { rows: [{ n: mine.length, last_retired: retired.length ? retired[retired.length - 1] : null }] };
+    }
+    if (sql.startsWith('SELECT version, descriptor FROM service_descriptor_versions WHERE service_id = $1 AND version = ANY($2::int[])')) {
+      return { rows: state.versions.filter((v) => v.service_id === params[0] && params[1].includes(v.version)) };
     }
     if (sql.startsWith('SELECT COALESCE(MAX(version), 0) + 1')) {
       const max = state.versions.filter((v) => v.service_id === params[0])
@@ -152,11 +164,17 @@ function armPool(): void {
       }
       return { rows: [] };
     }
-    if (/SELECT id, kind, status, parent_principal_id, legacy_identity FROM principals/.test(sql)) {
+    if (sql.startsWith('SELECT p.parent_principal_id')) {
+      return { rows: state.head?.principal_id ? [{ account_id: 'acc-1' }] : [] };
+    }
+    if (sql.startsWith('SELECT id, kind, status, parent_principal_id, legacy_identity FROM principals') || /SELECT id, kind, status, parent_principal_id, legacy_identity FROM principals/.test(sql)) {
       return { rows: [{ id: params?.[0], kind: 'human', status: 'active', parent_principal_id: null, legacy_identity: false }] };
     }
     if (/INSERT INTO principals /.test(sql)) {
       return { rows: [{ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }] };
+    }
+    if (sql.startsWith('INSERT INTO connector_tool_settings')) {
+      return { rows: [] };
     }
     throw new Error(`unexpected sql: ${sql.slice(0, 90)}`);
   };
@@ -183,7 +201,7 @@ async function expectError(
 }
 
 beforeEach(() => {
-  state = { head: null, versions: [], mutations: [] };
+  state = { head: null, versions: [], mutations: [], sqls: [] };
   armPool();
 });
 
@@ -392,6 +410,91 @@ describe('descriptor publishing', () => {
   });
 });
 
+describe('option lifecycle OL-1 (card e8abb985): publish diff, audit row, history, diff read', () => {
+  const record = auditService.record as jest.Mock;
+  const withoutOpus = {
+    options: [
+      { ...CLAUDE_CODE_DESCRIPTOR.options[0], values: [{ value: 'claude-fable-5', label: 'Fable 5' }] },
+      CLAUDE_CODE_DESCRIPTOR.options[1],
+    ],
+  };
+
+  beforeEach(async () => {
+    await registry.register({ slug: 'claude-code', name: 'Claude Code', kind: 'connector' }, 'p');
+    record.mockClear();
+  });
+
+  it('the publish answer carries the diff against the previous head (first version: all added)', async () => {
+    const v1 = await registry.publishDescriptor(SERVICE_ID, CLAUDE_CODE_DESCRIPTOR, REVISION, 'p');
+    expect(v1.previousVersion).toBeNull();
+    expect(v1.diff.withdrawn).toEqual([]);
+    expect(v1.diff.added.map((a) => a.address)).toEqual(expect.arrayContaining(['model', 'model=claude-opus-5', 'effort=high']));
+    const v2 = await registry.publishDescriptor(SERVICE_ID, withoutOpus, 'rotated', 'p2');
+    expect(v2.previousVersion).toBe(1);
+    expect(v2.diff.added).toEqual([]);
+    expect(v2.diff.withdrawn).toEqual([
+      { address: 'model=claude-opus-5', kind: 'value', label: 'Opus 5', type: null, convention: 'model' },
+    ]);
+  });
+
+  it('every Connector publish writes the service.descriptor_publish audit row with diff counts; a dry run writes none', async () => {
+    await registry.publishDescriptor(SERVICE_ID, CLAUDE_CODE_DESCRIPTOR, REVISION, 'p');
+    await registry.publishDescriptor(SERVICE_ID, withoutOpus, 'rotated', 'p', { dryRun: true });
+    const rows = record.mock.calls.map((c) => c[0]).filter((r) => r.action === 'service.descriptor_publish');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      resourceType: 'service',
+      resourceId: SERVICE_ID,
+      actor: { principalId: 'p' },
+      metadata: { previousVersion: null, version: 1, diff: { added: 7, withdrawn: 0, changed: 0 } },
+    });
+  });
+
+  it('CONTROL: a plain (non-Connector) Service publish without an audit actor still writes no audit row', async () => {
+    state.head = { ...state.head, kind: 'service' };
+    await registry.publishDescriptor(SERVICE_ID, CLAUDE_CODE_DESCRIPTOR, REVISION, 'p');
+    expect(record.mock.calls.filter((c) => c[0].action === 'service.descriptor_publish')).toHaveLength(0);
+  });
+
+  it('history: withdraw then reintroduce gives two intervals, the label survives, the publisher is named', async () => {
+    await registry.publishDescriptor(SERVICE_ID, CLAUDE_CODE_DESCRIPTOR, REVISION, 'p');
+    await registry.publishDescriptor(SERVICE_ID, withoutOpus, 'rotated', 'p2');
+    let history = await registry.getOptionHistory(SERVICE_ID);
+    const opus = () => history.choices.find((c) => c.address === 'model=claude-opus-5')!;
+    expect(history.currentVersion).toBe(2);
+    expect(history.withdrawnCount).toBe(1);
+    expect(opus()).toMatchObject({
+      status: 'withdrawn',
+      label: 'Opus 5',
+      intervals: [{ fromVersion: 1, toVersion: 1, retiredInVersion: 2, retiredByPrincipalId: 'p2', endReason: 'withdrawn' }],
+    });
+    await registry.publishDescriptor(SERVICE_ID, CLAUDE_CODE_DESCRIPTOR, 'rotated', 'p3');
+    history = await registry.getOptionHistory(SERVICE_ID);
+    expect(opus().status).toBe('offered');
+    expect(opus().intervals).toEqual([
+      expect.objectContaining({ fromVersion: 1, toVersion: 1, retiredInVersion: 2 }),
+      { fromVersion: 3, toVersion: null },
+    ]);
+    expect(history.versions.map((v) => [v.version, v.added, v.withdrawn, v.current])).toEqual([
+      [3, 1, 0, true], [2, 0, 1, false], [1, 7, 0, false],
+    ]);
+  });
+
+  it('diff read: defaults to (head - 1 -> head); explicit versions; a missing version is 404', async () => {
+    await registry.publishDescriptor(SERVICE_ID, CLAUDE_CODE_DESCRIPTOR, REVISION, 'p');
+    await registry.publishDescriptor(SERVICE_ID, withoutOpus, 'rotated', 'p');
+    const d = await registry.getDescriptorDiff(SERVICE_ID);
+    expect([d.from, d.to]).toEqual([1, 2]);
+    expect(d.diff.withdrawn.map((w) => w.address)).toEqual(['model=claude-opus-5']);
+    const back = await registry.getDescriptorDiff(SERVICE_ID, 2, 1);
+    expect(back.diff.added.map((w) => w.address)).toEqual(['model=claude-opus-5']);
+    const same = await registry.getDescriptorDiff(SERVICE_ID, 2, 2);
+    expect(same.diff).toEqual({ added: [], withdrawn: [], changed: [] });
+    await expectError(registry.getDescriptorDiff(SERVICE_ID, 9, 2), 404, 'DESCRIPTOR_VERSION_NOT_FOUND');
+    await expectError(registry.getDescriptorDiff(SERVICE_ID, 0, 2), 400, 'INVALID_QUERY_VALUE');
+  });
+});
+
 describe('owner-plane (subscription-class) fields', () => {
   beforeEach(async () => {
     await registry.register({ slug: 'claude-code', name: 'Claude Code' }, 'p');
@@ -426,14 +529,30 @@ describe('owner-plane (subscription-class) fields', () => {
       422,
       'INVALID_SERVICE_VALUE',
     );
-    const ok = await registry.updateOwnerPlane(
-      SERVICE_ID,
-      { deliveryMode: 'webhook', deliveryEndpoint: 'https://runner.test/hook', deliverySecret: 's3cret' },
-      REVISION,
-      'p',
+    // F8 v1.1 (§4.3): inline plaintext deliverySecret is refused; env-var ref is required.
+    await expectError(
+      registry.updateOwnerPlane(
+        SERVICE_ID,
+        { deliveryMode: 'webhook', deliveryEndpoint: 'https://runner.test/hook', deliverySecret: 's3cret' },
+        REVISION,
+        'p',
+      ),
+      422,
+      'INVALID_SERVICE_VALUE',
     );
-    expect(state.mutations).toContain('UPDATE service');
-    expect(ok.revision).toBe('rotated');
+    process.env.TEST_F8_SR_SECRET = 's3cret';
+    try {
+      const ok = await registry.updateOwnerPlane(
+        SERVICE_ID,
+        { deliveryMode: 'webhook', deliveryEndpoint: 'https://runner.test/hook', deliverySecretEnv: 'TEST_F8_SR_SECRET' },
+        REVISION,
+        'p',
+      );
+      expect(state.mutations).toContain('UPDATE service');
+      expect(ok.revision).toBe('rotated');
+    } finally {
+      delete process.env.TEST_F8_SR_SECRET;
+    }
   });
 
   it('clears the delivery secret with the endpoint when the mode leaves webhook', async () => {
@@ -448,15 +567,20 @@ describe('owner-plane (subscription-class) fields', () => {
   });
 
   it('never round-trips the delivery secret through a read', async () => {
-    const record = await registry.updateOwnerPlane(
-      SERVICE_ID,
-      { deliveryMode: 'webhook', deliveryEndpoint: 'https://runner.test/hook', deliverySecret: 's3cret' },
-      REVISION,
-      'p',
-    );
-    expect(record).not.toHaveProperty('deliverySecret');
-    expect(JSON.stringify(record)).not.toContain('s3cret');
-    expect(record).toHaveProperty('deliveryHasSecret');
+    process.env.TEST_F8_SR_SECRET_READ = 's3cret';
+    try {
+      const record = await registry.updateOwnerPlane(
+        SERVICE_ID,
+        { deliveryMode: 'webhook', deliveryEndpoint: 'https://runner.test/hook', deliverySecretEnv: 'TEST_F8_SR_SECRET_READ' },
+        REVISION,
+        'p',
+      );
+      expect(record).not.toHaveProperty('deliverySecret');
+      expect(JSON.stringify(record)).not.toContain('s3cret');
+      expect(record).toHaveProperty('deliveryHasSecret');
+    } finally {
+      delete process.env.TEST_F8_SR_SECRET_READ;
+    }
   });
 
   it("delivery mode 'poll' requires a bounded integer interval", async () => {
@@ -547,5 +671,26 @@ describe('resolution', () => {
 
   it('404s an unknown service', async () => {
     await expectError(registry.getByIdOrSlug('missing'), 404, 'SERVICE_NOT_FOUND');
+  });
+});
+
+
+describe('E1112: flagged Connector unflag & retire guarantees', () => {
+  it('retireService explicitly clears decision_wake_enabled and decision_wake_account_principal_id', async () => {
+    state.head = headRow({ status: 'published', decision_wake_enabled: true, decision_wake_account_principal_id: 'acc-1' });
+    const retired = await registry.retireService(SERVICE_ID, REVISION, 'p');
+    expect(retired.status).toBe('retired');
+    expect(retired.decisionWakeEnabled).toBe(false);
+    const updateSql = state.sqls.find((m) => m.startsWith('SQL:UPDATE services') && m.includes("status = 'retired'"));
+    expect(updateSql).toContain('decision_wake_enabled = FALSE');
+    expect(updateSql).toContain('decision_wake_account_principal_id = NULL');
+  });
+
+  it('updateOwnerPlane allows decisionWakeEnabled=false even when parent Account is disabled or principal_id is absent', async () => {
+    state.head = headRow({ status: 'published', principal_id: null, decision_wake_enabled: true });
+    const unflagged = await registry.updateOwnerPlane(SERVICE_ID, { decisionWakeEnabled: false }, REVISION, 'p');
+    expect(unflagged.revision).toBe('rotated');
+    const updateSql = state.sqls.find((m) => m.startsWith('SQL:UPDATE services') && m.includes('decision_wake_enabled = $2'));
+    expect(updateSql).toContain('decision_wake_account_principal_id = $3');
   });
 });

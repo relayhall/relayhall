@@ -21,7 +21,10 @@
 }
 
 .personality-badge--clickable {
+  position: relative;
+  z-index: 2;
   cursor: pointer;
+  text-decoration: none;
   transition: opacity 0.15s;
 }
 

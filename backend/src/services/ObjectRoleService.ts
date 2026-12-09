@@ -919,6 +919,15 @@ export class ObjectRoleService {
 
     const standing = await this.resolveV0Standing(pool, ctx, meta);
     const { readsParentProject, readsParentPhase } = await this.resolveCallerReadsParent(ctx.actor, meta);
+    // Card 00dcd30a: a Task's Phase is its own row. Its id and its
+    // confidential flag are shown only to a caller whose own point read
+    // admits that Phase (a Project reader is not always one: a confidential
+    // Phase pauses Project roles), so a Task reader learns nothing of a Phase
+    // it may not open. `phaseFlag` is the flag as this caller may see it.
+    const readsPhase = meta.objectType === 'phase' || (meta.objectType === 'task' && Boolean(meta.phaseId)
+      && (meta.phaseRestrictedAccess ? readsParentPhase
+        : Boolean((await authorizationRepository.authorizePoint(ctx.actor, 'phase', meta.phaseId!, 'read')).allowed)));
+    const phaseFlag = readsPhase && Boolean(meta.phaseRestrictedAccess);
 
     const hideOwnerForRedaction = !readsParentProject && meta.inheritedFromParentOwner;
     const owner = meta.ownerPrincipalId && !hideOwnerForRedaction
@@ -1049,7 +1058,7 @@ export class ObjectRoleService {
       truncatedMemberCount = computed.truncatedMemberCount;
     }
 
-    const restricted = Boolean(meta.restrictedAccess || meta.phaseRestrictedAccess);
+    const restricted = Boolean(meta.restrictedAccess || phaseFlag);
     const inheritedSummary = meta.projectId && meta.objectType !== 'project'
       ? !readsParentProject
         ? {
@@ -1082,10 +1091,10 @@ export class ObjectRoleService {
         title: meta.title,
         status: meta.status,
         restrictedAccess: meta.restrictedAccess,
-        phaseRestrictedAccess: meta.phaseRestrictedAccess,
+        phaseRestrictedAccess: phaseFlag,
         projectId: readsParentProject ? meta.projectId : null,
         projectName: readsParentProject ? meta.projectName : null,
-        phaseId: (readsParentProject || readsParentPhase) ? meta.phaseId : null,
+        phaseId: (meta.objectType === 'phase' ? (readsParentProject || readsParentPhase) : readsPhase) ? meta.phaseId : null,
       },
       owner,
       viewer: {
@@ -1520,7 +1529,7 @@ export class ObjectRoleService {
   }
 
   private async validateBatchGovernance(
-    client: PoolClient,
+    client: Queryable,
     standing: CallerStanding,
     ctx: ObjectRoleAuthContext,
     objectType: ObjectAccessType,
@@ -1528,6 +1537,7 @@ export class ObjectRoleService {
     upserts: ShareBatchUpsert[],
     removals: string[],
     lockForUpdate: boolean,
+    skipAudit = false,
   ): Promise<{
     existingByTarget: Map<string, { id: string; subjectType: 'account' | 'group'; subjectId: string; role: DelegatedObjectRole; expiresAt: string | null }>;
     removalRows: Array<{ id: string; subjectType: 'account' | 'group'; subjectId: string; role: DelegatedObjectRole }>;
@@ -1540,6 +1550,8 @@ export class ObjectRoleService {
     const existingByTarget = new Map<string, { id: string; subjectType: 'account' | 'group'; subjectId: string; role: DelegatedObjectRole; expiresAt: string | null }>();
     const affectedCandidateAccounts = new Set<string>();
     const downgradedAdminOrManagerAccounts: string[] = [];
+    const recordDenial = (action: string, code: string, extra: Record<string, unknown> = {}) =>
+      skipAudit ? Promise.resolve() : this.auditDenial(ctx.audit, action, objectType, objectId, code, extra);
     let requiresStepUp = false;
 
     const removalIdsSorted = [...removals].sort();
@@ -1561,11 +1573,11 @@ export class ObjectRoleService {
         throw new ObjectRoleError(422, 'DUPLICATE_BATCH_TARGET', 'Cannot simultaneously remove and upsert the same target in one batch');
       }
       if (standing.rank < 4 && subjectType === 'account' && subjectId === standing.accountPrincipalId) {
-        await this.auditDenial(ctx.audit, 'object_share.revoked', objectType, objectId, 'SELF_ROLE_MUTATION_REFUSED', { grantId });
+        await recordDenial('object_share.revoked', 'SELF_ROLE_MUTATION_REFUSED', { grantId });
         throw new ObjectRoleError(403, 'SELF_ROLE_MUTATION_REFUSED', 'Non-owners cannot modify or revoke their own object role');
       }
       if (standing.rank < 4 && ROLE_RANK[existingRole] >= standing.rank) {
-        await this.auditDenial(ctx.audit, 'object_share.revoked', objectType, objectId, 'DELEGATION_CEILING_EXCEEDED', { grantId, existingRole });
+        await recordDenial('object_share.revoked', 'DELEGATION_CEILING_EXCEEDED', { grantId, existingRole });
         throw new ObjectRoleError(403, 'DELEGATION_CEILING_EXCEEDED', `Your ${standing.tier} role cannot revoke an existing ${existingRole} grant`);
       }
       if (existingRole === 'admin') requiresStepUp = true;
@@ -1610,7 +1622,7 @@ export class ObjectRoleService {
       }
 
       if (standing.rank < 4 && u.subjectType === 'account' && u.subjectId === standing.accountPrincipalId) {
-        await this.auditDenial(ctx.audit, 'object_share.updated', objectType, objectId, 'SELF_ROLE_MUTATION_REFUSED');
+        await recordDenial('object_share.updated', 'SELF_ROLE_MUTATION_REFUSED');
         throw new ObjectRoleError(403, 'SELF_ROLE_MUTATION_REFUSED', 'Non-owners cannot modify their own object role');
       }
       if (standing.rank < 4 && u.subjectType === 'group' && ROLE_RANK[u.role] >= 2) {
@@ -1619,7 +1631,7 @@ export class ObjectRoleService {
           [u.subjectId, standing.accountPrincipalId],
         );
         if (member.rows.length > 0) {
-          await this.auditDenial(ctx.audit, 'object_share.updated', objectType, objectId, 'SELF_GROUP_DELEGATION_REFUSED', { groupId: u.subjectId, role: u.role });
+          await recordDenial('object_share.updated', 'SELF_GROUP_DELEGATION_REFUSED', { groupId: u.subjectId, role: u.role });
           throw new ObjectRoleError(403, 'SELF_GROUP_DELEGATION_REFUSED', 'Delegated Admins cannot grant Manager on a Group they belong to');
         }
       }
@@ -1640,7 +1652,7 @@ export class ObjectRoleService {
           expiresAt: ex.expires_at ? new Date(ex.expires_at).toISOString() : null,
         });
         if (standing.rank < 4 && ROLE_RANK[exRole] >= standing.rank) {
-          await this.auditDenial(ctx.audit, 'object_share.updated', objectType, objectId, 'DELEGATION_CEILING_EXCEEDED', { existingRole: exRole, requestedRole: u.role });
+          await recordDenial('object_share.updated', 'DELEGATION_CEILING_EXCEEDED', { existingRole: exRole, requestedRole: u.role });
           throw new ObjectRoleError(403, 'DELEGATION_CEILING_EXCEEDED', `Your ${standing.tier} role cannot modify an existing ${exRole} grant`);
         }
         if (exRole === 'admin') requiresStepUp = true;
@@ -1652,11 +1664,11 @@ export class ObjectRoleService {
       if (standing.rank < 4) {
         const { allowed, horizon } = maxHorizonForRole(standing.paths, u.role);
         if (!allowed) {
-          await this.auditDenial(ctx.audit, 'object_share.created', objectType, objectId, 'DELEGATION_CEILING_EXCEEDED', { requestedRole: u.role });
+          await recordDenial('object_share.created', 'DELEGATION_CEILING_EXCEEDED', { requestedRole: u.role });
           throw new ObjectRoleError(403, 'DELEGATION_CEILING_EXCEEDED', `Your ${standing.tier} role cannot delegate ${u.role}`);
         }
         if (!withinHorizon(u.expiresAt ?? null, horizon)) {
-          await this.auditDenial(ctx.audit, 'object_share.created', objectType, objectId, 'EXPIRY_EXCEEDS_CALLER_HORIZON', { requestedExpiresAt: u.expiresAt, callerHorizon: horizon });
+          await recordDenial('object_share.created', 'EXPIRY_EXCEEDS_CALLER_HORIZON', { requestedExpiresAt: u.expiresAt, callerHorizon: horizon });
           throw new ObjectRoleError(422, 'EXPIRY_EXCEEDS_CALLER_HORIZON', 'Requested expiration exceeds your own delegated horizon', 'expiresAt', { callerHorizon: horizon });
         }
       }
@@ -1798,6 +1810,34 @@ export class ObjectRoleService {
       });
     }
     return changes;
+  }
+
+  async checkSimulateShare(
+    client: Queryable,
+    ctx: ObjectRoleAuthContext,
+    objectType: ObjectAccessType,
+    objectId: string,
+    upserts: ShareBatchUpsert[],
+    requestedRole?: DelegatedObjectRole,
+  ): Promise<void> {
+    if (!isObjectRoleSharingEnabled()) {
+      throw new ObjectRoleError(503, 'FEATURE_DISABLED', 'Delegated object-role sharing is disabled by configuration');
+    }
+    const meta = await this.loadObjectMeta(client, objectType, objectId, false);
+    if (!meta) throw new ObjectRoleError(404, notFoundCode(objectType), `${objectType} not found`);
+    const standing = await this.resolveV0Standing(client, ctx, meta, { lockForShare: false });
+    if (standing.denialCode) {
+      throw new ObjectRoleError(403, standing.denialCode, 'You do not have permission to share this object');
+    }
+    if (upserts.length === 0 && requestedRole && standing.rank < 4) {
+      const { allowed } = maxHorizonForRole(standing.paths, requestedRole);
+      if (!allowed) {
+        throw new ObjectRoleError(403, 'DELEGATION_CEILING_EXCEEDED', `Your ${standing.tier} role cannot delegate ${requestedRole}`);
+      }
+    }
+    if (upserts.length > 0) {
+      await this.validateBatchGovernance(client, standing, ctx, objectType, objectId, upserts, [], false, true);
+    }
   }
 
   async previewChanges(req: AuthRequest, rawObjectType: unknown, rawObjectId: unknown, rawBody: unknown) {

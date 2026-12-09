@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
@@ -11,6 +11,8 @@ import ExecutionProfileEditor from './ExecutionProfileEditor';
 import AccessVehiclePicker from './AccessVehiclePicker';
 import { ReportSearchPicker } from './TaskReportLinksField';
 import { useTaskFormOptions } from '../../hooks/useTaskFormOptions';
+import { chooseConnectorValue } from './connectorTreeTestUtils';
+import { identityRowTexts, identityValues } from '../principals/identityPickerTestUtils';
 
 vi.mock('../../utils/auth', () => ({ authenticatedFetch: vi.fn() }));
 
@@ -109,10 +111,10 @@ describe('TaskForm and props-only pickers (BP-FORM §4.1)', () => {
     render(<TaskForm value={makeValue()} onChange={onChange} mode="task" options={makeOptions()} />);
 
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(screen.getByText(/Set after creation by Shepherd or Administrator on the Task page/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Shepherd')).toBeInTheDocument();
 
-    const verifierSelect = screen.getByLabelText('Verifier') as HTMLSelectElement;
-    const labels = Array.from(verifierSelect.options).map(o => o.textContent);
+    const verifierSelect = screen.getByLabelText('Verifier');
+    const labels = identityRowTexts(verifierSelect);
     expect(labels.some(l => l?.includes('Bob Phase (Phase default)'))).toBe(true);
     expect(labels.some(l => l?.includes('Alice Project (Project default)'))).toBe(true);
     expect(labels.some(l => l?.includes('Archived Verifier'))).toBe(false);
@@ -141,13 +143,13 @@ describe('TaskForm and props-only pickers (BP-FORM §4.1)', () => {
     expect(screen.getByLabelText('Shepherd')).toBeDisabled();
 
     // Long (>68 char) principal handles are omitted from Blueprint pickers.
-    const verifierSelect = screen.getByLabelText('Verifier') as HTMLSelectElement;
-    const verifierOptions = Array.from(verifierSelect.options).map(o => o.value);
+    const verifierSelect = screen.getByLabelText('Verifier');
+    const verifierOptions = identityValues(verifierSelect);
     expect(verifierOptions).toContain('carol');
     expect(verifierOptions).not.toContain('x'.repeat(70));
 
     // Selecting Implementer writes Service name (not UUID) into implementerServiceName.
-    fireEvent.change(screen.getByLabelText('Implementer'), { target: { value: 'Runner Service' } });
+    chooseConnectorValue(screen.getByLabelText('Assignee Connector'), 'Runner Service');
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
       implementerServiceName: 'Runner Service',
       executionProfile: expect.objectContaining({ serviceId: 'svc-1', descriptorVersion: 3 }),
@@ -167,7 +169,7 @@ describe('TaskForm and props-only pickers (BP-FORM §4.1)', () => {
     );
     expect(screen.queryByLabelText('Service')).toBeNull();
     expect(screen.getByLabelText('Environment')).toBeInTheDocument();
-    expect(screen.queryByLabelText('Model')).toBeNull();
+    expect(screen.getByLabelText('Assignee model')).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -196,7 +198,7 @@ describe('TaskForm and props-only pickers (BP-FORM §4.1)', () => {
       />,
     );
 
-    fireEvent.change(screen.getByLabelText('Implementer'), { target: { value: 'Builder Service' } });
+    chooseConnectorValue(screen.getByLabelText('Assignee Connector'), 'Builder Service');
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
       implementerServiceName: 'Builder Service',
       executionProfile: {
@@ -297,5 +299,42 @@ describe('TaskForm and props-only pickers (BP-FORM §4.1)', () => {
       expect(screen.getByTestId('phase-def')).toHaveTextContent('p-phase');
       expect(screen.getByTestId('prin-name')).toHaveTextContent('Alice Project');
     });
+  });
+
+  test('v3.8 §5.2/§5.3: TaskForm excludes existing Agents from role pickers and defaults Assignee to Anyone who may take it', () => {
+    render(
+      <TaskForm
+        mode="task"
+        value={makeValue({ projectName: 'RelayHall', phaseId: 'ph-1' })}
+        onChange={vi.fn()}
+        options={makeOptions({
+          projects: [{
+            id: 'proj-1',
+            name: 'RelayHall',
+            status: 'active',
+            ownerPrincipalId: 'h-1',
+            revision: '1',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+            defaultVerifierPrincipalId: 'h-1',
+          }],
+          phases: [
+            { id: 'ph-1', name: 'Phase One', status: 'in-progress', position: 1, defaultVerifierPrincipalId: 'h-1' },
+            { id: 'ph-2', name: 'Phase Two', status: 'in-progress', position: 2, defaultVerifierPrincipalId: 'a-1' },
+          ],
+          principals: [
+            { id: 'h-1', kind: 'human', handle: 'alice', displayName: 'Alice Human', status: 'active', parentPrincipalId: null },
+            { id: 'a-1', kind: 'agent', handle: 'auto-agent', displayName: 'Auto Agent', status: 'active', parentPrincipalId: 'h-1' },
+            { id: 's-1', kind: 'service', handle: 'conn-1', displayName: 'Connector One', status: 'active', parentPrincipalId: 'h-1' },
+          ],
+        })}
+      />,
+    );
+
+    const intendedAssignee = screen.getByLabelText('Intended Assignee');
+    expect(intendedAssignee.textContent).toContain('Anyone who may take it');
+    expect(intendedAssignee.textContent).not.toContain('Auto Agent');
+    expect(screen.getByLabelText('Shepherd').textContent).not.toContain('Auto Agent');
+    expect(screen.getByLabelText('Verifier').textContent).not.toContain('Auto Agent');
   });
 });

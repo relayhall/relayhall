@@ -239,3 +239,42 @@ def test_a_revert_date_without_a_lifetime_is_a_usage_error_and_sends_nothing(boa
                  '--reason', REASON, '--revert-at', '2099-01-01T00:00:00Z')
     assert result.returncode == 2
     assert Stub.calls == []
+
+
+def test_session_bulk_access_request_and_shown_digest_approval(board, tmp_path):
+    change = str(tmp_path / 'change.json')
+    Path(change).write_text(json.dumps({'verifierPrincipalId': TASK}), encoding='utf-8')
+    selector = str(tmp_path / 'selector.json')
+    Path(selector).write_text(json.dumps({'scopeType': 'task', 'projectId': TASK}), encoding='utf-8')
+    digest = 'b' * 64
+
+    prev = cli(board, 'access', 'request', 'preview-bulk', '--target-type', 'task.roles',
+               '--target-ids', TASK, '--change-file', change, '--on-ineligible', 'skip')
+    assert prev.returncode == 0, prev.stderr
+    assert sent() == ('POST', '/approvals/requests/preview-bulk', {
+        'targetType': 'task.roles', 'change': {'verifierPrincipalId': TASK},
+        'targetIds': [TASK], 'onIneligible': 'skip',
+    })
+
+    filed = cli(board, 'access', 'request', 'file-bulk', '--target-type', 'task.roles',
+                '--selector-file', selector, '--change-file', change, '--reason', REASON,
+                '--expected-preview-hash', digest)
+    assert filed.returncode == 0, filed.stderr
+    assert sent() == ('POST', '/approvals/requests/bulk', {
+        'targetType': 'task.roles', 'change': {'verifierPrincipalId': TASK},
+        'selector': {'scopeType': 'task', 'projectId': TASK},
+        'reason': REASON, 'expectedPreviewHash': digest,
+    })
+
+    items = cli(board, 'access', 'request', 'bulk-items', APPROVAL, '--cursor', '0', '--limit', '10', '--filter', 'all')
+    assert items.returncode == 0, items.stderr
+    assert sent() == ('GET', f'/approvals/{APPROVAL}/bulk-items?cursor=0&limit=10&filter=all', None)
+
+    approved = cli(board, 'approval', 'approve', APPROVAL, '--shown-digest', digest, password='correct horse')
+    assert approved.returncode == 0, approved.stderr
+    assert sent(-1) == ('POST', f'/approvals/{APPROVAL}/approve', {'shownDigest': digest, 'stepUpToken': 'step-up-token-2'})
+
+    bad_uuid = cli(board, 'access', 'request', 'bulk-items', 'not-a-uuid')
+    assert bad_uuid.returncode == 2
+    bad_digest = cli(board, 'approval', 'approve', APPROVAL, '--shown-digest', 'not-hex64', password='correct horse')
+    assert bad_digest.returncode == 2

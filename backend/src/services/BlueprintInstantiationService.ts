@@ -1,5 +1,11 @@
 import { taskReportLinkService } from './TaskReportLinkService';
 import { validateConnectorProfile } from '../utils/executionProfile';
+import { readExecutionChoicesEnforced } from '../utils/executionOptionsPolicy';
+import {
+  connectorSelectabilityService,
+  serviceIdForPrincipal,
+  type NamingRole,
+} from './ConnectorSelectabilityService';
 import type { AuthorizedProjectTarget } from '../middleware/sharedAuthorization';
 import type { PoolClient } from 'pg';
 import { v4 as uuidv4 } from 'uuid';
@@ -9,10 +15,10 @@ import type { TaskActor } from './TaskHistoryService';
 import { BlueprintRegistryService, BlueprintReader, requireBlueprintScope, blueprintNotFound } from './BlueprintRegistryService';
 import { authorizationRepository } from './AuthorizationRepository';
 import { buildBlueprintPlan, enforceBlueprintPlan, blueprintRequestHash, BlueprintPlanContext } from './BlueprintPlanService';
-import { validateBlueprintValues, blueprintDigest, BlueprintError, type BlueprintDocument } from '../utils/blueprintDocument';
+import { validateBlueprintValues, blueprintDigest, blueprintQuotaSuggestion, BlueprintError, type BlueprintDocument } from '../utils/blueprintDocument';
 import { projectService } from './ProjectService';
 import { phaseService } from './PhaseService';
-import { taskManagerDB } from './TaskManagerDB';
+import { taskManagerDB, type CreateTaskReceipt } from './TaskManagerDB';
 import { taskElementService } from './TaskElementService';
 import { reportManager } from './ReportManager';
 import { blueprintProvenanceService } from './BlueprintProvenanceService';
@@ -108,7 +114,61 @@ export class BlueprintInstantiationService {
       enforceBlueprintPlan(plan);
       // The same descriptor validator as the manual task route runs before
       // any canonical object write, after invoke authority is admitted.
-      for (const task of plan.tasks) if (task.executionProfile) task.executionProfile = await validateConnectorProfile(task.executionProfile);
+      const pendingSelectionsByTask = new Map<string, Array<{ role: NamingRole; serviceId: string }>>();
+      for (const task of plan.tasks) {
+        const queued: Array<{ role: NamingRole; serviceId: string }> = [];
+        const checkBpNaming = async (role: NamingRole, serviceId: string): Promise<'allow' | 'on_approval'> => {
+          const ev = await connectorSelectabilityService.evaluateNaming(client, {
+            targetType: 'task',
+            targetId: null,
+            role,
+            serviceId,
+            actor: caller.actor,
+            authMethod: caller.taskActor.authMethod,
+            auditActor: caller.audit,
+          });
+          if (!ev.isConnector) return 'allow';
+          if (ev.outcome === 'conceal_nonexistent') {
+            throw new BlueprintError(422, 'BLUEPRINT_REFERENCE_UNRESOLVED', `Unresolved ${role} reference on task ${task.key}`);
+          }
+          if (ev.outcome === 'needs_approval') {
+            queued.push({ role, serviceId: ev.service.id });
+            return 'on_approval';
+          }
+          return 'allow';
+        };
+        if (task.executionProfile) {
+          task.executionProfile = await validateConnectorProfile(task.executionProfile, caller.actor, await readExecutionChoicesEnforced(client));
+          if ((await checkBpNaming('implementer', task.executionProfile.serviceId)) === 'on_approval') {
+            task.executionProfile = null;
+          }
+        }
+        if (task.roles?.shepherdPrincipalId) {
+          const sSvc = await serviceIdForPrincipal(client, task.roles.shepherdPrincipalId);
+          if (sSvc && (await checkBpNaming('shepherd', sSvc)) === 'on_approval') {
+            task.roles.shepherdPrincipalId = null;
+            task.__suppressInheritedShepherd = true;
+          }
+        }
+        if (!task.isHumanGate && task.roles?.verifierPrincipalId) {
+          const vSvc = await serviceIdForPrincipal(client, task.roles.verifierPrincipalId);
+          if (vSvc && (await checkBpNaming('verifier', vSvc)) === 'on_approval') {
+            task.roles.verifierPrincipalId = null;
+            task.__suppressInheritedVerifier = true;
+          }
+        }
+        if (task.roleProfiles && typeof task.roleProfiles === 'object') {
+          for (const r of ['implementer', 'shepherd', 'verifier'] as const) {
+            const rp = task.roleProfiles[r];
+            if (rp?.serviceId && !queued.some((q) => q.role === r)) {
+              if ((await checkBpNaming(r, String(rp.serviceId))) === 'on_approval') {
+                task.roleProfiles[r] = { ...rp, serviceId: null, descriptorVersion: null, unitRef: null, options: {}, parameters: null };
+              }
+            }
+          }
+        }
+        if (queued.length > 0) pendingSelectionsByTask.set(task.key, queued);
+      }
       const created: { projectId: string; phases: Record<string,string>; tasks: Record<string,string>; reports: Record<string,string> } = {
         projectId: target?.id ?? '', phases: {}, tasks: {}, reports: {},
       };
@@ -120,27 +180,72 @@ export class BlueprintInstantiationService {
       for (const phase of plan.phases) {
         created.phases[phase.key] = (await phaseService.create({ projectId: created.projectId, name: phase.name, goal: phase.goal, position: phase.position, status: phase.status }, transaction)).id;
       }
+      // E1190 S3 (delta v2 C7): the create's warnings reach the instantiation result.
+      const createReceipt: CreateTaskReceipt = { warnings: [] };
+      // Runner identity S1 (design v0.2 A-1 row 6): the instance id is allocated before the steps are
+      // created, so a step created armed records the instantiation that started it (basis blueprint).
+      const instantiationId = uuidv4();
+      const profileWarnings: Array<Record<string, unknown>> = [];
       const projectTarget: AuthorizedProjectTarget = async (projectIdentifier, queryable) => {
         if (projectIdentifier !== created.projectId) return null;
         const allowed = await authorizationRepository.authorizedIds(caller.actor, 'project', [created.projectId], 'read', queryable);
         return allowed.has(created.projectId) ? created.projectId : null;
       };
       for (const task of plan.tasks) {
+        const sanitizedRoleProfiles = task.roleProfiles ?? undefined;
         const createdTask = await taskManagerDB.createTask({ title: task.title, description: task.description,
           definitionOfDone: task.definitionOfDone, successCriteria: task.successCriteria, notes: task.notes, constraints: task.constraints, status: task.status ?? 'todo', priority: task.priority ?? 'normal',
-          project: created.projectId, phaseId: task.phaseId ?? created.phases[task.phaseKey] ?? null, autoStart: false,
-          tags: task.tags ?? [], thinking: task.thinking, model: task.defaults?.model, maxRetries: task.defaults?.maxRetries,
+          project: created.projectId, phaseId: task.phaseId ?? created.phases[task.phaseKey] ?? null, autoStart: Boolean(task.defaults?.autoStart),
+          tags: task.tags ?? [], thinking: task.thinking ?? task.defaults?.effort, model: task.defaults?.model, maxRetries: task.defaults?.maxRetries,
+          ...(task.defaults?.maxRunRetries !== undefined ? { maxRunRetries: task.defaults.maxRunRetries } : {}),
+          creatorSource: 'blueprint',
+          ...(task.roles?.shepherdPrincipalId ? { shepherdPrincipalId: task.roles.shepherdPrincipalId } : {}),
+          ...(task.roles?.accountOwnerPrincipalId ? { accountOwnerPrincipalId: task.roles.accountOwnerPrincipalId } : {}),
+          ...(task.roles?.intendedAssigneePrincipalId ? { intendedAssigneePrincipalId: task.roles.intendedAssigneePrincipalId } : {}),
+          // E1113 Cond 5: Blueprint tasks[].roles.verifier follows Q2(b) default-only rule via createTask.
+          ...(!task.isHumanGate && task.roles?.verifierPrincipalId ? { verifierPrincipalId: task.roles.verifierPrincipalId } : {}),
+          ...(sanitizedRoleProfiles ? { roleProfiles: sanitizedRoleProfiles } : {}),
           personalityId: task.personalityId, // Execution defaults are staged; setup is a separate explicit act.
           // Section 6.8 (E462 S4b): decided in the create's transaction for this caller.
           ...(task.verificationNone ? { verificationNone: true } : {}),
           subtasks: (task.subtasks || []).map((subtask: Row, index: number) => ({ text: subtask.text, completed: false, status: 'empty', index })),
-        }, caller.taskActor, projectTarget, transaction);
+        } as any, caller.taskActor, projectTarget, transaction, createReceipt,
+        // E1190 S3 (delta v2 D3): a human gate's Verifier is a person assigned below.
+        {
+          ...(task.isHumanGate && task.roles?.verifierPrincipalId ? { skipInheritedVerifierConnector: true as const } : {}),
+          ...(task.__suppressInheritedShepherd ? { suppressInheritedShepherd: true as const } : {}),
+          ...(task.__suppressInheritedVerifier ? { suppressInheritedVerifier: true as const } : {}),
+          blueprintInstantiationId: instantiationId,
+        });
         created.tasks[task.key] = createdTask.id;
+        for (const pending of pendingSelectionsByTask.get(task.key) ?? []) {
+          const approvalId = await connectorSelectabilityService.fileSelectionProposalInTx(client, {
+            targetType: 'task',
+            targetId: createdTask.id,
+            role: pending.role,
+            serviceId: pending.serviceId,
+            beforeServiceId: null,
+            requesterPrincipalId: caller.actor.principalId!,
+            requestingCredentialId: caller.taskActor.credentialId ?? null,
+            authMethod: caller.taskActor.authMethod,
+            actor: caller.audit,
+          });
+          (created as any).pendingApprovals = [...((created as any).pendingApprovals ?? []), {
+            taskId: createdTask.id,
+            localKey: task.key,
+            role: pending.role,
+            approvalId,
+          }];
+        }
+        for (const warning of createReceipt.warnings.splice(0)) {
+          if (warning.code === 'DEFAULT_VERIFIER_PROFILE_MISMATCH') profileWarnings.push({ ...warning, taskKey: task.key });
+        }
       }
       for (const edge of plan.dependencies) await taskManagerDB.addDependency(created.tasks[edge.task], created.tasks[edge.dependsOn], caller.taskActor, transaction);
       for (const task of plan.tasks) {
-        const assignments = { ...(task.roles.shepherdPrincipalId ? { shepherdPrincipalId: task.roles.shepherdPrincipalId } : {}),
-          ...(task.roles.verifierPrincipalId ? { verifierPrincipalId: task.roles.verifierPrincipalId } : {}) };
+        const assignments = task.isHumanGate && task.roles.verifierPrincipalId
+          ? { verifierPrincipalId: task.roles.verifierPrincipalId }
+          : {};
         if (Object.keys(assignments).length) {
           const outcome = await taskManagerDB.assignTaskRoles(created.tasks[task.key], assignments, caller.audit, transaction, caller.actor);
           if (outcome !== 'updated') throw new BlueprintError(422, 'BLUEPRINT_ROLE_ASSIGNMENT_REFUSED', 'Task role assignment could not be completed');
@@ -164,7 +269,6 @@ export class BlueprintInstantiationService {
             created.reports[report.key], { principalId: caller.actor.principalId!, handle: caller.actor.handle, authorization: caller.actor }, 'blueprint', false);
         }
       }
-      const instantiationId = uuidv4();
       await blueprintProvenanceService.stamp(transaction, { key: parent.key, version: version.version,
         contentSha256: version.content_sha256, identitySha256: version.identity_sha256, instantiationId },
       { project: plan.project ? created.projectId : undefined, phases: Object.values(created.phases), tasks: Object.values(created.tasks), reports: Object.values(created.reports) });
@@ -172,10 +276,15 @@ export class BlueprintInstantiationService {
         taskId: created.tasks[task.key], localKey: task.key, projectId: created.projectId,
         phaseId: task.phaseId ?? created.phases[task.phaseKey] ?? null,
         executionProfile: task.executionProfile,
+        ...(task._unitInputSources ? { unitInputSources: task._unitInputSources } : {}),
       }));
+      const quotaSuggestion = blueprintQuotaSuggestion(document);
       const response = { status: 201, instantiationId, ...created, blueprint: { key: parent.key, version: version.version },
         executionSetup: { required: executionDefaults.length > 0, taskCount: executionDefaults.length },
-        warnings: [...plan.references.filter(reference => reference.outcome === 'missing-optional'), ...(plan.warnings ?? [])] };
+        warnings: [...plan.references.filter(reference => reference.outcome === 'missing-optional'), ...(plan.warnings ?? []), ...profileWarnings],
+        // F7-QUOTA C4: a 1.3 document's role-profile quota suggestion, kept on the receipt so setup reads it
+        // as instance data. Only a pre-fill; absent for an older document, so those receipts are unchanged.
+        ...(Object.keys(quotaSuggestion).length > 0 ? { quotaSuggestion } : {}) };
       const projection = Object.fromEntries(document.parameters.map(parameter => [parameter.key, { type: parameter.type, sha256: blueprintDigest(values[parameter.key] ?? null) }]));
       await client.query(`INSERT INTO blueprint_instantiations(id,blueprint_id,blueprint_version_id,root_project_id,actor_principal_id,parameter_values,parameter_projection,reference_outcomes,response_snapshot,execution_defaults)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [instantiationId,parent.id,version.id,created.projectId,caller.actor.principalId,values,projection,JSON.stringify(plan.references),response,JSON.stringify(executionDefaults)]);

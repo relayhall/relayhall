@@ -55,6 +55,7 @@ relayhall skill search <query>
 relayhall skill create --name "vault-cli" --category infra --description "..."
 relayhall skill update <id> --description "..."
 relayhall skill versions <id>
+relayhall skill files <id>
 relayhall skill submit-review <id> 2 --note "ready"
 relayhall skill reject <id> 2 --note "revise safety section"
 relayhall skill publish <id> 2 --note "approved"
@@ -72,7 +73,7 @@ relayhall skill context <project>
 sends a complete `SKILL.md`, frontmatter included, as the Version's exact
 content: the digest the registry records is then the SHA-256 of that file.
 [Connector onboarding](connector-onboarding.md) uses it to publish the
-reviewed `relayhall-connector-bootstrap` source.
+reviewed `relayhall-connector-bootstrap` source. `skills/ci-design/SKILL.md` provides the portable `ci-design` engineering Skill paired with the `ci-pipeline-setup` example Blueprint.
 Broad audience is a separate admin action after publication; draft creation
 and updates therefore do not accept the retired `--global` / `--no-global`
 shortcuts.

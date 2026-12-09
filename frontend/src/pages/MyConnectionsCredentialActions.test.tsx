@@ -197,9 +197,12 @@ describe('the credential picker and the actions that wait for it', () => {
     const user = userEvent.setup();
     renderPage();
     await user.click(await screen.findByRole('button', { name: 'Setup' }));
-    expect(picker()).toHaveValue('');
+    expect(screen.getByRole('tablist', { name: 'Setup options' })).toBeInTheDocument();
     expect(screen.queryByText(/Choose an available credential to see its setup instructions/)).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Edit permissions' })).toBeDisabled();
+    expect(screen.queryByRole('combobox', { name: 'Credential to edit' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit permissions' })).not.toBeInTheDocument();
+    await openAdvanced(user);
+    expect(picker()).toHaveValue('');
   });
 
   it('with no pick the scopes section says to choose one rather than claiming there is no credential', async () => {
@@ -425,10 +428,12 @@ describe('replacing a credential secret', () => {
     await waitFor(() => expect(posts()).toHaveLength(1));
     expect(posts()[0].url).toBe(`/api/credentials/${BENCH_API}/rotate`);
     expect(posts()[0].body).toEqual({ graceHours: 24 });
-    const notice = await screen.findByText(/shown once, copy it now/);
-    expect(notice).toHaveTextContent('Only that credential was replaced');
-    expect(notice).toHaveTextContent('which keeps working for 24 hours');
-    expect(notice).toHaveTextContent('This is not a revoke');
+    const modal = await screen.findByTestId(`created-secret-modal-${CONNECTOR_ID}`);
+    expect(modal).toHaveTextContent('Only that credential was replaced');
+    expect(modal).toHaveTextContent('which keeps working for 24 hours');
+    expect(modal).toHaveTextContent('This is not a revoke');
+    expect(within(modal).getByTestId(`created-secret-${CONNECTOR_ID}`)).toHaveTextContent('shown-once-secret');
+    expect(document.querySelector('.conn-notice')).toHaveTextContent('Only that credential was replaced');
   });
 
   it('the notice names the NEW key id the secret belongs to and the key id it replaces, not the old one as the new', async () => {
@@ -438,11 +443,12 @@ describe('replacing a credential secret', () => {
     await openAdvanced(user);
     await user.selectOptions(picker(), BENCH_API);
     await user.click(screen.getByRole('button', { name: 'Regenerate credential' }));
-    const notice = await screen.findByText(/shown once, copy it now/);
-    expect(notice).toHaveTextContent(`Replacement secret for new key id ${NEW_KEY_ID}`);
-    expect(notice).toHaveTextContent('shown-once-secret');
-    expect(notice).toHaveTextContent('It replaces rh_dev_lanternBravo (Studio bench API), which keeps working for 24 hours');
-    expect(notice).not.toHaveTextContent('Replacement secret for new key id rh_dev_lanternBravo');
+    const modal = await screen.findByTestId(`created-secret-modal-${CONNECTOR_ID}`);
+    expect(modal).toHaveTextContent(`Replacement secret for new key id ${NEW_KEY_ID}`);
+    expect(within(modal).getByTestId(`created-secret-${CONNECTOR_ID}`)).toHaveTextContent('shown-once-secret');
+    expect(modal).toHaveTextContent('It replaces rh_dev_lanternBravo (Studio bench API), which keeps working for 24 hours');
+    expect(modal).not.toHaveTextContent('Replacement secret for new key id rh_dev_lanternBravo');
+    expect(document.querySelector('.conn-notice')).not.toHaveTextContent('shown-once-secret');
   });
 
   it('Regenerate waits for a live credential: a replaced, still-working or revoked one cannot be regenerated again', async () => {

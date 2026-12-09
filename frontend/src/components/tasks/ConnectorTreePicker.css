@@ -1,0 +1,37 @@
+/* Searchable Human -> Connectors tree picker (card 27070841).
+   Wears SearchableSelect + IdentityPicker geometry/tree primitives and adds
+   compact selectability badges on theme tokens. */
+
+.connector-tree-picker {
+  min-width: 0;
+}
+
+.connector-tree-popover {
+  min-width: 260px;
+}
+
+.connector-tree-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 1px var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-full);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-medium);
+  line-height: var(--leading-tight);
+}
+
+.connector-tree-badge--approval {
+  border-color: var(--status-warning);
+  background: var(--status-warning-soft);
+  color: var(--text-warning);
+}
+
+.connector-tree-badge--shared {
+  border-color: var(--accent-color);
+  background: var(--accent-soft);
+  color: var(--text-accent);
+}

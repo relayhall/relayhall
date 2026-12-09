@@ -61,12 +61,21 @@ PROMISE_FUNCTION_BINDING_RE = re.compile(
     r"(?:\s+[A-Za-z_$][\w$]*)?\s*\(\s*([A-Za-z_$][\w$]*)",
     re.IGNORECASE,
 )
+EVENT_ERROR_ARROW_BINDING_RE = re.compile(
+    r"\.(?:on|once)\s*\(\s*['\"](?:error|uncaughtException|unhandledRejection)['\"]\s*,\s*"
+    r"(?:async\s+)?\(?\s*([A-Za-z_$][\w$]*)(?:\s*:\s*[^)=]+)?\s*\)?\s*=>",
+    re.IGNORECASE,
+)
+EVENT_ERROR_FUNCTION_BINDING_RE = re.compile(
+    r"\.(?:on|once)\s*\(\s*['\"](?:error|uncaughtException|unhandledRejection)['\"]\s*,\s*"
+    r"(?:async\s+)?function(?:\s+[A-Za-z_$][\w$]*)?\s*\(\s*([A-Za-z_$][\w$]*)",
+    re.IGNORECASE,
+)
 
 
-def caught_names(code: str) -> set[str]:
-    """Return inline catch bindings without mistaking callback modifiers for
-    the caught value. In particular, `async` and `function` are syntax, while
-    the first arrow/function parameter is the exception-derived binding."""
+def caught_names(code: str, raw_text: str = "") -> set[str]:
+    """Return inline catch and error-listener bindings without mistaking callback
+    modifiers for the caught value."""
     names: set[str] = set()
     for pattern in (
         CATCH_CLAUSE_BINDING_RE,
@@ -74,6 +83,14 @@ def caught_names(code: str) -> set[str]:
         PROMISE_FUNCTION_BINDING_RE,
     ):
         names.update(match.group(1) for match in pattern.finditer(code))
+    # Event listener names match on raw source before mask_non_code blanks string
+    # literals such as `'error'`.
+    source = raw_text or code
+    for pattern in (
+        EVENT_ERROR_ARROW_BINDING_RE,
+        EVENT_ERROR_FUNCTION_BINDING_RE,
+    ):
+        names.update(match.group(1) for match in pattern.finditer(source))
     return names
 
 
@@ -182,7 +199,7 @@ def call_spans(text: str) -> list[str]:
 
 def count_violations(text: str) -> int:
     code = mask_non_code(text)
-    names = DEFAULT_ERROR_NAMES | caught_names(code)
+    names = DEFAULT_ERROR_NAMES | caught_names(code, text)
     reference = re.compile(
         r"(?<![\w$.])(?:" + "|".join(sorted(map(re.escape, names), key=len, reverse=True))
         + r")(?![\w$])",

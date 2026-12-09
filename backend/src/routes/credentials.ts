@@ -22,6 +22,7 @@ import {
   sendAuthorityEditError, splitEditBody,
 } from './authorityEditRoute';
 import { isFullUuid, refuseMalformedPathId } from '../middleware/validate';
+import { credentialKeysRefusal } from '../utils/credentialKeysRefusal';
 
 const router = Router();
 
@@ -35,6 +36,11 @@ function refuseMalformedCredentialId(req: AuthRequest, res: Response): boolean {
 }
 
 function sendCredentialLifecycleError(res: Response, err: unknown): boolean {
+  const keys = credentialKeysRefusal(err);
+  if (keys) {
+    res.status(keys.status).json({ error: 'Service Unavailable', code: keys.code, message: keys.message });
+    return true;
+  }
   if (err instanceof CredentialLifecycleError || err instanceof CredentialPolicyError || err instanceof StepUpError) {
     // Card 7a99d63e (SU-14): what to step up for, on STEP_UP_REQUIRED.
     res.status(err.status).json({ error: 'Refused', code: err.code, message: err.message, ...stepUpChallengeBody(err) });

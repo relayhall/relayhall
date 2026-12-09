@@ -9,6 +9,8 @@ export interface DirectoryPrincipal {
   handle: string;
   displayName: string | null;
   status: string;
+  /** The Account a Connector, or the Connector an Agent, sits under. */
+  parentPrincipalId?: string | null;
 }
 
 /** Grant-aware principal lookup (design 986be411 §8): resolves ids to display

@@ -4,6 +4,8 @@ import { pool } from '../db/connection';
 import { ConflictFault } from '../utils/httpErrors';
 import { auditService, type AuditActor } from './AuditService';
 import { feedEventService } from './FeedEventService';
+import type { TelemetryReadScope } from './TelemetryReadScope';
+import { accountSubtreeSql } from './KnowledgeOwnAudience';
 import { PERSONALITY_VERSION_JOIN, PERSONALITY_VERSION_IDENTITY, PERSONALITY_DETAIL_SELECT, projectPersonalityVersion } from '../utils/personalityVersion';
 
 type PersonalityQueryable = { query(text: string, values?: any[]): Promise<{ rows: any[] }> };
@@ -93,30 +95,37 @@ export class PersonalityService {
     return this.current(pool, 'slug', slug);
   }
 
-  /** Get sessions that used this personality */
-  async getLinkedSessions(personalityId: string): Promise<any[]> {
+  /**
+   * The agent sessions that used this Personality, AS ONE CALLER MAY SEE THEM
+   * (card 9e40f835). `scope` is REQUIRED, as on every telemetry read
+   * (`TelemetryReadScope`): a caller that forgets it fails to compile instead
+   * of reading the estate. `root` reads every row; any other caller reads only
+   * sessions whose principal lies in its own Account subtree (the narrowing the
+   * Sessions list applies), so a row with no principal, or another Account's,
+   * is ABSENT. The narrowing is in the WHERE, before the LIMIT: hidden rows
+   * never take a place in the window.
+   */
+  async getLinkedSessions(personalityId: string, scope: TelemetryReadScope): Promise<any[]> {
+    const params: unknown[] = [personalityId];
+    let narrowing = 'TRUE';
+    if (scope.kind !== 'root') {
+      params.push(scope.accountId);
+      narrowing = `principal_id IN (${accountSubtreeSql(`$${params.length}`)})`;
+    }
     const result = await pool.query(`
       SELECT session_key, kind, label, model, started_at, ended_at, total_cost_usd, message_count
       FROM sessions
-      WHERE personality_id = $1
+      WHERE personality_id = $1 AND ${narrowing}
       ORDER BY started_at DESC
       LIMIT 50
-    `, [personalityId]);
+    `, params);
     return result.rows;
   }
 
-  /** Get tasks that used this personality */
-  async getLinkedTasks(personalityId: string): Promise<any[]> {
-    const result = await pool.query(`
-      SELECT t.id, t.title, t.status, t.priority, p.name as project, t.created_at, t.completed_at
-      FROM tasks t
-      LEFT JOIN projects p ON t.project_id = p.id
-      WHERE t.personality_id = $1
-      ORDER BY t.created_at DESC
-      LIMIT 50
-    `, [personalityId]);
-    return result.rows;
-  }
+  // The Tasks that name a Personality are NOT read here (card 9e40f835): this
+  // service has no caller to narrow for, and the old unnarrowed read returned
+  // the titles of Tasks the caller may not read. The route reads them through
+  // `TaskManagerDB.queryReadableTasks`, the Task list's own admission.
 
   async categories(): Promise<string[]> {
     const result = await pool.query(
